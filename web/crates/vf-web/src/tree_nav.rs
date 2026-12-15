@@ -11,12 +11,63 @@ use crate::menu::{draw_segmented, draw_switch, segmented_width, SWITCH_W};
 use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
 
-pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, stage: Rect, keys: Keycaps, plates: &mut crate::ui::plates::Plates) {
-    if !app.tree_allowed() || app.has_blocking_dialog() { return; }
-    let rows = tree::rows(&app.tree_nav, &app.state);
-    let saving = app.tree_nav.writing.is_some();
-    let running = app.run_busy();
-    let Some(panel) = app.tree_nav.open.as_mut() else { return };
+#[derive(Clone)]
+pub(crate) struct TreeSnapshot {
+    rows: Vec<tree::Row>,
+    selected: Option<i64>,
+    query: String,
+    filter: usize,
+    scroll: f32,
+    keep_selected_visible: bool,
+    label: Option<String>,
+    touch_menu: bool,
+    preview: Option<vf_harness_proto::tree::TreeNavigatePreview>,
+    error: Option<String>,
+    restore_files: bool,
+    saving: bool,
+    running: bool,
+    loading: bool,
+    previewing: bool,
+    carry_summary: bool,
+}
+
+impl std::fmt::Debug for TreeSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeSnapshot").field("selected", &self.selected).finish()
+    }
+}
+
+pub(crate) fn snapshot(app: &VfWebApp) -> Option<TreeSnapshot> {
+    let panel = app.tree_nav.open.as_ref()?;
+    if panel.direct_rewind || !app.tree_allowed() || app.has_blocking_dialog() { return None; }
+    Some(TreeSnapshot {
+        rows: tree::rows(&app.tree_nav, &app.state),
+        selected: panel.selected,
+        query: panel.query.clone(),
+        filter: panel.filter,
+        scroll: panel.scroll,
+        keep_selected_visible: panel.keep_selected_visible,
+        label: panel.label.clone(),
+        touch_menu: panel.touch_menu,
+        preview: panel.preview.clone(),
+        error: panel.error.clone(),
+        restore_files: panel.restore_files,
+        saving: app.tree_nav.writing.is_some(),
+        running: app.run_busy(),
+        loading: app.tree_nav.loading.is_some(),
+        previewing: app.tree_nav.previewing.is_some(),
+        carry_summary: app.tree_nav.carry_summary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render(
+    app: &VfWebApp, panel: &TreeSnapshot, scene: &mut SceneBuilder, pal: &Palette2026,
+    stage: Rect, keys: Keycaps, plates: &mut crate::ui::plates::Plates, motion: crate::workbench::SurfaceMotion,
+) -> (Rect, f32, f32) {
+    let rows = &panel.rows;
+    let saving = panel.saving;
+    let running = panel.running;
     let (vw, vh, _) = app.last_viewport;
     let narrow = vw < NARROW_BREAKPOINT;
     let width = if narrow { vw } else { 720.0_f32.min((stage.w - 48.0).max(1.0)) };
@@ -25,7 +76,7 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
     let header_h = if stacked { 88.0 } else { 48.0 };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
-    let stale = app.tree_nav.previewing.is_some() || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
+    let stale = panel.previewing || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
     let footer = selection.is_some() && preview.is_some_and(|p| p.effective_head_node_id != app.state.active_branch().and_then(|b| b.head_node_id));
     let files = preview.is_some_and(|p| p.restore_files > 0);
     let summary = preview.is_some_and(|p| p.leaves_has_reply);
@@ -42,7 +93,6 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
     let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
     let radius = if narrow { 0.0 } else { R_DECK };
     let screen = Rect::new(0.0, 0.0, vw, vh);
-    plates.cover(scene, pal.scrim);
     block_hits(scene, screen, "nav:scrim");
     hit_styled(scene, screen, "nav:close", "", HitHoverStyle::None);
     if narrow {
@@ -68,11 +118,11 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
     if narrow {
         scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
     }
-    if panel.label.is_none() {
+    if motion.open && panel.label.is_none() {
         let end = if stacked { close.x } else { tabs_right - tabs_w };
         let input_h = if narrow { 44.0 } else { 32.0 };
         scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
-            Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h), "", &panel.query));
+            motion.rect(Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h)), "", &panel.query));
     }
     let body_y = top + header_h + error_h;
     scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, 1.0);
@@ -86,23 +136,24 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
     }
     let body = Rect::new(x, body_y, width, (rect.bottom() - body_y - footer_h - menu_h).max(0.0));
     block_hits(scene, body, "nav:list");
-    panel.scroll_limit = (rows.len() as f32 * row_h - body.h).max(0.0);
-    if std::mem::take(&mut panel.keep_selected_visible) && let Some(index) = selection {
+    let max_scroll = (rows.len() as f32 * row_h - body.h).max(0.0);
+    let mut scroll = panel.scroll;
+    if panel.keep_selected_visible && let Some(index) = selection {
         let y = index as f32 * row_h;
-        panel.scroll = panel.scroll.max(y + row_h - body.h).min(y);
+        scroll = scroll.max(y + row_h - body.h).min(y);
     }
-    panel.scroll = panel.scroll.clamp(0.0, panel.scroll_limit);
+    let scroll = scroll.clamp(0.0, max_scroll);
     scene.push_clip(body);
     if rows.is_empty() {
-        let status = if app.tree_nav.loading.is_some() { "Loading tree…" } else if panel.query.is_empty() && panel.filter == 0 { "No turns yet" } else { "No matches" };
+        let status = if panel.loading { "Loading tree…" } else if panel.query.is_empty() && panel.filter == 0 { "No turns yet" } else { "No matches" };
         text(scene, x + 16.0, body.y + 8.0, status, pal.fg3, width - 32.0, false);
     }
-    let first = (panel.scroll / row_h).floor() as usize;
+    let first = (scroll / row_h).floor() as usize;
     let count = (body.h / row_h).ceil() as usize + 1;
     let flat = panel.filter == 2 || !panel.query.trim().is_empty();
     let max_depth = (width * 0.25 / 16.0) as usize;
     for (i, row) in rows.iter().enumerate().skip(first).take(count) {
-        let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - panel.scroll, width - 16.0, row_h);
+        let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - scroll, width - 16.0, row_h);
         let cy = r.y + row_h / 2.0;
         let selected = selection == Some(i);
         if selected { scene.fill_rect(r, pal.sel, 6.0); }
@@ -162,7 +213,9 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
                 scene.arc(input.right() - 10.0, cy, 5.0, angle, 250.0, pal.fg3, 1.5);
                 field.w -= 14.0;
             }
-            scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-label", "tree-label", field, "", label));
+            if motion.open {
+                scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-label", "tree-label", motion.rect(field), "", label));
+            }
             right = input.x - 5.0;
         } else {
             for (value, accent) in row.label.as_deref().map(|s| (s, false)).into_iter()
@@ -248,7 +301,7 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
         }
         if summary {
             toggle(scene, pal, app.mode, Rect::new(control_x, control_y, 140.0, if stacked { 44.0 } else { 40.0 }),
-                "nav:summary", "Carry a summary", app.tree_nav.carry_summary, false, alpha);
+                "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
         }
         if other_files {
             text(scene, x + 12.0, if stacked { button.y - 21.0 } else { top + 38.0 },
@@ -262,6 +315,7 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
         hit_with_tooltip(scene, button, "nav:commit", "", if running { "Running" } else if saving { "Saving…" } else { &hint }, None);
     }
     scene.pop_clip();
+    (body, scroll, max_scroll)
 }
 
 #[allow(clippy::too_many_arguments)]

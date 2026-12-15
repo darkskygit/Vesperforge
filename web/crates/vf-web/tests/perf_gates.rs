@@ -23,7 +23,7 @@ fn load(app: &mut VfWebApp, session: &str, turns: i64) {
 }
 
 #[test]
-fn wide_turn_detail_opens_without_a_drawer_timer() {
+fn wide_turn_detail_places_layout_in_one_frame_and_fades_in() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     load(&mut app, "detail", 1);
     frame(&mut app, 1_000);
@@ -31,7 +31,11 @@ fn wide_turn_detail_opens_without_a_drawer_timer() {
     click(&mut app, &settled, "turn:details", true);
     let opened = frame(&mut app, 2_000);
     assert!(opened.scene.hit_regions.iter().any(|hit| hit.action == "detail:back"));
-    assert_eq!(opened.next_timer_ms, None);
+    let deck = hit_rect(&opened, "deck:bg");
+    assert_eq!(opened.next_timer_ms, Some(16));
+    let final_frame = advance(&mut app, 2_016, 2_600);
+    assert_eq!(hit_rect(&final_frame, "deck:bg"), deck);
+    assert_eq!(final_frame.next_timer_ms, None);
 }
 
 fn frame(app: &mut VfWebApp, at: u64) -> RenderedAppFrame {
@@ -143,7 +147,8 @@ fn pg3_overlay_and_typing_isolation() {
         "main",
     );
     assert!(handled);
-    assert!(frame(&mut app, 2_600).content_unchanged);
+    assert!(frame(&mut app, 2_500).content_unchanged);
+    advance(&mut app, 2_516, 2_690);
 
     let mut draft = String::new();
     for letter in "twenty letters typed".chars() {
@@ -184,4 +189,188 @@ fn pg3_overlay_and_typing_isolation() {
         tree.content_damage.is_some(),
         "clearing a slash command only changes the Deck"
     );
+}
+
+fn hit_rect(frame: &RenderedAppFrame, action: &str) -> vf_gpui::layout::Rect {
+    frame.scene.hit_regions.iter().find(|hit| hit.action == action)
+        .unwrap_or_else(|| panic!("missing {action}")).rect
+}
+
+fn advance(app: &mut VfWebApp, from: u64, until: u64) -> RenderedAppFrame {
+    for now in (from..until).step_by(16) {
+        frame(app, now);
+    }
+    frame(app, until)
+}
+
+fn palette_key(app: &mut VfWebApp, key: &str) {
+    assert!(app.route_key_down(key == "k", false, false, false, key.into(), "motion", "main").0);
+}
+
+#[test]
+fn pg4_presence_interrupt_c1_and_exit_frame0_inert_and_focus_release() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    load(&mut app, "motion", 1);
+    frame(&mut app, 1_000);
+    palette_key(&mut app, "k");
+    let alpha = |frame: &RenderedAppFrame| frame.glass_plates.last().unwrap().opacity;
+    let entered = frame(&mut app, 1_016);
+    assert!(alpha(&entered) > 0.0 && alpha(&entered) < 1.0);
+    assert_eq!(entered.ephemeral_opacity, Some(alpha(&entered)));
+    let before = frame(&mut app, 1_024);
+    let hit = hit_rect(&before, "palette:panel");
+    assert!(before.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk"));
+
+    palette_key(&mut app, "Escape");
+    let closing = frame(&mut app, 1_024);
+    assert_eq!(alpha(&closing), alpha(&before), "retarget preserves position");
+    assert_eq!(closing.ephemeral_opacity, None);
+    assert!(!closing.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk"));
+    assert!(closing.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-composer" && !anchor.inert));
+    assert!(!closing.scene.hit_regions.iter().any(|region| region.id.starts_with("palette:")));
+    let beneath = vf_gpui::input::hit_test(&closing.scene.hit_regions, hit.x + 1.0, hit.y + 1.0);
+    assert!(beneath.is_none_or(|hit| !hit.id.starts_with("palette:")));
+    assert!(alpha(&frame(&mut app, 1_025)) > alpha(&closing), "retarget preserves the incoming velocity");
+    let returning = frame(&mut app, 1_042);
+    palette_key(&mut app, "k");
+    assert_eq!(alpha(&frame(&mut app, 1_042)), alpha(&returning));
+    let open = advance(&mut app, 1_058, 1_500);
+    assert_eq!(open.next_timer_ms, None);
+    palette_key(&mut app, "Escape");
+    let closed = advance(&mut app, 1_500, 2_000);
+    assert!(closed.glass_plates.is_empty());
+    assert_eq!(closed.next_timer_ms, None);
+}
+
+fn run_state(app: &mut VfWebApp, seq: u64, phase: vf_harness_proto::events::RunPhase) {
+    use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+    app.ingest_server_event(ServerEventEnvelope {
+        seq,
+        event: ServerEvent::RunState {
+            session_uid: "motion".into(), branch_id: "main".into(),
+            run_id: if seq < 20 { 7 } else { 8 }, epoch: if seq < 20 { 1 } else { 2 },
+            phase, resume_turn_key: None,
+        },
+    });
+}
+
+fn last_reply_y(frame: &RenderedAppFrame) -> f32 {
+    frame.scene.commands.iter().filter_map(|cmd| {
+        match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, y, .. } if text == "The layout is ready." => Some(*y),
+            _ => None,
+        }
+    }).last().expect("last reply on the scene")
+}
+
+#[test]
+fn pg5_real_launchpad_and_pulse_transitions_settle_to_none() {
+    use vf_harness_proto::events::RunPhase;
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    load(&mut app, "motion", 0);
+    let launchpad = frame(&mut app, 1_000);
+    let top = hit_rect(&launchpad, "deck:bg").y;
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "Inspect the final layout.".into() });
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".into(), shift: false, key_code: 0, is_composing: false, modified: false, inner: false,
+    });
+    run_state(&mut app, 10, RunPhase::Running);
+    assert!((hit_rect(&frame(&mut app, 1_000), "deck:bg").y - top).abs() <= 0.5);
+    let middle = hit_rect(&frame(&mut app, 1_032), "deck:bg").y;
+    let bottom = hit_rect(&advance(&mut app, 1_048, 1_500), "deck:bg").y;
+    assert!(top < middle && middle < bottom, "{top} -> {middle} -> {bottom}");
+    run_state(&mut app, 11, RunPhase::Done);
+    assert_eq!(advance(&mut app, 1_500, 2_000).next_timer_ms, None);
+
+    load(&mut app, "motion", 40);
+    let idle = advance(&mut app, 2_000, 2_400);
+    let mut gap = hit_rect(&idle, "deck:bg").y - last_reply_y(&idle);
+    run_state(&mut app, 20, RunPhase::Running);
+    for now in (2_400..2_720).step_by(16) {
+        if now == 2_432 {
+            app.ingest_server_event(serde_json::from_value(json!({
+                "seq": 21,
+                "event": { "type": "node_committed", "session_uid": "motion", "branch_id": "main",
+                    "node": { "id": 81, "session_uid": "motion", "parent_id": 80, "kind": "assistant",
+                        "created_ms": 20_250, "body": "A live update added another paragraph.\n\nThe layout is ready." } }
+            })).expect("valid live arrival"));
+        }
+        let moving = frame(&mut app, now);
+        let actual_gap = hit_rect(&moving, "deck:bg").y - last_reply_y(&moving);
+        if matches!(now, 2_400 | 2_432) {
+            // Starting the run removes a receipt. The live node adds a paragraph.
+            // Repainting the same content at the same time must have no effect.
+            let same_time = frame(&mut app, now);
+            gap = hit_rect(&same_time, "deck:bg").y - last_reply_y(&same_time);
+        }
+        assert!((actual_gap - gap).abs() <= 0.5, "time={now}, gap={actual_gap}, expected={gap}");
+    }
+    app.dispatch_ui_event(UiEvent::Wheel { x: 650.0, y: 400.0, delta_x: 0.0, delta_y: -200.0, delta_mode: 0 });
+    let scrolled = frame(&mut app, 2_720);
+    assert_eq!(hit_rect(&scrolled, "deck:bg").h - hit_rect(&idle, "deck:bg").h, 28.0);
+    let reply = last_reply_y(&scrolled);
+    run_state(&mut app, 22, RunPhase::Done);
+    for now in (2_720..3_100).step_by(16) {
+        assert_eq!(last_reply_y(&frame(&mut app, now)), reply);
+    }
+    assert_eq!(frame(&mut app, 3_100).next_timer_ms, None);
+}
+
+#[test]
+fn pg6_scroll_router_line_mode_axis_lock_and_touch_drag() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    load(&mut app, "motion", 40);
+    let phone = |app: &mut VfWebApp, now| {
+        app.set_now_ms(now);
+        app.render_frame(390.0, 844.0, 2.0)
+    };
+    phone(&mut app, 1_000);
+    let idle = phone(&mut app, 1_016);
+    let tail = last_reply_y(&idle);
+    app.dispatch_ui_event(UiEvent::TouchStart { x: 180.0, y: 420.0, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 181.0, y: 418.0 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_016)), tail);
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 208.0, y: 400.0 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_016)), tail);
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 180.0, y: 410.0 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_016)), tail + 10.0);
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 180.0, y: 400.0 });
+    app.dispatch_ui_event(UiEvent::TouchEnd { x: 180.0, y: 400.0, cancelled: true });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_016)), tail);
+
+    app.dispatch_ui_event(UiEvent::Wheel { x: 180.0, y: 420.0, delta_x: 0.0, delta_y: -2.0, delta_mode: 1 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_016)), tail);
+    for now in (1_032..1_400).step_by(16) { phone(&mut app, now); }
+    let line_scroll = last_reply_y(&phone(&mut app, 1_400));
+    assert_eq!(line_scroll - tail, 40.0);
+    app.dispatch_ui_event(UiEvent::TouchStart { x: 175.0, y: 420.0, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 180.0, y: 428.0 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_416)), line_scroll);
+    app.dispatch_ui_event(UiEvent::TouchMove { x: 184.0, y: 450.0 });
+    assert_eq!(last_reply_y(&phone(&mut app, 1_432)) - line_scroll, 22.0);
+    app.dispatch_ui_event(UiEvent::TouchEnd { x: 184.0, y: 450.0, cancelled: true });
+
+    let lines = (1..=40).map(|line| json!({
+        "kind": "added", "new_line": line, "text": "long code line ".repeat(25),
+    })).collect::<Vec<_>>();
+    app.set_session_diff("motion", serde_json::from_value(json!({
+        "git": true, "has_baseline": true, "workspace_busy": false, "truncated": false,
+        "files": [{ "path": "src/check.rs", "status": "modified", "added": 40, "removed": 0,
+            "binary": false, "truncated": false, "can_revert": false,
+            "hunks": [{ "old_start": 0, "old_lines": 0, "new_start": 1, "new_lines": 40,
+                "can_revert": false, "lines": lines }] }],
+    })).expect("valid workspace diff"));
+    let visible = phone(&mut app, 1_448);
+    click(&mut app, &visible, "topbar:changes", true);
+    for now in (1_464..1_950).step_by(16) { phone(&mut app, now); }
+    let changes = phone(&mut app, 1_950);
+    let before = last_reply_y(&changes);
+    let code = hit_rect(&changes, "diff:scroll");
+    app.dispatch_ui_event(UiEvent::Wheel {
+        x: code.x + code.w / 2.0, y: code.y + 10.0,
+        delta_x: 100.0, delta_y: -10.0, delta_mode: 0,
+    });
+    assert_eq!(app.diff_scroll_x.get("src/check.rs"), Some(&100.0));
+    assert_eq!(app.diff_scroll_y, 0.0);
+    assert_eq!(last_reply_y(&phone(&mut app, 1_966)), before);
 }

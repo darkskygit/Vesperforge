@@ -780,6 +780,7 @@ impl VfWebApp {
             draft.text.clone(),
             &draft.attachments,
         );
+        self.launchpad_send_waiting = target.kind == SubmitKind::Prompt && self.is_empty_launchpad();
         self.composer
             .begin_pending_send(session_uid, branch_id, target, draft);
         Some(intent)

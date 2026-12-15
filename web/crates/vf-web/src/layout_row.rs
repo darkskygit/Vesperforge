@@ -55,58 +55,6 @@ pub const TURN_GAP_Y: f32 = 22.0;
 pub const BENTO_GAP_Y: f32 = 18.0;
 pub const CARD_GAP_Y: f32 = 10.0;
 
-/// Independent per-surface ease-out transition state (`160ms` popovers/palette, `240ms` drawer).
-#[derive(Clone, Copy, Debug)]
-pub struct SurfaceAnim {
-    pub opening: bool,
-    pub start_ms: Option<u64>,
-    pub dur_ms: u64,
-}
-
-impl SurfaceAnim {
-    pub const fn new(dur_ms: u64) -> Self {
-        Self {
-            opening: false,
-            start_ms: None,
-            dur_ms,
-        }
-    }
-
-    pub fn trigger(&mut self, opening: bool, now_ms: u64, reduced_motion: bool) {
-        self.opening = opening;
-        self.start_ms = if reduced_motion { None } else { Some(now_ms) };
-    }
-
-    pub fn is_active(&self, now_ms: u64, reduced_motion: bool) -> bool {
-        if reduced_motion {
-            return false;
-        }
-        self.start_ms
-            .is_some_and(|start| now_ms.saturating_sub(start) < self.dur_ms)
-    }
-
-    /// Returns eased visibility progress in `[0.0, 1.0]`: `0.0 -> 1.0` on open, `1.0 -> 0.0` on close.
-    pub fn progress(&self, is_open: bool, now_ms: u64, reduced_motion: bool) -> f32 {
-        let target = if is_open { 1.0 } else { 0.0 };
-        if reduced_motion {
-            return target;
-        }
-        let Some(start) = self.start_ms else {
-            return target;
-        };
-        let elapsed = now_ms.saturating_sub(start);
-        if elapsed >= self.dur_ms {
-            return target;
-        }
-        let t = (elapsed as f32 / self.dur_ms.max(1) as f32).clamp(0.0, 1.0);
-        if self.opening {
-            1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-        } else {
-            1.0 - t * t * (3.0 - 2.0 * t)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // HRow: two-ended horizontal flow container with automatic gaps & centering
 // ---------------------------------------------------------------------------

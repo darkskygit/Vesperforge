@@ -1274,6 +1274,8 @@ const InputAnchorPool = {
       if (isRename) ephemeralInput.maxLength = 200;
       else ephemeralInput.removeAttribute("maxlength");
       this.place(ephemeralInput, anchor);
+      const animated = purpose === "palette" || purpose.startsWith("tree-");
+      ephemeralInput.style.opacity = animated ? frame.ephemeral_opacity ?? 1 : 1;
       ephemeralInput.style.color = frame.composer_theme.foreground;
       ephemeralInput.style.fontFamily = isWorkspace
         ? (frame.composer_theme.font_mono || MONO_FONT)
@@ -1340,7 +1342,7 @@ async function dispatchAndExecute(uiEvent, requestFrame = true) {
   if (requestFrame && (uiEvent.type !== "pointer_move" || client.pointer_changed())) scheduleRender();
   if (["composer_input", "composer_key_down", "composer_attachment_removed",
        "composer_attachment_state", "composer_paste_files", "stage_drop_files",
-       "pointer_down", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
+       "pointer_down", "touch_end", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
   const generation = addressGeneration;
   for (const intent of intents) {
     await executeIntent(intent, generation);
@@ -3279,12 +3281,7 @@ const EPHEMERAL_KEYS = new Set(["Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp"
 const CLICK_SLOP_PX = 4;
 const CLICK_INTERVAL_MS = 500;
 let lastPress = { t: -Infinity, x: 0, y: 0, count: 0 };
-let treeTouch = null;
-
-function endTreeTouch() {
-  if (treeTouch) window.clearTimeout(treeTouch.timer);
-  treeTouch = null;
-}
+let touchPointer = null;
 
 // Click count of a press: 2 selects a word, 3 a line. Counted here because pointer events do
 // not carry it in every engine.
@@ -3366,13 +3363,13 @@ function wireDomListeners() {
   });
 
   canvas.addEventListener("pointermove", (ev) => {
-    if (treeTouch?.id === ev.pointerId && Math.abs(ev.clientY - treeTouch.y) > CLICK_SLOP_PX) {
-      window.clearTimeout(treeTouch.timer);
-      const deltaY = treeTouch.y - ev.clientY;
-      treeTouch.y = ev.clientY;
-      dispatchAndExecute({ type: "wheel", x: ev.clientX, y: ev.clientY, delta_y: deltaY });
+    if (ev.pointerType === "touch") {
+      if (touchPointer === ev.pointerId) {
+        dispatchAndExecute({ type: "touch_move", ...pointerFields(ev) });
+      }
+    } else {
+      dispatchAndExecute({ type: "pointer_move", ...pointerFields(ev) });
     }
-    if (ev.pointerType !== "touch") dispatchAndExecute({ type: "pointer_move", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointerdown", (ev) => {
     // Capture keeps a text selection drag on the canvas when the pointer crosses an input,
@@ -3385,30 +3382,32 @@ function wireDomListeners() {
         ev.preventDefault();
       }
     }
-    if (ev.button === 0 && ev.pointerType === "touch" && InputAnchorPool.ephemeralPurpose === "tree-search") {
-      endTreeTouch();
-      const fields = pointerFields(ev);
-      treeTouch = { id: ev.pointerId, y: ev.clientY, timer: window.setTimeout(() => {
-        if (InputAnchorPool.ephemeralPurpose === "tree-search") {
-          dispatchAndExecute({ type: "pointer_down", ...fields, button: 2, touch: true });
-        }
-      }, 500) };
+    if (ev.pointerType === "touch" && ev.button === 0) {
+      if (touchPointer !== null) return;
+      touchPointer = ev.pointerId;
+      dispatchAndExecute({ type: "touch_start", ...pointerFields(ev), clicks: clickCount(ev) });
+      return;
     }
     dispatchAndExecute({
       type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev),
       touch: ev.pointerType === "touch",
     });
   });
-  window.addEventListener("pointerup", (ev) => {
-    endTreeTouch();
-    dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
-  });
-  canvas.addEventListener("pointercancel", (ev) => {
-    endTreeTouch();
-    dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
+  function endPointer(ev, cancelled) {
+    if (ev.pointerType === "touch") {
+      if (touchPointer !== ev.pointerId) return;
+      touchPointer = null;
+      dispatchAndExecute({ type: "touch_end", ...pointerFields(ev), cancelled });
+    } else {
+      dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
+    }
+  }
+  window.addEventListener("pointerup", (ev) => endPointer(ev, false));
+  canvas.addEventListener("pointercancel", (ev) => endPointer(ev, true));
+  canvas.addEventListener("lostpointercapture", (ev) => {
+    if (touchPointer === ev.pointerId) endPointer(ev, true);
   });
   canvas.addEventListener("pointerleave", () => {
-    endTreeTouch();
     dispatchAndExecute({ type: "pointer_leave" });
   });
   document.documentElement.addEventListener("pointerleave", () => {
@@ -3818,12 +3817,6 @@ async function boot() {
         scheduleRender();
       };
       window.__vfHasDemoImage = (hash) => localPreviews.has(hash);
-      window.__vfDemoTrigger = (action) => {
-        client.set_now_ms(Math.floor(performance.now()));
-        client.trigger_demo_action(action);
-        cancelFrame();
-        renderFrame();
-      };
       window.__vfRenderNow = () => {
         cancelFrame();
         renderFrame();

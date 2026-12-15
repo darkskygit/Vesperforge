@@ -13,6 +13,7 @@ impl VfWebApp {
     }
 
     pub(super) fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
+        self.note_motion_event();
         let session_uid = self
             .state
             .session
@@ -91,6 +92,10 @@ impl VfWebApp {
             self.state.toast_action = None;
             return true;
         }
+        if action == "rail:scrim" {
+            self.panels.drawer_left_open = false;
+            return true;
+        }
         if action == "topbar:sidebar" {
             let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
             if narrow {
@@ -101,7 +106,6 @@ impl VfWebApp {
                     if self.demo.active {
                         self.demo.right_stage = crate::inspector::RightStageMode::Closed;
                     }
-                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                 }
             } else {
                 let current = self.rail_open_override.unwrap_or_else(|| {
@@ -120,7 +124,6 @@ impl VfWebApp {
             self.command_palette_open = !self.command_palette_open;
             self.command_palette_selected = 0;
             self.palette_query.clear();
-            self.palette_anim.trigger(self.command_palette_open, self.now_ms, self.reduced_motion);
             if self.command_palette_open && !self.state.skills_loaded && !session_uid.is_empty() {
                 intents.push(ClientIntent::FetchWorkspaceSkills { session_uid });
             }
@@ -128,7 +131,6 @@ impl VfWebApp {
         }
         if action == "topbar:changes" {
             if !payload.is_empty() {
-                let was_open = self.right_stage.is_drawer();
                 self.right_stage = crate::inspector::RightStageMode::Changes;
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                     self.panels.drawer_left_open = false;
@@ -138,9 +140,6 @@ impl VfWebApp {
                 #[cfg(feature = "visual-fixture")]
                 if self.demo.active {
                     self.demo.right_stage = crate::inspector::RightStageMode::Changes;
-                }
-                if !was_open {
-                    self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
                 }
                 // Scroll drawer to the selected file card
                 let (_, files) = crate::bridge::build_changes(&self.state);
@@ -168,7 +167,6 @@ impl VfWebApp {
                 crate::inspector::RightStageMode::Changes
             };
             let opening = matches!(next, crate::inspector::RightStageMode::Changes);
-            let was_open = self.right_stage.is_drawer();
             self.right_stage = next.clone();
             if opening && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
@@ -178,9 +176,6 @@ impl VfWebApp {
                 self.demo.right_stage = next;
             }
             // Switching tabs inside an open drawer does not slide it again.
-            if opening != was_open {
-                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
-            }
             return true;
         }
         if action == "palette:close" {
@@ -190,13 +185,11 @@ impl VfWebApp {
                 self.demo.palette_open = false;
             }
             self.palette_query.clear();
-            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
             return true;
         }
         if action == "palette:slash" {
             self.command_palette_open = false;
             self.palette_query.clear();
-            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
             self.run_palette_command(payload, &session_uid, &branch_id, intents);
             return true;
         }
@@ -208,7 +201,6 @@ impl VfWebApp {
             if self.demo.active {
                 self.demo.right_stage = crate::inspector::RightStageMode::Closed;
             }
-            self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
             return true;
         }
         if action == "inspector:maximize" {
@@ -219,7 +211,6 @@ impl VfWebApp {
             let Some(next) = crate::inspector::RightStageMode::from_tab(payload) else {
                 return true;
             };
-            let opening = !self.right_stage.is_drawer();
             self.right_stage = next.clone();
             self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
@@ -229,13 +220,9 @@ impl VfWebApp {
             if self.demo.active {
                 self.demo.right_stage = next;
             }
-            if opening {
-                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
-            }
             return true;
         }
         if action == "team:peek" {
-            let opening = !self.right_stage.is_drawer();
             if !self.team.as_ref().is_some_and(|team| team.snapshot.members.iter().any(|member| member.session == payload)) {
                 return true;
             }
@@ -246,9 +233,6 @@ impl VfWebApp {
             self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
-            }
-            if opening {
-                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
@@ -302,7 +286,6 @@ impl VfWebApp {
             self.insert_mention(payload, None, false, intents);
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
                 self.right_stage = crate::inspector::RightStageMode::Closed;
-                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                 self.composer.focused = true;
                 intents.push(ClientIntent::FocusComposer);
             }
@@ -315,7 +298,6 @@ impl VfWebApp {
                 self.insert_mention(path, Some(line_no), self.last_shift_down, intents);
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
-                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                     self.composer.focused = true;
                     intents.push(ClientIntent::FocusComposer);
                 }
@@ -347,13 +329,9 @@ impl VfWebApp {
             return true;
         }
         if action == "launchpad:review_modified" {
-            let opening = !self.right_stage.is_drawer();
             self.right_stage = crate::inspector::RightStageMode::Changes;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
-            }
-            if opening {
-                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             return true;
         }
@@ -502,7 +480,6 @@ impl VfWebApp {
                 self.composer.focused = true;
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
-                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                 }
                 intents.push(ClientIntent::FocusComposer);
             }
@@ -943,7 +920,6 @@ impl VfWebApp {
             "palette:message" => {
                 self.command_palette_open = false;
                 self.palette_query.clear();
-                self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                 self.open_message_hit(payload, intents);
             }
             "btw:copy" | "btw:keep" | "btw:close" | "btw:retry" => {
@@ -1686,7 +1662,7 @@ impl VfWebApp {
             }
             "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
             | "launchpad:evict_blocked" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg"
-            | "launchpad:engine_unreachable" | "tray:attachments" | "viewer:closing"
+            | "launchpad:engine_unreachable" | "tray:attachments" | "viewer:closing" | "diff:scroll"
             | "turn:attachment" => {}
             "viewer:open" | "viewer:open_draft" => {
                 self.open_viewer(action, payload);
@@ -1849,7 +1825,6 @@ impl VfWebApp {
                 self.command_palette_open = true;
                 self.command_palette_selected = 0;
                 self.palette_query.clear();
-                self.palette_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             "topbar:details" => {
                 // The inspector opens on the default tab for this stage.
@@ -1863,7 +1838,6 @@ impl VfWebApp {
                 } else {
                     crate::inspector::RightStageMode::Closed
                 };
-                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
             }
             "launchpad:warm_model" => {
                 if let Some(intent) = self.state.select_model(payload.to_owned(), None) {
@@ -2096,7 +2070,6 @@ impl VfWebApp {
                     );
                     if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
                         self.right_stage = crate::inspector::RightStageMode::Closed;
-                        self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                     }
                 }
             }

@@ -1238,7 +1238,7 @@ fn craft_ratchet_component_boundaries() {
 fn craft_ban_demo_only_motion() {
     assert_craft_ceiling(
         "demo-only motion calls",
-        BTreeMap::from([("app.rs", 3)]),
+        BTreeMap::new(),
         |_, c| c.demo_motion,
     );
 }

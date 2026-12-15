@@ -3213,8 +3213,8 @@ fn tooltip_dispatch_ui_event_lifecycle() {
 
     let mut overlay_scene = vf_gpui::scene::SceneBuilder::new(1280.0, 800.0, 1.0);
     let pal = crate::tokens::Palette2026::for_mode(app.mode);
-    let Some((target, alpha)) = app.tooltip.active_render(1_620, false) else {
-        panic!("expected tooltip at 620 ms");
+    let Some((target, alpha)) = app.tooltip.active_render(1_700, false) else {
+        panic!("expected tooltip at 700 ms");
     };
     crate::tooltip::render_tooltip(
         &mut overlay_scene,
@@ -3228,7 +3228,7 @@ fn tooltip_dispatch_ui_event_lifecycle() {
     assert!(rendered.commands.is_empty());
     assert!(!rendered.overlay.is_empty());
 
-    app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_620 });
+    app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_700 });
     assert_eq!(app.compute_next_timer_ms(), None);
 
     app.dispatch_ui_event(UiEvent::PointerDown {
@@ -3239,7 +3239,7 @@ fn tooltip_dispatch_ui_event_lifecycle() {
         button: 0,
         touch: false,
     });
-    assert!(app.tooltip.active_render(1_620, false).is_none());
+    assert!(app.tooltip.active_render(1_700, false).is_none());
 
     // Jittering PointerMove on the same hit id after dismiss must not re-arm the tooltip.
     app.dispatch_ui_event(UiEvent::PointerMove { x: 112.5, y: 212.5 });
@@ -4208,10 +4208,14 @@ fn narrow_right_drawer_overlay_wins_hits_and_exits_inert() {
         "exiting drawer must render with_hits_inert"
     );
 
-    // After M_DRAWER (240 ms) finishes, animation settles with zero continuous repaint.
-    app.now_ms = 1_700;
+    // Frame the spring through its settle thresholds.
+    for now in (1_332..1_800).step_by(16) {
+        app.now_ms = now;
+        app.render_frame(390.0, 844.0, 1.0);
+    }
+    app.now_ms = 1_800;
     let settled = app.render_frame(390.0, 844.0, 1.0);
-    assert!(!app.drawer_anim.is_active(app.now_ms, app.reduced_motion));
+    assert!(!app.presence.next_frame_needed());
     assert_eq!(settled.next_timer_ms, None, "settled drawer requests no further frame");
 }
 
@@ -4563,6 +4567,9 @@ fn wheel_routing_covers_narrow_drawer_scrim_and_maximized_right_stage() {
     app.transcript_scroll.follow_tail = false;
     app.transcript_scroll.scroll_y = 200.0;
     app.right_stage_metrics.max_scroll_y = 600.0;
+    app.register_scroll("timeline", Rect::new(0.0, 44.0, 390.0, 800.0),
+        ScrollAxes::Vertical, 200.0, 1600.0, false);
+    app.register_right_scroll(Rect::new(44.0, 0.0, 346.0, 844.0), true);
 
     // 1. Narrow Changes drawer: wheel inside drawer scrolls diff_scroll_y; wheel on scrim swallows without moving stream.
     app.right_stage = crate::inspector::RightStageMode::Changes;
@@ -4588,6 +4595,9 @@ fn wheel_routing_covers_narrow_drawer_scrim_and_maximized_right_stage() {
 
     // 2. Narrow Details drawer: wheel inside drawer does not leak to underlying stream.
     app.right_stage = crate::inspector::RightStageMode::Details;
+    app.scroll_router_regions.pop();
+    app.right_stage_metrics.max_scroll_y = 0.0;
+    app.register_right_scroll(Rect::new(44.0, 0.0, 346.0, 844.0), true);
     let _ = app.dispatch_ui_event(UiEvent::Wheel {
         x: 200.0,
         y: 300.0,
@@ -4603,6 +4613,9 @@ fn wheel_routing_covers_narrow_drawer_scrim_and_maximized_right_stage() {
     app.right_stage = crate::inspector::RightStageMode::Changes;
     app.inspector_maximized = true;
     app.diff_scroll_y = 0.0;
+    app.scroll_router_regions.pop();
+    app.right_stage_metrics.max_scroll_y = 600.0;
+    app.register_right_scroll(Rect::new(552.0, 40.0, 888.0, 860.0), false);
     let _ = app.dispatch_ui_event(UiEvent::Wheel {
         x: 700.0,
         y: 300.0,
@@ -6136,6 +6149,7 @@ fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
 #[test]
 fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
     let mut app = phase_two_app();
+    app.set_reduced_motion(true);
     app.dialogs.enqueue_trust(
         crate::state::TrustRequest {
             plugin_id: "lint-bot".to_owned(),

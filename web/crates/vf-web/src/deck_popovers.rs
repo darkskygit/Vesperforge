@@ -94,7 +94,8 @@ pub(crate) fn render_model_menu(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     menu: &ModelMenu,
-) {
+    scroll: f32,
+) -> (Rect, f32) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::mono_meta();
@@ -128,11 +129,14 @@ pub(crate) fn render_model_menu(
     // The menu stays inside the window, so on a phone it shifts left of its chip.
     let w = w.min(scene.viewport_width() - 16.0);
     let x = anchor.x.min(scene.viewport_width() - 8.0 - w).max(8.0);
-    let r = Rect::new(x, anchor.y - h - 6.0, w, h);
+    let visible_h = h.min((anchor.y - 14.0).max(MODEL_ROW_H));
+    let r = Rect::new(x, anchor.y - visible_h - 6.0, w, visible_h);
+    let max_scroll = h - visible_h;
     crate::menu::draw_menu_surface(scene, pal, r);
     block_hits(scene, r, "composer:menu_bg");
 
-    let mut y = r.y + 4.0;
+    if max_scroll > 0.0 { scene.push_clip(r); }
+    let mut y = r.y + 4.0 - scroll.clamp(0.0, max_scroll);
     for row in &menu.rows {
         let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
         let cy = rr.y + MODEL_ROW_H * 0.5;
@@ -230,6 +234,8 @@ pub(crate) fn render_model_menu(
         }
         scene.text(bar.right() + 8.0, cy - mono_tm.line_height * 0.5, &text, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
     }
+    if max_scroll > 0.0 { scene.pop_clip(); }
+    (r, max_scroll)
 }
 
 

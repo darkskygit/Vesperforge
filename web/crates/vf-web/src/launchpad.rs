@@ -5,7 +5,7 @@ use vf_gpui::text::TextMeasurer;
 
 use crate::menu::{MENU_PAD, draw_menu_surface, menu_row_hover};
 use crate::tokens::{
-    LAUNCHPAD_TRANSITION_MS, Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
+    Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
     single_axis_bounds, truncate_end,
 };
 use crate::ui::{block_hits, hit, hit_with_tooltip, inert_with_tooltip};
@@ -38,43 +38,6 @@ pub enum StarterAction {
     ResumeSession { uid: String, title: String },
     StartTeam,
     SlashCommand { cmd: String },
-}
-
-/// Tracks the 240 ms ease-out cubic dock drop animation when sending the first message from Launchpad.
-#[derive(Clone, Debug, Default)]
-pub struct LaunchpadTransition {
-    pub started_ms: Option<u64>,
-    pub from_y: f32,
-}
-
-impl LaunchpadTransition {
-    pub fn start(&mut self, from_y: f32, now_ms: u64) {
-        self.started_ms = Some(now_ms);
-        self.from_y = from_y;
-    }
-
-    pub fn offset_y(&mut self, to_y: f32, now_ms: u64, reduced_motion: bool) -> f32 {
-        let Some(start) = self.started_ms else {
-            return 0.0;
-        };
-        if reduced_motion {
-            self.started_ms = None;
-            return 0.0;
-        }
-        let elapsed = now_ms.saturating_sub(start);
-        if elapsed >= LAUNCHPAD_TRANSITION_MS {
-            self.started_ms = None;
-            return 0.0;
-        }
-        let t = (elapsed as f32 / LAUNCHPAD_TRANSITION_MS as f32).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-        (self.from_y - to_y) * (1.0 - ease)
-    }
-
-    pub fn is_animating(&self, now_ms: u64) -> bool {
-        self.started_ms
-            .is_some_and(|start| now_ms.saturating_sub(start) < LAUNCHPAD_TRANSITION_MS)
-    }
 }
 
 /// One candidate row shown in the inline Launchpad workspace switcher dropdown.

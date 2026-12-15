@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 
 use vf_gpui::input::ControlMotion;
 use vf_gpui::layout::Rect;
+use vf_gpui::motion::{PresenceEntry, SpringSpec};
+use vf_gpui::scroll::ScrollAxes;
 use vf_gpui::selection::TextSpanBox;
 use vf_gpui::scene::{DrawCommand, FontWeight, HostGeometry, SceneBuilder, SceneFrame};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::{Color, ThemeMode};
 use vf_harness_proto::events::RunPhase;
 
-use crate::app::{ComposerDomTheme, RenderedAppFrame, VfWebApp};
+use crate::app::{ComposerDomTheme, PresenceKey, PresenceSnapshot, RenderedAppFrame, VfWebApp};
 use crate::bridge::{
     build_changes, build_launchpad_models, build_launchpad_starters,
     build_member_peek, build_pulse_state, build_stream_turns,
@@ -114,7 +116,71 @@ fn deck_damage(previous: &[DrawCommand], current: &[DrawCommand], deck: Rect, vi
     Some(Rect::new(0.0, top.floor(), viewport_w, bottom.ceil() - top.floor()))
 }
 
-/// Renders the 2026 Single-Axis Local-Engine Workbench frame.
+/// Uses the same transform for canvas, hit geometry and DOM plates.
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceMotion {
+    pub open: bool,
+    pub alpha: f32,
+    scale: f32,
+    origin: (f32, f32),
+    offset: (f32, f32),
+}
+
+impl SurfaceMotion {
+    pub(crate) fn new(
+        entry: &PresenceEntry<'_, PresenceSnapshot>,
+        origin: (f32, f32),
+        slide: f32,
+        scale: bool,
+    ) -> Self {
+        Self {
+            open: !entry.exiting && entry.logically_open,
+            alpha: entry.progress,
+            scale: if scale { entry.scale(0.98) } else { 1.0 },
+            origin,
+            offset: (0.0, entry.slide_px(slide.abs()) * slide.signum()),
+        }
+    }
+
+    pub(crate) fn rect(self, r: Rect) -> Rect {
+        if self.scale == 1.0 && self.offset == (0.0, 0.0) { return r; }
+        Rect::new(
+            self.origin.0 + (r.x - self.origin.0) * self.scale + self.offset.0,
+            self.origin.1 + (r.y - self.origin.1) * self.scale + self.offset.1,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
+    }
+
+    pub(crate) fn paint<R>(self, scene: &mut SceneBuilder, draw: impl FnOnce(&mut SceneBuilder) -> R) -> R {
+        let transform = self.alpha < 1.0 || self.offset != (0.0, 0.0);
+        if transform { scene.push_layer(self.alpha, self.scale, self.origin, self.offset); }
+        let first_hit = scene.hit_count();
+        let result = if self.open { draw(scene) } else { scene.with_hits_inert(draw) };
+        if transform {
+            scene.pop_layer();
+            let scene_width = scene.viewport_width();
+            scene.retain_hits_from(first_hit, |hit| {
+                if !hit.id.ends_with(":scrim") && hit.rect.w < scene_width {
+                    hit.rect = self.rect(hit.rect);
+                }
+                true
+            });
+        }
+        result
+    }
+
+    pub(crate) fn plates(self, plates: &mut crate::ui::plates::Plates, first: usize, dpr: f32) {
+        if self.alpha < 1.0 {
+            for plate in &mut plates.glass[first..] {
+                plate.rect = self.rect(plate.rect).snap(dpr);
+                plate.opacity *= self.alpha;
+            }
+        }
+    }
+}
+
+/// Renders the 2026 single-axis workbench frame.
 pub fn render_workbench_frame(
     app: &mut VfWebApp,
     viewport_w: f32,
@@ -123,7 +189,13 @@ pub fn render_workbench_frame(
 ) -> RenderedAppFrame {
     let vw = viewport_w.max(320.0);
     let vh = viewport_h.max(240.0);
+    if app.last_viewport != (vw, vh, dpr) {
+        app.snap_motion();
+    }
     app.last_viewport = (vw, vh, dpr);
+    app.launchpad_deck_y.advance(app.now_ms as f64);
+    app.advance_scroll();
+    app.scroll_router_regions.clear();
     app.state.boundary.begin_pass();
     app.needs_rerender = false;
     app.tick_timers();
@@ -176,16 +248,6 @@ pub fn render_workbench_frame(
     let member_session = app.state.is_read_only_member();
     let right_drawer_open = active_right.is_drawer();
     let right_open = !narrow && right_drawer_open;
-    let right_w = if right_open {
-        if app.inspector_maximized {
-            (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
-        } else {
-            app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
-        }
-    } else {
-        0.0
-    };
-
     let security_dialog_open = app.has_blocking_dialog();
     let palette_open = {
         #[cfg(feature = "visual-fixture")]
@@ -212,7 +274,7 @@ pub fn render_workbench_frame(
     let force_full_frame = std::mem::take(&mut app.force_full_frame);
     let mut plates = crate::ui::plates::Plates::default();
     app.interaction.tick(app.now_ms);
-    let motion = app.interaction.snapshot();
+    let motion = app.control_motion();
     #[cfg(feature = "visual-fixture")]
     let motion = {
         let mut motion = motion;
@@ -278,21 +340,15 @@ pub fn render_workbench_frame(
     };
 
     let demo_selected_uid = if has_team { current_uid } else { demo_selected_uid };
-    // Anchor 1: Left Run Rail (`232px`)
-    if left_w > 0.0 {
-        render_run_rail(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut app.sessions,
-            &app.state,
-            Rect::new(0.0, 0.0, left_w, vh),
-            is_empty,
-            demo_selected_uid,
-            app.now_ms,
-            false,
-            keys,
-        );
+    let drawer_spec = if narrow { SpringSpec::PANEL_UNIT } else { SpringSpec::OVERLAY };
+    let left_open = if narrow { app.panels.drawer_left_open } else { rail_open };
+    app.sync_presence(PresenceKey::LeftDrawer, left_open.then_some(PresenceSnapshot::Unit), !narrow && !left_open, drawer_spec);
+    if !narrow && let Some(entry) = app.presence.get(&PresenceKey::LeftDrawer) {
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 0.0, false);
+        if motion.open {
+            paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(0.0, 0.0, RAIL_WIDTH, vh),
+                is_empty, demo_selected_uid, keys, false, motion, 1.0);
+        }
     }
 
     let (session_title, branch_name, branch_count, changes_summary, changed_files) = if let Some(team) = &app.team {
@@ -479,66 +535,65 @@ pub fn render_workbench_frame(
         }
     };
 
-    // On-demand Right Stage (below Topbar on wide viewports; slides smoothly on open & close)
-    let drawer_target_w = if app.inspector_maximized {
+    let drawer_w = if narrow {
+        (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0)
+    } else if app.inspector_maximized {
         (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
     } else {
         app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
-    let drawer_t = if !narrow && (right_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
-        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details | RightStageMode::Team) {
-            app.drawer_anim.start_ms = None;
-            1.0
+    let right_snapshot = right_drawer_open.then(|| PresenceSnapshot::Right(active_right.clone()));
+    app.sync_presence(PresenceKey::RightDrawer, right_snapshot, (!narrow || security_dialog_open) && !right_drawer_open, drawer_spec);
+    let stage = Rect::new(
+        left_w,
+        topbar_rect.bottom(),
+        (vw - left_w - if right_open { drawer_w } else { 0.0 }).max(240.0),
+        (vh - topbar_rect.bottom()).max(160.0),
+    );
+    app.right_stage_metrics = Default::default();
+    let right = app.presence.get(&PresenceKey::RightDrawer).and_then(|entry| {
+        let PresenceSnapshot::Right(mode) = entry.snapshot else { return None };
+        Some((mode.clone(), entry.progress, SurfaceMotion::new(&entry, (vw, 0.0), 0.0, false)))
+    });
+    let paint_right = |app: &mut VfWebApp, scene: &mut SceneBuilder, plates: &mut crate::ui::plates::Plates| {
+        let Some((render_mode, progress, mut motion)) = right.clone() else { return };
+        let prev = scene.layer();
+        let rect = if narrow {
+            scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+            plates.cover(scene, pal.scrim.faded(progress));
+            if motion.open {
+                scene.push_hit(vf_gpui::input::HitRegion {
+                    id: "inspector:scrim".into(),
+                    rect: Rect::new(0.0, 0.0, vw, vh),
+                    cursor: vf_gpui::input::CursorKind::Default,
+                    action: "inspector:scrim".into(),
+                    payload: String::new(),
+                });
+            }
+            let rect = Rect::new(vw - drawer_w * progress, 0.0, drawer_w, vh);
+            plates.track_drawer(rect, Rect::new(0.0, 0.0, vw, vh));
+            motion.alpha = 1.0;
+            rect
         } else {
-            app.drawer_anim.progress(right_open, app.now_ms, app.reduced_motion)
-        }
-    } else {
-        0.0
-    };
-    let _ = right_w;
-    if !narrow && (right_open || drawer_t > 0.001) {
-        let peek_data = match &active_right {
-            RightStageMode::MemberPeek { session_uid } => app.team.as_ref().and_then(|team| build_member_peek(team, session_uid)),
-            _ => None,
-        };
-        if right_open {
-            app.last_drawer_mode = active_right.clone();
-        }
-        let render_mode = if right_open {
-            active_right.clone()
-        } else {
-            app.last_drawer_mode.clone()
-        };
-        let details = if matches!(render_mode, RightStageMode::Details) {
-            crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
-        } else {
-            Vec::new()
+            Rect::new(vw - drawer_w, topbar_rect.bottom(), drawer_w, vh - topbar_rect.bottom())
         };
         let peeked = match &render_mode {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
         };
+        let peek_data = peeked.and_then(|uid| app.team.as_ref().and_then(|team| build_member_peek(team, uid)));
         let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
-        let slide_dx = (1.0 - drawer_t) * drawer_target_w;
+        let details = if matches!(render_mode, RightStageMode::Details) {
+            crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
+        } else { Vec::new() };
         let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
             (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
         });
-        let focused_line = app
-            .focused_diff_line
-            .as_ref()
-            .map(|(p, idx)| (p.as_str(), *idx));
-        let worktree_active = app
-            .state
-            .worktree_info
-            .as_ref()
+        let worktree_active = app.state.worktree_info.as_ref()
             .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
         let review_overlay = crate::review_card::build_overlay(
-            app.state.review.as_ref(),
-            app.state.workspace_diff.as_ref().map(|d| &d.file_hashes),
-            &changed_files,
-            &app.review_ui,
-            app.now_ms,
-            app.reduced_motion,
+            app.state.review.as_ref(), app.state.workspace_diff.as_ref().map(|d| &d.file_hashes),
+            &changed_files, &app.review_ui, app.now_ms, app.reduced_motion,
         );
         let diff_state = crate::inspector::InspectorDiffViewState {
             expanded_diffs: Some(&app.expanded_diffs),
@@ -546,60 +601,39 @@ pub fn render_workbench_frame(
             full_diffs: Some(&app.full_diffs),
             diff_scroll_x: Some(&app.diff_scroll_x),
             hovered_hit_id: app.hovered_hit_id.as_deref(),
-            focused_line,
+            focused_line: app.focused_diff_line.as_ref().map(|(p, idx)| (p.as_str(), *idx)),
             flash_line,
             worktree_active: worktree_active && !has_team,
             has_team,
-            turn_app: app.turn_detail_target().map(|_| &*app),
+            turn_app: matches!(render_mode, RightStageMode::TurnDetail { .. }).then_some(&*app),
             team_state: app.team.as_ref(),
             wall_ms: app.job_wall_ms() as i64,
             clock_offset_ms: app.state.clock_offset_ms,
             scroll_y: app.diff_scroll_y,
-            narrow: false,
+            narrow,
             workspace_busy: diff_workspace_busy,
             hunk_revertable: Some(&hunk_revertable_map),
-            pending_revert: diff_pending_revert
-                .as_ref()
-                .map(|(p, h, s)| (p.as_str(), *h, *s)),
-            file_action_menu: None,
+            pending_revert: diff_pending_revert.as_ref().map(|(p, h, s)| (p.as_str(), *h, *s)),
+            file_action_menu: if narrow { app.file_action_menu.as_deref() } else { None },
             review: (!has_team).then_some(&review_overlay),
             review_key: (!has_team).then_some(review_key),
             review_can_cancel,
             reduced_motion: app.reduced_motion,
         };
-        let right_metrics = render_right_stage(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &render_mode,
-            Rect::new(vw - drawer_target_w + slide_dx, topbar_rect.bottom(), drawer_target_w, vh - topbar_rect.bottom()),
-            &changed_files,
-            peek_data.as_ref(),
-            &members,
-            &details,
-            app.now_ms,
-            app.inspector_maximized,
-            &diff_state,
-        );
-        app.right_stage_metrics = right_metrics;
-        app.settle_turn_detail_draw(&mut scene, &pal);
-        app.settle_review_scroll();
-    } else if !narrow {
-        app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
-    }
-
-    // Main Stage area (animates width smoothly in lockstep with Changes drawer on open & close!)
-    let eff_right_w = if !narrow && drawer_t > 0.001 {
-        drawer_target_w * drawer_t
-    } else {
-        0.0
+        let metrics = motion.paint(scene, |scene| render_right_stage(
+            scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
+            app.now_ms, !narrow && app.inspector_maximized, &diff_state,
+        ));
+        if motion.open {
+            app.right_stage_metrics = metrics;
+            app.settle_turn_detail_draw(scene, &pal);
+            app.settle_review_scroll();
+            app.register_right_scroll(rect, narrow);
+        }
+        scene.set_layer(prev);
     };
-    let stage = Rect::new(
-        left_w,
-        topbar_rect.bottom(),
-        (vw - left_w - eff_right_w).max(240.0),
-        (vh - topbar_rect.bottom()).max(160.0),
-    );
+    if !narrow && right_open { paint_right(app, &mut scene, &mut plates); }
 
     let session_uid_owned = app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
     let session_uid = session_uid_owned.as_str();
@@ -732,7 +766,6 @@ pub fn render_workbench_frame(
             || drawn.overlays.menu.is_some()
             || app.workspace_editor.is_some()
             || app.fold.deferred_split_menu.is_some();
-        crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays, &mut plates);
         if let (Some(field), Some(editor)) =
             (launchpad_drawn.workspace_field_rect, ws_editor_view.as_ref())
         {
@@ -745,7 +778,8 @@ pub fn render_workbench_frame(
                 narrow,
             );
         }
-        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
+        crate::deck::render_deck_overlays(app, &mut scene, &pal, &vm, drawn.overlays, &mut plates);
+        render_split_menu(app, &mut scene, &pal, keys);
     } else {
         // Active / Team / Completed Single-Axis Work Stream
         let pulse = {
@@ -764,7 +798,16 @@ pub fn render_workbench_frame(
         if pulse_open {
             app.last_active_pulse = Some(pulse.clone());
         }
-        let pulse_t = app.pulse_anim.progress(pulse_open, app.now_ms, app.reduced_motion);
+        if app.pulse_target_open != pulse_open {
+            app.pulse_target_open = pulse_open;
+            app.pulse_progress.retarget(
+                f64::from(u8::from(pulse_open)),
+                if pulse_open { SpringSpec::OVERLAY } else { SpringSpec::OVERLAY_EXIT },
+                app.now_ms as f64, app.motion_cause, app.reduced_motion,
+            );
+        }
+        app.pulse_progress.advance(app.now_ms as f64);
+        let pulse_t = app.pulse_progress.position().clamp(0.0, 1.0) as f32;
         let draw_pulse = if pulse_open {
             pulse
         } else if pulse_t > 0.001 {
@@ -792,10 +835,6 @@ pub fn render_workbench_frame(
             app.deck_tray
                 .sync(queue_target_h, attachments_target_h, app.now_ms);
         let tray_h = queue_h + attachments_h;
-        let dy = app
-            .launchpad_transition
-            .offset_y(deck_rect.y, app.now_ms, app.reduced_motion);
-        deck_rect.y += dy;
         // A draft that wraps grows the text area upward, up to 40 percent of the stage.
         let input_extra_h = {
             let prompt_tm = TypeRole::Prompt.metrics();
@@ -812,6 +851,17 @@ pub fn render_workbench_frame(
             ((lines - 1) as f32 * prompt_tm.line_height).min(max_extra)
         };
         deck_rect = crate::deck_tray::DeckTrayState::apply_to_deck_rect(deck_rect, tray_h + input_extra_h);
+
+        if std::mem::take(&mut app.launchpad_send_waiting)
+            && let Some(previous) = app.last_deck_rect
+        {
+            app.launchpad_deck_y = vf_gpui::motion::SpringValue::new(
+                f64::from(previous.y - deck_rect.y), SpringSpec::PANEL_PX, app.now_ms as f64,
+            );
+            app.launchpad_deck_y.retarget(0.0, SpringSpec::PANEL_PX, app.now_ms as f64,
+                app.motion_cause, app.reduced_motion);
+        }
+        deck_rect.y += app.launchpad_deck_y.position() as f32;
 
         let peeked_uid = match &active_right {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
@@ -846,6 +896,13 @@ pub fn render_workbench_frame(
                 false
             }
         };
+        if !demo_active && app.transcript_scroll.follow_tail
+            && let Some(previous) = app.last_transcript_metrics.first()
+        {
+            app.transcript_scroll.scroll_y =
+                (previous.height - app.stream_bottom_pad + bottom_pad - stage.h).max(0.0);
+        }
+        app.stream_bottom_pad = bottom_pad;
         let effective_scroll_y = if demo_active
             && narrow
             && !has_team
@@ -863,21 +920,40 @@ pub fn render_workbench_frame(
         app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
         app.locate_before_stream();
         let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
+        let align_moving_tail = !demo_active && app.transcript_scroll.follow_tail
+            && (app.pulse_progress.is_animating() || app.launchpad_deck_y.is_animating());
+        let tail_offset = |layout: StreamLayout, drawn_y: f32| {
+            let target = (layout.total_h - stage.h).max(0.0);
+            (align_moving_tail && (target - drawn_y).abs() * dpr > 0.5).then_some(target)
+        };
         let wall_ms = app.job_wall_ms() as i64;
         let question_outside = app.team.as_ref().and_then(|team| team.question_out_of_view.as_ref().map(|(id, _)| *id));
         let mut cached_spans = None;
         let layout = if let Some(team) = &mut app.team {
             app.stream_paint = None;
             let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-            crate::team_feed::render(
-                &mut scene, &pal, &measure, team, stage, effective_scroll_y,
+            let checkpoint = align_moving_tail.then(|| scene.checkpoint());
+            let sticky = (team.sticky_shown, team.sticky_started_ms);
+            let mut draw = |scene: &mut SceneBuilder, team: &mut crate::app::team::TeamState, scroll_y| crate::team_feed::render(
+                scene, &pal, &measure, team, stage, scroll_y,
                 app.bento_scroll_x, app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
                 peeked_uid, selection_enabled, &mut app.turn_tops,
                 app.team_create.as_ref().map(|pending| pending.brief.as_str()), app.reduced_motion, anchoring,
-            )
+            );
+            let layout = draw(&mut scene, team, effective_scroll_y);
+            if let Some(target) = tail_offset(layout, effective_scroll_y)
+                && let Some(checkpoint) = checkpoint
+            {
+                scene.rollback(checkpoint);
+                (team.sticky_shown, team.sticky_started_ms) = sticky;
+                app.transcript_scroll.scroll_y = target;
+                draw(&mut scene, team, target)
+            } else {
+                layout
+            }
         } else {
             let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-            let key = StreamPaintKey {
+            let mut key = StreamPaintKey {
                 turns,
                 stage,
                 scroll_y: effective_scroll_y,
@@ -900,11 +976,20 @@ pub fn render_workbench_frame(
             prefix = Some(std::mem::replace(&mut scene, new_scene()).finish());
             let mut stream = new_scene();
             let paint = cached.unwrap_or_else(|| {
-                let layout = render_work_stream(
-                    &mut stream, &pal, &measurer, stage, effective_scroll_y, &key.turns,
+                let mut draw = |stream: &mut SceneBuilder, scroll_y| render_work_stream(
+                    stream, &pal, &measurer, stage, scroll_y, &key.turns,
                     key.hovered_turn, key.turn_menu, &mut app.fold, &mut app.turn_tops,
                     app.now_ms, narrow, bottom_pad, anchoring, key.read_only, keys, true,
                 );
+                let mut layout = draw(&mut stream, effective_scroll_y);
+                // A live arrival can change content height as the deck moves. Use the measured
+                // extent before publishing the frame so neither change leaves a one-frame gap.
+                if let Some(target) = tail_offset(layout, effective_scroll_y) {
+                    stream = new_scene();
+                    layout = draw(&mut stream, target);
+                    app.transcript_scroll.scroll_y = target;
+                    key.scroll_y = target;
+                }
                 let spans = stream.take_selectable_text();
                 StreamPaint {
                     key,
@@ -954,6 +1039,9 @@ pub fn render_workbench_frame(
                 app.needs_rerender = true;
             }
         }
+
+        app.register_scroll("timeline", Rect::new(stage.x, stage.y, stage.w, (deck_rect.y - stage.y).max(0.0)),
+            ScrollAxes::Vertical, app.transcript_scroll.scroll_y, (total_h - stage.h).max(0.0), false);
 
         // The wash of a located message lies over the drawn stream. `sel` is translucent, so a
         // prompt block shows through it as well as reply text.
@@ -1021,226 +1109,74 @@ pub fn render_workbench_frame(
         composer_pointer_inert |= drawn.overlays.context.is_some()
             || drawn.overlays.menu.is_some()
             || app.fold.deferred_split_menu.is_some();
-        crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays, &mut plates);
-        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
+        crate::deck::render_deck_overlays(app, &mut scene, &pal, &vm, drawn.overlays, &mut plates);
+        render_split_menu(app, &mut scene, &pal, keys);
     }
 
-    // Narrow left drawer rail (`Overlay` layer, restores previous layer on exit)
-    if narrow && app.panels.drawer_left_open {
-        let prev_layer = scene.layer();
-        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        plates.scrim(pal.scrim);
-        let drawer_rect = Rect::new(0.0, 0.0, RAIL_WIDTH.min(vw - 44.0), vh);
-        plates.track_drawer(drawer_rect, Rect::new(0.0, 0.0, vw, vh));
-        render_run_rail(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut app.sessions,
-            &app.state,
-            drawer_rect,
-            is_empty,
-            demo_selected_uid,
-            app.now_ms,
-            true,
-            keys,
-        );
-        scene.set_layer(prev_layer);
+    if narrow {
+        if let Some(entry) = app.presence.get(&PresenceKey::LeftDrawer) {
+            let progress = entry.progress;
+            let mut motion = SurfaceMotion::new(&entry, (0.0, 0.0), 0.0, false);
+            motion.alpha = 1.0;
+            let w = RAIL_WIDTH.min(vw - 44.0);
+            paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(-w * (1.0 - progress), 0.0, w, vh),
+                is_empty, demo_selected_uid, keys, true, motion, progress);
+        }
+        paint_right(app, &mut scene, &mut plates);
     }
 
-    // Narrow right stage slide-in overlay drawer (`<900px`, single source of truth: `right_drawer_open`)
-    let narrow_drawer_t = {
+    let previous_layer = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    let palette_blocked = security_dialog_open || app.tree_nav.is_visible();
+    let palette_snapshot = (palette_open && !palette_blocked).then(|| {
         #[cfg(feature = "visual-fixture")]
-        let demo_t = if app.demo.active { app.demo.drawer_progress } else { None };
+        let query = if app.demo.active && app.demo.palette_open { &app.demo.palette_query } else { &app.palette_query };
         #[cfg(not(feature = "visual-fixture"))]
-        let demo_t: Option<f32> = None;
-
-        if let Some(t) = demo_t {
-            if narrow { t.clamp(0.0, 1.0) } else { 0.0 }
-        } else if narrow && (right_drawer_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
-            app.drawer_anim.progress(right_drawer_open, app.now_ms, app.reduced_motion)
-        } else {
-            0.0
-        }
-    };
-    if narrow && (right_drawer_open || narrow_drawer_t > 0.001) {
-        let prev_layer = scene.layer();
-        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        plates.cover(&mut scene, pal.scrim.faded(narrow_drawer_t));
-        if right_drawer_open {
-            scene.push_hit(vf_gpui::input::HitRegion {
-                id: "inspector:scrim".to_owned(),
-                rect: Rect::new(0.0, 0.0, vw, vh),
-                cursor: vf_gpui::input::CursorKind::Default,
-                action: "inspector:scrim".to_owned(),
-                payload: String::new(),
-            });
-        }
-        let peek_data = match &active_right {
-            RightStageMode::MemberPeek { session_uid } => app.team.as_ref().and_then(|team| build_member_peek(team, session_uid)),
-            _ => None,
-        };
-        if right_drawer_open {
-            app.last_drawer_mode = active_right.clone();
-        }
-        let render_mode = if right_drawer_open {
-            active_right.clone()
-        } else {
-            app.last_drawer_mode.clone()
-        };
-        let details = if matches!(render_mode, RightStageMode::Details) {
-            crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
-        } else {
-            Vec::new()
-        };
-        let peeked = match &render_mode {
-            RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
-            _ => None,
-        };
-        let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
-        let drawer_w = (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0);
-        let slide_dx = (1.0 - narrow_drawer_t) * drawer_w;
-        let drawer_rect = Rect::new(vw - drawer_w + slide_dx, 0.0, drawer_w, vh);
-        plates.track_drawer(drawer_rect, Rect::new(0.0, 0.0, vw, vh));
-        let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
-            (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
-        });
-        let focused_line = app
-            .focused_diff_line
-            .as_ref()
-            .map(|(p, idx)| (p.as_str(), *idx));
-        let worktree_active = app
-            .state
-            .worktree_info
-            .as_ref()
-            .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
-        let review_overlay = crate::review_card::build_overlay(
-            app.state.review.as_ref(),
-            app.state.workspace_diff.as_ref().map(|d| &d.file_hashes),
-            &changed_files,
-            &app.review_ui,
-            app.now_ms,
-            app.reduced_motion,
-        );
-        let diff_state = crate::inspector::InspectorDiffViewState {
-            expanded_diffs: Some(&app.expanded_diffs),
-            collapsed_diffs: Some(&app.collapsed_diffs),
-            full_diffs: Some(&app.full_diffs),
-            diff_scroll_x: Some(&app.diff_scroll_x),
-            hovered_hit_id: app.hovered_hit_id.as_deref(),
-            focused_line,
-            flash_line,
-            worktree_active: worktree_active && !has_team,
-            has_team,
-            turn_app: app.turn_detail_target().map(|_| &*app),
-            team_state: app.team.as_ref(),
-            wall_ms: app.job_wall_ms() as i64,
-            clock_offset_ms: app.state.clock_offset_ms,
-            scroll_y: app.diff_scroll_y,
-            narrow: true,
-            workspace_busy: diff_workspace_busy,
-            hunk_revertable: Some(&hunk_revertable_map),
-            pending_revert: diff_pending_revert
-                .as_ref()
-                .map(|(p, h, s)| (p.as_str(), *h, *s)),
-            file_action_menu: app.file_action_menu.as_deref(),
-            review: (!has_team).then_some(&review_overlay),
-            review_key: (!has_team).then_some(review_key),
-            review_can_cancel,
-            reduced_motion: app.reduced_motion,
-        };
-        if right_drawer_open {
-            app.right_stage_metrics = render_right_stage(
-                &mut scene,
-                &pal,
-                &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                &render_mode,
-                drawer_rect,
-                &changed_files,
-                peek_data.as_ref(),
-                &members,
-                &details,
-                app.now_ms,
-                false,
-                &diff_state,
-            );
-            app.settle_turn_detail_draw(&mut scene, &pal);
-            app.settle_review_scroll();
-        } else {
-            scene.with_hits_inert(|scene| {
-                let _ = render_right_stage(
-                    scene,
-                    &pal,
-                    &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                    &render_mode,
-                    drawer_rect,
-                    &changed_files,
-                    peek_data.as_ref(),
-                    &members,
-                    &details,
-                    app.now_ms,
-                    false,
-                    &diff_state,
-                );
-            });
-            app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
-        }
-        scene.set_layer(prev_layer);
-    } else if narrow {
-        app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
-    }
-
-    // Omni-Palette (`⌘K`)
-    let pal_t = app.palette_anim.progress(palette_open, app.now_ms, app.reduced_motion);
-    if (palette_open || pal_t > 0.001) && !security_dialog_open && !app.tree_nav.is_visible() {
-        let query: &str = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && app.demo.palette_open {
-                &app.demo.palette_query
-            } else {
-                &app.palette_query
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                &app.palette_query
-            }
-        };
+        let query = &app.palette_query;
         let list = app.palette_list();
         let sel = app.palette_selected().min(list.rows.len().saturating_sub(1));
-        let pal_dy = (1.0 - pal_t) * -12.0;
-        let (_, input_rect) = render_omni_palette(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            vw,
-            vh,
-            &mut plates,
-            query,
-            &list,
-            sel,
-            pal_dy,
-            !demo_active,
-            keys,
-            app.now_ms,
-        );
-        if !demo_active {
-            scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
-                "vf-cmdk",
-                "palette",
-                input_rect,
-                "Search, or / @ :",
-                query,
-            ));
+        PresenceSnapshot::Palette(query.clone(), list, sel)
+    });
+    app.sync_presence(PresenceKey::CommandPalette, palette_snapshot, palette_blocked, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::CommandPalette)
+        && let PresenceSnapshot::Palette(query, list, sel) = entry.snapshot
+    {
+        let motion = SurfaceMotion::new(&entry, (vw * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, true);
+        let first = plates.glass.len();
+        plates.cover(&mut scene, pal.scrim.faded(motion.alpha));
+        let (input_rect, scroll_rect, max_scroll) = motion.paint(&mut scene, |scene| render_omni_palette(
+            scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            vw, vh, &mut plates, query, list, *sel, app.palette_scroll,
+            !demo_active, keys, app.now_ms,
+        ));
+        motion.plates(&mut plates, first, dpr);
+        if motion.open {
+            if !demo_active {
+                scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
+                    "vf-cmdk", "palette", motion.rect(input_rect), "Search, or / @ :", query,
+                ));
+            }
+            app.register_scroll("palette", motion.rect(scroll_rect), ScrollAxes::Vertical, app.palette_scroll, max_scroll, true);
         }
     }
 
-    if app.processes.open && let Some(anchor) = process_anchor {
-        crate::proc_popover::render(
-            &mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            anchor, topbar_rect.bottom(), &app.processes.rows(&app.state), app.processes.selected,
-            app.interaction.hovered_id(), app.job_wall_ms(), narrow,
-        );
+    let process_snapshot = process_anchor.filter(|_| app.processes.open).map(|anchor| {
+        PresenceSnapshot::Processes(anchor, app.processes.rows(&app.state).into_iter().cloned().collect(), app.processes.selected)
+    });
+    app.sync_presence(PresenceKey::ProcessesPopover, process_snapshot, overlay_obscuring, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::ProcessesPopover)
+        && let PresenceSnapshot::Processes(anchor, rows, selected) = entry.snapshot
+    {
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), -4.0, false);
+        let (rect, max) = motion.paint(&mut scene, |scene| crate::proc_popover::render(
+            scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            *anchor, topbar_rect.bottom(), &rows.iter().collect::<Vec<_>>(), *selected,
+            app.interaction.hovered_id(), app.job_wall_ms(), narrow, app.processes.scroll_y,
+        ));
+        if motion.open { app.register_scroll("processes", motion.rect(rect), ScrollAxes::Vertical, app.processes.scroll_y, max, true); }
     }
+
+    scene.set_layer(previous_layer);
 
     // Security / Rollback / Worktree / Team dialogs
     if let Some(dlg) = app.irreversible_revert_dialog.as_ref() {
@@ -1320,126 +1256,118 @@ pub fn render_workbench_frame(
         crate::topbar::draw_host_menu_button(&mut scene, &pal, host_button);
         scene.set_layer(prev);
     }
-    if app.host_menu_open {
-        let menu_plates = (!scene.has_overlay()).then_some(&mut plates);
-        render_host_menu(
-            &app.state,
-            host_button,
-            !app.state.safe_mode && !security_dialog_open,
-            &mut app.popover_scroll_y,
-            &mut app.popover_max_scroll_y,
-            vw,
-            vh,
-            topbar_h + 4.0,
-            &app.theme,
-            app.mode,
-            &app.host_menu_motion,
-            app.now_ms,
-            app.reduced_motion,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut scene,
-            menu_plates,
-        );
+    let previous_layer = scene.layer();
+    app.sync_presence(PresenceKey::HostMenu, app.host_menu_open.then_some(PresenceSnapshot::Unit),
+        false, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::HostMenu) {
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), -4.0, false);
+        let first = plates.glass.len();
+        let css_plate = !scene.has_overlay();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        let rect = motion.paint(&mut scene, |scene| render_host_menu(
+            &app.state, host_button, !app.state.safe_mode && !security_dialog_open,
+            &mut app.popover_scroll_y, &mut app.popover_max_scroll_y, vw, vh, topbar_h + 4.0,
+            &app.theme, app.mode, &app.host_menu_controls, app.now_ms, app.reduced_motion,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer), scene,
+            css_plate.then_some(&mut plates),
+        ));
+        motion.plates(&mut plates, first, dpr);
+        if motion.open {
+            app.register_scroll("host_menu", motion.rect(rect), ScrollAxes::Vertical, app.popover_scroll_y,
+                app.popover_max_scroll_y, true);
+        }
     }
 
-    // Top-right safe-slot Toast (never overlaps first prompt message or docked/narrow drawer controls).
-    // A toast with `Undo` takes the slot over a plain one.
-    let toast_stage_right = stage.right();
-    let toast_narrow_drawer = narrow && right_drawer_open;
-    if let Some(toast) = &app.undo_toast {
-        let archive = toast.action == "sessions:unarchive";
-        let action = crate::state::ToastAction {
-            label: toast.action_label.clone(),
-            action: "toast:action".to_owned(),
-            payload: String::new(),
-            expires_at_ms: toast.until_ms,
-        };
-        render_top_right_toast(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &toast.text,
-            toast.tone,
-            Some(&action),
-            vw,
-            vh,
-            topbar_h,
-            toast_stage_right,
-            toast_narrow_drawer || (archive && narrow && app.panels.drawer_left_open),
-            archive || app.has_modal_overlay() || plates.has_drawer(),
-            &mut plates,
-        );
-    } else if let Some(toast) = &app.state.toast {
-        render_top_right_toast(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &toast.text,
-            toast.tone,
-            app.state.toast_action.as_ref(),
-            vw,
-            vh,
-            topbar_h,
-            toast_stage_right,
-            toast_narrow_drawer,
-            app.has_modal_overlay() || plates.has_drawer(),
-            &mut plates,
-        );
+    scene.set_layer(previous_layer);
+
+    let previous_layer = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    // An actionable toast takes the same slot as the plain toast it replaces.
+    let toast_snapshot = if let Some(toast) = &app.undo_toast {
+        Some(PresenceSnapshot::Toast(
+            crate::state::ToastMessage { text: toast.text.clone(), tone: toast.tone },
+            Some(crate::state::ToastAction {
+                label: toast.action_label.clone(),
+                action: "toast:action".to_owned(), payload: String::new(), expires_at_ms: toast.until_ms,
+            }),
+        ))
+    } else {
+        app.state.toast.clone().map(|toast| PresenceSnapshot::Toast(toast, app.state.toast_action.clone()))
+    };
+    app.sync_presence(PresenceKey::Toast, toast_snapshot, false, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::Toast)
+        && let PresenceSnapshot::Toast(toast, action) = entry.snapshot
+    {
+        let archive = app.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive");
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), -8.0, false);
+        let first = plates.glass.len();
+        let raised = archive || app.has_modal_overlay() || plates.has_drawer();
+        motion.paint(&mut scene, |scene| render_top_right_toast(
+            scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &toast.text, toast.tone, action.as_ref(), vw, vh, topbar_h, stage.right(),
+            narrow && (right_drawer_open || (archive && app.panels.drawer_left_open)),
+            raised, &mut plates,
+        ));
+        motion.plates(&mut plates, first, dpr);
     }
 
-    // Unified `@` mention and `/` command+skill popover above Command Deck, on the overlay layer
-    // so it covers the `/btw` card. The layer goes back after it.
+    scene.set_layer(previous_layer);
+
     let layer_before_popover = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    if !security_dialog_open
-        && !palette_open
-        && let Some(d_rect) = active_deck_rect
-    {
+    let mention_blocked = security_dialog_open || palette_open || app.tree_nav.is_visible();
+    let mention_snapshot = active_deck_rect.filter(|_| !mention_blocked).and_then(|rect| {
         let draft = if let Some(tkey) = app.active_team_draft_key() {
             app.composer.draft_for(&tkey, "main")
         } else {
             app.composer.draft_for(session_uid, &branch_id)
         };
-        if app.mention_open
-            && let Some((_, q)) = crate::mention_menu::active_at_token(&draft.text)
+        let (items, at, selected) = if app.mention_open
+            && let Some((_, query)) = crate::mention_menu::active_at_token(&draft.text)
         {
-            let items = crate::mention_menu::build_at_items(&app.state, app.team.as_ref(), q);
-            if !items.is_empty() {
-                let sel = app.mention_selected.min(items.len() - 1);
-                crate::mention_menu::render_mention_popup(
-                    &mut scene,
-                    &pal,
-                    &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                    &items,
-                    sel,
-                    true,
-                    d_rect,
-                    topbar_h,
-                );
-            }
+            (crate::mention_menu::build_at_items(&app.state, app.team.as_ref(), query), true, app.mention_selected)
         } else if app.composer.slash_menu_open {
-            let items = crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.team.is_some());
-            if !items.is_empty() {
-                let sel = app.composer.slash_selected.min(items.len() - 1);
-                crate::mention_menu::render_mention_popup(
-                    &mut scene,
-                    &pal,
-                    &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                    &items,
-                    sel,
-                    false,
-                    d_rect,
-                    topbar_h,
-                );
-            }
-        }
+            (crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.team.is_some()), false, app.composer.slash_selected)
+        } else { return None };
+        let selected = selected.min(items.len().saturating_sub(1));
+        (!items.is_empty()).then_some(PresenceSnapshot::Mention(rect, at, items, selected))
+    });
+    app.sync_presence(PresenceKey::MentionMenu, mention_snapshot, mention_blocked, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::MentionMenu)
+        && let PresenceSnapshot::Mention(rect, at, items, selected) = entry.snapshot
+    {
+        SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false).paint(&mut scene, |scene| {
+            crate::mention_menu::render_mention_popup(
+                scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+                items, *selected, *at, *rect, topbar_h,
+            );
+        });
     }
     scene.set_layer(layer_before_popover);
 
-    if app.tree_nav.is_visible() {
+    let tree_snapshot = crate::tree_nav::snapshot(app);
+    app.sync_presence(PresenceKey::TreeNavigator, tree_snapshot.map(|s| PresenceSnapshot::Tree(Box::new(s))),
+        security_dialog_open || palette_open || app.address_loading, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::TreeNavigator)
+        && let PresenceSnapshot::Tree(tree) = entry.snapshot
+    {
+        let motion = SurfaceMotion::new(&entry, (stage.x + stage.w * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, !narrow);
         let previous = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        crate::tree_nav::render(app, &mut scene, &pal, stage, keys, &mut plates);
+        let first = plates.glass.len();
+        plates.cover(&mut scene, pal.scrim.faded(motion.alpha));
+        let (rect, offset, max_scroll) = motion.paint(&mut scene, |scene| {
+            crate::tree_nav::render(app, tree, scene, &pal, stage, keys, &mut plates, motion)
+        });
+        motion.plates(&mut plates, first, dpr);
+        if motion.open {
+            if let Some(panel) = &mut app.tree_nav.open {
+                panel.scroll = offset;
+                panel.scroll_limit = max_scroll;
+                panel.keep_selected_visible = false;
+            }
+            app.register_scroll("tree_nav", motion.rect(rect), ScrollAxes::Vertical, offset, max_scroll, true);
+        }
         scene.set_layer(previous);
     }
     app.viewer.settle(app.now_ms);
@@ -1471,6 +1399,7 @@ pub fn render_workbench_frame(
     } else {
         tail
     };
+    app.register_nested_scroll(&frame);
     frame.cursor = app.current_cursor;
     plates.take_canvas_scrims(&mut frame, [pal.scrim, app.theme.scrim(app.mode)]);
     for anchor in &mut frame.dom_anchors {
@@ -1499,6 +1428,7 @@ pub fn render_workbench_frame(
         None
     };
     app.last_deck_rect = active_deck_rect;
+    app.finish_motion_frame();
     let overlay_unchanged = same_geometry && plates == app.last_plates
         && app.last_frame.as_ref().is_some_and(|previous| previous.overlay == frame.overlay);
     let anchors_unchanged = same_geometry
@@ -1528,6 +1458,14 @@ pub fn render_workbench_frame(
         }
     };
 
+    let ephemeral_opacity = frame.dom_anchors.iter().find_map(|anchor| {
+        let key = match anchor.id.as_str() {
+            "vf-cmdk" => PresenceKey::CommandPalette,
+            "vf-tree-search" | "vf-tree-label" => PresenceKey::TreeNavigator,
+            _ => return None,
+        };
+        app.presence.get(&key).and_then(|entry| (entry.progress < 1.0).then_some(entry.progress))
+    });
     RenderedAppFrame {
         scene: frame,
         content_unchanged,
@@ -1538,6 +1476,7 @@ pub fn render_workbench_frame(
         composer_text: draft_text,
         composer_placeholder: placeholder,
         composer_disabled: composer_blocked,
+        ephemeral_opacity,
         composer_theme: ComposerDomTheme {
             foreground: pal.fg1.to_hex(),
             muted_foreground: pal.fg3.to_hex(),
@@ -1555,6 +1494,47 @@ pub fn render_workbench_frame(
         composer_clip: None,
         intents: std::mem::take(&mut app.frame_intents),
     }
+}
+
+fn render_split_menu(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, keys: Keycaps) {
+    let blocked = app.has_modal_overlay();
+    let snapshot = (!blocked).then(|| app.fold.deferred_split_menu.clone()).flatten().map(PresenceSnapshot::Split);
+    app.sync_presence(PresenceKey::SplitMenu, snapshot, blocked, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::SplitMenu)
+        && let PresenceSnapshot::Split(menu) = entry.snapshot
+    {
+        let previous = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false).paint(scene, |scene| {
+            crate::stream::render_deferred_split_menu(scene, pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), menu, keys);
+        });
+        scene.set_layer(previous);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rail(
+    app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026,
+    plates: &mut crate::ui::plates::Plates, rect: Rect, is_empty: bool,
+    selected: Option<&str>, keys: Keycaps, narrow: bool, motion: SurfaceMotion, progress: f32,
+) {
+    let prev = scene.layer();
+    if narrow {
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        let viewport = Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height());
+        plates.scrim(pal.scrim.faded(progress));
+        plates.track_drawer(rect, viewport);
+        if motion.open { crate::ui::block_hits(scene, viewport, "rail:scrim"); }
+    }
+    motion.paint(scene, |scene| render_run_rail(
+        scene, pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        &mut app.sessions, &app.state, rect, is_empty, selected, app.now_ms, narrow, keys,
+    ));
+    if motion.open {
+        app.register_scroll("rail", app.sessions.list_rect, ScrollAxes::Vertical,
+            app.sessions.scroll_y, app.sessions.max_scroll_y, narrow);
+    }
+    scene.set_layer(prev);
 }
 
 #[cfg(feature = "visual-fixture")]

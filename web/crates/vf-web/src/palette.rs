@@ -689,21 +689,20 @@ pub(crate) fn render_omni_palette(
     query: &str,
     list: &PaletteList,
     selected: usize,
-    y_offset: f32,
+    scroll: f32,
     dom_input: bool,
     keys: Keycaps,
     now_ms: u64,
-) -> (Rect, Rect) {
+) -> (Rect, Rect, f32) {
     let warm_label = format!("{} warm", keys.chord("Alt+Enter"));
     // Scrim backdrop
     let full = Rect::new(0.0, 0.0, vw, vh);
-    plates.cover(scene, pal.scrim);
     block_hits(scene, full, "palette:scrim");
     hit_styled(scene, full, "palette:close", "", HitHoverStyle::None);
 
     let pal_w = PALETTE_W.min((vw - 24.0).max(280.0));
     let pal_x = (vw - pal_w) * 0.5;
-    let pal_y = PALETTE_TOP.min((vh * 0.14).max(24.0)) + y_offset;
+    let pal_y = PALETTE_TOP.min((vh * 0.14).max(24.0));
 
     // Compute dynamic height from grouped rows
     let rows = &list.rows;
@@ -796,7 +795,8 @@ pub(crate) fn render_omni_palette(
     scene.push_clip(list_rect);
 
     let ui_tm = TypeRole::Ui.metrics();
-    let mut y = list_top;
+    let max_scroll = (body_h - list_rect.h).max(0.0);
+    let mut y = list_top - scroll.clamp(0.0, max_scroll);
     let mut last_g: Option<PaletteGroup> = None;
 
     if rows.is_empty() {
@@ -870,7 +870,7 @@ pub(crate) fn render_omni_palette(
         let strip = Rect::new(rect.x, rect.bottom() - PREVIEW_H, rect.w, PREVIEW_H);
         draw_preview(scene, pal, measurer, hit, strip, list.wall_ms);
     }
-    (rect, input_rect)
+    (input_rect, list_rect, max_scroll)
 }
 
 

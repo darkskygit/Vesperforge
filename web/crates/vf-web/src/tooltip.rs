@@ -1,8 +1,9 @@
 use vf_gpui::layout::Rect;
+use vf_gpui::motion::{MotionCause, SpringSpec, SpringValue};
 use vf_gpui::scene::{FontWeight, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{M_HOVER, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 
 pub const TOOLTIP_HOVER_DELAY_MS: u64 = 500;
 pub const TOOLTIP_FOCUS_DELAY_MS: u64 = 800;
@@ -38,6 +39,17 @@ pub struct TooltipState {
     focus_target: Option<TooltipTarget>,
     last_closed_ms: Option<u64>,
     dismissed_hit_id: Option<String>,
+}
+
+fn fade_alpha(elapsed: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion { return 1.0; }
+    let mut spring = SpringValue::new(0.0, SpringSpec::OVERLAY, 0.0);
+    spring.retarget(1.0, SpringSpec::OVERLAY, 0.0, MotionCause::Interactive, false);
+    // The analytic spring caps one advance to a frame interval. Three steps reach rest.
+    for at in [64, 128, 192] {
+        spring.advance(elapsed.min(at) as f64);
+    }
+    spring.position() as f32
 }
 
 impl TooltipState {
@@ -183,14 +195,12 @@ impl TooltipState {
             && let Some(started) = self.hover_started_ms
         {
             let elapsed = now_ms.saturating_sub(started);
-            if self.hover_immediate {
-                if !reduced_motion && elapsed < M_HOVER {
+            if !self.hover_immediate {
+                if elapsed < TOOLTIP_HOVER_DELAY_MS {
+                    at(TOOLTIP_HOVER_DELAY_MS - elapsed);
+                } else if fade_alpha(elapsed - TOOLTIP_HOVER_DELAY_MS, reduced_motion) < 1.0 {
                     at(16);
                 }
-            } else if elapsed < TOOLTIP_HOVER_DELAY_MS {
-                at(TOOLTIP_HOVER_DELAY_MS - elapsed);
-            } else if !reduced_motion && elapsed < TOOLTIP_HOVER_DELAY_MS + M_HOVER {
-                at(16);
             }
         }
 
@@ -200,7 +210,7 @@ impl TooltipState {
             let elapsed = now_ms.saturating_sub(started);
             if elapsed < TOOLTIP_FOCUS_DELAY_MS {
                 at(TOOLTIP_FOCUS_DELAY_MS - elapsed);
-            } else if !reduced_motion && elapsed < TOOLTIP_FOCUS_DELAY_MS + M_HOVER {
+            } else if fade_alpha(elapsed - TOOLTIP_FOCUS_DELAY_MS, reduced_motion) < 1.0 {
                 at(16);
             }
         }
@@ -214,22 +224,9 @@ impl TooltipState {
             && let Some(started) = self.hover_started_ms
         {
             let elapsed = now_ms.saturating_sub(started);
-            if self.hover_immediate {
-                let alpha = if reduced_motion || M_HOVER == 0 {
-                    1.0
-                } else {
-                    (elapsed as f32 / M_HOVER as f32).clamp(0.0, 1.0)
-                };
-                return Some((target, alpha));
-            }
+            if self.hover_immediate { return Some((target, 1.0)); }
             if elapsed >= TOOLTIP_HOVER_DELAY_MS {
-                let fade = elapsed - TOOLTIP_HOVER_DELAY_MS;
-                let alpha = if reduced_motion || M_HOVER == 0 {
-                    1.0
-                } else {
-                    (fade as f32 / M_HOVER as f32).clamp(0.0, 1.0)
-                };
-                return Some((target, alpha));
+                return Some((target, fade_alpha(elapsed - TOOLTIP_HOVER_DELAY_MS, reduced_motion)));
             }
         }
 
@@ -238,13 +235,7 @@ impl TooltipState {
         {
             let elapsed = now_ms.saturating_sub(started);
             if elapsed >= TOOLTIP_FOCUS_DELAY_MS {
-                let fade = elapsed - TOOLTIP_FOCUS_DELAY_MS;
-                let alpha = if reduced_motion || M_HOVER == 0 {
-                    1.0
-                } else {
-                    (fade as f32 / M_HOVER as f32).clamp(0.0, 1.0)
-                };
-                return Some((target, alpha));
+                return Some((target, fade_alpha(elapsed - TOOLTIP_FOCUS_DELAY_MS, reduced_motion)));
             }
         }
 
@@ -381,18 +372,18 @@ mod tests {
         tip.on_hover_change(Some("btn:unload"), Some(sample_target(100.5, 200.5)), 1_300);
         assert_eq!(tip.next_timer_ms(1_300, false), Some(200));
 
-        // 500..620 ms fade-in phase
+        // The spring fades in after the dwell threshold.
         assert_eq!(tip.next_timer_ms(1_500, false), Some(16));
         assert_eq!(tip.next_timer_ms(1_560, false), Some(16));
         let Some((_, mid_alpha)) = tip.active_render(1_560, false) else {
             panic!("expected visible tooltip during fade-in");
         };
-        assert!(mid_alpha > 0.4 && mid_alpha < 0.6);
+        assert!((0.65..0.8).contains(&mid_alpha));
 
-        // >= 620 ms resting state must return None
-        assert_eq!(tip.next_timer_ms(1_620, false), None);
+        // Settled hover has no frame timer.
+        assert_eq!(tip.next_timer_ms(1_700, false), None);
         assert_eq!(tip.next_timer_ms(2_000, false), None);
-        let Some((_, full_alpha)) = tip.active_render(1_620, false) else {
+        let Some((_, full_alpha)) = tip.active_render(1_700, false) else {
             panic!("expected visible tooltip at rest");
         };
         assert!((full_alpha - 1.0).abs() < 1e-6);
@@ -411,11 +402,12 @@ mod tests {
 
         // Moving to a new target 250 ms later shows immediately.
         tip.on_hover_change(Some("btn:b"), Some(sample_target(140.0, 200.0)), 1_950);
-        let Some((target, _)) = tip.active_render(1_950, false) else {
+        let Some((target, alpha)) = tip.active_render(1_950, false) else {
             panic!("expected immediate tooltip within 300 ms grace window");
         };
         assert_eq!(target.rect.x, 140.0);
-        assert_eq!(tip.next_timer_ms(1_950, false), Some(16));
+        assert_eq!(alpha, 1.0);
+        assert_eq!(tip.next_timer_ms(1_950, false), None);
         assert_eq!(tip.next_timer_ms(2_070, false), None);
     }
 

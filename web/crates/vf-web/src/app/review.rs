@@ -163,7 +163,6 @@ impl VfWebApp {
         self.set_finding_status(finding_id, ReviewFindingStatus::Steered, intents);
         if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
             self.right_stage = crate::inspector::RightStageMode::Closed;
-            self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
         }
         self.composer.focused = true;
         self.deck_pulse_started_ms = Some(self.now_ms);

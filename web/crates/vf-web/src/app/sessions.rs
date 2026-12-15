@@ -8,9 +8,59 @@ use vf_gpui::layout::Rect;
 use vf_harness_proto::tree::NodeKind;
 use vf_harness_proto::view::Tone;
 
-use crate::layout_row::SurfaceAnim;
 use crate::state::{ClientIntent, SessionPage, SessionStatus, SessionSummary, ToastMessage};
 use crate::tokens::{M_ENTER, M_EXIT};
+
+#[derive(Clone, Copy, Debug)]
+struct DisclosureMotion {
+    opening: bool,
+    start_ms: Option<u64>,
+    dur_ms: u64,
+}
+
+impl DisclosureMotion {
+    const fn new(dur_ms: u64) -> Self {
+        Self {
+            opening: false,
+            start_ms: None,
+            dur_ms,
+        }
+    }
+
+    fn trigger(&mut self, opening: bool, now_ms: u64, reduced_motion: bool) {
+        self.opening = opening;
+        self.start_ms = if reduced_motion { None } else { Some(now_ms) };
+    }
+
+    fn is_active(&self, now_ms: u64, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            return false;
+        }
+        self.start_ms
+            .is_some_and(|start| now_ms.saturating_sub(start) < self.dur_ms)
+    }
+
+    /// Returns eased visibility progress in `[0.0, 1.0]`: `0.0 -> 1.0` on open, `1.0 -> 0.0` on close.
+    fn progress(&self, is_open: bool, now_ms: u64, reduced_motion: bool) -> f32 {
+        let target = if is_open { 1.0 } else { 0.0 };
+        if reduced_motion {
+            return target;
+        }
+        let Some(start) = self.start_ms else {
+            return target;
+        };
+        let elapsed = now_ms.saturating_sub(start);
+        if elapsed >= self.dur_ms {
+            return target;
+        }
+        let t = (elapsed as f32 / self.dur_ms.max(1) as f32).clamp(0.0, 1.0);
+        if self.opening {
+            1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        } else {
+            1.0 - t * t * (3.0 - 2.0 * t)
+        }
+    }
+}
 
 /// How often the list refreshes while another session runs or waits for a person.
 pub const LIVE_REFRESH_MS: u64 = 10_000;
@@ -29,7 +79,7 @@ pub enum RowEnd {
 
 #[derive(Clone, Copy, Debug)]
 struct GroupMotion {
-    animation: SurfaceAnim,
+    animation: DisclosureMotion,
     from: f32,
 }
 
@@ -124,7 +174,7 @@ impl SessionListView {
         }
         self.menu = None;
         self.group_motion.retain(|_, motion| motion.animation.is_active(now_ms, self.reduced_motion));
-        let mut animation = SurfaceAnim::new(if open { M_EXIT } else { M_ENTER });
+        let mut animation = DisclosureMotion::new(if open { M_EXIT } else { M_ENTER });
         animation.trigger(!open, now_ms, self.reduced_motion);
         self.group_motion.insert(group.map(str::to_owned), GroupMotion { animation, from });
     }
@@ -152,7 +202,7 @@ impl SessionListView {
             return;
         }
         if self.archived_open && self.archived_rows.is_empty() && !page.sessions.is_empty() {
-            let mut animation = SurfaceAnim::new(M_ENTER);
+            let mut animation = DisclosureMotion::new(M_ENTER);
             animation.trigger(true, now_ms, self.reduced_motion);
             self.group_motion.insert(None, GroupMotion { animation, from: 0.0 });
         }
@@ -489,6 +539,7 @@ impl super::VfWebApp {
         let Some((session_uid, branch_id, node_id)) = crate::palette::parse_message_payload(payload) else {
             return;
         };
+        self.snap_motion();
         let current_sid = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         let current_bid = self.state.active_branch_id().unwrap_or("main").to_owned();
         self.locate = Some(Locate {

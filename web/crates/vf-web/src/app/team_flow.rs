@@ -97,6 +97,7 @@ impl VfWebApp {
         }
         let op = self.state.next_op_id();
         self.composer.set_draft_text(session, branch, String::new());
+        let motion_cause = self.motion_cause;
         self.load_team_snapshot(TeamSnapshot {
             team: 0,
             name: None,
@@ -121,15 +122,8 @@ impl VfWebApp {
             preset,
             session: session.to_owned(),
         });
-        let from = self
-            .last_frame
-            .as_ref()
-            .and_then(|frame| frame.hit_regions.iter().find(|hit| hit.action == "deck:bg"))
-            .map_or_else(
-                || (self.last_viewport.1 * 0.34).max(240.0),
-                |hit| hit.rect.y,
-            );
-        self.launchpad_transition.start(from, self.now_ms);
+        self.motion_cause = motion_cause;
+        self.launchpad_send_waiting = true;
         Some(ClientIntent::CreateTeam {
             op_id: op,
             workspace,

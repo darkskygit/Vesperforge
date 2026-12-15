@@ -55,7 +55,7 @@ pub struct TrayAttachmentsState {
     shifts: BTreeMap<String, Shift>,
     slots: BTreeMap<String, f32>,
     pub scroll_x: f32,
-    max_scroll: f32,
+    pub(crate) max_scroll: f32,
     /// The items of the last frame, so a removed one can fade where it was.
     last: Vec<DraftAttachment>,
     reduced_motion: bool,

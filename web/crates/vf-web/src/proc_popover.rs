@@ -145,6 +145,7 @@ pub(crate) fn stop_button(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Processes {
     pub open: bool,
+    pub scroll_y: f32,
     pub selected: Option<usize>,
     pub stopping: BTreeSet<String>,
     pub stopping_all: bool,
@@ -189,9 +190,10 @@ pub(crate) fn render(
     hovered_id: Option<&str>,
     wall_ms: u64,
     narrow: bool,
-) {
+    scroll: f32,
+) -> (Rect, f32) {
     if rows.is_empty() {
-        return;
+        return (Rect::default(), 0.0);
     }
     let layer = scene.layer();
     scene.set_layer(LayerId::Overlay);
@@ -215,15 +217,13 @@ pub(crate) fn render(
     } else {
         anchor.bottom() + 4.0
     };
-    let panel = Rect::new(
-        x,
-        y,
-        w,
-        2.0 * MENU_PAD + rows.len() as f32 * row_h + footer,
-    );
+    let h = 2.0 * MENU_PAD + rows.len() as f32 * row_h + footer;
+    let panel = Rect::new(x, y, w, h.min((scene.viewport_height() - y - 8.0).max(row_h)));
+    let max_scroll = h - panel.h;
     draw_menu_surface(scene, pal, panel);
     block_hits(scene, panel, "proc:surface");
-    let mut y = panel.y + MENU_PAD;
+    if max_scroll > 0.0 { scene.push_clip(panel); }
+    let mut y = panel.y + MENU_PAD - scroll.clamp(0.0, max_scroll);
     let mono = TypeRole::Mono.metrics();
     let meta = TypeRole::mono_meta();
     for (idx, job) in rows.iter().enumerate() {
@@ -311,7 +311,9 @@ pub(crate) fn render(
             None,
         );
     }
+    if max_scroll > 0.0 { scene.pop_clip(); }
     scene.set_layer(layer);
+    (panel, max_scroll)
 }
 
 impl crate::app::VfWebApp {

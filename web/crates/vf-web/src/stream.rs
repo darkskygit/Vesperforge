@@ -430,6 +430,10 @@ pub(crate) struct CommandTail {
 }
 
 impl CommandTail {
+    pub(crate) fn scroll_bounds(&self) -> (f32, f32) {
+        (self.scroll_max - self.offset_from_bottom, self.scroll_max)
+    }
+
     pub(crate) fn scroll(&mut self, delta: f32) {
         self.offset_from_bottom = (self.offset_from_bottom - delta).clamp(0.0, self.scroll_max);
     }
@@ -3096,12 +3100,9 @@ pub fn render_deferred_split_menu(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
-    fold: &StreamFold,
+    menu: &DeferredSplitMenu,
     keys: Keycaps,
 ) {
-    let Some(menu) = &fold.deferred_split_menu else {
-        return;
-    };
     let menu_r = menu.rect;
     let approval_id = &menu.approval_id;
     let rule = &menu.rule;

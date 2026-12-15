@@ -13,6 +13,8 @@ use vf_gpui::input::{
     KeyRouter, ReservedAction, hit_test,
 };
 use vf_gpui::layout::Rect;
+use vf_gpui::motion::{MotionCause, PresenceTable, SpringSpec, SpringValue};
+use vf_gpui::scroll::{ScrollAxes, ScrollDelta, ScrollId, ScrollRegion, ScrollRouter, WheelInput};
 use vf_gpui::scene::SceneFrame;
 use vf_gpui::text::{CachedTextMeasurer, truncate_middle};
 use vf_gpui::theme::{ThemeMode, ThemeOverrideRequest, ThemeTokenStore};
@@ -93,6 +95,77 @@ pub struct AttachmentMeta {
     pub preview: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PresenceKey {
+    CommandPalette,
+    HostMenu,
+    ContextPopover,
+    ModelMenu,
+    DeckMenu,
+    SplitMenu,
+    MentionMenu,
+    ProcessesPopover,
+    TreeNavigator,
+    LeftDrawer,
+    RightDrawer,
+    Toast,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PresenceSnapshot {
+    Unit,
+    Palette(String, crate::palette::PaletteList, usize),
+    Context(Rect, crate::deck_popovers::ContextPopover),
+    Model(Rect, crate::deck_popovers::ModelMenu),
+    Deck(Rect, crate::deck::DeckMenu),
+    Split(crate::stream::DeferredSplitMenu),
+    Mention(Rect, bool, Vec<crate::mention_menu::MentionItem>, usize),
+    Processes(Rect, Vec<vf_harness_proto::jobs::JobView>, Option<usize>),
+    Tree(Box<crate::tree_nav::TreeSnapshot>),
+    Right(crate::inspector::RightStageMode),
+    Toast(crate::state::ToastMessage, Option<crate::state::ToastAction>),
+}
+
+impl PresenceSnapshot {
+    fn same_anchor(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Deck(_, a), Self::Deck(_, b)) => a.kind == b.kind,
+            (Self::Split(a), Self::Split(b)) => a.approval_id == b.approval_id,
+            (Self::Mention(_, a, _, _), Self::Mention(_, b, _, _)) => a == b,
+            (Self::Toast(a, ax), Self::Toast(b, bx)) => a == b && ax == bx,
+            _ => true,
+        }
+    }
+}
+
+struct ScrollMotion {
+    id: ScrollId,
+    horizontal: bool,
+    spring: SpringValue,
+    wheel_target: Option<f64>,
+}
+
+struct TouchScroll {
+    origin: (f32, f32),
+    last: (f32, f32),
+    pressed: Option<String>,
+    axis: Option<bool>,
+    region: Option<ScrollId>,
+    samples: std::collections::VecDeque<(u64, f32, f32)>,
+    clicks: u8,
+    hold_at: Option<u64>,
+}
+
+fn scroll_region(id: &str, rect: Rect, axes: ScrollAxes, offset: f32, max: f32, modal: bool) -> ScrollRegion {
+    let region = ScrollRegion::new(ScrollId::new(id), rect, axes);
+    let region = if axes == ScrollAxes::Horizontal {
+        region.with_content(rect.w + max, rect.h).with_offset(offset, 0.0)
+    } else {
+        region.with_content(rect.w, rect.h + max).with_offset(0.0, offset)
+    };
+    if modal { region.modal() } else { region }
+}
+
 /// Incoming browser/host UI event dispatched to `VfWebApp`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -117,6 +190,9 @@ pub enum UiEvent {
         x: f32,
         y: f32,
     },
+    TouchStart { x: f32, y: f32, clicks: u8 },
+    TouchMove { x: f32, y: f32 },
+    TouchEnd { x: f32, y: f32, cancelled: bool },
     /// The pointer left the window.
     PointerLeave,
     Wheel {
@@ -413,6 +489,8 @@ pub struct RenderedAppFrame {
     pub composer_placeholder: String,
     pub composer_disabled: bool,
     pub composer_theme: ComposerDomTheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_opacity: Option<f32>,
     pub safe_mode: bool,
     pub title: String,
     #[serde(default)]
@@ -624,7 +702,7 @@ pub struct VfWebApp {
     pub(crate) tray_attachments: std::cell::RefCell<crate::tray_attachments::TrayAttachmentsState>,
     pub(crate) viewer: crate::lightbox::ViewerState,
     pub(crate) handoff_tick: crate::deck_popovers::TickTween,
-    pub(crate) host_menu_motion: crate::ring0::HostMenuMotion,
+    pub(crate) host_menu_controls: crate::ring0::HostMenuControls,
     pub(crate) streaming_reveal: crate::ui::StreamingReveal,
     pub(crate) last_transcript_metrics: Vec<VirtualItemMetrics>,
     pub(crate) last_transcript_viewport_h: f32,
@@ -635,10 +713,20 @@ pub struct VfWebApp {
     pub inspector_maximized: bool,
     pub rail_open_override: Option<bool>,
     pub palette_query: String,
-    pub launchpad_transition: crate::launchpad::LaunchpadTransition,
-    pub drawer_anim: crate::layout_row::SurfaceAnim,
-    pub palette_anim: crate::layout_row::SurfaceAnim,
-    pub pulse_anim: crate::layout_row::SurfaceAnim,
+    pub(crate) presence: PresenceTable<PresenceKey, PresenceSnapshot>,
+    pub(crate) motion_cause: MotionCause,
+    motion_event_ms: Option<u64>,
+    pub(crate) launchpad_deck_y: SpringValue,
+    pub(crate) launchpad_send_waiting: bool,
+    pub(crate) pulse_progress: SpringValue,
+    pub(crate) pulse_target_open: bool,
+    pub(crate) stream_bottom_pad: f32,
+    pub(crate) palette_scroll: f32,
+    pub(crate) model_menu_scroll: f32,
+    pub(crate) scroll_router_regions: Vec<ScrollRegion>,
+    scroll_router: ScrollRouter,
+    scroll_motion: Option<ScrollMotion>,
+    touch_scroll: Option<TouchScroll>,
     pub last_active_pulse: Option<crate::pulse::PulseState>,
     #[cfg(feature = "visual-fixture")]
     pub demo: crate::demo::DemoOverride,
@@ -663,9 +751,6 @@ pub struct VfWebApp {
     pub mention_open: bool,
     pub mention_selected: usize,
     pub last_files_query_sent: Option<String>,
-    /// Mode the right drawer showed when it was last open, so it keeps its content while it
-    /// slides closed.
-    pub last_drawer_mode: crate::inspector::RightStageMode,
     pub expanded_diffs: BTreeSet<String>,
     pub collapsed_diffs: BTreeSet<String>,
     pub full_diffs: BTreeSet<String>,
@@ -908,7 +993,7 @@ impl VfWebApp {
             tray_attachments: std::cell::RefCell::default(),
             viewer: crate::lightbox::ViewerState::default(),
             handoff_tick: crate::deck_popovers::TickTween::default(),
-            host_menu_motion: crate::ring0::HostMenuMotion::default(),
+            host_menu_controls: crate::ring0::HostMenuControls::default(),
             streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
@@ -919,10 +1004,20 @@ impl VfWebApp {
             inspector_maximized: false,
             rail_open_override: None,
             palette_query: String::new(),
-            launchpad_transition: crate::launchpad::LaunchpadTransition::default(),
-            drawer_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_DRAWER),
-            palette_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
-            pulse_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
+            presence: PresenceTable::default(),
+            motion_cause: MotionCause::Epistemic,
+            motion_event_ms: None,
+            launchpad_deck_y: SpringValue::new(0.0, SpringSpec::PANEL_PX, 0.0),
+            launchpad_send_waiting: false,
+            pulse_progress: SpringValue::new(0.0, SpringSpec::OVERLAY, 0.0),
+            pulse_target_open: false,
+            stream_bottom_pad: 0.0,
+            palette_scroll: 0.0,
+            model_menu_scroll: 0.0,
+            scroll_router_regions: Vec::new(),
+            scroll_router: ScrollRouter::new(),
+            scroll_motion: None,
+            touch_scroll: None,
             last_active_pulse: None,
             #[cfg(feature = "visual-fixture")]
             demo: crate::demo::DemoOverride::default(),
@@ -942,7 +1037,6 @@ impl VfWebApp {
             mention_open: false,
             mention_selected: 0,
             last_files_query_sent: None,
-            last_drawer_mode: crate::inspector::RightStageMode::Changes,
             expanded_diffs: BTreeSet::new(),
             collapsed_diffs: BTreeSet::new(),
             full_diffs: BTreeSet::new(),
@@ -995,40 +1089,8 @@ impl VfWebApp {
     }
 
     #[cfg(feature = "visual-fixture")]
-    pub fn trigger_demo_action(&mut self, action: &str) {
-        if !self.demo.active {
-            return;
-        }
-        if action == "demo:launchpad_send" {
-            let start_y = (self.last_viewport.1 * 0.34).max(240.0);
-            self.launchpad_transition.start(start_y, self.now_ms);
-            self.demo = crate::demo::load_demo("active", self.mode);
-            self.needs_rerender = true;
-        } else if action == "demo:toggle_pulse" {
-            let currently_open = self
-                .demo
-                .pulse
-                .as_ref()
-                .is_some_and(|p| !matches!(p, crate::pulse::PulseState::Idle));
-            if currently_open {
-                self.last_active_pulse = self.demo.pulse.clone();
-                self.demo.pulse = Some(crate::pulse::PulseState::Idle);
-                self.pulse_anim.trigger(false, self.now_ms, self.reduced_motion);
-            } else {
-                let restored = self.last_active_pulse.clone().unwrap_or_else(|| {
-                    crate::demo::load_demo("active", self.mode)
-                        .pulse
-                        .unwrap_or(crate::pulse::PulseState::Idle)
-                });
-                self.demo.pulse = Some(restored);
-                self.pulse_anim.trigger(true, self.now_ms, self.reduced_motion);
-            }
-            self.needs_rerender = true;
-        }
-    }
-
-    #[cfg(feature = "visual-fixture")]
     pub fn load_demo_state(&mut self, name: &str) {
+        self.snap_motion();
         self.team = None;
         self.launchpad_team = None;
         if name.is_empty() || name == "none" {
@@ -1449,6 +1511,7 @@ impl VfWebApp {
             .as_ref()
             .is_some_and(|t| self.now_ms >= t.until_ms)
         {
+            self.note_motion_event();
             self.undo_toast = None;
             self.archive_undo = None;
         }
@@ -1530,6 +1593,61 @@ impl VfWebApp {
         self.state.streaming_caret_alpha = None;
     }
 
+    pub(crate) fn note_motion_event(&mut self) {
+        self.motion_cause = MotionCause::Interactive;
+        self.motion_event_ms = Some(self.now_ms);
+    }
+
+    pub(crate) fn finish_motion_frame(&mut self) {
+        self.motion_cause = MotionCause::Epistemic;
+        self.motion_event_ms = None;
+    }
+
+    pub(crate) fn snap_surface_motion(&mut self) {
+        self.motion_cause = MotionCause::Epistemic;
+        self.motion_event_ms = None;
+        self.presence.snap_all();
+        debug_assert!(self.presence.entries().all(|(_, entry)| entry.logically_open));
+        self.launchpad_deck_y.snap(0.0);
+        self.pulse_progress.snap(f64::from(u8::from(self.pulse_target_open)));
+        self.scroll_motion = None;
+    }
+
+    pub(crate) fn snap_motion(&mut self) {
+        self.snap_surface_motion();
+        self.launchpad_send_waiting = false;
+        self.scroll_router.reset();
+        self.touch_scroll = None;
+        self.interaction.set_pressed(None, self.now_ms);
+    }
+
+    pub(crate) fn sync_presence(
+        &mut self,
+        key: PresenceKey,
+        snapshot: Option<PresenceSnapshot>,
+        blocked: bool,
+        spec: SpringSpec,
+    ) {
+        let now = self.motion_event_ms.unwrap_or(self.now_ms) as f64;
+        let cause = if blocked { MotionCause::Epistemic } else { self.motion_cause };
+        if let Some(snapshot) = snapshot {
+            let old = self.presence.get(&key);
+            if old.as_ref().is_some_and(|old| !old.snapshot.same_anchor(&snapshot)) {
+                self.presence.replace_anchor(key, snapshot, spec, now, cause, self.reduced_motion);
+            } else if self.presence.is_logically_open(&key) {
+                self.presence.update_snapshot(&key, snapshot);
+            } else {
+                if key == PresenceKey::CommandPalette { self.palette_scroll = 0.0; }
+                if key == PresenceKey::ModelMenu { self.model_menu_scroll = 0.0; }
+                self.presence.open(key, snapshot, spec, now, cause, self.reduced_motion);
+            }
+        } else if blocked || self.presence.is_logically_open(&key) {
+            let exit = if spec == SpringSpec::PANEL_UNIT { spec } else { SpringSpec::OVERLAY_EXIT };
+            self.presence.close(&key, exit, now, cause, self.reduced_motion);
+        }
+        self.presence.advance(self.now_ms as f64);
+    }
+
     pub(crate) fn is_empty_launchpad(&self) -> bool {
         self.team.is_none()
             && self.state.active_branch_path().iter().all(|node| node.kind == NodeKind::Config)
@@ -1567,6 +1685,7 @@ impl VfWebApp {
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.reduced_motion != reduced { self.snap_motion(); }
         self.reduced_motion = reduced;
         self.sessions.reduced_motion = reduced;
         self.interaction.set_reduced_motion(reduced);
@@ -1611,6 +1730,7 @@ impl VfWebApp {
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
         self.team = None;
@@ -1638,6 +1758,7 @@ impl VfWebApp {
     }
 
     pub fn load_team_snapshot(&mut self, snap: team::TeamSnapshot) {
+        self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
         self.sessions.stale = true;
@@ -1677,7 +1798,8 @@ impl VfWebApp {
         self.btw = crate::btw_card::BtwState::default();
         self.queue_tray = Default::default();
         self.last_active_pulse = None;
-        self.pulse_anim = crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER);
+        self.pulse_target_open = false;
+        self.pulse_progress.snap(0.0);
         self.focused_node_id = None;
         self.mention_open = false;
         self.last_files_query_sent = None;
@@ -1971,6 +2093,7 @@ impl VfWebApp {
     }
 
     pub fn ingest_team_event(&mut self, ev: team::TeamEvent) -> bool {
+        self.note_motion_event();
         if self.state.stream_fenced {
             return false;
         }
@@ -1995,6 +2118,7 @@ impl VfWebApp {
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
         let is_member = snap.member.is_some();
@@ -2166,6 +2290,7 @@ impl VfWebApp {
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        self.note_motion_event();
         let review_event = matches!(env.event, vf_harness_proto::events::ServerEvent::ReviewUpdated { .. });
         let previous_review = review_event.then(|| self.state.review.clone()).flatten();
         match &env.event {
@@ -2577,6 +2702,7 @@ impl VfWebApp {
             self.active_deny_and_steer_op_id = None;
         }
         let restored = self.composer.fail_pending_send(op_id, retry_same_op);
+        if restored { self.launchpad_send_waiting = false; }
         let err_text = message
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -2861,11 +2987,13 @@ impl VfWebApp {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.snap_motion();
         self.mode = mode;
         self.theme.replay_overrides_for_mode(mode);
     }
 
     pub fn begin_address_load(&mut self) {
+        self.snap_motion();
         self.last_escape_ms = None;
         self.close_turn_detail();
         if let Some(request) = &self.tree_nav.writing { self.discard_tree_request(request.generation); }
@@ -2893,6 +3021,7 @@ impl VfWebApp {
     }
 
     fn sync_project_theme(&mut self) {
+        self.snap_motion();
         let overrides = self.state.plugin_registrations.values().filter_map(|reg| {
             if self.address_loading
                 || self.state.safe_mode
@@ -3121,9 +3250,10 @@ impl VfWebApp {
             && self
                 .deck_pulse_started_ms
                 .is_some_and(|t| self.now_ms.saturating_sub(t) < 400);
-        self.drawer_anim.is_active(self.now_ms, self.reduced_motion)
-            || self.palette_anim.is_active(self.now_ms, self.reduced_motion)
-            || self.pulse_anim.is_active(self.now_ms, self.reduced_motion)
+        self.presence.next_frame_needed()
+            || self.pulse_progress.is_animating()
+            || self.launchpad_deck_y.is_animating()
+            || self.scroll_motion.is_some()
             || mention_active
             || deck_pulse_active
     }
@@ -3273,6 +3403,9 @@ impl VfWebApp {
         {
             at(act.expires_at_ms.saturating_sub(self.now_ms).max(1));
         }
+        if let Some(due) = self.touch_scroll.as_ref().and_then(|touch| touch.hold_at) {
+            at(due.saturating_sub(self.now_ms).max(1));
+        }
         if let Some(d) = self.tooltip.next_timer_ms(self.now_ms, self.reduced_motion) {
             at(d);
         }
@@ -3299,10 +3432,9 @@ impl VfWebApp {
             || self.tray_attachments.borrow().is_animating(self.now_ms)
             || self.viewer.is_animating(self.now_ms)
             || self.handoff_tick.is_animating(self.now_ms)
-            || (self.host_menu_open && self.host_menu_motion.is_animating(self.now_ms))
+            || (self.host_menu_open && self.host_menu_controls.is_animating(self.now_ms))
             || (self.team_preset().is_none() && self.send_waits_for_upload())
             || self.streaming_reveal.is_animating()
-            || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
             || self.btw.is_animating(self.now_ms)
             || (!self.reduced_motion && self.has_live_spinner())
@@ -3383,7 +3515,7 @@ impl VfWebApp {
     }
 
     fn can_start_selection_at(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
-        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output" | "detail:well" | "detail:files" | "detail:diff" | "inspector:bg"))
+        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output" | "detail:well" | "detail:files" | "detail:diff" | "diff:scroll" | "inspector:bg"))
             && [self.selection_bounds, self.detail_selection_bounds].iter()
                 .any(|b| b.w > 0.0 && b.h > 0.0 && b.contains(x, y))
     }
@@ -3443,7 +3575,321 @@ impl VfWebApp {
     }
 
     /// Processes a user interaction event and returns outbound intents for transport.
+    pub(crate) fn control_motion(&self) -> BTreeMap<String, vf_gpui::input::ControlMotion> {
+        let mut motion = self.interaction.snapshot();
+        if let Some(id) = self.touch_scroll.as_ref().and_then(|touch| touch.pressed.as_ref()) {
+            motion.insert(id.clone(), vf_gpui::input::ControlMotion { hover: 0.0, press: 1.0 });
+        }
+        motion
+    }
+
+    pub(crate) fn register_scroll(
+        &mut self, id: &str, rect: Rect, axes: ScrollAxes, offset: f32, max: f32, modal: bool,
+    ) {
+        self.scroll_router_regions.push(scroll_region(id, rect, axes, offset, max, modal));
+    }
+
+    pub(crate) fn register_right_scroll(&mut self, rect: Rect, modal: bool) {
+        let offset = if self.turn_detail_target().is_some() { self.turn_detail.scroll } else { self.diff_scroll_y };
+        self.register_scroll("right_stage", rect, ScrollAxes::Vertical, offset, self.right_stage_metrics.max_scroll_y, modal);
+    }
+
+    pub(crate) fn register_nested_scroll(&mut self, frame: &SceneFrame) {
+        let rect_of = |id: &str| frame.hit_regions.iter().rev().find(|h| h.id == id).map(|h| h.rect).unwrap_or_default();
+        let position = self.scroll_router_regions.iter().position(|r| r.id.as_str() == "timeline");
+        if let Some(position) = position {
+            let mut content = Vec::new();
+            if let (Some(rect), Some(card)) = (self.btw.rect, &self.btw.card) {
+                content.push(scroll_region("btw", rect, ScrollAxes::Vertical, card.scroll_y, self.btw.max_scroll, false));
+            }
+            if let Some(rect) = self.queue_tray.rect.filter(|_| self.queue_tray.expanded) {
+                // The queue owns its bounds. Its native scroll step clamps at the last visible row.
+                let draft = self.active_rail_uid().map(|uid| self.composer.draft_for(uid, self.state.active_branch_id().unwrap_or("main")));
+                let count = draft.map_or(0.0, |draft| crate::tray_queue::rows_for(&draft).len() as f32);
+                let max = (count - if frame.width < crate::tokens::NARROW_BREAKPOINT { crate::tray_queue::OPEN_ROWS_NARROW as f32 } else { crate::tray_queue::OPEN_ROWS as f32 }).max(0.0) * crate::tray_queue::ROW_H;
+                content.push(scroll_region("queue", rect, ScrollAxes::Vertical, self.queue_tray.scroll_y, max, false));
+            }
+            if let Some(team) = &self.team {
+                let rect = rect_of("team:bento_scroll");
+                let slots = team.snapshot.members.iter().filter(|member| member.status != "exited").count();
+                let content_width = slots as f32 * 160.0 + slots.saturating_sub(1) as f32 * 8.0;
+                content.push(scroll_region("bento", rect, ScrollAxes::Horizontal, self.bento_scroll_x,
+                    (content_width - (frame.width - 20.0)).max(0.0), false));
+            }
+            for hit in &frame.hit_regions {
+                if hit.action == "proc:output"
+                    && let Some(tail) = hit.payload.parse().ok().and_then(|node| self.fold.commands.get(&node))
+                {
+                    let (offset, max) = tail.scroll_bounds();
+                    content.push(scroll_region(&hit.id, hit.rect, ScrollAxes::Vertical, offset, max, false)
+                        .with_chain_parent(ScrollId::new("timeline")));
+                }
+            }
+            self.scroll_router_regions.splice(position + 1..position + 1, content);
+        }
+        if self.composer.slash_menu_open && let Some(session) = &self.state.session {
+            let branch = self.state.active_branch_id().unwrap_or("main");
+            let draft = self.composer.draft_for(&session.uid, branch);
+            let max = self.composer.filtered_slash_commands(&draft.text).len().saturating_sub(1) as f32;
+            self.register_scroll("slash", rect_of("composer:slash_menu"), ScrollAxes::Vertical,
+                self.composer.slash_selected as f32, max, false);
+        }
+        let attachments = self.tray_attachments.borrow();
+        let rect = rect_of("tray:attachments");
+        if rect.w > 0.0 {
+            let index = self.scroll_router_regions.iter().position(|r| r.modal).unwrap_or(self.scroll_router_regions.len());
+            self.scroll_router_regions.insert(index, scroll_region("attachments", rect, ScrollAxes::Horizontal,
+                attachments.scroll_x, attachments.max_scroll, false));
+        }
+        drop(attachments);
+        if let Some(parent_idx) = self.scroll_router_regions.iter().position(|r| r.id.as_str() == "right_stage") {
+            let detail = self.turn_detail_target().is_some();
+            let children = frame.hit_regions.iter().filter_map(|hit| {
+                let file = hit.id.strip_prefix("diff:scroll:")?;
+                let max = *self.right_stage_metrics.diff_max_scroll_x.get(file)?;
+                let offsets = if detail { &self.turn_detail.scroll_x } else { &self.diff_scroll_x };
+                Some(scroll_region(&format!("diff_code:{file}"), hit.rect, ScrollAxes::Horizontal,
+                    offsets.get(file).copied().unwrap_or_default(), max, false)
+                    .with_chain_parent(ScrollId::new("right_stage")))
+            }).collect::<Vec<_>>();
+            self.scroll_router_regions.splice(parent_idx + 1..parent_idx + 1, children);
+        }
+        if let Some(d) = &self.rollback {
+            let (y, max, diff, diff_max) = (d.scroll_y, d.max_scroll_y, d.diff_scroll, d.diff_max_scroll);
+            self.register_scroll("rollback", rect_of("dialog:surface"), ScrollAxes::Vertical, y, max, true);
+            self.register_scroll("rollback_diff", rect_of("rollback:diff_area"), ScrollAxes::Vertical, diff, diff_max, false);
+        } else if self.has_blocking_dialog() || self.viewer.is_open() {
+            let (y, max) = self.dialogs.active.as_ref().map_or((0.0, 0.0), |d| (d.scroll_y, d.max_scroll_y));
+            self.register_scroll("dialog", rect_of("dialog:surface"), ScrollAxes::Vertical, y, max, true);
+        }
+        if self.host_menu_open && let Some(index) = self.scroll_router_regions.iter().position(|r| r.id.as_str() == "host_menu") {
+            let host = self.scroll_router_regions.remove(index);
+            self.scroll_router_regions.push(host);
+        }
+    }
+
+    fn wheel_scroll(&mut self, wheel: WheelInput) {
+        let mut wheel = wheel;
+        if self.scroll_router_regions.iter().rev().take_while(|region| !region.modal)
+            .any(|region| matches!(region.id.as_str(), "attachments" | "bento") && region.rect.contains(wheel.x, wheel.y))
+            && wheel.delta_y.abs() > wheel.delta_x.abs()
+        {
+            (wheel.delta_x, wheel.delta_y) = (wheel.delta_y, 0.0);
+        }
+        let direct = wheel.delta_mode == 0 || self.reduced_motion;
+        // Reserve the pending wheel distance so multiple events can share one target.
+        let mut regions = self.scroll_router_regions.clone();
+        if !direct && let Some(motion) = &self.scroll_motion
+            && let Some(target) = motion.wheel_target
+            && let Some(r) = regions.iter_mut().find(|r| r.id == motion.id)
+        {
+            if motion.horizontal { r.offset_x = target as f32; } else { r.offset_y = target as f32; }
+        }
+        let Some(delta) = self.scroll_router.route(&regions, wheel) else { return };
+        if direct || delta.id.as_str() == "slash" {
+            self.scroll_motion = None;
+            self.apply_scroll(&delta.id, delta.dx, delta.dy);
+        } else {
+            self.animate_wheel(delta);
+        }
+    }
+
+    fn animate_wheel(&mut self, delta: ScrollDelta) {
+        let horizontal = delta.dx != 0.0;
+        let step = f64::from(if horizontal { delta.dx } else { delta.dy });
+        if step == 0.0 { return; }
+        let Some(region) = self.scroll_router_regions.iter().find(|r| r.id == delta.id) else { return };
+        let offset = f64::from(if horizontal { region.offset_x } else { region.offset_y });
+        let now = self.now_ms as f64;
+        let mut motion = self.scroll_motion.take()
+            .filter(|m| m.id == delta.id && m.horizontal == horizontal && m.wheel_target.is_some())
+            .unwrap_or_else(|| ScrollMotion {
+                id: delta.id, horizontal, spring: SpringValue::new(offset, SpringSpec::WHEEL, now),
+                wheel_target: None,
+            });
+        let target = motion.wheel_target.unwrap_or(offset) + step;
+        motion.spring.retarget(target, SpringSpec::WHEEL, now, MotionCause::Interactive, false);
+        let snapped = self.snap_scroll_pixel(motion.spring.position());
+        self.apply_axis_scroll(&motion.id, horizontal, (snapped - offset) as f32);
+        motion.wheel_target = Some(target);
+        self.scroll_motion = Some(motion);
+    }
+
+    pub(crate) fn advance_scroll(&mut self) {
+        let Some(mut motion) = self.scroll_motion.take() else { return };
+        let mut visible = self.scroll_router_regions.iter().rev();
+        let region = visible.find(|r| r.id == motion.id || r.modal);
+        let Some(region) = region.filter(|r| r.id == motion.id) else { return };
+        let (offset, max) = if motion.horizontal { (region.offset_x, region.max_x) } else { (region.offset_y, region.max_y) };
+        let offset = f64::from(offset);
+        let active = motion.spring.advance(self.now_ms as f64);
+        let next = motion.spring.position();
+        let bounded = next.clamp(0.0, f64::from(max));
+        let snapped = self.snap_scroll_pixel(bounded).clamp(0.0, f64::from(max));
+        self.apply_axis_scroll(&motion.id, motion.horizontal, (snapped - offset) as f32);
+        if active && bounded == next {
+            self.scroll_motion = Some(motion);
+        }
+    }
+
+    fn snap_scroll_pixel(&self, position: f64) -> f64 {
+        let dpr = f64::from(self.last_viewport.2.max(1.0));
+        (position * dpr).round() / dpr
+    }
+
+    fn apply_axis_scroll(&mut self, id: &ScrollId, horizontal: bool, step: f32) {
+        let (dx, dy) = if horizontal { (step, 0.0) } else { (0.0, step) };
+        self.apply_scroll(id, dx, dy);
+    }
+
+    fn apply_scroll(&mut self, id: &ScrollId, dx: f32, dy: f32) {
+        let Some(r) = self.scroll_router_regions.iter_mut().find(|r| &r.id == id) else { return };
+        r.offset_x = (r.offset_x + dx).clamp(0.0, r.max_x);
+        r.offset_y = (r.offset_y + dy).clamp(0.0, r.max_y);
+        let (x, y, max_y) = (r.offset_x, r.offset_y, r.max_y);
+        match id.as_str() {
+            "timeline" => {
+                self.transcript_scroll.scroll_by(dy, &self.last_transcript_metrics, self.last_transcript_viewport_h);
+                if dy < 0.0 { self.transcript_scroll.follow_tail = false; }
+                if dy > 0.0 && max_y - y <= 1.0 { self.transcript_scroll.follow_tail = true; }
+            }
+            "rail" => self.sessions.scroll_by(dy),
+            "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
+            "right_stage" => self.diff_scroll_y = y,
+            "palette" => self.palette_scroll = y,
+            "slash" => {
+                if let Some(session) = &self.state.session {
+                    let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+                    self.composer.scroll_slash(&session.uid, &branch, dy);
+                }
+            }
+            "tree_nav" => if let Some(panel) = &mut self.tree_nav.open { panel.scroll = y; },
+            "host_menu" => self.popover_scroll_y = y,
+            "model_menu" => self.model_menu_scroll = y,
+            "processes" => self.processes.scroll_y = y,
+            "rollback" => if let Some(d) = &mut self.rollback { d.scroll_y = y; },
+            "rollback_diff" => if let Some(d) = &mut self.rollback { d.diff_scroll = y; },
+            "dialog" => if let Some(d) = &mut self.dialogs.active { d.scroll_y = y; },
+            "attachments" => self.tray_attachments.borrow_mut().scroll_by(dx),
+            "queue" => self.queue_tray.scroll_by(dy),
+            "btw" => self.btw.scroll_by(dy),
+            "bento" => self.bento_scroll_x = x,
+            id => {
+                if let Some(file) = id.strip_prefix("diff_code:") {
+                    let offsets = if self.turn_detail_target().is_some() { &mut self.turn_detail.scroll_x } else { &mut self.diff_scroll_x };
+                    offsets.insert(file.to_owned(), x);
+                } else if let Some(node) = id.strip_prefix("proc:output:").and_then(|s| s.parse().ok())
+                    && let Some(tail) = self.fold.commands.get_mut(&node)
+                {
+                    tail.scroll(dy);
+                }
+            }
+        }
+        self.needs_rerender |= dx != 0.0 || dy != 0.0;
+    }
+
+    fn touch_start(&mut self, x: f32, y: f32, clicks: u8) {
+        self.scroll_motion = None;
+        self.interaction.clear_pointer(self.now_ms);
+        self.tooltip.dismiss(self.now_ms);
+        self.hovered_hit_id = None;
+        self.hovered_turn = None;
+        self.sessions.set_hovering(false);
+        self.sessions.hovered_row = None;
+        let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y));
+        self.touch_scroll = Some(TouchScroll {
+            origin: (x, y), last: (x, y), clicks,
+            pressed: hit.map(|hit| hit.id.clone()), axis: None, region: None,
+            samples: [(self.now_ms, x, y)].into(),
+            hold_at: hit.filter(|hit| hit.action == "nav:row").map(|_| self.now_ms + 500),
+        });
+    }
+
+    fn touch_region(&self, origin: (f32, f32), horizontal: bool, step: f32) -> Option<ScrollId> {
+        let (delta_x, delta_y) = if horizontal { (step, 0.0) } else { (0.0, step) };
+        let wheel = WheelInput {
+            x: origin.0, y: origin.1, delta_x, delta_y, delta_mode: 0, now_ms: self.now_ms,
+        };
+        ScrollRouter::new().route(&self.scroll_router_regions, wheel)
+            .filter(|delta| delta.dx != 0.0 || delta.dy != 0.0)
+            .map(|delta| delta.id)
+    }
+
+    fn touch_move(&mut self, x: f32, y: f32) {
+        let Some(mut touch) = self.touch_scroll.take() else { return };
+        if touch.axis.is_none() {
+            let dx = touch.origin.0 - x;
+            let dy = touch.origin.1 - y;
+            if dx.abs().max(dy.abs()) > 8.0 {
+                let preferred = dx.abs() > dy.abs();
+                let axis_region = |horizontal| {
+                    let step = if horizontal { dx } else { dy };
+                    let step = if step == 0.0 { 1.0 } else { step };
+                    self.touch_region(touch.origin, horizontal, step)
+                        .or_else(|| self.touch_region(touch.origin, horizontal, -step))
+                };
+                let (horizontal, region) = axis_region(preferred).map(|id| (preferred, Some(id)))
+                    .or_else(|| axis_region(!preferred).map(|id| (!preferred, Some(id))))
+                    .unwrap_or((preferred, None));
+                touch.axis = Some(horizontal);
+                touch.region = region;
+                touch.hold_at = None;
+                touch.pressed = None;
+            }
+        }
+        if let Some(horizontal) = touch.axis {
+            let coord = if horizontal { x } else { y };
+            let prev = if horizontal { touch.last.0 } else { touch.last.1 };
+            let step = prev - coord;
+            if touch.region.is_none() && step != 0.0 {
+                touch.region = self.touch_region(touch.origin, horizontal, step);
+            }
+            if let Some(id) = &touch.region {
+                self.apply_axis_scroll(id, horizontal, step);
+            }
+            self.pointer_changed = true;
+        }
+        touch.samples.push_back((self.now_ms, x, y));
+        while touch.samples.front().is_some_and(|(ms, _, _)| self.now_ms.saturating_sub(*ms) > 100) {
+            touch.samples.pop_front();
+        }
+        touch.last = (x, y);
+        self.touch_scroll = Some(touch);
+    }
+
+    fn touch_end(&mut self, x: f32, y: f32, cancelled: bool) -> Option<UiEvent> {
+        let touch = self.touch_scroll.take()?;
+        if cancelled { return None; }
+        if let Some(horizontal) = touch.axis {
+            let Some(id) = touch.region else { return None };
+            let (start, from_x, from_y) = *touch.samples.iter().find(|(ms, _, _)| self.now_ms.saturating_sub(*ms) <= 100)?;
+            let from = if horizontal { from_x } else { from_y };
+            let end = if horizontal { x } else { y };
+            let elapsed = self.now_ms.saturating_sub(start).max(1) as f64 / 1000.0;
+            let velocity = f64::from(from - end) / elapsed;
+            let r = self.scroll_router_regions.iter().find(|r| r.id == id)?;
+            let (offset, max) = if horizontal { (r.offset_x, r.max_x) } else { (r.offset_y, r.max_y) };
+            let can_fling = if velocity < 0.0 { offset > 0.0 } else { offset < max };
+            let offset = f64::from(offset);
+            let mut spring = SpringValue::new(offset, SpringSpec::FLING, self.now_ms as f64);
+            if can_fling && velocity.abs() >= 50.0 {
+                spring.fling(offset, velocity, SpringSpec::FLING, self.now_ms as f64, self.reduced_motion);
+                if spring.velocity() != 0.0 {
+                    self.scroll_motion = Some(ScrollMotion { id, horizontal, spring, wheel_target: None });
+                }
+            }
+            return None;
+        }
+        let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y))?;
+        (touch.pressed.as_deref() == Some(hit.id.as_str())).then_some(UiEvent::PointerDown {
+            x, y, clicks: touch.clicks, shift: false, button: 0, touch: true,
+        })
+    }
+
     pub fn dispatch_ui_event(&mut self, event: UiEvent) -> Vec<ClientIntent> {
+        if !matches!(event, UiEvent::Tick { .. } | UiEvent::PointerMove { .. } | UiEvent::PointerUp { .. }) {
+            self.note_motion_event();
+        }
         let mut intents = Vec::new();
         let session_uid = self
             .state
@@ -3613,174 +4059,24 @@ impl VfWebApp {
                 self.current_cursor = CursorKind::Default;
                 self.interaction.clear_pointer(self.now_ms);
             }
-            UiEvent::Wheel {
-                x,
-                y,
-                delta_x,
-                delta_y,
-                delta_mode: _,
-            } => {
+            UiEvent::Wheel { x, y, delta_x, delta_y, delta_mode } => {
                 self.tooltip.dismiss(self.now_ms);
-                let hit_info = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| hit_test(&f.hit_regions, x, y))
-                    .map(|r| (r.action.clone(), r.id.clone(), r.payload.clone()));
-                let over = hit_info.as_ref().map_or("", |(a, _, _)| a.as_str()).to_owned();
-                if let Some(panel) = &mut self.tree_nav.open && !panel.direct_rewind {
-                    if over.starts_with("nav:") && over != "nav:close" {
-                        panel.scroll = (panel.scroll + delta_y).clamp(0.0, panel.scroll_limit);
-                    }
-                    return intents;
+                self.wheel_scroll(WheelInput {
+                    x, y, delta_x, delta_y, delta_mode: delta_mode.into(), now_ms: self.now_ms,
+                });
+            }
+            UiEvent::TouchStart { x, y, clicks } => {
+                let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
+                if !self.viewer_pointer(&press) {
+                    self.touch_start(x, y, clicks);
                 }
-                if self.processes.open {
-                    return intents;
+            }
+            UiEvent::TouchMove { x, y } => self.touch_move(x, y),
+            UiEvent::TouchEnd { x, y, cancelled } => {
+                if let Some(tap) = self.touch_end(x, y, cancelled) {
+                    intents.extend(self.dispatch_ui_event(tap));
                 }
-                if let Some((action, _, payload)) = hit_info.as_ref()
-                    && action == "proc:output"
-                    && let Ok(node_id) = payload.parse::<i64>()
-                    && let Some(tail) = self.fold.commands.get_mut(&node_id)
-                {
-                    tail.scroll(delta_y);
-                    return intents;
-                }
-                let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
-                if self.right_stage.is_drawer() {
-                    let drawer_w = if narrow {
-                        (self.last_viewport.0 - 44.0)
-                            .min(crate::tokens::INSPECTOR_DEFAULT_W)
-                            .max(240.0)
-                    } else if self.inspector_maximized {
-                        let left_w = if self.rail_open_override.unwrap_or_else(|| {
-                            !crate::rail::should_auto_collapse_rail(
-                                &self.sessions,
-                                self.team.is_some(),
-                                self.active_rail_uid(),
-                                self.last_viewport.0,
-                            )
-                        }) {
-                            crate::tokens::RAIL_WIDTH
-                        } else {
-                            0.0
-                        };
-                        (self.last_viewport.0 - left_w - 320.0)
-                            .max(crate::tokens::INSPECTOR_DEFAULT_W)
-                    } else {
-                        self.inspector_w
-                            .clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W)
-                    };
-                    let in_right_drawer = x >= self.last_viewport.0 - drawer_w;
-                    if in_right_drawer {
-                        if self.turn_detail_target().is_some() {
-                            if delta_x.abs() > 0.1 && let Some((action, _, payload)) = &hit_info {
-                                let path = if action == "diff:mention_line" {
-                                    payload.rsplit_once(':').map(|(path, _)| path).unwrap_or(payload)
-                                } else { payload };
-                                if let Some(max) = self.right_stage_metrics.diff_max_scroll_x.get(path) {
-                                    let scroll = self.turn_detail.scroll_x.entry(path.to_owned()).or_default();
-                                    *scroll = (*scroll + delta_x).clamp(0.0, *max);
-                                }
-                            }
-                            self.turn_detail.scroll = (self.turn_detail.scroll + delta_y)
-                                .clamp(0.0, self.right_stage_metrics.max_scroll_y);
-                            return intents;
-                        }
-                        if matches!(
-                            self.right_stage,
-                            crate::inspector::RightStageMode::Changes
-                                | crate::inspector::RightStageMode::MemberPeek { .. }
-                        ) {
-                            if delta_x.abs() > 0.1
-                                && let Some((_, id, payload)) = &hit_info
-                            {
-                                let path = if id.starts_with("diff:line:") {
-                                    payload.split_once(':').map(|(p, _)| p)
-                                } else if id.starts_with("diff:") {
-                                    Some(payload.as_str())
-                                } else {
-                                    None
-                                };
-                                if let Some(p) = path {
-                                    let max_x = self
-                                        .right_stage_metrics
-                                        .diff_max_scroll_x
-                                        .get(p)
-                                        .copied()
-                                        .unwrap_or(0.0);
-                                    let cur = self.diff_scroll_x.get(p).copied().unwrap_or(0.0);
-                                    self.diff_scroll_x
-                                        .insert(p.to_owned(), (cur + delta_x).clamp(0.0, max_x));
-                                    return intents;
-                                }
-                            }
-                            if delta_y.abs() > 0.1 {
-                                let max_y = self.right_stage_metrics.max_scroll_y;
-                                self.diff_scroll_y = (self.diff_scroll_y + delta_y).clamp(0.0, max_y);
-                            }
-                        }
-                        return intents;
-                    }
-                    // Narrow overlay scrim swallows wheel so the underlying stream never scrolls.
-                    if narrow {
-                        return intents;
-                    }
-                }
-                if over == "team:bento_scroll"
-                    || (over == "team:peek" && narrow)
-                {
-                    let dx = if delta_x.abs() > 0.1 { delta_x } else { delta_y };
-                    let slots = self.team.as_ref().map_or(0, |t| t.snapshot.members.iter().filter(|m| m.status != "exited").count());
-                    let content_w = (slots as f32) * 160.0 + (slots.saturating_sub(1) as f32) * 8.0;
-                    let max_bento = (content_w - (self.last_viewport.0 - 20.0)).max(0.0);
-                    self.bento_scroll_x = (self.bento_scroll_x + dx).clamp(0.0, max_bento);
-                    return intents;
-                }
-                // The `/btw` card takes the wheel over its links and code keys too.
-                let over_card = self.btw.rect.is_some_and(|r| r.contains(x, y));
-                if over.starts_with("btw:") || (over_card && over.starts_with("prose:")) {
-                    self.btw.scroll_by(delta_y);
-                    return intents;
-                }
-                if matches!(
-                    over.as_str(),
-                    "tray:attachments" | "viewer:open_draft" | "composer:remove_attachment" | "composer:retry_attachment"
-                ) {
-                    // The attachment row scrolls sideways. A vertical wheel moves it too.
-                    let dx = if delta_x.abs() > delta_y.abs() { delta_x } else { delta_y };
-                    self.tray_attachments.borrow_mut().scroll_by(dx);
-                    return intents;
-                }
-                if matches!(over.as_str(), "composer:slash_menu" | "composer:run_slash")
-                    && self.composer.slash_menu_open
-                    && !self.dialogs.is_open()
-                    && self.rollback.is_none()
-                {
-                    self.composer
-                        .scroll_slash(&session_uid, &branch_id, delta_y);
-                } else if let Some(d) = self.rollback.as_mut() {
-                    if over == "rollback:diff_area" {
-                        d.diff_scroll = (d.diff_scroll + delta_y).clamp(0.0, d.diff_max_scroll);
-                    } else {
-                        d.scroll_y = (d.scroll_y + delta_y).clamp(0.0, d.max_scroll_y);
-                    }
-                } else if let Some(active) = self.dialogs.active.as_mut() {
-                    active.scroll_y = (active.scroll_y + delta_y).clamp(0.0, active.max_scroll_y);
-                } else if self.host_menu_open {
-                    self.popover_scroll_y =
-                        (self.popover_scroll_y + delta_y).clamp(0.0, self.popover_max_scroll_y);
-                } else if self.sessions.list_rect.contains(x, y) {
-                    self.sessions.scroll_by(delta_y);
-                } else if self.queue_tray.expanded
-                    && self.queue_tray.rect.is_some_and(|r| r.contains(x, y))
-                {
-                    self.queue_tray.scroll_by(delta_y);
-                } else {
-                    self.transcript_scroll.scroll_by(
-                        delta_y,
-                        &self.last_transcript_metrics,
-                        self.last_transcript_viewport_h,
-                    );
-                }
+                self.viewer_pointer(&UiEvent::PointerUp { x, y });
             }
             UiEvent::KeyDown {
                 mod_primary,
@@ -3811,12 +4107,23 @@ impl VfWebApp {
             UiEvent::Tick { now_ms } => {
                 self.now_ms = now_ms;
                 self.interaction.tick(now_ms);
+                if let Some(touch) = self.touch_scroll.as_mut()
+                    && touch.hold_at.is_some_and(|at| now_ms >= at)
+                {
+                    touch.hold_at = None;
+                    touch.pressed = None;
+                    let (x, y) = touch.origin;
+                    intents.extend(self.dispatch_ui_event(UiEvent::PointerDown {
+                        x, y, clicks: 1, shift: false, button: 2, touch: true,
+                    }));
+                }
                 if self
                     .state
                     .toast_action
                     .as_ref()
                     .is_some_and(|a| now_ms >= a.expires_at_ms)
                 {
+                    self.note_motion_event();
                     self.state.toast = None;
                     self.state.toast_action = None;
                 }
@@ -4233,9 +4540,7 @@ impl VfWebApp {
                 if hidden {
                     self.model_poll_at = None;
                 } else {
-                    self.drawer_anim.start_ms = None;
-                    self.palette_anim.start_ms = None;
-                    self.pulse_anim.start_ms = None;
+                    self.snap_motion();
                     self.deck_pulse_started_ms = None;
                     self.mention_flash = None;
                     self.force_full_frame = true;
@@ -4318,6 +4623,7 @@ impl VfWebApp {
                 } else if purpose == "palette" && self.command_palette_open {
                     let trimmed = text.trim().to_owned();
                     self.palette_query = text;
+                    self.palette_scroll = 0.0;
                     self.command_palette_selected = 0;
                     self.needs_rerender = true;
                     if let Some(rest) = trimmed.strip_prefix('@') {
@@ -4376,7 +4682,6 @@ impl VfWebApp {
                         "Escape" => {
                             self.command_palette_open = false;
                             self.palette_query.clear();
-                            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                         }
                         "Enter" => {
                             let rows = self.palette_list().rows;
@@ -4388,7 +4693,6 @@ impl VfWebApp {
                                 let payload = row.payload();
                                 self.command_palette_open = false;
                                 self.palette_query.clear();
-                                self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                                 self.handle_hit_action(&act, &payload, &mut intents);
                             }
                         }
@@ -4855,7 +5159,6 @@ impl VfWebApp {
             self.panels.drawer_left_open = !self.panels.drawer_left_open;
             if self.panels.drawer_left_open && self.right_stage.is_drawer() {
                 self.right_stage = crate::inspector::RightStageMode::Closed;
-                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
             }
         }
     }
@@ -4872,7 +5175,6 @@ impl VfWebApp {
         } else {
             self.right_stage = crate::inspector::RightStageMode::Closed;
         }
-        self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
     }
 
     /// Settles `POST /v1/sessions/:id/diff/revert-hunk`.

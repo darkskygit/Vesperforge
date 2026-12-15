@@ -839,8 +839,13 @@ async function main() {
     await shot("model-menu");
     const pick = await intentsAfter(() => click("composer:select_effort", "high", true));
     check(pick.includes("select_model"), "picking an effort sends the selection");
-    await until("effort switched", async () => (await texts()).some(t => t === "high"), 5000).catch(() => null);
-    check((await texts()).some(t => t === "high"), "deck shows the picked effort");
+    await until("effort shown in the deck", () => evaluate(`(() => {
+      const scene = vfObserved.frame?.scene;
+      const deck = scene?.hit_regions.find(hit => hit.id === "deck:bg")?.rect;
+      return deck && scene.commands.some(c => c.op === "text" && c.text === "high"
+        && c.x >= deck.x && c.x < deck.x + deck.w && c.y >= deck.y && c.y < deck.y + deck.h);
+    })()`), 5000);
+    check(true, "deck shows the picked effort");
     check(!(await hit("composer:select_effort", "low")), "the model menu closes after a pick");
     await click("composer:usage_menu");
     check(Boolean(await hit("composer:set_handoff", "80")), "context ruler opens its popover");

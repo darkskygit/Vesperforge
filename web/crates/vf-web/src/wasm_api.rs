@@ -87,6 +87,7 @@ impl WasmClient {
 
     pub fn invalidate_text_measurements(&mut self) {
         crate::browser_measure::invalidate();
+        self.app.snap_motion();
         self.app.force_full_frame = true;
     }
 
@@ -215,14 +216,19 @@ impl WasmClient {
     }
 
     pub fn set_connection_connected(&mut self) {
+        if matches!(self.app.state.connection, crate::state::ConnectionStatus::Reconnecting { .. }) {
+            self.app.snap_surface_motion();
+        }
         self.app.state.connection = crate::state::ConnectionStatus::Connected;
     }
 
     pub fn set_connection_reconnecting(&mut self, retry_in_s: u32) {
+        self.app.snap_surface_motion();
         self.app.state.connection = crate::state::ConnectionStatus::Reconnecting { retry_in_s };
     }
 
     pub fn set_connection_error(&mut self, message: &str) {
+        self.app.snap_surface_motion();
         self.app.fail_turn_detail_request();
         if let Some(request) = &self.app.tree_nav.writing { self.app.discard_tree_request(request.generation); }
         self.app.close_tree();
@@ -511,6 +517,7 @@ impl WasmClient {
         self.app
             .theme
             .apply_overrides(parsed_origin, self.app.mode, viewport_h, &req);
+        self.app.snap_motion();
         serde_json::to_string(&self.app.theme.diagnostics)
             .map_err(|err| JsValue::from_str(&format!("serialize diagnostics: {err}")))
     }
@@ -663,11 +670,6 @@ impl WasmClient {
         self.app.load_demo_state(name);
     }
 
-    /// Triggers a visual-fixture motion action (`demo:launchpad_send`, `demo:toggle_pulse`).
-    #[cfg(feature = "visual-fixture")]
-    pub fn trigger_demo_action(&mut self, action: &str) {
-        self.app.trigger_demo_action(action);
-    }
 }
 
 impl WasmClient {

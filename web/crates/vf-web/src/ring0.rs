@@ -358,14 +358,14 @@ fn visible_health(rec: &PluginHealthRecord, theme: &ThemeTokenStore) -> PluginHe
 
 /// Slides of the host menu controls: the segmented thumbs and the switch knobs.
 #[derive(Clone, Debug)]
-pub struct HostMenuMotion {
+pub struct HostMenuControls {
     pub theme: crate::deck_popovers::TickTween,
     pub glass: crate::deck_popovers::TickTween,
     pub notify: crate::deck_popovers::TickTween,
     pub safe: crate::deck_popovers::TickTween,
 }
 
-impl Default for HostMenuMotion {
+impl Default for HostMenuControls {
     fn default() -> Self {
         let tween = || crate::deck_popovers::TickTween::new(crate::tokens::M_HOVER);
         Self {
@@ -377,7 +377,7 @@ impl Default for HostMenuMotion {
     }
 }
 
-impl HostMenuMotion {
+impl HostMenuControls {
     pub fn is_animating(&self, now_ms: u64) -> bool {
         [&self.theme, &self.glass, &self.notify, &self.safe]
             .iter()
@@ -414,19 +414,20 @@ pub(crate) fn render_host_menu(
     top: f32,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
-    motion: &HostMenuMotion,
+    motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
     plates: Option<&mut crate::ui::plates::Plates>,
-) {
+) -> Rect {
     // The menu sits on the overlay layer, above dialogs and their scrim. The caller's layer
     // comes back.
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, plates);
+    let rect = draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, plates);
     scene.set_layer(prev);
+    rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,13 +442,13 @@ fn draw_host_menu(
     top: f32,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
-    motion: &HostMenuMotion,
+    motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
     plates: Option<&mut crate::ui::plates::Plates>,
-) {
+) -> Rect {
     let pal = crate::tokens::Palette2026::for_mode(mode);
     let u = theme.geometry().space_unit;
     let records = state.boundary.records();
@@ -465,7 +466,9 @@ fn draw_host_menu(
         draw_host_menu_surface(scene, &pal, rect, plates);
         block_menu_hits(scene, rect);
         render_menu_rows(state, rect, &pal, mode, motion, now_ms, reduced_motion, measurer, scene);
-        return;
+        *max_scroll_y = 0.0;
+        *scroll_y = 0.0;
+        return rect;
     }
     let isolated: Vec<&PluginHealthRecord> = records
         .iter()
@@ -597,6 +600,7 @@ fn draw_host_menu(
     }
 
     scene.pop_clip();
+    body_rect
 }
 
 fn draw_host_menu_surface(
@@ -643,7 +647,7 @@ fn render_menu_rows(
     rect: Rect,
     pal: &crate::tokens::Palette2026,
     mode: ThemeMode,
-    motion: &HostMenuMotion,
+    motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,

@@ -542,35 +542,61 @@ pub struct DeckRender {
 /// Draws the deck's menus and the context popover on the overlay layer, above the tray. Call it
 /// after the tray, so a popover's hit regions come before a thumbnail's.
 pub(crate) fn render_deck_overlays(
+    app: &mut crate::app::VfWebApp,
     scene: &mut SceneBuilder,
     pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
     vm: &DeckViewModel,
     overlays: DeckOverlays,
     plates: &mut crate::ui::plates::Plates,
 ) {
-    let prev = scene.layer();
+    use crate::app::{PresenceKey as Key, PresenceSnapshot as Snapshot};
+    use crate::workbench::SurfaceMotion;
+    use vf_gpui::{motion::SpringSpec, scroll::ScrollAxes};
+
+    let narrow = app.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
+    let blocked = app.has_modal_overlay() || (narrow && (app.panels.drawer_left_open || app.right_stage.is_drawer()));
+    let context = overlays.context.filter(|_| !blocked).map(|rect| Snapshot::Context(rect, vm.context_popover.clone()));
+    let model = overlays.menu.filter(|(kind, _)| !blocked && *kind == DeckMenuKind::Model)
+        .and_then(|(_, rect)| vm.model_menu.clone().map(|menu| Snapshot::Model(rect, menu)));
+    let deck = overlays.menu.filter(|_| !blocked).and_then(|(kind, rect)| {
+        vm.menu.as_ref().filter(|menu| kind == menu.kind).map(|menu| Snapshot::Deck(rect, menu.clone()))
+    });
+    let switching = context.is_some() || model.is_some() || deck.is_some();
+    let previous = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    if let Some(anchor) = overlays.context {
-        // The selection mark belongs to the open surface. The underlying ruler stays resident.
-        let hover = pal.hover.faded(scene.motion("composer:usage_menu").hover);
-        let selected = f32::from(pal.sel.a.saturating_sub(hover.a)) / f32::from(255 - hover.a);
-        let fill = Color::rgba(pal.sel.r, pal.sel.g, pal.sel.b, (selected * 255.0).round() as u8);
-        scene.fill_rect(anchor, fill, R_DECK_BTN);
-        render_context_popover(scene, pal, measurer, anchor, &vm.context_popover, plates);
+    for (key, snapshot) in [(Key::ContextPopover, context), (Key::ModelMenu, model), (Key::DeckMenu, deck)] {
+        let snap_exit = snapshot.is_none() && (blocked || switching);
+        app.sync_presence(key, snapshot, snap_exit, SpringSpec::OVERLAY);
+        let Some(entry) = app.presence.get(&key) else { continue };
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false);
+        let first = plates.glass.len();
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let model_scroll = motion.paint(scene, |scene| {
+            match entry.snapshot {
+                Snapshot::Context(anchor, popover) => {
+                    if motion.open {
+                        let hover = pal.hover.faded(scene.motion("composer:usage_menu").hover);
+                        let selected = f32::from(pal.sel.a.saturating_sub(hover.a)) / f32::from(255 - hover.a);
+                        let fill = Color::rgba(pal.sel.r, pal.sel.g, pal.sel.b, (selected * 255.0).round() as u8);
+                        scene.fill_rect(*anchor, fill, R_DECK_BTN);
+                    }
+                    render_context_popover(scene, pal, &measurer, *anchor, popover, plates);
+                }
+                Snapshot::Model(anchor, menu) => {
+                    return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll));
+                }
+                Snapshot::Deck(anchor, menu) => render_deck_menu(scene, pal, &measurer, *anchor, menu),
+                _ => unreachable!(),
+            }
+            None
+        });
+        motion.plates(plates, first, scene.dpr());
+        if motion.open && let Some((rect, max_scroll)) = model_scroll {
+            app.register_scroll("model_menu", motion.rect(rect), ScrollAxes::Vertical,
+                app.model_menu_scroll, max_scroll, true);
+        }
     }
-    if let Some(menu) = &vm.model_menu
-        && let Some((DeckMenuKind::Model, anchor)) = overlays.menu
-    {
-        render_model_menu(scene, pal, measurer, anchor, menu);
-    }
-    if let Some(menu) = &vm.menu
-        && let Some((kind, anchor)) = overlays.menu
-        && kind == menu.kind
-    {
-        render_deck_menu(scene, pal, measurer, anchor, menu);
-    }
-    scene.set_layer(prev);
+    scene.set_layer(previous);
 }
 
 fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str) {

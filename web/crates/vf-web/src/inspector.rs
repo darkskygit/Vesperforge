@@ -1010,6 +1010,15 @@ pub(crate) fn render_diff_file_card_measured(
     let mut footer_range_bar = false;
     if body_h > 0.0 {
         let code_rect = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, body_h);
+        if !opts.is_stream {
+            scene.push_hit(HitRegion {
+                id: format!("diff:scroll:{}", file.path),
+                rect: code_rect,
+                cursor: CursorKind::Default,
+                action: "diff:scroll".into(),
+                payload: String::new(),
+            });
+        }
         if foot_h == 0.0 {
             let inner_r = (R_CARD - 1.0).max(0.0);
             scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, (code_rect.h - 1.0).max(0.0)), pal.well, inner_r);

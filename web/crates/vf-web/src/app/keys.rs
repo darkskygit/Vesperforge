@@ -64,6 +64,7 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
+        self.note_motion_event();
         if !mod_primary && !ctrl && !alt && self.viewer_key(&key) {
             return (true, Vec::new());
         }
@@ -615,7 +616,6 @@ impl VfWebApp {
                     && self.right_stage.is_drawer()
                 {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
-                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                 }
                 true
             }
@@ -808,7 +808,6 @@ impl VfWebApp {
         } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
             self.right_stage = crate::inspector::RightStageMode::Closed;
             self.file_action_menu = None;
-            self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
         } else {
             return false;
         }
