@@ -2408,7 +2408,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vesperforge"
-version = "0.0.55"
+version = "0.0.56"
 dependencies = [
  "cc",
  "libc",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "vf-cli"
-version = "0.0.55"
+version = "0.0.56"
 dependencies = [
  "libc",
  "reqwest",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "vf-harness"
-version = "0.0.55"
+version = "0.0.56"
 dependencies = [
  "assetpack-core",
  "axum",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "vf-harness-proto"
-version = "0.0.55"
+version = "0.0.56"
 dependencies = [
  "serde",
  "serde_json",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "vf-serve"
-version = "0.0.55"
+version = "0.0.56"
 dependencies = [
  "async-stream",
  "axum",
