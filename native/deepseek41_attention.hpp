@@ -709,9 +709,9 @@ inline Array rms_norm(const Array& x, const Array& weight, float eps) {
 
 // Quantized-aware FP32 linear projection for ratio-2 Compressor (wkv / wgate) and Router.
 // Never casts packed uint32 weights directly to float32: dequantizes MXFP8/affine first.
-inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
-                                    const std::string& prefix, bool exact_lanes) {
-    auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+// FP32 transposed weight [in, out] of an FP32 linear, dequantized once so every lane of a
+// cohort reads the same values.
+inline Array linear_f32_weight_t(const Weights& weights, const std::string& prefix) {
     Array w_f32(0.0f);
     if (weights.has(prefix + ".scales")) {
         const auto qparams = weights.quant(prefix);
@@ -724,10 +724,20 @@ inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
         const auto& w = weights.get(prefix + ".weight");
         w_f32 = w.dtype() == mx::float32 ? w : mx::astype(w, mx::float32);
     }
-    auto wt = mx::transpose(w_f32);
+    return mx::transpose(w_f32);
+}
+
+// FP32 rows [N, in] times `wt` [in, out]. Exact lanes multiply each row on its own.
+inline Array linear_f32_rows(const Array& x_f32, const Array& wt, bool exact_lanes) {
     return exact_lanes
                ? mx::squeeze(mx::matmul(mx::expand_dims(x_f32, 1), mx::expand_dims(wt, 0)), 1)
                : mx::matmul(x_f32, wt);
+}
+
+inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
+                                    const std::string& prefix, bool exact_lanes) {
+    auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    return linear_f32_rows(x_f32, linear_f32_weight_t(weights, prefix), exact_lanes);
 }
 
 // Pure GPU Compressor + PackedKV append.

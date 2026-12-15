@@ -507,7 +507,7 @@ void test_gate_a_official_oracle() {
         Model m = build_mini_model(cfg, 105u);
         auto x = synth_array({2, cfg.hidden_size}, mx::bfloat16, 106u, 0.5f);
         std::vector<uint8_t> img_mask{0, 1};
-        auto sel = moe_gate_per_request(x, &img_mask, m.weights,
+        auto sel = moe_gate_cohort(x, {x.shape(0)}, {&img_mask}, m.weights,
                                         m.layer_key(0) + ".ffn.gate", cfg, true);
         auto idx1 = mx::contiguous(sel.indices);
         auto w1 = mx::contiguous(sel.weights);
@@ -524,7 +524,7 @@ void test_gate_a_official_oracle() {
         // Changing bias_vl must affect image token (t=1) without changing text token (t=0).
         const std::string bvl_key = m.layer_key(0) + ".ffn.gate.bias_vl";
         m.weights.tensors.at(bvl_key) = mx::add(m.weights.tensors.at(bvl_key), Array(10.0f, mx::float32));
-        auto sel2 = moe_gate_per_request(x, &img_mask, m.weights,
+        auto sel2 = moe_gate_cohort(x, {x.shape(0)}, {&img_mask}, m.weights,
                                          m.layer_key(0) + ".ffn.gate", cfg, true);
         auto idx2 = mx::contiguous(sel2.indices);
         auto w2 = mx::contiguous(sel2.weights);
@@ -2500,7 +2500,7 @@ void test_gate_f_production_gpu_and_quant() {
                 auto rv = ring.ring_array();
                 auto mix = hc_mixes(h, hc_fn, hc_sc, hc_bs, prod, false);
                 auto x_in = hc_pre(h, mix.pre);
-                auto gsel = moe_gate_per_request(x_in, nullptr, rw, "gate", prod, false);
+                auto gsel = moe_gate_cohort(x_in, {x_in.shape(0)}, {nullptr}, rw, "gate", prod, false);
                 auto [sc, keys] = indexer_score_and_keys_gpu(
                     iq, iw, iv, empty_cm, pool_len - seqlen, 1,
                     prod.candidate_block_size, 1, false, prod.index_k_group_size);
@@ -2881,7 +2881,7 @@ void test_gate_f_production_gpu_and_quant() {
 
         auto x64 = synth_array({64, mcfg.hidden_size}, mx::bfloat16, 912u, 0.2f);
         auto x63 = mx::slice(x64, {0, 0}, {63, mcfg.hidden_size});
-        auto sel64 = moe_gate_per_request(x64, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+        auto sel64 = moe_gate_cohort(x64, {x64.shape(0)}, {nullptr}, mm.weights, lp0 + ".ffn.gate", mcfg, false);
         GateSelection sel63{
             mx::slice(sel64.indices, {0, 0}, {63, mcfg.moe_topk}),
             mx::slice(sel64.weights, {0, 0}, {63, mcfg.moe_topk}),
@@ -2902,10 +2902,10 @@ void test_gate_f_production_gpu_and_quant() {
             auto lx1 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 940u + static_cast<uint32_t>(L), 0.2f);
             auto lx2 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 950u + static_cast<uint32_t>(L), 0.2f);
             auto lx3 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 960u + static_cast<uint32_t>(L), 0.2f);
-            auto ls0 = moe_gate_per_request(lx0, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
-            auto ls1 = moe_gate_per_request(lx1, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
-            auto ls2 = moe_gate_per_request(lx2, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
-            auto ls3 = moe_gate_per_request(lx3, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls0 = moe_gate_cohort(lx0, {lx0.shape(0)}, {nullptr}, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls1 = moe_gate_cohort(lx1, {lx1.shape(0)}, {nullptr}, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls2 = moe_gate_cohort(lx2, {lx2.shape(0)}, {nullptr}, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls3 = moe_gate_cohort(lx3, {lx3.shape(0)}, {nullptr}, mm.weights, lp0 + ".ffn.gate", mcfg, false);
             auto ly1 = moe_forward_routed(lx0, ls0, mm.weights, lp0 + ".ffn", mcfg, false, L);
             auto lx4 = mx::concatenate({lx0, lx1, lx2, lx3}, 0);
             GateSelection ls4{
@@ -4155,6 +4155,194 @@ void test_profile_expert_counts() {
     std::puts("[profile] unique expert counts");
 }
 
+// The per-lane router before fusion: each lane projects its rows and routes them with the
+// stock MLX graph, then the lanes are concatenated.
+GateSelection stock_gate_cohort(const Array& x, const std::vector<int>& lane_lengths,
+                                const std::vector<const std::vector<uint8_t>*>& lane_image_masks,
+                                const Weights& weights, const std::string& gate_prefix, const Config& cfg,
+                                bool exact_lanes) {
+    std::vector<Array> idx_parts;
+    std::vector<Array> w_parts;
+    int offset = 0;
+    for (size_t i = 0; i < lane_lengths.size(); ++i) {
+        const int len = lane_lengths[i];
+        if (len <= 0) continue;
+        auto x_lane = lane_lengths.size() == 1 ? x : mx::slice(x, {offset, 0}, {offset + len, x.shape(1)});
+        auto logits = linear_f32_quant_aware(x_lane, weights, gate_prefix, exact_lanes);
+        std::vector<uint8_t> rows;
+        const auto* mask = lane_image_masks[i];
+        if (mask != nullptr && !mask->empty()) {
+            rows.assign(static_cast<size_t>(len), 0);
+            for (int t = 0; t < len && t < static_cast<int>(mask->size()); ++t) {
+                rows[static_cast<size_t>(t)] = (*mask)[static_cast<size_t>(t)] != 0;
+            }
+        }
+        auto sel = moe_route_stock(logits, rows, weights, gate_prefix, cfg);
+        idx_parts.push_back(std::move(sel.indices));
+        w_parts.push_back(std::move(sel.weights));
+        offset += len;
+    }
+    return {idx_parts.size() == 1 ? idx_parts[0] : mx::concatenate(idx_parts, 0),
+            w_parts.size() == 1 ? w_parts[0] : mx::concatenate(w_parts, 0)};
+}
+
+void require_same_route(const GateSelection& got, const GateSelection& ref, const std::string& label) {
+    auto gi = mx::contiguous(got.indices);
+    auto ri = mx::contiguous(ref.indices);
+    auto gw = mx::contiguous(got.weights);
+    auto rw = mx::contiguous(ref.weights);
+    mx::eval({gi, ri, gw, rw});
+    require_true(gi.shape() == ri.shape() && gw.shape() == rw.shape(), label + ": shape mismatch");
+    require_true(gi.dtype() == mx::uint32 && gw.dtype() == mx::float32, label + ": dtype mismatch");
+    const uint32_t* pgi = gi.data<uint32_t>();
+    const uint32_t* pri = ri.data<uint32_t>();
+    const float* pgw = gw.data<float>();
+    const float* prw = rw.data<float>();
+    for (size_t i = 0; i < gi.size(); ++i) {
+        if (pgi[i] != pri[i] || std::bit_cast<uint32_t>(pgw[i]) != std::bit_cast<uint32_t>(prw[i])) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s: route %zu differs: expert %u vs %u, weight %08x vs %08x",
+                          label.c_str(), i, pgi[i], pri[i], std::bit_cast<uint32_t>(pgw[i]),
+                          std::bit_cast<uint32_t>(prw[i]));
+            require_true(false, buf);
+        }
+    }
+}
+
+// The fused router must match the per-lane stock router at 0 ULP in indices and weights.
+void test_moe_route_zero_ulp() {
+    // 1. Production geometry, gate projection included: one lane of W rows, W decode lanes of
+    //    one row, and ragged lanes with image masks, in exact and cohort modes.
+    {
+        Config cfg = Config::production_40();
+        Weights w;
+        insert_tensor(w, "gate.weight", synth_array({cfg.moe_experts, cfg.hidden_size}, mx::bfloat16, 1601u, 0.05f));
+        insert_tensor(w, "gate.bias", synth_array({cfg.moe_experts}, mx::float32, 1602u, 0.05f));
+        insert_tensor(w, "gate.bias_vl", synth_array({cfg.moe_experts}, mx::float32, 1603u, 0.5f));
+        for (int width : {1, 2, 4, 6, 16, 256, 1024}) {
+            auto x = synth_array({width, cfg.hidden_size}, mx::bfloat16, 1700u + static_cast<uint32_t>(width), 0.5f);
+            mx::eval(x);
+            std::vector<std::pair<std::string, std::vector<int>>> layouts{{"one lane", {width}}};
+            if (width <= 16) {
+                layouts.push_back({"decode lanes", std::vector<int>(static_cast<size_t>(width), 1)});
+            }
+            if (width >= 4) {
+                std::vector<int> ragged{width / 2, 0, width / 4};
+                ragged.push_back(width - width / 2 - width / 4);
+                layouts.push_back({"ragged lanes", ragged});
+            }
+            for (const auto& [name, lengths] : layouts) {
+                std::vector<std::vector<uint8_t>> masks(lengths.size());
+                for (bool with_images : {false, true}) {
+                    std::vector<const std::vector<uint8_t>*> lane_masks(lengths.size(), nullptr);
+                    if (with_images) {
+                        for (size_t i = 0; i < lengths.size(); ++i) {
+                            if (i % 3 == 1) continue;  // a lane without image tokens
+                            // A mask may be shorter than its lane: the rows past it are text.
+                            const int len = std::max(1, lengths[i] - static_cast<int>(i % 2));
+                            masks[i].assign(static_cast<size_t>(len), 0);
+                            for (int t = 0; t < len; ++t) masks[i][static_cast<size_t>(t)] = (t + i) % 2 == 0;
+                            lane_masks[i] = &masks[i];
+                        }
+                    }
+                    for (bool exact : {true, false}) {
+                        const std::string label = "router W=" + std::to_string(width) + " " + name +
+                                                  (with_images ? " images" : "") + (exact ? " exact" : " cohort");
+                        auto got = moe_gate_cohort(x, lengths, lane_masks, w, "gate", cfg, exact);
+                        auto ref = stock_gate_cohort(x, lengths, lane_masks, w, "gate", cfg, exact);
+                        require_same_route(got, ref, label);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Edge logits fed straight to the router: exact ties, both sides of the softplus
+    //    threshold, huge, tiny, negative, subnormal, signed zero and NaN, across expert counts
+    //    that leave unused slots, top-k equal to the expert count, temperature and no
+    //    normalization.
+    {
+        const float fmax = std::numeric_limits<float>::max();
+        const float fmin = std::numeric_limits<float>::min();
+        const float dmin = std::numeric_limits<float>::denorm_min();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float neg_nan = std::bit_cast<float>(0xFFFFFFFFu);
+        struct Case {
+            const char* name;
+            int experts;
+            int topk;
+            float temp;
+            bool norm;
+        };
+        const std::array<Case, 8> cases{{
+            {"production", 384, 6, 1.0f, true},
+            {"temperature", 384, 6, 0.7f, true},
+            {"no normalization", 384, 6, 1.0f, false},
+            {"single expert", 384, 1, 1.0f, true},
+            {"few experts", 8, 2, 1.0f, true},
+            {"partial slot", 40, 6, 1.0f, true},
+            {"top-k is all", 24, 24, 1.0f, true},
+            {"full slots", 1024, 32, 1.0f, true},
+        }};
+        for (const auto& c : cases) {
+            Config cfg = Config::production_40();
+            cfg.moe_experts = c.experts;
+            cfg.moe_topk = c.topk;
+            cfg.gate_temp = c.temp;
+            cfg.norm_topk_prob = c.norm;
+            const int e = c.experts;
+            std::vector<std::vector<float>> rows;
+            rows.push_back(std::vector<float>(static_cast<size_t>(e), 0.0f));
+            rows.push_back(std::vector<float>(static_cast<size_t>(e), 25.0f));
+            rows.push_back(std::vector<float>(static_cast<size_t>(e), -200.0f));
+            const std::array<float, 12> edge{fmax, -fmax, 3e38f, -3e38f, fmin, -fmin, dmin, -dmin, 0.0f, -0.0f,
+                                             1e-40f, -1e-40f};
+            const std::array<float, 9> near20{19.999998f, 20.0f, 20.000002f, 88.7f, -87.3f, -103.9f, 1e-7f,
+                                              -1e-7f, 0.5f};
+            std::vector<float> r_edge(static_cast<size_t>(e)), r_near(static_cast<size_t>(e)),
+                r_pairs(static_cast<size_t>(e)), r_nan(static_cast<size_t>(e)), r_inf(static_cast<size_t>(e));
+            for (int i = 0; i < e; ++i) {
+                r_edge[static_cast<size_t>(i)] = edge[static_cast<size_t>(i) % edge.size()];
+                r_near[static_cast<size_t>(i)] = near20[static_cast<size_t>(i) % near20.size()];
+                r_pairs[static_cast<size_t>(i)] = static_cast<float>((i / 2) % 7) * 0.25f - 0.5f;
+                r_nan[static_cast<size_t>(i)] = i == e / 2 ? nan : i == e - 1 ? neg_nan : static_cast<float>(i % 5) - 2.0f;
+                r_inf[static_cast<size_t>(i)] = i % 3 == 0 ? inf : i % 3 == 1 ? -inf : static_cast<float>(i % 4);
+            }
+            rows.push_back(r_edge);
+            rows.push_back(r_near);
+            rows.push_back(r_pairs);
+            rows.push_back(r_nan);
+            rows.push_back(r_inf);
+            const int n = static_cast<int>(rows.size());
+            std::vector<float> flat;
+            for (const auto& r : rows) flat.insert(flat.end(), r.begin(), r.end());
+            auto logits = Array(flat.data(), {n, e}, mx::float32);
+            for (bool zero_bias : {true, false}) {
+                Weights w;
+                if (zero_bias) {
+                    insert_tensor(w, "g.bias", mx::zeros({e}, mx::float32));
+                    insert_tensor(w, "g.bias_vl", mx::zeros({e}, mx::bfloat16));
+                } else {
+                    insert_tensor(w, "g.bias", synth_array({e}, mx::bfloat16, 1801u, 0.5f));
+                    insert_tensor(w, "g.bias_vl", synth_array({e}, mx::float32, 1802u, 2.0f));
+                }
+                std::vector<uint8_t> image_rows(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) image_rows[static_cast<size_t>(i)] = i % 2;
+                for (bool with_images : {false, true}) {
+                    const std::vector<uint8_t> none;
+                    const auto& mask = with_images ? image_rows : none;
+                    const std::string label = std::string("router edge ") + c.name +
+                                              (zero_bias ? " zero bias" : " bias") + (with_images ? " images" : "");
+                    require_same_route(moe_route(logits, mask, w, "g", cfg),
+                                       moe_route_stock(logits, mask, w, "g", cfg), label);
+                }
+            }
+        }
+    }
+    std::puts("[router] fused MoE router matches the stock per-lane router at 0 ULP");
+}
+
 void test_verify_readout() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -4194,6 +4382,10 @@ int main(int argc, char** argv) {
             test_shared_indexer_scores();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--router") {
+            test_moe_route_zero_ulp();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
             test_copy_history_unanchored();
             test_speculative_verify_zero_ulp();
@@ -4206,6 +4398,7 @@ int main(int argc, char** argv) {
         test_shared_indexer_scores();
         test_compact_candidate_cone();
         test_verify_readout();
+        test_moe_route_zero_ulp();
         test_profile_expert_counts();
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();
