@@ -176,6 +176,7 @@ impl Session {
             .open(
                 workspace.to_path_buf(),
                 HostInjection {
+                    caller_env: None,
                     system_prompt: None,
                     contributions: tools,
                 },

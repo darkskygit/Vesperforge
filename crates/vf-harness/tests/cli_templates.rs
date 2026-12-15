@@ -379,6 +379,7 @@ async fn read_only_policy_confines_a_trusted_cli_template() {
         .tool(TOOL)
         .unwrap();
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: workspace.clone(),
         run: RunPolicy::HOST,
     };

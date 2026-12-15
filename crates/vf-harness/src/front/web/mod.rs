@@ -587,6 +587,7 @@ async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>)
         }
     };
     let host = HostInjection {
+        caller_env: None,
         system_prompt: body.system_prompt,
         contributions: Vec::new(),
     };

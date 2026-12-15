@@ -211,6 +211,7 @@ async fn btw_route_sends_tools_with_no_tool_choice_and_no_store_and_leaves_the_b
         .open(
             workspace,
             HostInjection {
+                caller_env: None,
                 system_prompt: Some("You are concise.".to_owned()),
                 contributions: Vec::new(),
             },

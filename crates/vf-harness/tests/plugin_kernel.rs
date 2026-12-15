@@ -629,6 +629,7 @@ async fn process_contract() {
         &tool
     ));
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: workspace.path().into(),
         run: RunPolicy::HOST,
     };
@@ -767,6 +768,7 @@ async fn command_tool_writes_only_under_the_effective_workspace_policy() {
             .call(
                 json!({}),
                 &ToolCtx {
+                    caller_env: None,
                     workspace: workspace.path().into(),
                     run: RunPolicy::HOST,
                 },

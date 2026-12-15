@@ -85,6 +85,13 @@ impl SandboxedCommand {
     }
 
     pub fn into_command(self) -> Result<Command, SandboxError> {
+        self.into_command_with_env(None)
+    }
+
+    pub(crate) fn into_command_with_env(
+        self,
+        caller_env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Command, SandboxError> {
         let mut cmd = Command::new(self.program);
         cmd.args(self.args)
             .current_dir(self.cwd)
@@ -94,12 +101,29 @@ impl SandboxedCommand {
             .kill_on_drop(true);
         if self.provider.is_some() {
             cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        } else if let Some(env) = caller_env {
+            cmd.env_clear().envs(env);
         }
         if let Some(dir) = self.temp_dir {
             cmd.env("TMPDIR", dir);
         }
         for key in self.env_clear_keys {
             cmd.env_remove(key);
+        }
+        let loader_key = |key: &std::ffi::OsStr| {
+            let bytes = key.as_encoded_bytes();
+            bytes.starts_with(b"LD_") || bytes.starts_with(b"DYLD_")
+        };
+        if self.provider.is_none() {
+            if let Some(env) = caller_env {
+                for key in env.keys().filter(|key| loader_key(key.as_ref())) {
+                    cmd.env_remove(key);
+                }
+            } else {
+                for (key, _) in std::env::vars_os().filter(|(key, _)| loader_key(key)) {
+                    cmd.env_remove(key);
+                }
+            }
         }
         #[cfg(unix)]
         cmd.process_group(0);

@@ -382,20 +382,18 @@ impl SessionKernel {
     }
 
     /// Sweeps any stale `running` background job rows from dead owners to `lost` on startup.
-    pub(super) fn recover_lost_jobs(&self) -> Result<usize, KernelError> {
+    pub(super) fn recover_lost_jobs_of(&self, owner: &str) -> Result<usize, KernelError> {
         let now = db::now_ms();
-        let owner = self.owner().to_owned();
-        let locks_dir = self.inner.locks_dir.clone();
-        let (count, envs) = self.write(|tx| {
-            let mut stmt = tx.prepare(
-                "SELECT j.job_id, j.session_id, s.uid, j.branch_id, j.call_node_id, j.owner,
+        let rows = self.with_db(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT j.job_id, j.session_id, s.uid, j.branch_id, j.call_node_id,
                         j.command, j.started_ms, j.tail_json, j.pgid, j.proc_start_id
                  FROM background_job j
                  JOIN session s ON s.id = j.session_id
-                 WHERE j.status = 'running'",
+                 WHERE j.status = 'running' AND j.owner = ?1",
             )?;
-            let rows = stmt
-                .query_map([], |row| {
+            Ok(stmt
+                .query_map([owner], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?,
@@ -403,68 +401,42 @@ impl SessionKernel {
                         row.get::<_, String>(3)?,
                         row.get::<_, i64>(4)?,
                         row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, Option<i64>>(9)?.and_then(|id| u32::try_from(id).ok()),
-                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<i64>>(8)?.and_then(|id| u32::try_from(id).ok()),
+                        row.get::<_, Option<String>>(9)?,
                     ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        {
+            let signalled: Vec<_> = rows.iter().filter_map(|row| {
+                let (pgid, start_id) = (row.8?, row.9.as_deref()?);
+                signal_orphan(pgid, start_id, libc::SIGTERM).then_some((pgid, start_id))
+            }).collect();
+            if !signalled.is_empty() {
+                std::thread::sleep(PROCESS_GROUP_GRACE);
+                for (pgid, start_id) in signalled {
+                    signal_orphan(pgid, start_id, libc::SIGKILL);
+                }
+            }
+        }
+        let (count, envs) = self.write(|tx| {
             let mut envs = Vec::new();
             let mut swept = 0usize;
-            #[cfg(unix)]
-            let mut signalled = Vec::new();
-            for (
-                job_id,
-                session_id,
-                session_uid,
-                branch_id,
-                call_node_id,
-                job_owner,
-                command,
-                started_ms,
-                tail_json,
-                pgid,
-                start_id,
-            ) in rows
+            for (job_id, session_id, session_uid, branch_id, call_node_id, command,
+                 started_ms, tail_json, _, _) in rows
             {
-                let alive = if job_owner.is_empty() {
-                    false
-                } else if job_owner == owner {
-                    true
-                } else {
-                    match super::lock::ProcLock::claim_dead(&locks_dir, &job_owner) {
-                        Ok(Some(claim)) => {
-                            let _ = claim.retire();
-                            false
-                        }
-                        Ok(None) => true,
-                        Err(err) => {
-                            eprintln!("vf-harness: could not claim background job owner: {err}");
-                            true
-                        }
-                    }
-                };
-                if alive {
-                    continue;
-                }
-                #[cfg(unix)]
-                if let (Some(pgid), Some(start_id)) = (pgid, start_id)
-                    && signal_orphan(pgid, &start_id, libc::SIGTERM)
-                {
-                    signalled.push((pgid, start_id));
-                }
-                #[cfg(not(unix))]
-                let _ = (pgid, start_id);
-                tx.execute(
+                if tx.execute(
                     "UPDATE background_job
                      SET status = 'lost', ended_ms = COALESCE(ended_ms, ?2)
-                     WHERE job_id = ?1 AND status = 'running'",
-                    params![job_id, now],
-                )?;
+                     WHERE job_id = ?1 AND status = 'running' AND owner = ?3",
+                    params![job_id, now, owner],
+                )? == 0 { continue; }
                 let addr = SessionAddr {
                     session: session_uid.clone(),
                     branch: branch_id.clone(),
@@ -493,13 +465,6 @@ impl SessionKernel {
                     },
                 )?);
                 swept += 1;
-            }
-            #[cfg(unix)]
-            if !signalled.is_empty() {
-                std::thread::sleep(PROCESS_GROUP_GRACE);
-                for (pgid, start_id) in signalled {
-                    signal_orphan(pgid, &start_id, libc::SIGKILL);
-                }
             }
             Ok((swept, envs))
         })?;
@@ -679,7 +644,7 @@ impl SessionKernel {
             &CREDENTIAL_ENV,
             &policy,
         )
-        .and_then(|prepared| prepared.into_command())
+        .and_then(|prepared| prepared.into_command_with_env(ctx.caller_env.as_deref()))
         {
             Ok(cmd) => cmd,
             Err(err) => return Ok(ToolOutput::error(format!("prepare background job: {err}"))),
@@ -900,6 +865,7 @@ impl SessionKernel {
                 let kernel = SessionKernel {
                     inner,
                     sandbox_grants,
+                    headless: false,
                     model_windows,
                 };
                 let tail_json =
@@ -1540,7 +1506,7 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: dir.path().join("workspace"),
-            selection: None, interactive: false, inherited_guards: Vec::new(), max_model_calls: None,
+            selection: None, interactive: false, headless: false, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
         assert!(matches!(
             kernel.finish_if_idle(&member, &start, None, true).await.unwrap(),
@@ -1585,9 +1551,9 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: workspace.clone(),
-            selection: None, interactive: false, inherited_guards: Vec::new(), max_model_calls: None,
+            selection: None, interactive: false, headless: false, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
-        let ctx = ToolCtx { workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
+        let ctx = ToolCtx { caller_env: None, workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
         let command = format!("cat '{}' > /dev/null; printf ready", gate.display());
         let started = kernel
             .tool_job_start(&addr, &start, call_node, &json!({"command": command}), &ctx, None)
@@ -1914,29 +1880,28 @@ impl SessionKernel {
     }
 
     /// Claims tasks whose harness owner died. An interrupted run stays closed.
-    pub(super) fn recover_backend_tasks(&self) -> Result<(), KernelError> {
+    pub(super) fn recover_backend_tasks_of(&self, owner: &str) -> Result<(), KernelError> {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Ok(()); };
         let Some(backend) = self.inner.model.image_backend() else { return Ok(()); };
         let tasks = self.with_db(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT b.call_node_id,b.run_id,r.epoch,s.uid,r.branch_id,
-                 json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms,b.owner
+                 json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms
                  FROM backend_task b JOIN run r ON r.id=b.run_id JOIN session s ON s.id=r.session_id
-                 JOIN node n ON n.id=b.call_node_id WHERE b.endpoint=?1",
+                 JOIN node n ON n.id=b.call_node_id WHERE b.endpoint=?1 AND b.owner=?2",
             )?;
-            Ok(stmt.query_map([backend.endpoint()], |r| {
-                Ok((BackendTask {
+            Ok(stmt.query_map([backend.endpoint(), owner], |r| {
+                Ok(BackendTask {
                     call: r.get(0)?, run: r.get(1)?, epoch: r.get(2)?,
                     addr: SessionAddr { session: r.get(3)?, branch: r.get(4)? },
                     tool: r.get(5)?, endpoint: r.get(6)?,
                     request: serde_json::from_str(&r.get::<_, String>(7)?).map_err(|err|
                         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err)))?,
                     job_id: r.get(8)?, started: r.get(9)?,
-                }, r.get::<_, String>(10)?))
+                })
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        for (task, owner) in tasks {
-            let Some(_dead) = super::ProcLock::claim_dead(&self.inner.locks_dir, &owner)? else { continue; };
+        for task in tasks {
             if !self.write(|tx| Ok(tx.execute(
                 "UPDATE backend_task SET owner=?3 WHERE call_node_id=?1 AND owner=?2",
                 params![task.call, owner, self.owner()],

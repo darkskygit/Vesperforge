@@ -76,6 +76,8 @@ pub(crate) struct RunStart {
     pub workspace: PathBuf,
     pub selection: Option<ModelSelection>,
     pub interactive: bool,
+    pub headless: bool,
+    pub caller_env: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub inherited_guards: Vec<crate::ext::Contribution>,
     /// A headless root run limit that also caps the final model call.
     pub max_model_calls: Option<std::num::NonZeroUsize>,
@@ -1509,6 +1511,7 @@ async fn run_tool(
             .is_none_or(|team| team.boundary.mode != SandboxMode::ReadOnly))
     .then_some(turn);
     let mut ctx = ToolCtx {
+        caller_env: start.caller_env.clone().filter(|_| origin == Origin::Core),
         workspace: start.workspace.clone(),
         run: match &team {
             Some(team) => team.preset,
@@ -1622,6 +1625,7 @@ async fn run_tool(
     // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
     // Plan mode remembers nothing: a rule from before the switch never answers a call in it.
     if verdict.decision == ToolDecision::AskHuman
+        && !start.headless
         && team.is_none()
         && !plan
         && let Some(rule) = kernel.session_allows(&addr.session, &start.workspace, origin, class, Some(tool_id), &call.name, &args)
@@ -2924,6 +2928,7 @@ impl SessionKernel {
     /// member only because another wake of this process holds its admission. A held admission
     /// then means a long session change, which wakes the team again when it ends.
     fn wake(&self, member: &str) -> Result<(), KernelError> {
+        self.reap_peers()?;
         let wake = lock(&self.inner.wake_gate);
         let Some(admission) = self.try_member_admission(member)? else {
             return Ok(());
@@ -3287,8 +3292,8 @@ impl SessionKernel {
             }
             tx.execute(
                 "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
-                 VALUES (?1, ?2, ?3, 'awaiting', ?4, ?5, ?6)",
-                params![call_node, start.run_id, class.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![call_node, start.run_id, class.as_str(), if start.headless { "denied" } else { "awaiting" }, args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             let session_rule = self.approval_binding(&start.workspace).and_then(|binding| {
                 call_session_grant(origin, class, Some(plugin_id), &call.name, args, &binding.workspace)
@@ -4140,6 +4145,8 @@ mod tests {
             workspace,
             selection: None,
             interactive: true,
+            headless: false,
+            caller_env: None,
             inherited_guards: Vec::new(),
             max_model_calls: None,
         };

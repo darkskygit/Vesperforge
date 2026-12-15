@@ -1122,6 +1122,7 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
+        self.reap_peers()?;
         let (
             root,
             head,
@@ -1191,6 +1192,7 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackUndoPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
+        self.reap_peers()?;
         let (root, head, range, originals, blockers, running_jobs, other_session_running_jobs) =
             self.with_db(|conn| {
             let tx = conn.transaction()?;
@@ -1440,6 +1442,7 @@ impl SessionKernel {
         plan_fp: &str,
         choices: &[FileRollbackSelection],
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         let request = op_fingerprint(
             "file_rollback",
             json!({

@@ -12,6 +12,7 @@ async fn call(
     let tools = core_tools_with_sandbox_policy(policy);
     let tool = tools.iter().find(|t| t.spec().name == name).unwrap();
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: workspace.to_owned(),
         run: RunPolicy::HOST,
     };
@@ -325,6 +326,7 @@ async fn search_paths_can_be_read_without_rewriting() {
     let tools = core_tools_with_sandbox_policy(Some(policy.clone()));
     let read = tools.iter().find(|t| t.spec().name == "read").unwrap();
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: root.clone(),
         run: RunPolicy::HOST,
     };

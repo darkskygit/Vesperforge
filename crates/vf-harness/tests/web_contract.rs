@@ -1133,6 +1133,7 @@ async fn context_probe_route_forwards_projection_and_degrades_gently() {
         .open(
             workspace,
             HostInjection {
+                caller_env: None,
                 system_prompt: Some("You are concise.".to_owned()),
                 contributions: Vec::new(),
             },

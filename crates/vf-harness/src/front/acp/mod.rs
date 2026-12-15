@@ -11,7 +11,7 @@ mod protocol;
 mod tools;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -40,7 +40,7 @@ where
     R: AsyncBufRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection(kernel, reader, writer, std::future::pending(), false).await
+    serve_forwarded(kernel, reader, writer, None).await
 }
 
 /// Serves the process-owned ACP connection until EOF, an output error or a shutdown signal.
@@ -54,7 +54,20 @@ where
     R: AsyncBufRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection(kernel, reader, writer, shutdown, true).await
+    serve_connection(kernel, reader, writer, shutdown, true, None).await
+}
+
+pub(super) async fn serve_forwarded<R, W>(
+    kernel: SessionKernel,
+    reader: R,
+    writer: W,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection(kernel, reader, writer, std::future::pending(), false, caller_env).await
 }
 
 async fn serve_connection<R, W>(
@@ -63,6 +76,7 @@ async fn serve_connection<R, W>(
     writer: W,
     shutdown: impl Future<Output = u8>,
     owned: bool,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send,
@@ -98,6 +112,7 @@ where
         client: Mutex::new(ClientCaps::default()),
         sessions: Mutex::new(HashMap::new()),
         input_closed,
+        caller_env,
     });
     let (read, ()) = tokio::join!(read, conn.serve_frames(frames, owned));
     if let Err(err) = &read {
@@ -160,6 +175,7 @@ struct Conn {
     peer: Peer,
     client: Mutex<ClientCaps>,
     sessions: Mutex<HashMap<String, Arc<Slot>>>,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
     input_closed: watch::Receiver<()>,
 }
 
@@ -352,6 +368,7 @@ impl Conn {
         contributions.extend(tools::client_tools(caps, &self.peer, session));
         Ok((
             HostInjection {
+                caller_env: self.caller_env.clone(),
                 system_prompt,
                 contributions,
             },

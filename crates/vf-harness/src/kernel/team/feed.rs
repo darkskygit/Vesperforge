@@ -694,6 +694,7 @@ impl SessionKernel {
     /// The read-only view of team `team`. It reads one transaction, so its parts and `last_seq`
     /// agree.
     pub fn team_snapshot(&self, team: i64) -> Result<TeamSnapshot, KernelError> {
+        self.reap_peers()?;
         let SnapshotData {
             mut snapshot,
             workspace,

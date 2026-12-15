@@ -1111,7 +1111,7 @@ impl Tool for BashTool {
                 &CREDENTIAL_ENV,
                 &policy,
             )
-            .and_then(|prepared| prepared.into_command())
+            .and_then(|prepared| prepared.into_command_with_env(ctx.caller_env.as_deref()))
             {
                 Ok(cmd) => cmd,
                 // A read-only call never falls back to an unconfined shell.
@@ -1204,6 +1204,7 @@ mod tests {
             Err(err) => panic!("tempdir: {err}"),
         };
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
         };
@@ -1355,6 +1356,7 @@ mod tests {
         let file = workspace.join("lines.txt");
         std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: workspace.clone(),
             run: RunPolicy::HOST,
         };
@@ -1416,6 +1418,7 @@ mod tests {
     async fn bash_drains_and_truncates_output_far_over_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
         };
@@ -1472,6 +1475,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join("evil")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
         };
@@ -1502,6 +1506,7 @@ mod tests {
         // that process has exited. A blocking reader thread sees that end on every platform.
         let done = read_fifo_to_end(dir.path().join("done"));
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
         };

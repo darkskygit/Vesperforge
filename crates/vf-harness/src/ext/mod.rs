@@ -89,6 +89,7 @@ pub struct ToolExtras {
 /// What a tool may see of its call site.
 #[derive(Clone, Debug)]
 pub struct ToolCtx {
+    pub caller_env: Option<Arc<BTreeMap<String, String>>>,
     pub workspace: PathBuf,
     /// Preset of the run that made the call. A tool narrows its own sandbox boundary with it.
     /// A fine-grained session runs under `RunPolicy::HOST`.

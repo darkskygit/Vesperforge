@@ -20,6 +20,7 @@ use vf_harness::builtin::{
     mcp::McpConfig,
 };
 use vf_harness::front::cli::{self, Target};
+use vf_harness::front::daemon::{self, Daemon, InstanceOptions, Mode};
 use vf_harness::front::web::AccessToken;
 use vf_harness::kernel::model::Effort;
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
@@ -61,7 +62,7 @@ run options:
 
 run reads PROMPT from stdin when PROMPT is - or absent and stdin is not a terminal. It exits
 with 0 when done, 1 on failure, 2 on bad input, 3 when a call needs approval, 4 at --max-turns,
-124 at --timeout and 130 or 143 on SIGINT or SIGTERM.
+5 when another client stops the run, 124 at --timeout and 130 or 143 on SIGINT or SIGTERM.
 js-worker --timeout-ms MS [--max-interrupt-polls N] -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.
@@ -188,7 +189,9 @@ struct Args {
     streams: Option<NonZeroUsize>,
     max_model_calls: Option<usize>,
     max_tool_calls: Option<usize>,
+    mcp_config: Option<PathBuf>,
     mcp: McpConfig,
+    explicit: InstanceOptions,
     run: cli::RunArgs,
     prompt: Option<String>,
 }
@@ -203,7 +206,7 @@ impl Args {
         let mut service = false;
         let mut base_url = None;
         let mut models = Vec::new();
-        let mut protocol = "responses".to_owned();
+        let mut protocol = None;
         let mut permission = PermissionMode::SandboxAuto;
         let mut memory = true;
         let mut streams = None;
@@ -246,7 +249,7 @@ impl Args {
                         .map_err(|_| "--model must be valid UTF-8")?;
                     models.push(model);
                 }
-                "--protocol" => protocol = value()?,
+                "--protocol" => protocol = Some(value()?),
                 "--permission-mode" => {
                     let name = value()?;
                     permission = PermissionMode::parse(&name)
@@ -322,10 +325,21 @@ impl Args {
             Some(dir) => Some(dir),
             None => vf_harness::kernel::home::default_workspace_dir().ok(),
         };
-        if models.is_empty() && matches!(protocol.as_str(), "anthropic" | "gemini") {
+        if models.is_empty() && matches!(protocol.as_deref(), Some("anthropic" | "gemini")) {
             return Err("--model is required for anthropic and gemini protocols".to_owned());
         }
         let model = models.first().cloned();
+        let mcp_config = mcp_config.map(|path| {
+            vf_harness::kernel::home::expand_tilde(&path).and_then(|path|
+                std::path::absolute(path).map_err(|err| err.to_string()))
+        }).transpose()?;
+        let explicit = InstanceOptions {
+            explicit_base_url: base_url.clone(),
+            explicit_protocol: protocol.clone(),
+            explicit_models: (!models.is_empty()).then(|| models.clone()),
+            explicit_mcp_config: mcp_config.clone(),
+            explicit_no_memory: (!memory).then_some(true),
+        };
         Ok(Self {
             listen,
             web_dir,
@@ -335,13 +349,15 @@ impl Args {
             base_url: base_url
                 .unwrap_or_else(|| vf_harness::kernel::home::DEFAULT_BASE_URL.to_owned()),
             models,
-            protocol,
+            protocol: protocol.unwrap_or_else(|| "responses".to_owned()),
             permission,
             memory,
             streams,
             max_model_calls,
             max_tool_calls,
             mcp: McpConfig::load(mcp_config.as_deref())?,
+            mcp_config,
+            explicit,
             run: cli::RunArgs {
                 model: model.filter(|_| run),
                 ..cli
@@ -473,6 +489,38 @@ fn acp(args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        // Explicit process budgets and ACP permissions belong to the local kernel.
+        let local_flag = if args.run.permission.is_some() {
+            Some("--permission-mode")
+        } else if args.max_model_calls.is_some() {
+            Some("--max-model-calls")
+        } else if args.max_tool_calls.is_some() {
+            Some("--max-tool-calls")
+        } else if args.streams.is_some() {
+            Some("--streams")
+        } else {
+            None
+        };
+        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Acp).await {
+            Ok(Some(stream)) if local_flag.is_none() => {
+                return match daemon::bridge_acp(stream, input, output, shutdown).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("vesperforge-harness acp: daemon: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Ok(Some(_)) => eprintln!(
+                "vesperforge-harness: running in-process because {} sets local ACP options",
+                local_flag.unwrap()
+            ),
+            Ok(None) => (),
+            Err(err) => {
+                eprintln!("vesperforge-harness acp: daemon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
         let kernel = match args.kernel().await {
             Ok((kernel, ..)) => kernel,
             Err(msg) => {
@@ -513,10 +561,23 @@ fn run(mut args: Args) -> ExitCode {
     };
     let run = cli::RunArgs { prompt, ..std::mem::take(&mut args.run) };
     let code = runtime.block_on(async move {
-        let started = match cli::shutdown_signal() {
-            Ok(shutdown) => args.kernel().await.map(|(kernel, ..)| (shutdown, kernel)),
-            Err(err) => Err(format!("signals: {err}")),
+        let shutdown = match cli::shutdown_signal() {
+            Ok(signal) => signal,
+            Err(err) => {
+                eprintln!("vesperforge-harness run: signals: {err}");
+                return ExitCode::FAILURE;
+            }
         };
+        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Run).await {
+            Ok(Some(stream)) if args.streams.is_none() => return ExitCode::from(daemon::run(stream, run, shutdown).await),
+            Ok(Some(_)) => eprintln!("vesperforge-harness: running in-process because --streams sets a local limit"),
+            Ok(None) => (),
+            Err(err) => {
+                eprintln!("vesperforge-harness run: daemon: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let started = args.kernel().await.map(|(kernel, ..)| (shutdown, kernel));
         match started {
             Ok((shutdown, kernel)) => {
                 let (out, err) = (tokio::io::stdout(), tokio::io::stderr());
@@ -567,6 +628,15 @@ fn serve(args: Args) -> ExitCode {
             }
         };
         let web_dir = args.web_dir.clone();
+        let data_dir = args.data_dir.clone();
+        let active = InstanceOptions {
+            explicit_base_url: Some(args.base_url.clone()),
+            explicit_protocol: Some(args.protocol.clone()),
+            explicit_models: Some(args.models.clone()),
+            explicit_mcp_config: args.mcp_config.clone().or_else(||
+                vf_harness::kernel::home::resolve_vesperforge_home().map(|path| path.join("mcp.json"))),
+            explicit_no_memory: Some(!args.memory),
+        };
         let (kernel, listen, default_workspace, service) = match args.kernel().await {
             Ok(started) => started,
             Err(msg) => {
@@ -603,12 +673,24 @@ fn serve(args: Args) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let daemon = match Daemon::bind(&data_dir) {
+                Ok(daemon) => daemon,
+                Err(err) => {
+                    eprintln!("vesperforge-harness serve: daemon: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let daemon_stop = tokio_util::sync::CancellationToken::new();
+            let stop = daemon_stop.clone();
+            let accept = tokio::spawn(daemon.accept(kernel.clone(), active, stop));
             eprintln!("vesperforge-harness: listening on http://{addr}");
             let (draining, started) = tokio::sync::oneshot::channel();
             let shutdown_kernel = kernel.clone();
+            let stop = daemon_stop.clone();
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 shutdown.await;
                 shutdown_kernel.begin_shutdown();
+                stop.cancel();
                 let _ = draining.send(());
             });
             let drain_deadline = async {
@@ -620,6 +702,13 @@ fn serve(args: Args) -> ExitCode {
                 result = server => result,
                 () = drain_deadline => Ok(()),
             };
+            daemon_stop.cancel();
+            kernel.shutdown().await;
+            let mut accept = accept;
+            if tokio::time::timeout(Duration::from_secs(5), &mut accept).await.is_err() {
+                accept.abort();
+                let _ = accept.await;
+            }
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {

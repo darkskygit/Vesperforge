@@ -424,6 +424,8 @@ fn spawn(
             workspace: parent.workspace.clone(),
             selection: parent.selection.clone(),
             interactive: false,
+            headless: parent.headless,
+            caller_env: parent.caller_env.clone(),
             inherited_guards,
             max_model_calls: None,
         };

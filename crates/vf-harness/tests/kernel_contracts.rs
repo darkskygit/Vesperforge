@@ -1116,6 +1116,7 @@ async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
         class: ExecClass::Mcp,
     }));
     let host = HostInjection {
+        caller_env: None,
         system_prompt: Some("You are a careful reviewer.".to_owned()),
         contributions: vec![Contribution {
             origin: Origin::UserGlobal,
@@ -1180,6 +1181,7 @@ async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
     let sessions = sql_count(dir.path(), "SELECT COUNT(*) FROM session");
     let shadow: Arc<dyn Tool> = h.gate.clone();
     let bad = HostInjection {
+        caller_env: None,
         system_prompt: None,
         contributions: vec![Contribution {
             origin: Origin::Session,

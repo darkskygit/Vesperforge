@@ -2,6 +2,10 @@
 //! JSON event per line with `--format json`, and stderr tool names and errors. Nobody can answer
 //! the run, so an approval it asks for denies the call, cancels the run and exits with `3`.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+
 use std::io::{IsTerminal, Read};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -10,7 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
-use vf_harness_proto::events::{ApprovalDecision, ContentPart, KernelCommand, RunPhase, ServerEvent};
+use vf_harness_proto::events::{ContentPart, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
 
 use crate::builtin::guard::PermissionMode;
@@ -56,7 +60,7 @@ pub async fn persist_search_index(kernel: SessionKernel, host: &str) {
 
 /// A new session, `<uid>` (its active branch) or `<uid>_<branch>`, or the latest session
 /// outside a team that works in the workspace.
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub enum Target {
     #[default]
     New,
@@ -64,7 +68,7 @@ pub enum Target {
     Continue,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct RunArgs {
     /// `-C`, which a resumed session must work in. `None` is the current directory.
     pub workspace: Option<PathBuf>,
@@ -121,9 +125,22 @@ struct End {
     error: Option<Failure>,
 }
 
-struct Output<O, E> {
-    out: O,
-    err: E,
+pub(super) trait RunOutput {
+    async fn write(&mut self, to_err: bool, bytes: &str);
+}
+
+impl<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin> RunOutput for (O, E) {
+    async fn write(&mut self, to_err: bool, text: &str) {
+        let _ = if to_err {
+            self.1.write_all(text.as_bytes()).await.and(self.1.flush().await)
+        } else {
+            self.0.write_all(text.as_bytes()).await.and(self.0.flush().await)
+        };
+    }
+}
+
+struct Output<T> {
+    target: T,
     json: bool,
     /// The streamed text of the answer segment that has not committed yet.
     streamed: String,
@@ -132,13 +149,10 @@ struct Output<O, E> {
     line_start: bool,
 }
 
-impl<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin> Output<O, E> {
+impl<T: RunOutput> Output<T> {
     /// A closed stdout or stderr must not keep the run from closing cleanly.
     async fn write(&mut self, to_err: bool, text: &str) {
-        let _ = match to_err {
-            true => self.err.write_all(text.as_bytes()).await.and(self.err.flush().await),
-            false => self.out.write_all(text.as_bytes()).await.and(self.out.flush().await),
-        };
+        self.target.write(to_err, text).await;
     }
 
     async fn answer(&mut self, text: &str) {
@@ -180,14 +194,34 @@ where
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let kernel = kernel.without_sandbox_grants();
+    run_to(kernel, args, (out, err), shutdown, None, None).await
+}
+
+pub(super) async fn run_to(
+    kernel: SessionKernel,
+    args: RunArgs,
+    target: impl RunOutput,
+    shutdown: impl Future<Output = u8>,
+    cwd: Option<PathBuf>,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
+) -> u8 {
+    let kernel = kernel.headless();
     let (streamed, split, line_start) = (String::new(), false, true);
-    let mut io = Output { out, err, json: args.json, streamed, split, line_start };
-    let (overlay, started) = match open(&kernel, &args).await {
+    let mut io = Output { target, json: args.json, streamed, split, line_start };
+    let forwarded = caller_env.is_some();
+    tokio::pin!(shutdown);
+    let opened = tokio::select! {
+        opened = open(&kernel, &args, cwd, caller_env) => opened,
+        code = &mut shutdown => return io.finish(None, "aborted", End {
+            error: Some(Failure(code, "aborted".into(), "a signal stopped the run".into())),
+            ..End::default()
+        }).await,
+    };
+    let (overlay, started) = match opened {
         Ok(opened) => opened,
         Err(fail) => return io.finish(None, "failed", End { error: Some(fail), ..End::default() }).await,
     };
-    let code = drive(&kernel, &args, overlay.addr().clone(), started, &mut io, shutdown).await;
+    let code = drive(&kernel, &args, overlay.addr().clone(), started, &mut io, shutdown, forwarded).await;
     if let Err(err) = kernel.stop_all_jobs(&overlay.addr().session).await {
         io.write(true, &format!("vesperforge-harness run: stop jobs: {err}\n")).await;
     }
@@ -200,8 +234,13 @@ where
 type Started = (PathBuf, PathSnapshot, EventStream, i64);
 
 /// Opens a session or attaches to the one the run continues, then starts the run.
-async fn open(kernel: &SessionKernel, args: &RunArgs) -> Result<(HostOverlay, Started), Failure> {
-    let raw = args.workspace.clone().map_or_else(std::env::current_dir, Ok);
+async fn open(
+    kernel: &SessionKernel,
+    args: &RunArgs,
+    cwd: Option<PathBuf>,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
+) -> Result<(HostOverlay, Started), Failure> {
+    let raw = args.workspace.clone().or(cwd).map_or_else(std::env::current_dir, Ok);
     let raw = raw.map_err(|err| invalid(&format!("current directory: {err}")))?;
     let workspace = kernel.validate_workspace(&raw).map_err(Failure::from);
     kernel.ensure_dynamic_models().await;
@@ -216,7 +255,7 @@ async fn open(kernel: &SessionKernel, args: &RunArgs) -> Result<(HostOverlay, St
     let (overlay, workspace) = match spec {
         None => {
             let workspace = workspace?;
-            let host = HostInjection::default();
+            let host = HostInjection { caller_env, ..HostInjection::default() };
             let (addr, overlay) = kernel.open_host(workspace.clone(), host, Some(owner)).await?;
             if let Some(mode) = args.permission {
                 kernel.set_permission_mode(&addr.session, kernel.honest_mode(mode))?;
@@ -234,7 +273,7 @@ async fn open(kernel: &SessionKernel, args: &RunArgs) -> Result<(HostOverlay, St
                 kernel.set_permission_mode(&target.addr.session, kernel.honest_mode(mode))?;
             }
             select(kernel, &target.addr, args)?;
-            let host = HostInjection::default();
+            let host = HostInjection { caller_env, ..HostInjection::default() };
             (kernel.attach_host(&target.addr, host, Some(owner), false).await?.overlay, target.workspace)
         }
     };
@@ -259,13 +298,14 @@ fn select(kernel: &SessionKernel, addr: &SessionAddr, args: &RunArgs) -> Result<
     Ok(())
 }
 
-async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
+async fn drive(
     kernel: &SessionKernel,
     args: &RunArgs,
     addr: SessionAddr,
     (workspace, snapshot, mut events, run): Started,
-    io: &mut Output<O, E>,
+    io: &mut Output<impl RunOutput>,
     shutdown: impl Future<Output = u8>,
+    forwarded: bool,
 ) -> u8 {
     if io.json {
         let mut line = json!({"type": "run_started", "session_uid": addr.session, "branch_id": addr.branch,
@@ -295,9 +335,13 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
                 None => { timer.as_mut().reset(cancel(124, &mut stop)); continue }
             },
             code = &mut shutdown, if stop.is_none() => {
-                stop = Some(code);
-                kernel.begin_shutdown();
-                timer.as_mut().reset(Instant::now() + DRAIN);
+                if forwarded {
+                    timer.as_mut().reset(cancel(code, &mut stop));
+                } else {
+                    stop = Some(code);
+                    kernel.begin_shutdown();
+                    timer.as_mut().reset(Instant::now() + DRAIN);
+                }
                 continue;
             }
         };
@@ -344,15 +388,9 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
                 }
             }
             ServerEvent::Error { code, message, .. } => end.error = Some(Failure(1, code, message)),
-            // Deny first so the call records the denial, then cancel so no model sees it.
-            ServerEvent::ApprovalRequested { approval, .. } if stop.is_none() => {
-                let deny = KernelCommand::Resolve { approval, decision: ApprovalDecision::Deny };
-                if let Err(err) = kernel.dispatch(deny).await {
-                    io.write(true, &format!("vesperforge-harness run: deny: {err}\n")).await;
-                }
-                timer.as_mut().reset(cancel(3, &mut stop));
-            }
-            ServerEvent::UserQuestionRequested { .. } if stop.is_none() => timer.as_mut().reset(cancel(3, &mut stop)),
+            // The driver records the denial in the same transaction as the request.
+            ServerEvent::ApprovalRequested { .. } | ServerEvent::UserQuestionRequested { .. }
+                if stop.is_none() => timer.as_mut().reset(cancel(3, &mut stop)),
             ServerEvent::RunState { phase: p, .. } if !matches!(p, RunPhase::Running | RunPhase::Parked) => phase = Some(p),
             _ => {}
         }
@@ -364,6 +402,7 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
         (Some(code), _) => (code, "aborted", "a signal stopped the run"),
         (None, _) if budget => (4, "max_turns", ""),
         (None, Some(RunPhase::Done)) => (0, "done", ""),
+        (None, Some(RunPhase::Aborted)) => (5, "aborted", "another client stopped the run"),
         _ => (1, "failed", ""),
     };
     end.error = match (code, end.error.take()) {
@@ -483,8 +522,7 @@ mod tests {
                 .subscribe(&addr, Cursor::After(u64::try_from(cursor).unwrap()))
                 .unwrap();
             let mut io = Output {
-                out: Vec::new(),
-                err: Vec::new(),
+                target: (Vec::new(), Vec::new()),
                 json: false,
                 streamed: String::new(),
                 split: false,
@@ -497,11 +535,12 @@ mod tests {
                 (workspace.clone(), snapshot.clone(), events, run),
                 &mut io,
                 std::future::pending(),
+                false,
             )
             .await;
             assert_eq!(code, 0);
-            assert_eq!(io.out, b"Half a draft\nComplete answer\n");
-            assert!(io.err.is_empty());
+            assert_eq!(io.target.0, b"Half a draft\nComplete answer\n");
+            assert!(io.target.1.is_empty());
         }
     }
 }

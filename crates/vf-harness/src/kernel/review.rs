@@ -516,6 +516,7 @@ impl SessionKernel {
         addr: &SessionAddr,
         request: ReviewRequest,
     ) -> Result<ReviewStarted, KernelError> {
+        self.reap_peers()?;
         let focus = request
             .focus
             .as_deref()
@@ -923,6 +924,7 @@ impl SessionKernel {
             return ToolOutput::error(format!("Denied by policy ({})", verdict.reason));
         }
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: job.root.clone(),
             run: REVIEW_RUN,
         };

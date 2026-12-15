@@ -149,6 +149,8 @@ async fn draft_ticks_checkpoint_twelve_slots_in_one_transaction_and_close_seals_
             workspace: dir.path().to_owned(),
             selection: None,
             interactive: false,
+            headless: false,
+            caller_env: None,
             inherited_guards: Vec::new(),
             max_model_calls: None,
         };
@@ -212,4 +214,43 @@ async fn draft_ticks_checkpoint_twelve_slots_in_one_transaction_and_close_seals_
             .any(|node| node.kind == NodeKind::Assistant && node.body == "字".repeat(32) + "末")
     );
     assert_eq!(counts(), (12, 1));
+}
+
+#[tokio::test]
+async fn a_full_subscription_channel_retries_only_unsent_draft_bytes() {
+    let (_dir, kernel, addr) = fixture().await;
+    let start = RunStart {
+        run_id: 1,
+        epoch: 1,
+        session_id: 1,
+        workspace: PathBuf::new(),
+        selection: None,
+        interactive: false,
+        headless: false,
+        caller_env: None,
+        inherited_guards: Vec::new(),
+        max_model_calls: None,
+    };
+    let draft = kernel.begin_live_draft(&addr, &start, 1, None);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut cursor = super::super::DraftCursor::default();
+    let mut draft = lock(&draft);
+    (draft.reasoning, draft.text) = ("reason".into(), "first".into());
+
+    assert!(cursor.send(&tx, start.run_id, &draft, 1, 1));
+    assert!(matches!(rx.try_recv().unwrap().ev,
+        ServerEvent::ReasoningDelta { delta, .. } if delta == "reason"));
+    assert!(!cursor.send(&tx, start.run_id, &draft, 1, 1));
+
+    draft.text.push_str(" second");
+    assert!(cursor.send(&tx, start.run_id, &draft, 1, 1));
+    assert!(matches!(rx.try_recv().unwrap().ev,
+        ServerEvent::TokenDelta { delta, .. } if delta == "first"));
+    assert!(!cursor.send(&tx, start.run_id, &draft, 1, 1));
+    assert!(matches!(rx.try_recv().unwrap().ev,
+        ServerEvent::TokenDelta { delta, .. } if delta == " second"));
+
+    draft.text.truncate(5);
+    assert!(!cursor.send(&tx, start.run_id, &draft, 1, 1));
+    assert!(rx.try_recv().is_err());
 }

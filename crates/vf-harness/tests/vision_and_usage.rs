@@ -257,6 +257,7 @@ async fn attach_without_a_system_prompt_keeps_the_branch_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());
     let host = |prompt: Option<&str>| HostInjection {
+        caller_env: None,
         system_prompt: prompt.map(str::to_owned),
         contributions: Vec::new(),
     };
@@ -374,6 +375,7 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
         .await
         .unwrap();
     let peer_host = || HostInjection {
+        caller_env: None,
         system_prompt: None,
         contributions: vec![
             Contribution {
@@ -450,6 +452,7 @@ async fn an_empty_reattach_drops_the_tools_of_the_previous_host() {
         .open(
             ws,
             HostInjection {
+                caller_env: None,
                 system_prompt: None,
                 contributions: vec![Contribution {
                     origin: Origin::Session,

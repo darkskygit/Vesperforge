@@ -38,7 +38,7 @@ mod tool_action;
 mod tree;
 pub mod workspace_git;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,6 +216,7 @@ pub struct HostInjection {
     /// `None` on attach keeps the system prompt the branch already has.
     pub system_prompt: Option<String>,
     pub contributions: Vec<Contribution>,
+    pub caller_env: Option<Arc<BTreeMap<String, String>>>,
 }
 
 /// Keeps a host overlay attached until its owner drops it or another host replaces it.
@@ -223,6 +224,7 @@ pub(crate) struct HostOverlay {
     registry: Arc<Registry>,
     addr: SessionAddr,
     owner: watch::Receiver<()>,
+    caller_env: Option<Arc<BTreeMap<String, String>>>,
 }
 
 pub(crate) struct AttachedHost {
@@ -553,7 +555,7 @@ impl DraftCursor {
             (true, &draft.reasoning, &mut self.reasoning),
             (false, &draft.text, &mut self.text),
         ] {
-            if text.len() == *sent {
+            if text.len() <= *sent {
                 continue;
             }
             if tx.capacity() == 0 {
@@ -624,6 +626,7 @@ struct Inner {
     teams: team::budget::Teams,
     /// Serializes member wakes of this process. Held only across one wake's short transaction.
     wake_gate: Mutex<()>,
+    reap_gate: Mutex<()>,
     team_pulses: team::activity::Pulses,
     jobs: jobs::JobManager,
     log_poll: Duration,
@@ -648,6 +651,7 @@ impl Drop for Inner {
 pub struct SessionKernel {
     inner: Arc<Inner>,
     sandbox_grants: bool,
+    headless: bool,
     model_windows: Arc<Mutex<ModelWindowCache>>,
 }
 
@@ -693,6 +697,43 @@ fn active_run(
             })
         })
         .optional()?)
+}
+
+/// The parent of the draft sealed by a crash, if sealing was the latest branch move.
+fn recovered_head(
+    conn: &Connection,
+    session: i64,
+    addr: &SessionAddr,
+    branch: &tree::BranchRow,
+) -> Result<Option<Option<i64>>, KernelError> {
+    Ok(conn.query_row(
+        "WITH moved AS (
+             SELECT json_extract(payload_json, '$.run') AS run FROM change_log
+             WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2
+             AND json_extract(payload_json, '$.ev.type') = 'branch_moved'
+             AND json_extract(payload_json, '$.ev.rev') = ?3
+             AND json_extract(payload_json, '$.ev.head_node_id') = ?4
+         )
+         SELECT json_extract(log.payload_json, '$.ev.node.parent_id')
+         FROM change_log log JOIN moved ON json_extract(log.payload_json, '$.run') = moved.run
+         WHERE log.session_id = ?1 AND json_extract(log.payload_json, '$.addr.branch') = ?2
+         AND json_extract(log.payload_json, '$.ev.type') = 'node_committed'
+         AND json_extract(log.payload_json, '$.ev.node.meta.reason') = 'crashed'
+         ORDER BY log.seq LIMIT 1",
+        params![session, addr.branch, branch.rev as i64, branch.head],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+fn branch_revision_matches(
+    conn: &Connection,
+    session: i64,
+    addr: &SessionAddr,
+    branch: &tree::BranchRow,
+    expected: u64,
+) -> Result<bool, KernelError> {
+    Ok(branch.rev == expected || (expected.checked_add(1) == Some(branch.rev)
+        && recovered_head(conn, session, addr, branch)?.is_some()))
 }
 
 /// The context limits the latest context setting on `path` records.
@@ -1028,6 +1069,7 @@ impl SessionKernel {
         let (search_wake, search_woken) = std::sync::mpsc::sync_channel(1);
         let kernel = Self {
             sandbox_grants: true,
+            headless: false,
             model_windows: Arc::default(),
             inner: Arc::new(Inner {
                 shutdown_token: tokio_util::sync::CancellationToken::new(),
@@ -1068,6 +1110,7 @@ impl SessionKernel {
                 human_approved: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
                 wake_gate: Mutex::new(()),
+                reap_gate: Mutex::new(()),
                 team_pulses: team::activity::Pulses::default(),
                 jobs: jobs::JobManager::default(),
                 log_poll: cfg
@@ -1093,8 +1136,7 @@ impl SessionKernel {
             kernel.sync_search();
         }
         kernel.recover_dead_runs()?;
-        kernel.recover_lost_jobs()?;
-        kernel.recover_backend_tasks()?;
+        kernel.recover_lost_jobs_of("")?;
         drop(kernel.cached_model_windows());
         Ok(kernel)
     }
@@ -1103,6 +1145,11 @@ impl SessionKernel {
     pub fn without_sandbox_grants(mut self) -> Self {
         self.sandbox_grants = false;
         self
+    }
+
+    pub(crate) fn headless(mut self) -> Self {
+        self.headless = true;
+        self.without_sandbox_grants()
     }
 
     /// Instance id of this process, the `owner` of every run it drives.
@@ -1240,31 +1287,60 @@ impl SessionKernel {
         self.sync_search();
     }
 
-    fn peer_log_poll(&self) -> Option<Duration> {
-        if self.inner.log_poll_explicit {
-            return Some(self.inner.log_poll);
-        }
-        let own = format!("proc-{}.lock", self.owner());
-        let peers = std::fs::read_dir(&self.inner.locks_dir).ok().is_some_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry.file_name().to_str().is_some_and(|name| {
-                    name != own && name.starts_with("proc-") && name.ends_with(".lock")
-                })
+    fn peer_owners(&self) -> impl Iterator<Item = String> + use<> {
+        let own = self.owner().to_owned();
+        std::fs::read_dir(&self.inner.locks_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(move |entry| {
+                let name = entry.file_name();
+                let owner = name.to_str()?.strip_prefix("proc-")?.strip_suffix(".lock")?;
+                (owner != own && !owner.is_empty()
+                    && owner.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+                    .then(|| owner.to_owned())
             })
-        });
-        peers.then_some(self.inner.log_poll)
+    }
+
+    fn reap_peers(&self) -> Result<(), KernelError> {
+        for owner in self.peer_owners() {
+            self.reap_dead_owner(&owner)?;
+        }
+        Ok(())
     }
 
     fn log_poll_timer(&self) -> tokio::time::Sleep {
-        tokio::time::sleep(self.peer_log_poll().unwrap_or(Duration::from_secs(5)))
+        let interval = if self.inner.log_poll_explicit || self.peer_owners().next().is_some() {
+            self.inner.log_poll
+        } else {
+            Duration::from_secs(5)
+        };
+        tokio::time::sleep(interval)
     }
 
     async fn cross_process_poll(&self, mut timer: std::pin::Pin<&mut tokio::time::Sleep>) {
         loop {
             timer.as_mut().await;
-            let interval = self.peer_log_poll();
-            timer.as_mut().reset(tokio::time::Instant::now() + interval.unwrap_or(Duration::from_secs(5)));
-            if interval.is_some() {
+            let mut owners = self.peer_owners().peekable();
+            let peers = owners.peek().is_some();
+            let poll = peers || self.inner.log_poll_explicit;
+            let interval = if poll { self.inner.log_poll } else { Duration::from_secs(5) };
+            timer.as_mut().reset(tokio::time::Instant::now() + interval);
+            if peers {
+                let kernel = self.clone();
+                let recovered = tokio::task::spawn_blocking(move || {
+                    for owner in owners {
+                        kernel.reap_dead_owner(&owner)?;
+                    }
+                    Ok::<_, KernelError>(())
+                }).await;
+                match recovered {
+                    Ok(Ok(())) => (),
+                    Ok(Err(err)) => eprintln!("vf-harness: recover peer: {err}"),
+                    Err(err) => eprintln!("vf-harness: peer recovery task: {err}"),
+                }
+            }
+            if poll {
                 return;
             }
         }
@@ -1449,7 +1525,7 @@ impl SessionKernel {
             branch: "main".to_owned(),
         };
         let prompt_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
-        let overlay = self.host_overlay(&addr, owner.as_ref());
+        let overlay = self.host_overlay(&addr, owner.as_ref(), host.caller_env.clone());
         let config = self.mount(&addr, &cwd, host, prompt_blob, owner)?;
         let envs = self.write(|tx| {
             let now = db::now_ms();
@@ -1487,7 +1563,8 @@ impl SessionKernel {
         owner: Option<watch::Sender<()>>,
         replay: bool,
     ) -> Result<AttachedHost, KernelError> {
-        let overlay = self.host_overlay(addr, owner.as_ref());
+        self.reap_peers()?;
+        let overlay = self.host_overlay(addr, owner.as_ref(), host.caller_env.clone());
         let supplied_blob = self.store_host_prompt(host.system_prompt.as_deref())?;
         let (envs, selection, history) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
@@ -1553,11 +1630,13 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
         owner: Option<&watch::Sender<()>>,
+        caller_env: Option<Arc<BTreeMap<String, String>>>,
     ) -> Option<HostOverlay> {
         owner.map(|owner| HostOverlay {
             registry: self.inner.registry.clone(),
             addr: addr.clone(),
             owner: owner.subscribe(),
+            caller_env,
         })
     }
 
@@ -2013,6 +2092,7 @@ impl SessionKernel {
         overlay: Option<&HostOverlay>,
         max_model_calls: Option<std::num::NonZeroUsize>,
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         if content.is_empty() {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
         }
@@ -2039,7 +2119,9 @@ impl SessionKernel {
                 return Ok((duplicate_ack(&env), Vec::new(), None, None));
             }
             let b = tree::branch(tx, s.id, &addr)?;
-            if expected_head.is_some() && expected_head != b.head {
+            if expected_head.is_some() && expected_head != b.head
+                && recovered_head(tx, s.id, &addr, &b)? != Some(expected_head)
+            {
                 return Err(KernelError::Stale(format!(
                     "branch head is {:?}, not {expected_head:?}",
                     b.head
@@ -2112,6 +2194,8 @@ impl SessionKernel {
         }
         if let Some(mut start) = start {
             start.max_model_calls = max_model_calls;
+            start.headless = self.headless;
+            start.caller_env = overlay.and_then(|overlay| overlay.caller_env.clone());
             self.start_driver(addr, start);
         }
         Ok(ack)
@@ -2288,6 +2372,8 @@ impl SessionKernel {
             workspace,
             selection,
             interactive,
+            headless: false,
+            caller_env: None,
             inherited_guards: Vec::new(),
             max_model_calls: None,
         };
@@ -2312,6 +2398,7 @@ impl SessionKernel {
         turn_key: &str,
         content: &[ContentPart],
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         if content.is_empty() {
             return Err(KernelError::Invalid("steer content is empty".to_owned()));
         }
@@ -2381,25 +2468,41 @@ impl SessionKernel {
     }
 
     fn cancel(&self, addr: &SessionAddr) -> Result<Ack, KernelError> {
-        let run: Option<(i64, String)> = self.with_db(|conn| {
+        let run: Option<(i64, String, String)> = self.with_db(|conn| {
             let s = tree::session(conn, &addr.session)?;
             team::admit_write(conn, s.id)?;
-            let sql = format!(
-                "SELECT id, owner FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE} ORDER BY id DESC LIMIT 1"
-            );
-            Ok(conn
-                .query_row(&sql, params![s.id, addr.branch], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?)
+            Ok(conn.query_row(
+                "SELECT id, owner, status FROM run WHERE session_id = ?1 AND branch_id = ?2
+                 AND status != 'fenced' ORDER BY status IN ('running', 'parked') DESC, id DESC LIMIT 1",
+                params![s.id, addr.branch],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?)
         })?;
-        let Some((run_id, owner)) = run else {
+        let interrupted = |run_id| Ok(Ack {
+            run: Some(run_id),
+            branch: Some(addr.branch.clone()),
+            status: Some("interrupted".to_owned()),
+            ..Ack::default()
+        });
+        let live = run.as_ref().filter(|(_, _, status)| matches!(status.as_str(), "running" | "parked"));
+        let Some((run_id, owner, _)) = live else {
             if self.cancel_backend_branch(addr)? {
                 return Ok(Ack { branch: Some(addr.branch.clone()), status: Some("cancelling".into()), ..Ack::default() });
             }
+            if let Some((run_id, owner, status)) = run
+                && owner != self.owner() && status == "interrupted"
+            {
+                return interrupted(run_id);
+            }
             return Err(KernelError::NotFound(format!("no running turn on branch {}", addr.branch)));
         };
-        if owner != self.inner.owner {
+        let run_id = *run_id;
+        if owner != self.owner() {
+            if self.reap_dead_owner(owner)? || self.with_db(|conn| {
+                Ok(conn.query_row("SELECT status = 'interrupted' FROM run WHERE id = ?1", [run_id], |row| row.get(0))?)
+            })? {
+                return interrupted(run_id);
+            }
             return Err(KernelError::Conflict(
                 "the running turn belongs to another process".to_owned(),
             ));
@@ -2459,6 +2562,7 @@ impl SessionKernel {
         expected_head: Option<Option<i64>>,
         choice: ModelChoice,
     ) -> Result<(Ack, ModelSelection), KernelError> {
+        self.reap_peers()?;
         let request = op_fingerprint(
             "select_model",
             json!({
@@ -2486,6 +2590,7 @@ impl SessionKernel {
             }
             if let Some(expected) = expected_head
                 && expected != b.head
+                && recovered_head(tx, s.id, addr, &b)? != Some(expected)
             {
                 return Err(KernelError::Stale(format!(
                     "branch head is {:?}, not {expected:?}",
@@ -2601,6 +2706,7 @@ impl SessionKernel {
         value: Value,
         overlay: Option<&HostOverlay>,
     ) -> Result<(Ack, Option<ModelSelection>), KernelError> {
+        self.reap_peers()?;
         let request = op_fingerprint(
             "set_config",
             json!({ "addr": addr, "key": key, "value": value }),
@@ -2728,6 +2834,7 @@ impl SessionKernel {
         approval: &ApprovalId,
         decision: ApprovalDecision,
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         let state = match decision {
             ApprovalDecision::Allow | ApprovalDecision::AllowSession => "approved",
             ApprovalDecision::Deny => "denied",
@@ -2825,6 +2932,7 @@ impl SessionKernel {
         answer: &vf_harness_proto::plan::AskUserAnswer,
         skipped: bool,
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         let request = op_fingerprint(
             "answer_user",
             json!({
@@ -2960,6 +3068,7 @@ impl SessionKernel {
         to: i64,
         expected_rev: u64,
     ) -> Result<Ack, KernelError> {
+        self.reap_peers()?;
         let request = op_fingerprint(
             "move_head",
             json!({ "addr": addr, "to": to, "expected_rev": expected_rev }),
@@ -2971,13 +3080,14 @@ impl SessionKernel {
                 return Ok((duplicate_ack(&env), Vec::new(), None, None));
             }
             tree::node(tx, &addr.session, to)?;
-            let changed = tx.execute(
-                "UPDATE branch SET head_node_id = ?1, rev = rev + 1, updated_ms = ?2 WHERE session_id = ?3 AND id = ?4 AND rev = ?5",
-                params![to, db::now_ms(), s.id, addr.branch, i64::try_from(expected_rev).unwrap_or(-1)],
-            )?;
-            if changed != 1 {
+            let branch = tree::branch(tx, s.id, addr)?;
+            if !branch_revision_matches(tx, s.id, addr, &branch, expected_rev)? {
                 return Err(KernelError::Stale(format!("branch {} is not at rev {expected_rev}", addr.branch)));
             }
+            tx.execute(
+                "UPDATE branch SET head_node_id = ?1, rev = rev + 1, updated_ms = ?2 WHERE session_id = ?3 AND id = ?4 AND rev = ?5",
+                params![to, db::now_ms(), s.id, addr.branch, branch.rev as i64],
+            )?;
             let updated_siblings =
                 tree::siblings_updates_for_head(tx, s.id, &addr.session, &addr.branch, Some(to))?;
             let tree_rev = tree::last_seq(tx, s.id, &addr.branch)? + 1;
@@ -3000,7 +3110,7 @@ impl SessionKernel {
                 Some(op.0.as_str()),
                 addr,
                 None,
-                branch_moved(addr, Some(to), expected_rev + 1),
+                branch_moved(addr, Some(to), branch.rev + 1),
             )?;
             let moved_seq = moved_ev.seq;
             let mut envs = vec![tree_ev, moved_ev];
@@ -3180,6 +3290,7 @@ impl SessionKernel {
         branch: Option<&str>,
         limit: usize,
     ) -> Result<SessionTreeView, KernelError> {
+        self.reap_peers()?;
         self.with_db(|conn| {
             let tx = conn.transaction()?;
             let s = tree::session(&tx, session_uid)?;
@@ -3215,6 +3326,7 @@ impl SessionKernel {
         target_node_id: i64,
         placement: TreeNavigatePlacement,
     ) -> Result<TreeNavigatePreview, KernelError> {
+        self.reap_peers()?;
         self.with_db(|conn| {
             let tx = conn.transaction()?;
             let s = tree::session(&tx, session_uid)?;
@@ -3263,6 +3375,7 @@ impl SessionKernel {
         branch: Option<&str>,
         req: TreeNavigateRequest,
     ) -> Result<TreeNavigateResponse, KernelError> {
+        self.reap_peers()?;
         if req.summarize_abandoned {
             self.ensure_dynamic_models().await;
         }
@@ -3302,7 +3415,7 @@ impl SessionKernel {
                 };
                 let current = tree::branch(&tx, s.id, &current_addr)?;
                 if let Some(expected_rev) = req.expected_rev
-                    && current.rev != expected_rev
+                    && !branch_revision_matches(&tx, s.id, &current_addr, &current, expected_rev)?
                 {
                     return Err(KernelError::Stale(format!(
                         "branch {current_branch} is at rev {}, not {expected_rev}",
@@ -3376,7 +3489,7 @@ impl SessionKernel {
             };
             let current = tree::branch(tx, s.id, &current_addr)?;
             if let Some(expected_rev) = req.expected_rev
-                && current.rev != expected_rev
+                && !branch_revision_matches(tx, s.id, &current_addr, &current, expected_rev)?
             {
                 return Err(KernelError::Stale(format!(
                     "branch {current_branch} is at rev {}, not {expected_rev}",
@@ -4069,6 +4182,7 @@ impl SessionKernel {
 
     /// Reads the committed state of one branch.
     pub fn snapshot(&self, addr: &SessionAddr) -> Result<PathSnapshot, KernelError> {
+        self.reap_peers()?;
         let (mut snapshot, workspace) = self.with_db(|conn| {
             // One read transaction, so the nodes, the run and `last_seq` come from one commit.
             let tx = conn.transaction()?;
@@ -4410,31 +4524,48 @@ impl SessionKernel {
                 "SELECT owner FROM run WHERE {LIVE} AND owner != ?1
                  UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1
                  UNION SELECT owner FROM host_action_pending WHERE state = 'pending' AND owner != ?1
-                 UNION SELECT owner FROM branch_review WHERE status = 'running' AND owner != ?1"
+                 UNION SELECT owner FROM branch_review WHERE status = 'running' AND owner != ?1
+                 UNION SELECT owner FROM background_job WHERE status = 'running' AND owner NOT IN (?1, '')
+                 UNION SELECT owner FROM backend_task WHERE owner != ?1"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
+            let rows = stmt.query_map([self.owner()], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
         })?;
         let mut recovered = 0;
         for owner in owners {
-            match ProcLock::claim_dead(&self.inner.locks_dir, &owner) {
-                Ok(Some(dead)) => {
-                    recovered += self.recover_owner(&owner)?;
-                    if let Err(err) = dead.retire() {
-                        eprintln!("vf-harness: could not remove lock of {owner}: {err}");
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => eprintln!("vf-harness: skipping runs of owner {owner:?}: {err}"),
-            }
+            recovered += self.reap_owner(&owner)?.unwrap_or_default();
         }
         Ok(recovered)
     }
 
+    /// Claims a dead peer once and settles its durable work before retiring the lock.
+    pub fn reap_dead_owner(&self, foreign_owner: &str) -> Result<bool, KernelError> {
+        Ok(self.reap_owner(foreign_owner)?.is_some())
+    }
+
+    fn reap_owner(&self, owner: &str) -> Result<Option<usize>, KernelError> {
+        if owner == self.owner() {
+            return Ok(None);
+        }
+        let gate = lock(&self.inner.reap_gate);
+        let Some(dead) = ProcLock::claim_dead(&self.inner.locks_dir, owner)? else {
+            return Ok(None);
+        };
+        let (count, sessions) = self.recover_owner(owner)?;
+        self.recover_lost_jobs_of(owner)?;
+        self.recover_backend_tasks_of(owner)?;
+        dead.retire()?;
+        drop(gate);
+        for session in sessions {
+            self.wake_team(session);
+        }
+        Ok(Some(count))
+    }
+
     /// Closes the runs of a dead owner. Its team members then pick up the posts that still wait
     /// for them, so a post committed just before the crash is adopted once by a new run.
-    fn recover_owner(&self, owner: &str) -> Result<usize, KernelError> {
+    fn recover_owner(&self, owner: &str) -> Result<(usize, Vec<i64>), KernelError> {
         let (count, sessions, envs) = self.write(|tx| {
             let sql = format!(
                 "SELECT r.id, r.epoch, s.uid, r.branch_id, s.id FROM run r JOIN session s ON s.id = r.session_id
@@ -4465,10 +4596,7 @@ impl SessionKernel {
             Ok((runs.len(), sessions, envs))
         })?;
         self.emit(envs);
-        for session in sessions {
-            self.wake_team(session);
-        }
-        Ok(count)
+        Ok((count, sessions))
     }
 
     /// Ends a run in one transaction: seals a non-empty draft as interrupted nodes, marks
@@ -4520,7 +4648,10 @@ impl SessionKernel {
                     call_node_id: None,
                     call_id: None,
                     body,
-                    meta: Some(json!({ "interrupted": true })),
+                    meta: Some(match steer_reason {
+                        Some(reason) => json!({ "interrupted": true, "reason": reason }),
+                        None => json!({ "interrupted": true }),
+                    }),
                 },
             )?;
             parent = Some(id);

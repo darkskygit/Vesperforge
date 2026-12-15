@@ -863,6 +863,7 @@ impl SessionKernel {
 
     /// One page of the sessions a person can pick, newest first and in a stable order.
     pub fn list_sessions(&self, query: &SessionQuery) -> Result<SessionPage, KernelError> {
+        self.reap_peers()?;
         let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
         let after = query.after.as_deref().map(parse_cursor).transpose()?;
         let (time, id) = after.unwrap_or((i64::MAX, i64::MAX));
@@ -1738,6 +1739,7 @@ impl SessionKernel {
         uid: &str,
         request: RevertDiffRequest,
     ) -> Result<RevertDiffResult, KernelError> {
+        self.reap_peers()?;
         enum Target {
             Git { root: PathBuf, base: Option<String> },
             Copy { base_dir: PathBuf, root: PathBuf },

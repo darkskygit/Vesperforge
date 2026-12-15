@@ -918,6 +918,7 @@ async fn inplace_repo_sandbox_pins_dot_git_and_blocks_control_writes() {
         let command = cmd.to_owned();
         async move {
             let ctx = ToolCtx {
+                caller_env: None,
                 workspace: ws,
                 run: RunPolicy {
                     access,

@@ -1422,6 +1422,7 @@ async fn host_driver_conflicts_only_with_the_project_in_its_workspace_on_open_an
     let f = Fixture::new(vec![], false).await;
     let other = tempfile::tempdir().unwrap();
     let host = || HostInjection {
+        caller_env: None,
         system_prompt: None,
         contributions: vec![Contribution {
             origin: Origin::Session,
@@ -1484,6 +1485,7 @@ async fn a_host_without_a_driver_can_reopen_a_missing_workspace() {
         .attach(
             &addr,
             HostInjection {
+                caller_env: None,
                 system_prompt: Some("offline".into()),
                 contributions: vec![],
             },

@@ -334,6 +334,8 @@ impl SessionKernel {
                     workspace,
                     selection,
                     interactive: false,
+                    headless: false,
+                    caller_env: None,
                     inherited_guards: Vec::new(),
                     max_model_calls: None,
                 },

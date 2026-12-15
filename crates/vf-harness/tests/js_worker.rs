@@ -158,6 +158,7 @@ async fn failed_js_self_test_retains_the_previous_revision() {
         tool.call(
             json!({"value": "retained"}),
             &ToolCtx {
+                caller_env: None,
                 workspace,
                 run: RunPolicy::HOST
             }
@@ -191,6 +192,7 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
             .tool("test.echo")
             .unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: workspace.clone(),
             run: RunPolicy::HOST,
         };
@@ -283,6 +285,7 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
         tool.call(
             json!({"value": "scoped"}),
             &ToolCtx {
+                caller_env: None,
                 workspace,
                 run: RunPolicy::HOST
             }
@@ -306,6 +309,7 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
         tool.call(
             json!({}),
             &ToolCtx {
+                caller_env: None,
                 workspace: other,
                 run: RunPolicy::HOST
             }

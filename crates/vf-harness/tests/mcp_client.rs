@@ -321,6 +321,7 @@ async fn call(registry: &Registry, workspace: &Path, args: Value) -> ToolOutput 
     bounded(tool.call(
         args,
         &ToolCtx {
+            caller_env: None,
             workspace: workspace.into(),
             run: RunPolicy::HOST,
         },
@@ -674,6 +675,7 @@ async fn acp_can_mount_a_session_tool_over_the_user_default() {
                 bounded(tool.call(
                     json!({}),
                     &ToolCtx {
+                        caller_env: None,
                         workspace: f.work.clone(),
                         run: RunPolicy::HOST
                     }

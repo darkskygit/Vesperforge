@@ -242,6 +242,7 @@ async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
     std::fs::write(&blocked, "private").unwrap();
     std::fs::write(&open, "public").unwrap();
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: root.clone(),
         run: RunPolicy::HOST,
     };
@@ -307,6 +308,7 @@ async fn built_in_read_and_write_share_additional_roots() {
         .push(extra.to_str().unwrap().into());
     let tools = core_tools_with_sandbox_policy(Some(policy));
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: root,
         run: RunPolicy::HOST,
     };
@@ -429,6 +431,7 @@ esac
             Self {
                 _dir: dir,
                 ctx: ToolCtx {
+                    caller_env: None,
                     workspace,
                     run: RunPolicy::HOST,
                 },
@@ -786,6 +789,7 @@ mod native {
             .find(|tool| tool.spec().name == "bash")
             .unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: workspace.to_owned(),
             run: RunPolicy::HOST,
         };
@@ -968,6 +972,7 @@ mod native {
             .find(|tool| tool.spec().name == "read")
             .unwrap();
         let ctx = ToolCtx {
+            caller_env: None,
             workspace: home,
             run: RunPolicy::HOST,
         };

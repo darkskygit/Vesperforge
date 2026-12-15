@@ -2020,6 +2020,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
     assert!(h.registry.pin(&addr).tool("mcp__docs__hang").is_some());
     let mark = mock.calls.lock().unwrap().len();
     let ctx = ToolCtx {
+        caller_env: None,
         workspace: dir.path().to_owned(),
         run: RunPolicy::HOST,
     };
