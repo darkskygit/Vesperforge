@@ -370,7 +370,7 @@ fn format_wake_body(meta: &JobWakeMeta, tail_summary: &[String]) -> String {
 impl SessionKernel {
     /// Emits a volatile event (`seq: None`) directly to live subscribers without writing SQLite.
     pub(super) fn emit_volatile(&self, addr: &SessionAddr, run: Option<i64>, ev: ServerEvent) {
-        let _ = self.inner.bus.send(BusEvent {
+        self.inner.bus.sessions.send(addr.session.as_str(), || BusEvent::Envelope {
             envelope: Envelope {
                 addr: addr.clone(),
                 run,
@@ -799,7 +799,7 @@ impl SessionKernel {
             let emit_job = task_entry.job_id.clone();
             let coalesced = CoalescingSink::new(Arc::new(move |chunk: String| {
                 if let Some(inner) = emit_weak.upgrade() {
-                    let _ = inner.bus.send(BusEvent {
+                    inner.bus.sessions.send(emit_uid.as_str(), || BusEvent::Envelope {
                         envelope: Envelope {
                             addr: emit_addr.clone(),
                             run: None,
@@ -1543,7 +1543,7 @@ mod tests {
             selection: None, interactive: false, inherited_guards: Vec::new(), max_model_calls: None,
         };
         assert!(matches!(
-            kernel.finish_if_idle(&member, &start, None, true).unwrap(),
+            kernel.finish_if_idle(&member, &start, None, true).await.unwrap(),
             super::super::driver::IdleFinish::Busy
         ));
         assert!(!lock(&entry.state).stop_requested);
@@ -1606,9 +1606,11 @@ mod tests {
         let holder = {
             let kernel = kernel.clone();
             std::thread::spawn(move || {
-                let _db = lock(&kernel.inner.db);
-                locked_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
+                kernel.write(move |_| {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                }).unwrap();
             })
         };
         locked_rx.recv().unwrap();

@@ -19,8 +19,8 @@ use crate::ext::{Origin, RegistrySnapshot};
 
 const TEXT_LIMIT: usize = 32 * 1024;
 
-struct Reply<'a> {
-    binding: Option<HookBinding<'a>>,
+struct Reply {
+    binding: Option<HookBinding<'static>>,
     // Project grants are positive log sequences. Local providers use zero.
     grant: u64,
     plugin: String,
@@ -29,7 +29,7 @@ struct Reply<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Effects<'a>(Vec<Reply<'a>>);
+pub(super) struct Effects(Vec<Reply>);
 
 /// The next driver decision can await another provider and refresh the step.
 /// Keep the exact provider so a namesake cannot authorize an old flow.
@@ -58,13 +58,13 @@ impl Flow {
 }
 
 #[derive(Default)]
-pub(super) struct Accepted<'a> {
+pub(super) struct Accepted {
     text: Vec<(String, String)>,
-    flow: Option<(Directive, HookBinding<'a>, u64)>,
+    flow: Option<(Directive, HookBinding<'static>, u64)>,
     pub details: serde_json::Map<String, Value>,
 }
 
-impl Reply<'_> {
+impl Reply {
     fn current_in(&self, kernel: &SessionKernel, conn: &Connection, addr: &SessionAddr) -> bool {
         match &self.binding {
             Some(binding) => kernel.hook_grant_in(conn, addr, binding).ok() == Some(self.grant),
@@ -107,7 +107,7 @@ impl Reply<'_> {
     }
 }
 
-impl<'a> Effects<'a> {
+impl Effects {
     // Do not present a retired rewrite for approval. Admission checks again
     // under the write lock, even if there was no approval wait.
     pub fn current(&self, hooks: &Hooks<'_>) -> bool {
@@ -171,7 +171,7 @@ impl<'a> Effects<'a> {
         start: &RunStart,
         point: HookPoint,
         envs: &mut Vec<Envelope>,
-    ) -> Result<Accepted<'a>, KernelError> {
+    ) -> Result<Accepted, KernelError> {
         let mut accepted = Accepted::default();
         for reply in self.0 {
             // BEGIN IMMEDIATE may have waited behind a revocation. Check on
@@ -351,7 +351,7 @@ impl<'a> Hooks<'a> {
         point: HookPoint,
         input: &mut Value,
         schema: Option<&Value>,
-        effects: &mut Effects<'a>,
+        effects: &mut Effects,
     ) -> Result<(), KernelError> {
         input["run_id"] = json!(self.start.run_id);
         let snap = self.snap;
@@ -393,7 +393,7 @@ impl<'a> Hooks<'a> {
             {
                 effects.0.push(Reply {
                     plugin: id.into(),
-                    binding: Some(binding),
+                    binding: Some(binding.into_owned()),
                     grant,
                     state,
                     fields: reply,

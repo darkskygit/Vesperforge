@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use tokio::sync::broadcast;
 use vf_harness_proto::team::{
     TeamActivityKind, TeamDiffStats, TeamMemberActivity, TeamMemberActivityUpdate,
 };
 use vf_harness_proto::tree::SessionAddr;
 
 use crate::kernel::driver::RunStart;
-use crate::kernel::{SessionKernel, db, lock};
+use crate::kernel::{SessionKernel, TeamSignal, db, lock};
 
 #[derive(Clone)]
 struct Pulse {
@@ -18,18 +17,9 @@ struct Pulse {
     update: TeamMemberActivityUpdate,
 }
 
+#[derive(Default)]
 pub(in crate::kernel) struct Pulses {
-    pub(super) bus: broadcast::Sender<(i64, TeamMemberActivityUpdate)>,
     states: Mutex<HashMap<i64, HashMap<String, Pulse>>>,
-}
-
-impl Default for Pulses {
-    fn default() -> Self {
-        Self {
-            bus: broadcast::channel(256).0,
-            states: Mutex::default(),
-        }
-    }
 }
 
 impl Pulses {
@@ -50,7 +40,7 @@ impl Pulses {
         run: i64,
         activity: Option<(TeamActivityKind, &str)>,
         stats: Option<TeamDiffStats>,
-    ) {
+    ) -> Option<TeamMemberActivityUpdate> {
         let mut states = lock(&self.states);
         let pulse = states
             .entry(team)
@@ -66,7 +56,7 @@ impl Pulses {
                 },
             });
         if pulse.run > run {
-            return;
+            return None;
         }
         pulse.run = run;
         let previous = pulse.update.clone();
@@ -93,9 +83,7 @@ impl Pulses {
         if let Some(stats) = stats {
             pulse.update.diff_stats = stats;
         }
-        if previous != pulse.update {
-            let _ = self.bus.send((team, pulse.update.clone()));
-        }
+        (previous != pulse.update).then(|| pulse.update.clone())
     }
 }
 
@@ -119,9 +107,9 @@ impl SessionKernel {
                 [start.session_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             ).optional()?)
         }) {
-            self.inner
-                .team_pulses
-                .set(team, &addr.session, &name, start.run_id, activity, stats);
+            if let Some(update) = self.inner.team_pulses.set(team, &addr.session, &name, start.run_id, activity, stats) {
+                self.inner.bus.teams.send(&team, || TeamSignal::Pulse(update));
+            }
         }
     }
 

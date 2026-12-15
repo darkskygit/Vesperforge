@@ -65,7 +65,7 @@ const SANDBOX_AUTO_RUN: RunPolicy = RunPolicy {
 };
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
-const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
+const DRAFT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_PARSE_RETRIES: u8 = 2;
 
 #[derive(Clone)]
@@ -83,24 +83,18 @@ pub(crate) struct RunStart {
 
 const ROLLBACK_BUSY: &str = "a file rollback is active for this target";
 
-enum Denial<'a> {
-    Guard(ExecClass, &'a str),
+enum Denial {
+    Guard(ExecClass, String),
     Rejected,
 }
 
 /// What a committed call produced: the output of its tool body, or the change of a core tool the
 /// kernel commits with the receipt.
-#[derive(Clone, Copy)]
-enum Outcome<'a> {
+enum Outcome {
     /// A tool output and how long the tool ran, when it ran.
-    Ran(&'a ToolOutput, Option<u64>),
-    Plugin(&'a ToolOutput, u64, &'a str, &'a [vf_harness_proto::tree::ToolAttachment]),
-    Commit(
-        &'a KernelCall,
-        ExecClass,
-        &'a str,
-        &'a [Option<Result<team::PreparedCopy, String>>],
-    ),
+    Ran(ToolOutput, Option<u64>),
+    Plugin(ToolOutput, u64, String, Vec<vf_harness_proto::tree::ToolAttachment>),
+    Commit(KernelCall, ExecClass, String, Vec<Option<Result<team::PreparedCopy, String>>>),
 }
 
 enum Admission<'a> {
@@ -133,9 +127,6 @@ const MIN_RATE_WINDOW_S: f64 = 0.05;
 
 #[derive(Default)]
 struct Draft {
-    text: String,
-    reasoning: String,
-    written: Option<Instant>,
     /// Set once the step reported or streamed its first output.
     decoding: bool,
     /// When the first reasoning delta arrived, and when the first text delta ended it.
@@ -143,6 +134,19 @@ struct Draft {
     /// When the request left, and when its first text or reasoning delta arrived.
     sent: Option<Instant>,
     first_output: Option<Instant>,
+}
+
+pub(super) struct LiveDraft {
+    pub addr: SessionAddr,
+    pub epoch: i64,
+    pub step_base_seq: u64,
+    pub reasoning: String,
+    pub text: String,
+    pub sealed: bool,
+    tail: Option<i64>,
+    dirty: bool,
+    last_flushed: Option<tokio::time::Instant>,
+    timing: Draft,
 }
 
 /// Timing metrics captured for one model generation step.
@@ -283,14 +287,15 @@ async fn finish_drive(
         Err(err) => (None, Vec::new(), Some("failed"), Some("failed"), Some(err)),
     };
     if let Some(status) = status {
-        let closed = kernel.write(|tx| {
+        let (writer, addr, start) = (kernel.clone(), addr.clone(), start.clone());
+        let closed = kernel.write_async(move |tx| {
             let mut envs = Vec::new();
             if let Some(err) = &error {
                 envs.push(tree::log(
                     tx,
                     start.session_id,
                     None,
-                    addr,
+                    &addr,
                     Some(start.run_id),
                     ServerEvent::Error {
                         code: err.code().to_owned(),
@@ -299,9 +304,9 @@ async fn finish_drive(
                     },
                 )?);
             }
-            envs.extend(kernel.close_run(tx, addr, start.run_id, start.epoch, status, reason)?);
+            envs.extend(writer.close_run(tx, &addr, start.run_id, start.epoch, status, reason)?);
             Ok(envs)
-        });
+        }).await;
         match closed {
             Ok(envs) => closed_envs = envs,
             Err(err) => eprintln!("vf-harness: could not close run {}: {err}", start.run_id),
@@ -399,7 +404,7 @@ impl SessionKernel {
                 } else if fenced {
                     Ok(End::Fenced)
                 } else if let IdleFinish::Done(claim, envs) =
-                    kernel.finish_if_idle(&addr, &start, None, true)?
+                    kernel.finish_if_idle(&addr, &start, None, true).await?
                 {
                     Ok(End::Done(claim, envs))
                 } else {
@@ -614,7 +619,7 @@ async fn prepare_step(
             .map_err(Into::into)
         })?);
     }
-    let mut steered = kernel.consume_steer(addr, start)?;
+    let mut steered = kernel.consume_steer(addr, start).await?;
     // Posts that arrived while the run worked join it here, before the next model step.
     steered.extend(kernel.adopt_posts(addr, start)?);
     let has_steer = !steered.is_empty();
@@ -758,7 +763,7 @@ async fn step_loop(
             for (node, call) in calls.drain(..) {
                 let fenced = kernel.commit_result(
                     addr, start, node, &call, ToolOutput::error(limit), Some(Denial::Rejected),
-                )?;
+                ).await?;
                 if fenced {
                     return Ok(End::Fenced);
                 }
@@ -767,7 +772,7 @@ async fn step_loop(
             let max_turns = start.max_model_calls.is_some() && limit == loop_driver::MODEL_LIMIT;
             let summary = if principal.is_root() && !max_turns {
                 let view = kernel.request_view(addr, start)?;
-                let (request, _) = kernel.build_request(addr, start, &view)?;
+                let (request, _, _) = kernel.build_request(addr, start, &view).await?;
                 let mut request = super::handoff::build_handoff(request, false);
                 if let Some(Message::User { text, .. }) = request.messages.last_mut() {
                     *text = format!("The run reached its budget. {text}");
@@ -882,7 +887,7 @@ async fn step_loop(
                 let mut attempt = 0;
                 let (turn, draft) = loop {
                     let view = kernel.request_view(addr, start)?;
-                    let (mut req, step_base_seq) = kernel.build_request(addr, start, &view)?;
+                    let (mut req, step_base_seq, tail) = kernel.build_request(addr, start, &view).await?;
                     if let Some(hint) = parse_retry_hint.take() {
                         let hint = match hint.trim() {
                             "" | crate::builtin::llm::STREAM_ERROR => String::new(),
@@ -896,7 +901,7 @@ async fn step_loop(
                             _ => req.messages.push(Message::User { text: reminder, steered: false, images: Vec::new() }),
                         }
                     }
-                    let draft = Mutex::new(Draft::sent_now());
+                    let draft = kernel.begin_live_draft(addr, start, step_base_seq, tail);
                     let sink = |delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
                     kernel.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Prefilling));
                     let result = tokio::select! {
@@ -908,8 +913,10 @@ async fn step_loop(
                         Ok(turn) => break (turn, draft),
                         Err(_) if *cancel.borrow() => return Ok(End::Cancelled),
                         Err(err) if err.kind == "output_parse_error" && attempt < MAX_OUTPUT_PARSE_RETRIES => {
-                            let Some((epoch, event)) = kernel.write(|tx| {
-                                if !owns_head(tx, kernel.owner(), addr, start)? { return Ok(None); }
+                            let (owner, retry_addr, retry_start) = (kernel.owner().to_owned(), addr.clone(), start.clone());
+                            let Some((epoch, event)) = kernel.write_async(move |tx| {
+                                let (addr, start) = (&retry_addr, &retry_start);
+                                if !owns_head(tx, &owner, addr, start)? { return Ok(None); }
                                 let epoch: i64 = tx.query_row(
                                     "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
                                     params![start.session_id, addr.branch], |row| row.get(0),
@@ -920,7 +927,8 @@ async fn step_loop(
                                 )? == 0 { return Ok(None); }
                                 let event = run_state(addr, start.run_id, epoch, "running");
                                 Ok(Some((epoch, tree::log(tx, start.session_id, None, addr, Some(start.run_id), event)?)))
-                            })? else { return Ok(End::Fenced); };
+                            }).await? else { return Ok(End::Fenced); };
+                            kernel.remove_live_draft(start.run_id, start.epoch);
                             start.epoch = epoch;
                             kernel.emit(vec![event]);
                             parse_retry_hint = Some(err.message);
@@ -932,9 +940,9 @@ async fn step_loop(
                 let (thought_ms, reply_meta, step_timing) = {
                     let d = lock(&draft);
                     (
-                        d.thought_ms(),
-                        d.reply_meta(&turn.usage),
-                        d.step_timing(&turn.usage),
+                        d.timing.thought_ms(),
+                        d.timing.reply_meta(&turn.usage),
+                        d.timing.step_timing(&turn.usage),
                     )
                 };
                 let (committed, fenced) = kernel.commit_turn(
@@ -945,7 +953,7 @@ async fn step_loop(
                     thought_ms,
                     reply_meta,
                     step_timing,
-                )?;
+                ).await?;
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
                 }
@@ -1085,7 +1093,7 @@ async fn step_loop(
                 // A member that asked to wait ends its turn here, unless a post already came.
                 if kernel.waited(&waits)?
                     && let IdleFinish::Done(claim, envs) = kernel
-                        .finish_if_idle(addr, start, None, principal.is_root())?
+                        .finish_if_idle(addr, start, None, principal.is_root()).await?
                 {
                     return Ok(End::Done(claim, envs));
                 }
@@ -1102,7 +1110,7 @@ async fn step_loop(
                     if reported
                         && failed_sends >= 2
                         && let IdleFinish::Done(claim, envs) =
-                            kernel.finish_if_idle(addr, start, None, true)?
+                            kernel.finish_if_idle(addr, start, None, true).await?
                     {
                         return Ok(End::Done(claim, envs));
                     }
@@ -1126,7 +1134,7 @@ async fn step_loop(
                     _ => None,
                 };
                 if let IdleFinish::Done(claim, envs) = kernel
-                    .finish_if_idle(addr, start, question, principal.is_root())?
+                    .finish_if_idle(addr, start, question, principal.is_root()).await?
                 {
                     return Ok(End::Done(claim, envs));
                 }
@@ -1425,8 +1433,8 @@ async fn run_tool(
                 call_node,
                 &call,
                 ToolOutput::error("Denied by policy (plan mode runs only core read tools)"),
-                Some(Denial::Guard(wider.spec().class, &fp)),
-            );
+                Some(Denial::Guard(wider.spec().class, fp.clone())),
+            ).await;
         }
         return kernel.commit_result(
             &addr,
@@ -1435,7 +1443,7 @@ async fn run_tool(
             &call,
             ToolOutput::error(format!("unknown tool {}", call.name)),
             None,
-        );
+        ).await;
     };
     let class = tool.spec().class;
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
@@ -1489,7 +1497,7 @@ async fn run_tool(
             &call,
             ToolOutput::error(reason),
             None,
-        );
+        ).await;
     }
     // A call that will not write lets later calls of its batch write at once. A read-only
     // boundary confines a command to reads, so it does not take the write lease either.
@@ -1523,7 +1531,7 @@ async fn run_tool(
             &call,
             ToolOutput::error("background jobs require a writable workspace sandbox"),
             None,
-        );
+        ).await;
     }
     let mut effects = Effects::default();
     let tool_grant = if origin == Origin::Project {
@@ -1535,7 +1543,7 @@ async fn run_tool(
                 &call,
                 ToolOutput::error("Tool grant changed"),
                 Some(Denial::Rejected),
-            );
+            ).await;
         };
         effects.require_grant(tool_id, grant);
         grant
@@ -1565,7 +1573,7 @@ async fn run_tool(
                 &call,
                 ToolOutput::error("Rejected invalid tool arguments"),
                 Some(Denial::Rejected),
-            );
+            ).await;
         }
         Err(err) => return Err(err),
     };
@@ -1595,7 +1603,7 @@ async fn run_tool(
             &call,
             ToolOutput::error("Tool policy changed"),
             Some(Denial::Rejected),
-        );
+        ).await;
     }
     // Set when the session entered plan mode while the call waited for its approval.
     let mut switched = false;
@@ -1647,8 +1655,8 @@ async fn run_tool(
                 call_node,
                 &call,
                 out,
-                Some(Denial::Guard(class, &fp)),
-            );
+                Some(Denial::Guard(class, fp.clone())),
+            ).await;
         }
         ToolDecision::AskHuman => {
             let (tx, rx) = oneshot::channel();
@@ -1686,7 +1694,7 @@ async fn run_tool(
                         &call,
                         ToolOutput::error("Denied by policy (plan mode is read-only)"),
                         Some(Denial::Rejected),
-                    );
+                    ).await;
                 }
                 plan = true;
                 switched = true;
@@ -1705,7 +1713,7 @@ async fn run_tool(
                     &call,
                     ToolOutput::error(reason),
                     Some(Denial::Rejected),
-                );
+                ).await;
             }
         }
         ToolDecision::Allow => {}
@@ -1728,7 +1736,7 @@ async fn run_tool(
                             &call,
                             ToolOutput::error(err.to_string()),
                             None,
-                        );
+                        ).await;
                     }
                 }
                 let copies = request.members().iter().map(|member| async {
@@ -1777,12 +1785,12 @@ async fn run_tool(
             &start,
             call_node,
             &call,
-            Outcome::Commit(&committed, class, &fp, &prepared_copies),
+            Outcome::Commit(committed, class, fp, prepared_copies),
             None,
             json!({}),
             false,
             Effects::default(),
-        );
+        ).await;
     }
     let target = (class == ExecClass::FsWrite)
         .then(|| tool.file_write_target(&args, &ctx))
@@ -1831,7 +1839,7 @@ async fn run_tool(
             &call,
             ToolOutput::error("Tool policy changed"),
             Some(Denial::Rejected),
-        );
+        ).await;
     }
     if *cancel.borrow() {
         return Ok(false);
@@ -1862,7 +1870,7 @@ async fn run_tool(
                 &call,
                 ToolOutput::error(ROLLBACK_BUSY),
                 None,
-            );
+            ).await;
         }
         Ok(Launch::Started(state)) => state,
         Err(err @ KernelError::Rejected { .. }) => {
@@ -1873,7 +1881,7 @@ async fn run_tool(
                 &call,
                 ToolOutput::error(format!("Rejected argument rewrite: {err}")),
                 Some(Denial::Rejected),
-            );
+            ).await;
         }
         Err(err) => return Err(err),
     };
@@ -2020,9 +2028,9 @@ async fn run_tool(
     if class == ExecClass::Plugin && origin != Origin::Core {
         return kernel.commit_tool_output(
             &addr, &start, call_node, &call,
-            Outcome::Plugin(&out, elapsed_ms(started), tool_id, &extra.attachments),
+            Outcome::Plugin(out, elapsed_ms(started), tool_id.to_owned(), extra.attachments),
             None, json!({}), false, effects,
-        );
+        ).await;
     }
     let sandbox = out.sandbox.as_deref();
     if plan
@@ -2059,7 +2067,7 @@ async fn run_tool(
             origin == Origin::Core,
             effects,
             write_receipt.as_ref(),
-        );
+        ).await;
     };
     if !kernel.owns_run(&addr, &start)? || !current()? {
         return kernel.commit_sandbox_result(
@@ -2074,7 +2082,7 @@ async fn run_tool(
             origin == Origin::Core,
             Effects::default(),
             None,
-        );
+        ).await;
     }
     let grant = exception.grant(
         &principal.label(),
@@ -2110,7 +2118,7 @@ async fn run_tool(
         origin == Origin::Core,
         effects,
         None,
-    )? {
+    ).await? {
         return Ok(true);
     }
     // The person may take any time to answer, so the run waits without the lease.
@@ -2242,7 +2250,7 @@ async fn run_tool(
                 origin == Origin::Core,
                 Effects::default(),
                 None,
-            );
+            ).await;
         }
         Ok(Launch::Started(_)) => {}
     }
@@ -2290,7 +2298,7 @@ async fn run_tool(
         origin == Origin::Core,
         effects,
         write_receipt.as_ref(),
-    )
+    ).await
 }
 
 impl<'a> Hooks<'a> {
@@ -2298,7 +2306,7 @@ impl<'a> Hooks<'a> {
         &self,
         call: &ToolCallReq,
         out: &ToolOutput,
-        effects: &mut Effects<'a>,
+        effects: &mut Effects,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), KernelError> {
         if self.snap.hooks(HookPoint::PostTool).next().is_some() {
@@ -2455,7 +2463,7 @@ impl SessionKernel {
                 .unwrap_or_else(|_| crate::builtin::plan_tools::answer_receipt(&Default::default(), true)),
         };
         self.unpark(addr, start)?;
-        self.commit_result(addr, start, call_node, call, ToolOutput::ok(receipt), None)
+        self.commit_result(addr, start, call_node, call, ToolOutput::ok(receipt), None).await
     }
 }
 
@@ -2552,6 +2560,44 @@ fn append_attached_chain(
     Ok((ids, !moved))
 }
 
+async fn flush_live_drafts(
+    inner: &super::Inner,
+    now: tokio::time::Instant,
+) -> Result<(), KernelError> {
+    let batch: Vec<_> = inner.live_drafts.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner).iter()
+        .filter_map(|(&run, slot)| {
+            let draft = lock(slot);
+            (draft.dirty && !draft.sealed
+                && draft.last_flushed.is_none_or(|at| now.duration_since(at) >= DRAFT_FLUSH_INTERVAL))
+                .then(|| (run, slot.clone(), draft.epoch, draft.tail, draft.reasoning.clone(), draft.text.clone()))
+        })
+        .collect();
+    if batch.is_empty() {
+        return Ok(());
+    }
+    inner.writer.call_async(move |conn| {
+        db::write_tx(conn, |tx| {
+            let mut update = tx.prepare_cached(
+                "UPDATE run SET draft_json = ?1, updated_ms = ?2
+                 WHERE id = ?3 AND epoch = ?4 AND tail_node_id IS ?5 AND status = 'running'",
+            )?;
+            let at = db::now_ms();
+            for (run, _, epoch, tail, reasoning, text) in &batch {
+                let body = json!({ "text": text, "reasoning": reasoning }).to_string();
+                update.execute(params![body, at, run, epoch, tail])?;
+            }
+            Ok(())
+        })?;
+        for (_, slot, _, _, reasoning, text) in batch {
+            let mut draft = lock(&slot);
+            draft.last_flushed = Some(now);
+            draft.dirty = draft.reasoning.len() != reasoning.len() || draft.text.len() != text.len();
+        }
+        Ok(())
+    }).await
+}
+
 pub(super) fn progress_event(addr: &SessionAddr, run_id: i64, epoch: i64, progress: Progress) -> ServerEvent {
     ServerEvent::RunProgress {
         session_uid: addr.session.clone(),
@@ -2567,91 +2613,98 @@ pub(super) fn progress_event(addr: &SessionAddr, run_id: i64, epoch: i64, progre
 }
 
 impl SessionKernel {
+    fn begin_live_draft(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        step_base_seq: u64,
+        tail: Option<i64>,
+    ) -> Arc<Mutex<LiveDraft>> {
+        let draft = Arc::new(Mutex::new(LiveDraft {
+            addr: addr.clone(),
+            epoch: start.epoch,
+            step_base_seq,
+            reasoning: String::new(),
+            text: String::new(),
+            sealed: false,
+            dirty: false,
+            tail,
+            last_flushed: None,
+            timing: Draft::sent_now(),
+        }));
+        self.inner.live_drafts.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(start.run_id, draft.clone());
+        self.inner.draft_flusher.get_or_init(|| {
+            let inner = Arc::downgrade(&self.inner);
+            let stop = self.inner.shutdown_token.clone();
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + DRAFT_FLUSH_INTERVAL,
+                DRAFT_FLUSH_INTERVAL,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.inner.backend_work.spawn(async move {
+                loop {
+                    let now = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        at = tick.tick() => at,
+                    };
+                    let Some(inner) = inner.upgrade() else { return };
+                    if let Err(err) = flush_live_drafts(&inner, now).await {
+                        eprintln!("vf-harness: cannot checkpoint drafts: {err}");
+                    }
+                    #[cfg(test)]
+                    inner.draft_checkpointed.notify_one();
+                }
+            });
+        });
+        draft
+    }
+
     fn on_delta(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
-        draft: &Mutex<Draft>,
+        draft: &Mutex<LiveDraft>,
         step_base_seq: u64,
         delta: Delta,
     ) {
-        let events = {
-            let mut d = lock(draft);
-            let mut events = Vec::with_capacity(2);
-            let first_output = !d.decoding;
-            let (text, reasoning) = match delta {
-                Delta::Progress(progress) => {
-                    d.decoding |= progress.stage == RunProgressStage::Decoding;
-                    drop(d);
-                    self.send_progress(addr, start, Some(step_base_seq), progress);
-                    return;
-                }
-                Delta::Text(text) => (Some(text), None),
-                Delta::Reasoning(text) => (None, Some(text)),
-            };
-            // The first streamed output is the one event that proves decoding has started.
-            if first_output {
-                d.decoding = true;
-                events.push(progress_event(
-                    addr,
-                    start.run_id,
-                    start.epoch,
-                    Progress::stage(RunProgressStage::Decoding),
-                ));
-            }
-            if d.first_output.is_none() {
-                d.first_output = Some(Instant::now());
-            }
-            if let Some((_, end @ None)) = d.thinking.as_mut()
-                && text.is_some()
-            {
-                *end = Some(Instant::now());
-            }
-            if reasoning.is_some() && d.thinking.is_none() {
-                d.thinking = Some((Instant::now(), None));
-            }
-            if let Some(text) = text {
-                d.text.push_str(&text);
-                events.push(ServerEvent::TokenDelta {
-                    session_uid: addr.session.clone(),
-                    branch_id: addr.branch.clone(),
-                    run_id: start.run_id,
-                    epoch: start.epoch.max(0) as u64,
-                    delta: text,
-                });
-            }
-            if let Some(text) = reasoning {
-                d.reasoning.push_str(&text);
-                events.push(ServerEvent::ReasoningDelta {
-                    session_uid: addr.session.clone(),
-                    branch_id: addr.branch.clone(),
-                    run_id: start.run_id,
-                    epoch: start.epoch.max(0) as u64,
-                    delta: text,
-                });
-            }
-            if d.written.is_none_or(|at| at.elapsed() >= DRAFT_INTERVAL) {
-                d.written = Some(Instant::now());
-                let body = json!({ "text": d.text, "reasoning": d.reasoning }).to_string();
-                let written = self.write(|tx| {
-                    tx.execute(
-                        "UPDATE run SET draft_json = ?1, updated_ms = ?2 WHERE id = ?3",
-                        params![body, db::now_ms(), start.run_id],
-                    )?;
-                    Ok(())
-                });
-                if let Err(err) = written {
-                    eprintln!(
-                        "vf-harness: draft write failed for run {}: {err}",
-                        start.run_id
-                    );
-                }
-            }
-            events
-        };
-        for ev in events {
-            self.send_volatile(addr, start, Some(step_base_seq), ev);
+        let mut d = lock(draft);
+        if d.sealed || self.inner.shutdown_token.is_cancelled() {
+            return;
         }
+        let (text, reasoning) = match delta {
+            Delta::Progress(progress) => {
+                d.timing.decoding |= progress.stage == RunProgressStage::Decoding;
+                drop(d);
+                self.send_progress(addr, start, Some(step_base_seq), progress);
+                return;
+            }
+            Delta::Text(text) => (text, false),
+            Delta::Reasoning(text) => (text, true),
+        };
+        let now = Instant::now();
+        if !d.timing.decoding {
+            d.timing.decoding = true;
+            self.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Decoding));
+        }
+        d.timing.first_output.get_or_insert(now);
+        if reasoning {
+            d.timing.thinking.get_or_insert((now, None));
+            d.reasoning.push_str(&text);
+        } else {
+            if let Some((_, end)) = &mut d.timing.thinking {
+                end.get_or_insert(now);
+            }
+            d.text.push_str(&text);
+        }
+        d.dirty = true;
+        drop(d);
+        self.inner.bus.sessions.send(addr.session.as_str(), || super::BusEvent::Draft {
+            addr: addr.clone(),
+            run_id: start.run_id,
+            step_base_seq,
+        });
     }
 
     /// Broadcasts one stage of a running step. It is volatile like a delta.
@@ -2672,7 +2725,7 @@ impl SessionKernel {
         step_base_seq: Option<u64>,
         ev: ServerEvent,
     ) {
-        let _ = self.inner.bus.send(super::BusEvent {
+        self.inner.bus.sessions.send(addr.session.as_str(), || super::BusEvent::Envelope {
             envelope: Envelope {
                 addr: addr.clone(),
                 run: Some(start.run_id),
@@ -2683,29 +2736,32 @@ impl SessionKernel {
         });
     }
 
-    fn build_request(
+    async fn build_request(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         snap: &RegistrySnapshot,
-    ) -> Result<(ModelRequest, u64), KernelError> {
+    ) -> Result<(ModelRequest, u64, Option<i64>), KernelError> {
         // Even section visibility can consult a tool's spec during conflict resolution.
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(start.selection.as_ref());
         let sections = snap.sections();
         let mut tools = snap.tools();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
-        self.with_db(|conn| retain_session_tools(conn, start.session_id, &mut tools))?;
-        self.with_db(|conn| {
+        let (kernel, addr, start) = (self.clone(), addr.clone(), start.clone());
+        self.read_async(move |conn| {
+            let tx = conn.transaction()?;
+            let conn = &tx;
+            retain_session_tools(conn, start.session_id, &mut tools)?;
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row(
                 "SELECT tail_node_id FROM run WHERE id = ?1",
                 [start.run_id],
                 |row| row.get(0),
             )?;
-            let messages = self.project_path(
+            let messages = kernel.project_path(
                 conn,
-                addr,
+                &addr,
                 start.session_id,
                 tail,
                 (&family, identity),
@@ -2722,15 +2778,17 @@ impl SessionKernel {
                     ephemeral_store: false,
                 },
                 step_base_seq,
+                tail,
             ))
-        })
+        }).await
     }
 
     /// Moves queued steer entries into the run as `User(steered = true)` nodes. Runs only at a
     /// step boundary: after a tool batch committed and before the next model call.
-    fn consume_steer(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
-        let (ids, envs) = self.write(|tx| {
-            if !owns_head(tx, self.owner(), addr, start)? { return Ok((Vec::new(), Vec::new())); }
+    async fn consume_steer(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
+        let (owner, addr, start) = (self.owner().to_owned(), addr.clone(), start.clone());
+        let (ids, envs) = self.write_async(move |tx| {
+            if !owns_head(tx, &owner, &addr, &start)? { return Ok((Vec::new(), Vec::new())); }
             let queued: Vec<(i64, String, String)> = {
                 let mut stmt = tx.prepare_cached(
                     "SELECT seq, op_id, payload_json FROM steer_queue WHERE run_id = ?1 AND status = 'queued' ORDER BY seq",
@@ -2756,7 +2814,7 @@ impl SessionKernel {
                 ));
                 attachments.push(content);
             }
-            let (ids, _) = append_chain(tx, addr, start, nodes, &attachments, &mut envs)?;
+            let (ids, _) = append_chain(tx, &addr, &start, nodes, &attachments, &mut envs)?;
             for ((seq, _, _), id) in queued.iter().zip(&ids) {
                 tx.execute(
                     "UPDATE steer_queue SET status = 'applied', applied_node_id = ?1 WHERE seq = ?2",
@@ -2764,7 +2822,7 @@ impl SessionKernel {
                 )?;
             }
             Ok((ids, envs))
-        })?;
+        }).await?;
         self.emit(envs);
         Ok(ids)
     }
@@ -2927,15 +2985,17 @@ impl SessionKernel {
     /// Ends the run as `done` unless steer or a post arrived since the last boundary. Both
     /// serialize with finish on the write lock, so an entry is either consumed or refused, never
     /// lost.
-    pub(super) fn finish_if_idle(
+    pub(super) async fn finish_if_idle(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         question: Option<String>,
         is_root: bool,
     ) -> Result<IdleFinish, KernelError> {
-        self.write(|tx| {
-            if !owns_head(tx, self.owner(), addr, start)? {
+        let (kernel, addr, start) = (self.clone(), addr.clone(), start.clone());
+        self.write_async(move |tx| {
+            let (addr, start) = (&addr, &start);
+            if !owns_head(tx, kernel.owner(), addr, start)? {
                 return Ok(IdleFinish::Busy);
             }
             let queued: i64 = tx.query_row(
@@ -2995,9 +3055,9 @@ impl SessionKernel {
                     },
                 )?);
             }
-            envs.extend(self.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
+            envs.extend(kernel.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
             let title_claim = if is_root {
-                match self.claim_title_in_tx(tx, addr, start.session_id) {
+                match kernel.claim_title_in_tx(tx, addr, start.session_id) {
                     Ok(claim) => claim,
                     Err(err) => {
                         eprintln!("vf-harness: could not claim a title: {err}");
@@ -3008,11 +3068,11 @@ impl SessionKernel {
                 None
             };
             Ok(IdleFinish::Done(title_claim, envs))
-        })
+        }).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_turn(
+    async fn commit_turn(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
@@ -3023,8 +3083,12 @@ impl SessionKernel {
         timing: StepTiming,
     ) -> Result<(Vec<(i64, ToolCallReq)>, bool), KernelError> {
         let family = self.inner.model.family().to_owned();
-        let effort = start.selection.as_ref().map(|s| s.effort.as_str());
-        let (calls, fenced, envs) = self.write(|tx| {
+        let rev = snap.rev;
+        let (addr, run, turn) = (addr.clone(), start.clone(), turn.clone());
+        let (calls, fenced, envs) = self.write_async(move |tx| {
+            let start = &run;
+            let addr = &addr;
+            let effort = start.selection.as_ref().map(|s| s.effort.as_str());
             tx.execute(
                 "INSERT INTO generation (session_id, registry_rev, provider, protocol, model, response_id,
                      tokens_in, tokens_out, cache_read, cache_write,
@@ -3032,7 +3096,7 @@ impl SessionKernel {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     start.session_id,
-                    i64::try_from(snap.rev).unwrap_or(i64::MAX),
+                    i64::try_from(rev).unwrap_or(i64::MAX),
                     turn.provider,
                     turn.protocol,
                     turn.model,
@@ -3144,7 +3208,8 @@ impl SessionKernel {
             let call_ids = &ids[ids.len() - turn.tool_calls.len().min(ids.len())..];
             let calls: Vec<(i64, ToolCallReq)> = call_ids.iter().copied().zip(turn.tool_calls.iter().cloned()).collect();
             Ok((calls, fenced, envs))
-        })?;
+        }).await?;
+        self.remove_live_draft(start.run_id, start.epoch);
         self.emit(envs);
         Ok((calls, fenced))
     }
@@ -3160,7 +3225,7 @@ impl SessionKernel {
         call: &ToolCallReq,
         admission: Admission<'_>,
         guard: Option<&super::rollback::FileWriteGuard>,
-        effects: Effects<'_>,
+        effects: Effects,
         state_owner: Option<&str>,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Launch, KernelError> {
@@ -3423,7 +3488,7 @@ impl SessionKernel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_sandbox_result(
+    async fn commit_sandbox_result(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
@@ -3434,7 +3499,7 @@ impl SessionKernel {
         grant: Option<&Grant>,
         allowed: bool,
         is_core: bool,
-        effects: Effects<'_>,
+        effects: Effects,
         write_receipt: Option<&super::rollback::WriteReceipt>,
     ) -> Result<bool, KernelError> {
         let details = sandbox_action::result_details(
@@ -3451,24 +3516,24 @@ impl SessionKernel {
             start,
             call_node,
             call,
-            Outcome::Ran(out, ran_ms),
+            Outcome::Ran(out.clone(), ran_ms),
             None,
             details,
             grant.is_some(),
             effects,
-        )
+        ).await
     }
 
     /// Commits a tool result after the run tail. A result whose run was fenced still lands in the
     /// tree as a receipt but never moves the branch head.
-    fn commit_result(
+    async fn commit_result(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         call_node: i64,
         call: &ToolCallReq,
         out: ToolOutput,
-        denial: Option<Denial<'_>>,
+        denial: Option<Denial>,
     ) -> Result<bool, KernelError> {
         let details =
             sandbox_action::result_details(&out, None, &call.name, &call.args, false, false, None);
@@ -3477,53 +3542,52 @@ impl SessionKernel {
             start,
             call_node,
             call,
-            Outcome::Ran(&out, None),
+            Outcome::Ran(out, None),
             denial,
             details,
             false,
             Effects::default(),
-        )
+        ).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_tool_output(
+    async fn commit_tool_output(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         call_node: i64,
         call: &ToolCallReq,
-        outcome: Outcome<'_>,
-        denial: Option<Denial<'_>>,
+        outcome: Outcome,
+        denial: Option<Denial>,
         mut details: Value,
         awaiting_grant: bool,
-        effects: Effects<'_>,
+        effects: Effects,
     ) -> Result<bool, KernelError> {
         let sends = matches!(
-            outcome,
+            &outcome,
             Outcome::Commit(
                 KernelCall::Send(_) | KernelCall::StartMember(_) | KernelCall::WaitFor(_),
                 ..
             )
         );
-        let prepared = match outcome {
-            Outcome::Commit(_, _, _, prepared) => prepared,
-            _ => &[],
+        let prepared: Vec<_> = match &outcome {
+            Outcome::Commit(_, _, _, copies) => copies.iter().flatten()
+                .filter_map(|copy| copy.as_ref().ok().map(|copy| copy.uid.clone())).collect(),
+            _ => Vec::new(),
         };
         let discard_copies = || {
-            for copy in prepared
-                .iter()
-                .flatten()
-                .filter_map(|copy| copy.as_ref().ok())
-            {
-                let _ = self.remove_copy(&copy.uid);
+            for uid in &prepared {
+                let _ = self.remove_copy(uid);
             }
         };
-        let written = self.write(|tx| {
+        let (kernel, branch, run, request) = (self.clone(), addr.clone(), start.clone(), call.clone());
+        let written = self.write_async(move |tx| {
+            let (addr, start, call, outcome) = (&branch, &run, &request, &outcome);
             let mut envs = Vec::new();
-            let active = owns_head(tx,self.owner(),addr,start)?;
+            let active = owns_head(tx,kernel.owner(),addr,start)?;
             // A kernel change commits only while its run still owns the branch.
             if !active && (denial.is_some() || matches!(outcome, Outcome::Commit(..))) {
-                lock(&self.inner.plan_blocks).remove(&call_node);
+                lock(&kernel.inner.plan_blocks).remove(&call_node);
                 return Ok((true, envs, false));
             }
             let mut used_copy = false;
@@ -3531,11 +3595,11 @@ impl SessionKernel {
             let mut ran_ms = None;
             let out = match outcome {
                 Outcome::Plugin(out, ms, _, _) => {
-                    ran_ms = Some(ms);
+                    ran_ms = Some(*ms);
                     out
                 }
                 Outcome::Ran(out, ms) => {
-                    ran_ms = ms;
+                    ran_ms = *ms;
                     out
                 }
                 Outcome::Commit(KernelCall::Send(args), ..) => {
@@ -3545,7 +3609,7 @@ impl SessionKernel {
                 Outcome::Commit(KernelCall::StartMember(args), _, _, prepared) => {
                     let (out, used) = team::start_members_in_tx(
                         tx, start.session_id, call_node, args, prepared, start.selection.as_ref().filter(|_| {
-                            self.model_catalog().is_some_and(super::model::ModelCatalog::is_public)
+                            kernel.model_catalog().is_some_and(super::model::ModelCatalog::is_public)
                         }),
                         &mut envs,
                     )?;
@@ -3568,7 +3632,7 @@ impl SessionKernel {
                 }
             };
             let (plugin, attachments) = match outcome {
-                Outcome::Plugin(_, _, plugin, attachments) => (Some(plugin), attachments),
+                Outcome::Plugin(_, _, plugin, attachments) => (Some(plugin.as_str()), attachments.as_slice()),
                 _ => (None, &[][..]),
             };
             let attachment_error = super::blob::check_tools(tx, attachments).err();
@@ -3583,7 +3647,7 @@ impl SessionKernel {
                 ExecStatus::Done
             };
             if active && attachment_error.is_none() {
-                let effects=effects.apply(self,tx,addr,start,HookPoint::PostTool,&mut envs)?;
+                let effects=effects.apply(&kernel,tx,addr,start,HookPoint::PostTool,&mut envs)?;
                 if !effects.details.is_empty() {
                     details["plugins"] = Value::Object(effects.details);
                 }
@@ -3592,15 +3656,15 @@ impl SessionKernel {
             if let Some(ms) = ran_ms {
                 meta["duration_ms"] = Value::from(ms);
             }
-            let rule_hit = lock(&self.inner.rule_hits).remove(&call_node);
+            let rule_hit = lock(&kernel.inner.rule_hits).remove(&call_node);
             if let Some(rule) = &rule_hit {
                 meta["approved_by_rule"] = Value::String(rule.clone());
             }
-            let plan_blocked = lock(&self.inner.plan_blocks).remove(&call_node);
+            let plan_blocked = lock(&kernel.inner.plan_blocks).remove(&call_node);
             if plan_blocked {
                 meta["policy_blocked"] = Value::String("plan".to_owned());
             }
-            let human_approved = lock(&self.inner.human_approved).remove(&call_node);
+            let human_approved = lock(&kernel.inner.human_approved).remove(&call_node);
             let approval_source = if plan_blocked {
                 vf_harness_proto::tree::ToolApprovalSource::BlockedInPlan
             } else if state == ExecStatus::Denied {
@@ -3655,7 +3719,7 @@ impl SessionKernel {
             let (ids, fenced) = append_attached_chain(tx, addr, start, vec![node], &[], attachments, &mut envs)?;
             if ids.is_empty() {
                 if plugin.is_some() {
-                    envs.extend(self.settle_detached_backend_task_in_tx(tx, addr, call_node, out, attachments)?);
+                    envs.extend(kernel.settle_detached_backend_task_in_tx(tx, addr, call_node, out, attachments)?);
                 }
                 return Ok((true, envs, false));
             }
@@ -3707,7 +3771,7 @@ impl SessionKernel {
                 }
             }
             Ok((fenced, envs, used_copy))
-        });
+        }).await;
         let (fenced, envs, used_copy) = match written {
             Ok(value) => value,
             Err(err) => {
@@ -3983,22 +4047,18 @@ mod tests {
                 .unwrap()
                 .run
                 .unwrap();
-            let states = tokio::time::timeout(Duration::from_secs(60), async {
-                let mut states = Vec::new();
-                while let Some(envelope) = events.next().await {
-                    if let ServerEvent::RunState { run_id, epoch, phase, .. } = envelope.ev {
-                        assert_eq!(run_id, id);
-                        assert!(envelope.seq.is_some());
-                        states.push((epoch, phase));
-                        if phase != RunPhase::Running {
-                            return states;
-                        }
+            let mut states = Vec::new();
+            loop {
+                let envelope = events.next().await.expect("run reached a terminal phase");
+                if let ServerEvent::RunState { run_id, epoch, phase, .. } = envelope.ev {
+                    assert_eq!(run_id, id);
+                    assert!(envelope.seq.is_some());
+                    states.push((epoch, phase));
+                    if phase != RunPhase::Running {
+                        break;
                     }
                 }
-                panic!("run event stream ended");
-            })
-            .await
-            .expect("run reached a terminal phase");
+            }
             let expected_states: Vec<_> = (1..=*epochs.last().unwrap() as u64)
                 .map(|epoch| (epoch, RunPhase::Running))
                 .chain([(*epochs.last().unwrap() as u64, terminal)])
@@ -4090,3 +4150,7 @@ mod tests {
         other.execute_batch("ROLLBACK").unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "driver/draft_tests.rs"]
+mod draft_tests;

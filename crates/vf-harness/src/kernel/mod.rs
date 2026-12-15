@@ -8,6 +8,7 @@
 mod actions;
 pub mod blob;
 mod btw;
+mod bus;
 pub mod context;
 pub mod db;
 mod driver;
@@ -41,7 +42,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -64,6 +65,7 @@ use vf_harness_proto::tree::{
 
 use crate::builtin::guard::PermissionMode;
 use crate::ext::{Contribution, Item, Origin, Registry};
+use bus::{BusEvent, ShardedBus, TeamSignal};
 use lock::ProcLock;
 use model::{
     Effort, MODEL_SELECTION_SOURCE, Model, ModelChoice, ModelOption, ModelSelection,
@@ -503,12 +505,6 @@ pub struct Health {
     pub journal_mode: String,
 }
 
-#[derive(Clone)]
-struct BusEvent {
-    envelope: Envelope,
-    step_base_seq: Option<u64>,
-}
-
 fn ends_draft(event: &ServerEvent) -> bool {
     match event {
         ServerEvent::NodeCommitted { node, .. } => {
@@ -529,6 +525,58 @@ fn ends_draft(event: &ServerEvent) -> bool {
     }
 }
 
+#[derive(Default)]
+struct DraftCursor {
+    key: Option<(i64, i64, u64)>,
+    reasoning: usize,
+    text: usize,
+}
+
+impl DraftCursor {
+    /// Returns true when a full output channel left bytes to retry.
+    fn send(
+        &mut self,
+        tx: &mpsc::Sender<Envelope>,
+        run_id: i64,
+        draft: &driver::LiveDraft,
+        last: u64,
+        boundary: u64,
+    ) -> bool {
+        if draft.sealed || draft.step_base_seq < boundary || draft.step_base_seq > last {
+            return false;
+        }
+        let key = Some((run_id, draft.epoch, draft.step_base_seq));
+        if self.key != key {
+            *self = Self { key, ..Self::default() };
+        }
+        for (reasoning, text, sent) in [
+            (true, &draft.reasoning, &mut self.reasoning),
+            (false, &draft.text, &mut self.text),
+        ] {
+            if text.len() == *sent {
+                continue;
+            }
+            if tx.capacity() == 0 {
+                return true;
+            }
+            let delta = text[*sent..].to_owned();
+            let session_uid = draft.addr.session.clone();
+            let branch_id = draft.addr.branch.clone();
+            let epoch = draft.epoch.max(0) as u64;
+            let ev = if reasoning {
+                ServerEvent::ReasoningDelta { session_uid, branch_id, run_id, epoch, delta }
+            } else {
+                ServerEvent::TokenDelta { session_uid, branch_id, run_id, epoch, delta }
+            };
+            if tx.try_send(Envelope { addr: draft.addr.clone(), run: Some(run_id), seq: None, ev }).is_err() {
+                return true;
+            }
+            *sent = text.len();
+        }
+        false
+    }
+}
+
 struct Inner {
     shutdown_token: tokio_util::sync::CancellationToken,
     shutdown_complete: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
@@ -537,7 +585,8 @@ struct Inner {
     mcp: Mutex<Option<crate::builtin::mcp::McpHandle>>,
     plugin_dir: PathBuf,
     plugin_store: plugin_store::PluginStore,
-    db: Mutex<Connection>,
+    writer: db::Writer,
+    readers: Arc<db::ReadPool>,
     locks_dir: PathBuf,
     file_locks_dir: PathBuf,
     vesperforge_home: Option<PathBuf>,
@@ -552,7 +601,11 @@ struct Inner {
     diff_undos: Mutex<HashMap<String, sessions::DiffUndoEntry>>,
     file_writes: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     model: Arc<dyn Model>,
-    bus: broadcast::Sender<BusEvent>,
+    bus: ShardedBus,
+    live_drafts: RwLock<HashMap<i64, Arc<Mutex<driver::LiveDraft>>>>,
+    draft_flusher: std::sync::OnceLock<()>,
+    #[cfg(test)]
+    draft_checkpointed: tokio::sync::Notify,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
     /// Wakes the tasks that wait for a run of this process to leave `live` with its end stored.
     run_closed: tokio::sync::Notify,
@@ -574,6 +627,7 @@ struct Inner {
     team_pulses: team::activity::Pulses,
     jobs: jobs::JobManager,
     log_poll: Duration,
+    log_poll_explicit: bool,
     search: Arc<search::SearchStore>,
     /// Wakes the thread that brings the search index up to committed rows.
     search_wake: std::sync::mpsc::SyncSender<()>,
@@ -581,6 +635,12 @@ struct Inner {
     reviews: review::Reviews,
     /// Slots of the reviews that may run at once.
     review_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+    }
 }
 
 /// The transport independent session kernel. Clones share one instance.
@@ -936,13 +996,15 @@ impl SessionKernel {
         let locks_dir = cfg.data_dir.join("locks");
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let lock = ProcLock::acquire(&locks_dir, &owner)?;
-        let opened = db::open(&cfg.data_dir.join("harness.sqlite")).and_then(|mut conn| {
+        let db_path = cfg.data_dir.join("harness.sqlite");
+        let opened = db::open(&db_path).and_then(|mut conn| {
             db::ensure_schema(&mut conn, &lock)?;
             sessions::backfill_source_workspaces(&mut conn, &cfg.data_dir)?;
-            Ok(conn)
+            let readers = db::ReadPool::open(&db_path)?;
+            Ok((db::Writer::start(conn)?, Arc::new(readers)))
         });
-        let conn = match opened {
-            Ok(conn) => conn,
+        let (writer, readers) = match opened {
+            Ok(pool) => pool,
             Err(err) => {
                 // No run names this owner yet, so its lock file only blocks later starts.
                 let _ = lock.retire();
@@ -956,8 +1018,7 @@ impl SessionKernel {
             Ok(store) => store,
             Err(err) => { let _ = lock.retire(); return Err(err); }
         };
-        let (bus, _) = broadcast::channel(1024);
-        let search = match search::SearchStore::open(&cfg.data_dir) {
+        let search = match search::SearchStore::open(&cfg.data_dir, readers.clone()) {
             Ok(search) => Arc::new(search),
             Err(err) => {
                 let _ = lock.retire();
@@ -974,7 +1035,8 @@ impl SessionKernel {
                 run_work: tokio_util::task::TaskTracker::new(),
                 backend_work: tokio_util::task::TaskTracker::new(),
                 mcp: Mutex::new(None),
-                db: Mutex::new(conn),
+                writer,
+                readers,
                 plugin_dir,
                 plugin_store,
                 locks_dir,
@@ -991,7 +1053,11 @@ impl SessionKernel {
                 diff_undos: Mutex::new(HashMap::new()),
                 file_writes: Mutex::new(HashMap::new()),
                 model: cfg.model,
-                bus,
+                bus: ShardedBus::default(),
+                live_drafts: RwLock::default(),
+                draft_flusher: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                draft_checkpointed: tokio::sync::Notify::new(),
                 live: Mutex::new(HashMap::new()),
                 run_closed: tokio::sync::Notify::new(),
                 approvals: Mutex::new(HashMap::new()),
@@ -1007,6 +1073,7 @@ impl SessionKernel {
                 log_poll: cfg
                     .log_poll
                     .map_or(LOG_POLL, |interval| interval.max(Duration::from_millis(1))),
+                log_poll_explicit: cfg.log_poll.is_some(),
                 search: search.clone(),
                 search_wake,
                 reviews: review::Reviews::default(),
@@ -1098,25 +1165,109 @@ impl SessionKernel {
         &self,
         body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
-        body(&mut lock(&self.inner.db))
+        self.inner.readers.read(body)
     }
 
-    fn write<T>(
+    async fn read_async<T: Send + 'static>(
         &self,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError>,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError> + Send + 'static,
     ) -> Result<T, KernelError> {
-        self.with_db(|conn| db::write_tx(conn, body))
+        self.inner.readers.read_async(body).await
+    }
+
+    fn write<T: Send>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError> + Send,
+    ) -> Result<T, KernelError> {
+        self.inner.writer.call(|conn| db::write_tx(conn, body))
+    }
+
+    async fn write_async<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError> + Send + 'static,
+    ) -> Result<T, KernelError> {
+        self.inner.writer.call_async(|conn| db::write_tx(conn, body)).await
+    }
+
+    fn remove_live_draft(&self, run: i64, epoch: i64) {
+        let mut drafts = self.inner.live_drafts.write().unwrap_or_else(PoisonError::into_inner);
+        if drafts.get(&run).is_some_and(|slot| lock(slot).epoch == epoch) {
+            drafts.remove(&run);
+        }
+    }
+
+    fn live_draft(&self, run: i64) -> Option<Arc<Mutex<driver::LiveDraft>>> {
+        self.inner.live_drafts.read().unwrap_or_else(PoisonError::into_inner).get(&run).cloned()
+    }
+
+    fn take_live_draft(&self, run: i64, epoch: i64) -> Option<Value> {
+        let slot = self.live_draft(run)?;
+        let mut draft = lock(&slot);
+        // Keep the sealed text until the close commits, so a rollback cannot lose it.
+        if draft.epoch != epoch {
+            return Some(Value::Null);
+        }
+        draft.sealed = true;
+        Some(json!({ "text": draft.text, "reasoning": draft.reasoning }))
     }
 
     fn emit(&self, envs: Vec<Envelope>) {
         for env in envs {
-            // A send error only means nobody listens right now. Durable events stay in the log.
-            let _ = self.inner.bus.send(BusEvent {
-                envelope: env,
+            if let ServerEvent::RunState { run_id, epoch, phase, .. } = &env.ev
+                && matches!(phase, RunPhase::Done | RunPhase::Aborted | RunPhase::Interrupted | RunPhase::Failed)
+            {
+                self.remove_live_draft(*run_id, *epoch as i64);
+            }
+            if team::is_team_event(&env.ev) {
+                let team = self.with_db(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT m.team_id FROM member m JOIN session s ON s.id = m.session_id WHERE s.uid = ?1",
+                        [&env.addr.session],
+                        |row| row.get::<_, i64>(0),
+                    ).optional()?)
+                });
+                match team {
+                    Ok(Some(team)) => self.inner.bus.teams.send(&team, || TeamSignal::JournalCommitted),
+                    Ok(None) => (),
+                    Err(err) => eprintln!("vf-harness: cannot route team event: {err}"),
+                }
+            }
+            self.inner.bus.sessions.send(env.addr.session.as_str(), || BusEvent::Envelope {
+                envelope: env.clone(),
                 step_base_seq: None,
             });
         }
         self.sync_search();
+    }
+
+    fn peer_log_poll(&self) -> Option<Duration> {
+        if self.inner.log_poll_explicit {
+            return Some(self.inner.log_poll);
+        }
+        let own = format!("proc-{}.lock", self.owner());
+        let peers = std::fs::read_dir(&self.inner.locks_dir).ok().is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name != own && name.starts_with("proc-") && name.ends_with(".lock")
+                })
+            })
+        });
+        peers.then_some(self.inner.log_poll)
+    }
+
+    fn log_poll_timer(&self) -> tokio::time::Sleep {
+        tokio::time::sleep(self.peer_log_poll().unwrap_or(Duration::from_secs(5)))
+    }
+
+    async fn cross_process_poll(&self, mut timer: std::pin::Pin<&mut tokio::time::Sleep>) {
+        loop {
+            timer.as_mut().await;
+            let interval = self.peer_log_poll();
+            timer.as_mut().reset(tokio::time::Instant::now() + interval.unwrap_or(Duration::from_secs(5)));
+            if interval.is_some() {
+                return;
+            }
+        }
     }
 
     /// Asks the search thread to index rows committed since its last sync. It never waits.
@@ -1221,17 +1372,13 @@ impl SessionKernel {
             },
         );
         let kernel = self.clone();
-        match tokio::task::spawn_blocking(move || {
-            let search = kernel.persist_search_index();
-            let wal = kernel.with_db(|conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
-                Ok(())
-            });
-            search.and(wal)
-        }).await {
+        match tokio::task::spawn_blocking(move || kernel.persist_search_index()).await {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("vf-harness: flush on shutdown: {err}"),
-            Err(err) => eprintln!("vf-harness: flush task: {err}"),
+            Ok(Err(err)) => eprintln!("vf-harness: flush search on shutdown: {err}"),
+            Err(err) => eprintln!("vf-harness: flush search task: {err}"),
+        }
+        if let Err(err) = self.inner.writer.checkpoint().await {
+            eprintln!("vf-harness: checkpoint on shutdown: {err}");
         }
     }
 
@@ -3505,7 +3652,7 @@ impl SessionKernel {
     ) -> impl Fn(model::Delta) + Send + Sync + 'a {
         let send = move |progress: model::Progress| {
             let ev = driver::progress_event(addr, run_id, epoch, progress);
-            let _ = self.inner.bus.send(BusEvent {
+            self.inner.bus.sessions.send(addr.session.as_str(), || BusEvent::Envelope {
                 envelope: Envelope { addr: addr.clone(), run: Some(run_id), seq: None, ev },
                 step_base_seq: None,
             });
@@ -3788,105 +3935,136 @@ impl SessionKernel {
 
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
     pub fn subscribe(&self, addr: &SessionAddr, from: Cursor) -> Result<EventStream, KernelError> {
-        let mut live = self.inner.bus.subscribe();
-        let (session_id, backlog, start, last_boundary) = self.with_db(|conn| {
-            let s = tree::session(conn, &addr.session)?;
-            tree::branch(conn, s.id, addr)?;
-            let (backlog, start) = match from {
-                Cursor::Live => (Vec::new(), tree::last_seq(conn, s.id, &addr.branch)?),
-                Cursor::After(after) => (tree::replay(conn, s.id, &addr.branch, after)?, after),
+        let mut live = self.inner.bus.sessions.subscribe(addr.session.clone());
+        let (session_id, start, last_boundary) = self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            let s = tree::session(&tx, &addr.session)?;
+            tree::branch(&tx, s.id, addr)?;
+            let start = match from {
+                Cursor::Live => tree::last_seq(&tx, s.id, &addr.branch)?,
+                Cursor::After(after) => after,
             };
-            let last_boundary = tree::last_draft_boundary(conn, s.id, &addr.branch, start)?;
-            Ok((s.id, backlog, start, last_boundary))
+            let last_boundary = tree::last_draft_boundary(&tx, s.id, &addr.branch, start)?;
+            Ok((s.id, start, last_boundary))
         })?;
         let (tx, rx) = mpsc::channel(256);
         let kernel = self.clone();
         let addr = addr.clone();
         tokio::spawn(async move {
-            let poll_interval = kernel.inner.log_poll;
-            let mut poll = tokio::time::interval_at(
-                tokio::time::Instant::now() + poll_interval,
-                poll_interval,
-            );
-            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last = start;
-            let mut last_turn_end_seq = last_boundary;
-            let mut pending = backlog;
-            loop {
-                for mut env in pending.drain(..) {
-                    let Some(seq) = env.seq else { continue };
-                    if seq <= last {
-                        continue;
-                    }
-                    last = seq;
-                    if env.addr == addr {
-                        if ends_draft(&env.ev) {
-                            last_turn_end_seq = seq;
-                        }
-                        if let ServerEvent::NodeCommitted { node, .. } = &mut env.ev {
-                            kernel.clear_expired_grant(node);
-                        }
-                        if let (Some(run), ServerEvent::UsageUpdated { size, .. }) =
-                            (env.run, &mut env.ev)
-                            && let Some(windows) = kernel.cached_model_windows()
-                            && windows.values().any(Option::is_some)
-                        {
-                            match kernel.with_db(|conn| {
-                                tree::usage_model(conn, session_id, &addr.branch, run, seq)
-                            }) {
-                                Ok(model) => {
-                                    *size = model
-                                        .and_then(|model| windows.get(&model).copied().flatten());
+            let poll = kernel.log_poll_timer();
+            tokio::pin!(poll);
+            tokio::select! {
+                () = kernel.inner.shutdown_token.cancelled() => (),
+                () = async {
+                    let mut last = start;
+                    let mut boundary = last_boundary;
+                    let mut replay_to = matches!(from, Cursor::After(_)).then_some(u64::MAX);
+                    let mut draft_run = kernel.latest_live_draft(&addr);
+                    let mut flush = true;
+                    let mut backpressure = false;
+                    let mut cursor = DraftCursor::default();
+                    loop {
+                        if let Some(until) = replay_to.take() {
+                            let branch = addr.branch.clone();
+                            let replay = kernel.read_async(move |conn| {
+                                if until == u64::MAX {
+                                    tree::replay(conn, session_id, &branch, last)
+                                } else {
+                                    tree::replay_until(conn, session_id, &branch, last, until)
                                 }
+                            }).await;
+                            let pending = match replay {
+                                Ok(envs) => envs,
                                 Err(err) => {
-                                    eprintln!("vf-harness: cannot read usage model: {err}");
-                                }
-                            }
-                        }
-                        if tx.send(env).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let replay_to = tokio::select! {
-                    biased;
-                    // A dropped stream ends the task at once, so an idle branch holds no kernel.
-                    () = tx.closed() => return,
-                    recv = live.recv() => match recv {
-                        Ok(BusEvent { envelope: env, step_base_seq }) => match env.seq {
-                            // Volatile drafts may be dropped under backpressure. They never block the kernel.
-                            None => {
-                                if env.addr == addr
-                                    && step_base_seq.is_none_or(|base| base >= last_turn_end_seq)
-                                    && tx.try_send(env).is_err() && tx.is_closed()
-                                {
+                                    eprintln!("vf-harness: event replay failed: {err}");
                                     return;
                                 }
-                                None
+                            };
+                            for mut env in pending {
+                                let Some(seq) = env.seq else { continue };
+                                last = seq;
+                                if ends_draft(&env.ev) {
+                                    boundary = seq;
+                                }
+                                if let ServerEvent::NodeCommitted { node, .. } = &mut env.ev {
+                                    kernel.clear_expired_grant(node);
+                                }
+                                if let (Some(run), ServerEvent::UsageUpdated { size, .. }) = (env.run, &mut env.ev)
+                                    && let Some(windows) = kernel.cached_model_windows()
+                                    && windows.values().any(Option::is_some)
+                                {
+                                    let branch = addr.branch.clone();
+                                    match kernel.read_async(move |conn| {
+                                        tree::usage_model(conn, session_id, &branch, run, seq)
+                                    }).await {
+                                        Ok(model) => *size = model.and_then(|m| windows.get(&m).copied().flatten()),
+                                        Err(err) => eprintln!("vf-harness: cannot read usage model: {err}"),
+                                    }
+                                }
+                                if tx.send(env).await.is_err() {
+                                    return;
+                                }
                             }
-                            Some(seq) => (env.addr == addr && seq > last).then_some(seq),
-                        },
-                        Err(broadcast::error::RecvError::Lagged(_)) => Some(u64::MAX),
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    },
-                    _ = poll.tick() => Some(u64::MAX),
-                };
-                if let Some(until) = replay_to {
-                    // Writers broadcast after commit, so live order may differ from commit order.
-                    // The change log is the authority. Every sequence up to the one seen is committed.
-                    match kernel.with_db(|conn| {
-                        tree::replay_until(conn, session_id, &addr.branch, last, until)
-                    }) {
-                        Ok(envs) => pending = envs,
-                        Err(err) => {
-                            eprintln!("vf-harness: event replay failed: {err}");
-                            return;
+                        }
+                        if flush {
+                            backpressure = draft_run.and_then(|run| kernel.live_draft(run).map(|slot| (run, slot)))
+                                .is_some_and(|(run, slot)| cursor.send(&tx, run, &lock(&slot), last, boundary));
+                            flush = false;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = tx.closed() => return,
+                            recv = live.recv() => match recv {
+                                Ok(BusEvent::Envelope { envelope: env, step_base_seq }) if env.addr == addr => {
+                                    match env.seq {
+                                        Some(seq) if seq > last => {
+                                            replay_to = Some(seq);
+                                            flush = backpressure;
+                                        }
+                                        None if step_base_seq.is_none_or(|base| base >= boundary) => {
+                                            let _ = tx.try_send(env);
+                                        }
+                                        _ => (),
+                                    }
+                                }
+                                Ok(BusEvent::Draft { addr: draft_addr, run_id, step_base_seq }) if draft_addr == addr => {
+                                    if step_base_seq > last {
+                                        replay_to = Some(step_base_seq);
+                                    }
+                                    draft_run = Some(run_id);
+                                    flush = true;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    replay_to = Some(u64::MAX);
+                                    draft_run = kernel.latest_live_draft(&addr);
+                                    flush = true;
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return,
+                                _ => (),
+                            },
+                            permit = tx.reserve(), if backpressure => {
+                                drop(permit);
+                                flush = true;
+                            },
+                            () = kernel.cross_process_poll(poll.as_mut()) => {
+                                replay_to = Some(u64::MAX);
+                                flush = backpressure;
+                            }
                         }
                     }
-                }
+                } => (),
             }
         });
         Ok(EventStream { rx })
+    }
+
+    fn latest_live_draft(&self, addr: &SessionAddr) -> Option<i64> {
+        self.inner.live_drafts.read().unwrap_or_else(PoisonError::into_inner).iter()
+            .filter_map(|(&run, slot)| {
+                let draft = lock(slot);
+                (&draft.addr == addr && !draft.sealed).then_some(run)
+            })
+            .max()
     }
 
     /// Reads the committed state of one branch.
@@ -4306,17 +4484,23 @@ impl SessionKernel {
         steer_reason: Option<&str>,
     ) -> Result<Vec<Envelope>, KernelError> {
         let s = tree::session(tx, &addr.session)?;
-        let (tail, draft, current): (Option<i64>, String, String) = tx.query_row(
-            "SELECT tail_node_id, draft_json, status FROM run WHERE id = ?1",
+        let (tail, current): (Option<i64>, String) = tx.query_row(
+            "SELECT tail_node_id, status FROM run WHERE id = ?1",
             [run_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if !matches!(current.as_str(), "running" | "parked" | "fenced") {
             // Someone already closed it, for example a `MoveHead` on a parked run.
             return Ok(Vec::new());
         }
         let mut envs = Vec::new();
-        let draft: Value = serde_json::from_str(&draft).unwrap_or(Value::Null);
+        let draft = match self.take_live_draft(run_id, epoch) {
+            Some(draft) => draft,
+            None => {
+                let raw: String = tx.query_row("SELECT draft_json FROM run WHERE id = ?1", [run_id], |row| row.get(0))?;
+                serde_json::from_str(&raw).unwrap_or(Value::Null)
+            }
+        };
         let mut parent = tail;
         for (kind, key) in [
             (NodeKind::Reasoning, "reasoning"),
@@ -4460,7 +4644,7 @@ impl Blobs {
     /// Stores bytes and returns their content hash in hex.
     pub fn put(&self, bytes: &[u8], mime: &str) -> Result<String, KernelError> {
         let prepared = blob::prepare(bytes)?;
-        self.kernel.with_db(|conn| blob::put(conn, &prepared, mime))
+        self.kernel.inner.writer.call(|conn| blob::put(conn, &prepared, mime))
     }
 
     /// Reads bytes and MIME type by content hash.
@@ -4527,7 +4711,7 @@ impl Blobs {
 
     /// Drops expired uploads and blobs outside the durable reference set.
     pub fn collect_garbage(&self) -> Result<assetpack::GcReport, KernelError> {
-        self.kernel.with_db(blob::collect_garbage)
+        self.kernel.inner.writer.call(blob::collect_garbage)
     }
 }
 
@@ -4537,39 +4721,39 @@ mod tests {
     use super::*;
     use crate::ext::BoxFuture;
 
-    // On the current-thread runtime the writer releases its lock exactly when
-    // the kernel tries BEGIN IMMEDIATE, after all provider futures have returned.
+    // Release the competing transaction in SQLite's busy handler, after the
+    // provider returns and the dedicated writer tries BEGIN IMMEDIATE.
+    type Release = Box<dyn FnOnce() + Send>;
+    static WRITERS: Mutex<std::collections::BTreeMap<PathBuf, Release>> = Mutex::new(std::collections::BTreeMap::new());
+
     thread_local! {
-        static WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        static WRITER_PATH: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
     }
 
-    fn hold_writer(path: &Path, change: impl FnOnce(&Connection) + 'static) {
+    fn hold_writer(path: &Path, change: impl FnOnce(&Connection) + Send + 'static) {
         let writer = db::open(&path.join("harness.sqlite")).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        assert!(
-            WRITER
-                .replace(Some(Box::new(move || {
-                    change(&writer);
-                    writer.execute_batch("COMMIT").unwrap();
-                })))
-                .is_none()
-        );
+        let release = Box::new(move || {
+            change(&writer);
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        assert!(lock(&WRITERS).insert(path.canonicalize().unwrap(), release).is_none());
     }
 
     fn release_writer(kernel: &SessionKernel) {
-        kernel
-            .with_db(|conn| {
-                conn.busy_handler(Some(|_| {
-                    if let Some(commit) = WRITER.take() {
-                        commit();
-                        true
-                    } else {
-                        false
-                    }
-                }))?;
-                Ok(())
-            })
-            .unwrap();
+        let path = kernel.data_dir().unwrap();
+        kernel.inner.writer.call(move |conn| {
+            WRITER_PATH.set(path);
+            conn.busy_handler(Some(|_| {
+                if let Some(commit) = WRITER_PATH.with(|path| lock(&WRITERS).remove(&*path.borrow())) {
+                    commit();
+                    true
+                } else {
+                    false
+                }
+            }))?;
+            Ok(())
+        }).unwrap();
     }
 
     #[derive(Default)]
@@ -4719,7 +4903,7 @@ mod tests {
         impl Probe {
             fn check(&self, callback: &'static str) {
                 if let Some(inner) = self.kernel.get().and_then(Weak::upgrade) {
-                    let free = inner.db.try_lock().is_ok();
+                    let free = !inner.writer.is_writer_thread();
                     lock(&self.checks).push((callback, free));
                 }
             }
@@ -4891,7 +5075,7 @@ mod tests {
                 .unwrap();
             release_writer(&kernel);
             prompt_and_wait(&kernel, &addr).await;
-            assert!(WRITER.take().is_none());
+            assert!(!lock(&WRITERS).contains_key(&dir.path().canonicalize().unwrap()));
             let expected = if revoke { 1 } else { 2 };
             assert_eq!(driver.completed.load(Ordering::SeqCst), expected);
             assert_eq!(model.requests.load(Ordering::SeqCst), expected);
@@ -5320,14 +5504,14 @@ mod tests {
             })
             .unwrap();
         let base = prompt.seq.unwrap();
-        let delta = BusEvent {
+        let delta = BusEvent::Envelope {
             envelope: Envelope {
                 addr: addr.clone(),
                 run: Some(1),
                 seq: None,
                 ev: ServerEvent::ReasoningDelta {
-                    session_uid: addr.session,
-                    branch_id: addr.branch,
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
                     run_id: 1,
                     epoch: 1,
                     delta: "think".into(),
@@ -5336,9 +5520,9 @@ mod tests {
             step_base_seq: Some(base),
         };
         kernel.emit(vec![prompt]);
-        kernel.inner.bus.send(delta.clone()).ok().unwrap();
+        kernel.inner.bus.sessions.send(addr.session.as_str(), || delta.clone());
         kernel.emit(vec![reasoning]);
-        kernel.inner.bus.send(delta).ok().unwrap();
+        kernel.inner.bus.sessions.send(addr.session.as_str(), || delta);
         kernel.emit(vec![end]);
         let read = async {
             assert!(
@@ -5406,7 +5590,7 @@ mod tests {
             .unwrap();
         let cutoff = fenced.seq.unwrap();
         let mut resumed = kernel.subscribe(&addr, Cursor::After(cutoff)).unwrap();
-        let stale = BusEvent {
+        let stale = BusEvent::Envelope {
             envelope: Envelope {
                 addr: addr.clone(),
                 run: Some(1),
@@ -5422,7 +5606,7 @@ mod tests {
             step_base_seq: running.seq,
         };
         kernel.emit(vec![running, fenced]);
-        kernel.inner.bus.send(stale).ok().unwrap();
+        kernel.inner.bus.sessions.send(addr.session.as_str(), || stale);
         let next = kernel
             .write(|tx| {
                 let session = tree::session(tx, &addr.session)?;

@@ -1368,29 +1368,21 @@ template = "Review these changes"
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let session = tree::session(&writer, &addr.session).unwrap();
         update_disabled(&writer, session.id, "repo.declarations", true).unwrap();
-        assert!(DISABLE_WRITER.replace(Some(writer)).is_none());
-        kernel
-            .with_db(|conn| {
-                conn.busy_handler(Some(|_| {
-                    DISABLE_WRITER
-                        .take()
-                        .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
-                }))?;
-                Ok(())
-            })
-            .unwrap();
+        kernel.inner.writer.call(move |conn| {
+            assert!(DISABLE_WRITER.replace(Some(writer)).is_none());
+            conn.busy_handler(Some(|_| {
+                DISABLE_WRITER.take()
+                    .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+            }))?;
+            Ok(())
+        }).unwrap();
 
         let result = kernel.register_plugin(&addr, path, &preview, true);
-        assert!(
-            DISABLE_WRITER.take().is_none(),
-            "the registration must wait for the writer"
-        );
-        kernel
-            .with_db(|conn| {
-                conn.busy_timeout(Duration::from_secs(5))?;
-                Ok(())
-            })
-            .unwrap();
+        kernel.inner.writer.call(|conn| {
+            assert!(DISABLE_WRITER.take().is_none(), "the registration must wait for the writer");
+            conn.busy_timeout(Duration::from_secs(5))?;
+            Ok(())
+        }).unwrap();
         result.unwrap();
 
         let event = tokio::time::timeout(Duration::from_secs(5), events.next())

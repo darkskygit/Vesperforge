@@ -15,21 +15,21 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use memory_indexer::{
     Document, FieldId, FieldOptions, MemoryIndex, Mutation, PositionEncoding, Query, Schema,
     SearchMode, SearchOptions, Sort, SortOrder, TextOptions, Value as IndexValue,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use vf_harness_proto::search::{
     SearchHitKind, SearchHitView, SearchIndexStatus, SearchQuery, SearchResponse,
 };
 use vf_harness_proto::tree::NodeKind;
 
-use super::{KernelError, lock};
+use super::{KernelError, db::ReadPool, lock};
 
 const TEXT_OPTIONS: TextOptions = TextOptions::multilingual()
     .with_pinyin()
@@ -67,7 +67,6 @@ const TITLE_BOOST: f32 = 1.6;
 
 const INDEX_FILE: &str = "search.idx";
 const WATERMARK_FILE: &str = "search.watermark.json";
-const DB_FILE: &str = "harness.sqlite";
 
 #[derive(Clone, Copy)]
 struct Fields {
@@ -112,7 +111,7 @@ pub(crate) struct SearchStore {
     fields: Fields,
     dir: PathBuf,
     sync: Mutex<SyncState>,
-    reader: Mutex<Option<Connection>>,
+    readers: Arc<ReadPool>,
     /// Set while the index is rebuilt from SQLite. A search then answers from the rows indexed
     /// so far instead of waiting.
     rebuilding: AtomicBool,
@@ -331,7 +330,7 @@ struct Resolved {
 
 impl SearchStore {
     /// Loads `search.idx` from `dir`, or starts an empty index that the first sync fills.
-    pub(crate) fn open(dir: &Path) -> Result<Self, KernelError> {
+    pub(super) fn open(dir: &Path, readers: Arc<ReadPool>) -> Result<Self, KernelError> {
         let (schema, fields) = schema().map_err(index_error)?;
         let (index, mark, force_flush) = match load(dir, &schema) {
             Some((index, mark)) => (index, mark, false),
@@ -348,7 +347,7 @@ impl SearchStore {
                 flushed_at: Instant::now(),
                 force_flush,
             }),
-            reader: Mutex::new(None),
+            readers,
             rebuilding: AtomicBool::new(force_flush),
         })
     }
@@ -360,7 +359,7 @@ impl SearchStore {
 
     /// Whether the database holds no session, so a rebuild has nothing to read.
     pub(crate) fn database_is_empty(&self) -> Result<bool, KernelError> {
-        self.with_reader(|conn| {
+        self.readers.read(|conn| {
             Ok(
                 conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM session)", [], |row| {
                     row.get(0)
@@ -381,26 +380,6 @@ impl SearchStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Runs `body` on the store's own read-only connection.
-    fn with_reader<T>(
-        &self,
-        body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
-    ) -> Result<T, KernelError> {
-        let mut reader = lock(&self.reader);
-        if reader.is_none() {
-            let conn = Connection::open_with_flags(
-                self.dir.join(DB_FILE),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            conn.busy_timeout(Duration::from_millis(5000))?;
-            *reader = Some(conn);
-        }
-        match reader.as_mut() {
-            Some(conn) => body(conn),
-            None => Err(KernelError::Invalid("search reader is closed".to_owned())),
-        }
-    }
-
     /// Brings the index up to the committed rows, then writes a checkpoint when enough changed.
     pub(crate) fn catch_up(&self) -> Result<(), KernelError> {
         let mut sync = lock(&self.sync);
@@ -410,7 +389,7 @@ impl SearchStore {
     fn catch_up_locked(&self, sync: &mut SyncState) -> Result<(), KernelError> {
         loop {
             let mark = sync.mark;
-            let delta = self.with_reader(|conn| read_delta(conn, mark))?;
+            let delta = self.readers.read(|conn| read_delta(conn, mark))?;
             let changes = self.apply(&delta)?;
             sync.mark = delta.mark;
             sync.unflushed += changes;
@@ -609,7 +588,7 @@ impl SearchStore {
                 .collect::<Vec<_>>()
         };
         // Stage 2: confirm in SQLite without the index lock.
-        let resolved = self.with_reader(|conn| resolve(conn, candidates, include_archived))?;
+        let resolved = self.readers.read(|conn| resolve(conn, candidates, include_archived))?;
         let total = resolved.len();
         // Stage 3: highlight under the index lock. The text clause alone names the matched
         // terms, so they are resolved once for every hit.

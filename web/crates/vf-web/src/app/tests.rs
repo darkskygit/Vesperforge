@@ -9195,3 +9195,40 @@ fn a_hand_off_inside_a_run_stays_in_its_turn() {
     assert_eq!(kinds, ["tool", "summary", "prose"]);
     assert_eq!(turns[0].receipt.as_ref().and_then(|r| r.duration_ms), Some(3_000));
 }
+
+#[test]
+fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
+    use vf_harness_proto::events::ServerEvent;
+
+    fn prefix(app: &mut VfWebApp, reasoning: &str, text: &str) {
+        let session_uid = "s2".to_owned();
+        let branch_id = "main".to_owned();
+        app.ingest_server_event(ServerEventEnvelope { seq: 0, event: ServerEvent::ReasoningDelta {
+            session_uid: session_uid.clone(), branch_id: branch_id.clone(), run_id: 7, epoch: 1, delta: reasoning.into(),
+        } });
+        app.ingest_server_event(ServerEventEnvelope { seq: 0, event: ServerEvent::TokenDelta {
+            session_uid, branch_id, run_id: 7, epoch: 1, delta: text.into(),
+        } });
+    }
+
+    for reconnect in [false, true] {
+        let mut app = phase_two_app();
+        app.ingest_server_event(ServerEventEnvelope { seq: 10, event: ServerEvent::RunState {
+            session_uid: "s2".into(), branch_id: "main".into(), run_id: 7, epoch: 1,
+            phase: RunPhase::Running, resume_turn_key: None,
+        } });
+        if reconnect {
+            prefix(&mut app, "A thought", "Some text");
+            app.sync_streaming_reveal();
+        }
+        app.dispatch_ui_event(UiEvent::EventStreamOpened);
+        let thought = "A thought with more detail";
+        let reply = "Some text already generated, including the rest of this opening paragraph.";
+        prefix(&mut app, thought, reply);
+        let run = &app.state.active_runs["main"];
+        assert_eq!(run.streaming_reasoning, thought);
+        assert_eq!(run.streaming_text, reply);
+        assert_eq!(app.streaming_reveal.reveal(Some((7, 1)), reply, true, 0), reply);
+        assert_eq!(app.streaming_reveal.reveal(Some((7, 1)), "Shorter", true, 1), "Shorter");
+    }
+}

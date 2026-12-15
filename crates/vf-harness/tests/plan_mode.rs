@@ -760,7 +760,9 @@ fn answer_user(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The synthetic owner change and synchronous recovery must run before the live
+// driver can observe the change and close the run itself.
+#[tokio::test]
 async fn ask_user_parks_for_an_answer_and_survives_reload_cancel_and_crash() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());

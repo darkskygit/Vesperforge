@@ -95,14 +95,14 @@ pub trait LifecycleHook: Send + Sync {
 /// A provider and its host-owned identity from one pinned registry snapshot.
 #[derive(Clone)]
 pub struct HookBinding<'a> {
-    pub(super) plugin_id: &'a str,
+    pub(super) plugin_id: std::borrow::Cow<'a, str>,
     pub(super) origin: Origin,
-    pub(super) provider: &'a Arc<dyn LifecycleHook>,
+    pub(super) provider: std::borrow::Cow<'a, Arc<dyn LifecycleHook>>,
 }
 
 impl HookBinding<'_> {
     pub fn plugin_id(&self) -> &str {
-        self.plugin_id
+        &self.plugin_id
     }
 
     pub fn origin(&self) -> Origin {
@@ -111,19 +111,27 @@ impl HookBinding<'_> {
 
     /// Retains this provider's identity after the snapshot is released.
     pub fn provider(&self) -> Arc<dyn LifecycleHook> {
-        Arc::clone(self.provider)
+        Arc::clone(&self.provider)
+    }
+
+    pub(crate) fn into_owned(self) -> HookBinding<'static> {
+        HookBinding {
+            plugin_id: std::borrow::Cow::Owned(self.plugin_id.into_owned()),
+            origin: self.origin,
+            provider: std::borrow::Cow::Owned(self.provider.into_owned()),
+        }
     }
 
     /// Compares the provider instance without comparing contribution metadata.
     pub fn matches_provider(&self, provider: &Arc<dyn LifecycleHook>) -> bool {
-        Arc::ptr_eq(self.provider, provider)
+        Arc::ptr_eq(&self.provider, provider)
     }
 
     /// Checks whether a fresh snapshot still holds this exact provider.
     pub fn same_provider(&self, other: &HookBinding<'_>) -> bool {
         self.plugin_id == other.plugin_id
             && self.origin == other.origin
-            && self.matches_provider(other.provider)
+            && self.matches_provider(&other.provider)
     }
 
     pub fn supports_state(&self) -> bool {

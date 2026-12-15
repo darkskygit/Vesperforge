@@ -4,7 +4,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use axum::{
@@ -413,7 +412,9 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
     });
     let kernel = fixture.start_with_tools(Arc::new(model.clone()), tools);
     let addr = fixture.open(&kernel).await;
-    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    // The shutting down kernel closes its streams before the interruption commits.
+    let observer = fixture.start(Arc::new(FixtureModel::default()));
+    let mut events = observer.subscribe(&addr, Cursor::Live).unwrap();
     let run = kernel.dispatch(prompt(&addr)).await.unwrap().run.unwrap();
     model.image_checked.notified().await;
     tokio::join!(kernel.shutdown(), async {
@@ -427,6 +428,7 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
         }
     });
 
+    observer.shutdown().await;
     assert!(model.image_cancelled.notified().now_or_never().is_some());
     let (status, tasks): (String, i64) = fixture
         .db()
@@ -588,25 +590,16 @@ async fn dynamic_catalog_excludes_non_chat_models_and_persists_length_from_the_p
 
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
     let run = kernel.dispatch(prompt(&addr)).await.unwrap().run.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(env) = events.next().await {
-            if let ServerEvent::RunState { run_id, phase, .. } = env.ev
-                && run_id == run
-                && phase != RunPhase::Running
-            {
-                assert_eq!(
-                    phase,
-                    RunPhase::Done,
-                    "{:?}",
-                    kernel.snapshot(&addr).unwrap().run
-                );
-                return;
-            }
+    loop {
+        let env = events.next().await.expect("run event stream closed");
+        if let ServerEvent::RunState { run_id, phase, .. } = env.ev
+            && run_id == run
+            && phase != RunPhase::Running
+        {
+            assert_eq!(phase, RunPhase::Done, "{:?}", kernel.snapshot(&addr).unwrap().run);
+            break;
         }
-        panic!("run event stream closed");
-    })
-    .await
-    .unwrap();
+    }
 
     let snapshot = kernel.snapshot(&addr).unwrap();
     let assistant = snapshot

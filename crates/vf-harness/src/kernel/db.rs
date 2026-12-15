@@ -1,9 +1,17 @@
-use std::path::Path;
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::KernelError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+use super::{KernelError, lock as mutex_lock};
 use super::lock::ProcLock;
 
 /// Write protocol of this build. Every row this build inserts into `run`, `exec` or
@@ -540,10 +548,30 @@ CREATE TABLE IF NOT EXISTS branch_review_finding (
 ) STRICT;
 "#;
 
+fn database_path(path: &Path) -> Result<PathBuf, KernelError> {
+    let name = path.file_name().ok_or_else(|| KernelError::Invalid("missing database file name".into()))?;
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Resolve directory aliases such as /var on macOS while preserving the leaf for NOFOLLOW.
+    Ok(parent.canonicalize()?.join(name))
+}
+
 /// Opens one connection to the shared database with the multi-process settings every connection
 /// must carry: WAL, a 5 s busy timeout and foreign keys.
 pub fn open(path: &Path) -> Result<Connection, KernelError> {
-    let conn = Connection::open(path)?;
+    let path = database_path(path)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     conn.busy_timeout(Duration::from_millis(5000))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -554,6 +582,234 @@ pub fn open(path: &Path) -> Result<Connection, KernelError> {
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
+}
+
+pub(super) struct ReadPool {
+    ready: Arc<Semaphore>,
+    connections: Mutex<Vec<Option<Connection>>>,
+    path: PathBuf,
+}
+
+impl ReadPool {
+    pub(super) fn open(path: &Path) -> Result<Self, KernelError> {
+        let path = database_path(path)?;
+        let size = thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
+        let connections = (0..size)
+            .map(|_| open_reader(&path).map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            ready: Arc::new(Semaphore::new(size)),
+            connections: Mutex::new(connections),
+            path,
+        })
+    }
+
+    async fn permit(&self) -> OwnedSemaphorePermit {
+        self.ready.clone().acquire_owned().await.expect("read pool stays open")
+    }
+
+    fn borrow(&self, permit: OwnedSemaphorePermit) -> Result<ReadGuard<'_>, KernelError> {
+        let conn = mutex_lock(&self.connections).pop().expect("one reader per permit");
+        let mut guard = ReadGuard { pool: self, conn, _permit: permit };
+        if guard.conn.is_none() {
+            guard.conn = Some(open_reader(&self.path)?);
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn read<T>(
+        &self,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        blocking(|| {
+            let permit = self.ready.clone().try_acquire_owned().unwrap_or_else(|_| {
+                // The calling thread parks here. A cooperative wake deferred to the
+                // Tokio scheduler would wait for that same thread to resume.
+                wait_for(tokio::task::unconstrained(self.permit()))
+            });
+            let mut guard = self.borrow(permit)?;
+            body(&mut guard)
+        })
+    }
+
+    pub(super) async fn read_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError> + Send + 'static,
+    ) -> Result<T, KernelError> {
+        let permit = self.permit().await;
+        let pool = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = pool.borrow(permit)?;
+            body(&mut guard)
+        })
+            .await
+            .map_err(std::io::Error::other)?
+    }
+}
+
+fn open_reader(path: &Path) -> Result<Connection, KernelError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+struct ReadGuard<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("borrowed connection")
+    }
+}
+
+impl DerefMut for ReadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("borrowed connection")
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        let conn = self.conn.take().filter(|conn| {
+            conn.is_autocommit() || conn.execute_batch("ROLLBACK").is_ok()
+        });
+        mutex_lock(&self.pool.connections).push(conn);
+    }
+}
+
+fn blocking<T>(body: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(body)
+    } else {
+        body()
+    }
+}
+
+// The synchronous API can run outside Tokio or on a current thread runtime.
+fn wait_for<T>(future: impl Future<Output = T>) -> T {
+    struct Unpark(thread::Thread);
+
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+type WriterJob<'a> = Box<dyn FnOnce(&mut Connection) + Send + 'a>;
+
+enum WriterCmd {
+    Call(WriterJob<'static>),
+    Checkpoint(oneshot::Sender<rusqlite::Result<()>>),
+}
+
+pub(super) struct Writer {
+    queue: Option<mpsc::Sender<WriterCmd>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    pub(super) fn start(mut conn: Connection) -> Result<Self, KernelError> {
+        let (queue, jobs) = mpsc::channel::<WriterCmd>();
+        let thread = thread::Builder::new()
+            .name("vf-sqlite-writer".into())
+            .spawn(move || {
+                for command in jobs {
+                    match command {
+                        WriterCmd::Call(job) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
+                        }
+                        WriterCmd::Checkpoint(reply) => {
+                            let _ = reply.send(conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)"));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { queue: Some(queue), thread: Some(thread) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_writer_thread(&self) -> bool {
+        self.thread.as_ref().is_some_and(|worker| worker.thread().id() == thread::current().id())
+    }
+
+    fn send(&self, command: WriterCmd) -> Result<(), KernelError> {
+        self.queue.as_ref().expect("writer stays open").send(command)
+            .map_err(|_| std::io::Error::other("SQLite writer closed").into())
+    }
+
+    pub(super) fn call<T: Send>(
+        &self,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError> + Send,
+    ) -> Result<T, KernelError> {
+        blocking(|| {
+            let (send, reply) = mpsc::channel();
+            let job: WriterJob<'_> = Box::new(move |conn| {
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(conn)));
+                let _ = send.send(value);
+            });
+            // SAFETY: The reply is sent after the closure has run and its captures are dropped.
+            // A disconnected reply means the queued job and its captures were dropped. Once
+            // the job is enqueued this stack waits for either outcome without an unwind point.
+            let job = unsafe { std::mem::transmute::<WriterJob<'_>, WriterJob<'static>>(job) };
+            self.send(WriterCmd::Call(job))?;
+            match reply.recv().map_err(std::io::Error::other)? {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
+
+    pub(super) async fn call_async<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError> + Send + 'static,
+    ) -> Result<T, KernelError> {
+        let (send, reply) = oneshot::channel();
+        self.send(WriterCmd::Call(Box::new(move |conn| {
+            let _ = send.send(body(conn));
+        })))?;
+        reply.await.map_err(std::io::Error::other)?
+    }
+
+    pub(super) async fn checkpoint(&self) -> Result<(), KernelError> {
+        let (send, reply) = oneshot::channel();
+        self.send(WriterCmd::Checkpoint(send))?;
+        reply.await.map_err(std::io::Error::other)??;
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.queue.take();
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Runs `body` in one `BEGIN IMMEDIATE` transaction. Every write goes through here so the write

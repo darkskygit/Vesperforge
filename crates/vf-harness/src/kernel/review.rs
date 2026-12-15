@@ -738,7 +738,7 @@ impl SessionKernel {
 
     fn emit_review(&self, addr: &SessionAddr, review: ReviewView) {
         // Volatile: the table holds the review and a snapshot reads it again.
-        let _ = self.inner.bus.send(BusEvent {
+        self.inner.bus.sessions.send(addr.session.as_str(), || BusEvent::Envelope {
             envelope: Envelope {
                 addr: addr.clone(),
                 run: None,

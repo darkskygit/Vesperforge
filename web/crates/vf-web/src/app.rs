@@ -4584,7 +4584,15 @@ impl VfWebApp {
                     }
                 }
             }
-            UiEvent::EventStreamOpened => self.resync_review(&mut intents),
+            UiEvent::EventStreamOpened => {
+                if let Some(run) = self.state.active_runs.get_mut(&branch_id) {
+                    run.streaming_text.clear();
+                    run.streaming_reasoning.clear();
+                }
+                self.streaming_reveal = crate::ui::StreamingReveal::default();
+                self.streaming_reveal.set_reduced_motion(self.reduced_motion);
+                self.resync_review(&mut intents);
+            }
             UiEvent::ExportSnapshotLoaded {
                 snapshot,
                 title,

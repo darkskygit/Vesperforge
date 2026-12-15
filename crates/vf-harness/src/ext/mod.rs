@@ -302,9 +302,9 @@ impl RegistrySnapshot {
                 return None;
             };
             (provider.point() == point).then_some(HookBinding {
-                plugin_id: &contribution.plugin_id,
+                plugin_id: std::borrow::Cow::Borrowed(&contribution.plugin_id),
                 origin: contribution.origin,
-                provider,
+                provider: std::borrow::Cow::Borrowed(provider),
             })
         })
     }

@@ -393,11 +393,7 @@ impl StreamingReveal {
         let total_chars = text.chars().count();
         if self.active_key != Some(key) || total_chars < (self.revealed_chars as usize) {
             self.active_key = Some(key);
-            self.revealed_chars = if streaming && !self.reduced_motion {
-                0.0
-            } else {
-                total_chars as f32
-            };
+            self.revealed_chars = total_chars as f32;
             self.last_tick_ms = Some(now_ms);
         }
         self.target_chars = total_chars;

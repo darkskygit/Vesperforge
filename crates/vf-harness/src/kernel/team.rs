@@ -24,6 +24,7 @@ pub(super) mod commands;
 pub(super) mod copies;
 mod feed;
 pub use feed::TeamStream;
+pub(super) use feed::is_team_event;
 pub(super) mod mail;
 #[cfg(test)]
 mod team_budget_tests;

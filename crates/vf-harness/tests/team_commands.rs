@@ -215,7 +215,7 @@ async fn stop_snapshot_accepts_an_older_epoch_of_the_same_run() {
             epoch,
             phase: RunPhase::Running,
             ..
-        } = next(&mut events).await
+        } = events.next().await.expect("the event stream closed").ev
             && run_id == old.0
             && epoch > old.1 as u64
         {
@@ -236,7 +236,16 @@ async fn stop_snapshot_accepts_an_older_epoch_of_the_same_run() {
     let stopped = kernel.dispatch(stop(team, &lead, old)).await.unwrap();
     assert_eq!(stopped.status.as_deref(), Some("stopping"));
     assert_eq!(stopped.result.unwrap()["targets"][0]["status"], "stopping");
-    assert_eq!(ended(&mut events, old.0).await, RunPhase::Aborted);
+    loop {
+        let event = events.next().await.expect("the event stream closed");
+        if let ServerEvent::RunState { run_id, phase, .. } = event.ev
+            && run_id == old.0
+            && phase != RunPhase::Running
+        {
+            assert_eq!(phase, RunPhase::Aborted);
+            break;
+        }
+    }
     assert_eq!(run_of(&snapshot(&kernel, team), &lead), None);
 }
 
@@ -1458,6 +1467,7 @@ async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
             && member_view(view, &tester_uid)["run"]["status"] == "running"
             && member_view(view, &writer)["activity"].is_null()
             && member_view(view, &lead)["activity"]["kind"] == "waiting"
+            && member_view(view, &lead)["run"].is_null()
     }).await;
     let tester_view = member_view(&running, &tester_uid);
     assert_eq!(tester_view["diff_stats"]["files"], 1);

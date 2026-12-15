@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::kernel::{BusEvent, KernelError, SessionKernel, path_input, tree};
+use crate::kernel::{TeamSignal, KernelError, SessionKernel, path_input, tree};
 use vf_harness_proto::events::{ServerEvent, TeamPreset};
 use vf_harness_proto::tree::{Node, SessionAddr};
 
@@ -686,7 +686,7 @@ pub(super) fn recorded_stats(conn: &Connection, session: i64) -> Result<TeamDiff
     Ok(TeamDiffStats { files: files.max(0) as u64, ..TeamDiffStats::default() })
 }
 
-fn is_team_event(event: &ServerEvent) -> bool {
+pub(in crate::kernel) fn is_team_event(event: &ServerEvent) -> bool {
     matches!(event, ServerEvent::DocPatch { scope, .. } if SCOPES.contains(&scope.as_str()))
 }
 
@@ -779,79 +779,74 @@ impl SessionKernel {
     /// committed log is the only source: a commit in this process wakes the stream at once, and
     /// a commit of another process shows within the poll interval.
     pub fn subscribe_team(&self, team: i64, after: u64) -> Result<TeamStream, KernelError> {
-        let mut live = self.inner.bus.subscribe();
-        let mut pulses = self.inner.team_pulses.bus.subscribe();
+        let mut live = self.inner.bus.teams.subscribe(team);
         self.with_db(|conn| lead_of(conn, team))?;
         let (tx, rx) = mpsc::channel(64);
         let kernel = self.clone();
         tokio::spawn(async move {
-            let poll_interval = kernel.inner.log_poll;
-            let mut poll = tokio::time::interval_at(
-                tokio::time::Instant::now() + poll_interval,
-                poll_interval,
-            );
-            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last = after;
-            let cadence = Duration::from_millis(250);
-            let mut pulse_tick =
-                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
-            pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut pending: BTreeMap<_, _> = kernel
-                .inner
-                .team_pulses
-                .team(team)
-                .into_iter()
-                .map(|pulse| (pulse.session_uid.clone(), pulse))
-                .collect();
-            loop {
-                let read = kernel.with_db(|conn| events(conn, team, last));
-                match read {
-                    Ok(events) => {
-                        for event in events {
-                            last = event.seq;
-                            if tx.send(TeamEvent::Journal(event)).await.is_err() {
+            let poll = kernel.log_poll_timer();
+            tokio::pin!(poll);
+            tokio::select! {
+                () = kernel.inner.shutdown_token.cancelled() => (),
+                () = async {
+                    let mut last = after;
+                    let cadence = Duration::from_millis(250);
+                    let mut pulse_tick =
+                        tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+                    pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut pending: BTreeMap<_, _> = kernel
+                        .inner
+                        .team_pulses
+                        .team(team)
+                        .into_iter()
+                        .map(|pulse| (pulse.session_uid.clone(), pulse))
+                        .collect();
+                    loop {
+                        let read = kernel.read_async(move |conn| events(conn, team, last)).await;
+                        match read {
+                            Ok(events) => {
+                                for event in events {
+                                    last = event.seq;
+                                    if tx.send(TeamEvent::Journal(event)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("vf-harness: cannot read team {team} events: {err}");
                                 return;
                             }
                         }
-                    }
-                    Err(err) => {
-                        eprintln!("vf-harness: cannot read team {team} events: {err}");
-                        return;
-                    }
-                }
-                loop {
-                    tokio::select! {
-                        () = tx.closed() => return,
-                        _ = pulse_tick.tick() => {
-                            for subject in std::mem::take(&mut pending).into_values() {
-                                let pulse = TeamMemberActivityEvent {
-                                    seq: 0, kind: TeamActivityEventKind::MemberActivity, subject,
-                                };
-                                if tx.send(TeamEvent::MemberActivity(pulse)).await.is_err() {
-                                    return;
+                        loop {
+                            tokio::select! {
+                                () = tx.closed() => return,
+                                _ = pulse_tick.tick(), if !pending.is_empty() => {
+                                    for subject in std::mem::take(&mut pending).into_values() {
+                                        let pulse = TeamMemberActivityEvent {
+                                            seq: 0, kind: TeamActivityEventKind::MemberActivity, subject,
+                                        };
+                                        if tx.send(TeamEvent::MemberActivity(pulse)).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                 }
+                                recv = live.recv() => match recv {
+                                    Ok(TeamSignal::Pulse(pulse)) => {
+                                        pending.insert(pulse.session_uid.clone(), pulse);
+                                    }
+                                    Ok(TeamSignal::JournalCommitted) => break,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        pending.extend(kernel.inner.team_pulses.team(team).into_iter()
+                                            .map(|pulse| (pulse.session_uid.clone(), pulse)));
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => return,
+                                },
+                                () = kernel.cross_process_poll(poll.as_mut()) => break,
                             }
                         }
-                        recv = pulses.recv() => match recv {
-                            Ok((id, pulse)) if id == team => {
-                                pending.insert(pulse.session_uid.clone(), pulse);
-                            }
-                            Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                pending.extend(kernel.inner.team_pulses.team(team).into_iter()
-                                    .map(|pulse| (pulse.session_uid.clone(), pulse)));
-                            }
-                            Err(broadcast::error::RecvError::Closed) => return,
-                        },
-                        _ = poll.tick() => break,
-                        recv = live.recv() => match recv {
-                            Ok(BusEvent { envelope, .. }) if is_team_event(&envelope.ev) => break,
-                            Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => break,
-                            Err(broadcast::error::RecvError::Closed) => return,
-                        },
                     }
-                }
+                } => (),
             }
         });
         Ok(TeamStream { rx })
