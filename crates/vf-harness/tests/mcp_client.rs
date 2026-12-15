@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -25,6 +24,8 @@ use vf_harness::sandbox::RunPolicy;
 use vf_harness_proto::events::{ContentPart, KernelCommand, ServerEvent, TeamPreset};
 use vf_harness_proto::ext::SandboxPolicy;
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
+
+mod support;
 
 const TOOL: &str = "mcp__local__echo";
 const STUB: &str = r#"#!/bin/sh
@@ -168,8 +169,7 @@ impl Fixture {
         fs::create_dir(&work).unwrap();
         fs::create_dir(&home).unwrap();
         let script = root.join("stub.sh");
-        fs::write(&script, STUB).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_executable(&script, STUB, 0o755);
         Self {
             dir,
             script,

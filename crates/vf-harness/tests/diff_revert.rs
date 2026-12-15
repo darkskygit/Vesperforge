@@ -19,6 +19,8 @@ use vf_harness_proto::workspace::{
     RevertDiffResult, UndoRevertRequest,
 };
 
+mod support;
+
 struct NoopModel;
 
 impl Model for NoopModel {
@@ -86,12 +88,7 @@ fn init_repo(dir: &Path) -> PathBuf {
     fs::write(repo.join("multi.txt"), &lines).unwrap();
     fs::write(repo.join("empty.txt"), "").unwrap();
     fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3, 255]).unwrap();
-    fs::write(repo.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    support::write_executable(&repo.join("run.sh"), "#!/bin/sh\necho ok\n", 0o755);
     git_cmd(&repo, &["add", "-A"]);
     git_cmd(&repo, &["commit", "--quiet", "-m", "initial"]);
     repo.canonicalize().unwrap()

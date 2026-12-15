@@ -70,6 +70,36 @@ fn kernel_and_ext_never_reference_front_ends_or_http() {
     }
 }
 
+/// Returns whether `text` sets an owner execute bit through `from_mode(0o...)`.
+fn sets_executable_mode(text: &str) -> bool {
+    text.split("from_mode(0o").skip(1).any(|rest| {
+        let digits: String = rest.chars().take_while(|c| c.is_digit(8)).collect();
+        digits.len() >= 3 && digits.as_bytes()[digits.len() - 3] & 1 == 1
+    })
+}
+
+/// A file that the test process writes and then marks executable stays open in children that other
+/// test threads fork, and running it fails with `ETXTBSY` on Linux. `support::write_executable`
+/// writes such files through a child process instead.
+#[test]
+fn integration_tests_write_executables_through_support() {
+    assert!(sets_executable_mode("Permissions::from_mode(0o755)"));
+    assert!(sets_executable_mode("Permissions::from_mode(0o100)"));
+    assert!(!sets_executable_mode("Permissions::from_mode(0o644)"));
+    assert!(!sets_executable_mode("Permissions::from_mode(0o400)"));
+    let tests = root().join("tests");
+    for (path, text) in rust_files(&tests) {
+        if path.starts_with(tests.join("support")) || path.ends_with("architecture.rs") {
+            continue;
+        }
+        assert!(
+            !sets_executable_mode(&text),
+            "{} marks a file executable, use support::write_executable",
+            path.display()
+        );
+    }
+}
+
 #[test]
 fn proto_has_no_transport_words() {
     for (path, text) in rust_files(&root().join("../vf-harness-proto/src")) {
