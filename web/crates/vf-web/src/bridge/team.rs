@@ -122,8 +122,7 @@ pub(crate) fn build_agent(
     } else if shape != MemberShape::Running
         && let Some(post) = last_post(team, uid)
     {
-        let line = post.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-        line.trim().trim_start_matches('#').trim().replace("**", "")
+        super::plain_preview_line(post)
     } else {
         brief.to_owned()
     };

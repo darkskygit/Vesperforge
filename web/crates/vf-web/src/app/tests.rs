@@ -269,7 +269,7 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
         {"id": 1, "session_uid": "sum", "kind": "user", "body": "first prompt", "created_ms": 1},
         {"id": 7, "session_uid": "sum", "parent_id": 1, "kind": "user", "body": "next prompt", "created_ms": 2},
         {"id": 8, "session_uid": "sum", "parent_id": 7, "kind": "assistant", "body": "reply", "created_ms": 3},
-        {"id": 9, "session_uid": "sum", "parent_id": 8, "kind": "compaction", "body": "handoff", "created_ms": 4}
+        {"id": 9, "session_uid": "sum", "parent_id": 8, "kind": "compaction", "body": "\n  ## Goal and **acceptance**\nContinue", "created_ms": 4}
     ]), Value::Null, json!([]));
     let mut intents = Vec::new();
     app.open_tree(None, false, &mut intents);
@@ -278,7 +278,8 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
             let node = |id: i64, tip: i64, parent: Option<i64>, kind: &str, active: bool, items: Value| json!({
                 "turn_node_id": id, "tip_node_id": tip, "user_parent_node_id": parent, "kind": kind,
                 "depth": u32::from(parent.is_some()), "is_detached_tip": !active, "on_active_path": active,
-                "prompt_preview": kind, "reply_preview": "", "steps": 0, "tokens_out": 0, "duration_ms": 0,
+                "prompt_preview": if kind == "compaction" || kind == "summary" { "## Goal and **acceptance**" } else { kind },
+                "reply_preview": "", "steps": 0, "tokens_out": 0, "duration_ms": 0,
                 "has_compaction": false, "has_file_checkpoint": false, "created_ms": id, "items": items
             });
             let load = app.tree_nav.loading.as_ref().unwrap().generation;
@@ -295,6 +296,7 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
             for (id, kind) in [(10, NodeKind::Summary), (11, NodeKind::Compaction)] {
                 let off_path = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.id == id).unwrap();
                 assert_eq!((off_path.kind, off_path.placement()), (kind, After));
+                assert_eq!(off_path.text, "Goal and acceptance");
                 app.tree_action("nav:row", &id.to_string(), &mut intents);
                 intents.clear();
                 assert!(app.tree_key(" ", false, false, &mut intents));
@@ -306,6 +308,7 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
         assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(9));
         let row = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.current).unwrap();
         assert_eq!((row.id, row.kind), (9, NodeKind::Compaction));
+        assert_eq!(row.text, "Goal and acceptance");
         intents.clear();
         assert!(app.tree_key(" ", false, false, &mut intents));
         assert!(intents.is_empty());
@@ -314,6 +317,45 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
         assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(8));
         assert!(matches!(&intents[..], [ClientIntent::SessionTree { request }] if
             request.kind == RequestKind::Preview { target: 8, placement: After }));
+    }
+}
+
+#[test]
+fn tree_footer_describes_what_rewind_or_switch_leaves() {
+    let nodes = json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "first prompt", "created_ms": 1},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "first reply", "created_ms": 2},
+        {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "user", "body": "second prompt", "created_ms": 3},
+        {"id": 4, "session_uid": "sum", "parent_id": 3, "kind": "tool_call", "created_ms": 4,
+            "meta": {"tool": "read", "args": {"path": "notes.txt"}}},
+        {"id": 5, "session_uid": "sum", "parent_id": 4, "kind": "assistant", "body": "second reply", "created_ms": 5},
+        {"id": 6, "session_uid": "sum", "parent_id": 5, "kind": "compaction", "body": "handoff", "created_ms": 6},
+        {"id": 7, "session_uid": "sum", "parent_id": 6, "kind": "config", "created_ms": 7}
+    ]);
+    for (target, head, leaves_turns, joins_other_line, description, action) in [
+        (5, Some(5), 0, false, "Leaves the summary", "Rewind ↵"),
+        (4, Some(4), 0, false, "Leaves the rest of this turn", "Rewind ↵"),
+        (5, Some(5), 0, true, "Switches line", "Switch ↵"),
+        (3, Some(2), 1, false, "Leaves 1 turn", "Rewind ↵"),
+        (1, None, 2, false, "Leaves 2 turns", "Rewind ↵"),
+        (1, None, 2, true, "Leaves 2 turns, joins another line", "Switch ↵"),
+    ] {
+        let mut app = summary_session(7, nodes.clone(), Value::Null, json!([]));
+        app.set_reduced_motion(true);
+        let mut intents = Vec::new();
+        app.open_tree(None, false, &mut intents);
+        app.tree_action("nav:filter", "1", &mut intents);
+        app.tree_action("nav:row", &target.to_string(), &mut intents);
+        let generation = app.tree_nav.previewing.as_ref().unwrap().generation;
+        app.finish_tree_request(generation, true, &json!({
+            "target_node_id": target, "effective_head_node_id": head, "lca_node_id": head,
+            "leaves_turns": leaves_turns, "joins_other_line": joins_other_line, "leaves_has_reply": target != 5,
+            "restore_files": 0, "conflicted_files": 0, "other_line_modified_files": false, "running_jobs": 0,
+        }).to_string());
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let texts = drawn_texts(&frame);
+        assert!(texts.iter().any(|(text, _)| text == description), "missing {description}: {texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == action), "missing {action}: {texts:?}");
     }
 }
 
@@ -2114,6 +2156,31 @@ fn visible_rail_animates_only_for_another_running_session() {
     app.sessions.rows[1].running_jobs = 2;
     app.sessions.rows[0].status = SessionStatus::Running;
     assert_eq!(app.compute_next_timer_ms(), None, "the active row alone does not drive the rail clock");
+}
+
+#[test]
+fn running_rail_rows_show_team_slots_or_solo_elapsed_time() {
+    use crate::state::{SessionStatus, TeamListing};
+
+    let mut app = rich_app(false);
+    app.set_now_ms(app.sessions.clock_sample_ms + 2_000);
+    app.set_reduced_motion(true);
+    let started = app.sessions.loaded_at_ms as i64;
+    for (team, expected, absent) in [
+        (Some(TeamListing { id: 1, members: 3, running_members: 1, last_from: None }), "1/3", "2s"),
+        (None, "2s", "1/3"),
+    ] {
+        let row = &mut app.sessions.rows[1];
+        row.status = SessionStatus::Running;
+        row.run_started_ms = Some(started);
+        row.team = team;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let row = frame.scene.hit_regions.iter()
+            .find(|h| h.action == "sessions:open" && h.payload == "other").unwrap();
+        let texts = region_texts(&frame.scene, row.rect);
+        assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == absent), "{texts:?}");
+    }
 }
 
 #[test]
@@ -5782,7 +5849,6 @@ fn the_selected_row_stays_put_when_an_answer_adds_rows_above_it() {
     assert_ne!(app.command_palette_selected, at, "the row moved and the selection followed it");
 }
 
-#[cfg(feature = "visual-fixture")]
 fn region_texts(frame: &vf_gpui::scene::SceneFrame, region: Rect) -> Vec<String> {
     frame
         .commands

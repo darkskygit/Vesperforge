@@ -24,6 +24,11 @@ use serde_json::Value;
 use crate::state::ExecOverlay;
 use crate::stream::{ApprovalPreview, PreviewMark, PreviewRow};
 
+pub(crate) fn plain_preview_line(text: &str) -> String {
+    text.lines().find(|line| !line.trim().is_empty()).unwrap_or("")
+        .trim().trim_start_matches('#').trim().replace("**", "")
+}
+
 pub(crate) fn exec_command_str(exec: &ExecOverlay) -> Option<String> {
     if let Some(cmd) = exec.ui_details.get("command").or_else(|| exec.ui_details.get("cmd")).and_then(Value::as_str) {
         return Some(cmd.to_owned());

@@ -581,6 +581,7 @@ fn draw_rail_row(
         let time = match end {
             RowEnd::AsksYou => String::new(),
             RowEnd::Time if row.team.is_some() && !row.archived => String::new(),
+            RowEnd::Running if row.team.is_some() => String::new(),
             RowEnd::Running => row.run_started_ms.map_or_else(String::new, |started| {
                 let seconds = wall_ms.saturating_sub(started.max(0) as u64) / 1000;
                 if seconds < 60 {

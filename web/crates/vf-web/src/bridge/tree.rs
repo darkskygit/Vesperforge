@@ -122,6 +122,13 @@ pub(crate) fn siblings(state: &ClientState, turn: i64) -> Option<(usize, &[vf_ha
     (siblings.len() > 1).then_some((index, siblings))
 }
 
+fn row_preview(kind: NodeKind, text: &str) -> String {
+    match kind {
+        NodeKind::Summary | NodeKind::Compaction => super::plain_preview_line(text),
+        _ => text.to_owned(),
+    }
+}
+
 /// Projects the loaded causal path while the tree request is in flight.
 fn path_rows(state: &ClientState) -> Vec<Row> {
     let mut turn = None;
@@ -145,7 +152,8 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
         {
             rows.push(Row {
                 id: node.id, turn, tip: node.id, kind: node.kind,
-                text: super::first_line(&node.body), label: None, branch: None, active: true,
+                text: if standalone { super::plain_preview_line(&node.body) } else { super::first_line(&node.body) },
+                label: None, branch: None, active: true,
                 current: false, depth: 0, fork: false, line: None, hidden: 0,
                 time: node.created_ms,
             });
@@ -209,7 +217,7 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
             let base = Row {
                 id: node.turn_node_id, turn: node.turn_node_id, tip,
                 kind: node.kind,
-                text: node.prompt_preview.clone(), label: node.bookmark_label.clone(),
+                text: row_preview(node.kind, &node.prompt_preview), label: node.bookmark_label.clone(),
                 branch: leaf.then(|| branch.map(|b| (b.name.clone(), b.id == view.active_branch))).flatten(),
                 active: node.on_active_path, current: current && node.items.is_empty(),
                 depth, fork: children.get(&Some(node.turn_node_id)).is_some_and(|list| list.len() > 1),
@@ -223,7 +231,7 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
                     let end = last == Some(item.node_id) && (leaf || children[&Some(node.turn_node_id)].iter().any(|n| n.kind == NodeKind::Compaction));
                     if flat || panel.filter == 1 || end {
                         group.push(Row {
-                            id: item.node_id, kind: item.kind, text: item.summary.clone(),
+                            id: item.node_id, kind: item.kind, text: row_preview(item.kind, &item.summary),
                             label: item.bookmark_label.clone(), branch: if end { base.branch.clone() } else { None },
                             current: current && end, fork: false, hidden: 0, ..base.clone()
                         });

@@ -1933,11 +1933,10 @@ fn render_summary_row(
     let mut lx = axis_x + 40.0;
     scene.text(lx, cy - ui_tm.line_height * 0.5, "Summary", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     lx += measurer.measure_weighted("Summary", ui_tm.size, false, FontWeight::Medium) + 8.0;
-    let first = text.lines().map(|line| line.trim().trim_start_matches('#').trim()).find(|line| !line.is_empty()).unwrap_or("");
     let avail = axis_x + axis_w - lx;
     // Opened, the whole text shows below, so the row does not repeat its first line.
     if avail > 24.0 && !expanded {
-        let shown = truncate_end(measurer, &first.replace("**", ""), ui_tm.size, false, avail);
+        let shown = truncate_end(measurer, &crate::bridge::plain_preview_line(text), ui_tm.size, false, avail);
         scene.text(lx, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
     }
     hit(scene, row, "turn:toggle_step", node_id.to_string());

@@ -215,8 +215,20 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
         let top = rect.bottom() - footer_h;
         let alpha = if stale { 0.45 } else { 1.0 };
         scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, 1.0);
-        let turns = format!("Leaves {} {}{}", p.leaves_turns, if p.leaves_turns == 1 { "turn" } else { "turns" },
-            if p.joins_other_line { ", joins another line" } else { "" });
+        let turns = match (p.leaves_turns, p.joins_other_line) {
+            (0, false) => {
+                let mut abandoned = app.state.active_branch_path().into_iter()
+                    .skip_while(|node| p.effective_head_node_id.is_some_and(|id| node.id != id))
+                    .skip(usize::from(p.effective_head_node_id.is_some()))
+                    .filter(|node| !matches!(node.kind, NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch)).peekable();
+                let only_summary = abandoned.peek().is_some()
+                    && abandoned.all(|node| matches!(node.kind, NodeKind::Summary | NodeKind::Compaction));
+                if only_summary { "Leaves the summary" } else { "Leaves the rest of this turn" }.to_owned()
+            }
+            (0, true) => "Switches line".to_owned(),
+            (n, joins) => format!("Leaves {n} {}{}", if n == 1 { "turn" } else { "turns" },
+                if joins { ", joins another line" } else { "" }),
+        };
         let label = if p.joins_other_line { "Switch" } else { "Rewind" };
         let action = if stacked { label.to_owned() } else { format!("{label} ↵") };
         let button = if stacked { Rect::new(x + 12.0, rect.bottom() - 50.0, width - 24.0, 44.0) }
