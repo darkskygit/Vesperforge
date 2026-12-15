@@ -224,8 +224,8 @@ fn pg4_presence_interrupt_c1_and_exit_frame0_inert_and_focus_release() {
     palette_key(&mut app, "Escape");
     let closing = frame(&mut app, 1_024);
     assert_eq!(alpha(&closing), alpha(&before), "retarget preserves position");
-    assert_eq!(closing.ephemeral_opacity, None);
-    assert!(!closing.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk"));
+    assert_eq!(closing.ephemeral_opacity, Some(alpha(&closing)));
+    assert!(closing.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk" && anchor.inert));
     assert!(closing.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-composer" && !anchor.inert));
     assert!(!closing.scene.hit_regions.iter().any(|region| region.id.starts_with("palette:")));
     let beneath = vf_gpui::input::hit_test(&closing.scene.hit_regions, hit.x + 1.0, hit.y + 1.0);
@@ -239,6 +239,7 @@ fn pg4_presence_interrupt_c1_and_exit_frame0_inert_and_focus_release() {
     palette_key(&mut app, "Escape");
     let closed = advance(&mut app, 1_500, 2_000);
     assert!(closed.glass_plates.is_empty());
+    assert!(!closed.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk"));
     assert_eq!(closed.next_timer_ms, None);
 }
 
@@ -280,6 +281,8 @@ fn pg5_real_launchpad_and_pulse_transitions_settle_to_none() {
     let bottom = hit_rect(&advance(&mut app, 1_048, 1_500), "deck:bg").y;
     assert!(top < middle && middle < bottom, "{top} -> {middle} -> {bottom}");
     run_state(&mut app, 11, RunPhase::Done);
+    let stopped = frame(&mut app, 1_500);
+    assert!(!stopped.scene.hit_regions.iter().any(|hit| hit.action == "composer:stop"));
     assert_eq!(advance(&mut app, 1_500, 2_000).next_timer_ms, None);
 
     load(&mut app, "motion", 40);
@@ -373,4 +376,13 @@ fn pg6_scroll_router_line_mode_axis_lock_and_touch_drag() {
     assert_eq!(app.diff_scroll_x.get("src/check.rs"), Some(&100.0));
     assert_eq!(app.diff_scroll_y, 0.0);
     assert_eq!(last_reply_y(&phone(&mut app, 1_966)), before);
+    let x = code.x + code.w / 2.0;
+    let y = code.y + 10.0;
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchMove { x: x - 24.0, y: y + 3.0 });
+    app.dispatch_ui_event(UiEvent::TouchMove { x: x - 24.0, y: y + 29.0 });
+    app.dispatch_ui_event(UiEvent::TouchEnd { x: x - 24.0, y: y + 29.0, cancelled: true });
+    assert_eq!(app.diff_scroll_x.get("src/check.rs"), Some(&124.0));
+    assert_eq!(app.diff_scroll_y, 0.0);
+
 }

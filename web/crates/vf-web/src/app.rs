@@ -98,6 +98,12 @@ pub struct AttachmentMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PresenceKey {
     CommandPalette,
+    Dialog,
+    Rename,
+    RowMenu,
+    TurnMenu,
+    Launchpad,
+    FirstPrompt,
     HostMenu,
     ContextPopover,
     ModelMenu,
@@ -109,11 +115,17 @@ pub(crate) enum PresenceKey {
     LeftDrawer,
     RightDrawer,
     Toast,
+    Btw,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum PresenceSnapshot {
     Unit,
+    Dialog(crate::workbench::DialogKind, std::rc::Rc<[vf_gpui::scene::DrawCommand]>),
+    Rename(String, Rect, String),
+    RowMenu(String, Rect, Rect, bool),
+    Turn(i64),
+    Launchpad(std::rc::Rc<[vf_gpui::scene::DrawCommand]>),
     Palette(String, crate::palette::PaletteList, usize),
     Context(Rect, crate::deck_popovers::ContextPopover),
     Model(Rect, crate::deck_popovers::ModelMenu),
@@ -123,15 +135,19 @@ pub(crate) enum PresenceSnapshot {
     Processes(Rect, Vec<vf_harness_proto::jobs::JobView>, Option<usize>),
     Tree(Box<crate::tree_nav::TreeSnapshot>),
     Right(crate::inspector::RightStageMode),
+    Btw(Rect, Box<crate::btw_card::BtwCard>),
     Toast(crate::state::ToastMessage, Option<crate::state::ToastAction>),
 }
 
 impl PresenceSnapshot {
     fn same_anchor(&self, next: &Self) -> bool {
         match (self, next) {
+            (Self::Rename(a, ..), Self::Rename(b, ..)) | (Self::RowMenu(a, ..), Self::RowMenu(b, ..)) => a == b,
+            (Self::Turn(a), Self::Turn(b)) => a == b,
             (Self::Deck(_, a), Self::Deck(_, b)) => a.kind == b.kind,
             (Self::Split(a), Self::Split(b)) => a.approval_id == b.approval_id,
             (Self::Mention(_, a, _, _), Self::Mention(_, b, _, _)) => a == b,
+            (Self::Btw(_, a), Self::Btw(_, b)) => a.req == b.req,
             (Self::Toast(a, ax), Self::Toast(b, bx)) => a == b && ax == bx,
             _ => true,
         }
@@ -718,6 +734,7 @@ pub struct VfWebApp {
     motion_event_ms: Option<u64>,
     pub(crate) launchpad_deck_y: SpringValue,
     pub(crate) launchpad_send_waiting: bool,
+    pub(crate) launchpad_prompt_waiting: bool,
     pub(crate) pulse_progress: SpringValue,
     pub(crate) pulse_target_open: bool,
     pub(crate) stream_bottom_pad: f32,
@@ -1020,6 +1037,7 @@ impl VfWebApp {
             motion_event_ms: None,
             launchpad_deck_y: SpringValue::new(0.0, SpringSpec::PANEL_PX, 0.0),
             launchpad_send_waiting: false,
+            launchpad_prompt_waiting: false,
             pulse_progress: SpringValue::new(0.0, SpringSpec::OVERLAY, 0.0),
             pulse_target_open: false,
             stream_bottom_pad: 0.0,
@@ -1570,7 +1588,6 @@ impl VfWebApp {
         }
         self.sync_health_cues();
         self.sync_rollback_diffs();
-        self.btw.reduced_motion = self.reduced_motion;
         self.tick_message_search();
         self.tick_locate();
     }
@@ -1630,6 +1647,7 @@ impl VfWebApp {
     pub(crate) fn snap_motion(&mut self) {
         self.snap_surface_motion();
         self.launchpad_send_waiting = false;
+        self.launchpad_prompt_waiting = false;
         self.scroll_router.reset();
         self.touch_scroll = None;
         self.interaction.set_pressed(None, self.now_ms);
@@ -1973,6 +1991,7 @@ impl VfWebApp {
                 .and_then(|w| w.source_label.clone())
                 .unwrap_or_else(|| "main".to_owned())
         };
+        self.note_motion_event();
         if res.dry_run {
             self.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
                 target,
@@ -2068,6 +2087,7 @@ impl VfWebApp {
                 expected_meta_rev: rev,
             });
         } else {
+            self.note_motion_event();
             self.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
                 remove_worktree: true,
                 running_jobs,
@@ -2223,6 +2243,9 @@ impl VfWebApp {
             self.processes = crate::proc_popover::Processes::default();
         }
         if session_changed || prev_branch != branch {
+            self.sessions.menu = None;
+            self.sessions.editing = None;
+            self.turn_menu = None;
             self.close_turn_detail();
             self.selection.set_spans(Vec::new());
             self.selection_pointer = None;
@@ -3450,7 +3473,7 @@ impl VfWebApp {
             || (self.team_preset().is_none() && self.send_waits_for_upload())
             || self.streaming_reveal.is_animating()
             || self.any_surface_anim_active()
-            || self.btw.is_animating(self.now_ms)
+            || (!self.reduced_motion && self.btw.is_animating())
             || (!self.reduced_motion && self.has_live_spinner())
             || (!self.reduced_motion && self.review_running())
             || (!self.reduced_motion && crate::review_card::is_animating(&self.review_ui, self.now_ms))
@@ -3670,11 +3693,11 @@ impl VfWebApp {
         }
         if let Some(d) = &self.rollback {
             let (y, max, diff, diff_max) = (d.scroll_y, d.max_scroll_y, d.diff_scroll, d.diff_max_scroll);
-            self.register_scroll("rollback", rect_of("dialog:surface"), ScrollAxes::Vertical, y, max, true);
+            self.register_scroll("rollback", rect_of("rollback:scroll"), ScrollAxes::Vertical, y, max, true);
             self.register_scroll("rollback_diff", rect_of("rollback:diff_area"), ScrollAxes::Vertical, diff, diff_max, false);
         } else if self.has_blocking_dialog() || self.viewer.is_open() {
             let (y, max) = self.dialogs.active.as_ref().map_or((0.0, 0.0), |d| (d.scroll_y, d.max_scroll_y));
-            self.register_scroll("dialog", rect_of("dialog:surface"), ScrollAxes::Vertical, y, max, true);
+            self.register_scroll("dialog", rect_of("dialog:scroll"), ScrollAxes::Vertical, y, max, true);
         }
         if self.host_menu_open && let Some(index) = self.scroll_router_regions.iter().position(|r| r.id.as_str() == "host_menu") {
             let host = self.scroll_router_regions.remove(index);
@@ -3822,12 +3845,7 @@ impl VfWebApp {
 
     fn touch_region(&self, origin: (f32, f32), horizontal: bool, step: f32) -> Option<ScrollId> {
         let (delta_x, delta_y) = if horizontal { (step, 0.0) } else { (0.0, step) };
-        let wheel = WheelInput {
-            x: origin.0, y: origin.1, delta_x, delta_y, delta_mode: 0, now_ms: self.now_ms,
-        };
-        ScrollRouter::new().route(&self.scroll_router_regions, wheel)
-            .filter(|delta| delta.dx != 0.0 || delta.dy != 0.0)
-            .map(|delta| delta.id)
+        ScrollRouter::touch_target(&self.scroll_router_regions, origin, delta_x, delta_y)
     }
 
     fn touch_move(&mut self, x: f32, y: f32) {
@@ -3837,15 +3855,12 @@ impl VfWebApp {
             let dy = touch.origin.1 - y;
             if dx.abs().max(dy.abs()) > 8.0 {
                 let preferred = dx.abs() > dy.abs();
-                let axis_region = |horizontal| {
-                    let step = if horizontal { dx } else { dy };
-                    let step = if step == 0.0 { 1.0 } else { step };
-                    self.touch_region(touch.origin, horizontal, step)
-                        .or_else(|| self.touch_region(touch.origin, horizontal, -step))
+                let first = self.touch_region(touch.origin, preferred, if preferred { dx } else { dy });
+                let (horizontal, region) = if first.is_some() {
+                    (preferred, first)
+                } else {
+                    (!preferred, self.touch_region(touch.origin, !preferred, if preferred { dy } else { dx }))
                 };
-                let (horizontal, region) = axis_region(preferred).map(|id| (preferred, Some(id)))
-                    .or_else(|| axis_region(!preferred).map(|id| (!preferred, Some(id))))
-                    .unwrap_or((preferred, None));
                 touch.axis = Some(horizontal);
                 touch.region = region;
                 touch.hold_at = None;
@@ -3856,9 +3871,6 @@ impl VfWebApp {
             let coord = if horizontal { x } else { y };
             let prev = if horizontal { touch.last.0 } else { touch.last.1 };
             let step = prev - coord;
-            if touch.region.is_none() && step != 0.0 {
-                touch.region = self.touch_region(touch.origin, horizontal, step);
-            }
             if let Some(id) = &touch.region {
                 self.apply_axis_scroll(id, horizontal, step);
             }
@@ -4901,7 +4913,9 @@ impl VfWebApp {
                 session_uid: uid,
                 title,
             } => {
-                self.sessions.editing = None;
+                if self.sessions.editing.as_deref() == Some(&uid) {
+                    self.sessions.editing = None;
+                }
                 let Some(row) = self.sessions.row(&uid) else {
                     return intents;
                 };
@@ -5219,6 +5233,7 @@ impl VfWebApp {
         }
         if ok {
             if let Ok(res) = serde_json::from_str::<vf_harness_proto::workspace::RevertDiffResult>(raw) {
+                self.note_motion_event();
                 self.state.workspace_diff = Some(res.diff);
                 if res.needs_confirm {
                     if let Some(p) = pending {

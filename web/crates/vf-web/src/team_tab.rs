@@ -652,7 +652,6 @@ pub(crate) fn confirmation(
 ) {
     let previous = scene.layer();
     scene.set_layer(LayerId::Overlay);
-    scene.fill_rect(viewport, pal.scrim, 0.0);
     block_hits(scene, viewport, "dialog:surface");
     let width = viewport.w.min(592.0) - 32.0;
     let (title, message) = if let Some(retire) = retire {

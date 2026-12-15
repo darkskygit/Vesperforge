@@ -949,7 +949,6 @@ pub fn render_rollback(
         keys,
     };
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
-    scene.fill_rect(scrim, ctx.theme.scrim(ctx.mode), 0.0);
     block_hits(scene, scrim, "rollback:noop");
     if dialog.plan.running_jobs > 0 || dialog.plan.other_session_running_jobs > 0 {
         render_process_blocked(dialog, viewport_w, viewport_h, now_ms, reduced_motion, &ctx, scene);
@@ -986,6 +985,16 @@ pub fn render_rollback(
             scene,
         );
     }
+}
+
+fn rollback_scroll_hit(scene: &mut SceneBuilder, rect: Rect) {
+    scene.push_hit(vf_gpui::input::HitRegion {
+        id: "rollback:scroll".to_owned(),
+        rect,
+        cursor: vf_gpui::input::CursorKind::Default,
+        action: "rollback:noop".to_owned(),
+        payload: String::new(),
+    });
 }
 
 fn surface(rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder) {
@@ -1102,6 +1111,7 @@ fn render_blocked(
         inner,
     );
     let body = Rect::new(x, rect.y + pad + title_h, inner, visible_h);
+    rollback_scroll_hit(scene, body);
     dialog.max_scroll_y = body_h - visible_h;
     dialog.scroll_y = dialog.scroll_y.clamp(0.0, dialog.max_scroll_y);
     scene.push_clip(body);
@@ -1477,6 +1487,7 @@ fn render_small(
     );
 
     let body = Rect::new(rect.x + pad, rect.y + pad + title_h, inner, body_h);
+    rollback_scroll_hit(scene, body);
     scene.push_clip(body);
     let x = body.x;
     let mut y = body.y - dialog.scroll_y;
@@ -2049,6 +2060,7 @@ fn render_drawer_list(
         ListEntry::File(_) | ListEntry::Already(_) => ROW_H,
     };
     let content_h: f32 = entries.iter().map(height).sum::<f32>() + 4.0 * u;
+    rollback_scroll_hit(scene, rect);
     dialog.max_scroll_y = (content_h - rect.h).max(0.0);
     dialog.scroll_y = dialog.scroll_y.clamp(0.0, dialog.max_scroll_y);
     dialog.view_h = rect.h;

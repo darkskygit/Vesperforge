@@ -184,6 +184,31 @@ impl ScrollRouter {
         self.latch = None;
     }
 
+    /// Picks a touch target when a drag locks its axis. A drag at the outer edge can reverse
+    /// in the nearest region on that axis, even when no region can move in the first direction.
+    pub fn touch_target(
+        regions: &[ScrollRegion],
+        origin: (f32, f32),
+        dx: f32,
+        dy: f32,
+    ) -> Option<ScrollId> {
+        let mut edge = None;
+        for region in regions.iter().rev() {
+            if region.rect.contains(origin.0, origin.1)
+                && ((dx != 0.0 && region.max_x > 0.0) || (dy != 0.0 && region.max_y > 0.0))
+            {
+                if region.room(dx, dy) != (0.0, 0.0) {
+                    return Some(region.id.clone());
+                }
+                edge.get_or_insert(&region.id);
+            }
+            if region.modal {
+                break;
+            }
+        }
+        edge.cloned()
+    }
+
     /// Routes one wheel event. `regions` is in paint order, bottom first. Returns the region
     /// to move and by how much, or `None` when nothing under the pointer takes the wheel.
     /// A latched region at its edge returns a zero delta: it absorbs the rest of the gesture.

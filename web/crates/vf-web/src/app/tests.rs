@@ -4687,6 +4687,145 @@ fn wheel_routing_covers_narrow_drawer_scrim_and_maximized_right_stage() {
     assert_eq!(app.transcript_scroll.scroll_y, 200.0);
 }
 
+#[test]
+fn surface_motion_layers_align_offsets_to_physical_pixels() {
+    use vf_gpui::motion::PresenceEntry;
+    use vf_gpui::scene::{DrawCommand, SceneBuilder};
+
+    for dpr in [1.0, 1.25, 2.0, 3.0] {
+        for slide in [-8.0, -4.0, 4.0, 8.0] {
+            for step in 0..20 {
+                let entry = PresenceEntry {
+                    progress: step as f32 / 20.0, exiting: false, logically_open: true,
+                    snapshot: &PresenceSnapshot::Unit,
+                };
+                let mut scene = SceneBuilder::new(1440.0, 900.0, dpr);
+                crate::workbench::SurfaceMotion::new(&entry, (720.0, 100.0), slide, false, &scene)
+                    .paint(&mut scene, |_| ());
+                let frame = scene.finish();
+                let DrawCommand::PushLayer { offset_x, offset_y, .. } = frame.commands[0] else {
+                    panic!("expected a moving surface layer");
+                };
+                for offset in [offset_x, offset_y] {
+                    let physical = offset * dpr;
+                    assert!((physical - physical.round()).abs() < 0.00001, "{physical} at DPR {dpr}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn touch_drag_and_fling_use_each_rendered_vertical_surface() {
+    let size = (390.0, 360.0, 1.0);
+    let paint = |app: &mut VfWebApp, time| {
+        app.set_now_ms(time);
+        app.render_frame(size.0, size.1, size.2);
+    };
+    for (surface, region_id) in [
+        ("sidebar", "rail"),
+        ("details", "right_stage"),
+        ("changes", "right_stage"),
+        ("turn detail", "right_stage"),
+        ("trust dialog", "dialog"),
+        ("rollback", "rollback"),
+        ("palette", "palette"),
+        ("tree", "tree_nav"),
+    ] {
+        let mut app = rich_app(false);
+        let example = app.sessions.rows[1].clone();
+        app.sessions.rows.extend((0..30).map(|i| {
+            let mut row = example.clone();
+            row.uid = format!("review-{i}");
+            row.title = format!("Review {i}");
+            row
+        }));
+        app.sessions.sync_order();
+        paint(&mut app, 1_000);
+        let mut intents = Vec::new();
+        match surface {
+            "sidebar" => app.panels.drawer_left_open = true,
+            "details" => app.right_stage = crate::inspector::RightStageMode::Details,
+            "changes" => {
+                let files = (0..30).map(|i| json!({
+                    "path": format!("src/check-{i}.rs"), "status": "modified",
+                    "added": 1, "removed": 0, "binary": false, "truncated": false, "hunks": [],
+                })).collect::<Vec<_>>();
+                app.set_session_diff("rich", serde_json::from_value(json!({
+                    "git": true, "has_baseline": true, "workspace_busy": false, "truncated": false,
+                    "files": files,
+                })).unwrap());
+                app.right_stage = crate::inspector::RightStageMode::Changes;
+            }
+            "turn detail" => {
+                let fixture: Value = serde_json::from_str(include_str!(
+                    "../../../../fixtures/turn-detail-protocol.json"
+                )).unwrap();
+                app.load_path_snapshot(serde_json::from_value(fixture["snapshot"].clone()).unwrap());
+                let turn = fixture["detail"]["turn_node_id"].as_i64().unwrap();
+                app.handle_hit_action("turn:details", &turn.to_string(), &mut intents);
+                let request = app.take_turn_detail_request().unwrap();
+                app.finish_turn_detail_request(request.generation, true, fixture["detail"].to_string());
+            }
+            "trust dialog" => open_test_surface(&mut app, SurfaceId::SecurityDialog),
+            "rollback" => {
+                open_test_surface(&mut app, SurfaceId::Rollback);
+                let files = (0..30).map(|i| json!({
+                    "path": format!("src/check-{i}.rs"), "change": "modified", "status": "clean",
+                    "default_choice": "restore_before", "call_node_ids": [4], "binary": false,
+                })).collect::<Vec<_>>();
+                app.rollback.as_mut().unwrap().plan.files = serde_json::from_value(json!(files)).unwrap();
+            }
+            "palette" => {
+                app.command_palette_open = true;
+                app.palette_query = "Review".to_owned();
+            }
+            "tree" => {
+                let mut parent = 9;
+                for id in 11..60 {
+                    let node = serde_json::from_value(json!({
+                        "id": id, "session_uid": "rich", "parent_id": parent,
+                        "kind": "user", "body": format!("Inspect change {id}"), "created_ms": id,
+                    })).unwrap();
+                    app.state.nodes.insert(id, node);
+                    parent = id;
+                }
+                app.state.branches.get_mut("main").unwrap().head_node_id = Some(parent);
+                app.open_tree(None, false, &mut intents);
+            }
+            _ => unreachable!(),
+        }
+        paint(&mut app, 2_000);
+        paint(&mut app, 2_500);
+        let region = |app: &VfWebApp| app.scroll_router_regions.iter()
+            .find(|region| region.id.as_str() == region_id)
+            .unwrap_or_else(|| panic!("missing scroll region for {surface}")).clone();
+        let limits = region(&app);
+        assert!(limits.max_y >= 32.0, "{surface}: {limits:?}");
+        let x = limits.rect.x + limits.rect.w * 0.5;
+        let y = limits.rect.y + limits.rect.h * 0.5;
+        let delta = if limits.offset_y > limits.max_y * 0.5 { 12.0 } else { -12.0 };
+        let stream = app.transcript_scroll.scroll_y;
+
+        app.touch_start(x, y, 1);
+        app.set_now_ms(2_510);
+        app.touch_move(x, y + delta);
+        assert_eq!(region(&app).offset_y, limits.offset_y - delta, "{surface}");
+        assert!(app.touch_scroll.as_ref().unwrap().pressed.is_none(), "{surface}");
+        app.set_now_ms(2_520);
+        assert!(app.touch_end(x, y + delta, false).is_none(), "{surface}");
+        assert_eq!(app.scroll_motion.as_ref().unwrap().id, limits.id, "{surface}");
+        paint(&mut app, 2_536);
+        let coast = region(&app).offset_y;
+        assert!((coast - (limits.offset_y - delta)) * delta < 0.0, "{surface}");
+        assert_eq!(app.transcript_scroll.scroll_y, stream, "{surface}");
+        app.touch_start(x, y, 1);
+        assert!(app.scroll_motion.is_none(), "{surface}");
+        assert_eq!(region(&app).offset_y, coast, "{surface}");
+        assert!(!app.selection.has_selection());
+    }
+}
+
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {

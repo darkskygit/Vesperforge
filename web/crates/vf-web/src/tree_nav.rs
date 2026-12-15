@@ -118,11 +118,13 @@ pub(crate) fn render(
     if narrow {
         scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
     }
-    if motion.open && panel.label.is_none() {
+    if panel.label.is_none() {
         let end = if stacked { close.x } else { tabs_right - tabs_w };
         let input_h = if narrow { 44.0 } else { 32.0 };
-        scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
-            motion.rect(Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h)), "", &panel.query));
+        let mut anchor = DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
+            motion.rect(Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h)), "", &panel.query);
+        anchor.inert = !motion.open;
+        scene.push_anchor(anchor);
     }
     let body_y = top + header_h + error_h;
     scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, 1.0);
@@ -213,9 +215,9 @@ pub(crate) fn render(
                 scene.arc(input.right() - 10.0, cy, 5.0, angle, 250.0, pal.fg3, 1.5);
                 field.w -= 14.0;
             }
-            if motion.open {
-                scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-label", "tree-label", motion.rect(field), "", label));
-            }
+            let mut anchor = DomAnchor::ephemeral_input("vf-tree-label", "tree-label", motion.rect(field), "", label);
+            anchor.inert = !motion.open;
+            scene.push_anchor(anchor);
             right = input.x - 5.0;
         } else {
             for (value, accent) in row.label.as_deref().map(|s| (s, false)).into_iter()

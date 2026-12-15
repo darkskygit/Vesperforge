@@ -924,7 +924,7 @@ impl VfWebApp {
     /// Opens a `/btw` card for `question` on the branch. A card already open gives way.
     pub(super) fn start_btw(&mut self, session_uid: &str, branch_id: &str, question: &str, intents: &mut Vec<ClientIntent>) {
         let head = self.state.branches.get(branch_id).and_then(|b| b.head_node_id);
-        let ask = self.btw.ask(session_uid, branch_id, question, head, self.now_ms);
+        let ask = self.btw.ask(session_uid, branch_id, question, head);
         if let Some(req) = ask.cancelled {
             intents.push(ClientIntent::CancelBtw { req });
         }
@@ -944,7 +944,7 @@ impl VfWebApp {
         if self.btw.visible(sid, bid).is_none() {
             return false;
         }
-        if let Some(req) = self.btw.dismiss(self.now_ms) {
+        if let Some(req) = self.btw.dismiss() {
             intents.push(ClientIntent::CancelBtw { req });
         }
         true
@@ -1006,7 +1006,7 @@ impl VfWebApp {
     /// branch. A refused keep leaves the card and says why.
     pub(super) fn handle_btw_kept(&mut self, kept: BtwKept) {
         let branch = kept.branch.clone().filter(|b| kept.ok && !b.is_empty());
-        self.btw.finish_keep(kept.req, branch.is_some(), self.now_ms);
+        self.btw.finish_keep(kept.req, branch.is_some());
         // Another session is on screen now: its branches and toasts are not this answer's.
         if !self.state.session.as_ref().is_some_and(|s| s.uid == kept.session_uid) {
             return;

@@ -875,6 +875,17 @@ impl SceneBuilder {
         }
     }
 
+    /// Captures the balanced drawing commands added to the current layer since `start`.
+    pub fn draw_snapshot(&self, start: &SceneCheckpoint) -> Vec<DrawCommand> {
+        let layer = self.layer.index();
+        self.queues[layer][start.queue_lens[layer]..].to_vec()
+    }
+
+    /// Replays a paint snapshot without restoring its hits, tooltips or DOM anchors.
+    pub fn replay_draws(&mut self, commands: &[DrawCommand]) {
+        self.queues[self.layer.index()].extend_from_slice(commands);
+    }
+
     pub fn rollback(&mut self, cp: SceneCheckpoint) {
         for (queue, len) in self.queues.iter_mut().zip(cp.queue_lens) {
             queue.truncate(len);

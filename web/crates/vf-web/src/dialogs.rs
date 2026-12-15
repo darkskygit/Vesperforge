@@ -557,7 +557,6 @@ pub fn render_security_dialog(
     let pad = 6.0 * u;
 
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
-    scene.fill_rect(scrim, theme.scrim(mode), 0.0);
     scene.push_hit(HitRegion {
         id: "dialog:scrim".to_owned(),
         rect: scrim,
@@ -653,6 +652,13 @@ pub fn render_security_dialog(
         inner_w,
         body_viewport_h,
     );
+    scene.push_hit(HitRegion {
+        id: "dialog:scroll".to_owned(),
+        rect: body_rect,
+        cursor: CursorKind::Default,
+        action: "dialog:noop".to_owned(),
+        payload: String::new(),
+    });
     scene.push_clip(body_rect);
     let body_start_y = body_rect.y - active.scroll_y;
     match &active.payload {

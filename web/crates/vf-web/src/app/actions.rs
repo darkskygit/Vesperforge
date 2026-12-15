@@ -1199,12 +1199,18 @@ impl VfWebApp {
                     .map(|(_, r)| Rect::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0));
                 if let (Some(row), Some(rect)) = (self.sessions.row(payload), rect) {
                     let (title, placeholder) = display_title(&row.title, &row.uid, None);
+                    let title = if placeholder { String::new() } else { title };
                     intents.push(ClientIntent::EditSessionTitle {
                         session_uid: payload.to_owned(),
                         rect,
-                        title: if placeholder { String::new() } else { title },
+                        title: title.clone(),
                     });
                     self.sessions.editing = Some(payload.to_owned());
+                    let field = Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h);
+                    self.sync_presence(
+                        PresenceKey::Rename, Some(PresenceSnapshot::Rename(payload.to_owned(), field, title)),
+                        false, SpringSpec::OVERLAY,
+                    );
                 }
             }
             "sessions:toggle_group" => {

@@ -93,7 +93,7 @@ impl Plates {
         let previous = scene.layer();
         scene.set_layer(LayerId::Overlay);
         for rect in &self.drawers {
-            scene.fill_rect(*rect, color, 0.0);
+            draw_scrim(scene, *rect, color);
         }
         scene.set_layer(previous);
     }
@@ -214,6 +214,10 @@ fn draw_solid_surface(
     scene.shadow(rect, radius, shadow_y, shadow_blur, shadow);
     scene.fill_rect(rect, fill, radius);
     scene.stroke_rect(rect, border, 1.0, radius, false);
+}
+
+pub(crate) fn draw_scrim(scene: &mut SceneBuilder, bounds: Rect, color: Color) {
+    scene.fill_rect(bounds, color, 0.0);
 }
 
 pub(crate) fn draw_solid_panel(

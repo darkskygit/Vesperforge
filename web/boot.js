@@ -1257,25 +1257,18 @@ const InputAnchorPool = {
   },
 
   syncEphemeral(anchor, frame) {
-    if (this.rename) {
-      const { rect, title } = this.rename;
-      anchor = {
-        id: "vf-session-title", visible: true,
-        rect: { ...rect, x: rect.x + 8, w: rect.w - 16 },
-        kind: { purpose: "session-title", placeholder: "Session title", text: title },
-      };
-    }
     if (anchor && anchor.visible && anchor.rect.h > 0) {
       const { purpose, placeholder, text } = anchor.kind;
-      const opening = this.ephemeralId !== anchor.id;
+      const opening = this.ephemeralId !== anchor.id || !this.ephemeralPurpose;
       const isWorkspace = purpose === "workspace";
       const isRename = purpose === "session-title";
       ephemeralInput.classList.toggle("vf-title-field", isRename);
       if (isRename) ephemeralInput.maxLength = 200;
       else ephemeralInput.removeAttribute("maxlength");
       this.place(ephemeralInput, anchor);
-      const animated = purpose === "palette" || purpose.startsWith("tree-");
+      const animated = isRename || purpose === "palette" || purpose.startsWith("tree-");
       ephemeralInput.style.opacity = animated ? frame.ephemeral_opacity ?? 1 : 1;
+      ephemeralInput.style.pointerEvents = anchor.inert ? "none" : "auto";
       ephemeralInput.style.color = frame.composer_theme.foreground;
       ephemeralInput.style.fontFamily = isWorkspace
         ? (frame.composer_theme.font_mono || MONO_FONT)
@@ -1287,7 +1280,17 @@ const InputAnchorPool = {
       ephemeralInput.placeholder = placeholder;
       ephemeralInput.setAttribute("aria-label", purpose === "tree-label"
         ? "Bookmark label" : purpose === "tree-search" ? "Search session tree" : placeholder);
+      if (anchor.inert) {
+        if (this.rename) this.finishRename(true);
+        this.ephemeralPurpose = "";
+        this.ephemeralComposing = false;
+        ephemeralInput.tabIndex = -1;
+        ephemeralInput.setAttribute("aria-hidden", "true");
+        this.releaseEphemeralFocus();
+        return;
+      }
       if (opening) {
+        if (!isRename && this.rename) this.finishRename(true);
         this.ephemeralId = anchor.id;
         this.ephemeralPurpose = purpose;
         this.ephemeralComposing = false;
@@ -1305,15 +1308,19 @@ const InputAnchorPool = {
       }
       return;
     }
+    if (this.rename) this.finishRename(true);
     if (this.ephemeralId === null) return;
-    const hadFocus = document.activeElement === ephemeralInput;
     this.ephemeralId = null;
     this.ephemeralPurpose = "";
     ephemeralInput.classList.remove("vf-title-field");
     this.ephemeralComposing = false;
     ephemeralInput.value = "";
     this.park(ephemeralInput);
-    if (hadFocus) {
+    this.releaseEphemeralFocus();
+  },
+
+  releaseEphemeralFocus() {
+    if (document.activeElement === ephemeralInput) {
       if (!this.composerParked && !securityDialogOpen) {
         textarea.focus({ preventScroll: true });
       } else {
@@ -1323,7 +1330,7 @@ const InputAnchorPool = {
   },
 
   ephemeralEvent(type, fields = {}) {
-    if (this.ephemeralId === null || this.ephemeralPurpose === "session-title") return;
+    if (!this.ephemeralPurpose || this.ephemeralPurpose === "session-title") return;
     dispatchAndExecute({ type, id: this.ephemeralId, purpose: this.ephemeralPurpose, ...fields });
   },
 };

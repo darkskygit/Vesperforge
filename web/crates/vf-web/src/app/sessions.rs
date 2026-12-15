@@ -674,7 +674,7 @@ impl super::VfWebApp {
         let sid = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         let bid = self.state.active_branch_id().unwrap_or("main").to_owned();
         if let Some(card) = fixture.btw {
-            self.btw.ask(&sid, &bid, &card.question, None, 0);
+            self.btw.ask(&sid, &bid, &card.question, None);
             if let Some(shown) = self.btw.card.as_mut() {
                 shown.answer = card.answer;
                 shown.phase = card.phase;

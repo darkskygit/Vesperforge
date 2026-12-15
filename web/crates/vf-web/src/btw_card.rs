@@ -6,7 +6,7 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::events::BtwFrame;
 
-use crate::tokens::{M_ENTER, M_EXIT, Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
 use crate::ui::{block_hits, hit_with_tooltip};
 
 /// Space between the card and the Deck top, and between the card and the stream end.
@@ -49,7 +49,6 @@ pub struct BtwCard {
     /// Complete turn boundary the answer read up to. Keeping the answer needs it.
     pub anchor: Option<i64>,
     pub phase: BtwPhase,
-    pub opened_ms: u64,
     pub scroll_y: f32,
     /// The body follows the end of a streaming answer until the reader scrolls up.
     pub follow: bool,
@@ -88,13 +87,10 @@ pub struct BtwLayout {
 #[derive(Clone, Debug, Default)]
 pub struct BtwState {
     pub card: Option<BtwCard>,
-    /// A card fading out: the card, its last rectangle and when its exit began.
-    pub leaving: Option<(BtwCard, Rect, u64)>,
     next_req: u64,
     /// Where the visible card was drawn last frame. Wheel events over it scroll its body.
     pub rect: Option<Rect>,
     pub max_scroll: f32,
-    pub reduced_motion: bool,
 }
 
 /// What `BtwState::ask` started and what it cancelled.
@@ -106,11 +102,10 @@ pub struct BtwAsk {
 
 impl BtwState {
     /// Opens a card for `question`. A card already open gives way, and its stream is cancelled.
-    pub fn ask(&mut self, session_uid: &str, branch_id: &str, question: &str, head: Option<i64>, now_ms: u64) -> BtwAsk {
+    pub fn ask(&mut self, session_uid: &str, branch_id: &str, question: &str, head: Option<i64>) -> BtwAsk {
         self.next_req += 1;
         let req = self.next_req;
         let cancelled = self.card.take().filter(BtwCard::is_live).map(|c| c.req);
-        self.leaving = None;
         self.card = Some(BtwCard {
             req,
             session_uid: session_uid.to_owned(),
@@ -120,7 +115,6 @@ impl BtwState {
             answer: String::new(),
             anchor: None,
             phase: BtwPhase::Asking,
-            opened_ms: now_ms,
             scroll_y: 0.0,
             follow: true,
             copied_ms: None,
@@ -163,14 +157,10 @@ impl BtwState {
         true
     }
 
-    /// Fades the card out. Returns the request to cancel when it was still streaming.
-    pub fn dismiss(&mut self, now_ms: u64) -> Option<u64> {
-        let card = self.card.take()?;
-        let cancel = card.is_live().then_some(card.req);
-        if let Some(rect) = self.rect.take() {
-            self.leaving = Some((card, rect, now_ms));
-        }
-        cancel
+    /// Removes the logical card and returns the request to cancel when it was still streaming.
+    pub fn dismiss(&mut self) -> Option<u64> {
+        self.rect = None;
+        self.card.take().filter(BtwCard::is_live).map(|card| card.req)
     }
 
     /// Marks the finished card `req` as being kept. Returns the card to send, or `None` when it
@@ -183,12 +173,12 @@ impl BtwState {
 
     /// The kernel answered the keep of card `req`. A kept card leaves. A refused keep leaves the
     /// card and its answer as they were, so the reader can copy it or try again.
-    pub fn finish_keep(&mut self, req: u64, ok: bool, now_ms: u64) {
+    pub fn finish_keep(&mut self, req: u64, ok: bool) {
         if !self.card.as_ref().is_some_and(|c| c.req == req && c.keeping) {
             return;
         }
         if ok {
-            self.dismiss(now_ms);
+            self.dismiss();
         } else if let Some(card) = self.card.as_mut() {
             card.keeping = false;
         }
@@ -199,58 +189,10 @@ impl BtwState {
         self.card.as_ref().filter(|c| c.session_uid == session_uid && c.branch_id == branch_id)
     }
 
-    fn leaving_here(&self, session_uid: &str, branch_id: &str) -> Option<&(BtwCard, Rect, u64)> {
-        self.leaving
-            .as_ref()
-            .filter(|(c, _, _)| c.session_uid == session_uid && c.branch_id == branch_id)
-    }
-
-    /// Room the stream keeps below its end for the card: its height and the gap. It grows in
-    /// with the card over `M_ENTER`, and after the card faded out it shrinks over `M_EXIT`.
-    pub fn stream_room(&self, session_uid: &str, branch_id: &str, card_h: Option<f32>, now_ms: u64) -> f32 {
-        if let (Some(card), Some(h)) = (self.visible(session_uid, branch_id), card_h) {
-            let full = h + BTW_GAP;
-            return full * ease_out(self.progress(now_ms.saturating_sub(card.opened_ms), M_ENTER));
-        }
-        if let Some((_, rect, at)) = self.leaving_here(session_uid, branch_id) {
-            let full = rect.h + BTW_GAP;
-            let since = now_ms.saturating_sub(*at);
-            if since < M_EXIT && !self.reduced_motion {
-                return full;
-            }
-            return full * (1.0 - self.progress(since.saturating_sub(M_EXIT), M_EXIT));
-        }
-        0.0
-    }
-
-    fn progress(&self, elapsed: u64, dur: u64) -> f32 {
-        if self.reduced_motion || dur == 0 {
-            return 1.0;
-        }
-        (elapsed as f32 / dur as f32).clamp(0.0, 1.0)
-    }
-
-    /// Drops a card that finished fading out.
-    pub fn settle(&mut self, now_ms: u64) {
-        if self
-            .leaving
-            .as_ref()
-            .is_some_and(|(_, _, at)| self.reduced_motion || now_ms >= at.saturating_add(2 * M_EXIT))
-        {
-            self.leaving = None;
-        }
-    }
-
-    /// Whether the card needs frames: its spinner turns, it moves in or out.
-    pub fn is_animating(&self, now_ms: u64) -> bool {
-        let entering = self.card.as_ref().is_some_and(|c| {
-            matches!(c.phase, BtwPhase::Asking)
-                || c.keeping
-                || (!self.reduced_motion && now_ms < c.opened_ms.saturating_add(M_ENTER))
-        });
-        let leaving = !self.reduced_motion
-            && self.leaving.as_ref().is_some_and(|(_, _, at)| now_ms < at.saturating_add(2 * M_EXIT));
-        entering || leaving
+    /// Whether the visible card has an active spinner.
+    pub fn is_animating(&self) -> bool {
+        self.rect.is_some()
+            && self.card.as_ref().is_some_and(|card| card.phase == BtwPhase::Asking || card.keeping)
     }
 
     /// Milliseconds until the copy key turns back from its check.
@@ -269,11 +211,6 @@ impl BtwState {
     }
 }
 
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
-}
-
-/// Height of the body content of `card` at `width`.
 fn content_height(measurer: &dyn TextMeasurer, card: &BtwCard, width: f32) -> f32 {
     let text_w = (width - 2.0 * PAD).max(40.0);
     let inner = match &card.phase {
@@ -296,55 +233,21 @@ pub fn layout(measurer: &dyn TextMeasurer, card: &BtwCard, stage: Rect, deck: Re
     BtwLayout { rect, content_h, max_scroll: (content_h - (h - HEAD_H)).max(0.0) }
 }
 
-/// Draws the visible card, and a card that fades out, on the layer the caller is on. The card is
-/// drawn after the Deck and its tray, and before the Deck's menus and the `@` and `/` popovers,
-/// which cover it.
-#[allow(clippy::too_many_arguments)]
-pub fn render(
-    state: &mut BtwState,
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    session_uid: &str,
-    branch_id: &str,
-    layout: Option<BtwLayout>,
-    now_ms: u64,
-) {
-    state.settle(now_ms);
-    if let Some((card, rect, at)) = state.leaving_here(session_uid, branch_id).cloned() {
-        let alpha = 1.0 - state.progress(now_ms.saturating_sub(at), M_EXIT);
-        if alpha > 0.001 {
-            scene.push_layer(alpha, 1.0, (rect.x, rect.y), (0.0, 0.0));
-            scene.with_hits_inert(|scene| draw_card(scene, pal, measurer, &card, rect, card.scroll_y, now_ms));
-            scene.pop_layer();
-        }
-    }
-    let (Some(lay), Some(card)) = (layout, state.card.as_mut().filter(|c| c.session_uid == session_uid && c.branch_id == branch_id)) else {
-        state.rect = None;
-        return;
-    };
-    if card.follow {
-        card.scroll_y = lay.max_scroll;
-    }
-    card.scroll_y = card.scroll_y.clamp(0.0, lay.max_scroll);
-    state.max_scroll = lay.max_scroll;
-    state.rect = Some(lay.rect);
-    let t = if state.reduced_motion {
-        1.0
+/// Updates the live scroll state before the card is captured for painting.
+pub(crate) fn snapshot(state: &mut BtwState, layout: Option<BtwLayout>) -> Option<(Rect, BtwCard)> {
+    state.rect = layout.map(|layout| layout.rect);
+    let layout = layout?;
+    let card = state.card.as_mut()?;
+    state.max_scroll = layout.max_scroll;
+    card.scroll_y = if card.follow {
+        layout.max_scroll
     } else {
-        ease_out((now_ms.saturating_sub(card.opened_ms) as f32 / M_ENTER as f32).clamp(0.0, 1.0))
+        card.scroll_y.clamp(0.0, layout.max_scroll)
     };
-    let card = card.clone();
-    if t < 0.999 {
-        scene.push_layer(t, 1.0, (lay.rect.x, lay.rect.y), (0.0, (1.0 - t) * 8.0));
-        draw_card(scene, pal, measurer, &card, lay.rect, card.scroll_y, now_ms);
-        scene.pop_layer();
-    } else {
-        draw_card(scene, pal, measurer, &card, lay.rect, card.scroll_y, now_ms);
-    }
+    Some((layout.rect, card.clone()))
 }
 
-fn draw_card(
+pub(crate) fn draw_card(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -466,22 +369,22 @@ mod tests {
     #[test]
     fn a_new_question_replaces_the_card_and_cancels_its_stream() {
         let mut state = BtwState::default();
-        let first = state.ask("s", "main", "why?", Some(4), 0);
+        let first = state.ask("s", "main", "why?", Some(4));
         assert_eq!(first.cancelled, None);
         assert!(state.apply_frame(first.req, frame("Because")));
-        let second = state.ask("s", "main", "and then?", Some(4), 10);
+        let second = state.ask("s", "main", "and then?", Some(4));
         assert_eq!(second.cancelled, Some(first.req), "the streaming card is cancelled");
         assert!(!state.apply_frame(first.req, frame(" late")), "frames of the old request are dropped");
         assert_eq!(state.card.as_ref().map(|c| c.answer.as_str()), Some(""));
         assert!(state.apply_frame(second.req, BtwFrame::Done { anchor_node_id: Some(3), text: "Done.".to_owned(), cached_tokens: None, output_tokens: None }));
-        let third = state.ask("s", "main", "more", None, 20);
+        let third = state.ask("s", "main", "more", None);
         assert_eq!(third.cancelled, None, "a finished card has nothing to cancel");
     }
 
     #[test]
     fn the_card_belongs_to_its_session_and_branch() {
         let mut state = BtwState::default();
-        state.ask("s", "main", "q", None, 0);
+        state.ask("s", "main", "q", None);
         assert!(state.visible("s", "main").is_some());
         assert!(state.visible("s", "fix").is_none());
         assert!(state.visible("t", "main").is_none());
@@ -491,7 +394,7 @@ mod tests {
     #[test]
     fn done_keeps_the_anchor_and_the_full_text() {
         let mut state = BtwState::default();
-        let ask = state.ask("s", "main", "q", Some(9), 0);
+        let ask = state.ask("s", "main", "q", Some(9));
         state.apply_frame(ask.req, BtwFrame::Started { anchor_node_id: Some(7), model: "m".to_owned() });
         state.apply_frame(ask.req, frame("par"));
         state.apply_frame(ask.req, BtwFrame::Done { anchor_node_id: Some(7), text: "partial and full".to_owned(), cached_tokens: None, output_tokens: None });
@@ -502,7 +405,7 @@ mod tests {
     #[test]
     fn a_broken_stream_shows_its_reason() {
         let mut state = BtwState::default();
-        let ask = state.ask("s", "main", "q", None, 0);
+        let ask = state.ask("s", "main", "q", None);
         assert!(state.fail(ask.req, "too many concurrent side questions"));
         assert_eq!(
             state.card.as_ref().map(|c| c.phase.clone()),
@@ -514,44 +417,30 @@ mod tests {
     #[test]
     fn a_refused_keep_leaves_the_card_and_its_answer() {
         let mut state = BtwState::default();
-        let ask = state.ask("s", "main", "q", None, 0);
+        let ask = state.ask("s", "main", "q", None);
         assert!(state.begin_keep(ask.req).is_none(), "an unfinished answer cannot be kept");
         state.apply_frame(ask.req, BtwFrame::Done { anchor_node_id: Some(2), text: "a".to_owned(), cached_tokens: None, output_tokens: None });
         assert!(state.begin_keep(ask.req).is_some());
         assert!(state.begin_keep(ask.req).is_none(), "a second click sends nothing while a keep is out");
-        assert!(state.is_animating(10_000), "the keep key turns while it waits");
-        state.finish_keep(ask.req, false, 10);
+        state.rect = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert!(state.is_animating(), "the keep key turns while it waits");
+        state.finish_keep(ask.req, false);
         let card = state.card.as_ref().unwrap_or_else(|| panic!("card stays"));
         assert!(!card.keeping && card.answer == "a");
         state.begin_keep(ask.req);
         state.rect = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
-        state.finish_keep(ask.req, true, 20);
-        assert!(state.card.is_none() && state.leaving.is_some(), "a kept card leaves");
+        state.finish_keep(ask.req, true);
+        assert!(state.card.is_none() && state.rect.is_none(), "a kept card leaves");
     }
 
     #[test]
     fn the_branch_name_is_the_start_of_the_question() {
         let mut state = BtwState::default();
-        state.ask("s", "main", "  why does   fetch retry\nonly on timeouts and not on resets?", None, 0);
+        state.ask("s", "main", "  why does   fetch retry\nonly on timeouts and not on resets?", None);
         let name = state.card.as_ref().map(BtwCard::branch_name).unwrap_or_default();
         assert_eq!(name, "why does fetch retry only on tim…");
-        state.ask("s", "main", "为什么只在超时时重试", None, 0);
+        state.ask("s", "main", "为什么只在超时时重试", None);
         assert_eq!(state.card.as_ref().map(BtwCard::branch_name).as_deref(), Some("为什么只在超时时重试"));
-    }
-
-    #[test]
-    fn stream_room_grows_in_and_shrinks_after_the_fade() {
-        let mut state = BtwState::default();
-        state.ask("s", "main", "q", None, 1_000);
-        assert_eq!(state.stream_room("s", "main", Some(100.0), 1_000), 0.0);
-        assert_eq!(state.stream_room("s", "main", Some(100.0), 1_000 + M_ENTER), 108.0);
-        assert_eq!(state.stream_room("t", "main", Some(100.0), 1_000 + M_ENTER), 0.0);
-        state.rect = Some(Rect::new(0.0, 0.0, 300.0, 100.0));
-        state.dismiss(2_000);
-        assert_eq!(state.stream_room("s", "main", None, 2_000 + M_EXIT - 1), 108.0, "the room stays while the card fades");
-        assert_eq!(state.stream_room("s", "main", None, 2_000 + 2 * M_EXIT), 0.0);
-        assert!(state.is_animating(2_000 + 2 * M_EXIT - 1));
-        assert!(!state.is_animating(2_000 + 2 * M_EXIT), "no frame after the exit");
     }
 
     #[test]
@@ -560,7 +449,7 @@ mod tests {
         let stage = Rect::new(0.0, 40.0, 1208.0, 860.0);
         let deck = Rect::new(456.0, 802.0, 760.0, 82.0);
         let mut state = BtwState::default();
-        state.ask("s", "main", "q", None, 0);
+        state.ask("s", "main", "q", None);
         let card = state.card.clone().unwrap_or_else(|| panic!("card"));
         assert_eq!(layout(&measurer, &card, stage, deck).rect.h, BTW_MIN_H);
         let long = BtwCard { answer: "line\n\n".repeat(80), phase: BtwPhase::Done, ..card };

@@ -309,6 +309,12 @@ pub struct DeferredSplitMenu {
 }
 
 /// Which rows of the stream the reader opened, and the motion of the stream. Kept in memory only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnMenuMotion {
+    pub(crate) turn: i64,
+    pub(crate) surface: crate::workbench::SurfaceMotion,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamFold {
     /// Open step rows, by node id.
@@ -334,7 +340,8 @@ pub struct StreamFold {
     pub ask_armed: bool,
     /// Last rendered hovered turn, open narrow turn menu & read-only flag.
     pub frame_hovered_turn: Option<i64>,
-    pub frame_turn_menu: Option<i64>,
+    pub frame_turn_menu: Option<TurnMenuMotion>,
+    pub(crate) first_prompt: Option<(i64, f32)>,
     pub frame_read_only: bool,
     pub(crate) inspected_turn: Option<i64>,
     pub(crate) commands: BTreeMap<i64, CommandTail>,
@@ -391,6 +398,7 @@ impl Default for StreamFold {
             ask_armed: true,
             frame_hovered_turn: None,
             frame_turn_menu: None,
+            first_prompt: None,
             frame_read_only: false,
             inspected_turn: None,
             commands: BTreeMap::new(),
@@ -695,7 +703,7 @@ pub fn render_work_stream(
     scroll_y: f32,
     turns: &[StreamTurn],
     hovered_turn: Option<i64>,
-    turn_menu: Option<i64>,
+    turn_menu: Option<TurnMenuMotion>,
     fold: &mut StreamFold,
     turn_tops: &mut Vec<(i64, f32)>,
     now_ms: u64,
@@ -784,7 +792,9 @@ pub fn render_work_stream(
         let prompt_bottom = if turn.hide_prompt {
             turn_top
         } else {
-            let relay = fold.relay_alpha(turn.node_id, now_ms);
+            let arrival = fold.first_prompt.filter(|(id, _)| *id == turn.node_id)
+                .map_or(1.0, |(_, alpha)| alpha);
+            let relay = fold.relay_alpha(turn.node_id, now_ms).min(arrival);
             if relay < 0.999 {
                 scene.push_layer(relay, 1.0, (axis_x, turn_top), (0.0, 0.0));
             }
@@ -800,7 +810,7 @@ pub fn render_work_stream(
                 turn_top,
                 axis_w,
                 hovered_turn == Some(turn.node_id),
-                turn_menu == Some(turn.node_id),
+                turn_menu.filter(|menu| menu.turn == turn.node_id),
                 narrow,
                 fold.copy_check(turn.node_id, now_ms),
                 read_only,
@@ -1172,7 +1182,7 @@ fn render_prompt_block(
     y: f32,
     w: f32,
     is_hovered: bool,
-    menu_open: bool,
+    menu: Option<TurnMenuMotion>,
     narrow: bool,
     copied: Option<f32>,
     read_only: bool,
@@ -1199,7 +1209,8 @@ fn render_prompt_block(
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
-    let box_h = pad_v * 2.0 + text_h + att_h + if narrow && menu_open { 44.0 } else { 0.0 };
+    let extra_h = if narrow { menu.map_or(0.0, |menu| 44.0 * menu.surface.alpha) } else { 0.0 };
+    let box_h = pad_v * 2.0 + text_h + att_h + extra_h;
     let card = Rect::new(x, y, w, box_h);
 
     let hit_id = format!("turn:prompt:{}", turn.node_id);
@@ -1290,7 +1301,7 @@ fn render_prompt_block(
         scene.icon(IconId::More, Rect::new(mr.x + 4.0, mr.y + 4.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
         hit(scene, Rect::new(card.right() - 44.0, card.y, 44.0, 44.0), "turn:more_menu", turn.node_id.to_string());
     }
-    if (narrow && menu_open) || (!narrow && is_hovered) {
+    let mut paint_actions = |scene: &mut SceneBuilder| {
         // A read-only view keeps only copy, which changes nothing.
         let acts = [
             (IconId::Copy, "turn:copy", "Copy"),
@@ -1313,6 +1324,16 @@ fn render_prompt_block(
             icon_button(scene, pal, ar, style, icon, key, (name, keycap));
             rx = ar.x - 2.0;
         }
+    };
+    if narrow {
+        if let Some(menu) = menu {
+            let animating = menu.surface.alpha < 1.0;
+            if animating { scene.push_clip(card); }
+            menu.surface.paint(scene, paint_actions);
+            if animating { scene.pop_clip(); }
+        }
+    } else if is_hovered {
+        paint_actions(scene);
     }
 
     card.bottom()

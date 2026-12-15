@@ -274,13 +274,6 @@ pub fn render_run_rail(
     sessions.scroll_y = scroll_y;
     sessions.max_scroll_y = max_scroll_y;
     sessions.row_rects = row_rects;
-
-    if let Some(uid) = sessions.menu.as_deref()
-        && let Some((_, row)) = sessions.row_rects.iter().find(|(id, _)| id == uid)
-    {
-        let archived = sessions.row(uid).is_some_and(|row| row.archived);
-        render_row_menu(scene, pal, uid, *row, rect, archived);
-    }
 }
 
 fn workspace_key(row: &SessionSummary) -> &str {
@@ -322,7 +315,7 @@ enum GroupHeading<'a> {
 }
 
 /// The menu of one session row, below the row or above it near the bottom of the rail.
-fn render_row_menu(
+pub(crate) fn render_row_menu(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     uid: &str,

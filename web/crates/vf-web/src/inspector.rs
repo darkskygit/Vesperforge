@@ -300,7 +300,11 @@ pub fn render_right_stage(
             scene.pop_clip();
             return metrics;
         }
-        RightStageMode::Details => render_details_body(scene, pal, measurer, details, body),
+        RightStageMode::Details => {
+            let metrics = render_details_body(scene, pal, measurer, details, body, diff_state.scroll_y);
+            scene.pop_clip();
+            return metrics;
+        }
         RightStageMode::Team => {
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
@@ -1414,11 +1418,12 @@ fn render_details_body(
     measurer: &dyn TextMeasurer,
     sections: &[DetailSection],
     body: Rect,
-) {
+    scroll_y: f32,
+) -> RightStageMetrics {
     let meta_tm = TypeRole::Meta.metrics();
     let ui_tm = TypeRole::Ui.metrics();
     let x = body.x + 17.0;
-    let mut y = body.y + 14.0;
+    let mut y = body.y + 14.0 - scroll_y;
     for section in sections {
         // A section's key column fits its widest key up to half the drawer. A longer key wraps.
         let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false)).fold(0.0, f32::max);
@@ -1439,9 +1444,10 @@ fn render_details_body(
             y += ui_tm.line_height * lines.len().clamp(1, 6).max(keys.len().min(3)) as f32 + 4.0;
         }
         y += 12.0;
-        if y > body.bottom() {
-            break;
-        }
+    }
+    RightStageMetrics {
+        max_scroll_y: (y + scroll_y - body.bottom()).max(0.0),
+        ..Default::default()
     }
 }
 
@@ -1475,14 +1481,11 @@ pub fn render_apply_preflight_dialog(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     dlg: &ApplyPreflightDialog,
-    scrim: vf_gpui::theme::Color,
     now_ms: u64,
     vw: f32,
     vh: f32,
     keys: Keycaps,
 ) {
-    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
@@ -1551,7 +1554,6 @@ pub fn render_apply_preflight_dialog(
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
     button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:apply_cancel", ""));
-    scene.set_layer(vf_gpui::scene::LayerId::Content);
 }
 
 pub fn render_archive_worktree_dialog(
@@ -1559,12 +1561,9 @@ pub fn render_archive_worktree_dialog(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     dlg: &ArchiveWorktreeDialog,
-    scrim: vf_gpui::theme::Color,
     vw: f32,
     vh: f32,
 ) {
-    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
@@ -1604,7 +1603,6 @@ pub fn render_archive_worktree_dialog(
     let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;
     let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, 28.0);
     button(scene, pal, disc_r, ButtonKind::Reversed.style(), disc_lbl, ButtonHit::new("worktree:archive_discard", ""));
-    scene.set_layer(vf_gpui::scene::LayerId::Content);
 }
 
 /// Ring 0 confirmation shown only when the kernel cannot record an undo snapshot for a revert.
@@ -1623,7 +1621,6 @@ pub fn render_irreversible_revert_dialog(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     dlg: &IrreversibleRevertDialog,
-    scrim: vf_gpui::theme::Color,
     now_ms: u64,
     vw: f32,
     vh: f32,
@@ -1631,7 +1628,6 @@ pub fn render_irreversible_revert_dialog(
 ) {
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();

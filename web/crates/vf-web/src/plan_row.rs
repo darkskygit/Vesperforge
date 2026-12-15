@@ -54,7 +54,7 @@ pub fn render_plan_row(
     body_open: bool,
     reveal: f32,
     hovered_turn: Option<i64>,
-    turn_menu: Option<i64>,
+    turn_menu: Option<crate::stream::TurnMenuMotion>,
     copied_turn: Option<i64>,
     read_only: bool,
     now_ms: u64,
@@ -104,13 +104,11 @@ pub fn render_plan_row(
 
     // Reserve right action slot when this row acts as the hidden `Implement` turn prompt proxy.
     let has_proxy = data.proxy_turn_node.is_some() && !read_only;
-    let narrow_menu_open = data
-        .proxy_turn_node
-        .is_some_and(|turn_id| narrow && !read_only && turn_menu == Some(turn_id));
+    let narrow_menu = turn_menu.filter(|menu| narrow && !read_only && data.proxy_turn_node == Some(menu.turn));
     let show_proxy_actions = data.proxy_turn_node.is_some_and(|turn_id| {
         !read_only
             && if narrow {
-                turn_menu == Some(turn_id)
+                narrow_menu.is_some_and(|menu| menu.surface.open)
             } else {
                 hovered_turn == Some(turn_id) || motion.hover > 0.01
             }
@@ -197,7 +195,7 @@ pub fn render_plan_row(
             ax -= 24.0;
         }
 
-        if show_proxy_actions || narrow_menu_open {
+        let paint_actions = |scene: &mut SceneBuilder| {
             let tree_r = Rect::new(ax, ay, 22.0, 22.0);
             scene.icon(
                 IconId::Branch,
@@ -233,6 +231,11 @@ pub fn render_plan_row(
             );
             scene.set_hit_hover(&format!("turn:copy:{tid}"), HitHoverStyle::Neutral { radius: R_CHIP });
             hit_with_tooltip(scene, copy_r, "turn:copy", tid, "Copy", None);
+        };
+        if let Some(menu) = narrow_menu {
+            menu.surface.paint(scene, paint_actions);
+        } else if show_proxy_actions {
+            paint_actions(scene);
         }
     }
 
