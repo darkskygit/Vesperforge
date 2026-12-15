@@ -328,7 +328,7 @@ pub trait Device {
     }
 
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
-    /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
+    /// when `ragged`. Returns the final anchor key once it is stored or queued. A
     /// full write ring skips the export. A lane whose model weights changed on disk fails.
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError>;
     /// Actual resident weight bytes loaded into device memory after subtracting tables
@@ -1128,6 +1128,13 @@ impl Capture {
         self.exported = None;
     }
 
+    fn writes_anchor(&self, at: usize, is_canonical_boundary: impl FnOnce() -> bool) -> bool {
+        const SHARED_PREFIX_STRIDE: usize = 2048;
+        const SHARED_PREFIX_LIMIT: usize = 4096;
+        Some(at) == self.anchor_at
+            || (at <= SHARED_PREFIX_LIMIT && at.is_multiple_of(SHARED_PREFIX_STRIDE) && is_canonical_boundary())
+    }
+
     pub fn write_boundary(
         &mut self, session: &mut TextSession<'_>, prompt: &[u32], ragged: bool,
     ) -> Result<Option<[u8; 32]>, TextError> {
@@ -1136,9 +1143,9 @@ impl Capture {
             return Ok(None);
         }
         self.exported = Some(at);
-        // Only write an anchor at the canonical snapshot point, never at an intermediate
-        // cohort segment inside the final chunk.
-        let write_anchor = Some(at) == self.anchor_at;
+        // Cohort segments can end off the canonical grid. Keep reusable anchors only
+        // where a later prompt can restore them.
+        let write_anchor = self.writes_anchor(at, || session.prefill_boundaries(at + 1).contains(&at));
         let tip = if ragged {
             self.scope.capture_at_with_chains(
                 &self.ragged,
@@ -1162,7 +1169,7 @@ impl Capture {
             }
             stored
         };
-        Ok(tip.filter(|_| write_anchor).map(|key| key.0))
+        Ok(tip.filter(|_| Some(at) == self.anchor_at).map(|key| key.0))
     }
 }
 
@@ -3511,6 +3518,64 @@ mod tests {
         capture.exported = Some(8192);
         assert!(!capture.due(Some((8192, true))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_prefix_restores_at_its_deepest_anchor() {
+        use crate::{context_store::memory::MemoryStore, text::SnapshotRecord};
+
+        let scope = CacheScope::memory(MemoryStore::new(1 << 20));
+        let canonical = Domain::new([1; 32], vec![0]);
+        let ragged = Domain::new([1; 32], vec![0, 1]);
+        let capture = Capture::from_opened(scope.clone(), canonical.clone(), ragged, Some(3072), 0, 0);
+        let first = vec![1; 3092];
+        let second = [vec![1; 2915], vec![2; 177]].concat();
+        let canonical_boundaries = [1024, 2048, 3072];
+        for at in canonical_boundaries {
+            let write_anchor = capture.writes_anchor(at, || canonical_boundaries.contains(&at));
+            let export = |ends: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+                ends.iter().all(|&end| sink(SnapshotRecord::Block {
+                    end: end as usize,
+                    bytes: b"attention",
+                    cells: 0,
+                })) && (!write_anchor || sink(SnapshotRecord::Anchor { end: at, bytes: b"recurrent" }))
+            };
+            if write_anchor {
+                assert!(scope.store(&canonical, &first, at, export).is_some());
+            } else {
+                assert!(scope.store_blocks(&canonical, &first, at, export));
+            }
+        }
+        assert!(scope.probe(&canonical, &first, &[1024]).is_none());
+        assert_eq!(scope.probe(&canonical, &first, &canonical_boundaries).unwrap().end, 3072);
+        let restored = scope.load(&scope.probe(&canonical, &second, &canonical_boundaries).unwrap()).unwrap();
+        assert_eq!(restored.end, 2048);
+        assert_eq!(restored.anchor(), b"recurrent");
+    }
+
+    #[test]
+    fn shared_prefix_anchors_only_use_early_canonical_boundaries() {
+        use crate::context_store::memory::MemoryStore;
+
+        let capture = Capture::from_opened(
+            CacheScope::memory(MemoryStore::new(1 << 20)),
+            Domain::new([1; 32], vec![0]),
+            Domain::new([1; 32], vec![0, 1]),
+            Some(200 * 1024),
+            0,
+            0,
+        );
+        for (off_grid, expected) in [
+            (None, &[2048, 4096, 200 * 1024][..]),
+            (Some(2048), &[4096, 200 * 1024][..]),
+            (Some(4096), &[2048, 200 * 1024][..]),
+        ] {
+            let anchors: Vec<_> = (256..=200 * 1024)
+                .step_by(256)
+                .filter(|&at| capture.writes_anchor(at, || Some(at) != off_grid))
+                .collect();
+            assert_eq!(anchors, expected);
+        }
     }
 
     #[test]

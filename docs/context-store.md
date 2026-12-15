@@ -165,9 +165,12 @@ reads, restores, exports or publishes a snapshot. A file that changed after load
 fails the request. It is never treated as a snapshot miss, and no anchor is
 published from then on.
 
-A prefill captures a snapshot at the start of its last canonical chunk. An
-`exact` lane reads and writes canonical snapshots only, so a restored session
-evaluates the same chunks and matches a prefill from zero bit for bit. An
+A prefill captures a snapshot at the start of its last canonical chunk. In
+the first 4,096 tokens, the text engine also keeps anchors where the model's
+canonical chunk grid lands on a multiple of 2,048 tokens. Prompts with a
+shared prefix can restore from one of those anchors before they diverge.
+An `exact` lane reads and writes canonical snapshots only, so a restored
+session evaluates the same chunks and matches a prefill from zero bit for bit. An
 `auto` lane probes both domains by metadata, reserves admission before reading
 the deeper winner from disk and writes ragged snapshots after joining a cohort.
 Ragged snapshots reuse already-stored canonical prefix blocks instead of

@@ -7,10 +7,10 @@
 //! so prompts that share a prefix share its blocks. An anchor that does not fit in one
 //! segment payload is split into parts keyed by their index.
 //!
-//! Snapshots are taken only at the start of the last chunk of a text prefill and restored
-//! only at chunk boundaries of the new prompt. The restored session then runs the same
-//! chunks, so its outputs match a prefill from zero bit for bit. Decoded rows never enter a
-//! snapshot: a decode step runs other kernels than the prefill chunk a later prompt runs.
+//! The text engine captures anchors at selected early canonical boundaries and at the start
+//! of the last canonical chunk. Restore uses a chunk boundary of the new prompt and runs the
+//! same remaining chunks, so its outputs match a prefill from zero bit for bit. Snapshots
+//! exclude decoded rows because decode and prefill use different kernels.
 
 use std::cell::Cell;
 use std::collections::HashMap;

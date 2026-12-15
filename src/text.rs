@@ -5560,9 +5560,9 @@ impl TextSession<'_> {
     }
 
     /// The token count at a 256-aligned chunk boundary of a running text prefill, and whether
-    /// the next chunk is the last chunk. Intermediate boundaries let callers stream attention
-    /// blocks into the write-behind ring chunk by chunk; the final boundary also records the
-    /// anchor.
+    /// the next chunk is the last chunk. Callers stream attention blocks into the write-behind
+    /// ring at these boundaries. The text engine can also capture a shared prefix anchor at
+    /// an early canonical boundary and captures the prompt anchor before the last chunk.
     pub fn snapshot_boundary(&self) -> Option<(usize, bool)> {
         let p = self.pending_prefill.as_ref()?;
         if p.cursor == 0 || !p.cursor.is_multiple_of(SNAPSHOT_BLOCK) {
