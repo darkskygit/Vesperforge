@@ -216,7 +216,7 @@ fn content_height(measurer: &dyn TextMeasurer, card: &BtwCard, width: f32) -> f3
     let inner = match &card.phase {
         BtwPhase::Failed(_) => TypeRole::Ui.metrics().line_height.max(KEY),
         _ if card.answer.trim().is_empty() => 0.0,
-        _ => crate::prose::cached_layout(measurer, &card.answer, text_w).height,
+        _ => crate::prose::cached_layout(measurer, &card.answer, text_w, crate::prose::Surface::Card).height,
     };
     inner + 2.0 * PAD
 }
@@ -310,7 +310,7 @@ pub(crate) fn draw_card(
         }
         _ if !card.answer.trim().is_empty() => {
             let caret = (card.phase == BtwPhase::Streaming).then_some(0.9);
-            crate::prose::render(scene, pal, measurer, &card.answer, rect.x + PAD, top, (rect.w - 2.0 * PAD).max(40.0), caret);
+            crate::prose::render(scene, pal, measurer, &card.answer, rect.x + PAD, top, (rect.w - 2.0 * PAD).max(40.0), caret, crate::prose::Surface::Card);
         }
         _ => {}
     }

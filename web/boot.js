@@ -1273,9 +1273,9 @@ const InputAnchorPool = {
       ephemeralInput.style.fontFamily = isWorkspace
         ? (frame.composer_theme.font_mono || MONO_FONT)
         : frame.composer_theme.font_sans;
-      ephemeralInput.style.fontSize = isWorkspace || isRename
-        ? "13px"
-        : `${frame.composer_theme.font_size_px}px`;
+      const fontSize = isWorkspace ? frame.composer_theme.mono_font_size_px
+        : isRename || purpose === "tree-label" ? frame.composer_theme.ui_font_size_px : frame.composer_theme.font_size_px;
+      ephemeralInput.style.fontSize = `${fontSize}px`;
       ephemeralInput.style.lineHeight = `${anchor.rect.h}px`;
       ephemeralInput.placeholder = placeholder;
       ephemeralInput.setAttribute("aria-label", purpose === "tree-label"

@@ -156,7 +156,20 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Th
 
 The radius ranges do not overlap, so an override keeps the ladder in order: 6 for buttons, chips, step rows and list rows, 8 for buttons inside the run dock and palette rows (14 minus 6, `GeometryTokens::concentric`), 10 for prompt blocks and cards, 14 for the run dock and the command palette. Status badges and switches are capsules (radius is half the height).
 
-Type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The topbar keeps a fixed 13 px base. Numbers that change while a run streams always use the monospaced stack.
+The workbench uses these fixed text roles in logical pixels.
+
+| Role | Size / line | Use |
+|---|---|---|
+| `Meta` | 11 / 16 | Group labels, receipts and keycaps |
+| `Mono` | 12 / 20 | Paths, commands, numbers and code at every width |
+| `Ui` | 13 / 18 | Interface labels and controls |
+| `Prompt` | 14.5 / 22 | Prompts and the input |
+| `Prose` | 15 / 24 | Transcript prose and Markdown headings from level 3 |
+| `Title` | 16 / 24 | Card and dialog titles and level 2 Markdown headings |
+| `Heading` | 18 / 26 | Level 1 Markdown headings |
+| `WorkspaceTitle` | 20 / 28 | Workspace name on the empty screen |
+
+Theme type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The topbar keeps a fixed 13 px base. Numbers that change while a run streams always use the monospaced stack.
 
 | Step | Size / line | Use |
 |---|---|---|
@@ -516,7 +529,7 @@ Opening a work or step row reveals its body from the top down over 140 ms ease o
 
 The stream follows the end while the reader is at the bottom. Opening or closing a row stops following. When content above the viewport changes height, the scroll offset moves by the same amount in the same frame, so what the reader sees does not jump. The anchor is the last drawn piece that starts at or above the viewport top: a prompt, a work row, a step row, a block of text or a card.
 
-Assistant replies lay out Markdown on the stream column. Headings, lists, inline code, fenced code and tables use the same line breaks for measurement and painting. Fenced code uses the code face and syntax colors, and a copy key copies its contents. Explicit HTTP and HTTPS links use `accent` and open in a new tab with no opener. The renderer paints HTML as text.
+Assistant replies lay out Markdown on the stream column. Headings, lists, inline code, fenced code and tables use the same line breaks for measurement and painting. Markdown headings keep weight 600. A card uses `Title` for a level 1 Markdown heading and `Prose` for deeper headings. Fenced code uses the code face and syntax colors, and a copy key copies its contents. Explicit HTTP and HTTPS links use `accent` and open in a new tab with no opener. The renderer paints HTML as text.
 
 Use the pointer to drag across prompt text, replies, code and expanded output. The stream auto-scrolls when the drag crosses its top or bottom edge. Touch selection is unavailable on the canvas. Links and controls keep their pointer cursor and click behavior. The canvas text highlight follows the system convention of a blue selection, as an exception to the neutral selection palette. It follows the text during scrolling and stays between the Topbar and Command Deck.
 
@@ -931,7 +944,7 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 | Plugin iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `ink-3` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
 | Plugin input | Plugin keybindings, `ViewSpec` actions and `composer.dock` actions are suspended while open. Host reserved keys still work. |
 | Surface | `card-raised`, `radius-overlay`, width 560 px (min(560, viewport width - 32)), padding 6u (24 px), max height viewport height - 56 - 2 x 48 with the body scrolling and the title and footer fixed. Light elevation `0 8px 24px rgba(11,15,19,0.16)`. |
-| Title | `lg` (15/22), weight 600, `ink`. |
+| Title | `Title` (16/24), weight 600, `ink`. |
 | Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
 | Footer | Right aligned buttons, 32 px high, capsules, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
 | Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `accent` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |

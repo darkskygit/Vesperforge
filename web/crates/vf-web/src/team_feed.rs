@@ -190,42 +190,42 @@ pub(crate) fn render(
                         Rect::new(x + 22.0, y + 5.0, width - 70.0, 18.0),
                         name,
                         pal.fg1,
-                        13.0,
+                        TypeRole::Ui.metrics().size,
                         false,
                         true,
                     );
                     let state_x =
-                        x + 28.0 + measure.measure_weighted(name, 13.0, false, FontWeight::Medium);
+                        x + 28.0 + measure.measure_weighted(name, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
                     label(
                         scene,
                         Rect::new(state_x, y + 5.0, width - (state_x - x) - 44.0, 18.0),
                         word,
                         pal.fg2,
-                        13.0,
+                        TypeRole::Ui.metrics().size,
                         false,
                         false,
                     );
                     if *applied == Some(true)
                         && let Some(TeamDiffStats { added, removed, .. }) = diff_stats
                     {
-                        let stats_x = state_x + measure.measure_width(word, 13.0, false) + 8.0;
+                        let stats_x = state_x + measure.measure_width(word, TypeRole::Ui.metrics().size, false) + 8.0;
                         let add = format!("+{added}");
                         label(
                             scene,
                             Rect::new(stats_x, y + 5.0, width - (stats_x - x), 18.0),
                             &add,
                             pal.green,
-                            12.0,
+                            TypeRole::Mono.metrics().size,
                             true,
                             false,
                         );
-                        let minus_x = stats_x + measure.measure_width(&add, 12.0, true) + 6.0;
+                        let minus_x = stats_x + measure.measure_width(&add, TypeRole::Mono.metrics().size, true) + 6.0;
                         label(
                             scene,
                             Rect::new(minus_x, y + 5.0, width - (minus_x - x), 18.0),
                             &format!("−{removed}"),
                             pal.red,
-                            12.0,
+                            TypeRole::Mono.metrics().size,
                             true,
                             false,
                         );
@@ -235,7 +235,7 @@ pub(crate) fn render(
                         Rect::new(x + width - 36.0, y + 5.0, 36.0, 18.0),
                         &time,
                         pal.fg3,
-                        11.0,
+                        TypeRole::Meta.metrics().size,
                         true,
                         false,
                     );
@@ -386,19 +386,19 @@ fn render_post(
                 Rect::new(x + 22.0, y + 1.0, width - 65.0, 18.0),
                 &name,
                 pal.fg1,
-                13.0,
+                TypeRole::Ui.metrics().size,
                 false,
                 true,
             );
             let time_x =
-                x + 30.0 + measure.measure_weighted(&name, 13.0, false, FontWeight::Medium);
+                x + 30.0 + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
             if hovered {
                 label(
                     scene,
                     Rect::new(time_x, y + 1.0, 40.0, 18.0),
                     &format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64),
                     pal.fg3,
-                    11.0,
+                    TypeRole::Meta.metrics().size,
                     true,
                     false,
                 );
@@ -413,6 +413,7 @@ fn render_post(
             if grouped { y } else { y + 24.0 },
             (width - if grouped && !narrow { 30.0 } else { 0.0 }).min(PROSE_MAX_W),
             None,
+            crate::prose::Surface::Stream,
         )
     } else {
         let reply = post.reply_to.and_then(|id| team.question(id));
@@ -476,7 +477,7 @@ fn render_post(
                 Rect::new(
                     x + 14.0,
                     y + 11.0,
-                    (measure.measure_width(&reply_name, 13.0, false) + 28.0).min(width - 34.0),
+                    (measure.measure_width(&reply_name, TypeRole::Ui.metrics().size, false) + 28.0).min(width - 34.0),
                     20.0,
                 ),
                 "team:post_locate",
@@ -567,10 +568,10 @@ fn human_post(
     let tags: Vec<_> = tags
         .into_iter()
         .map(|(name, icon)| {
-            let name = truncate_end(measure, &name, 13.0, false, (width / 2.0 - 58.0).max(55.0));
+            let name = truncate_end(measure, &name, TypeRole::Ui.metrics().size, false, (width / 2.0 - 58.0).max(55.0));
             let icon_w = if icon.is_some() { 17.0 } else { 0.0 };
             let width =
-                measure.measure_weighted(&name, 13.0, false, FontWeight::Medium) + icon_w + 12.0;
+                measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + icon_w + 12.0;
             (name, icon, width)
         })
         .collect();
@@ -618,7 +619,7 @@ fn human_post(
             Rect::new(tx + if reply { 23.0 } else { 6.0 }, y + 13.0, w, 18.0),
             &tag,
             pal.fg1,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             true,
         );
@@ -685,7 +686,7 @@ fn question(
     let focused = team.question_focus == Some(post.message);
     let row_h = if narrow { 44.0 } else { 32.0 };
     let prose_w = (width - 26.0).min(PROSE_MAX_W);
-    let prose_h = crate::prose::cached_layout(measure, &post.body, prose_w).height;
+    let prose_h = crate::prose::cached_layout(measure, &post.body, prose_w, crate::prose::Surface::Card).height;
     let option_count =
         post.options.len() + usize::from(post.allow_custom && !post.options.is_empty());
     let actions_h = if post.options.is_empty() {
@@ -725,7 +726,7 @@ fn question(
         Rect::new(x + 37.0, y + 11.0, width - 50.0, 18.0),
         name,
         pal.fg1,
-        13.0,
+        TypeRole::Ui.metrics().size,
         false,
         true,
     );
@@ -738,6 +739,7 @@ fn question(
         y + 40.0 - 16.0 * progress,
         prose_w,
         None,
+        crate::prose::Surface::Card,
     ) + 12.0;
     if collapse.is_some() {
         scene.pop_clip();
@@ -805,7 +807,7 @@ fn question(
                     Rect::new(icon.x + 4.0, icon.y - 1.0, 10.0, 16.0),
                     &(i + 1).to_string(),
                     pal.fg3,
-                    11.0,
+                    TypeRole::Meta.metrics().size,
                     true,
                     false,
                 );
@@ -822,13 +824,13 @@ fn question(
             } else {
                 center_y
             };
-            let text = truncate_end(measure, option, 13.0, false, option_w);
+            let text = truncate_end(measure, option, TypeRole::Ui.metrics().size, false, option_w);
             label(
                 scene,
                 Rect::new(row.x + 29.0, label_y, option_w, 18.0),
                 &text,
                 pal.fg1,
-                13.0,
+                TypeRole::Ui.metrics().size,
                 false,
                 true,
             );
@@ -837,16 +839,16 @@ fn question(
                     (row.x + 29.0, row.y + 23.0, text_width)
                 } else {
                     let offset =
-                        measure.measure_weighted(&text, 13.0, false, FontWeight::Medium) + 8.0;
+                        measure.measure_weighted(&text, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 8.0;
                     (row.x + 29.0 + offset, center_y + 1.0, text_width - offset)
                 };
-                let detail = truncate_end(measure, detail, 11.5, false, dw);
+                let detail = truncate_end(measure, detail, TypeRole::Meta.metrics().size, false, dw);
                 label(
                     scene,
                     Rect::new(dx, dy, dw, 16.0),
                     &detail,
                     pal.fg3,
-                    11.5,
+                    TypeRole::Meta.metrics().size,
                     false,
                     false,
                 );
@@ -898,7 +900,7 @@ fn question_button(
         } else {
             pal.fg3
         },
-        13.0,
+        TypeRole::Ui.metrics().size,
         false,
         true,
     );

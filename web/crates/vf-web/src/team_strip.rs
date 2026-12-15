@@ -5,7 +5,7 @@ use vf_harness_proto::team::TeamPatchState;
 
 use crate::bridge::team::{BentoAgentCard, MemberShape};
 use crate::team_feed::label;
-use crate::tokens::{Palette2026, R_CARD, RectExt, single_axis_bounds, truncate_end};
+use crate::tokens::{Palette2026, R_CARD, RectExt, TypeRole, single_axis_bounds, truncate_end};
 use crate::ui::{block_hits, hit, hit_with_tooltip, inert_with_tooltip};
 
 pub(crate) const CONFLICT: &str = "Overlaps another member's changes";
@@ -80,14 +80,14 @@ pub(crate) fn stats(
     let mut left = right;
     if files > 0 && !card.has_copy && card.patch_state != TeamPatchState::Applied {
         let count = files.to_string();
-        let w = measure.measure_width(&count, 11.0, true);
+        let w = measure.measure_width(&count, TypeRole::Meta.metrics().size, true);
         left -= w;
         label(
             scene,
             Rect::new(left, y, w + 1.0, 16.0),
             &count,
             pal.fg2,
-            11.0,
+            TypeRole::Meta.metrics().size,
             true,
             false,
         );
@@ -116,14 +116,14 @@ pub(crate) fn stats(
             if n == 0 {
                 continue;
             }
-            let w = measure.measure_width(&text, 11.0, true);
+            let w = measure.measure_width(&text, TypeRole::Meta.metrics().size, true);
             left -= w;
             label(
                 scene,
                 Rect::new(left, y, w + 1.0, 16.0),
                 &text,
                 color,
-                11.0,
+                TypeRole::Meta.metrics().size,
                 true,
                 false,
             );
@@ -171,13 +171,13 @@ pub(crate) fn activity(
         && !compact
     {
         let elapsed = crate::stream::format_duration_ms(wall_ms.saturating_sub(started) as u64);
-        let w = measure.measure_width(&elapsed, 11.0, true);
+        let w = measure.measure_width(&elapsed, TypeRole::Meta.metrics().size, true);
         label(
             scene,
             Rect::new(right - w, rect.y, w + 1.0, 16.0),
             &elapsed,
             pal.fg3,
-            11.0,
+            TypeRole::Meta.metrics().size,
             true,
             false,
         );
@@ -185,19 +185,19 @@ pub(crate) fn activity(
     }
     let width = (right - x).max(0.0);
     let mono = card.tool_started_ms.is_some();
-    let size = if compact || mono { 11.5 } else { 12.0 };
+    let metrics = if mono { TypeRole::Mono.metrics() } else { TypeRole::Meta.metrics() };
     let color = match card.shape {
         MemberShape::Asking => pal.fg1,
         MemberShape::Running | MemberShape::Waiting => pal.fg2,
         _ => pal.fg3,
     };
-    let activity = truncate_end(measure, &card.action_text, size, mono, width);
+    let activity = truncate_end(measure, &card.action_text, metrics.size, mono, width);
     label(
         scene,
-        Rect::new(x, rect.y, width, 16.0),
+        Rect::new(x, rect.y + (rect.h - metrics.line_height) * 0.5, width, metrics.line_height),
         &activity,
         color,
-        size,
+        metrics.size,
         mono,
         false,
     );
@@ -300,13 +300,13 @@ pub(crate) fn render_bento_strip(
             17.0
         };
         let name_w = right - left - status_room;
-        let name = truncate_end(measure, &card.name, 13.0, false, name_w);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
         label(
             scene,
             Rect::new(left, top, name_w, 18.0),
             &name,
             pal.fg1,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             true,
         );
@@ -413,7 +413,7 @@ pub(crate) fn render_sticky(
     let widths: Vec<_> = cards
         .iter()
         .map(|card| {
-            let name_w = measure.measure_width(&card.name, 13.0, false).min(120.0);
+            let name_w = measure.measure_width(&card.name, TypeRole::Ui.metrics().size, false).min(120.0);
             let pill_w = name_w
                 + 16.0
                 + if card.shape == MemberShape::Idle {
@@ -469,13 +469,13 @@ pub(crate) fn render_sticky(
             tx += 18.0;
         }
         let name_w = name_w + 1.0;
-        let name = truncate_end(measure, &card.name, 13.0, false, name_w);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
         label(
             scene,
             Rect::new(tx, pill_y + (pill_h - 18.0) * 0.5, name_w, 18.0),
             &name,
             pal.fg1,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             false,
         );

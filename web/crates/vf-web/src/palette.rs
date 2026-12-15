@@ -753,6 +753,7 @@ pub(crate) fn render_omni_palette(
     );
     hit(scene, esc_rect, "palette:close", "");
 
+    let input_tm = TypeRole::Prompt.metrics();
     let input_x = head.x + 41.0;
     let input_max_w = (esc_rect.x - 10.0 - input_x).max(60.0);
     let input_rect = Rect::new(input_x, cy - 16.0, input_max_w, 32.0);
@@ -761,11 +762,11 @@ pub(crate) fn render_omni_palette(
     } else if query.is_empty() {
         scene.text(
             input_x,
-            cy - 10.0,
+            cy - input_tm.line_height * 0.5,
             "Search, or / @ :",
             pal.fg3,
-            15.0,
-            20.0,
+            input_tm.size,
+            input_tm.line_height,
             false,
             FontWeight::Regular,
             false,
@@ -774,17 +775,17 @@ pub(crate) fn render_omni_palette(
     } else {
         scene.text(
             input_x,
-            cy - 10.0,
+            cy - input_tm.line_height * 0.5,
             query,
             pal.fg1,
-            15.0,
-            20.0,
+            input_tm.size,
+            input_tm.line_height,
             false,
             FontWeight::Regular,
             false,
             Some(input_max_w),
         );
-        let qw = measurer.measure_width(query, 15.0, false).min(input_max_w);
+        let qw = measurer.measure_width(query, input_tm.size, false).min(input_max_w);
         scene.fill_rect(Rect::new(input_x + qw + 1.0, cy - 8.5, 1.5, 17.0), pal.accent, 0.5);
     }
 
@@ -795,6 +796,7 @@ pub(crate) fn render_omni_palette(
     scene.push_clip(list_rect);
 
     let ui_tm = TypeRole::Ui.metrics();
+    let label_tm = TypeRole::Meta.metrics();
     let max_scroll = (body_h - list_rect.h).max(0.0);
     let mut y = list_top - scroll.clamp(0.0, max_scroll);
     let mut last_g: Option<PaletteGroup> = None;
@@ -823,15 +825,15 @@ pub(crate) fn render_omni_palette(
                     y + 10.0,
                     group.label(),
                     pal.fg3,
-                    11.0,
-                    16.0,
+                    label_tm.size,
+                    label_tm.line_height,
                     false,
                     FontWeight::Regular,
                     false,
                     None,
                 );
                 if group == PaletteGroup::Messages && list.indexing {
-                    let lw = measurer.measure_width(group.label(), 11.0, false);
+                    let lw = measurer.measure_width(group.label(), label_tm.size, false);
                     let phase = ((now_ms as f32 / 1000.0) * 360.0) % 360.0;
                     scene.spinner(rect.x + 16.0 + lw + 11.0, y + 18.0, 4.0, pal.fg3, phase);
                 }

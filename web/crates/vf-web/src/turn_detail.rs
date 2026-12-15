@@ -262,9 +262,9 @@ impl Draw<'_> {
         self.scene.fill_rect(rect, self.pal.bg1, 0.0);
         self.scene.line(rect.x, rect.bottom() - 0.5, rect.right(), rect.bottom() - 0.5, self.pal.line, 1.0);
         let y = rect.y + (rect.h - 16.0) / 2.0;
-        let count_x = rect.x + self.measure.measure_weighted(name, 11.0, false, FontWeight::Medium) + 8.0;
+        let count_x = rect.x + self.measure.measure_weighted(name, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
         for (x, text, mono) in [(rect.x, name.to_owned(), false), (count_x, count.to_string(), true)] {
-            self.scene.text(x, y, text, self.pal.fg3, 11.0, 16.0, mono, FontWeight::Medium, false, None);
+            self.scene.text(x, y, text, self.pal.fg3, TypeRole::Meta.metrics().size, TypeRole::Meta.metrics().line_height, mono, FontWeight::Medium, false, None);
         }
     }
 
@@ -281,7 +281,7 @@ impl Draw<'_> {
         self.scene.icon(icon, Rect::new(rect.x + 6.0, center - 7.0, 14.0, 14.0), self.pal.fg2, ICON_STROKE);
         let mut right = rect.right() - 8.0;
         if let Some(elapsed) = ms(duration, "") {
-            right -= self.measure.measure_width(&elapsed, 12.0, true) + 4.0;
+            right -= self.measure.measure_width(&elapsed, TypeRole::Mono.metrics().size, true) + 4.0;
             self.text(right, center - 10.0, &elapsed, self.pal.fg3, TypeRole::Mono, rect.right() - right);
         }
         if failed {
@@ -313,7 +313,7 @@ impl Draw<'_> {
         let (x, mut y, w) = (rect.x, rect.y, rect.w);
         match content {
             Content::Thought(text) => y = self.wrapped(y, text, x, w, usize::MAX, self.pal.fg2).0,
-            Content::Reply(text) => y = crate::prose::render(self.scene, self.pal, self.measure, text, x, y, w, None),
+            Content::Reply(text) => y = crate::prose::render(self.scene, self.pal, self.measure, text, x, y, w, None, crate::prose::Surface::Stream),
             Content::Tool(tool) => {
                 y = self.well(Rect::new(x, y, w, 0.0), *id, tool, true);
                 if let Some(file) = &tool.changed_file {
@@ -422,7 +422,7 @@ pub(crate) fn render(
     let preview = stored.is_none().then(|| turn_detail::preview(&app.state, &nodes, live)).flatten();
     let Some(view) = stored.map(|d| &d.wire).or(preview.as_ref()) else {
         scene.text(body.x + 16.0, body.y + 16.0, if ui.failed { "Could not load turn details" } else { "Loading turn details…" },
-            pal.fg3, 13.0, 18.0, false, FontWeight::Regular, false, Some(body.w - 32.0));
+            pal.fg3, TypeRole::Ui.metrics().size, TypeRole::Ui.metrics().line_height, false, FontWeight::Regular, false, Some(body.w - 32.0));
         return Default::default();
     };
     let row_h = if narrow { 44.0 } else { 28.0 };
@@ -457,7 +457,7 @@ pub(crate) fn render(
     let title_w = head.w - head_h - right - 8.0;
     let fits_title = title == view.prompt
         && nodes.first().is_none_or(|n| n.blobs.is_empty())
-        && measure.measure_weighted(title, 13.0, false, FontWeight::Medium) <= title_w;
+        && measure.measure_weighted(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) <= title_w;
     d.scene.begin_selectable_text();
     d.scene.label(
         Rect::new(head.x + head_h, head.y + (head.h - 18.0) / 2.0, title_w, 18.0),

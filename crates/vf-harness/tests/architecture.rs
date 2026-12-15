@@ -1078,28 +1078,15 @@ fn assert_craft_ceiling(
 fn craft_ratchet_type_scale() {
     assert_craft_ceiling(
         "literal text sizes and line heights",
-        BTreeMap::from([
-            ("deck.rs", 6),
-            ("dialogs.rs", 1),
-            ("inspector.rs", 11),
-            ("launchpad.rs", 6),
-            ("palette.rs", 8),
-            ("stream.rs", 26),
-            ("team_feed.rs", 7),
-            ("team_strip.rs", 4),
-            ("team_tab.rs", 10),
-            ("tree_nav.rs", 3),
-            ("turn_detail.rs", 7),
-            ("view_renderer.rs", 7),
-        ]),
+        BTreeMap::from([("view_renderer.rs", 7)]),
         |_, c| c.type_scale,
     );
     let roles = craft_counts()
         .get("tokens.rs")
         .and_then(|scan| scan.type_roles);
     assert!(
-        roles.is_some_and(|count| count <= 8),
-        "expected at most 8 TypeRole variants, found {roles:?}"
+        roles == Some(8),
+        "expected 8 TypeRole variants, found {roles:?}"
     );
 }
 

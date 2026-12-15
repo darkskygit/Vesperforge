@@ -479,6 +479,8 @@ pub struct ComposerDomTheme {
     pub font_sans: String,
     pub font_size_px: f32,
     pub line_height_px: f32,
+    pub ui_font_size_px: f32,
+    pub mono_font_size_px: f32,
 }
 
 /// Independent revisions for the two paint layers and their DOM anchors.

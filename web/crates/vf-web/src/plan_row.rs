@@ -294,7 +294,7 @@ pub fn render_plan_row(
                     iy += 2.0;
                 }
                 if body_open {
-                    iy = prose::render(scene, pal, measurer, summary, content_x, iy, content_w, None);
+                    iy = prose::render(scene, pal, measurer, summary, content_x, iy, content_w, None, prose::Surface::Card);
                     iy += 4.0;
                 } else {
                     let line_count = summary.lines().count().max(1);
@@ -387,7 +387,7 @@ fn measure_plan_expanded_height(
             h += 2.0;
         }
         if body_open {
-            let lay = prose::cached_layout(measurer, summary, content_w);
+            let lay = prose::cached_layout(measurer, summary, content_w, prose::Surface::Card);
             h += lay.height + 4.0;
         } else {
             h += 26.0;

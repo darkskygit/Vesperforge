@@ -18,7 +18,7 @@ use vf_harness_proto::rollback::{
 use vf_harness_proto::tree::NodeKind;
 
 use crate::state::ClientState;
-use crate::tokens::{Palette2026, RectExt};
+use crate::tokens::{Palette2026, RectExt, TypeRole};
 use crate::ui::{
     ButtonHit, ButtonKind, ButtonStyle, Keycaps, block_hits, button_face, button_width, focus_ring, format_bytes,
     hit, hit_styled, label, mono_label, short_hash,
@@ -909,7 +909,7 @@ struct Ctx<'a> {
     base: TypeMetrics,
     sm: TypeMetrics,
     xs: TypeMetrics,
-    lg: TypeMetrics,
+    title: TypeMetrics,
     code: TypeMetrics,
     keys: Keycaps,
 }
@@ -944,7 +944,7 @@ pub fn render_rollback(
         base: type_metrics(geom.text_base, TypeStep::Base),
         sm: type_metrics(geom.text_base, TypeStep::Sm),
         xs: type_metrics(geom.text_base, TypeStep::Xs),
-        lg: type_metrics(geom.text_base, TypeStep::Lg),
+        title: TypeRole::Title.metrics(),
         code: type_metrics(geom.text_base, TypeStep::Code),
         keys,
     };
@@ -1066,7 +1066,7 @@ fn render_blocked(
     let pad = 5.0 * u;
     let width = 560.0_f32.min(viewport_w - 4.0 * u);
     let inner = width - 2.0 * pad;
-    let title_h = ctx.lg.line_height + 2.0 * u;
+    let title_h = ctx.title.line_height + 2.0 * u;
     let lead = "Wait for these runs to stop, then check the files again.";
     let lead = ctx.measurer.wrap_lines(lead, inner, ctx.sm.size, false);
     let rows: Vec<_> = dialog
@@ -1106,7 +1106,7 @@ fn render_blocked(
         rect.y + pad,
         "Rollback blocked",
         ctx.c("ink"),
-        ctx.lg,
+        ctx.title,
         FontWeight::Semibold,
         inner,
     );
@@ -1186,17 +1186,17 @@ fn title_row(
         y,
         title,
         ctx.c("ink"),
-        ctx.lg,
+        ctx.title,
         FontWeight::Semibold,
         w,
     );
     let conflicts = dialog.conflict_count();
     if conflicts > 0 {
-        let tw = ctx.measurer.measure_width(title, ctx.lg.size, false);
+        let tw = ctx.measurer.measure_width(title, ctx.title.size, false);
         label(
             scene,
             x + tw + 2.0 * ctx.u,
-            y + (ctx.lg.line_height - ctx.sm.line_height),
+            y + (ctx.title.line_height - ctx.sm.line_height),
             format!("{conflicts} {}", plural(conflicts, "conflict", "conflicts")),
             ctx.c("warn"),
             ctx.sm,
@@ -1448,7 +1448,7 @@ fn render_small(
         content_h += ROW_H;
     }
     content_h += 3.0 * u + ctx.sm.line_height + sentences.len() as f32 * ctx.sm.line_height;
-    let title_h = ctx.lg.line_height + 3.0 * u;
+    let title_h = ctx.title.line_height + 3.0 * u;
     let refused = refused_line(dialog);
     let err_h = if refused.is_some() {
         ctx.sm.line_height + 2.0 * u
@@ -1841,7 +1841,7 @@ fn render_drawer(
         ctx,
         scene,
     );
-    let lead_y = rect.y + pad + ctx.lg.line_height + u;
+    let lead_y = rect.y + pad + ctx.title.line_height + u;
     let lead = dialog.lead();
     let lead_w = ctx.measurer.measure_width(&lead, ctx.base.size, false);
     label(
@@ -1870,7 +1870,7 @@ fn render_drawer(
             inner - lead_w - 2.0 * u,
         );
     }
-    let header_h = pad + ctx.lg.line_height + u + ctx.base.line_height + 2.0 * u;
+    let header_h = pad + ctx.title.line_height + u + ctx.base.line_height + 2.0 * u;
     let sentences = what_happens(&dialog.plan, &dialog.choices, true);
     let details_h = if dialog.details_open {
         sentences.len() as f32 * ctx.sm.line_height + 2.0 * u

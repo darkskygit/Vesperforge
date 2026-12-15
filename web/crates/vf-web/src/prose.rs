@@ -3,8 +3,8 @@
 //! cells included. Every source line break is a hard break, so replies that put one thought per
 //! line keep their shape. Text without spaces, such as Chinese, wraps between characters.
 //!
-//! A layout depends only on the text, the width and the measurement revision, and it stores
-//! colors as roles, so a theme switch or a hover repaints from the cached layout.
+//! Layouts depend on the text, width, surface and measurement revision. They keep colors as
+//! roles so a theme switch or a hover can reuse them.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,12 +21,7 @@ use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
 use crate::ui::hit;
 
-const CODE_INLINE: TypeMetrics = TypeMetrics {
-    size: 13.0,
-    line_height: 17.0,
-    mono: true,
-};
-const CODE_LINE_H: f32 = 20.0;
+const CODE_LINE_H: f32 = TypeRole::Mono.metrics().line_height;
 const CODE_PAD_Y: f32 = 10.0;
 const CODE_HEAD_H: f32 = 26.0;
 const BLOCK_GAP: f32 = 10.0;
@@ -631,24 +626,25 @@ fn parse_blocks(text: &str) -> Vec<Block> {
 
 // ----- layout -----
 
-fn heading_metrics(level: usize) -> TypeMetrics {
-    let (size, line_height) = match level {
-        1 => (22.0, 30.0),
-        2 => (19.0, 27.0),
-        3 => (17.0, 25.0),
-        4 => (15.0, 24.0),
-        5 => (14.0, 22.0),
-        _ => (13.0, 20.0),
-    };
-    TypeMetrics {
-        size,
-        line_height,
-        mono: false,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Surface {
+    Stream,
+    Card,
+}
+
+impl Surface {
+    fn heading(self, level: usize) -> TypeRole {
+        match (self, level) {
+            (Self::Stream, 1) => TypeRole::Heading,
+            (Self::Stream, 2) | (Self::Card, 1) => TypeRole::Title,
+            _ => TypeRole::Prose,
+        }
     }
 }
 
 struct Ctx<'a> {
     measurer: &'a dyn TextMeasurer,
+    surface: Surface,
     out: ProseLayout,
 }
 
@@ -682,11 +678,7 @@ impl Ctx<'_> {
         if pieces.is_empty() {
             return base.line_height;
         }
-        let code_metrics = TypeMetrics {
-            size: (base.size - 2.0).max(11.0),
-            line_height: CODE_INLINE.line_height.min(base.line_height),
-            mono: true,
-        };
+        let code_metrics = TypeRole::Mono.metrics();
         let runs: Vec<TextRun<'_>> = pieces
             .iter()
             .map(|p| TextRun {
@@ -765,7 +757,7 @@ impl Ctx<'_> {
                     }
                 }
                 Block::Heading(level, text) => {
-                    let m = heading_metrics(*level);
+                    let m = self.surface.heading(*level).metrics();
                     let r = if *level == 6 { Role::Fg2 } else { role };
                     y += self.inline(text, x, y, width, m, FontWeight::Semibold, r);
                     if *level <= 2 {
@@ -881,7 +873,8 @@ impl Ctx<'_> {
         let mut natural = 0.0;
         let mut minimum: f32 = 0.0;
         for p in pieces {
-            let (size, mono) = if p.style.code { ((body.size - 2.0).max(11.0), true) } else { (body.size, false) };
+            let metrics = if p.style.code { TypeRole::Mono.metrics() } else { body };
+            let (size, mono) = (metrics.size, metrics.mono);
             let weight = if p.style.bold && !p.style.code { FontWeight::Semibold } else { FontWeight::Regular };
             let w = self.measurer.measure_weighted(&p.text, size, mono, weight);
             natural += w + if p.style.code { 2.0 * CODE_INSET } else { 0.0 };
@@ -1084,10 +1077,11 @@ fn column_widths(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
 }
 
 /// Lays out `text` at `width`.
-pub fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32) -> ProseLayout {
+fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> ProseLayout {
     let blocks = parse_blocks(text);
     let mut ctx = Ctx {
         measurer,
+        surface,
         out: ProseLayout::default(),
     };
     let bottom = ctx.blocks(&blocks, 0.0, 0.0, width, Role::Fg1);
@@ -1096,20 +1090,20 @@ pub fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32) -> ProseLayou
 }
 
 thread_local! {
-    /// Layouts by text, width and measurement revision. Layout measures every break candidate,
+    /// Layouts by text, width, measurement revision and surface. Layout measures every break candidate,
     /// so a frame that repaints only a hover reuses the layout of every reply.
-    static LAYOUTS: RefCell<HashMap<(u64, u32, u64), Rc<ProseLayout>>> = RefCell::new(HashMap::new());
+    static LAYOUTS: RefCell<HashMap<(u64, u32, u64, Surface), Rc<ProseLayout>>> = RefCell::new(HashMap::new());
 }
 
-pub fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32) -> Rc<ProseLayout> {
+pub(crate) fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> Rc<ProseLayout> {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
-    let key = (hasher.finish(), width.to_bits(), measurer.measurement_revision());
+    let key = (hasher.finish(), width.to_bits(), measurer.measurement_revision(), surface);
     LAYOUTS.with(|cache| {
         if let Some(found) = cache.borrow().get(&key) {
             return Rc::clone(found);
         }
-        let built = Rc::new(layout(measurer, text, width));
+        let built = Rc::new(layout(measurer, text, width, surface));
         let mut cache = cache.borrow_mut();
         if cache.len() >= 512 {
             cache.clear();
@@ -1121,7 +1115,7 @@ pub fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32) -> Rc<
 
 /// Paints a reply at `(x, y)` and returns its bottom. `caret` is the streaming caret alpha.
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub(crate) fn render(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -1130,13 +1124,15 @@ pub fn render(
     y: f32,
     width: f32,
     caret: Option<f32>,
+    surface: Surface,
 ) -> f32 {
-    let layout = cached_layout(measurer, text, width);
+    let layout = cached_layout(measurer, text, width, surface);
     paint(scene, pal, measurer, &layout, x, y);
     if let Some(alpha) = caret {
+        let line_height = TypeRole::Prose.metrics().line_height;
         let (cx, cy, h) = layout
             .caret
-            .unwrap_or((0.0, layout.height.max(1.0) - 24.0, 24.0));
+            .unwrap_or((0.0, layout.height.max(1.0) - line_height, line_height));
         scene.fill_rect(Rect::new(x + cx + 1.0, y + cy + (h - 17.0) * 0.5, 2.0, 17.0), pal.accent.faded(alpha), 1.0);
     }
     y + layout.height
@@ -1258,7 +1254,7 @@ mod tests {
         let measurer = CachedTextMeasurer::new();
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         scene.begin_selectable_text();
-        render(&mut scene, &pal, &measurer, text, 0.0, 0.0, 600.0, None);
+        render(&mut scene, &pal, &measurer, text, 0.0, 0.0, 600.0, None, Surface::Stream);
         let mut selection = vf_gpui::selection::SelectionIndex::new();
         selection.set_spans(scene.take_selectable_text());
         selection.select_all();
@@ -1342,7 +1338,7 @@ mod tests {
             "## 结果\n\n| 工具 | 状态 | 说明 |\n|------|------|------|\n| **bash** | ✅ 正常 | {long} |\n| **set_title** | ✅ 正常 | 已将本会话标题设为\"工具试用测试\" |\n\n- **加粗** 列表项 {long}\n\n> 引用 {long}\n\n```sh\nls -la\n```"
         );
         for width in [260.0, 420.0, 680.0] {
-            let layout = layout(&measurer, &text, width);
+            let layout = layout(&measurer, &text, width, Surface::Stream);
             let shown = visible_text(&layout).join("\n");
             assert!(!shown.contains("**"), "bold markers leak at {width}: {shown}");
             assert!(!shown.contains("|---"), "table separator leaks at {width}");
@@ -1373,18 +1369,40 @@ mod tests {
         let text = "| a | b | c |\n|---|:-:|\n\n**x** `y` [z](https://e.com) ~~w~~\n> q\n- [ ] t\n```\ncode";
         let measurer = CachedTextMeasurer::new();
         for end in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
-            let layout = layout(&measurer, &text[..end], 300.0);
+            let layout = layout(&measurer, &text[..end], 300.0, Surface::Stream);
             assert!(layout.height.is_finite());
+        }
+    }
+
+    #[test]
+    fn heading_sizes_follow_the_surface_and_keep_their_weight() {
+        let measurer = CachedTextMeasurer::new();
+        let markdown = "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six";
+        for (surface, expected) in [
+            (Surface::Stream, [18.0, 16.0, 15.0, 15.0, 15.0, 15.0]),
+            (Surface::Card, [16.0, 15.0, 15.0, 15.0, 15.0, 15.0]),
+        ] {
+            let layout = cached_layout(&measurer, markdown, 346.0, surface);
+            let mut headings = layout.items.iter().filter_map(|item| match item {
+                Item::Text { spans, .. } => spans.first(),
+                _ => None,
+            });
+            for size in expected {
+                let heading = headings.next().expect("heading");
+                assert_eq!(heading.size, size);
+                assert_eq!(heading.weight, FontWeight::Semibold);
+            }
+            assert!(headings.next().is_none());
         }
     }
 
     #[test]
     fn cached_layout_reuses_the_same_text_and_width() {
         let measurer = CachedTextMeasurer::new();
-        let a = cached_layout(&measurer, "**x** y", 300.0);
-        let b = cached_layout(&measurer, "**x** y", 300.0);
+        let a = cached_layout(&measurer, "**x** y", 300.0, Surface::Stream);
+        let b = cached_layout(&measurer, "**x** y", 300.0, Surface::Stream);
         assert!(Rc::ptr_eq(&a, &b));
-        let c = cached_layout(&measurer, "**x** y", 301.0);
+        let c = cached_layout(&measurer, "**x** y", 301.0, Surface::Stream);
         assert!(!Rc::ptr_eq(&a, &c));
     }
 

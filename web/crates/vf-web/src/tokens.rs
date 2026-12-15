@@ -205,21 +205,23 @@ impl Palette2026 {
     }
 }
 
-/// 6-step type ramp from `r2-fable-unified.md` §4.4.
+/// Text roles for the workbench.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TypeRole {
     /// Group labels, metadata, turn receipts, kbd badges: 11 / 16.
     Meta,
     /// Monospace paths, commands, numbers, code: 12 / 20.
     Mono,
-    /// Monospace compact (narrow screens): 11.5 / 18.
-    MonoCompact,
     /// Default UI text: 13 / 18.
     Ui,
     /// Prompt block & composer input: 14.5 / 22.
     Prompt,
     /// Prose body: 15 / 24.
     Prose,
+    /// Card and dialog titles and second level Markdown headings.
+    Title,
+    /// First level Markdown headings.
+    Heading,
     /// Empty-state workspace title: 20 / 28.
     WorkspaceTitle,
 }
@@ -237,11 +239,6 @@ impl TypeRole {
                 line_height: 20.0,
                 mono: true,
             },
-            Self::MonoCompact => TypeMetrics {
-                size: 11.5,
-                line_height: 18.0,
-                mono: true,
-            },
             Self::Ui => TypeMetrics {
                 size: 13.0,
                 line_height: 18.0,
@@ -257,6 +254,16 @@ impl TypeRole {
                 line_height: 24.0,
                 mono: false,
             },
+            Self::Title => TypeMetrics {
+                size: 16.0,
+                line_height: 24.0,
+                mono: false,
+            },
+            Self::Heading => TypeMetrics {
+                size: 18.0,
+                line_height: 26.0,
+                mono: false,
+            },
             Self::WorkspaceTitle => TypeMetrics {
                 size: 20.0,
                 line_height: 28.0,
@@ -267,9 +274,8 @@ impl TypeRole {
 
     pub const fn mono_meta() -> TypeMetrics {
         TypeMetrics {
-            size: 11.0,
-            line_height: 16.0,
             mono: true,
+            ..Self::Meta.metrics()
         }
     }
 

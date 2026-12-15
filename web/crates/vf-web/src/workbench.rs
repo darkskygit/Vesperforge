@@ -1504,6 +1504,8 @@ pub fn render_workbench_frame(
             font_sans: geom.font_sans.clone(),
             font_size_px: prompt_tm.size,
             line_height_px: prompt_tm.line_height,
+            ui_font_size_px: TypeRole::Ui.metrics().size,
+            mono_font_size_px: TypeRole::Mono.metrics().size,
         },
         safe_mode: app.state.safe_mode,
         title: app.page_title(session_title),

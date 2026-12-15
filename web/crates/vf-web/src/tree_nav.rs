@@ -8,7 +8,7 @@ use vf_harness_proto::tree::NodeKind;
 use crate::app::VfWebApp;
 use crate::bridge::tree;
 use crate::ui::{SWITCH_W, segmented, segmented_width, switch};
-use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, truncate_end};
+use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, TypeRole, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
 
 #[derive(Clone)]
@@ -237,7 +237,7 @@ pub(crate) fn render(
             text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0, true);
         }
         let width = (right - tx).max(0.0);
-        let title = truncate_end(&measurer, &row.text, 13.0, false, width);
+        let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, width);
         let query = panel.query.trim().to_lowercase();
         let mut indices = Vec::new();
         if !query.is_empty() && let Some(start) = title.to_lowercase().find(&query) {
@@ -289,7 +289,7 @@ pub(crate) fn render(
         let restore_w = if p.conflicted_files > 0 { 184.0 } else { 144.0 };
         let need = if files { restore_w } else { 0.0 } + if summary { 144.0 } else { 0.0 };
         let left_w = if stacked { width - 24.0 } else { (button.x - x - 20.0 - need).max(24.0) };
-        let turns = truncate_end(&measurer, &turns, 13.0, false, left_w);
+        let turns = truncate_end(&measurer, &turns, TypeRole::Ui.metrics().size, false, left_w);
         text(scene, x + 12.0, top + 11.0, &turns, pal.fg2.faded(alpha), left_w, false);
         let mut control_x = if stacked { x + 12.0 } else { button.x - need };
         if files {
@@ -310,7 +310,7 @@ pub(crate) fn render(
                 "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0, false);
         }
         scene.fill_rect(button, pal.accent_bg.faded(if running || saving { 0.4 } else { alpha }), 6.0);
-        let label_w = measurer.measure_width(&action, 13.0, false);
+        let label_w = measurer.measure_width(&action, TypeRole::Ui.metrics().size, false);
         text(scene, button.x + (button.w - label_w) * 0.5, button.y + (button.h - 18.0) * 0.5, &action,
             Color::rgba(255, 255, 255, 255).faded(alpha), button.w, false);
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
@@ -337,13 +337,14 @@ fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, r: Rect,
 }
 
 fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32) -> (String, f32) {
-    let value = truncate_end(measurer, value, 11.0, true, max_w - 8.0);
-    let width = measurer.measure_width(&value, 11.0, true) + 8.0;
+    let value = truncate_end(measurer, value, TypeRole::Meta.metrics().size, true, max_w - 8.0);
+    let width = measurer.measure_width(&value, TypeRole::Meta.metrics().size, true) + 8.0;
     (value, width)
 }
 
 fn text(scene: &mut SceneBuilder, x: f32, y: f32, value: &str, color: Color, width: f32, mono: bool) {
-    scene.text(x, y, value, color, if mono { 11.0 } else { 13.0 }, 18.0, mono, FontWeight::Regular, false, Some(width.max(0.0)));
+    let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
+    scene.text(x, y + (TypeRole::Ui.metrics().line_height - tm.line_height) * 0.5, value, color, tm.size, tm.line_height, mono, FontWeight::Regular, false, Some(width.max(0.0)));
 }
 
 #[cfg(test)]

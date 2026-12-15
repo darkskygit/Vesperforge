@@ -9,7 +9,7 @@ use crate::bridge::team::{BentoAgentCard, MemberShape, build_agent};
 use crate::inspector::RightStageMetrics;
 use crate::team_feed::label;
 use crate::team_strip::{CONFLICT, activity, gauge, shape, stats};
-use crate::tokens::{Palette2026, RectExt, truncate_end};
+use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::{block_hits, format_clock, hit, hit_with_tooltip, inert_with_tooltip};
 
 #[allow(clippy::too_many_arguments)]
@@ -52,26 +52,26 @@ pub(crate) fn render(
         shape(scene, pal, card.shape, x + 8.0, y + 10.0, now_ms);
         let title_x = x + 26.0;
         let title_width = (width - 26.0 - 108.0).max(35.0);
-        let name = truncate_end(measure, &card.name, 13.0, false, title_width);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, title_width);
         label(
             scene,
             Rect::new(title_x, y + 7.0, title_width, 18.0),
             &name,
             pal.fg1,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             true,
         );
         if card.is_lead {
             let tag_x =
-                title_x + measure.measure_weighted(&name, 13.0, false, FontWeight::Medium) + 6.0;
+                title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
             scene.fill_rect(Rect::new(tag_x, y + 7.0, 33.0, 18.0), pal.sel, 4.0);
             label(
                 scene,
                 Rect::new(tag_x + 4.0, y + 7.0, 29.0, 18.0),
                 "lead",
                 pal.fg2,
-                11.0,
+                TypeRole::Meta.metrics().size,
                 true,
                 false,
             );
@@ -153,7 +153,7 @@ pub(crate) fn render(
                     Rect::new(x + 26.0, y + 7.0, width - 105.0, 18.0),
                     &card.name,
                     pal.fg2,
-                    13.0,
+                    TypeRole::Ui.metrics().size,
                     false,
                     false,
                 );
@@ -191,8 +191,8 @@ pub(crate) fn render(
                     .map(|uid| team.recipient_label(uid.trim()))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let from = truncate_end(measure, &from, 13.0, false, width * 0.23);
-                let to = truncate_end(measure, &to, 13.0, false, width * 0.23);
+                let from = truncate_end(measure, &from, TypeRole::Ui.metrics().size, false, width * 0.23);
+                let to = truncate_end(measure, &to, TypeRole::Ui.metrics().size, false, width * 0.23);
                 let prefix_x = x + 10.0;
                 let title_y = y + 6.0;
                 label(
@@ -200,12 +200,12 @@ pub(crate) fn render(
                     Rect::new(prefix_x, title_y, width * 0.25, 18.0),
                     &from,
                     pal.fg1,
-                    13.0,
+                    TypeRole::Ui.metrics().size,
                     false,
                     true,
                 );
                 let icon_x = prefix_x
-                    + measure.measure_weighted(&from, 13.0, false, FontWeight::Medium)
+                    + measure.measure_weighted(&from, TypeRole::Ui.metrics().size, false, FontWeight::Medium)
                     + 4.0;
                 let icon = if post.kind.as_deref() == Some("handoff") {
                     IconId::Handoff
@@ -224,17 +224,17 @@ pub(crate) fn render(
                     Rect::new(to_x, title_y, width * 0.25, 18.0),
                     &to,
                     pal.fg2,
-                    13.0,
+                    TypeRole::Ui.metrics().size,
                     false,
                     false,
                 );
-                let text_x = to_x + measure.measure_width(&to, 13.0, false) + 8.0;
+                let text_x = to_x + measure.measure_width(&to, TypeRole::Ui.metrics().size, false) + 8.0;
                 let time_x = row.right() - 44.0;
                 let text_w = (time_x - text_x - 6.0).max(0.0);
                 let preview = truncate_end(
                     measure,
                     post.body.lines().next().unwrap_or(""),
-                    13.0,
+                    TypeRole::Ui.metrics().size,
                     false,
                     text_w,
                 );
@@ -243,7 +243,7 @@ pub(crate) fn render(
                     Rect::new(text_x, title_y, text_w, 18.0),
                     &preview,
                     pal.fg2,
-                    13.0,
+                    TypeRole::Ui.metrics().size,
                     false,
                     false,
                 );
@@ -252,21 +252,21 @@ pub(crate) fn render(
                     Rect::new(time_x, title_y, 37.0, 18.0),
                     &format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64),
                     pal.fg3,
-                    11.0,
+                    TypeRole::Meta.metrics().size,
                     true,
                     false,
                 );
                 hit(scene, row, "team:activity", post.message.to_string());
                 y += row.h;
                 if team.activity_expanded.contains(&post.message) {
-                    let lines = measure.wrap_lines(&post.body, width - 20.0, 13.0, false);
+                    let lines = measure.wrap_lines(&post.body, width - 20.0, TypeRole::Ui.metrics().size, false);
                     for line in lines.iter().take(8) {
                         label(
                             scene,
                             Rect::new(prefix_x, y, width - 20.0, 18.0),
                             line,
                             pal.fg2,
-                            13.0,
+                            TypeRole::Ui.metrics().size,
                             false,
                             false,
                         );
@@ -278,7 +278,7 @@ pub(crate) fn render(
                             Rect::new(prefix_x, y, width - 20.0, 18.0),
                             &format!("+{}", crate::tokens::counted(lines.len() - 8, "line")),
                             pal.fg3,
-                            11.0,
+                            TypeRole::Meta.metrics().size,
                             true,
                             false,
                         );
@@ -325,23 +325,23 @@ fn group(
         Rect::new(x, row.y + 6.0, row.w - 21.0, 16.0),
         title,
         pal.fg3,
-        11.0,
+        TypeRole::Meta.metrics().size,
         false,
         true,
     );
-    let count_x = x + measure.measure_weighted(title, 11.0, false, FontWeight::Medium) + 8.0;
+    let count_x = x + measure.measure_weighted(title, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
     let count = count.to_string();
     label(
         scene,
         Rect::new(count_x, row.y + 6.0, 32.0, 16.0),
         &count,
         pal.fg3,
-        11.0,
+        TypeRole::Meta.metrics().size,
         true,
         false,
     );
     if unread {
-        let dot_x = count_x + measure.measure_width(&count, 11.0, true) + 7.0;
+        let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 7.0;
         scene.fill_rect(Rect::new(dot_x, row.y + 11.0, 6.0, 6.0), pal.fg2, 3.0);
     }
     hit(scene, row, "team:group", id);
@@ -507,13 +507,13 @@ pub(crate) fn preview_header(
     }
     let name_x = title.x + 42.0;
     let name_w = (rx - name_x - 20.0).max(20.0);
-    let name = truncate_end(measure, &card.name, 13.0, false, name_w);
+    let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
     label(
         scene,
         Rect::new(name_x, center - 9.0, name_w, 18.0),
         &name,
         pal.fg1,
-        13.0,
+        TypeRole::Ui.metrics().size,
         false,
         true,
     );
@@ -521,7 +521,7 @@ pub(crate) fn preview_header(
         scene,
         pal,
         card.shape,
-        name_x + measure.measure_weighted(&name, 13.0, false, FontWeight::Medium) + 6.0,
+        name_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0,
         center - 6.0,
         now_ms,
     );
@@ -568,7 +568,7 @@ pub(crate) fn changes(
             Rect::new(body.x + 16.0, y + 5.0, body.w - 116.0, 20.0),
             &card.name,
             pal.fg1,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             true,
         );
@@ -582,13 +582,13 @@ pub(crate) fn changes(
                 pal.fg2,
                 ICON_STROKE,
             );
-            let path = truncate_end(measure, &file.path, 12.0, true, row.w - 30.0);
+            let path = truncate_end(measure, &file.path, TypeRole::Mono.metrics().size, true, row.w - 30.0);
             label(
                 scene,
                 Rect::new(row.x + 26.0, y + 6.0, row.w - 30.0, 18.0),
                 &path,
                 pal.fg2,
-                12.0,
+                TypeRole::Mono.metrics().size,
                 true,
                 false,
             );
@@ -684,7 +684,8 @@ pub(crate) fn confirmation(
         scene.set_layer(previous);
         return;
     };
-    let lines = measure.wrap_lines(&message, width - 40.0, 13.0, false);
+    let title_tm = TypeRole::Title.metrics();
+    let lines = measure.wrap_lines(&message, width - 40.0, TypeRole::Ui.metrics().size, false);
     let h = 97.0 + lines.len() as f32 * 18.0;
     let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
     scene.shadow(card, 12.0, 12.0, 32.0, pal.shadow_float);
@@ -692,10 +693,10 @@ pub(crate) fn confirmation(
     scene.stroke_rect(card, pal.line2, 1.0, 12.0, false);
     label(
         scene,
-        Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, 22.0),
+        Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, title_tm.line_height),
         &title,
         pal.fg1,
-        15.0,
+        title_tm.size,
         false,
         true,
     );
@@ -710,7 +711,7 @@ pub(crate) fn confirmation(
             ),
             line,
             pal.fg2,
-            13.0,
+            TypeRole::Ui.metrics().size,
             false,
             false,
         );
@@ -724,7 +725,7 @@ pub(crate) fn confirmation(
         } else {
             format!("Apply and retire  {cap}")
         };
-        let wide = measure.measure_width(&text, 13.0, false) + 16.0;
+        let wide = measure.measure_width(&text, TypeRole::Ui.metrics().size, false) + 16.0;
         right -= wide;
         button(
             scene,
@@ -753,7 +754,7 @@ pub(crate) fn confirmation(
         } else {
             "Archive"
         };
-        let w = measure.measure_width(text, 13.0, false) + 22.0;
+        let w = measure.measure_width(text, TypeRole::Ui.metrics().size, false) + 22.0;
         right -= w;
         button(
             scene,

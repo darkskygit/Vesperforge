@@ -4,7 +4,7 @@ use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::selection::SpanBreak;
-use vf_gpui::text::{TextMeasurer, TypeMetrics, wrap_text_lines_with_breaks};
+use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
 use crate::tokens::{
@@ -854,7 +854,7 @@ pub fn render_work_stream(
                         TurnBlock::Prose(text) => {
                             let caret = (turn.show_caret && Some(bi) == last_prose && bi + 1 == turn.blocks.len())
                                 .then_some(turn.caret_alpha);
-                            y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret);
+                            y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret, crate::prose::Surface::Stream);
                         }
                         TurnBlock::Card(card) => {
                             scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
@@ -892,7 +892,7 @@ pub fn render_work_stream(
                     {
                         y += gap(PieceKind::Prose);
                         scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
+                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None, crate::prose::Surface::Stream);
                     }
                 }
                 TurnPiece::Work(seg) => {
@@ -917,7 +917,7 @@ pub fn render_work_stream(
                     {
                         y += gap(PieceKind::Prose);
                         scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
+                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None, crate::prose::Surface::Stream);
                     }
                 }
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
@@ -1367,14 +1367,16 @@ fn render_wake_row(
     scene.icon(IconId::Terminal, Rect::new(x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
     let actions = (hovered || narrow) && !read_only;
     let content_w = (w - 36.0 - if actions { 54.0 } else { 0.0 }).max(0.0);
-    let reason = truncate_end(measurer, &wake.reason, 11.0, false, content_w * 0.52);
-    let reason_w = measurer.measure_width(&reason, 11.0, false);
+    let meta_tm = TypeRole::Meta.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let reason = truncate_end(measurer, &wake.reason, meta_tm.size, false, content_w * 0.52);
+    let reason_w = measurer.measure_width(&reason, meta_tm.size, false);
     let cmd_w = (content_w - reason_w - 8.0).max(0.0);
-    let cmd = truncate_middle(measurer, &wake.command, 12.0, true, cmd_w);
+    let cmd = truncate_middle(measurer, &wake.command, mono_tm.size, true, cmd_w);
     let cmd_x = x + 28.0;
-    scene.text(cmd_x, cy - 9.0, &cmd, pal.fg2, 12.0, 18.0, true, FontWeight::Regular, false, Some(cmd_w));
-    let cmd_width = measurer.measure_width(&cmd, 12.0, true).min(cmd_w);
-    scene.text(cmd_x + cmd_width + 8.0, cy - 8.0, reason, pal.fg3, 11.0, 16.0,
+    scene.text(cmd_x, cy - mono_tm.line_height * 0.5, &cmd, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
+    let cmd_width = measurer.measure_width(&cmd, mono_tm.size, true).min(cmd_w);
+    scene.text(cmd_x + cmd_width + 8.0, cy - 8.0, reason, pal.fg3, meta_tm.size, meta_tm.line_height,
         false, FontWeight::Regular, false, Some(reason_w));
     if actions {
         for (idx, (icon, action, label)) in [
@@ -1854,8 +1856,9 @@ fn render_step(
                         let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false).count().saturating_sub(40);
                         y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, width);
                         if hidden > 0 {
-                            scene.text(x + 18.0, y, format!("{hidden} more lines"), pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+                            let meta_tm = TypeRole::Meta.metrics();
                             let h = key_size.max(20.0);
+                            scene.text(x + 18.0, y + (h - meta_tm.line_height) * 0.5, format!("{hidden} more lines"), pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
                             hit(scene, Rect::new(x + 18.0, y, width, h), "turn:details", format!("{}:{node_id}", turn.node_id));
                             y += h;
                         }
@@ -1925,7 +1928,7 @@ fn render_step(
                 let top = y;
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
                     scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
-                    crate::prose::render(scene, pal, measurer, text, x + 18.0, top + 2.0, (w - 18.0).min(PROSE_MAX_W), None) + 6.0
+                    crate::prose::render(scene, pal, measurer, text, x + 18.0, top + 2.0, (w - 18.0).min(PROSE_MAX_W), None, crate::prose::Surface::Stream) + 6.0
                 })
                 .0;
             }
@@ -2316,6 +2319,8 @@ fn render_tool_output(
     let shown: &[&str] = if tail { &lines[hidden..] } else { &lines[..lines.len() - hidden] };
     let note = (hidden > 0).then(|| if tail { format!("{hidden} earlier lines") } else { format!("{hidden} more lines") });
     let note_h = if note.is_some() { note_h } else { 0.0 };
+    let meta_tm = TypeRole::Meta.metrics();
+    let note_y_offset = (note_h - meta_tm.line_height) * 0.5;
     let h = 12.0 + (shown.len().max(1) as f32) * 20.0 + note_h;
     let card = Rect::new(x, y + 2.0, w, h);
     scene.fill_rect(card, pal.well, R_CHIP);
@@ -2323,7 +2328,7 @@ fn render_tool_output(
     scene.push_clip(card.inset(1.0, 1.0));
     let mut ly = card.y + 6.0;
     if tail && let Some(n) = &note {
-        scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+        scene.text(card.x + 12.0, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
         if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
         ly += note_h;
     }
@@ -2338,7 +2343,7 @@ fn render_tool_output(
     }
     scene.selectable_break(start, SpanBreak::Block);
     if !tail && let Some(n) = &note {
-        scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+        scene.text(card.x + 12.0, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
         if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
     }
     scene.pop_clip();
@@ -2453,11 +2458,11 @@ fn render_job_card(
             };
             let first = tail.len().saturating_sub(lines_to_draw);
             let start = scene.selectable_len();
-            let tm = TypeMetrics { size: 12.0, line_height: 20.0, mono: true };
+            let tm = TypeRole::Mono.metrics();
             for (idx, line) in tail.iter().enumerate().skip(first) {
-                let ly = text_top + idx as f32 * 20.0;
-                if ly + 20.0 > inset.y && ly < inset.bottom() {
-                    let clipped = truncate_end(measurer, line, 12.0, true, w - 24.0);
+                let ly = text_top + idx as f32 * tm.line_height;
+                if ly + tm.line_height > inset.y && ly < inset.bottom() {
+                    let clipped = truncate_end(measurer, line, tm.size, true, w - 24.0);
                     let line_start = scene.selectable_len();
                     scene.selectable_text(Rect::new(x + 12.0, ly, 0.0, tm.line_height), &clipped,
                         pal.fg2, measurer, tm, FontWeight::Regular, false, Some(w - 24.0));
@@ -2504,8 +2509,10 @@ fn render_job_card(
         right = stop.x - 8.0;
     }
 
-    let elapsed_w = measurer.measure_width(elapsed, 11.0, true);
-    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, 11.0, 16.0, true, FontWeight::Regular, false, None);
+    let meta_tm = TypeRole::Meta.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let elapsed_w = measurer.measure_width(elapsed, meta_tm.size, true);
+    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     right -= elapsed_w + 8.0;
     let (status_icon, status_text, status_color) = match job.status {
         JobStatus::Running => {
@@ -2520,9 +2527,9 @@ fn render_job_card(
         JobStatus::Lost => (None, "ended".to_owned(), pal.fg3),
     };
     if !status_text.is_empty() {
-        let status_w = measurer.measure_width(&status_text, 11.0, false);
+        let status_w = measurer.measure_width(&status_text, meta_tm.size, false);
         right -= status_w;
-        scene.text(right, cy - 8.0, status_text, status_color, 11.0, 16.0, false, FontWeight::Regular, false, None);
+        scene.text(right, cy - 8.0, status_text, status_color, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
         if job.status == JobStatus::Lost {
             let rect = Rect::new(right - 3.0, y + 6.0, status_w + 6.0, 24.0);
             crate::ui::inert_with_tooltip(scene, rect, &format!("proc:lost:{call_node_id}"), "proc:lost", "The harness restarted");
@@ -2534,8 +2541,8 @@ fn render_job_card(
     }
     scene.icon(IconId::Terminal, Rect::new(x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     let cmd_w = (right - x - 44.0).max(0.0);
-    let cmd = crate::perm_rules::truncate_middle(measurer, cmd, 12.0, true, cmd_w);
-    scene.text(x + 36.0, cy - 9.0, cmd, pal.fg1, 12.0, 18.0, true, FontWeight::Regular, false, Some(cmd_w));
+    let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, cmd_w);
+    scene.text(x + 36.0, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
     card.bottom()
 }
 
@@ -2605,8 +2612,8 @@ fn render_stream_card(
             scene.text(rx - ew, cy - meta_tm.line_height * 0.5, elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             rx -= ew + 8.0;
             if let Some(passed) = passed_label {
-                let pw = measurer.measure_width(passed, 12.0, false);
-                scene.text(rx - pw, cy - 7.5, passed, pal.green, 12.0, 18.0, false, FontWeight::Regular, false, None);
+                let pw = measurer.measure_width(passed, TypeRole::Meta.metrics().size, false);
+                scene.text(rx - pw, cy - 7.5, passed, pal.green, TypeRole::Meta.metrics().size, TypeRole::Meta.metrics().line_height, false, FontWeight::Regular, false, None);
                 scene.icon(IconId::Check, Rect::new(rx - pw - 16.0, cy - 5.5, 12.0, 12.0), pal.green, ICON_STROKE);
             } else if *running {
                 let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
@@ -2638,19 +2645,20 @@ fn render_stream_card(
         } => {
             let cw = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true) + 14.0 };
             let reason_w = (w - 37.0 - 13.0 - cw).max(80.0);
-            let reason_lines = measurer.wrap_lines(reason, reason_w, 14.0, false);
-            let reason_h = 18.0 * reason_lines.len().max(1) as f32;
+            let title_tm = TypeRole::Title.metrics();
+            let reason_lines = crate::pause_card::wrap_lines(measurer, reason, title_tm.size, FontWeight::Medium, reason_w, usize::MAX);
+            let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
             let card = Rect::new(x, y, w, 64.0 + reason_h);
             scene.fill_rect(card, pal.red_bg, R_CARD);
             scene.stroke_rect(card, pal.red_line, 1.0, R_CARD, false);
 
             let hy = card.y + 8.0;
-            scene.icon(IconId::Warning, Rect::new(card.x + 13.0, hy + 3.0, 16.0, 16.0), pal.red, ICON_STROKE);
+            scene.icon(IconId::Warning, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.red, ICON_STROKE);
             for (i, line) in reason_lines.iter().enumerate() {
-                scene.text(card.x + 37.0, hy + 2.0 + 18.0 * i as f32, line, pal.fg1, 14.0, 18.0, false, FontWeight::Medium, false, None);
+                scene.text(card.x + 37.0, hy + 2.0 + title_tm.line_height * i as f32, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
             }
             if !code.is_empty() {
-                scene.text(card.right() - cw, hy + 1.5, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                scene.text(card.right() - cw, hy + 6.0, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
 
             // Recovery buttons
@@ -2700,6 +2708,7 @@ fn render_stream_card(
             let box_w = w - 26.0;
             let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
             let cmd_h = layout.height;
+            let title_tm = TypeRole::Title.metrics();
             let title = format!("{who} wants to run");
             let header_avail = (w - 48.0).max(60.0);
             let tags_width = |tags: &[String]| -> f32 {
@@ -2707,7 +2716,7 @@ fn render_stream_card(
                 tags.iter().map(|t| measurer.measure_width(t, meta_tm.size, true) + 10.0).sum::<f32>()
                     + (tags.len().saturating_sub(1) as f32) * 8.0
             };
-            let title_single_w = measurer.measure_weighted(&title, ui_tm.size, false, FontWeight::Medium);
+            let title_single_w = measurer.measure_weighted(&title, title_tm.size, false, FontWeight::Medium);
             let all_tags_w = tags_width(scope_tags);
             let fits_one_line = if all_tags_w == 0.0 {
                 title_single_w <= header_avail
@@ -2720,10 +2729,10 @@ fn render_stream_card(
                 vec![title]
             } else {
                 let title_max_w = (header_avail - if kept_tags_w > 0.0 { kept_tags_w + 8.0 } else { 0.0 }).max(60.0);
-                let wrapped = measurer.wrap_lines(&title, title_max_w, ui_tm.size, false);
+                let wrapped = crate::pause_card::wrap_lines(measurer, &title, title_tm.size, FontWeight::Medium, title_max_w, usize::MAX);
                 if wrapped.is_empty() { vec![title] } else { wrapped }
             };
-            let header_h = (title_lines.len() as f32 * ui_tm.line_height + 10.0).max(30.0);
+            let header_h = (title_lines.len() as f32 * title_tm.line_height + 10.0).max(30.0);
             let btn_top_gap = if narrow { 14.0 } else { 10.0 };
             let btn_bottom_pad = if narrow { 16.0 } else { 11.0 };
             let card_h = 11.0 + header_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
@@ -2732,18 +2741,18 @@ fn render_stream_card(
             scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
 
             let hy = card.y + 11.0;
-            scene.icon(IconId::Shield, Rect::new(card.x + 13.0, hy + 3.0, 16.0, 16.0), pal.amber, ICON_STROKE);
+            scene.icon(IconId::Shield, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.amber, ICON_STROKE);
             for (i, line) in title_lines.iter().enumerate() {
-                scene.text(card.x + 37.0, hy + 2.0 + i as f32 * ui_tm.line_height, line, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+                scene.text(card.x + 37.0, hy + 2.0 + i as f32 * title_tm.line_height, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
             }
 
             // Scope tags on right (first tag is hidden when single-line header overflows)
             let mut trx = card.right() - 11.0;
             for tag in visible_tags.iter().rev() {
                 let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
-                let tr = Rect::new(trx - tw, hy + 2.0, tw, 18.0);
+                let tr = Rect::new(trx - tw, hy + 5.0, tw, 18.0);
                 scene.fill_rect(tr, pal.sel, 4.0);
-                scene.text(tr.x + 5.0, hy + 3.0, tag, pal.fg2, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                scene.text(tr.x + 5.0, hy + 6.0, tag, pal.fg2, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                 trx = tr.x - 8.0;
             }
 

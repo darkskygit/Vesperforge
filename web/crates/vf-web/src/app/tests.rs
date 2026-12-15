@@ -8778,8 +8778,13 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
         _ => None,
     }).collect();
     assert!(!title_parts.iter().any(|t| t.contains('\u{2026}')), "header title must not use ellipsis: {title_parts:?}");
-    let title_joined = title_parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(title_joined, format!("{medium_mcp} wants to run"), "header title must show full tool name: {title_parts:?}");
+    let title = format!("{medium_mcp} wants to run");
+    let mut remaining = title.as_str();
+    for part in &title_parts {
+        remaining = remaining.trim_start().strip_prefix(part)
+            .unwrap_or_else(|| panic!("header title must show full tool name: {title_parts:?}"));
+    }
+    assert!(remaining.is_empty(), "header title must show full tool name: {title_parts:?}");
     assert!(!f_hdr.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } if text == medium_mcp)), "duplicate tool tag must be hidden when header wraps");
 }
 

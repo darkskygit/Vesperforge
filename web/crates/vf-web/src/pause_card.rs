@@ -151,7 +151,7 @@ pub fn render_plan_card(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let summary_h = summary_text.map_or(0.0, |s| prose::cached_layout(measurer, s, inner_w).height);
+    let summary_h = summary_text.map_or(0.0, |s| prose::cached_layout(measurer, s, inner_w, prose::Surface::Card).height);
     let steps_h = (data.items.len() as f32) * 24.0;
     let mut body_h = 0.0_f32;
     if summary_h > 0.0 {
@@ -210,15 +210,16 @@ pub fn render_plan_card(
             icon_col,
             ICON_STROKE,
         );
+        let title_tm = TypeRole::Title.metrics();
         let max_tw = (card.w - 50.0).max(40.0);
-        let shown_title = truncate_end(measurer, title, ui_tm.size, false, max_tw);
+        let shown_title = truncate_end(measurer, title, title_tm.size, false, max_tw);
         scene.text(
             card.x + 37.0,
-            hy + (16.0 - ui_tm.line_height) * 0.5,
+            hy + (16.0 - title_tm.line_height) * 0.5,
             shown_title,
             pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
+            title_tm.size,
+            title_tm.line_height,
             false,
             FontWeight::Medium,
             false,
@@ -227,7 +228,7 @@ pub fn render_plan_card(
 
         let mut cy = card.y + 40.0;
         if let Some(summary) = summary_text {
-            cy = prose::render(scene, pal, measurer, summary, inner_x, cy, inner_w, None);
+            cy = prose::render(scene, pal, measurer, summary, inner_x, cy, inner_w, None, prose::Surface::Card);
         }
         if !data.items.is_empty() {
             if summary_text.is_some() {
@@ -353,10 +354,11 @@ pub fn render_ask_card(
     let base_row_h = if narrow { 44.0 } else { 32.0 };
     let two_line_row_h = if narrow { 56.0 } else { 50.0 };
 
+    let title_tm = TypeRole::Title.metrics();
     // Header wraps question up to 3 lines.
     let q_max_w = (w - 37.0 - 40.0).max(80.0);
-    let q_lines = wrap_lines(measurer, &data.question, ui_tm.size, FontWeight::Medium, q_max_w, 3);
-    let header_h = (22.0 + (q_lines.len().max(1) as f32) * ui_tm.line_height).max(40.0);
+    let q_lines = wrap_lines(measurer, &data.question, title_tm.size, FontWeight::Medium, q_max_w, 3);
+    let header_h = (22.0 + (q_lines.len().max(1) as f32) * title_tm.line_height).max(40.0);
 
     // Pre-measure option rows so card height is exact.
     let inner_x = x + 13.0;
@@ -403,25 +405,25 @@ pub fn render_ask_card(
     let hy = card.y + 12.0;
     scene.icon(
         IconId::Chat,
-        Rect::new(card.x + 13.0, hy + 1.0, 16.0, 16.0),
+        Rect::new(card.x + 13.0, hy + 4.0, 16.0, 16.0),
         pal.amber,
         ICON_STROKE,
     );
     for (idx, line) in q_lines.iter().enumerate() {
         scene.text(
             card.x + 37.0,
-            hy + (idx as f32) * ui_tm.line_height,
+            hy + (idx as f32) * title_tm.line_height,
             line,
             pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
+            title_tm.size,
+            title_tm.line_height,
             false,
             FontWeight::Medium,
             false,
             Some(q_max_w),
         );
     }
-    let skip_r = Rect::new(card.right() - 11.0 - 22.0, card.y + 9.0, 22.0, 22.0);
+    let skip_r = Rect::new(card.right() - 11.0 - 22.0, hy + title_tm.line_height * 0.5 - 11.0, 22.0, 22.0);
     let base_payload = format!("{}:{}", data.call_node_id, data.fingerprint);
     icon_button(scene, pal, skip_r, ButtonKind::Ghost.style().compact(), IconId::X,
         ButtonHit::new("ask:skip", &base_payload), ("Skip", Some("esc")));

@@ -7,6 +7,8 @@ use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 
+use crate::tokens::TypeRole;
+
 use crate::state::{
     ClientIntent, PermissionRisk, PluginTier, SandboxDenialItem, SandboxGrant, TrustRequest,
     abbreviate_home, format_fingerprint_16,
@@ -569,12 +571,12 @@ pub fn render_security_dialog(
     let max_dlg_h = (viewport_h - safe_top - 96.0).max(200.0);
     let inner_w = (dlg_w - 2.0 * pad).max(120.0);
 
-    let lg = type_metrics(geom.text_base, TypeStep::Lg);
+    let title_tm = TypeRole::Title.metrics();
     let base = type_metrics(geom.text_base, TypeStep::Base);
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
-    let title_h = lg.line_height + 3.0 * u;
+    let title_h = title_tm.line_height + 3.0 * u;
     let footer_error_h = match &active.payload {
         QueuedSecurityDialog::Trust(t)
             if matches!(t.apply_state, TrustApplyState::Error { .. }) =>
@@ -622,8 +624,8 @@ pub fn render_security_dialog(
         dlg_rect.y + pad,
         title_text,
         theme.color(mode, "ink"),
-        lg.size,
-        lg.line_height,
+        title_tm.size,
+        title_tm.line_height,
         false,
         FontWeight::Semibold,
         false,
@@ -1498,7 +1500,7 @@ fn render_elevation_body(
                 "v",
                 theme.color(mode, "on-accent"),
                 xs.size,
-                16.0,
+                xs.line_height,
                 true,
                 FontWeight::Semibold,
                 false,

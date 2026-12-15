@@ -422,11 +422,11 @@ pub fn render_launchpad(
                 Some(ModelResidency::Cold) => {
                     scene.stroke_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.fg3, 1.4, 3.5, false);
                     lx += 14.0;
-                    let warm_w = 14.0 + measurer.measure_width("Warm", 12.0, false);
+                    let warm_w = 14.0 + measurer.measure_width("Warm", TypeRole::Ui.metrics().size, false);
                     let warm_rect = Rect::new(rx - warm_w, cy - 11.0, warm_w, 22.0);
                     button_face(scene, pal, warm_rect, ButtonKind::Secondary.style().compact(),
                         Some(ButtonHit::new("launchpad:warm_model", &model.id)));
-                    scene.text(warm_rect.x + 7.0, cy - 9.0, "Warm", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
+                    scene.text(warm_rect.x + 7.0, cy - 9.0, "Warm", pal.fg2, TypeRole::Ui.metrics().size, TypeRole::Ui.metrics().line_height, false, FontWeight::Regular, false, None);
                     draw_name(scene, lx, warm_rect.x);
                     hit(
                         scene,
@@ -491,7 +491,8 @@ fn render_workspace_editor_field(
         field.h - 8.0,
     );
     if !editor.live_input {
-        let tw = measurer.measure_width(editor.text, 13.0, true).min(input_rect.w);
+        let mono_tm = TypeRole::Mono.metrics();
+        let tw = measurer.measure_width(editor.text, mono_tm.size, true).min(input_rect.w);
         if !editor.edited && !editor.text.is_empty() {
             scene.fill_rect(
                 Rect::new(input_rect.x, input_rect.y + 2.0, tw, input_rect.h - 4.0),
@@ -501,11 +502,11 @@ fn render_workspace_editor_field(
         }
         scene.text(
             input_rect.x,
-            field.y + (field.h - 18.0) * 0.5,
+            field.y + (field.h - mono_tm.line_height) * 0.5,
             editor.text,
             pal.fg1,
-            13.0,
-            18.0,
+            mono_tm.size,
+            mono_tm.line_height,
             true,
             FontWeight::Regular,
             false,
@@ -828,8 +829,9 @@ fn render_empty_catalog_notice(
     let mut cy = start_y;
     let right_limit = axis_x + axis_w;
 
+    let mono_tm = TypeRole::Mono.metrics();
     for (tok, is_mono, col) in &tokens {
-        let size = if *is_mono { 12.5 } else { ui_tm.size };
+        let size = if *is_mono { mono_tm.size } else { ui_tm.size };
         let w = measurer.measure_width(tok, size, *is_mono);
         if cx > axis_x && cx + w > right_limit {
             cx = axis_x;

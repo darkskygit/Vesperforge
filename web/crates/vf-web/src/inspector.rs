@@ -510,18 +510,20 @@ fn render_member_peek_body(
         let ms = diff_state.wall_ms.saturating_sub(activity.started_ms).max(0);
         let elapsed = if ms >= 10_000 { crate::stream::format_duration_ms(ms as u64) } else { String::new() };
         let right = card.right() - 14.0;
-        let ew = measurer.measure_width(&elapsed, 11.0, true);
+        let meta_tm = TypeRole::mono_meta();
+        let mono_tm = TypeRole::Mono.metrics();
+        let ew = measurer.measure_width(&elapsed, meta_tm.size, true);
         let summary_w = (pw - 72.0 - ew).max(20.0);
-        let summary = truncate_end(measurer, &activity.summary, 12.0, true, summary_w);
-        crate::team_feed::label(scene, Rect::new(px + 36.0, cy - 9.0, summary_w, 18.0), &summary, pal.fg1, 12.0, true, false);
-        crate::team_feed::label(scene, Rect::new(right - ew, cy - 9.0, ew + 1.0, 18.0), &elapsed, pal.fg3, 11.0, true, false);
+        let summary = truncate_end(measurer, &activity.summary, mono_tm.size, true, summary_w);
+        crate::team_feed::label(scene, Rect::new(px + 36.0, cy - 9.0, summary_w, 18.0), &summary, pal.fg1, mono_tm.size, true, false);
+        crate::team_feed::label(scene, Rect::new(right - ew, cy - 9.0, ew + 1.0, 18.0), &elapsed, pal.fg3, meta_tm.size, true, false);
         let phase = if diff_state.reduced_motion { 0.0 } else { (now_ms % 900) as f32 * 0.4 };
         scene.spinner(right - ew - 12.0, cy, 5.0, pal.accent, phase);
         y += card.h + 10.0;
     }
 
     if data.activity.is_none() && data.files.is_empty() {
-        crate::team_feed::label(scene, Rect::new(px, y, pw, 20.0), "No changes yet", pal.fg3, 13.0, false, false);
+        crate::team_feed::label(scene, Rect::new(px, y, pw, 20.0), "No changes yet", pal.fg3, TypeRole::Ui.metrics().size, false, false);
         y += 24.0;
     }
 
@@ -1025,7 +1027,7 @@ pub(crate) fn render_diff_file_card_measured(
                     "⋯",
                     pal.fg3,
                     meta_tm.size,
-                    16.0,
+                    meta_tm.line_height,
                     true,
                     FontWeight::Regular,
                     false,
@@ -1310,8 +1312,8 @@ pub(crate) fn render_diff_file_card_measured(
             fy + 4.0,
             &ml,
             pal.fg3,
-            12.0,
-            18.0,
+            TypeRole::Mono.metrics().size,
+            TypeRole::Mono.metrics().line_height,
             true,
             FontWeight::Regular,
             false,
@@ -1510,7 +1512,8 @@ pub fn render_apply_preflight_dialog(
     } else {
         format!("Apply to {}", dlg.target_label)
     };
-    scene.text(r.x + 20.0, y, &title, pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, Some(w - 40.0));
+    let title_tm = TypeRole::Title.metrics();
+    scene.text(r.x + 20.0, y, &title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Semibold, false, Some(w - 40.0));
     y += 30.0;
 
     for f in dlg.result.files.iter().take(8) {
@@ -1579,7 +1582,8 @@ pub fn render_archive_worktree_dialog(
     let mut y = r.y + 18.0;
     let title = if shown > 0 { "Unapplied worktree changes" }
         else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
-    scene.text(r.x + 20.0, y, title, pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, None);
+    let title_tm = TypeRole::Title.metrics();
+    scene.text(r.x + 20.0, y, title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Semibold, false, None);
     y += 30.0;
     for f in dlg.files.iter().take(6) {
         let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
@@ -1644,17 +1648,18 @@ pub fn render_irreversible_revert_dialog(
         vf_harness_proto::workspace::RevertDiffRequest::File { path, .. }
         | vf_harness_proto::workspace::RevertDiffRequest::Hunk { path, .. } => path.as_str(),
     };
-    let prefix_w = measurer.measure_weighted("Revert ?", 15.0, false, FontWeight::Semibold);
+    let title_tm = TypeRole::Title.metrics();
+    let prefix_w = measurer.measure_weighted("Revert ?", title_tm.size, false, FontWeight::Semibold);
     let path_max_w = (w - 40.0 - prefix_w).max(60.0);
-    let (dir, name) = truncate_diff_path(measurer, raw_path, 15.0, path_max_w);
+    let (dir, name) = truncate_diff_path(measurer, raw_path, title_tm.size, path_max_w);
     let title = format!("Revert {dir}{name}?");
     scene.text(
         r.x + 20.0,
         r.y + 18.0,
         &title,
         pal.fg1,
-        15.0,
-        22.0,
+        title_tm.size,
+        title_tm.line_height,
         false,
         FontWeight::Semibold,
         false,

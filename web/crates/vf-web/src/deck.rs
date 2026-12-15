@@ -464,14 +464,14 @@ pub fn render_command_deck(
         if !narrow && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
-                let kbd_w = 8.0 + measurer.measure_width(keys, 10.5, true);
-                let word_w = measurer.measure_width(word, 12.0, false);
+                let kbd_w = 8.0 + measurer.measure_width(keys, meta_tm.size, true);
+                let word_w = measurer.measure_width(word, ui_tm.size, false);
                 hx -= word_w;
-                scene.text(hx, cy - 9.0, *word, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
+                scene.text(hx, cy - 9.0, *word, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
                 hx -= 6.0 + kbd_w;
                 let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
                 scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
-                scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, 10.5, 16.0, true, FontWeight::Regular, false, None);
+                scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                 hx -= 12.0;
             }
         }
