@@ -294,7 +294,12 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
                 Some(_) => break,
                 None => { timer.as_mut().reset(cancel(124, &mut stop)); continue }
             },
-            code = &mut shutdown, if stop.is_none() => { timer.as_mut().reset(cancel(code, &mut stop)); continue }
+            code = &mut shutdown, if stop.is_none() => {
+                stop = Some(code);
+                kernel.begin_shutdown();
+                timer.as_mut().reset(Instant::now() + DRAIN);
+                continue;
+            }
         };
         let Some(mut env) = env else {
             end.error = Some(Failure(1, "closed".into(), "the event stream closed".into()));

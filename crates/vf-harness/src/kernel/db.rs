@@ -362,7 +362,9 @@ CREATE TABLE IF NOT EXISTS background_job (
     exit_code       INTEGER,
     started_ms      INTEGER NOT NULL,
     ended_ms        INTEGER,
-    tail_json       TEXT NOT NULL DEFAULT '[]'
+    tail_json       TEXT NOT NULL DEFAULT '[]',
+    pgid            INTEGER,
+    proc_start_id   TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_background_job_session
     ON background_job(session_id, started_ms);
@@ -627,6 +629,8 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                 tx.execute_batch("DROP INDEX idx_node_session_id")?;
             }
             tx.execute_batch(SCHEMA)?;
+            add_column(tx, "background_job", "pgid", "INTEGER")?;
+            add_column(tx, "background_job", "proc_start_id", "TEXT")?;
             if !has_column(tx, "node_blob", "audience")? {
                 tx.execute_batch("ALTER TABLE node_blob ADD COLUMN audience TEXT NOT NULL DEFAULT 'both'")?;
             }
@@ -779,6 +783,13 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
     result?;
     legacy?;
     foreign?;
+    Ok(())
+}
+
+fn add_column(conn: &Connection, table: &str, column: &str, ty: &str) -> rusqlite::Result<()> {
+    if !has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+    }
     Ok(())
 }
 

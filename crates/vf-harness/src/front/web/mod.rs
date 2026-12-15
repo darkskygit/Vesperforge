@@ -955,10 +955,15 @@ async fn btw(
         last: None,
         _permit: permit,
     };
-    let body = futures_util::stream::unfold(stream, |mut stream| async move {
-        let frame = stream.next().await?;
+    let shutdown = state.kernel.shutdown_token();
+    let body = futures_util::stream::unfold((stream, shutdown), |(mut stream, shutdown)| async move {
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return None,
+            frame = stream.next() => frame?,
+        };
         let event = Event::default().data(serde_json::to_string(&frame).unwrap_or_default());
-        Some((Ok::<Event, Infallible>(event), stream))
+        Some((Ok::<Event, Infallible>(event), (stream, shutdown)))
     });
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -1363,8 +1368,10 @@ async fn events(
         Some(Extension(AuthSource::Browser(lease))) => Some(lease),
         Some(Extension(AuthSource::Bearer)) | None => None,
     };
-    let body =
-        futures_util::stream::unfold((stream, lease), |(mut stream, mut lease)| async move {
+    let shutdown = state.kernel.shutdown_token();
+    let body = futures_util::stream::unfold(
+        (stream, lease, shutdown),
+        |(mut stream, mut lease, shutdown)| async move {
             let next_event = async {
                 let env = stream.next().await?;
                 let mut event =
@@ -1374,12 +1381,19 @@ async fn events(
                 }
                 Some(event)
             };
-            let event = match lease.as_mut() {
-                Some(lease) => lease.next(next_event).await?,
-                None => next_event.await?,
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                event = async {
+                    match lease.as_mut() {
+                        Some(lease) => lease.next(next_event).await,
+                        None => next_event.await,
+                    }
+                } => event?,
             };
-            Some((Ok::<Event, Infallible>(event), (stream, lease)))
-        });
+            Some((Ok::<Event, Infallible>(event), (stream, lease, shutdown)))
+        },
+    );
     Sse::new(body)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -1859,8 +1873,10 @@ async fn team_events(
         Some(Extension(AuthSource::Browser(lease))) => Some(lease),
         Some(Extension(AuthSource::Bearer)) | None => None,
     };
-    let body =
-        futures_util::stream::unfold((stream, lease), |(mut stream, mut lease)| async move {
+    let shutdown = state.kernel.shutdown_token();
+    let body = futures_util::stream::unfold(
+        (stream, lease, shutdown),
+        |(mut stream, mut lease, shutdown)| async move {
             let next_event = async {
                 let event = stream.next().await?;
                 let frame =
@@ -1871,12 +1887,19 @@ async fn team_events(
                     frame.id(event.seq().to_string())
                 })
             };
-            let event = match lease.as_mut() {
-                Some(lease) => lease.next(next_event).await?,
-                None => next_event.await?,
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                event = async {
+                    match lease.as_mut() {
+                        Some(lease) => lease.next(next_event).await,
+                        None => next_event.await,
+                    }
+                } => event?,
             };
-            Some((Ok::<Event, Infallible>(event), (stream, lease)))
-        });
+            Some((Ok::<Event, Infallible>(event), (stream, lease, shutdown)))
+        },
+    );
     Sse::new(body)
         .keep_alive(KeepAlive::default())
         .into_response()

@@ -17,7 +17,7 @@ use vf_harness::builtin::{
     self,
     guard::PermissionMode,
     llm::AdapterModel,
-    mcp::{McpConfig, McpHandle},
+    mcp::McpConfig,
 };
 use vf_harness::front::cli::{self, Target};
 use vf_harness::front::web::AccessToken;
@@ -353,7 +353,7 @@ impl Args {
     /// Starts the kernel with the built-in tools and the model endpoint.
     async fn kernel(
         self,
-    ) -> Result<(SessionKernel, McpHandle, String, Option<PathBuf>, bool), String> {
+    ) -> Result<(SessionKernel, String, Option<PathBuf>, bool), String> {
         if self.max_model_calls.is_some() || self.max_tool_calls.is_some() {
             SessionKernel::configure_process_loop_budget(self.max_model_calls, self.max_tool_calls)?;
         }
@@ -396,8 +396,7 @@ impl Args {
         );
         match kernel {
             Ok(kernel) => Ok((
-                kernel,
-                mcp,
+                kernel.with_mcp(mcp),
                 self.listen,
                 self.default_workspace,
                 self.service,
@@ -474,16 +473,16 @@ fn acp(args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let (kernel, mcp) = match args.kernel().await {
-            Ok((kernel, mcp, _, _, _)) => (kernel, mcp),
+        let kernel = match args.kernel().await {
+            Ok((kernel, ..)) => kernel,
             Err(msg) => {
                 eprintln!("vesperforge-harness acp: {msg}");
                 return ExitCode::FAILURE;
             }
         };
         let reader = tokio::io::BufReader::new(input);
-        let result = vf_harness::front::acp::serve_with_shutdown(kernel, reader, output, shutdown).await;
-        mcp.shutdown().await;
+        let result = vf_harness::front::acp::serve_with_shutdown(kernel.clone(), reader, output, shutdown).await;
+        kernel.shutdown().await;
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -515,14 +514,14 @@ fn run(mut args: Args) -> ExitCode {
     let run = cli::RunArgs { prompt, ..std::mem::take(&mut args.run) };
     let code = runtime.block_on(async move {
         let started = match cli::shutdown_signal() {
-            Ok(shutdown) => args.kernel().await.map(|(kernel, mcp, ..)| (shutdown, kernel, mcp)),
+            Ok(shutdown) => args.kernel().await.map(|(kernel, ..)| (shutdown, kernel)),
             Err(err) => Err(format!("signals: {err}")),
         };
         match started {
-            Ok((shutdown, kernel, mcp)) => {
+            Ok((shutdown, kernel)) => {
                 let (out, err) = (tokio::io::stdout(), tokio::io::stderr());
-                let code = cli::run(kernel, run, out, err, shutdown).await;
-                mcp.shutdown().await;
+                let code = cli::run(kernel.clone(), run, out, err, shutdown).await;
+                kernel.shutdown().await;
                 ExitCode::from(code)
             }
             Err(msg) => {
@@ -568,7 +567,7 @@ fn serve(args: Args) -> ExitCode {
             }
         };
         let web_dir = args.web_dir.clone();
-        let (kernel, mcp, listen, default_workspace, service) = match args.kernel().await {
+        let (kernel, listen, default_workspace, service) = match args.kernel().await {
             Ok(started) => started,
             Err(msg) => {
                 eprintln!("vesperforge-harness serve: {msg}");
@@ -606,13 +605,15 @@ fn serve(args: Args) -> ExitCode {
             };
             eprintln!("vesperforge-harness: listening on http://{addr}");
             let (draining, started) = tokio::sync::oneshot::channel();
+            let shutdown_kernel = kernel.clone();
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 shutdown.await;
+                shutdown_kernel.begin_shutdown();
                 let _ = draining.send(());
             });
             let drain_deadline = async {
                 let _ = started.await;
-                // Event streams can outlive the HTTP drain until the client disconnects.
+                // Bound the HTTP drain for clients that leave a request incomplete.
                 tokio::time::sleep(Duration::from_secs(5)).await;
             };
             let result = tokio::select! {
@@ -627,8 +628,7 @@ fn serve(args: Args) -> ExitCode {
                 }
             }
         }.await;
-        cli::persist_search_index(kernel, "serve").await;
-        mcp.shutdown().await;
+        kernel.shutdown().await;
         result
     });
     runtime.shutdown_background();

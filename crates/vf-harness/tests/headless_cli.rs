@@ -409,9 +409,13 @@ async fn max_turns_exits_4_and_timeout_exits_124_on_the_paused_clock() {
     let kernel = kernel(dir.path(), PermissionMode::SandboxAuto, script.clone());
     let mut limited = args(&ws, "steps");
     limited.max_turns = std::num::NonZeroUsize::new(1);
-    let (code, _, err) = run(&kernel, limited).await;
+    limited.json = true;
+    let (code, out, err) = run(&kernel, limited).await;
     assert_eq!(code, 4, "{err}");
-    assert!(err.contains("driver_budget"), "{err}");
+    let last = lines(&out).pop().unwrap();
+    assert_eq!((&last["status"], &last["exit_code"]), (&json!("max_turns"), &json!(4)));
+    assert_eq!(last["error"]["code"], "driver_budget");
+    assert_eq!(query(dir.path(), "SELECT status FROM run"), "failed");
     assert_eq!(script.calls.load(Ordering::SeqCst), 1);
 
     let mut slow = args(&ws, "hang");
@@ -425,7 +429,7 @@ async fn max_turns_exits_4_and_timeout_exits_124_on_the_paused_clock() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sigterm_aborts_the_run_with_143_and_keeps_private_models_private() {
+async fn sigterm_interrupts_the_run_with_143_and_keeps_private_models_private() {
     let (reached, barrier) = oneshot::channel();
     let (base, server) = endpoint(Arc::new(Mutex::new(Some(reached)))).await;
     let dir = tempfile::tempdir().unwrap();
@@ -444,6 +448,6 @@ async fn sigterm_aborts_the_run_with_143_and_keeps_private_models_private() {
     let last = events.last().unwrap();
     assert_eq!((&last["status"], &last["exit_code"]), (&json!("aborted"), &json!(143)));
     assert!(!stdout.contains("private-fixture") && !stderr.contains("private-fixture"));
-    assert_eq!(query(dir.path(), "SELECT status FROM run"), "aborted");
+    assert_eq!(query(dir.path(), "SELECT status FROM run"), "interrupted");
     server.abort();
 }

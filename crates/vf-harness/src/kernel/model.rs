@@ -355,6 +355,18 @@ pub struct Usage {
     pub decode_tok_s: Option<f32>,
 }
 
+/// Why the provider ended a model turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    ContentFilter,
+    #[default]
+    Unknown,
+}
+
 /// Final output of one model call.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelTurn {
@@ -368,6 +380,7 @@ pub struct ModelTurn {
     pub text: String,
     pub tool_calls: Vec<ToolCallReq>,
     pub usage: Usage,
+    pub finish_reason: FinishReason,
 }
 
 /// Structured model failure. `kind` is stable: `auth`, `rate_limit`, `network`, `model`, `config`.

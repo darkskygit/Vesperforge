@@ -11,7 +11,7 @@ use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 
 use super::*;
-use crate::builtin::tools::{CREDENTIAL_ENV, ProcessGroup};
+use crate::builtin::tools::{CREDENTIAL_ENV, PROCESS_GROUP_GRACE, ProcessGroup};
 
 #[derive(Deserialize)]
 pub(super) struct Config {
@@ -152,7 +152,7 @@ impl Pipe {
             let diagnostics = tokio::spawn(async move {
                 tail.send_replace(stderr_tail(stderr, &config).await);
             });
-            let exited = {
+            let (mut exited, requested_close) = {
                 let write = async move {
                     while let Some(message) = outgoing.recv().await {
                         let mut bytes = serde_json::to_vec(&message)?;
@@ -163,14 +163,20 @@ impl Pipe {
                 };
                 tokio::select! {
                     biased;
-                    _ = closing.changed() => false,
-                    _ = owner.changed() => false,
-                    _ = read(stdout, &replies, &waiters) => false,
-                    _ = write => false,
-                    result = child.wait() => result.is_ok(),
+                    _ = closing.changed() => (false, true),
+                    _ = owner.changed() => (false, true),
+                    _ = read(stdout, &replies, &waiters) => (false, false),
+                    _ = write => (false, false),
+                    result = child.wait() => (result.is_ok(), false),
                 }
             };
             waiters.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            if requested_close {
+                // Closing stdin lets the server reap its children before we signal the group.
+                exited = tokio::time::timeout(PROCESS_GROUP_GRACE, child.wait())
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+            }
             if exited {
                 // The child's group ID is no longer owned once wait reaps it.
                 group.0.take();

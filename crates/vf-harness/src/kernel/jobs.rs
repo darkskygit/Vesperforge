@@ -15,7 +15,8 @@ use vf_harness_proto::tree::{NodeKind, SessionAddr};
 
 use crate::builtin::job_tools::{JobStartArgs, JobStopArgs, JobWaitArgs};
 use crate::builtin::tools::{
-    CREDENTIAL_ENV, CoalescingSink, OutputSink, kill_process_group, stream_pipe,
+    CREDENTIAL_ENV, CoalescingSink, OutputSink, PROCESS_GROUP_GRACE, kill_process_group,
+    stream_pipe, terminate_process_group,
 };
 use crate::ext::{ToolCtx, ToolOutput};
 use crate::sandbox::{SandboxBackend, default_backend, effective_run_policy, prepare_command};
@@ -151,6 +152,66 @@ fn trim_tail(mut lines: Vec<String>, max_lines: usize, max_bytes: usize) -> Vec<
     lines
 }
 
+/// Returns the identity only for our UID's leader of this process group.
+#[cfg(target_os = "linux")]
+fn process_start_id(pgid: u32) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    if pgid <= 1 {
+        return None;
+    }
+    let mut file = std::fs::File::open(format!("/proc/{pgid}/stat")).ok()?;
+    // SAFETY: geteuid reads this process's effective UID.
+    if file.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let mut stat = String::new();
+    file.read_to_string(&mut stat).ok()?;
+    // The command name can contain spaces and closing parentheses. Field 3 follows its last one.
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    fields.next()?;
+    fields.next()?;
+    if fields.next()?.parse::<u32>().ok()? != pgid {
+        return None;
+    }
+    let ticks = fields.nth(16)?.parse::<u64>().ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{}:{ticks}", boot.trim()))
+}
+
+#[cfg(target_os = "macos")]
+fn process_start_id(pgid: u32) -> Option<String> {
+    let pid = i32::try_from(pgid).ok().filter(|&id| id > 1)?;
+    // SAFETY: proc_pidinfo fills this buffer on success. Read it only after an exact size match.
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let len = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size)
+    };
+    if len != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    // SAFETY: geteuid reads this process's effective UID.
+    if info.pbi_pid != pgid || info.pbi_pgid != pgid || info.pbi_uid != unsafe { libc::geteuid() }
+    {
+        return None;
+    }
+    Some(format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_start_id(_pgid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn signal_orphan(pgid: u32, start_id: &str, signal: libc::c_int) -> bool {
+    process_start_id(pgid).as_deref() == Some(start_id)
+        && crate::builtin::tools::signal_process_group(pgid, signal)
+}
+
 struct JobMutableState {
     status: JobStatus,
     ended_ms: Option<i64>,
@@ -173,6 +234,7 @@ pub(super) struct JobEntry {
     state: Mutex<JobMutableState>,
     changed: watch::Sender<u64>,
     reaped_notify: Arc<Notify>,
+    graceful_stop: tokio_util::sync::CancellationToken,
 }
 
 impl JobEntry {
@@ -196,6 +258,15 @@ impl JobEntry {
         drop(state);
         let next = self.changed.borrow().wrapping_add(1);
         let _ = self.changed.send(next);
+    }
+
+    fn request_graceful_stop(&self) {
+        let mut state = lock(&self.state);
+        if !state.reaped {
+            state.stop_requested = true;
+            state.observed_exit = true;
+            self.graceful_stop.cancel();
+        }
     }
 
     fn request_stop(&self) {
@@ -318,7 +389,7 @@ impl SessionKernel {
         let (count, envs) = self.write(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT j.job_id, j.session_id, s.uid, j.branch_id, j.call_node_id, j.owner,
-                        j.command, j.started_ms, j.tail_json
+                        j.command, j.started_ms, j.tail_json, j.pgid, j.proc_start_id
                  FROM background_job j
                  JOIN session s ON s.id = j.session_id
                  WHERE j.status = 'running'",
@@ -335,6 +406,8 @@ impl SessionKernel {
                         row.get::<_, String>(6)?,
                         row.get::<_, i64>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, Option<i64>>(9)?.and_then(|id| u32::try_from(id).ok()),
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -342,6 +415,8 @@ impl SessionKernel {
 
             let mut envs = Vec::new();
             let mut swept = 0usize;
+            #[cfg(unix)]
+            let mut signalled = Vec::new();
             for (
                 job_id,
                 session_id,
@@ -352,6 +427,8 @@ impl SessionKernel {
                 command,
                 started_ms,
                 tail_json,
+                pgid,
+                start_id,
             ) in rows
             {
                 let alive = if job_owner.is_empty() {
@@ -365,12 +442,23 @@ impl SessionKernel {
                             false
                         }
                         Ok(None) => true,
-                        Err(_) => false,
+                        Err(err) => {
+                            eprintln!("vf-harness: could not claim background job owner: {err}");
+                            true
+                        }
                     }
                 };
                 if alive {
                     continue;
                 }
+                #[cfg(unix)]
+                if let (Some(pgid), Some(start_id)) = (pgid, start_id)
+                    && signal_orphan(pgid, &start_id, libc::SIGTERM)
+                {
+                    signalled.push((pgid, start_id));
+                }
+                #[cfg(not(unix))]
+                let _ = (pgid, start_id);
                 tx.execute(
                     "UPDATE background_job
                      SET status = 'lost', ended_ms = COALESCE(ended_ms, ?2)
@@ -405,6 +493,13 @@ impl SessionKernel {
                     },
                 )?);
                 swept += 1;
+            }
+            #[cfg(unix)]
+            if !signalled.is_empty() {
+                std::thread::sleep(PROCESS_GROUP_GRACE);
+                for (pgid, start_id) in signalled {
+                    signal_orphan(pgid, &start_id, libc::SIGKILL);
+                }
             }
             Ok((swept, envs))
         })?;
@@ -589,70 +684,65 @@ impl SessionKernel {
             Ok(cmd) => cmd,
             Err(err) => return Ok(ToolOutput::error(format!("prepare background job: {err}"))),
         };
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => return Ok(ToolOutput::error(format!("spawn background job: {err}"))),
-        };
-        drop(cmd);
-
-        let pgid = child.id();
-        let job_id = {
-            let raw = uuid::Uuid::new_v4().simple().to_string();
-            format!("job_{}", raw.get(..12).unwrap_or(&raw))
-        };
-        let started_ms = db::now_ms();
-        let (changed, _) = watch::channel(0u64);
-        let entry = Arc::new(JobEntry {
-            job_id: job_id.clone(),
-            session_id: start.session_id,
-            run_id: start.run_id,
-            session_uid: addr.session.clone(),
-            branch_id: addr.branch.clone(),
-            call_node_id: call_node,
-            command: parsed.command.clone(),
-            started_ms,
-            pgid,
-            state: Mutex::new(JobMutableState {
-                status: JobStatus::Running,
-                ended_ms: None,
-                tail: TailBuffer::default(),
-                stop_requested: false,
-                observed_exit: false,
-                reaped: false,
-            }),
-            changed,
-            reaped_notify: Arc::new(Notify::new()),
-        });
-
-        // Re-check per-session limit under the entries lock to prevent concurrent TOCTOU races.
-        let admitted = {
-            let mut map = lock(&self.inner.jobs.entries);
-            let live_for_session = map
-                .values()
-                .filter(|e| e.session_id == start.session_id)
-                .count();
-            if live_for_session >= MAX_JOBS_PER_SESSION {
-                false
-            } else {
-                map.insert(job_id.clone(), entry.clone());
-                true
+        let (mut child, pgid, start_id, entry, job_id) = {
+            let mut entries = lock(&self.inner.jobs.entries);
+            if self.inner.shutdown_token.is_cancelled() {
+                return Ok(ToolOutput::error("the session kernel is shutting down"));
             }
+            if entries.values().filter(|entry| entry.session_id == start.session_id).count()
+                >= MAX_JOBS_PER_SESSION
+            {
+                return Ok(ToolOutput::error(format!(
+                    "job_limit_reached: at most {MAX_JOBS_PER_SESSION} background jobs may run per session"
+                )));
+            }
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => return Ok(ToolOutput::error(format!("spawn background job: {err}"))),
+            };
+            drop(cmd);
+
+            let pgid = child.id();
+            let start_id = pgid.and_then(process_start_id);
+            let job_id = {
+                let raw = uuid::Uuid::new_v4().simple().to_string();
+                format!("job_{}", raw.get(..12).unwrap_or(&raw))
+            };
+            let started_ms = db::now_ms();
+            let (changed, _) = watch::channel(0u64);
+            let entry = Arc::new(JobEntry {
+                job_id: job_id.clone(),
+                session_id: start.session_id,
+                run_id: start.run_id,
+                session_uid: addr.session.clone(),
+                branch_id: addr.branch.clone(),
+                call_node_id: call_node,
+                command: parsed.command.clone(),
+                started_ms,
+                pgid,
+                state: Mutex::new(JobMutableState {
+                    status: JobStatus::Running,
+                    ended_ms: None,
+                    tail: TailBuffer::default(),
+                    stop_requested: false,
+                    observed_exit: false,
+                    reaped: false,
+                }),
+                changed,
+                reaped_notify: Arc::new(Notify::new()),
+                graceful_stop: tokio_util::sync::CancellationToken::new(),
+            });
+            entries.insert(job_id.clone(), entry.clone());
+            (child, pgid, start_id, entry, job_id)
         };
-        if !admitted {
-            entry.request_stop();
-            let _ = child.wait().await;
-            return Ok(ToolOutput::error(format!(
-                "job_limit_reached: at most {MAX_JOBS_PER_SESSION} background jobs may run per session"
-            )));
-        }
 
         let initial_view = entry.view();
         let owner = self.owner().to_owned();
         let persisted = self.write(|tx| {
             tx.execute(
                 "INSERT INTO background_job
-                 (job_id, session_id, branch_id, call_node_id, owner, command, status, exit_code, started_ms, ended_ms, tail_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', NULL, ?7, NULL, '[]')",
+                 (job_id, session_id, branch_id, call_node_id, owner, command, status, exit_code, started_ms, ended_ms, tail_json, pgid, proc_start_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', NULL, ?7, NULL, '[]', ?8, ?9)",
                 params![
                     job_id,
                     start.session_id,
@@ -660,7 +750,9 @@ impl SessionKernel {
                     call_node,
                     owner,
                     parsed.command,
-                    started_ms
+                    entry.started_ms,
+                    pgid,
+                    start_id,
                 ],
             )?;
             let env = tree::log(
@@ -680,9 +772,11 @@ impl SessionKernel {
         match persisted {
             Ok(envs) => self.emit(envs),
             Err(err) => {
-                lock(&self.inner.jobs.entries).remove(&job_id);
                 entry.request_stop();
                 let _ = child.wait().await;
+                lock(&entry.state).reaped = true;
+                lock(&self.inner.jobs.entries).remove(&job_id);
+                entry.reaped_notify.notify_waiters();
                 return Err(err);
             }
         }
@@ -741,7 +835,17 @@ impl SessionKernel {
                 let _ = stream_pipe(stderr, 0, Some(&err_sink)).await;
             });
 
-            let status = child.wait().await;
+            let (status, escalated) = tokio::select! {
+                biased;
+                _ = task_entry.graceful_stop.cancelled() => {
+                    if let Some(pgid) = task_entry.pgid {
+                        terminate_process_group(pgid, PROCESS_GROUP_GRACE).await;
+                    }
+                    let _ = child.start_kill();
+                    (child.wait().await, true)
+                }
+                status = child.wait() => (status, false),
+            };
             // Give pipe readers a short grace window to drain buffered bytes, then abort if a
             // detached grandchild still holds stdout or stderr open.
             let drain_pipes = async {
@@ -757,7 +861,8 @@ impl SessionKernel {
             }
             // Unconditionally reap any same-process-group orphans left behind after the leader
             // shell exits (whether or not they still hold stdio pipes open).
-            if let Some(pgid) = task_entry.pgid {
+            if !escalated && let Some(pgid) = task_entry.pgid
+            {
                 kill_process_group(pgid);
             }
             coalesced.flush();
@@ -1030,6 +1135,22 @@ impl SessionKernel {
         }
     }
 
+    pub(super) async fn shutdown_jobs(&self) {
+        let entries: Vec<_> = lock(&self.inner.jobs.entries).values().cloned().collect();
+        for entry in &entries {
+            entry.request_graceful_stop();
+        }
+        for entry in entries {
+            let notified = entry.reaped_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = lock(&self.inner.jobs.entries).contains_key(&entry.job_id);
+            if pending {
+                notified.await;
+            }
+        }
+    }
+
     /// Stops one background job of session `uid` (idempotent).
     pub async fn stop_job(&self, uid: &str, job_id: &str) -> Result<JobView, KernelError> {
         let session = self.with_db(|conn| tree::session(conn, uid))?;
@@ -1052,7 +1173,11 @@ impl SessionKernel {
             };
             self.remove_pending_wake(&addr, &entry.job_id);
             let notified = entry.reaped_notify.notified();
-            entry.request_stop();
+            if self.inner.shutdown_token.is_cancelled() {
+                entry.request_graceful_stop();
+            } else {
+                entry.request_stop();
+            }
             if !lock(&entry.state).reaped {
                 let _ = tokio::time::timeout(STOP_REAP_GRACE, notified).await;
             }
@@ -1408,6 +1533,7 @@ mod tests {
             }),
             changed: watch::channel(0).0,
             reaped_notify: Arc::new(Notify::new()),
+            graceful_stop: tokio_util::sync::CancellationToken::new(),
         });
         lock(&kernel.inner.jobs.entries).insert(entry.job_id.clone(), entry.clone());
 
@@ -1552,9 +1678,7 @@ struct BackendTask {
     call: i64,
     run: i64,
     epoch: i64,
-    session: i64,
     addr: SessionAddr,
-    plugin: String,
     tool: String,
     endpoint: String,
     request: Value,
@@ -1606,6 +1730,7 @@ impl SessionKernel {
         &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
         spec: BackendTaskSpec, cancel: watch::Receiver<bool>,
     ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+        let _tracked = self.inner.backend_work.token();
         let Some(backend) = self.inner.model.image_backend() else {
             return Ok((ToolOutput::error("local image service is unavailable"), Vec::new()));
         };
@@ -1617,11 +1742,12 @@ impl SessionKernel {
             plugin, start.workspace, idempotency_key
         ])));
         let task = BackendTask {
-            call, run: start.run_id, epoch: start.epoch, session: start.session_id, addr: addr.clone(),
-            plugin: plugin.into(), tool: tool.into(), endpoint: backend.endpoint().to_owned(), request,
+            call, run: start.run_id, epoch: start.epoch, addr: addr.clone(),
+            tool: tool.into(), endpoint: backend.endpoint().to_owned(), request,
             job_id: None, started: db::now_ms(),
         };
         self.write(|tx| {
+            self.admit_run()?;
             tx.execute(
                 "INSERT INTO backend_task(call_node_id,run_id,owner,plugin_id,endpoint,request_json,cancel,started_ms)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1635,6 +1761,16 @@ impl SessionKernel {
     async fn drive_backend_task(
         &self, backend: &dyn ImageBackend, mut task: BackendTask, mut cancel: watch::Receiver<bool>,
     ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+        let shutdown = &self.inner.shutdown_token;
+        let drain = async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        tokio::pin!(drain);
+        let drain_error = || KernelError::Rejected {
+            code: "shutting_down",
+            message: "the image task cancellation will resume on startup",
+        };
         let poll = Duration::from_millis(250);
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1655,7 +1791,7 @@ impl SessionKernel {
                 "SELECT cancel FROM backend_task WHERE call_node_id=?1", [task.call], |row| row.get::<_, bool>(0),
             ).optional()?))?;
             let Some(mut stopping) = stopping else { break Err("image task was removed".into()); };
-            if !stopping && *cancel.borrow() {
+            if !stopping && (*cancel.borrow() || shutdown.is_cancelled()) {
                 self.write(|tx| {
                     tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [task.call])?;
                     Ok(())
@@ -1664,10 +1800,16 @@ impl SessionKernel {
             }
             if stopping && !harvest_after_cancel {
                 let Some(id) = task.job_id.as_deref() else { break Err(IMAGE_CANCELLED.into()); };
-                if !matches!(backend.job(ImageAction::Cancel(id)).await, Ok(job) if job.id == id && job.status == "completed") {
-                    break Err(IMAGE_CANCELLED.into());
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = &mut drain => return Err(drain_error()),
+                    result = backend.job(ImageAction::Cancel(id)) => result,
+                };
+                match cancelled {
+                    Ok(job) if job.id == id && job.status == "completed" => harvest_after_cancel = true,
+                    Err(BackendError::Retry) if shutdown.is_cancelled() => return Err(drain_error()),
+                    _ => break Err(IMAGE_CANCELLED.into()),
                 }
-                harvest_after_cancel = true;
             }
             let action = match task.job_id.as_deref() {
                 Some(id) => ImageAction::Check(id),
@@ -1675,6 +1817,8 @@ impl SessionKernel {
             };
             let job = tokio::select! {
                 biased;
+                _ = &mut drain => return Err(drain_error()),
+                _ = shutdown.cancelled(), if !stopping => continue,
                 () = wait_cancelled(&mut cancel), if !stopping => continue,
                 result = backend.job(action) => result,
             };
@@ -1700,7 +1844,13 @@ impl SessionKernel {
                             if job.result.as_ref().is_some_and(|value| value.to_string().len() > 16 * 1024) {
                                 break Err("image result metadata exceeds 16 KiB".into());
                             }
-                            match backend.asset(asset).await {
+                            let asset_result = tokio::select! {
+                                biased;
+                                _ = &mut drain => return Err(drain_error()),
+                                _ = shutdown.cancelled(), if !stopping => continue,
+                                image = backend.asset(asset) => image,
+                            };
+                            match asset_result {
                                 Ok(image) => {
                                     let hash = self.blobs().put(&image.bytes, &image.mime)?;
                                     let receipt = image_receipt(job.result.as_ref().unwrap_or(&Value::Null), asset, &hash);
@@ -1741,6 +1891,9 @@ impl SessionKernel {
                 }
             }
             tokio::select! {
+                biased;
+                _ = &mut drain => return Err(drain_error()),
+                _ = shutdown.cancelled(), if !stopping => {}
                 () = wait_cancelled(&mut cancel), if !stopping => {}
                 _ = interval.tick() => {}
             }
@@ -1764,20 +1917,20 @@ impl SessionKernel {
         let Some(backend) = self.inner.model.image_backend() else { return Ok(()); };
         let tasks = self.with_db(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT b.call_node_id,b.run_id,r.epoch,r.session_id,s.uid,r.branch_id,b.plugin_id,
+                "SELECT b.call_node_id,b.run_id,r.epoch,s.uid,r.branch_id,
                  json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms,b.owner
                  FROM backend_task b JOIN run r ON r.id=b.run_id JOIN session s ON s.id=r.session_id
                  JOIN node n ON n.id=b.call_node_id WHERE b.endpoint=?1",
             )?;
             Ok(stmt.query_map([backend.endpoint()], |r| {
                 Ok((BackendTask {
-                    call: r.get(0)?, run: r.get(1)?, epoch: r.get(2)?, session: r.get(3)?,
-                    addr: SessionAddr { session: r.get(4)?, branch: r.get(5)? },
-                    plugin: r.get(6)?, tool: r.get(7)?, endpoint: r.get(8)?,
-                    request: serde_json::from_str(&r.get::<_, String>(9)?).map_err(|err|
-                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err)))?,
-                    job_id: r.get(10)?, started: r.get(11)?,
-                }, r.get::<_, String>(12)?))
+                    call: r.get(0)?, run: r.get(1)?, epoch: r.get(2)?,
+                    addr: SessionAddr { session: r.get(3)?, branch: r.get(4)? },
+                    tool: r.get(5)?, endpoint: r.get(6)?,
+                    request: serde_json::from_str(&r.get::<_, String>(7)?).map_err(|err|
+                        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err)))?,
+                    job_id: r.get(8)?, started: r.get(9)?,
+                }, r.get::<_, String>(10)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for (task, owner) in tasks {
@@ -1787,49 +1940,68 @@ impl SessionKernel {
                 params![task.call, owner, self.owner()],
             )? != 0))? { continue; }
             let kernel = self.clone();
-            runtime.spawn(async move {
+            self.inner.backend_work.spawn_on(async move {
                 if let Err(error) = kernel.finish_recovered_task(task).await {
                     eprintln!("image task recovery failed: {error}");
                 }
-            });
+            }, &runtime);
         }
         Ok(())
     }
 
     async fn finish_recovered_task(&self, task: BackendTask) -> Result<(), KernelError> {
         let backend = self.inner.model.image_backend().ok_or_else(|| KernelError::HostActionFailed("image service unavailable".into()))?;
-        let (call, run, session, addr, plugin, tool) = (task.call, task.run, task.session, task.addr.clone(), task.plugin.clone(), task.tool.clone());
+        let (call, addr) = (task.call, task.addr.clone());
         let (_, cancel) = watch::channel(false);
         let (out, attachments) = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
-        let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
         let envs = self.write(|tx| {
-            if tx.execute("DELETE FROM backend_task WHERE call_node_id=?1 AND owner=?2", params![call, self.owner()])? == 0 {
-                return Ok(Vec::new());
-            }
-            let branch = tree::branch(tx, session, &addr)?;
-            if super::active_run(tx, session, &addr.branch)?.is_some()
-                || !tree::dangling_calls(tx, &tree::path(tx, &addr.session, branch.head)?)?
-                    .iter().any(|(id, _, _)| *id == call)
-            {
-                return Ok(Vec::new());
-            }
-            let original = tree::node(tx, &addr.session, call)?;
-            let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str()});
-            let result = tree::insert_node(tx, session, tree::NewNode {
-                parent: branch.head, gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),
-                call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),
-            })?;
-            super::blob::bind_tools(tx, result, &attachments)?;
-            super::plugin_receipts::index(tx, call, &plugin, &tool, session, &addr.branch, status.as_str(), result)?;
-            tx.execute("UPDATE exec SET state=?2 WHERE call_node_id=?1", params![call, status.as_str()])?;
-            let mut envs = vec![tree::log(tx, session, None, &addr, Some(run), tree::node_event(&addr, tree::node(tx, &addr.session, result)?))?];
-            if tree::cas_head(tx, session, &addr.branch, branch.head, result)? {
-                let branch = tree::branch(tx, session, &addr)?;
-                envs.push(tree::log(tx, session, None, &addr, Some(run), super::branch_moved(&addr, Some(result), branch.rev))?);
-            }
-            Ok(envs)
+            self.settle_detached_backend_task_in_tx(tx, &addr, call, &out, &attachments)
         })?;
         self.emit(envs);
         Ok(())
+    }
+
+    /// Settles an owned task after its run ended, if the branch still awaits its result.
+    pub(super) fn settle_detached_backend_task_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        addr: &SessionAddr,
+        call: i64,
+        out: &ToolOutput,
+        attachments: &[ToolAttachment],
+    ) -> Result<Vec<Envelope>, KernelError> {
+        let Some((run, plugin)) = tx.query_row(
+            "DELETE FROM backend_task WHERE call_node_id = ?1 AND owner = ?2
+             RETURNING run_id, plugin_id",
+            params![call, self.owner()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional()? else {
+            return Ok(Vec::new());
+        };
+        let session = tree::session(tx, &addr.session)?.id;
+        let branch = tree::branch(tx, session, addr)?;
+        if super::active_run(tx, session, &addr.branch)?.is_some()
+            || !tree::dangling_calls(tx, &tree::path(tx, &addr.session, branch.head)?)?
+                .iter().any(|(id, _, _)| *id == call)
+        {
+            return Ok(Vec::new());
+        }
+        let original = tree::node(tx, &addr.session, call)?;
+        let tool = super::model::meta_str(&original, "tool");
+        let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
+        let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str()});
+        let result = tree::insert_node(tx, session, tree::NewNode {
+            parent: branch.head, gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),
+            call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),
+        })?;
+        super::blob::bind_tools(tx, result, attachments)?;
+        super::plugin_receipts::index(tx, call, &plugin, &tool, session, &addr.branch, status.as_str(), result)?;
+        tx.execute("UPDATE exec SET state=?2 WHERE call_node_id=?1", params![call, status.as_str()])?;
+        let mut envs = vec![tree::log(tx, session, None, addr, Some(run), tree::node_event(addr, tree::node(tx, &addr.session, result)?))?];
+        if tree::cas_head(tx, session, &addr.branch, branch.head, result)? {
+            let branch = tree::branch(tx, session, addr)?;
+            envs.push(tree::log(tx, session, None, addr, Some(run), super::branch_moved(addr, Some(result), branch.rev))?);
+        }
+        Ok(envs)
     }
 }

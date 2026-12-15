@@ -229,14 +229,14 @@ tokio::task_local! {
     pub(crate) static OUTPUT_SINK: OutputSink;
 }
 
-pub(super) const PROCESS_GROUP_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const PROCESS_GROUP_GRACE: Duration = Duration::from_millis(250);
 
 #[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: libc::c_int) -> bool {
+pub(crate) fn signal_process_group(pgid: u32, signal: libc::c_int) -> bool {
     let Some(pgid) = i32::try_from(pgid).ok().filter(|&id| id > 1) else {
         return false;
     };
-    // SAFETY: The group ID comes from a child started with process_group(0).
+    // SAFETY: killpg takes a positive group ID. Callers verify ownership before signalling.
     (unsafe { libc::killpg(pgid, signal) }) == 0
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn kill_process_group(pgid: u32) {
 
 /// Gives the group time to stop after SIGTERM. The caller keeps the leader unreaped
 /// throughout the grace period, so the OS cannot recycle the group ID.
-pub(super) async fn terminate_process_group(pgid: u32, grace: Duration) {
+pub(crate) async fn terminate_process_group(pgid: u32, grace: Duration) {
     #[cfg(unix)]
     terminate_with_grace(grace, |signal| signal_process_group(pgid, signal)).await;
     #[cfg(not(unix))]

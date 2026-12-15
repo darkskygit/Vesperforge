@@ -27,7 +27,7 @@ use crate::kernel::Secret;
 use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
     CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
-    ModelIdentity, ModelMetadata, ModelOption, ModelRequest, ModelSelection, ModelTurn,
+    FinishReason, ModelIdentity, ModelMetadata, ModelOption, ModelRequest, ModelSelection, ModelTurn,
     ModelWindows, Progress, ResidencyOutcome, TitleGenerator, TitleInput, ToolCallReq, Usage,
     is_public_model_id, title_messages,
 };
@@ -1014,10 +1014,19 @@ impl Collector {
                         thought,
                     });
                 }
-                StreamEvent::Usage { usage }
-                | StreamEvent::Done {
-                    usage: Some(usage), ..
-                } => merge_usage(&mut self.usage, &usage),
+                StreamEvent::Usage { usage } => merge_usage(&mut self.usage, &usage),
+                StreamEvent::Done { finish_reason, usage } => {
+                    self.turn.finish_reason = match finish_reason.as_deref() {
+                        Some("stop" | "end_turn") => FinishReason::Stop,
+                        Some("tool_calls" | "tool_use" | "function_call") => FinishReason::ToolCalls,
+                        Some("length" | "max_tokens") => FinishReason::Length,
+                        Some("content_filter" | "refusal") => FinishReason::ContentFilter,
+                        _ => FinishReason::Unknown,
+                    };
+                    if let Some(usage) = usage {
+                        merge_usage(&mut self.usage, &usage);
+                    }
+                }
                 StreamEvent::Error { code, message } => {
                     let kind = match code.as_deref() {
                         Some("rate_limit" | "rate_limit_exceeded" | "too_many_requests") => {
@@ -1041,9 +1050,7 @@ impl Collector {
                 StreamEvent::ToolCallDelta { .. } => {
                     self.first_output_at.get_or_insert_with(Instant::now);
                 }
-                StreamEvent::Done { usage: None, .. }
-                | StreamEvent::ToolResult { .. }
-                | StreamEvent::Citation { .. } => {}
+                StreamEvent::ToolResult { .. } | StreamEvent::Citation { .. } => {}
             }
         }
         Ok(())
@@ -1227,6 +1234,11 @@ impl Model for AdapterModel {
                 let mut seen = HashSet::new();
                 let mut options = Vec::new();
                 for entry in data {
+                    if entry["capabilities"]["chat"].as_bool() == Some(false)
+                        || matches!(entry["kind"].as_str(), Some("image" | "upscale"))
+                    {
+                        continue;
+                    }
                     let Some(id) = entry["id"].as_str() else {
                         continue;
                     };

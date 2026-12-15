@@ -21,6 +21,9 @@ use vf_harness_proto::ext::{
 };
 use vf_harness_proto::tree::ExecClass;
 
+#[cfg(unix)]
+use crate::builtin::tools::signal_process_group;
+use crate::builtin::tools::{PROCESS_GROUP_GRACE, kill_process_group, terminate_process_group};
 use crate::sandbox::{
     PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend, SandboxKind, SandboxPolicy, prepare_command,
 };
@@ -355,9 +358,17 @@ impl Process {
         {
             command.env("TMPDIR", root);
         }
-        let mut child = self.gate.spawn(&mut command, kind).await?;
+        let processes = &self.gate.processes;
+        let tracked = processes.track()?;
+        let child = tokio::select! {
+            biased;
+            _ = processes.closed.cancelled() => return Err(RpcFailure::Inactive),
+            child = self.gate.spawn(&mut command, kind) => child?,
+        };
         drop(command);
-        let mut group = ProcessGroup(child.id());
+        let mut group = ProcessGroup::new(child);
+        group.tracked = Some(tracked);
+        let child = group.child();
         let mut stdin = child
             .stdin
             .take()
@@ -368,7 +379,7 @@ impl Process {
             .ok_or_else(|| "plugin stdout is unavailable".to_owned())?
             .take((MAX_FRAME + 1) as u64);
 
-        let (response, status, broken_pipe) = tokio::time::timeout(self.timeout, async {
+        let exchange = tokio::time::timeout(self.timeout, async {
             let read = async {
                 let mut frame = Vec::new();
                 stdout.read_to_end(&mut frame).await?;
@@ -391,13 +402,16 @@ impl Process {
                 return Err(io::Error::other("plugin response exceeds its frame limit"));
             }
             let status = child.wait().await?;
-            group.0 = None;
             Ok((frame, status, broken_pipe))
-        })
-        .await
-        .map_err(|_| "plugin request timed out".to_owned())?
-        .map_err(|err| err.to_string())?;
-        drop(group);
+        });
+        let (response, status, broken_pipe) = tokio::select! {
+            biased;
+            _ = processes.closed.cancelled() => return Err(RpcFailure::Inactive),
+            result = exchange => result
+                .map_err(|_| "plugin request timed out".to_owned())?
+                .map_err(|err| err.to_string())?,
+        };
+        group.disarm();
         check_rpc_exit(kind, status, broken_pipe)?;
         let line = response
             .strip_suffix(b"\n")
@@ -814,24 +828,95 @@ impl Drop for StagedEntry {
     }
 }
 
-pub(crate) struct ProcessGroup(pub(crate) Option<u32>);
+/// Forces termination if the asynchronous reaper is dropped during shutdown.
+struct Escalate(Option<u32>);
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+impl Drop for Escalate {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            kill_process_group(pgid);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessScope {
+    closed: tokio_util::sync::CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+}
+
+impl ProcessScope {
+    pub(crate) fn track(&self) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, RpcFailure> {
+        let token = self.tasks.token();
+        if self.closed.is_cancelled() {
+            return Err(RpcFailure::Inactive);
+        }
+        Ok(token)
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.closed.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
+
+/// Owns a child launched as its process group leader.
+pub(crate) struct ProcessGroup {
+    child: Option<tokio::process::Child>,
+    tracked: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
+    armed: bool,
+}
+
+impl ProcessGroup {
+    pub(crate) fn new(child: tokio::process::Child) -> Self {
+        Self { child: Some(child), tracked: None, armed: true }
+    }
+
+    pub(crate) fn child(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("process group has a child")
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) async fn stop(mut self) -> io::Result<()> {
+        let child = self.child();
+        if let Some(pgid) = child.id() {
+            terminate_process_group(pgid, PROCESS_GROUP_GRACE).await;
+            let _ = child.start_kill();
+        }
+        child.wait().await?;
+        self.disarm();
+        Ok(())
+    }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self
-            .0
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|&id| id > 1)
-        {
-            const SIGKILL: i32 = 9;
-            // SAFETY: This group id came from a child spawned as its own group leader.
-            unsafe { kill(-id, SIGKILL) };
+        if !self.armed {
+            return;
+        }
+        let Some(mut child) = self.child.take() else { return };
+        let Some(pgid) = child.id() else { return };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mut escalate = Escalate(Some(pgid));
+            let tracked = self.tracked.take();
+            runtime.spawn(async move {
+                let _tracked = tracked;
+                terminate_process_group(pgid, PROCESS_GROUP_GRACE).await;
+                escalate.0.take();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            });
+        } else {
+            #[cfg(unix)]
+            if signal_process_group(pgid, libc::SIGTERM) {
+                std::thread::sleep(PROCESS_GROUP_GRACE);
+                kill_process_group(pgid);
+            }
+            let _ = child.start_kill();
         }
     }
 }

@@ -29,9 +29,11 @@ use super::trust::{PluginContent, TrustStore};
 use super::{Contribution, Item, Registry, RegistrySnapshot};
 
 /// Host-owned trust, health and sandbox policy for plugins.
+#[derive(Clone)]
 pub struct PluginHost {
     trust: Arc<TrustStore>,
-    breakers: Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>,
+    breakers: Arc<Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>>,
+    pub(crate) processes: Arc<super::proc::ProcessScope>,
     policy: Option<SandboxPolicy>,
     timeout: Duration,
     handshake_timeout: Option<Duration>,
@@ -44,7 +46,8 @@ impl PluginHost {
     pub fn new(trust: Arc<TrustStore>, policy: SandboxPolicy) -> Self {
         Self {
             trust,
-            breakers: Mutex::new(HashMap::new()),
+            breakers: Arc::default(),
+            processes: Arc::default(),
             policy: Some(policy),
             timeout: Duration::from_secs(2),
             handshake_timeout: None,
@@ -60,6 +63,10 @@ impl PluginHost {
             policy: None,
             ..Self::new(trust, SandboxPolicy::read_only())
         }
+    }
+
+    pub(crate) fn for_kernel(&self) -> Self {
+        Self { processes: Arc::default(), ..self.clone() }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -224,6 +231,7 @@ impl PluginPreview {
 }
 
 pub(crate) struct PluginGate {
+    pub(crate) processes: Arc<super::proc::ProcessScope>,
     pub workspace: PathBuf,
     pub plugin_id: String,
     pub hash: String,
@@ -572,6 +580,7 @@ async fn prepare(
     let is_service = matches!(&manifest.runner, PluginRunner::ServiceRef { .. });
     let reads_source_at_runtime = has_surfaces || executable || is_service;
     let gate = Arc::new(PluginGate {
+        processes: host.processes.clone(),
         workspace: content.workspace,
         plugin_id: manifest.id.clone(),
         hash: content.hash,

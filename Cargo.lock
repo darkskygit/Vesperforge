@@ -2437,6 +2437,7 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "uuid",
  "vf-harness-proto",

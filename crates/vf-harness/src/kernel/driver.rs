@@ -367,9 +367,13 @@ impl SessionKernel {
             call,
         } = retry;
         let (tx, rx) = watch::channel(false);
-        lock(&self.inner.live).insert(start.run_id, tx);
+        let mut live = lock(&self.inner.live);
+        if self.inner.shutdown_token.is_cancelled() {
+            return;
+        }
+        live.insert(start.run_id, tx);
         let kernel = self.clone();
-        tokio::spawn(async move {
+        self.inner.run_work.spawn(async move {
             let outcome = async {
                 kernel.refresh_plugins(&addr, &start.workspace).await?;
                 let snapshot = kernel.confine(&start, kernel.pin_workspace(&addr)?)?;
@@ -810,7 +814,8 @@ async fn step_loop(
                     )], &[], &mut envs)?;
                 }
                 envs.extend(kernel.close_run(
-                    tx, addr, start.run_id, start.epoch, "done", Some("driver_budget"),
+                    tx, addr, start.run_id, start.epoch,
+                    if max_turns { "failed" } else { "done" }, Some("driver_budget"),
                 )?);
                 Ok(Some(envs))
             })?;
@@ -3047,7 +3052,9 @@ impl SessionKernel {
             let gen_id = Some(tx.last_insert_rowid());
             let mut nodes = Vec::new();
             let has_reasoning = !turn.reasoning.is_empty() || turn.opaque.is_some();
-            let emit_assistant = !turn.text.is_empty() || (turn.tool_calls.is_empty() && !has_reasoning);
+            let emit_assistant = !turn.text.is_empty()
+                || (turn.tool_calls.is_empty()
+                    && (!has_reasoning || turn.finish_reason == super::model::FinishReason::Length));
             let mut pending_reply_meta = reply_meta;
             if has_reasoning {
                 let mut meta = serde_json::Map::new();
@@ -3065,7 +3072,9 @@ impl SessionKernel {
                 nodes.push((NodeKind::Reasoning, gen_id, None, None, turn.reasoning.clone(), meta));
             }
             if emit_assistant {
-                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), pending_reply_meta.take()));
+                let mut meta = pending_reply_meta.take().unwrap_or_else(|| json!({}));
+                meta["finish_reason"] = json!(turn.finish_reason);
+                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), Some(meta)));
             }
             for call in &turn.tool_calls {
                 let mut meta = serde_json::Map::new();
@@ -3645,7 +3654,9 @@ impl SessionKernel {
             );
             let (ids, fenced) = append_attached_chain(tx, addr, start, vec![node], &[], attachments, &mut envs)?;
             if ids.is_empty() {
-                // Another owner already closed this run. No receipt means no completion event.
+                if plugin.is_some() {
+                    envs.extend(self.settle_detached_backend_task_in_tx(tx, addr, call_node, out, attachments)?);
+                }
                 return Ok((true, envs, false));
             }
             if let Some(plan) = plan {

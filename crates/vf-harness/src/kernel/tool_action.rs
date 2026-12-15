@@ -283,6 +283,7 @@ impl SessionKernel {
             )?);
         }
         if rerun {
+            self.admit_run()?;
             let selection = self.model_selection(&path)?;
             let root = super::layout::normalized_workspace(&workspace)?;
             if super::rollback::retry_has_intent(tx, &root, call_id)? {

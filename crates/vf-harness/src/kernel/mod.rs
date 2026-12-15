@@ -530,6 +530,11 @@ fn ends_draft(event: &ServerEvent) -> bool {
 }
 
 struct Inner {
+    shutdown_token: tokio_util::sync::CancellationToken,
+    shutdown_complete: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
+    run_work: tokio_util::task::TaskTracker,
+    backend_work: tokio_util::task::TaskTracker,
+    mcp: Mutex<Option<crate::builtin::mcp::McpHandle>>,
     plugin_dir: PathBuf,
     plugin_store: plugin_store::PluginStore,
     db: Mutex<Connection>,
@@ -964,6 +969,11 @@ impl SessionKernel {
             sandbox_grants: true,
             model_windows: Arc::default(),
             inner: Arc::new(Inner {
+                shutdown_token: tokio_util::sync::CancellationToken::new(),
+                shutdown_complete: std::sync::OnceLock::new(),
+                run_work: tokio_util::task::TaskTracker::new(),
+                backend_work: tokio_util::task::TaskTracker::new(),
+                mcp: Mutex::new(None),
                 db: Mutex::new(conn),
                 plugin_dir,
                 plugin_store,
@@ -974,7 +984,7 @@ impl SessionKernel {
                 _lock: lock,
                 registry: cfg.registry,
                 permission_mode,
-                plugin_host,
+                plugin_host: Arc::new(plugin_host.for_kernel()),
                 plugin_reloads: Mutex::new(HashMap::new()),
                 sandbox_offers: Mutex::new(HashMap::new()),
                 rollback_plans: Mutex::new(HashMap::new()),
@@ -1126,6 +1136,128 @@ impl SessionKernel {
     /// Indexes committed rows and writes the search checkpoint when it changed.
     pub fn persist_search_index(&self) -> Result<(), KernelError> {
         self.inner.search.persist()
+    }
+
+    /// Ties the installed MCP clients to the lifetime of this kernel.
+    pub fn with_mcp(self, mcp: crate::builtin::mcp::McpHandle) -> Self {
+        *lock(&self.inner.mcp) = Some(mcp);
+        self
+    }
+
+    pub(crate) fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.shutdown_token.clone()
+    }
+
+    fn admit_run(&self) -> Result<(), KernelError> {
+        if self.inner.shutdown_token.is_cancelled() {
+            return Err(KernelError::Rejected {
+                code: "shutting_down",
+                message: "the session kernel is shutting down",
+            });
+        }
+        Ok(())
+    }
+
+    /// Starts shutting down so the host can stop accepting connections and drain in parallel.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_completion();
+    }
+
+    /// Stops this instance's work and flushes its durable state. Concurrent callers share the drain.
+    pub async fn shutdown(&self) {
+        self.shutdown_completion().cancelled().await;
+    }
+
+    fn shutdown_completion(&self) -> &tokio_util::sync::CancellationToken {
+        self.inner.shutdown_token.cancel();
+        self.inner.shutdown_complete.get_or_init(|| {
+            let completion = tokio_util::sync::CancellationToken::new();
+            let done = completion.clone().drop_guard();
+            let kernel = self.clone();
+            tokio::spawn(async move {
+                let _done = done;
+                kernel.drain_shutdown().await;
+            });
+            completion
+        })
+    }
+
+    async fn drain_shutdown(&self) {
+        let kernel = self.clone();
+        match tokio::task::spawn_blocking(move || kernel.interrupt_owned_runs()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("vf-harness: interrupt runs: {err}"),
+            Err(err) => eprintln!("vf-harness: interrupt task: {err}"),
+        }
+        {
+            let live = lock(&self.inner.live);
+            for cancel in live.values() {
+                cancel.send_replace(true);
+            }
+            self.inner.run_work.close();
+        }
+        self.inner.backend_work.close();
+        let mcp = lock(&self.inner.mcp).take();
+        tokio::join!(
+            self.shutdown_jobs(),
+            self.inner.plugin_host.processes.shutdown(),
+            self.inner.backend_work.wait(),
+            self.inner.run_work.wait(),
+            async {
+                if let Some(mcp) = mcp {
+                    mcp.shutdown().await;
+                }
+            },
+            async {
+                loop {
+                    let closed = self.inner.run_closed.notified();
+                    tokio::pin!(closed);
+                    closed.as_mut().enable();
+                    if lock(&self.inner.live).is_empty() {
+                        break;
+                    }
+                    closed.await;
+                }
+            },
+        );
+        let kernel = self.clone();
+        match tokio::task::spawn_blocking(move || {
+            let search = kernel.persist_search_index();
+            let wal = kernel.with_db(|conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+                Ok(())
+            });
+            search.and(wal)
+        }).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("vf-harness: flush on shutdown: {err}"),
+            Err(err) => eprintln!("vf-harness: flush task: {err}"),
+        }
+    }
+
+    fn interrupt_owned_runs(&self) -> Result<(), KernelError> {
+        let envs = self.write(|tx| {
+            let sql = format!(
+                "SELECT r.id, r.epoch, s.uid, r.branch_id FROM run r JOIN session s ON s.id = r.session_id
+                 WHERE r.owner = ?1 AND r.{LIVE} ORDER BY r.id DESC"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map([self.owner()], |row| {
+                Ok((row.get(0)?, row.get(1)?, SessionAddr {
+                    session: row.get(2)?,
+                    branch: row.get(3)?,
+                }))
+            })?;
+            let mut envs = Vec::new();
+            for row in rows {
+                let (id, epoch, addr) = row?;
+                envs.extend(self.close_run(tx, &addr, id, epoch, "interrupted", Some("shutdown"))?);
+            }
+            tx.execute("UPDATE backend_task SET cancel = 1 WHERE owner = ?1", [self.owner()])?;
+            Ok(envs)
+        })?;
+        self.emit(envs);
+        Ok(())
     }
 
     /// Creates a session with a `main` branch. The host overlay is published before the session
@@ -1449,6 +1581,7 @@ impl SessionKernel {
 
     /// Applies one command.
     pub async fn dispatch(&self, cmd: KernelCommand) -> Result<Ack, KernelError> {
+        self.admit_run()?;
         if matches!(
             cmd,
             KernelCommand::Prompt { .. }
@@ -1856,6 +1989,7 @@ impl SessionKernel {
         interactive: bool,
         envs: &mut Vec<Envelope>,
     ) -> Result<(driver::RunStart, Vec<i64>, usize), KernelError> {
+        self.admit_run()?;
         let workspace = PathBuf::from(&s.workspace_root);
         if s.source_workspace.as_deref() == Some(s.workspace_root.as_str()) && !workspace.is_dir() {
             return Err(KernelError::NotFound(format!(
@@ -2016,8 +2150,12 @@ impl SessionKernel {
     /// Starts the driver of a run that `open_turn_in_tx` opened, once its transaction committed.
     fn start_driver(&self, addr: SessionAddr, start: driver::RunStart) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        lock(&self.inner.live).insert(start.run_id, cancel_tx);
-        tokio::spawn(driver::drive(self.clone(), addr, start, cancel_rx));
+        let mut live = lock(&self.inner.live);
+        if self.inner.shutdown_token.is_cancelled() {
+            return;
+        }
+        live.insert(start.run_id, cancel_tx);
+        self.inner.run_work.spawn(driver::drive(self.clone(), addr, start, cancel_rx));
     }
 
     fn steer(
@@ -2994,7 +3132,6 @@ impl SessionKernel {
             first_abandoned_prompt: Option<String>,
             selection: Option<ModelSelection>,
             focus: Option<String>,
-            cancel_rx: watch::Receiver<bool>,
         }
 
         // Phase 1: if restoring files, prepare safe rollback write plans outside the SQLite write
@@ -3243,6 +3380,7 @@ impl SessionKernel {
             )?);
 
             let summary_launch = if req.summarize_abandoned && !abandoned_nodes.is_empty() {
+                self.admit_run()?;
                 let epoch = tx.query_row(
                     "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
                     params![s.id, dest_branch],
@@ -3271,8 +3409,6 @@ impl SessionKernel {
                     Some(run_id),
                     run_state(&dest_addr, run_id, epoch, "running"),
                 )?);
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                lock(&self.inner.live).insert(run_id, cancel_tx);
                 Some(SummaryLaunch {
                     session_id: s.id,
                     dest_addr: dest_addr.clone(),
@@ -3286,7 +3422,6 @@ impl SessionKernel {
                     first_abandoned_prompt,
                     selection,
                     focus: req.summary_focus.clone(),
-                    cancel_rx,
                 })
             } else {
                 None
@@ -3317,8 +3452,12 @@ impl SessionKernel {
 
         let summary_run_id = summary_launch.as_ref().map(|l| l.run_id);
         if let Some(launch) = summary_launch {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let mut live = lock(&self.inner.live);
+            self.admit_run()?;
+            live.insert(launch.run_id, cancel_tx);
             let kernel = self.clone();
-            tokio::spawn(async move {
+            self.inner.run_work.spawn(async move {
                 kernel
                     .run_fenced_branch_summary(
                         launch.session_id,
@@ -3333,7 +3472,7 @@ impl SessionKernel {
                         launch.first_abandoned_prompt,
                         launch.selection,
                         launch.focus,
-                        launch.cancel_rx,
+                        cancel_rx,
                     )
                     .await;
             });
@@ -3589,6 +3728,7 @@ impl SessionKernel {
             Ok(envs)
         });
         lock(&self.inner.live).remove(&run_id);
+        self.inner.run_closed.notify_waiters();
         if let Ok(envs) = envs {
             self.emit(envs);
         }

@@ -40,15 +40,29 @@ where
     R: AsyncBufRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_with_shutdown(kernel, reader, writer, std::future::pending()).await
+    serve_connection(kernel, reader, writer, std::future::pending(), false).await
 }
 
-/// Serves ACP until EOF, an output error or a shutdown signal.
+/// Serves the process-owned ACP connection until EOF, an output error or a shutdown signal.
 pub async fn serve_with_shutdown<R, W>(
     kernel: SessionKernel,
     reader: R,
     writer: W,
     shutdown: impl Future<Output = u8>,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection(kernel, reader, writer, shutdown, true).await
+}
+
+async fn serve_connection<R, W>(
+    kernel: SessionKernel,
+    reader: R,
+    writer: W,
+    shutdown: impl Future<Output = u8>,
+    owned: bool,
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send,
@@ -63,10 +77,15 @@ where
     });
     let (input_open, input_closed) = watch::channel(());
     let (incoming, frames) = mpsc::channel(1);
+    let token = kernel.shutdown_token();
     let read = async {
         let result = tokio::select! {
             biased;
-            _ = shutdown => Ok(()),
+            _ = shutdown => {
+                kernel.begin_shutdown();
+                Ok(())
+            },
+            _ = token.cancelled() => Ok(()),
             _ = output_closed.changed() => Ok(()),
             result = read_frames(reader, incoming) => result,
         };
@@ -80,7 +99,7 @@ where
         sessions: Mutex::new(HashMap::new()),
         input_closed,
     });
-    let (read, ()) = tokio::join!(read, conn.serve_frames(frames));
+    let (read, ()) = tokio::join!(read, conn.serve_frames(frames, owned));
     if let Err(err) = &read {
         eprintln!("vesperforge-harness acp: input failed: {err}");
     }
@@ -89,7 +108,9 @@ where
         Ok(written) => written,
         Err(err) => Err(std::io::Error::other(err)),
     };
-    super::cli::persist_search_index(kernel, "acp").await;
+    if !owned {
+        super::cli::persist_search_index(kernel, "acp").await;
+    }
     read.and(written)
 }
 
@@ -205,7 +226,7 @@ fn new_op() -> OpId {
 }
 
 impl Conn {
-    async fn serve_frames(self: &Arc<Self>, mut frames: mpsc::Receiver<Frame>) {
+    async fn serve_frames(self: &Arc<Self>, mut frames: mpsc::Receiver<Frame>, owned: bool) {
         // Apply requests in order so a pipelined prompt sees its session and a cancel sees its run.
         let mut handlers = JoinSet::new();
         while let Some(frame) = frames.recv().await {
@@ -247,8 +268,11 @@ impl Conn {
                 Inbound::Invalid(response) => self.peer.respond(response),
             }
         }
-        self.cancel_all();
         self.peer.fail_pending();
+        if owned {
+            self.kernel.shutdown().await;
+        }
+        self.cancel_all();
         while let Some(joined) = handlers.join_next().await {
             if let Err(err) = joined {
                 eprintln!("vesperforge-harness acp: request task failed: {err}");

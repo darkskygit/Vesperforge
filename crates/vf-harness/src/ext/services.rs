@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::time::{Instant, timeout_at};
 use vf_harness_proto::ext::{PluginRunner, RpcId, RpcRequest};
 
@@ -198,12 +198,10 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub(crate) fn spawn(mut self) -> io::Result<Daemon> {
         let mut child = self.command.spawn()?;
-        let group = ProcessGroup(child.id());
         Ok(Daemon {
-            group,
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
-            child,
+            group: ProcessGroup::new(child),
             provider: self.provider,
             timeout: self.timeout,
             seq: 0,
@@ -214,7 +212,6 @@ impl Prepared {
 
 pub(crate) struct Daemon {
     group: ProcessGroup,
-    child: Child,
     provider: bool,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -232,9 +229,8 @@ struct Reply {
 }
 
 impl Daemon {
-    pub(crate) async fn stop(mut self) -> io::Result<()> {
-        drop(self.group);
-        self.child.wait().await.map(|_| ())
+    pub(crate) async fn stop(self) -> io::Result<()> {
+        self.group.stop().await
     }
 
     /// Any failed exchange ends this stream. Never replay a request on another peer.
@@ -252,9 +248,9 @@ impl Daemon {
                 err.kind(),
                 io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
             )
-            && let Ok(Ok(status)) = timeout_at(deadline, self.child.wait()).await
+            && let Ok(Ok(status)) = timeout_at(deadline, self.group.child().wait()).await
         {
-            self.group.0 = None;
+            self.group.disarm();
             if matches!(status.code(), Some(PROVIDER_RUNNER_FAILURE_CODE) | None) {
                 return result;
             }
