@@ -222,12 +222,12 @@ impl Fixture {
 }
 
 /// `(soft, hard, effective, source)` of a view.
-fn lines(view: &ContextView) -> (Option<u64>, Option<u64>, Option<u64>, LimitSource) {
+fn lines(view: &ContextView) -> (Option<u64>, Option<u64>, Option<u64>, &str) {
     (
-        view.lines.soft,
-        view.lines.hard,
-        view.lines.effective,
-        view.policy.source,
+        view.soft,
+        view.hard,
+        view.effective,
+        view.source.as_str(),
     )
 }
 
@@ -247,7 +247,7 @@ async fn thresholds_follow_branch_and_model() {
             Some(120_000),
             Some(183_616),
             Some(120_000),
-            LimitSource::Default
+            LimitSource::Default.as_str()
         )
     );
 
@@ -255,7 +255,7 @@ async fn thresholds_follow_branch_and_model() {
     f.save_user_limits(json!({"fixture-a": {"cap": 48_000}, "fixture-b": {"ratio": 90}}));
     assert_eq!(
         lines(&f.context(&addr)),
-        (Some(48_000), Some(183_616), Some(48_000), LimitSource::User)
+        (Some(48_000), Some(183_616), Some(48_000), LimitSource::User.as_str())
     );
 
     f.prompt("first question").await;
@@ -280,10 +280,10 @@ async fn thresholds_follow_branch_and_model() {
             Some(100_000),
             Some(183_616),
             Some(100_000),
-            LimitSource::Branch
+            LimitSource::Branch.as_str()
         )
     );
-    assert_eq!((view.policy.cap, view.policy.ratio), (Some(150_000), 50));
+    assert_eq!((view.cap, view.ratio), (Some(150_000), 50));
     // The two settings reached no model yet, so their text counts on top of the report.
     let unsent = 2 * CONTEXT_KEY.len() as u64;
     assert_eq!(view.used, Some(reported + unsent.div_ceil(4)));
@@ -302,7 +302,7 @@ async fn thresholds_follow_branch_and_model() {
     };
     assert_eq!(
         lines(&f.context(&forked)),
-        (Some(48_000), Some(183_616), Some(48_000), LimitSource::User)
+        (Some(48_000), Some(183_616), Some(48_000), LimitSource::User.as_str())
     );
 
     // Without a window only an absolute cap gives a line, and nothing guesses a hard line.
@@ -311,10 +311,10 @@ async fn thresholds_follow_branch_and_model() {
     assert_eq!((view.model.as_str(), view.window), ("fixture-b", None));
     assert_eq!(
         lines(&view),
-        (Some(150_000), None, Some(150_000), LimitSource::Branch)
+        (Some(150_000), None, Some(150_000), LimitSource::Branch.as_str())
     );
     assert_eq!(
-        view.policy.ratio, 50,
+        view.ratio, 50,
         "the branch ratio wins over the saved 90"
     );
 
@@ -333,15 +333,15 @@ async fn thresholds_follow_branch_and_model() {
         assert!(error.starts_with("context-limits.json: "), "{error}");
         assert!(!error.contains("secret"), "{error}");
         assert_eq!(
-            (view.policy.cap, view.policy.ratio, view.policy.reserve),
+            (view.cap, view.ratio, view.reserve),
             (Some(150_000), 50, 16_384)
         );
-        assert_eq!(view.lines.soft, Some(150_000));
+        assert_eq!(view.soft, Some(150_000));
     }
     f.save_user_limits(json!({"fixture-b": {"reserve": 4_000}}));
     let view = f.context(&addr);
     assert_eq!(view.limits_error, None);
-    assert_eq!(view.policy.reserve, 4_000, "the saved limits apply again");
+    assert_eq!(view.reserve, 4_000, "the saved limits apply again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -359,7 +359,7 @@ async fn a_running_branch_takes_new_limits_when_its_run_ends() {
         .unwrap();
     let running = f.kernel.snapshot(&addr).unwrap();
     let view = running.context.unwrap();
-    assert_eq!((view.policy.cap, view.policy.ratio), (Some(90_000), 60));
+    assert_eq!((view.cap, view.ratio), (Some(90_000), 60));
     assert_eq!(
         view.pending,
         Some(serde_json::from_value(json!({"ratio": 30, "reserve": 8_000})).unwrap())
@@ -380,7 +380,7 @@ async fn a_running_branch_takes_new_limits_when_its_run_ends() {
     let view = idle.context.unwrap();
     assert_eq!(view.pending, None);
     assert_eq!(
-        (view.policy.cap, view.policy.ratio, view.policy.reserve),
+        (view.cap, view.ratio, view.reserve),
         (Some(90_000), 30, 8_000)
     );
     let last = idle.nodes.last().unwrap();

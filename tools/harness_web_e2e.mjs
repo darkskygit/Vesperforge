@@ -774,8 +774,22 @@ export async function connectCdp(url, onEvent) {
   };
 }
 
-// Observe the render frame and the iframe's port without replacing any application or network code.
-function observePage() {
+// Observe frames at the Wasm boundary without making the production host parse them.
+export function observeWasmEvents(onEvent) {
+  if (location.pathname !== "/") return;
+  const parse = JSON.parse;
+  void import(new URL("/pkg/vf_web.js", location.href).href).then(({ WasmClient }) => {
+    const ingest = WasmClient.prototype.ingest_event_json;
+    WasmClient.prototype.ingest_event_json = function (raw) {
+      const flags = ingest.call(this, raw);
+      onEvent(parse(raw));
+      return flags;
+    };
+  }, () => {});
+}
+
+// Observe rendered frames, plugin messages and the event stream lifecycle.
+function observePage(observeWasmEvents) {
   const observed = {
     frame: null, ready: [], events: [], lastSeq: 0, streams: [], leaving: false, restored: false,
     squeezed: [], drawn: new Map(),
@@ -789,17 +803,18 @@ function observePage() {
     observed.leaving = false;
     if (event.persisted) observed.restored = true;
   });
-  const Source = globalThis.EventSource;
-  globalThis.EventSource = class extends Source {
-    constructor(...args) {
-      super(...args);
-      this.closedOnLeave = false;
-      observed.streams.push(this);
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(String(input), location.href);
+    if (url.pathname.endsWith("/events") && init?.headers?.Accept === "text/event-stream") {
+      const stream = { url: url.href, open: true, closedOnLeave: false };
+      observed.streams.push(stream);
+      init.signal.addEventListener("abort", () => {
+        stream.open = false;
+        stream.closedOnLeave = observed.leaving;
+      }, { once: true });
     }
-    close() {
-      if (observed.leaving) this.closedOnLeave = true;
-      super.close();
-    }
+    return fetch(input, init);
   };
   // A maxWidth argument narrower than the text squeezes its glyphs. Record each such call, and
   // the font of each drawn string so a check can measure what the canvas shows.
@@ -813,6 +828,10 @@ function observePage() {
     observed.drawn.set(String(text), this.font);
     return fillText.apply(this, arguments);
   };
+  observeWasmEvents(({ ev, seq }) => {
+    observed.events.push(ev);
+    if (Number.isInteger(seq)) observed.lastSeq = Math.max(observed.lastSeq, seq);
+  });
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
@@ -823,10 +842,6 @@ function observePage() {
         commands: value.content_unchanged && previous ? previous.commands : value.scene.commands,
         overlay: value.overlay_unchanged && previous ? previous.overlay : value.scene.overlay,
       } };
-    }
-    if (value?.ev?.type) {
-      observed.events.push(value.ev);
-      if (Number.isInteger(value.seq)) observed.lastSeq = Math.max(observed.lastSeq, value.seq);
     }
     return value;
   };
@@ -1022,7 +1037,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     flatten: true,
   });
   if (replay) await configureReplay(cdp, replay);
-  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observePage.toString()})();` });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observePage.toString()})(${observeWasmEvents.toString()});` });
 
   async function evaluate(expression) {
     const reply = await cdp.send("Runtime.evaluate", {
@@ -1089,8 +1104,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
   }
 
   // The event streams this document opened, and whether each is still open.
-  const pageStreams = () => evaluate(`harnessObservations.streams.map(source =>
-    ({ url: source.url, open: source.readyState !== EventSource.CLOSED, closedOnLeave: source.closedOnLeave }))`);
+  const pageStreams = () => evaluate("harnessObservations.streams");
 
   // Goes back to the main session page. It comes from the back-forward cache and opens one stream
   // after the last event it saw before it left.
@@ -1794,8 +1808,11 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
   await stop(state.server);
   assert.equal(await startHarness(listen), base);
   assert.equal((await pageApi(branchPath())).status, 401, "restart must invalidate the browser ticket");
-  await until("session probe rejected after restart", () =>
-    responses("/recovery/theme.css").some(record => record.status === 401));
+  await until("event stream rejected after restart", () =>
+    responses(`${branchPath()}/events`).some(record => record.status === 401));
+  await click("ring0:toggle_host_menu");
+  await until("sign-in required in the host menu", () => evaluate(
+    'harnessObservations.frame?.scene.overlay.some(item => item.op === "text" && item.text === "Sign in required")'));
   assert.equal(await evaluate("document.getElementById('vf-composer').value"), "Draft kept through sign-in");
   await browserLogin("/recovery?" + new URLSearchParams(addr));
   const evBefore2 = responses(`${branchPath()}/events`).length;

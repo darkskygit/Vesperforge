@@ -282,7 +282,7 @@ pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu
             // the menu checks the same word the chip shows.
             let effort = state.model_selection.as_ref().map_or("", |s| s.effort.as_str());
             let auto = effort.is_empty() || effort == "auto";
-            let named = m.efforts.iter().filter(|e| e.as_str() != "auto").map(|e| (e.clone(), e == effort));
+            let named = m.efforts.iter().filter(|e| e.as_str() != "auto").map(|e| (e.as_str().to_owned(), e.as_str() == effort));
             (!m.efforts.is_empty())
                 .then(|| ("auto".to_owned(), auto))
                 .into_iter()

@@ -10,9 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
+pub use vf_harness_proto::session::{SessionPage, SessionStatus, SessionSummary, TeamListing};
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 use sha2::{Digest as _, Sha256};
 use vf_harness_proto::workspace::{
@@ -47,73 +48,6 @@ const TITLE_TURNS: usize = 3;
 const TITLE_PART_CHARS: usize = 400;
 /// Characters a generated title keeps.
 const GENERATED_TITLE_CHARS: usize = 80;
-
-/// What a row shows at its end, strongest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionStatus {
-    /// A tool call, team post or plan waits for the person.
-    AsksYou,
-    Running,
-    /// The last run failed.
-    Failed,
-    Idle,
-}
-
-/// One row of the session list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSummary {
-    pub uid: String,
-    pub workspace: String,
-    /// Where the session's own isolated workspace came from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_workspace: Option<String>,
-    /// The title a person set, else the start of the first user message, else empty.
-    pub title: String,
-    pub archived: bool,
-    pub meta_rev: u64,
-    pub branch_count: u64,
-    /// The latest user or assistant text on the active branch.
-    pub preview: String,
-    pub status: SessionStatus,
-    #[serde(default)]
-    pub running_jobs: u32,
-    /// Start time of the newest run that is still running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_started_ms: Option<i64>,
-    /// The last time a branch of the session moved. Titles and archiving never change it.
-    pub updated_ms: i64,
-    /// The team the row stands for, when the session leads one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team: Option<TeamListing>,
-    /// What the session works in when it has an isolated workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolation: Option<IsolationKind>,
-}
-
-/// What a team row adds. The row's preview, status and time cover every member, and its preview
-/// is the newest post of the main view, never a member's own output.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamListing {
-    pub id: i64,
-    pub members: u64,
-    #[serde(default)]
-    pub running_members: u32,
-    /// The member session that wrote the post in the preview, or `None` for a person.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_from: Option<String>,
-}
-
-/// One page of the list, newest first. `next` continues it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionPage {
-    pub sessions: Vec<SessionSummary>,
-    /// Total archived rows across all pages of the session list.
-    #[serde(default)]
-    pub archived_count: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
-}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -446,8 +446,9 @@ impl TeamState {
         self.snapshot.last_seq = event.seq;
         let mut needs_refresh = matches!(event.kind.as_str(), "wake_limit" | "run");
         if let Some(raw) = event.subject.get("post")
-            && let Ok(post) = serde_json::from_value::<TeamPostView>(raw.clone())
+            && let Ok(mut post) = serde_json::from_value::<TeamPostView>(raw.clone())
         {
+            post.seq.get_or_insert(event.seq);
             let is_main = is_published_main_post(&post);
             if post.from.is_none()
                 && let Some(reply_to) = post.reply_to
@@ -499,10 +500,12 @@ impl TeamState {
             needs_refresh = true;
         }
         if let Some(raw) = event.subject.get("entry")
-            && let Ok(entry) = serde_json::from_value::<TeamMainEntry>(raw.clone())
-            && !self.snapshot.main.contains(&entry)
+            && let Ok(mut entry) = serde_json::from_value::<TeamMainEntry>(raw.clone())
         {
-            self.snapshot.main.push(entry);
+            entry.set_seq(entry.seq().or(Some(event.seq)));
+            if !self.snapshot.main.contains(&entry) {
+                self.snapshot.main.push(entry);
+            }
         }
         let uid = event.subject["member"].as_str();
         if let Some(member) = self

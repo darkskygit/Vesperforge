@@ -800,6 +800,7 @@ fn demo_context(cached: Option<u64>, window: bool, pending: bool) -> (PathContex
         output_tokens: Some(1_800),
         cache_read_tokens: Some(read),
         cache_write_tokens: Some(7_000),
+        ..PathUsage::default()
     });
     (serde_json::from_value(ctx).unwrap_or_else(|_| unreachable_context()), usage)
 }
@@ -1008,7 +1009,7 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
         },
         "host-menu-sign-in" => DemoOverride {
             host_menu_open: true,
-            connection: Some(crate::state::ConnectionStatus::LoadError { message: "401".to_owned() }),
+            connection: Some(crate::state::ConnectionStatus::AuthRequired),
             ..idle()
         },
         "host-menu-services" => DemoOverride {

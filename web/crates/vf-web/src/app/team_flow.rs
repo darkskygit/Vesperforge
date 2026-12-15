@@ -1,5 +1,4 @@
 use super::*;
-use vf_harness_proto::models::{Effort, ModelSelection};
 use vf_harness_proto::team::{TeamPatchState, TeamPostView, TeamSnapshot};
 
 #[derive(Clone, Debug)]
@@ -84,11 +83,7 @@ impl VfWebApp {
         {
             return None;
         }
-        let selected = self.state.model_selection.as_ref()?;
-        let selection = ModelSelection {
-            model: selected.model.clone(),
-            effort: Effort::parse(&selected.effort).unwrap_or_default(),
-        };
+        let selection = self.state.model_selection.clone()?;
         let workspace = self.current_workspace()?;
         let launchpad_draft = self.composer.draft_for(session, branch).text;
         let brief = launchpad_draft.trim().to_owned();
@@ -193,6 +188,7 @@ impl VfWebApp {
         }
         let team_id = team.snapshot.team;
         let optimistic = TeamPostView {
+            seq: None,
             message: -(now + team.pending_posts.len() as i64),
             from: None,
             from_team: None,

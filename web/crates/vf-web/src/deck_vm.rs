@@ -34,12 +34,8 @@ pub(crate) fn build_deck_vm(
         .as_ref()
         .map(|m| {
             let named = app.state.models.iter().any(|o| o.id == m.model && !o.efforts.is_empty());
-            if !m.effort.is_empty() {
-                Some(m.effort.clone())
-            } else {
-                // An empty effort is `auto`, shown only for a model that has efforts to pick.
-                named.then(|| "auto".to_owned())
-            }
+            (named || m.effort != vf_harness_proto::models::Effort::Auto)
+                .then(|| m.effort.as_str().to_owned())
         })
         .unwrap_or_else(|| Some("High".to_owned()));
     let ctx_frac = {

@@ -60,6 +60,9 @@ pub struct ToolCallReq {
 }
 
 pub use vf_harness_proto::models::{Effort, ModelSelection};
+pub use vf_harness_proto::session::{
+    CacheProbeStatus, ContextProbeResult as ContextProbe, ModelCatalogPage as ModelCatalogView, ModelOption,
+};
 
 /// A requested change of the selection. A model change without an effort resets it to `Auto`.
 /// An effort without a model change keeps the current model.
@@ -70,18 +73,6 @@ pub(crate) struct ModelChoice {
 }
 
 pub(crate) const MODEL_SELECTION_SOURCE: &str = "model_selection";
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ModelOption {
-    pub id: String,
-    /// Encodable named values. A nonempty list also permits Auto.
-    #[serde(default)]
-    pub efforts: Vec<Effort>,
-    /// What the inference server last reported for the model. Empty for a server without a
-    /// model lifecycle.
-    #[serde(flatten, default)]
-    pub status: ModelStatus,
-}
 
 /// Advertised context windows in tokens, keyed by public catalog ID.
 pub type ModelWindows = BTreeMap<String, Option<u64>>;
@@ -390,16 +381,6 @@ pub struct ModelError {
     pub message: String,
 }
 
-/// Result status of a read-only prompt cache probe.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheProbeStatus {
-    Estimated,
-    Disabled,
-    #[default]
-    Unknown,
-}
-
 /// Read-only prompt cache estimate returned by a model backend.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CacheProbe {
@@ -427,18 +408,6 @@ pub struct ContextProbeQuery {
     /// Preview the handoff request that compaction would send from the target head.
     #[serde(default)]
     pub handoff: bool,
-}
-
-/// Read-only cache probe result tagged with the branch state it measured, so a client can
-/// discard stale answers when the branch moves or the model changes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ContextProbe {
-    pub status: CacheProbeStatus,
-    pub input_tokens: Option<u64>,
-    pub reusable_tokens: Option<u64>,
-    pub head_node_id: Option<i64>,
-    pub branch_rev: u64,
-    pub model: Option<String>,
 }
 
 /// A model backend. It owns its transport. The kernel only sees requests, deltas and turns.
@@ -525,28 +494,6 @@ pub trait Model: Send + Sync {
     fn is_loopback_endpoint(&self) -> bool {
         false
     }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// The launch catalog with each model's status and the server's wired memory limit.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ModelCatalogView {
-    pub models: Vec<ModelOption>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wired_limit_bytes: Option<u64>,
-    #[serde(default = "default_true")]
-    pub reachable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_path: Option<String>,
 }
 
 /// Answer to a request to load or unload a model.

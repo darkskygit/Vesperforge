@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import { execFile as execFileCb, spawn } from "node:child_process";
 
-import { chromePort, closeChrome, findChrome, launchChrome } from "./harness_web_e2e.mjs";
+import { chromePort, closeChrome, findChrome, launchChrome, observeWasmEvents } from "./harness_web_e2e.mjs";
 
 const execFile = promisify(execFileCb);
 
@@ -121,7 +121,7 @@ async function connectCdp(url, onEvent) {
 }
 
 // Runs in the page before boot.js. Records each frame, counts renders and hashes canvas pixels.
-function observeFrames() {
+function observeFrames(observeWasmEvents) {
   // This suite drives a desktop mouse through CDP. Headless Linux can report no primary pointer.
   const matchMedia = window.matchMedia.bind(window);
   window.matchMedia = query => {
@@ -131,10 +131,12 @@ function observeFrames() {
   };
   const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "" };
   globalThis.vfObserved = observed;
+  observeWasmEvents(({ ev }) => {
+    if (ev.type === "exec_output_delta") observed.lastOutput = ev.chunk;
+  });
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
-    if (value?.ev?.type === "exec_output_delta") observed.lastOutput = value.ev.chunk;
     if (value?.scene?.hit_regions) {
       const previous = observed.frame?.scene;
       observed.frame = { ...value, scene: {
@@ -415,7 +417,7 @@ async function main() {
     });
     await Promise.all(["Page", "Runtime"].map(domain => cdp.send(`${domain}.enable`)));
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeFrames.toString()})();` });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeFrames.toString()})(${observeWasmEvents.toString()});` });
 
     const evaluate = async expression => {
       const reply = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })
@@ -2360,9 +2362,15 @@ async function main() {
     await until("the selected effort keeps team mode", async () =>
       (await texts()).includes("high") && await evaluate(
         'vfObserved.frame?.composer_placeholder === "Brief the team" && !vfObserved.frame?.composer_disabled'));
-    await evaluate('document.getElementById("vf-composer").focus()');
     const brief = "TEAM_RELEASE_BRIEF 团队发布检查";
     const beforeIme = state.requests.length;
+    await until("team composer focused for IME", () => evaluate(`(() => {
+      const el = document.getElementById("vf-composer");
+      if (!el || el.disabled || el.inert || el.classList.contains("vf-anchor-parked")
+          || el.style.pointerEvents === "none") return false;
+      if (document.activeElement !== el) el.focus({ preventScroll: true });
+      return document.activeElement === el && !el.disabled && !el.inert;
+    })()`));
     await cdp.send("Input.imeSetComposition", { text: brief, selectionStart: brief.length, selectionEnd: brief.length });
     await until("team brief composing", () => evaluate(
       'vfTrace.some(([type]) => type === "composer_composition")'));
@@ -2441,7 +2449,8 @@ async function main() {
     const teamHitRegions = await hits();
     check(!teamHitRegions.some(({ action }) => /^(?:nav:|branch:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
       "team stage has no Tree, Branch, Fork, Rewind or turn detail hits");
-    const viewedMember = createdTeam.members.find(member => !member.lead);
+    const viewedMember = (await api(teamPath)).members.find(member => !member.lead);
+    assert(viewedMember, "the current team has a member to preview");
     await click("team:peek", viewedMember.session);
     check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("nav:") || action === "turn:details"),
       "member preview has no Tree, Branch or turn detail hits");

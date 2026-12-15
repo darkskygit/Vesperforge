@@ -4,6 +4,7 @@ use std::time::Duration;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
+use vf_harness_proto::events::ServerEvent;
 use vf_harness_proto::team::TeamJournalEvent;
 use vf_harness_proto::tree::SessionAddr;
 
@@ -521,9 +522,24 @@ async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollbac
             params![worker, lead, source])?;
         Ok(())
     }).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let addr = &addrs[1];
+        crate::kernel::tree::log(tx, worker, None, addr, None, ServerEvent::Error {
+            code: "fixture".to_owned(), message: "An unrelated commit".to_owned(), pointer: None,
+        })?;
+        Ok(())
+    }).unwrap();
     let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
     let first = post(&mut conn, worker, call, "lead", "before handoff");
     let handoff = append(&mut conn, worker, "compaction", "handoff", json!({}));
+    db::write_tx(&mut conn, |tx| {
+        let addr = &addrs[1];
+        let node = crate::kernel::tree::node(tx, &addr.session, handoff)?;
+        crate::kernel::tree::log(tx, worker, None, addr, None, ServerEvent::NodeCommitted {
+            session_uid: addr.session.clone(), branch_id: addr.branch.clone(), node,
+        })?;
+        Ok(())
+    }).unwrap();
     let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
     let last = post(&mut conn, worker, call, "lead", "after handoff");
     let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
@@ -544,7 +560,8 @@ async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollbac
         tx.execute("UPDATE node SET created_ms = 2000 WHERE id = ?1", [handoff])?;
         Ok(())
     }).unwrap();
-    let (snapshot, seq) = kernel.team_snapshot_with_order(1).unwrap();
+    let snapshot = kernel.team_snapshot(1).unwrap();
+    let seq: Vec<_> = snapshot.main.iter().map(MainEntry::seq).collect();
     let activity: Vec<_> = snapshot.activity.iter().map(|post| post.message).collect();
     assert_eq!(activity, [first["message"].as_i64().unwrap(), handoff, last["message"].as_i64().unwrap()]);
     assert!(matches!(snapshot.main.as_slice(),
@@ -553,14 +570,32 @@ async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollbac
     ));
     assert!(seq.iter().all(Option::is_some) && seq.windows(2).all(|pair| pair[0] < pair[1]));
     let mut stream = kernel.subscribe_team(1, 0).unwrap();
+    let activity_seq: Vec<_> = snapshot.activity.iter().map(|post| post.seq.unwrap()).collect();
+    assert!(activity_seq.windows(2).all(|pair| pair[0] < pair[1]));
+    let posts = snapshot.main.iter().filter_map(|entry| match entry {
+        MainEntry::Post(post) => Some(post),
+        MainEntry::Run { .. } => None,
+    }).chain(snapshot.activity.iter().filter(|post| post.kind.as_deref() != Some("handoff")));
+    let mut streamed_posts = 0;
     let mut main = Vec::new();
     for _ in 0..snapshot.last_seq {
         let Some(TeamEvent::Journal(event)) = stream.next().await else { panic!("missing team commit") };
+        if event.kind == "post"
+            && let Some(post) = posts.clone().find(|post| Some(post.message) == event.subject["message"].as_i64())
+        {
+            streamed_posts += 1;
+            assert_eq!(event.subject["post"]["seq"].as_u64(), post.seq);
+            assert_ne!(event.subject["post"]["seq"].as_u64(), Some(event.seq));
+        }
+        if event.kind == "run_closed" {
+            assert_eq!(event.subject["entry"]["seq"].as_u64(), snapshot.main[1].seq());
+        }
         if event.subject["message"] == report["message"] && event.kind == "post"
             || matches!(event.kind.as_str(), "run_closed" | "member_retired")
         {
             main.push(event.kind);
         }
     }
+    assert_eq!(streamed_posts, 3);
     assert_eq!(main, ["post", "run_closed", "member_retired"]);
 }

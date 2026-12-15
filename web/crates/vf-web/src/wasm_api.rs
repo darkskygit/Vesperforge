@@ -1,10 +1,10 @@
 use serde_json::Value;
 use vf_gpui::theme::ThemeMode;
-use vf_harness_proto::events::{ActionResponse, Envelope, ServerEventEnvelope};
+use vf_harness_proto::events::{ActionResponse, Envelope};
 use wasm_bindgen::prelude::*;
 
 use crate::app::{UiEvent, VfWebApp};
-use crate::state::{ClientIntent, PathSnapshot, SessionSnapshot};
+use crate::state::{ClientIntent, ConnectionStatus, PathSnapshot, SessionSnapshot, ToastMessage, ToastTone, UnavailableTarget};
 
 /// Wasm-exported client facade bridging browser events and Canvas/DOM rendering.
 #[wasm_bindgen]
@@ -58,6 +58,7 @@ impl WasmClient {
 
     pub fn begin_address_load(&mut self) {
         self.app.begin_address_load();
+        self.app.state.connection = ConnectionStatus::LoadingHistory;
     }
 
     pub fn load_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
@@ -75,14 +76,10 @@ impl WasmClient {
         Ok(())
     }
 
-    pub fn ingest_event_json(&mut self, raw: &str) -> Result<(), JsValue> {
+    pub fn ingest_event_json(&mut self, raw: &str) -> Result<u32, JsValue> {
         let env: Envelope = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid server event: {err}")))?;
-        self.app.ingest_server_event(ServerEventEnvelope {
-            seq: env.seq.unwrap_or(0),
-            event: env.ev,
-        });
-        Ok(())
+        Ok(self.app.ingest_wire_event(env))
     }
 
     pub fn invalidate_text_measurements(&mut self) {
@@ -235,17 +232,38 @@ impl WasmClient {
         self.app.state.connection = crate::state::ConnectionStatus::Reconnecting { retry_in_s };
     }
 
+    pub fn set_connection_auth_required(&mut self) {
+        self.fail_connection(ConnectionStatus::AuthRequired);
+    }
+
+    pub fn set_connection_unavailable(&mut self, team: bool) {
+        self.fail_connection(ConnectionStatus::Unavailable {
+            target: if team { UnavailableTarget::Team } else { UnavailableTarget::Session },
+        });
+        self.app.sessions.stale = true;
+    }
+
     pub fn set_connection_error(&mut self, message: &str) {
-        if matches!(self.app.state.connection, crate::state::ConnectionStatus::Connected) || self.app.plugin_offline_since_ms.is_none() {
+        self.fail_connection(ConnectionStatus::Error { message: message.to_owned() });
+    }
+
+    fn fail_connection(&mut self, status: ConnectionStatus) {
+        if matches!(self.app.state.connection, ConnectionStatus::Connected) || self.app.plugin_offline_since_ms.is_none() {
             self.app.plugin_offline_since_ms = Some(self.app.local_clock_ms);
         }
         self.app.snap_surface_motion();
         self.app.fail_turn_detail_request();
         if let Some(request) = &self.app.tree_nav.writing { self.app.discard_tree_request(request.generation); }
         self.app.close_tree();
-        self.app.state.connection = crate::state::ConnectionStatus::LoadError {
-            message: message.to_owned(),
-        };
+        self.app.state.fence_stream(status);
+    }
+
+    pub fn push_toast(&mut self, message: &str) {
+        self.app.state.toast_action = None;
+        self.app.state.toast = Some(ToastMessage {
+            text: message.to_owned(),
+            tone: ToastTone::Danger,
+        });
     }
 
     /// Change log cursor as a JS number. A `u64` export would reach JS as a `BigInt`.
@@ -260,7 +278,7 @@ impl WasmClient {
         Ok(())
     }
 
-    pub fn ingest_team_event_json(&mut self, raw: &str) -> Result<bool, JsValue> {
+    pub fn ingest_team_event_json(&mut self, raw: &str) -> Result<u32, JsValue> {
         let ev: crate::app::team::TeamEvent = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid team event: {err}")))?;
         Ok(self.app.ingest_team_event(ev))

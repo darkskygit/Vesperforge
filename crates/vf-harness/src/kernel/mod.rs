@@ -47,21 +47,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, ApprovalSource, ContentPart, Envelope, KernelCommand, PayloadMode, RunPhase,
+    ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, PayloadMode, RunPhase,
     RunProgressStage, ServerEvent, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::SandboxMode;
-use vf_harness_proto::layout::StageLayoutRef;
-use vf_harness_proto::rollback::{FileRollbackFileRow, FileRollbackRange};
+use vf_harness_proto::rollback::FileRollbackRange;
 use vf_harness_proto::tree::{
-    BRANCH_SUMMARY_TURN_KEY, Branch, ExecStatus, NavigateTreeResponse, Node, NodeKind, OpId, SessionAddr, SessionTreeView,
+    BRANCH_SUMMARY_TURN_KEY, ExecStatus, NavigateTreeResponse, Node, NodeKind, OpId, SessionAddr, SessionTreeView,
     TreeNavigateMode, TreeNavigatePlacement, TreeNavigatePreview, TreeNavigateRequest,
-    TurnDetailView, TurnSummary,
+    TurnDetailView,
 };
 
 use crate::builtin::guard::PermissionMode;
@@ -69,14 +68,17 @@ use crate::ext::{Contribution, Item, Origin, Registry};
 use bus::{BusEvent, ShardedBus, TeamSignal};
 use lock::ProcLock;
 use model::{
-    Effort, MODEL_SELECTION_SOURCE, Model, ModelChoice, ModelOption, ModelSelection,
+    Effort, MODEL_SELECTION_SOURCE, Model, ModelChoice, ModelSelection,
     ModelWindowCache,
 };
 use tree::NewNode;
 
 pub use btw::{BTW_REMINDER, BtwCall};
 pub use secret::Secret;
-pub use tree::BranchSummary;
+pub use vf_harness_proto::session::{
+    ApprovalView, BranchSummary, ContextView, MemberDetailMeta, PathSnapshot, PermissionsView,
+    RunFailure, RunView, SteerView, UsageView, WindowSource,
+};
 
 const RESERVED_BRANCH_SUMMARY: &str = "turn_key \"branch_summary\" is reserved for branch summary runs";
 
@@ -290,203 +292,7 @@ pub struct Ack {
     pub result: Option<Value>,
 }
 
-/// Why the latest run of a branch failed, so a reload still shows the reason.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RunFailure {
-    pub run: i64,
-    pub message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RunView {
-    pub id: i64,
-    pub epoch: i64,
-    pub status: String,
-    pub turn_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resume_turn_key: Option<String>,
-    pub owner: String,
-    /// The guard identity of the run, as in `ApprovalRequested.principal`.
-    pub principal: String,
-    pub started_ms: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ApprovalView {
-    pub approval: ApprovalId,
-    pub tool: String,
-    pub args: Value,
-    pub source: ApprovalSource,
-    /// What allowing this call for the rest of the session would cover. `None` when the call
-    /// can only be allowed once.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_rule: Option<vf_harness_proto::events::SessionRuleView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scope_tags: Vec<String>,
-    #[serde(skip)]
-    pub(crate) class: Option<vf_harness_proto::tree::ExecClass>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct SteerView {
-    pub seq: u64,
-    pub op_id: String,
-    pub status: String,
-    pub reason: Option<String>,
-    pub applied_node_id: Option<i64>,
-}
-
 pub use layout::SavedStageLayout;
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct UsageView {
-    pub used: u64,
-    pub size: Option<u64>,
-    pub window_source: WindowSource,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    pub cache_write_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefill_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefill_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefill_tok_s: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decode_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decode_tok_s: Option<f32>,
-}
-
-/// How full the next request of a branch is and where its lines are. Unknown values stay `None`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ContextView {
-    pub model: String,
-    /// The last reported input and output plus the text committed after them.
-    pub used: Option<u64>,
-    pub window: Option<u64>,
-    #[serde(flatten)]
-    pub lines: context::Lines,
-    #[serde(flatten)]
-    pub policy: context::Policy,
-    /// Limits set while a run works. The branch takes them when the run ends.
-    pub pending: Option<context::ContextLimits>,
-    /// Why the saved per model limits were left out: the file name and the reason, never its
-    /// contents. The lines then use the defaults and the branch.
-    pub limits_error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowSource {
-    ModelMetadata,
-    Unknown,
-}
-
-/// Approval mode of the session and the base sandbox boundary for the workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionsView {
-    pub mode: PermissionMode,
-    pub sandbox: SandboxMode,
-    pub allow_network: bool,
-    #[serde(default)]
-    pub allow_full_access: bool,
-    #[serde(default)]
-    pub has_wider_project_guards: bool,
-    /// The mode the session had before it entered plan mode, which leaving the plan restores.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_plan_mode: Option<PermissionMode>,
-    /// Whether an OS sandbox confines commands on this host, which sandbox auto needs.
-    #[serde(default = "sandbox_available_default")]
-    pub sandbox_available: bool,
-}
-
-fn sandbox_available_default() -> bool {
-    true
-}
-
-/// Read-only team membership metadata attached when a session belongs to a team.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberDetailMeta {
-    pub team_id: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_name: Option<String>,
-    pub session_uid: String,
-    pub name: String,
-    pub lead: bool,
-    pub status: String,
-}
-
-/// Committed state of one branch.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct PathSnapshot {
-    pub addr: SessionAddr,
-    pub archived: bool,
-    /// The session's title. Empty when the session is unnamed.
-    pub title: String,
-    pub head: Option<i64>,
-    pub rev: u64,
-    pub view_revision: u64,
-    pub nodes: Vec<Node>,
-    /// The active run, if any.
-    pub run: Option<RunView>,
-    /// The latest run of the branch when it failed, with the error the kernel logged for it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure: Option<RunFailure>,
-    pub approvals: Vec<ApprovalView>,
-    /// Approvals a person gave for the rest of this session, oldest first.
-    pub session_rules: Vec<vf_harness_proto::events::SessionRuleView>,
-    /// The built-in host's permission settings, when available.
-    pub permissions: Option<PermissionsView>,
-    /// The launch catalog a selection can pick from, with the named efforts of each model. A
-    /// model with efforts also takes `auto`. Empty when the host has no selectable catalog.
-    /// Each model carries the status the inference server last reported for it.
-    pub models: Vec<ModelOption>,
-    /// The inference server's wired memory limit, when it reports one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wired_limit_bytes: Option<u64>,
-    /// The model and effort the next run of this branch uses. `None` without a catalog, or when
-    /// a saved selection no longer fits the launch catalog.
-    pub selection: Option<ModelSelection>,
-    /// What the active run waits for. Empty while it works or when the branch is idle.
-    pub wait_for: Vec<WaitFor>,
-    /// The plan of the latest committed `update_plan` call on this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<vf_harness_proto::plan::PlanSnapshot>,
-    /// `ask_user` calls of the active run that wait for a person's answer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub questions: Vec<vf_harness_proto::plan::AskUserRequest>,
-    /// Steer entries of the latest run on this branch.
-    pub steer: Vec<SteerView>,
-    /// Latest workspace plugin registrations for this branch.
-    pub plugins: Vec<Value>,
-    pub branches: Vec<Branch>,
-    /// Each branch against this path: where it forks, its prompts and its latest prompt.
-    pub branch_map: Vec<BranchSummary>,
-    pub stage_layout: StageLayoutRef,
-    pub file_rollback_files: Vec<FileRollbackFileRow>,
-    pub usage: Option<UsageView>,
-    /// The context lines of the selected model on this branch. `None` without a selection.
-    pub context: Option<ContextView>,
-    /// Team membership metadata when this session belongs to a team.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub member: Option<MemberDetailMeta>,
-    /// The latest review of the branch, kept apart from its nodes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review: Option<vf_harness_proto::review::ReviewView>,
-    /// Managed background jobs of this session.
-    #[serde(default)]
-    pub jobs: Vec<vf_harness_proto::jobs::JobView>,
-    /// Per-turn telemetry, file changes, and inline sibling branch refs along this branch path.
-    #[serde(default)]
-    pub turn_summaries: Vec<TurnSummary>,
-    /// Sequence of the latest durable event of the branch, read with the state above.
-    /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
-    pub last_seq: u64,
-}
 
 /// Response returned after setting or clearing a node bookmark label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -4363,7 +4169,7 @@ impl SessionKernel {
                             (!trimmed.is_empty()).then(|| trimmed.to_owned())
                         };
                         Ok(MemberDetailMeta {
-                            team_id,
+                            team_id: Some(team_id),
                             team_name,
                             session_uid: addr.session.clone(),
                             name,
@@ -4415,6 +4221,8 @@ impl SessionKernel {
                     file_rollback_files,
                     usage,
                     context: None,
+                    can_sign_out: None,
+                    workspace: None,
                     member,
                     review,
                     jobs: self.session_jobs(conn, s.id)?,
@@ -4437,7 +4245,7 @@ impl SessionKernel {
                     .flatten()
             });
             if usage.size.is_some() {
-                usage.window_source = WindowSource::ModelMetadata;
+                usage.window_source = Some(WindowSource::ModelMetadata);
             }
         }
         snapshot.context = snapshot
@@ -4575,12 +4383,19 @@ impl SessionKernel {
             let pending = pending_limits(conn, session.id, &snapshot.addr.branch)?;
             Ok((used, pending))
         })?;
+        let context::Lines { soft, hard, effective } = context::lines(window, policy.cap, policy.ratio, policy.reserve);
+        let context::Policy { cap, ratio, reserve, source } = policy;
         Ok(ContextView {
             model: model.to_owned(),
             used,
             window,
-            lines: context::lines(window, policy.cap, policy.ratio, policy.reserve),
-            policy,
+            soft,
+            hard,
+            effective,
+            cap,
+            ratio,
+            reserve,
+            source: source.as_str().to_owned(),
             pending,
             limits_error,
         })

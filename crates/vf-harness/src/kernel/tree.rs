@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::rollback::FileRollbackDiffLine;
+use vf_harness_proto::session::BranchSummary;
 use vf_harness_proto::tree::{
     BlobRef, Branch, Node, NodeKind, SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES, SessionAddr,
     SessionTreeView, SiblingTurnRef, TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES, ToolApprovalSource,
@@ -86,23 +87,6 @@ pub(crate) fn branches(
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Where one branch stands against the path a snapshot reads.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct BranchSummary {
-    pub id: String,
-    pub name: String,
-    /// The deepest node this branch shares with the snapshot's path. `None` when it shares
-    /// none. For the snapshot's own branch it is the head.
-    pub fork_node_id: Option<i64>,
-    /// User prompts on the branch.
-    pub turns: u64,
-    /// User prompts on the branch after `fork_node_id`.
-    pub ahead: u64,
-    /// First line of the branch's latest user prompt.
-    pub latest_prompt: Option<String>,
-    pub updated_ms: i64,
 }
 
 /// Summarizes every branch against `path`, the node ids of the snapshot's branch.
@@ -701,7 +685,7 @@ pub(crate) fn latest_usage(
     Ok(Some(UsageView {
         used,
         size: None,
-        window_source: WindowSource::Unknown,
+        window_source: Some(WindowSource::Unknown),
         input_tokens,
         output_tokens,
         cache_read_tokens,

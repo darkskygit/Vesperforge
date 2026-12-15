@@ -980,11 +980,7 @@ impl VfWebApp {
                 }
             }
             "composer:pick_attachments" => {
-                let offline = matches!(
-                    self.state.connection,
-                    crate::state::ConnectionStatus::Reconnecting { .. }
-                        | crate::state::ConnectionStatus::LoadError { .. }
-                );
+                let offline = self.state.connection.is_offline();
                 if !offline && !session_uid.is_empty() {
                     intents.push(ClientIntent::PickAttachments);
                 }
@@ -1555,7 +1551,7 @@ impl VfWebApp {
             "ring0:sign_out" => {
                 if self.state.can_sign_out {
                     self.host_menu_open = false;
-                    self.state.fence_stream_for_sign_in("Signed out. Sign in through Recovery.");
+                    self.state.fence_stream(crate::state::ConnectionStatus::AuthRequired);
                     self.draft_store.clear();
                     intents.push(ClientIntent::SignOut);
                 }

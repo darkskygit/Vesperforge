@@ -694,7 +694,7 @@ async fn usage_preserves_cached_input_once() {
     let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
     assert_eq!(
         (usage.size, usage.window_source),
-        (None, WindowSource::Unknown)
+        (None, Some(WindowSource::Unknown))
     );
     until(&mut events, is_done).await;
 
@@ -703,7 +703,7 @@ async fn usage_preserves_cached_input_once() {
     let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
     assert_eq!(
         (usage.size, usage.window_source),
-        (Some(65_536), WindowSource::ModelMetadata)
+        (Some(65_536), Some(WindowSource::ModelMetadata))
     );
 
     for (model, size, counts) in [
@@ -762,14 +762,14 @@ async fn usage_preserves_cached_input_once() {
             ),
             counts
         );
-        assert_eq!(usage.window_source, WindowSource::ModelMetadata);
+        assert_eq!(usage.window_source, Some(WindowSource::ModelMetadata));
     }
 
     kernel.dispatch(select("fixture-unknown")).await.unwrap();
     let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
     assert_eq!(
         (usage.size, usage.window_source),
-        (None, WindowSource::Unknown)
+        (None, Some(WindowSource::Unknown))
     );
     let mut replay = kernel.subscribe(&addr, Cursor::After(0)).unwrap();
     let first = until(&mut replay, |env| {

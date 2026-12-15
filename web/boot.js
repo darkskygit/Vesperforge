@@ -30,7 +30,9 @@ const macKeyboard = navigator.userAgentData?.platform === "macOS" ||
   /Macintosh|iPad|iPhone/.test(navigator.userAgent);
 
 let client = null;
-let eventSource = null;
+let eventStream = null;
+let connectionTarget = null;
+let reconnecting = false;
 let addressLoad = null;
 let addressGeneration = 0;
 let reconnectTimer = null;
@@ -1421,10 +1423,11 @@ function branchPath(sessionUid, branchId) {
 function requireSignIn(generation) {
   if (!client || generation !== addressGeneration) return;
   addressGeneration += 1;
+  abortAddressLoad();
   canLoadImages = false;
   clearSceneImages();
   closeEventStream();
-  client.set_connection_error("Sign in through Recovery. Your draft is preserved.");
+  client.set_connection_auth_required();
   scheduleRender();
 }
 
@@ -1599,6 +1602,66 @@ async function sendCommand(command) {
   return resp;
 }
 
+function abortAddressLoad() {
+  addressLoad?.abort();
+  addressLoad = null;
+}
+
+function beginSnapshotLoad(target) {
+  abortAddressLoad();
+  closeEventStream();
+  addressGeneration += 1;
+  connectionTarget = target;
+  const load = new AbortController();
+  addressLoad = load;
+  client.begin_address_load();
+  scheduleRender();
+  return load;
+}
+
+function showConnectionError(target, generation, status, text) {
+  if (generation !== addressGeneration || !client) return;
+  if (status === 401) {
+    requireSignIn(generation);
+    return;
+  }
+  closeEventStream();
+  if (target && [403, 404, 410].includes(status)) {
+    client.set_connection_unavailable(Boolean(target.team));
+    dispatchAndExecute({ type: "sessions_stale" });
+  } else {
+    client.set_connection_error(status ? errorMessage(text, status) : text);
+  }
+  scheduleRender();
+}
+
+async function readAddressSnapshot(url, target, generation, signal, current, matchesAddress, apply) {
+  let response;
+  let raw;
+  let snapshot;
+  try {
+    response = await fetch(url, { signal });
+    raw = await response.text();
+    if (!current()) return null;
+    if (!response.ok) {
+      showConnectionError(target, generation, response.status, raw);
+      return null;
+    }
+    snapshot = JSON.parse(raw);
+  } catch (err) {
+    if (current()) showConnectionError(target, generation, 0, String(err));
+    return null;
+  }
+  try {
+    if (!matchesAddress(snapshot)) throw new Error("Snapshot address mismatch");
+    apply(raw);
+  } catch (_) {
+    showConnectionError(target, generation, 0, "The app was updated. Reload the page to continue.");
+    return null;
+  }
+  return snapshot;
+}
+
 async function loadBranchSnapshot(sessionUid, branchId) {
   if (!client || !sessionUid) return false;
   const branch = branchId || "main";
@@ -1606,59 +1669,28 @@ async function loadBranchSnapshot(sessionUid, branchId) {
     canLoadImages = false;
     clearSceneImages();
   }
-  addressLoad?.abort();
-  const load = new AbortController();
-  load.target = { session: sessionUid, branch };
-  addressLoad = load;
-  addressGeneration += 1;
-  closeEventStream();
-  client.begin_address_load();
-  client.set_connection_reconnecting(1);
-  scheduleRender();
-  try {
-    const resp = await fetch(
-      `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}`,
-      { signal: load.signal },
-    );
-    if (addressLoad !== load) return false;
-    if (resp.ok) {
-      const snapText = await resp.text();
-      if (addressLoad !== load) return false;
-      const snap = JSON.parse(snapText);
-      if (snap.addr?.session !== sessionUid || snap.addr?.branch !== branch) {
-        throw new Error("Snapshot address did not match the selected branch");
-      }
-      const snapshotLastSeq = Math.max(0, Math.floor(Number(snap.last_seq) || 0));
-      client.load_snapshot_json(snapText);
-      scheduleDraftWrites();
-      canLoadImages = true;
-      const uid = client.active_session_uid() || sessionUid;
-      const bid = client.active_branch_id() || branch;
-      syncUrlLocation(uid, bid);
-      connectEventStream(uid, bid, snapshotLastSeq);
-      fetchSessionDiffAndWorktree(uid);
-      // The next frame reads the session list. Rust keeps one read in flight at a time.
-      dispatchAndExecute({ type: "sessions_stale" });
-      if (!Array.isArray(snap.models) || snap.models.length === 0 || !lastModelsReachable) {
-        readModelCatalog(() => fetch("/v1/models"), addressGeneration);
-      }
-      scheduleRender();
-      return true;
-    }
-    if (resp.status === 401) {
-      requireSignIn(addressGeneration);
-    } else {
-      client.set_connection_error(`HTTP ${resp.status}`);
-    }
-  } catch (err) {
-    if (addressLoad !== load) return false;
-    console.error("loadBranchSnapshot failed", err);
-    client.set_connection_error(String(err));
-  } finally {
-    if (addressLoad === load) addressLoad = null;
+  const target = { session: sessionUid, branch };
+  const load = beginSnapshotLoad(target);
+  const generation = addressGeneration;
+  const current = () => addressLoad === load && generation === addressGeneration;
+  const snap = await readAddressSnapshot(branchPath(sessionUid, branch), target, generation, load.signal, current,
+    (snap) => snap?.addr?.session === sessionUid && snap?.addr?.branch === branch,
+    (raw) => client.load_snapshot_json(raw));
+  if (addressLoad !== load) return false;
+  addressLoad = null;
+  if (!snap || generation !== addressGeneration) return false;
+
+  scheduleDraftWrites();
+  canLoadImages = true;
+  syncUrlLocation(sessionUid, branch);
+  connectEventStream(sessionUid, branch, Math.max(0, Math.floor(Number(snap.last_seq) || 0)));
+  fetchSessionDiffAndWorktree(sessionUid);
+  dispatchAndExecute({ type: "sessions_stale" });
+  if (!Array.isArray(snap.models) || snap.models.length === 0 || !lastModelsReachable) {
+    readModelCatalog(() => fetch("/v1/models"), generation);
   }
   scheduleRender();
-  return false;
+  return true;
 }
 
 // Open `/btw` streams by request number. Closing one ends the model call on the server.
@@ -2037,33 +2069,19 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
-    case "sign_out": {
+    case "sign_out":
       flushDrafts();
-      addressGeneration += 1;
-      canLoadImages = false;
-      clearSceneImages();
-      closeEventStream();
+      requireSignIn(intentGeneration);
       try {
         await fetch("/auth/logout?app=true", {
           method: "POST",
           credentials: "same-origin",
         });
       } catch (_) {}
-      if (client) {
-        client.set_connection_error("Signed out. Sign in through Recovery; your draft is preserved.");
-        scheduleRender();
-      }
       break;
-    }
-    case "reconnect_stream": {
-      const tid = client && client.active_team_id();
-      if (tid != null) {
-        await loadTeamSnapshot(Math.trunc(tid));
-      } else if (activeSid) {
-        await loadBranchSnapshot(activeSid, activeBid);
-      }
+    case "reconnect_stream":
+      if (intentGeneration === addressGeneration) await reconnectNow();
       break;
-    }
     case "open_team": {
       if (typeof intent.team_id === "number") {
         await loadTeamSnapshot(intent.team_id);
@@ -2595,7 +2613,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       if (intentGeneration !== addressGeneration || addressLoad || !activeSid
           || command.addr?.session !== activeSid || command.addr?.branch !== activeBid) {
-        client.set_connection_error("This action belongs to an earlier view. Refresh and try again.");
+        client.push_toast("This action belongs to an earlier view. Refresh and try again.");
         scheduleRender();
         break;
       }
@@ -2603,7 +2621,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "stale_host_view":
-      client.set_connection_error("This action needs a current view. Refresh and try again.");
+      client.push_toast("This action needs a current view. Refresh and try again.");
       scheduleRender();
       break;
     case "file_rollback":
@@ -2941,13 +2959,9 @@ function leavePage() {
   flushDrafts();
   const activeTeam = client.active_team_id();
   if (addressLoad) {
-    cachedAddress = activeTeam != null
-      ? { team: Math.trunc(activeTeam), load: true }
-      : { ...addressLoad.target, load: true };
-    const load = addressLoad;
-    addressLoad = null;
-    load.abort();
-  } else if (eventSource || reconnectTimer !== null) {
+    cachedAddress = { ...connectionTarget, load: true };
+    abortAddressLoad();
+  } else if (eventStream || reconnectTimer !== null) {
     cachedAddress = activeTeam != null
       ? { team: Math.trunc(activeTeam), load: false }
       : { session: client.active_session_uid(), branch: client.active_branch_id(), load: false };
@@ -2979,72 +2993,233 @@ function returnToPage() {
   }
 }
 
-function closeEventStream() {
-  window.clearTimeout(reconnectTimer);
-  reconnectTimer = null;
-  eventSource?.close();
-  eventSource = null;
+// The cursor is committed at the frame boundary, including an id-only frame.
+async function openSseStream(url, { controller, cursor, onOpen, onActivity, onEvent }) {
+  const { signal } = controller;
+  const headers = { Accept: "text/event-stream" };
+  if (/^\d+$/.test(cursor.id) && Number(cursor.id) > 0) headers["Last-Event-ID"] = cursor.id;
+  const response = await fetch(url, { headers, cache: "no-store", credentials: "same-origin", signal });
+  if (!response.ok) return { status: response.status, text: await response.text() };
+  if (!response.body || !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get("content-type") || "")) {
+    throw new Error("Expected an event stream");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let stallTimer;
+  const clearStall = () => window.clearTimeout(stallTimer);
+  const resetStall = () => {
+    clearStall();
+    stallTimer = window.setTimeout(() => controller.abort(new Error("sse_stall")), 45_000);
+  };
+  const cancel = () => {
+    clearStall();
+    void reader.cancel().catch(() => {});
+  };
+  let line = "";
+  let pendingCr = false;
+  let data = [];
+  let type = "";
+  let id = cursor.id;
+  let received = false;
+  const activity = () => {
+    if (received) return;
+    received = true;
+    onActivity?.();
+  };
+  function readLines(chunk) {
+    for (let i = 0, start = 0; i < chunk.length; i += 1) {
+      const char = chunk[i];
+      if (pendingCr) {
+        pendingCr = false;
+        if (char === "\n") {
+          start = i + 1;
+          continue;
+        }
+      }
+      if (char !== "\r" && char !== "\n") {
+        if (i === chunk.length - 1) line += chunk.slice(start);
+        continue;
+      }
+      const fieldLine = line + chunk.slice(start, i);
+      start = i + 1;
+      line = "";
+      pendingCr = char === "\r";
+      if (!fieldLine) {
+        cursor.id = id;
+        if (data.length) {
+          activity();
+          if (!type || type === "message") onEvent(data.join("\n"));
+          data = [];
+        }
+        type = "";
+      } else if (fieldLine.startsWith(": ")) {
+        activity();
+      } else {
+        const colon = fieldLine.indexOf(":");
+        const field = colon === -1 ? fieldLine : fieldLine.slice(0, colon);
+        const value = colon === -1 ? "" : fieldLine.slice(colon + 1).replace(/^ /, "");
+        if (field === "data") data.push(value);
+        if (field === "event") type = value;
+        if (field === "id" && !value.includes("\0")) id = value;
+      }
+      if (signal.aborted) return;
+    }
+    if (line.startsWith(": ")) activity();
+  }
+
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    resetStall();
+    onOpen?.();
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        readLines(decoder.decode());
+        return { received };
+      }
+      if (value.byteLength) {
+        resetStall();
+        readLines(decoder.decode(value, { stream: true }));
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
 }
 
-function connectTeamEventStream(teamId, minAfter = 0) {
+function closeEventStream() {
+  eventStream?.abort();
+  eventStream = null;
+  window.clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnecting = false;
+}
+
+function reconnectNow() {
+  if (!client) return;
+  addressLoad?.abort();
+  addressLoad = null;
   closeEventStream();
-  const clientSeq = client ? Number(client.team_last_seq()) : 0;
-  const after = clientSeq > 0 ? clientSeq : minAfter;
-  const url = `/v1/teams/${encodeURIComponent(String(teamId))}/events?after=${after}`;
+  reconnectSeconds = 1;
+  if (connectionTarget?.team) return loadTeamSnapshot(connectionTarget.team);
+  if (connectionTarget?.session) return loadBranchSnapshot(connectionTarget.session, connectionTarget.branch);
+  return openInitialSession();
+}
+
+function connectStream(target, url, after, onEvent, onOpen) {
+  closeEventStream();
+  connectionTarget = target;
   const generation = addressGeneration;
-  const source = new EventSource(url);
-  eventSource = source;
-  source.onopen = () => {
-    if (eventSource !== source || generation !== addressGeneration) return;
-    reconnectSeconds = 1;
-    if (client?.set_connection_connected()) scheduleRender();
-  };
-  source.onmessage = (ev) => {
-    if (!client || eventSource !== source || generation !== addressGeneration) return;
+  const cursor = { id: String(after) };
+  const start = async () => {
+    reconnectTimer = null;
+    const controller = new AbortController();
+    eventStream = controller;
+    const current = () => client && eventStream === controller && generation === addressGeneration;
+    let fastProbe = false;
     try {
-      const needsRefresh = client.ingest_team_event_json(ev.data);
-      scheduleRender();
-      if (needsRefresh) {
-        loadTeamSnapshot(teamId, true);
-      }
-      const peekUid = typeof client.active_peek_session_uid === "function" ? client.active_peek_session_uid() : null;
-      if (peekUid && Date.now() - lastPeekRefreshMs >= 1000) {
-        lastPeekRefreshMs = Date.now();
-        executeIntent({ kind: "load_member_peek", session_uid: peekUid }, generation);
-      }
-    } catch (err) {
-      console.error("ingest_team_event failed", err);
-    }
-  };
-  source.onerror = () => {
-    if (eventSource !== source || generation !== addressGeneration) return;
-    source.close();
-    if (!client) return;
-    client.set_connection_reconnecting(reconnectSeconds);
-    scheduleRender();
-    const waitMs = reconnectSeconds * 1000;
-    reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
-    window.clearTimeout(reconnectTimer);
-    reconnectTimer = window.setTimeout(async () => {
-      if (eventSource !== source || generation !== addressGeneration) return;
-      let status = 0;
-      try {
-        const response = await fetch("/recovery/theme.css", {
-          cache: "no-store",
-          credentials: "same-origin",
-          signal: AbortSignal.timeout(5000),
-        });
-        status = response.status;
-      } catch (_) {}
-      if (eventSource !== source || generation !== addressGeneration) return;
-      if (status === 401) {
-        requireSignIn(generation);
+      const result = await openSseStream(url, {
+        controller, cursor,
+        onOpen() {
+          if (!current()) return;
+          if (!reconnecting && client.set_connection_connected()) scheduleRender();
+          onOpen?.();
+        },
+        onActivity() {
+          if (!current()) return;
+          reconnecting = false;
+          reconnectSeconds = 1;
+          if (client.set_connection_connected()) scheduleRender();
+        },
+        onEvent(data) {
+          if (!current()) return;
+          try {
+            onEvent(data, generation);
+          } catch (err) {
+            console.error("Could not ingest stream event", err);
+          }
+        },
+      });
+      if (!current()) return;
+      if (result.status) {
+        showConnectionError(target, generation, result.status, result.text);
         return;
       }
-      connectTeamEventStream(teamId, after);
+      fastProbe = result.received;
+    } catch (_) {
+      if (!current()) return;
+    }
+    controller.abort();
+    let waitMs = 250;
+    if (!fastProbe) {
+      reconnecting = true;
+      client.set_connection_reconnecting(reconnectSeconds);
+      scheduleRender();
+      waitMs = reconnectSeconds * 1000;
+      reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
+    }
+    reconnectTimer = window.setTimeout(() => {
+      if (current()) void start();
     }, waitMs);
   };
+  void start();
 }
+
+const EVENT_NEEDS_RENDER = 1;
+const EVENT_REFRESH_DIFF = 1 << 1;
+const EVENT_SURFACE_DOC_PATCH = 1 << 2;
+const TEAM_EVENT_NEEDS_SNAPSHOT = 1 << 1;
+
+function connectTeamEventStream(teamId, minAfter = 0) {
+  const after = Number(client.team_last_seq()) || minAfter;
+  connectStream({ team: teamId }, `${teamPath(teamId)}/events?after=${after}`, after, (data, generation) => {
+    const flags = client.ingest_team_event_json(data);
+    if (!(flags & EVENT_NEEDS_RENDER)) return;
+    scheduleRender();
+    if (flags & TEAM_EVENT_NEEDS_SNAPSHOT) void loadTeamSnapshot(teamId, true);
+    const peekUid = client.active_peek_session_uid();
+    if (peekUid && Date.now() - lastPeekRefreshMs >= 1000) {
+      lastPeekRefreshMs = Date.now();
+      void executeIntent({ kind: "load_member_peek", session_uid: peekUid }, generation);
+    }
+  });
+}
+
+function connectEventStream(sessionUid, branchId, minAfter = 0) {
+  const after = Number(client.last_seq()) || minAfter;
+  const url = `${branchPath(sessionUid, branchId)}/events?after=${after}`;
+  connectStream({ session: sessionUid, branch: branchId }, url, after, (data) => {
+    const flags = client.ingest_event_json(data);
+    if ((flags & EVENT_SURFACE_DOC_PATCH) && surfaceFrames.size > 0) {
+      const { ev: patch } = JSON.parse(data);
+      if (patch.session_uid === sessionUid) {
+        const msg = {
+          kind: "doc_patch",
+          scope: patch.scope,
+          plugin_id: patch.plugin_id,
+          branch_id: patch.branch_id || null,
+          key: patch.key || null,
+          value: patch.value,
+        };
+        for (const entry of surfaceFrames.values()) {
+          if (entry.pluginId === patch.plugin_id && (patch.scope !== "surface" || !patch.key || patch.key === entry.surfaceId)) {
+            deliverToSurfaceEntry(entry, msg);
+          }
+        }
+      }
+    }
+    if (flags & EVENT_REFRESH_DIFF) void refreshSessionDiff(sessionUid);
+    if (flags & EVENT_NEEDS_RENDER) scheduleRender();
+  }, () => dispatchAndExecute({ type: "event_stream_opened" }));
+}
+
+window.addEventListener("online", () => {
+  if (reconnecting) void reconnectNow();
+});
 
 function teamPath(teamId) {
   return `/v1/teams/${encodeURIComponent(String(teamId))}`;
@@ -3065,28 +3240,34 @@ async function archiveTeam(intent, generation) {
     if (!before.ok) throw new Error(errorMessage(before.text, before.status));
     const snap = JSON.parse(before.text);
     if (snap.lead !== lead) return;
-    const source = new EventSource(`${path}/events?after=${snap.last_seq || 0}`);
-    const running = new Set(stop.map((target) => target.run));
+    const controller = new AbortController();
+    const cursor = { id: String(snap.last_seq || 0) };
+    const running = new Set(stop.map((target) => target.run).filter((run) =>
+      snap.members.some((member) => member.run?.id === run)));
     try {
       await new Promise((resolve, reject) => {
-        const deadline = window.setTimeout(() => reject(new Error("The members are still stopping")), 15000);
-        const settle = (error) => {
+        const deadline = window.setTimeout(() => settle(new Error("The members are still stopping")), 15000);
+        function settle(error) {
           window.clearTimeout(deadline);
           if (error) reject(error);
           else resolve();
-        };
-        source.onerror = () => settle(new Error("Unable to follow the stopping members"));
-        let acknowledged = false;
-        source.onmessage = ({ data }) => {
-          const event = JSON.parse(data);
-          if (event.kind === "run_closed") {
-            running.delete(event.subject?.run);
-            if (acknowledged && running.size === 0) settle();
-          }
-        };
-        for (const run of running) {
-          if (!snap.members.some((member) => member.run?.id === run)) running.delete(run);
         }
+        let acknowledged = false;
+        void openSseStream(`${path}/events?after=${cursor.id}`, {
+          controller, cursor,
+          onEvent(data) {
+            if (generation !== addressGeneration) { settle(); return; }
+            const event = JSON.parse(data);
+            if (event.kind === "run_closed") {
+              running.delete(event.subject?.run);
+              if (acknowledged && running.size === 0) settle();
+            }
+          },
+        }).then(({ status }) => {
+          if (generation !== addressGeneration) { settle(); return; }
+          if (status === 401) { requireSignIn(generation); settle(); return; }
+          settle(new Error("Unable to follow the stopping members"));
+        }, settle);
         postJsonWithStatus("/v1/commands", { type: "stop_members", team, targets: stop }).then(({ status, data }) => {
           if (generation !== addressGeneration) { settle(); return; }
           if (status === 401) { requireSignIn(generation); settle(); return; }
@@ -3102,7 +3283,7 @@ async function archiveTeam(intent, generation) {
         }, settle);
       });
     } finally {
-      source.close();
+      controller.abort();
     }
   }
   if (generation !== addressGeneration) return;
@@ -3112,129 +3293,29 @@ async function archiveTeam(intent, generation) {
 
 async function loadTeamSnapshot(teamId, keepStream = false) {
   if (!client || teamId == null || teamId <= 0) return false;
-  if (!keepStream) {
-    addressLoad?.abort();
-    addressLoad = null;
-    client.begin_address_load();
-    scheduleRender();
-    addressGeneration += 1;
-    closeEventStream();
-  }
+  const target = { team: teamId };
+  const load = keepStream ? eventStream : beginSnapshotLoad(target);
+  if (!load) return false;
   const generation = addressGeneration;
   const lead = keepStream ? client.active_session_uid() : null;
-  const { ok, status, text } = await getText(teamPath(teamId));
-  if (generation !== addressGeneration || (keepStream && !isCurrentTeam(teamId, generation, lead))) return false;
-  if (status === 401) {
-    requireSignIn(generation);
-    return false;
-  }
-  if (!ok) {
-    client.set_connection_error(`Team ${teamId}: ${errorMessage(text, status)}`);
-    scheduleRender();
-    return false;
-  }
-  try {
-    const snapshot = JSON.parse(text);
-    if (snapshot.team !== teamId || typeof snapshot.lead !== "string" || (lead && snapshot.lead !== lead)) {
-      throw new Error("Snapshot address did not match the selected team");
-    }
-    client.load_team_snapshot_json(text);
-    const seq = Number(client.team_last_seq()) || 0;
-    if (!keepStream) {
-      syncUrlLocation(snapshot.lead, "main", teamId);
-      try {
-        client.set_team_activity_open(teamId, window.localStorage.getItem(`vf-team-activity:${teamId}`) === "true");
-      } catch (_) {}
-      connectTeamEventStream(teamId, seq);
-      dispatchAndExecute({ type: "sessions_stale" });
-    }
-    scheduleRender();
-    return true;
-  } catch (err) {
-    client.set_connection_error(String(err));
-    scheduleRender();
-    return false;
-  }
-}
-
-function connectEventStream(sessionUid, branchId, minAfter = 0) {
-  closeEventStream();
-  const branch = branchId || "main";
-  const clientSeq = client ? Number(client.last_seq()) : 0;
-  const after = clientSeq > 0 ? clientSeq : minAfter;
-  const url = `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branch)}/events?after=${after}`;
-  const generation = addressGeneration;
-  const source = new EventSource(url);
-  eventSource = source;
-  source.onopen = () => {
-    if (eventSource !== source) return;
-    reconnectSeconds = 1;
-    if (client) {
-      client.set_connection_connected();
-      dispatchAndExecute({ type: "event_stream_opened" });
-    }
-  };
-  source.onmessage = (ev) => {
-    if (!client || eventSource !== source) return;
+  const current = () => generation === addressGeneration && (keepStream
+    ? eventStream === load && !load.signal.aborted && isCurrentTeam(teamId, generation, lead)
+    : addressLoad === load);
+  const snap = await readAddressSnapshot(teamPath(teamId), target, generation, load.signal, current,
+    (snap) => snap?.team === teamId && typeof snap.lead === "string" && (!lead || snap.lead === lead),
+    (raw) => client.load_team_snapshot_json(raw));
+  if (!keepStream && addressLoad === load) addressLoad = null;
+  if (!snap || generation !== addressGeneration) return false;
+  if (!keepStream) {
+    syncUrlLocation(snap.lead, "main", teamId);
     try {
-      client.ingest_event_json(ev.data);
-      const env = JSON.parse(ev.data);
-      const inner = env && env.ev;
-      if (inner && inner.type === "doc_patch") {
-        const msg = {
-          kind: "doc_patch",
-          scope: inner.scope,
-          plugin_id: inner.plugin_id,
-          branch_id: inner.branch_id || null,
-          key: inner.key || null,
-          value: inner.value,
-        };
-        for (const entry of surfaceFrames.values()) {
-          if (entry.pluginId === inner.plugin_id && (inner.scope !== "surface" || !inner.key || inner.key === entry.surfaceId)) {
-            deliverToSurfaceEntry(entry, msg);
-          }
-        }
-      }
-      if (inner && (
-        (inner.type === "tool_call_updated" && (inner.status === "done" || inner.status === "failed" || inner.status === "denied")) ||
-        (inner.type === "run_state" && inner.phase !== "running") ||
-        inner.type === "file_rollback_settled"
-      )) {
-        refreshSessionDiff(sessionUid);
-      }
-      scheduleRender();
-    } catch (err) {
-      console.error("ingest_event failed", err);
-    }
-  };
-  source.onerror = () => {
-    if (eventSource !== source) return;
-    source.close();
-    if (!client) return;
-    client.set_connection_reconnecting(reconnectSeconds);
-    scheduleRender();
-    const waitMs = reconnectSeconds * 1000;
-    reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
-    window.clearTimeout(reconnectTimer);
-    reconnectTimer = window.setTimeout(async () => {
-      if (eventSource !== source || generation !== addressGeneration) return;
-      let status = 0;
-      try {
-        const response = await fetch("/recovery/theme.css", {
-          cache: "no-store",
-          credentials: "same-origin",
-          signal: AbortSignal.timeout(5000),
-        });
-        status = response.status;
-      } catch (_) {}
-      if (eventSource !== source || generation !== addressGeneration) return;
-      if (status === 401) {
-        requireSignIn(generation);
-        return;
-      }
-      connectEventStream(sessionUid, branch);
-    }, waitMs);
-  };
+      client.set_team_activity_open(teamId, window.localStorage.getItem(`vf-team-activity:${teamId}`) === "true");
+    } catch (_) {}
+    connectTeamEventStream(teamId);
+    dispatchAndExecute({ type: "sessions_stale" });
+  }
+  scheduleRender();
+  return true;
 }
 
 function normalizeShortcutKey(ev) {
@@ -3873,13 +3954,13 @@ async function boot() {
         client.set_reduced_motion(reducedMotionQuery.matches);
         client.set_now_ms(Math.floor(performance.now()));
         client.set_dark_mode(isDark);
-        client.set_connection_connected();
+        if (client.set_connection_connected()) scheduleRender();
         client.load_demo_state(scene);
         cancelFrame();
         renderFrame();
         return window.__vfLastFrame;
       };
-      client.set_connection_connected();
+      if (client.set_connection_connected()) scheduleRender();
       client.load_demo_state(demoParam);
       scheduleRender();
       return;
@@ -3890,33 +3971,23 @@ async function boot() {
       await loadTeamSnapshot(Number(teamParam));
       return;
     }
-    let sessionParam = params.get("session");
-    let branchParam = params.get("branch") || "main";
-    if (!sessionParam) {
-      const generation = addressGeneration;
-      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", {
-        cwd: params.get("cwd") || ".",
-      });
-      if (status === 401 && generation === addressGeneration) {
-        requireSignIn(generation);
-        return;
-      }
-      if (opened && opened.session) {
-        sessionParam = opened.session;
-        branchParam = opened.branch || branchParam;
-      }
-    }
-    if (sessionParam) {
-      await loadBranchSnapshot(sessionParam, branchParam);
-    } else {
-      client.set_connection_error("Unable to open session");
-      scheduleRender();
-    }
+    const sessionParam = params.get("session");
+    if (sessionParam) await loadBranchSnapshot(sessionParam, params.get("branch") || "main");
+    else await openInitialSession();
   } catch (err) {
     if (bootStatus) {
       bootStatus.textContent = `Client failed to boot (${err}). Open Recovery.`;
     }
   }
+}
+
+async function openInitialSession() {
+  const generation = ++addressGeneration;
+  const { status, data } = await postJsonWithStatus("/v1/sessions", { cwd: params.get("cwd") || "." });
+  if (generation !== addressGeneration) return;
+  if (status === 401) requireSignIn(generation);
+  else if (data?.session) await loadBranchSnapshot(data.session, data.branch || "main");
+  else showConnectionError(null, generation, 0, "Unable to open session");
 }
 
 boot();

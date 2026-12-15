@@ -8,7 +8,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::Serialize;
 
 use super::tools::resolve;
 
@@ -137,14 +136,7 @@ pub fn touched_rules<'a>(
     out
 }
 
-/// One skill file of the workspace.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    /// The `SKILL.md` path relative to the workspace root.
-    pub path: String,
-}
+pub use vf_harness_proto::session::SkillEntry as Skill;
 
 /// Reads `name` and `description` from the front matter of a `SKILL.md`. Values are single line
 /// scalars, quoted or plain. Anything else is ignored, and a file without a closed front matter

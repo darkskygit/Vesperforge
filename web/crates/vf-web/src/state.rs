@@ -13,6 +13,17 @@ use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::layout::StageLayoutRef;
 pub use vf_harness_proto::plan::PermissionMode;
 use vf_harness_proto::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
+use vf_harness_proto::models::Effort;
+#[cfg(test)]
+pub use vf_harness_proto::session::RunView as PathRunView;
+pub use vf_harness_proto::session::{
+    CacheProbeStatus, ContextLimits as PathContextLimits, ContextProbeResult, ContextView as PathContext,
+    FsDirEntry, FsDirsResponse, ManifestDiagnostic, MemberDetailMeta, ModelCatalogPage,
+    ModelOption as PathModelOption, ModelSelection as PathModelSelection, PermissionRisk, PermissionsView,
+    PluginPermission, PluginTier, PreviousTrustInfo,
+    SessionPage, SessionStatus, SessionSummary,
+    SkillEntry, TeamListing, TrustRequest, UsageView as PathUsage, permission_label,
+};
 use vf_harness_proto::rollback::{
     FileRollbackFileRow, FileRollbackFileState, FileRollbackMeta, FileRollbackOutcome,
     FileRollbackOutcomeEntry, FileRollbackSelection, FileRollbackVersion,
@@ -50,7 +61,21 @@ pub enum ConnectionStatus {
     LoadingHistory,
     Connected,
     Reconnecting { retry_in_s: u32 },
-    LoadError { message: String },
+    AuthRequired,
+    Unavailable { target: UnavailableTarget },
+    Error { message: String },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnavailableTarget {
+    Session,
+    Team,
+}
+
+impl ConnectionStatus {
+    pub fn is_offline(&self) -> bool {
+        !matches!(self, Self::Connected | Self::LoadingHistory)
+    }
 }
 
 /// Branch head pointer state machine (`IDLE -> SWITCHING -> IDLE | CONFLICT`).
@@ -85,16 +110,6 @@ pub struct ToastAction {
     pub action: String,
     pub payload: String,
     pub expires_at_ms: u64,
-}
-
-/// One workspace skill returned by `GET /v1/sessions/{uid}/skills`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillEntry {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub path: String,
 }
 
 /// What a parked run waits for, as the Composer needs it.
@@ -237,75 +252,6 @@ pub enum SandboxDecisionState {
     AllowedOnce,
 }
 
-/// Execution carrier tier for a workspace or global plugin.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PluginTier {
-    #[default]
-    #[serde(alias = "tier_a", alias = "Tier A", alias = "a")]
-    A,
-    #[serde(alias = "tier_b", alias = "Tier B", alias = "b")]
-    B,
-    #[serde(alias = "tier_c1", alias = "Tier C1", alias = "c1")]
-    C1,
-    #[serde(alias = "tier_c2", alias = "Tier C2", alias = "c2")]
-    C2,
-}
-
-/// Kernel-computed risk level for a plugin manifest permission entry.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionRisk {
-    High = 0,
-    Elevated = 1,
-    #[default]
-    Plain = 2,
-}
-
-/// Single manifest permission row rendered in the workspace trust modal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginPermission {
-    pub verb: String,
-    pub detail: String,
-    #[serde(default)]
-    pub risk: PermissionRisk,
-}
-
-/// Capability or permission change entry shown when a trusted plugin's hash changed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginPermissionDiff {
-    pub detail: String,
-    #[serde(default)]
-    pub risk: PermissionRisk,
-}
-
-/// Previous trust record attached when a workspace plugin's `content_hash` changes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviousTrustInfo {
-    pub content_hash: String,
-    pub trusted_at: String,
-    #[serde(default)]
-    pub adds: Vec<PluginPermissionDiff>,
-    #[serde(default)]
-    pub removes: Vec<String>,
-}
-
-/// Pending trust-pinning payload for a Tier B or Tier C1 workspace plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustRequest {
-    pub plugin_id: String,
-    pub content_hash: String,
-    pub manifest_path: String,
-    pub tier: PluginTier,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub permissions: Vec<PluginPermission>,
-    #[serde(default)]
-    pub sandbox_summary: String,
-    #[serde(default)]
-    pub previous_trust: Option<PreviousTrustInfo>,
-}
-
 /// Combined execution ledger and UI display details for one tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecOverlay {
@@ -371,89 +317,7 @@ pub struct SessionSnapshot {
     pub models: Vec<String>,
 }
 
-/// Wire snapshot returned by `GET /v1/sessions/{session}/branches/{branch}`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PathSnapshot {
-    pub addr: SessionAddr,
-    #[serde(default)]
-    pub archived: bool,
-    #[serde(default)]
-    pub title: String,
-    pub head: Option<i64>,
-    pub rev: u64,
-    #[serde(default)]
-    pub view_revision: u64,
-    #[serde(default)]
-    pub last_seq: i64,
-    #[serde(default)]
-    pub nodes: Vec<Node>,
-    #[serde(default)]
-    pub run: Option<PathRunView>,
-    /// The latest run of the branch when it failed, with the logged reason.
-    #[serde(default)]
-    pub failure: Option<PathRunFailure>,
-    #[serde(default)]
-    pub approvals: Vec<PathApprovalView>,
-    #[serde(default)]
-    pub session_rules: Vec<SessionRuleView>,
-    /// What the active run waits for while it is parked.
-    #[serde(default)]
-    pub wait_for: Vec<WaitFor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<PlanSnapshot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub questions: Vec<AskUserRequest>,
-    #[serde(default)]
-    pub plugins: Vec<PluginRegistration>,
-    #[serde(default)]
-    pub branches: Vec<Branch>,
-    #[serde(default)]
-    pub stage_layout: StageLayoutRef,
-    #[serde(default)]
-    pub file_rollback_files: Vec<FileRollbackFileRow>,
-    #[serde(default)]
-    pub usage: Option<PathUsage>,
-    #[serde(default)]
-    pub permissions: Option<PermissionsView>,
-    #[serde(default)]
-    pub models: Vec<PathModelOption>,
-    #[serde(default)]
-    pub wired_limit_bytes: Option<u64>,
-    #[serde(default)]
-    pub selection: Option<PathModelSelection>,
-    #[serde(default)]
-    pub context: Option<PathContext>,
-    #[serde(default)]
-    pub can_sign_out: bool,
-    #[serde(default)]
-    pub workspace: Option<String>,
-    #[serde(default)]
-    pub member: Option<MemberDetailMeta>,
-    #[serde(default)]
-    pub jobs: Vec<vf_harness_proto::jobs::JobView>,
-    /// The latest review of the branch.
-    #[serde(default)]
-    pub review: Option<vf_harness_proto::review::ReviewView>,
-    /// Per-turn telemetry and file change summaries along this branch path.
-    #[serde(default)]
-    pub turn_summaries: Vec<TurnSummary>,
-}
-
-/// Read-only metadata for inspecting a single team member session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberDetailMeta {
-    #[serde(default)]
-    pub team_id: Option<i64>,
-    #[serde(default)]
-    pub team_name: Option<String>,
-    pub session_uid: String,
-    pub name: String,
-    #[serde(default)]
-    pub lead: bool,
-    /// `active`, `running`, `parked`, or `exited`.
-    #[serde(default)]
-    pub status: String,
-}
+pub type PathSnapshot = vf_harness_proto::session::PathSnapshot<PluginRegistration>;
 
 /// User-selected theme preference in the host menu.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,183 +338,6 @@ pub enum GlassPreference {
     Solid,
 }
 
-fn default_context_ratio() -> u8 {
-    60
-}
-
-fn default_context_reserve() -> u64 {
-    16_384
-}
-
-/// Optional per-layer context threshold overrides (`key = "context"`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathContextLimits {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve: Option<u64>,
-}
-
-/// Resolved context fullness and threshold lines for the active branch model.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathContext {
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub used: Option<u64>,
-    #[serde(default)]
-    pub window: Option<u64>,
-    #[serde(default)]
-    pub soft: Option<u64>,
-    #[serde(default)]
-    pub hard: Option<u64>,
-    #[serde(default)]
-    pub effective: Option<u64>,
-    #[serde(default)]
-    pub cap: Option<u64>,
-    #[serde(default = "default_context_ratio")]
-    pub ratio: u8,
-    #[serde(default = "default_context_reserve")]
-    pub reserve: u64,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub pending: Option<PathContextLimits>,
-    #[serde(default)]
-    pub limits_error: Option<String>,
-}
-
-/// One launch-catalog model, its supported named reasoning efforts and what the inference
-/// server last reported for it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PathModelOption {
-    pub id: String,
-    #[serde(default)]
-    pub efforts: Vec<String>,
-    #[serde(flatten, default)]
-    pub status: vf_harness_proto::models::ModelStatus,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// One directory entry returned by `GET /v1/fs/dirs`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsDirEntry {
-    pub path: String,
-    pub display: String,
-    #[serde(default = "default_true")]
-    pub selectable: bool,
-}
-
-/// Response returned by `GET /v1/fs/dirs`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FsDirsResponse {
-    #[serde(default)]
-    pub dirs: Vec<FsDirEntry>,
-}
-
-/// `GET /v1/models`: the catalog with fresh status and the server's wired memory limit.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModelCatalogPage {
-    #[serde(default)]
-    pub models: Vec<PathModelOption>,
-    #[serde(default)]
-    pub wired_limit_bytes: Option<u64>,
-    #[serde(default = "default_true")]
-    pub reachable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_path: Option<String>,
-}
-
-impl Default for ModelCatalogPage {
-    fn default() -> Self {
-        Self {
-            models: Vec::new(),
-            wired_limit_bytes: None,
-            reachable: true,
-            error: None,
-            models_dir: None,
-            endpoint: None,
-            config_path: None,
-        }
-    }
-}
-
-/// Active model and reasoning effort selected for the next run of a branch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathModelSelection {
-    pub model: String,
-    #[serde(default)]
-    pub effort: String,
-}
-
-/// The session's approval mode and the workspace sandbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionsView {
-    pub mode: PermissionMode,
-    pub sandbox: SandboxMode,
-    pub allow_network: bool,
-    #[serde(default)]
-    pub allow_full_access: bool,
-    #[serde(default)]
-    pub has_wider_project_guards: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_plan_mode: Option<PermissionMode>,
-    /// Whether the host has an OS sandbox, which `Sandbox auto` needs.
-    #[serde(default = "default_true")]
-    pub sandbox_available: bool,
-}
-
-impl PermissionsView {
-    /// The sandbox and network a call runs under in this mode. Plan reads only, and sandbox auto
-    /// writes the workspace at most, both without network, whatever the host allows.
-    pub fn effective_boundary(&self) -> (SandboxMode, bool) {
-        match self.mode {
-            PermissionMode::Plan => (SandboxMode::ReadOnly, false),
-            PermissionMode::SandboxAuto => (self.sandbox.min(SandboxMode::WorkspaceWrite), false),
-            PermissionMode::Ask | PermissionMode::FullAccess => (self.sandbox, self.allow_network),
-        }
-    }
-}
-
-/// The name a person sees for an approval mode, everywhere it shows.
-pub fn permission_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Plan => "Plan",
-        PermissionMode::Ask => "Ask",
-        PermissionMode::SandboxAuto => "Sandbox auto",
-        PermissionMode::FullAccess => "Full access",
-    }
-}
-
-/// Context usage carried by a path snapshot so a reload shows the same figure.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathUsage {
-    pub used: u64,
-    #[serde(default)]
-    pub size: Option<u64>,
-    #[serde(default)]
-    pub window_source: Option<String>,
-    #[serde(default)]
-    pub input_tokens: Option<u64>,
-    #[serde(default)]
-    pub output_tokens: Option<u64>,
-    #[serde(default)]
-    pub cache_read_tokens: Option<u64>,
-    #[serde(default)]
-    pub cache_write_tokens: Option<u64>,
-}
-
 /// Prompt usage includes uncached input and both cache counts.
 pub(crate) fn prompt_token_total(input: Option<u64>, read: Option<u64>, write: Option<u64>) -> u64 {
     input.unwrap_or(0)
@@ -663,41 +350,6 @@ pub const BRANCH_SUMMARY_TURN_KEY: &str = "branch_summary";
 
 /// Run ids kept after a terminal state so a late delta cannot revive the run.
 const TERMINAL_RUNS_KEPT: usize = 64;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathRunView {
-    pub id: i64,
-    pub epoch: i64,
-    pub status: String,
-    #[serde(default)]
-    pub turn_key: Option<String>,
-    #[serde(default)]
-    pub resume_turn_key: Option<String>,
-    /// When the run started, in server wall ms.
-    #[serde(default)]
-    pub started_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathRunFailure {
-    pub run: i64,
-    pub message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PathApprovalView {
-    #[serde(default)]
-    pub scope_tags: Vec<String>,
-    pub approval: ApprovalId,
-    pub tool: String,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub args: Value,
-    pub source: ApprovalSource,
-    #[serde(default)]
-    pub session_rule: Option<SessionRuleView>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentBlobRef {
@@ -765,15 +417,26 @@ pub struct DeclaredTheme {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "vf_harness_proto::session::KeybindingSpec")]
 pub struct DeclaredKeybinding {
     pub chord: vf_gpui::input::KeyChord,
     pub command: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ManifestDiagnostic {
-    pub pointer: String,
-    pub message: String,
+impl From<vf_harness_proto::session::KeybindingSpec> for DeclaredKeybinding {
+    fn from(binding: vf_harness_proto::session::KeybindingSpec) -> Self {
+        let chord = binding.chord;
+        Self {
+            command: binding.command,
+            chord: vf_gpui::input::KeyChord {
+                mod_primary: chord.mod_primary,
+                ctrl: chord.ctrl,
+                alt: chord.alt,
+                shift: chord.shift,
+                key: chord.key,
+            },
+        }
+    }
 }
 
 impl PluginRegistration {
@@ -825,62 +488,6 @@ impl Default for PluginRegistration {
             diagnostic: None,
         }
     }
-}
-
-/// What a session row shows at its end, strongest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionStatus {
-    AsksYou,
-    Running,
-    Failed,
-    Idle,
-}
-
-/// Team metadata attached to a team row in `GET /v1/sessions`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamListing {
-    pub id: i64,
-    pub members: u64,
-    #[serde(default)]
-    pub running_members: u32,
-    #[serde(default)]
-    pub last_from: Option<String>,
-}
-
-/// One row of `GET /v1/sessions`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionSummary {
-    pub uid: String,
-    pub workspace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_workspace: Option<String>,
-    /// The title the session has, else the start of its first user message, else empty.
-    pub title: String,
-    pub archived: bool,
-    pub meta_rev: u64,
-    pub branch_count: u64,
-    pub preview: String,
-    pub status: SessionStatus,
-    #[serde(default)]
-    pub running_jobs: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_started_ms: Option<i64>,
-    pub updated_ms: i64,
-    #[serde(default)]
-    pub team: Option<TeamListing>,
-    #[serde(default)]
-    pub isolation: Option<vf_harness_proto::workspace::IsolationKind>,
-}
-
-/// One page of the session list, newest first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionPage {
-    pub sessions: Vec<SessionSummary>,
-    #[serde(default)]
-    pub archived_count: u64,
-    #[serde(default)]
-    pub next: Option<String>,
 }
 
 /// Kernel command a Composer send becomes.
@@ -1318,32 +925,6 @@ pub enum ClientIntent {
         seq: u64,
         query: String,
     },
-}
-
-/// Result status of a read-only context cache probe.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheProbeStatus {
-    Estimated,
-    Disabled,
-    #[default]
-    Unknown,
-}
-
-/// Read-only context cache probe response returned by `POST /v1/sessions/{s}/branches/{b}/context/probe`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextProbeResult {
-    pub status: CacheProbeStatus,
-    #[serde(default)]
-    pub input_tokens: Option<u64>,
-    #[serde(default)]
-    pub reusable_tokens: Option<u64>,
-    #[serde(default)]
-    pub head_node_id: Option<i64>,
-    #[serde(default)]
-    pub branch_rev: u64,
-    #[serde(default)]
-    pub model: Option<String>,
 }
 
 /// Version fence binding a context cache probe to one exact `(session, branch, head, rev, model)`.
@@ -2068,7 +1649,7 @@ impl ClientState {
         {
             self.model_selection = Some(PathModelSelection {
                 model: first.id.clone(),
-                effort: String::new(),
+                effort: Effort::Auto,
             });
         }
     }
@@ -2392,7 +1973,7 @@ impl ClientState {
         {
             perms.pre_plan_mode = prev_pre_plan;
         }
-        let can_sign_out = snap.can_sign_out;
+        let can_sign_out = snap.can_sign_out.unwrap_or_default();
         let workspace_root = snap.workspace.unwrap_or_default();
         let member = snap.member;
         let models = snap.models;
@@ -2415,7 +1996,7 @@ impl ClientState {
             branches,
             nodes: snap.nodes,
             execs: Vec::new(),
-            last_seq: u64::try_from(snap.last_seq).unwrap_or(0),
+            last_seq: snap.last_seq,
             view_revision: snap.view_revision,
             plugins: snap.plugins,
             models: Vec::new(),
@@ -2470,7 +2051,7 @@ impl ClientState {
                         phase,
                         turn_key: run.turn_key,
                         resume_turn_key: run.resume_turn_key,
-                        started_ms: run.started_ms.unwrap_or(0),
+                        started_ms: run.started_ms,
                         elapsed_s: 0,
                         streaming_text: String::new(),
                         streaming_reasoning: String::new(),
@@ -2897,11 +2478,12 @@ impl ClientState {
                     window_source: self
                         .usage_detail
                         .as_ref()
-                        .and_then(|u| u.window_source.clone()),
+                        .and_then(|u| u.window_source),
                     input_tokens,
                     output_tokens,
                     cache_read_tokens,
                     cache_write_tokens,
+                    ..PathUsage::default()
                 });
             }
             ServerEvent::ApprovalRequested {
@@ -3527,14 +3109,11 @@ impl ClientState {
         })
     }
 
-    /// Fences the active SSE stream on 401 or explicit sign-out so stale events can no longer
-    /// mutate state while preserving any in-progress composer drafts.
-    pub fn fence_stream_for_sign_in(&mut self, message: impl Into<String>) {
+    /// Drops late events and probes when the stream can no longer update this address.
+    pub fn fence_stream(&mut self, status: ConnectionStatus) {
         self.stream_fenced = true;
         self.context_probe = None;
-        self.connection = ConnectionStatus::LoadError {
-            message: message.into(),
-        };
+        self.connection = status;
     }
 
     /// Captures the current `(session, branch, head, rev, model)` version fence for context probing.
@@ -5146,7 +4725,7 @@ mod tests {
                 status: "running".to_owned(),
                 turn_key: None,
                 resume_turn_key: None,
-                started_ms: None,
+                ..PathRunView::default()
             }),
             failure: None,
             approvals: Vec::new(),
@@ -5164,7 +4743,7 @@ mod tests {
             wired_limit_bytes: None,
             selection: None,
             context: None,
-            can_sign_out: false,
+            steer: Vec::new(),            branch_map: Vec::new(),            can_sign_out: None,
             workspace: None,
             member: None,
             jobs: Vec::new(),
@@ -5403,7 +4982,7 @@ mod tests {
             wired_limit_bytes: None,
             selection: None,
             context: None,
-            can_sign_out: false,
+            steer: Vec::new(),            branch_map: Vec::new(),            can_sign_out: None,
             workspace: None,
             member: None,
             jobs: Vec::new(),
@@ -5598,7 +5177,7 @@ mod tests {
             wired_limit_bytes: None,
             selection: None,
             context: None,
-            can_sign_out: false,
+            steer: Vec::new(),            branch_map: Vec::new(),            can_sign_out: None,
             workspace: None,
             member: None,
             jobs: Vec::new(),

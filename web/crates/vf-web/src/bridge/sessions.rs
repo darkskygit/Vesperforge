@@ -185,8 +185,8 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
     let mut model = Vec::new();
     if let Some(sel) = &state.model_selection {
         model.push(row("Model", sel.model.clone()));
-        if !sel.effort.is_empty() {
-            model.push(row("Effort", sel.effort.clone()));
+        if sel.effort != vf_harness_proto::models::Effort::Auto {
+            model.push(row("Effort", sel.effort.as_str().to_owned()));
         }
     } else if let Some(ctx) = state.context.as_ref().filter(|c| !c.model.is_empty()) {
         model.push(row("Model", ctx.model.clone()));

@@ -858,6 +858,13 @@ const UNDO_TOAST_MS: u64 = 6_000;
 /// How long `Mod+Z` can undo the last diff revert.
 const DIFF_UNDO_TTL_MS: u64 = 60_000;
 
+#[cfg(any(target_arch = "wasm32", test))]
+const EVENT_NEEDS_RENDER: u32 = 1;
+#[cfg(any(target_arch = "wasm32", test))]
+const EVENT_REFRESH_DIFF: u32 = 1 << 1;
+#[cfg(any(target_arch = "wasm32", test))]
+const EVENT_SURFACE_DOC_PATCH: u32 = 1 << 2;
+
 impl VfWebApp {
     pub fn composer_has_slash_matches(&self) -> bool {
         let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
@@ -1240,7 +1247,7 @@ impl VfWebApp {
             self.state.models_checked = false;
             self.state.model_selection = Some(crate::state::PathModelSelection {
                 model: selected,
-                effort: String::new(),
+                effort: vf_harness_proto::models::Effort::Auto,
             });
         }
         if let Some(page) = self.demo.empty_catalog_page.clone() {
@@ -2167,21 +2174,27 @@ impl VfWebApp {
             .map(ToOwned::to_owned)
     }
 
-    pub fn ingest_team_event(&mut self, ev: team::TeamEvent) -> bool {
-        self.note_motion_event();
+    pub fn ingest_team_event(&mut self, ev: team::TeamEvent) -> u32 {
+        const TEAM_EVENT_NEEDS_RENDER: u32 = 1;
+        const TEAM_EVENT_NEEDS_SNAPSHOT: u32 = 1 << 1;
+
         if self.state.stream_fenced {
-            return false;
+            return 0;
         }
         let Some(team) = self.team.as_mut() else {
-            return false;
+            return TEAM_EVENT_NEEDS_RENDER;
         };
-        self.state.connection = crate::state::ConnectionStatus::Connected;
-        if matches!(&ev, team::TeamEvent::Journal(event) if event.seq > team.snapshot.last_seq) {
+        if let team::TeamEvent::Journal(event) = &ev {
+            if event.seq <= team.snapshot.last_seq {
+                return 0;
+            }
             self.sessions.stale = true;
         }
+        self.state.connection = crate::state::ConnectionStatus::Connected;
         let refresh = team.apply_event(ev);
         team.sync_questions(self.now_ms);
-        refresh
+        self.note_motion_event();
+        TEAM_EVENT_NEEDS_RENDER | if refresh { TEAM_EVENT_NEEDS_SNAPSHOT } else { 0 }
     }
 
     pub fn active_team_id(&self) -> Option<i64> {
@@ -2369,6 +2382,40 @@ impl VfWebApp {
     fn is_active_branch(&self, session_uid: &str, branch_id: &str) -> bool {
         self.state.session.as_ref().is_some_and(|s| s.uid == session_uid)
             && self.state.active_branch_id() == Some(branch_id)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn ingest_wire_event(&mut self, env: vf_harness_proto::events::Envelope) -> u32 {
+        use vf_harness_proto::events::ServerEvent;
+        use vf_harness_proto::tree::ExecStatus;
+
+        if env.seq.is_some_and(|seq| seq > 0 && seq <= self.state.last_seq) {
+            return 0;
+        }
+        let flags = match &env.ev {
+            ServerEvent::DocPatch { session_uid, .. }
+                if !self.state.matches_session(session_uid)
+                    && !self.sessions.rows.iter().chain(&self.sessions.archived_rows)
+                        .any(|row| row.uid == *session_uid) => 0,
+            ServerEvent::DocPatch { .. } => EVENT_NEEDS_RENDER | EVENT_SURFACE_DOC_PATCH,
+            ServerEvent::PluginViewPatch(patch)
+                if !self.state.matches_session(&env.addr.session)
+                    || !self.state.plugin_registrations.contains_key(&patch.plugin_id) => 0,
+            ServerEvent::ToolCallUpdated {
+                status: ExecStatus::Done | ExecStatus::Failed | ExecStatus::Denied, ..
+            } | ServerEvent::FileRollbackSettled { .. } => EVENT_NEEDS_RENDER | EVENT_REFRESH_DIFF,
+            ServerEvent::RunState { phase, .. } if *phase != RunPhase::Running => {
+                EVENT_NEEDS_RENDER | EVENT_REFRESH_DIFF
+            }
+            _ => EVENT_NEEDS_RENDER,
+        };
+        if flags != 0 && !self.state.stream_fenced {
+            self.ingest_server_event(ServerEventEnvelope {
+                seq: env.seq.unwrap_or(0),
+                event: env.ev,
+            });
+        }
+        flags
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
@@ -2846,11 +2893,7 @@ impl VfWebApp {
         if self.address_loading {
             return None;
         }
-        let offline = matches!(
-            self.state.connection,
-            crate::state::ConnectionStatus::Reconnecting { .. }
-                | crate::state::ConnectionStatus::LoadError { .. }
-        );
+        let offline = self.state.connection.is_offline();
         let session_uid = self.state.session.as_ref()?.uid.clone();
         if session_uid.is_empty() {
             return None;
@@ -2974,11 +3017,7 @@ impl VfWebApp {
             });
             return;
         }
-        let offline = matches!(
-            self.state.connection,
-            crate::state::ConnectionStatus::Reconnecting { .. }
-                | crate::state::ConnectionStatus::LoadError { .. }
-        );
+        let offline = self.state.connection.is_offline();
         let same_session = self
             .state
             .session

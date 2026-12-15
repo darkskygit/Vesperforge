@@ -1,7 +1,6 @@
 //! Parse and validate declarative plugin manifests before any provider can run.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::net::IpAddr;
 use std::path::{Component, Path};
 
@@ -12,33 +11,11 @@ use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr, validate_template};
 use vf_harness_proto::ext::{
     L0Rule, PluginCapabilities, PluginRunner, PluginTool, PluginToolClass, SandboxMode, ToolDecision,
 };
+pub use vf_harness_proto::session::{KeyChordSpec, KeybindingSpec, ManifestDiagnostic as Diagnostic};
 use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, check_view_tools, validate_view_title};
 
 use super::decl::{CliTemplateArg, CliTemplateSpec};
 use super::hooks::HookPoint;
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct Diagnostic {
-    pub pointer: String,
-    pub message: String,
-}
-
-impl Diagnostic {
-    pub(crate) fn new(pointer: impl Into<String>, message: impl fmt::Display) -> Self {
-        Self {
-            pointer: pointer.into(),
-            message: message.to_string(),
-        }
-    }
-}
-
-impl fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.pointer, self.message)
-    }
-}
-
-impl std::error::Error for Diagnostic {}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,21 +25,6 @@ pub struct CommandSpec {
     pub description: String,
     #[serde(default)]
     pub template: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct KeybindingSpec {
-    pub chord: KeyChordSpec,
-    pub command: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct KeyChordSpec {
-    pub mod_primary: bool,
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub key: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

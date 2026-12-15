@@ -85,9 +85,12 @@ pub(crate) fn build_agent(
             .iter()
             .rev()
             .find_map(|entry| match entry {
-                TeamFeedEntry::Run { member, status, at_ms, .. } if member == uid => {
+                TeamFeedEntry::Run { member, status, at_ms, seq, .. } if member == uid => {
                     Some(status == "failed" && !team.snapshot.activity.iter().any(|post| {
-                        post.from.as_deref() == Some(uid) && post.created_ms > *at_ms
+                        post.from.as_deref() == Some(uid) && match (post.seq, seq) {
+                            (Some(post), Some(run)) => post > *run,
+                            _ => post.created_ms > *at_ms,
+                        }
                     }))
                 }
                 TeamFeedEntry::Post(post) if post.from.as_deref() == Some(uid) => Some(false),
@@ -167,7 +170,7 @@ fn last_post<'a>(team: &'a TeamState, uid: &str) -> Option<&'a str> {
     });
     main.chain(&team.snapshot.activity)
         .filter(|post| post.from.as_deref() == Some(uid) && !post.body.trim().is_empty())
-        .max_by_key(|post| (post.created_ms, post.message))
+        .max_by_key(|post| (post.seq, post.created_ms, post.message))
         .map(|post| post.body.as_str())
 }
 
@@ -267,5 +270,34 @@ pub(crate) fn fixture_team_listing(team: &TeamState) -> crate::state::SessionSum
             last_from: None,
         }),
         isolation: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_harness_proto::team::{TeamEvent, TeamSnapshot};
+
+    #[test]
+    fn newer_logical_activity_clears_failure_after_the_clock_rolls_back() {
+        let snapshot: TeamSnapshot = serde_json::from_value(serde_json::json!({
+            "team":1, "lead":"lead", "last_seq":1,
+            "members":[{"session":"worker","name":"Worker","status":"active"}],
+            "main":[{"type":"run","member":"worker","run":2,"status":"failed","at_ms":5000,"seq":10}],
+            "activity":[{"message":3,"from":"worker","created_ms":6000,"seq":9,"body":"Older activity"}]
+        })).unwrap();
+        let mut team = TeamState::new(snapshot);
+        assert_eq!(build_agent(&team, "worker", None).unwrap().shape, MemberShape::Failed);
+        for kind in ["handoff", "post"] {
+            let event: TeamEvent = serde_json::from_value(serde_json::json!({
+                "seq":team.snapshot.last_seq + 1, "kind":"post",
+                "subject":{"post":{"message":4,"from":"worker","created_ms":4000,
+                    "seq":11,"body":kind,"kind":kind}}
+            })).unwrap();
+            team.apply_event(event);
+            assert_eq!(build_agent(&team, "worker", None).unwrap().shape, MemberShape::Idle);
+            assert_eq!(last_post(&team, "worker"), Some(kind));
+            team.snapshot.activity.retain(|post| post.seq != Some(11));
+        }
     }
 }

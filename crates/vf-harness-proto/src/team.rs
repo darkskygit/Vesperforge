@@ -108,6 +108,9 @@ pub struct TeamWait {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamPostView {
     pub message: i64,
+    /// Global commit order across posts, runs and handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default)]
     pub from: Option<String>,
     #[serde(default)]
@@ -161,10 +164,28 @@ pub enum TeamFeedEntry {
         status: String,
         at_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         applied: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff_stats: Option<TeamDiffStats>,
     },
+}
+
+impl TeamFeedEntry {
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Post(post) => post.seq,
+            Self::Run { seq, .. } => *seq,
+        }
+    }
+
+    pub fn set_seq(&mut self, order: Option<u64>) {
+        match self {
+            Self::Post(post) => post.seq = order,
+            Self::Run { seq, .. } => *seq = order,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

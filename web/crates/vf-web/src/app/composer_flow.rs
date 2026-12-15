@@ -396,11 +396,7 @@ impl VfWebApp {
     }
 
     pub(super) fn is_offline(&self) -> bool {
-        matches!(
-            self.state.connection,
-            crate::state::ConnectionStatus::Reconnecting { .. }
-                | crate::state::ConnectionStatus::LoadError { .. }
-        )
+        self.state.connection.is_offline()
     }
 
     pub(super) fn clear_stale_sent_steers(&mut self) {

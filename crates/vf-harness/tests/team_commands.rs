@@ -1325,7 +1325,15 @@ fn check_team_fixture(mut snapshot: Value, members: &[(&str, &str)], fixture: &s
     const FIXTURE_EPOCH_MS: i64 = 1_781_532_000_000;
     let mut latest = FIXTURE_EPOCH_MS;
     for feed in ["main", "activity"] {
+        let mut previous = None;
         for entry in snapshot[feed].as_array_mut().unwrap() {
+            // Global commit numbers vary with member scheduling. Check order while
+            // keeping the published fixtures readable by clients that omit sequence.
+            if let Some(seq) = entry.as_object_mut().unwrap().remove("seq") {
+                let seq = seq.as_u64().unwrap();
+                assert!(previous.is_none_or(|previous| seq > previous), "{fixture}: {feed}");
+                previous = Some(seq);
+            }
             if let Some(id) = entry["message"].as_i64() {
                 let at = FIXTURE_EPOCH_MS + 1000 * id;
                 latest = latest.max(at);

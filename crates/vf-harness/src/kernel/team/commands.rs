@@ -617,6 +617,7 @@ fn commit_retirement(
         run: 0,
         status: "retired".to_owned(),
         at_ms,
+        seq: None,
         applied: Some(*applied),
         diff_stats: Some(*stats),
     };

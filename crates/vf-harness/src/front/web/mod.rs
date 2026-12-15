@@ -20,9 +20,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Router};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use vf_harness_proto::session::{FsDirEntry, FsDirsResponse};
 use vf_harness_proto::events::{ActionResponse, BtwFrame, BtwRequest, KernelCommand};
 use vf_harness_proto::rollback::{
     FileRollbackDiffRequest, FileRollbackPreflight, FileRollbackUndoPreflight,
@@ -37,7 +38,7 @@ use vf_harness_proto::workspace::{
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
 use crate::kernel::model::{ContextProbeQuery, Delta};
 use crate::kernel::sessions::{SessionQuery, SessionUpdate};
-use crate::kernel::{Cursor, HostInjection, KernelError, PathSnapshot, Secret, SessionKernel};
+use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
 
 /// Largest accepted upload.
 const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -840,13 +841,6 @@ async fn rollback_undo_preflight(
     .await
 }
 
-#[derive(Serialize)]
-struct WebSnapshot {
-    #[serde(flatten)]
-    path: PathSnapshot,
-    can_sign_out: bool,
-}
-
 async fn snapshot(
     State(state): State<AppState>,
     Path((session, branch)): Path<(String, String)>,
@@ -860,14 +854,10 @@ async fn snapshot(
         return error(err);
     }
     match state.kernel.snapshot(&addr) {
-        Ok(path) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(WebSnapshot {
-                path,
-                can_sign_out: auth.is_some_and(|Extension(source)| source.can_sign_out()),
-            }),
-        )
-            .into_response(),
+        Ok(mut path) => {
+            path.can_sign_out = Some(auth.is_some_and(|Extension(source)| source.can_sign_out()));
+            ([(header::CACHE_CONTROL, "no-store")], Json(path)).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -1105,19 +1095,6 @@ struct FsDirsQuery {
     prefix: String,
     #[serde(default)]
     limit: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct FsDirEntry {
-    path: String,
-    display: String,
-    selectable: bool,
-}
-
-#[derive(Serialize)]
-struct FsDirsResponse {
-    dirs: Vec<FsDirEntry>,
-    has_more: bool,
 }
 
 /// Read-only directory completion for workspace selection. Never calls `stat`, `realpath` or
@@ -1862,18 +1839,10 @@ async fn retire_team_member(
     }
 }
 
-#[derive(Serialize)]
-struct WebTeamSnapshot {
-    #[serde(flatten)]
-    view: vf_harness_proto::team::TeamSnapshot,
-    /// Committed change log sequence of each entry in `main`.
-    main_seq: Vec<Option<u64>>,
-}
-
 /// The read-only view of one team for its lead's page. It holds committed posts and states only.
 async fn team_snapshot(State(state): State<AppState>, Path(team): Path<i64>) -> Response {
-    match tokio::task::spawn_blocking(move || state.kernel.team_snapshot_with_order(team)).await {
-        Ok(Ok((view, main_seq))) => ([(header::CACHE_CONTROL, "no-store")], Json(WebTeamSnapshot { view, main_seq })).into_response(),
+    match tokio::task::spawn_blocking(move || state.kernel.team_snapshot(team)).await {
+        Ok(Ok(view)) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
         Ok(Err(err)) => error(err),
         Err(err) => error(KernelError::Io(std::io::Error::other(err))),
     }

@@ -1,4 +1,5 @@
 use crate::ui::button::{ButtonHit, ButtonKind, button, icon_button};
+use crate::ui::status::{StatusDot, status_dot};
 use crate::ui::surface::{FloatDepth, FloatKind, Plates, float};
 use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, ReloadStageStatus};
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -373,13 +374,24 @@ impl HostMenuControls {
 pub const HOST_MENU_W: f32 = 256.0;
 pub const HOST_MENU_PLUGINS_W: f32 = 420.0;
 
-/// The connection row shows only while the connection needs attention.
-fn connection_issue(state: &ClientState) -> Option<(bool, &'static str)> {
-    match &state.connection {
-        ConnectionStatus::Reconnecting { .. } => Some((false, "Reconnecting…")),
-        ConnectionStatus::LoadError { .. } => Some((true, "Sign in required")),
-        ConnectionStatus::Connected | ConnectionStatus::LoadingHistory => None,
-    }
+fn connection_issue(state: &ClientState) -> Option<(StatusDot, &str, Option<(&str, &str)>)> {
+    use crate::state::UnavailableTarget;
+
+    let reconnect = Some(("Reconnect", "ring0:reconnect"));
+    Some(match &state.connection {
+        ConnectionStatus::Reconnecting { .. } => (StatusDot::Attention, "Reconnecting…", reconnect),
+        ConnectionStatus::AuthRequired => (StatusDot::Failed, "Sign in required", Some(("Sign in", "ring0:open_recovery"))),
+        ConnectionStatus::Unavailable { target } => (
+            StatusDot::Failed,
+            match target {
+                UnavailableTarget::Session => "This session is no longer available",
+                UnavailableTarget::Team => "This team is no longer available",
+            },
+            None,
+        ),
+        ConnectionStatus::Error { message } => (StatusDot::Failed, message, reconnect),
+        ConnectionStatus::Connected | ConnectionStatus::LoadingHistory => return None,
+    })
 }
 
 /// Renders the host menu under its button: appearance, notifications, Safe mode and
@@ -730,36 +742,51 @@ fn render_menu_rows(
     );
     y += MENU_ROW_H;
 
-    if let Some((signed_out, text)) = connection_issue(state) {
+    if let Some((dot, text, action)) = connection_issue(state) {
         y = menu_separator(scene, pal, rect, y);
         let row = row_at(y);
         let cy = row.y + row.h * 0.5;
-        use crate::ui::status::{StatusDot, status_dot};
-        status_dot(scene, pal, row.x + MENU_TEXT_X, cy, if signed_out { StatusDot::Failed } else { StatusDot::Attention });
-        let key = if signed_out { "Sign in" } else { "Reconnect" };
-        let kw = measurer.measure_width(key, meta.size, false) + 16.0;
-        let key_rect = Rect::new(row_right(row) - kw, cy - 11.0, kw, 22.0);
+        status_dot(scene, pal, row.x + MENU_TEXT_X, cy, dot);
+        let mut right = row_right(row);
+        if let Some((label, action)) = action {
+            let w = measurer.measure_width(label, meta.size, false) + 16.0;
+            let key = Rect::new(right - w, cy - 11.0, w, 22.0);
+            menu_row_hover(scene, pal, key, "host_menu:reconnect");
+            crate::ui::keycap(scene, pal, key, label, crate::ui::KeycapStyle::Action);
+            scene.push_hit(HitRegion {
+                id: "host_menu:reconnect".to_owned(),
+                rect: key,
+                cursor: CursorKind::Pointer,
+                action: action.to_owned(),
+                payload: String::new(),
+            });
+            right = key.x - 6.0;
+        }
+        let x = row.x + MENU_TEXT_X + 12.0;
+        let available = (right - x).max(0.0);
+        let text = if matches!(state.connection, ConnectionStatus::Error { .. })
+            && measurer.measure_width(text, ui.size, false) > available
+        {
+            let mut prefix: String = text.chars().take(80).collect();
+            while measurer.measure_width(&format!("{prefix}…"), ui.size, false) > available {
+                if prefix.pop().is_none() { break; }
+            }
+            std::borrow::Cow::Owned(format!("{prefix}…"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         scene.text(
-            row.x + MENU_TEXT_X + 12.0,
+            x,
             row.y + (row.h - ui.line_height) * 0.5,
-            text,
+            text.as_ref(),
             pal.fg1,
             ui.size,
             ui.line_height,
             false,
             FontWeight::Regular,
             false,
-            Some((key_rect.x - row.x - MENU_TEXT_X - 18.0).max(0.0)),
+            Some(available),
         );
-        menu_row_hover(scene, pal, key_rect, "host_menu:reconnect");
-        crate::ui::keycap(scene, pal, key_rect, key, crate::ui::KeycapStyle::Action);
-        scene.push_hit(HitRegion {
-            id: "host_menu:reconnect".to_owned(),
-            rect: key_rect,
-            cursor: CursorKind::Pointer,
-            action: "ring0:reconnect".to_owned(),
-            payload: String::new(),
-        });
         y += MENU_ROW_H;
     }
 

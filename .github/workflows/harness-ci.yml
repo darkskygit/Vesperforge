@@ -9,6 +9,7 @@ on:
       - 'tools/capture_visual_fixtures.mjs'
       - 'tools/harness_web_e2e.mjs'
       - 'tools/harness_interaction_e2e.mjs'
+      - 'tools/harness_sse_test.mjs'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -21,6 +22,7 @@ on:
       - 'tools/capture_visual_fixtures.mjs'
       - 'tools/harness_web_e2e.mjs'
       - 'tools/harness_interaction_e2e.mjs'
+      - 'tools/harness_sse_test.mjs'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -123,6 +125,9 @@ jobs:
 
       - name: Test the Web visual fixtures
         run: cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+
+      - name: Test the browser event transport
+        run: node --test tools/harness_sse_test.mjs
 
       - name: Install wasm-bindgen from the Web lockfile version
         run: |

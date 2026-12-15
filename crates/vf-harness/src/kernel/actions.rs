@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use vf_harness_proto::events::{Envelope, HostAction, ServerEvent};
 use vf_harness_proto::ext::{Origin, PluginRunner, PluginToolClass, SandboxMode};
+use vf_harness_proto::session::{PermissionRisk, PluginPermission, PluginPermissionDiff, PluginTier, PreviousTrustInfo};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::{Ack, KernelError, SessionKernel, lock, op_fingerprint, tree};
@@ -117,10 +118,8 @@ fn string<'a>(input: &'a Value, field: &str) -> Result<&'a str, KernelError> {
         .ok_or_else(|| KernelError::Invalid(format!("missing {field}")))
 }
 
-fn permission_text(item: &Value) -> String {
-    let verb = item["verb"].as_str().unwrap_or_default();
-    let detail = item["detail"].as_str().unwrap_or_default();
-    format!("{verb} {detail}")
+fn permission_text(item: &PluginPermission) -> String {
+    format!("{} {}", item.verb, item.detail)
 }
 
 fn capability_labels(manifest: &Manifest) -> Vec<String> {
@@ -745,10 +744,10 @@ impl SessionKernel {
         manifest: &Manifest,
         has_surfaces: bool,
         origin: Origin,
-    ) -> (&'static str, Option<String>, Vec<Value>) {
+    ) -> (PluginTier, Option<String>, Vec<PluginPermission>) {
         let mut permissions = Vec::new();
-        let mut permission = |verb: &str, detail: String, risk: &str| {
-            permissions.push(json!({"verb": verb, "detail": detail, "risk": risk}));
+        let mut permission = |verb: &str, detail: String, risk| {
+            permissions.push(PluginPermission { verb: verb.to_owned(), detail, risk });
         };
         let network = manifest.capabilities.network.as_ref();
         let network_summary = match network {
@@ -764,14 +763,14 @@ impl SessionKernel {
         };
         let (tier, summary) = match &manifest.runner {
             PluginRunner::Declarative if !manifest.cli_tools.is_empty() => (
-                "C1",
+                PluginTier::C1,
                 Some("Runs inside the OS sandbox. Read only. Network off.".to_owned()),
             ),
-            PluginRunner::Declarative => ("A", None),
+            PluginRunner::Declarative => (PluginTier::A, None),
             PluginRunner::JsWorker { entry } => {
-                permission("Runs", run_detail(entry.clone()), "elevated");
+                permission("Runs", run_detail(entry.clone()), PermissionRisk::Elevated);
                 (
-                    "B",
+                    PluginTier::B,
                     Some(crate::js_worker::sandbox_summary(
                         self.inner.plugin_host.timeout(),
                         network_summary,
@@ -779,7 +778,7 @@ impl SessionKernel {
                 )
             }
             PluginRunner::Command { argv } => {
-                permission("Runs", run_detail(argv.join(" ")), "high");
+                permission("Runs", run_detail(argv.join(" ")), PermissionRisk::High);
                 let writes = !manifest.capabilities.tools.is_empty()
                     && self
                         .inner
@@ -794,34 +793,34 @@ impl SessionKernel {
                                     || !policy.additional_writable_roots.is_empty())
                         });
                 let access = if writes { "Workspace write." } else { "Read only." };
-                ("C1", Some(format!("Runs inside the OS sandbox. {access} {network_summary}")))
+                (PluginTier::C1, Some(format!("Runs inside the OS sandbox. {access} {network_summary}")))
             }
         };
         if let Some(network) = network {
             if network.raw_sockets {
-                permission("Connects to", "any address on the network and the internet".into(), "high");
+                permission("Connects to", "any address on the network and the internet".into(), PermissionRisk::High);
             } else {
-                permission("Connects to", network.endpoints.join(", "), "elevated");
+                permission("Connects to", network.endpoints.join(", "), PermissionRisk::Elevated);
             }
         }
         if has_surfaces {
             permission(
                 "Runs",
                 "scripts in an isolated browser frame".to_owned(),
-                "elevated",
+                PermissionRisk::Elevated,
             );
         }
         for point in &manifest.capabilities.points {
             let (verb, risk) = match point.as_str() {
-                "prepare_tool_args" | "pre_request" => ("Rewrites", "elevated"),
-                "tool_guard" | "pre_tool" => ("Votes on", "elevated"),
-                "driver" => ("Drives", "high"),
-                _ => ("Hooks", "plain"),
+                "prepare_tool_args" | "pre_request" => ("Rewrites", PermissionRisk::Elevated),
+                "tool_guard" | "pre_tool" => ("Votes on", PermissionRisk::Elevated),
+                "driver" => ("Drives", PermissionRisk::High),
+                _ => ("Hooks", PermissionRisk::Plain),
             };
             permission(verb, point.clone(), risk);
         }
         for command in &manifest.capabilities.commands {
-            permission("Adds", format!("/{command}"), "plain");
+            permission("Adds", format!("/{command}"), PermissionRisk::Plain);
         }
         for tool in &manifest.capabilities.tools {
             if tool.class() == PluginToolClass::Actuate {
@@ -829,9 +828,9 @@ impl SessionKernel {
                 if !tool.confirm_domains().is_empty() {
                     detail.push_str(&format!(", asks every time for {}", tool.confirm_domains().join(", ")));
                 }
-                permission("Controls", detail, "high");
+                permission("Controls", detail, PermissionRisk::High);
             } else if !matches!(manifest.runner, PluginRunner::Declarative) {
-                permission("Adds", tool.name().to_owned(), "plain");
+                permission("Adds", tool.name().to_owned(), PermissionRisk::Plain);
             }
         }
         for tool in &manifest.cli_tools {
@@ -843,20 +842,20 @@ impl SessionKernel {
                     CliTemplateArg::Parameter { param } => format!("{{{param}}}"),
                 })
                 .collect();
-            permission("Runs", format!("{}: {}", tool.name, argv.join(" ")), "high");
+            permission("Runs", format!("{}: {}", tool.name, argv.join(" ")), PermissionRisk::High);
         }
         if manifest.capabilities.state {
-            permission("Stores", "branch and session state".to_owned(), "plain");
+            permission("Stores", "branch and session state".to_owned(), PermissionRisk::Plain);
         }
         if let Some(records) = &manifest.capabilities.records {
             permission("Records", format!("{} for {} days, up to {} MB",
-                records.streams.join(", "), records.retention_days, records.max_mb), "plain");
+                records.streams.join(", "), records.retention_days, records.max_mb), PermissionRisk::Plain);
         }
         if !manifest.capabilities.tasks.is_empty() {
-            permission("Uses", "the local image service".into(), "high");
+            permission("Uses", "the local image service".into(), PermissionRisk::High);
         }
         for slot in &manifest.capabilities.slots {
-            permission("Renders", slot.clone(), "plain");
+            permission("Renders", slot.clone(), PermissionRisk::Plain);
         }
         (tier, summary, permissions)
     }
@@ -894,7 +893,7 @@ impl SessionKernel {
                     || (Vec::new(), Vec::new()),
                     |old| {
                         let adds = permissions.iter().filter(|item| !old.contains(item))
-                        .map(|item| json!({"detail": permission_text(item), "risk": item["risk"]}))
+                        .map(|item| PluginPermissionDiff { detail: permission_text(item), risk: item.risk })
                         .collect();
                         let removes = old
                             .iter()
@@ -914,9 +913,7 @@ impl SessionKernel {
                     .filter(|_| trusted_at != 0)
                     .unwrap_or_else(|| "unknown date".to_owned()))
             })?;
-            previous_trust = Some(
-                json!({"content_hash": hash, "trusted_at": trusted_at, "adds": adds, "removes": removes}),
-            );
+            previous_trust = Some(PreviousTrustInfo { content_hash: hash, trusted_at, adds, removes });
         }
         let events = self.write(|tx| {
             let session = tree::session(tx, &addr.session)?;
@@ -1492,26 +1489,26 @@ class = "actuate"
 "#);
         let manifest = Manifest::parse(&source).unwrap();
         let (_, summary, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, false, Origin::Project);
-        assert_eq!(permissions, vec![
+        assert_eq!(json!(permissions), json!([
             json!({"verb":"Runs","detail":"service.js in the background while this workspace is open","risk":"elevated"}),
             json!({"verb":"Connects to","detail":endpoints.join(", "),"risk":"elevated"}),
             json!({"verb":"Controls","detail":"devices with device_set, asks every time for lock, alarm","risk":"high"}),
             json!({"verb":"Controls","detail":"devices with light_set","risk":"high"}),
             json!({"verb":"Records","detail":"power, voltage for 14 days, up to 32 MB","risk":"plain"}),
-        ]);
+        ]));
         assert_eq!(summary.as_deref(), Some("Runs in a JS worker inside the OS sandbox. Read only. Network only to the addresses above. 64 MiB memory, 1 MiB stack, 2 s per call."));
         assert_eq!(capability_labels(&manifest), ["tools", "services", "network", "records"]);
         let (_, _, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, true, Origin::UserGlobal);
-        assert_eq!(permissions[0]["detail"], "service.js in the background while the harness is running");
-        assert_eq!(permissions[2], json!({"verb":"Runs","detail":"scripts in an isolated browser frame","risk":"elevated"}));
+        assert_eq!(permissions[0].detail, "service.js in the background while the harness is running");
+        assert_eq!(json!(permissions[2]), json!({"verb":"Runs","detail":"scripts in an isolated browser frame","risk":"elevated"}));
 
         let native = source.replace("entry = \"service.js\"", "run = [\"./bridge\", \"serve\"]")
             .replace("autostart = true", "autostart = false")
             .replace(&format!("endpoints = {endpoints:?}"), "raw_sockets = true");
         let manifest = Manifest::parse(&native).unwrap();
         let (_, summary, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, false, Origin::Project);
-        assert_eq!(permissions[0], json!({"verb":"Runs","detail":"./bridge serve in the background after its first use","risk":"high"}));
-        assert_eq!(permissions[1], json!({"verb":"Connects to","detail":"any address on the network and the internet","risk":"high"}));
+        assert_eq!(json!(permissions[0]), json!({"verb":"Runs","detail":"./bridge serve in the background after its first use","risk":"high"}));
+        assert_eq!(json!(permissions[1]), json!({"verb":"Connects to","detail":"any address on the network and the internet","risk":"high"}));
         assert_eq!(summary.as_deref(), Some("Runs inside the OS sandbox. Read only. Network unrestricted."));
     }
 

@@ -29,7 +29,7 @@ const SCOPES: [&str; 3] = ["team_mail", "team_wake", "team_run"];
 /// the predicate of `idx_change_log_team` word for word, with literals and not parameters, so
 /// each member's events are one range of that index.
 pub(super) const EVENTS: &str = "SELECT json_extract(c.payload_json, '$.ev.value.seq') AS team_seq,
-        s.uid, json_extract(c.payload_json, '$.ev.value')
+        s.uid, json_extract(c.payload_json, '$.ev.value'), c.seq
      FROM member m JOIN change_log c ON c.session_id = m.session_id
      JOIN session s ON s.id = c.session_id
      WHERE m.team_id = ?1
@@ -86,7 +86,6 @@ struct MemberContextInput {
 
 struct SnapshotData {
     snapshot: TeamSnapshot,
-    main_seq: Vec<Option<u64>>,
     workspace: PathBuf,
     member_contexts: Vec<MemberContextInput>,
     db_changes: BTreeMap<String, Vec<(String, String)>>,
@@ -246,62 +245,6 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             });
         }
     }
-    let main_posts = posts(
-        conn,
-        team,
-        "AND (m.target = 'user' OR m.source_node IS NULL)",
-        None,
-    )?;
-    let mut activity: Vec<_> = posts(
-        conn,
-        team,
-        "AND m.target <> 'user' AND m.source_node IS NOT NULL",
-        None,
-    )?.into_iter().map(|post| ((post.message, false, post.message), post)).collect();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT * FROM (
-                SELECT n.id, s.uid, n.body, n.created_ms,
-                    COALESCE((SELECT MAX(msg.id) FROM message msg JOIN node source ON source.id = msg.source_node
-                        WHERE source.session_id = n.session_id AND source.id < n.id), 0)
-                FROM node n
-                JOIN member m ON m.session_id = n.session_id
-                JOIN session s ON s.id = n.session_id
-                WHERE m.team_id = ?1 AND n.kind = 'compaction'
-                ORDER BY n.id DESC LIMIT ?2
-             ) ORDER BY 1",
-        )?;
-        let handoffs = stmt.query_map(params![team, POSTS as i64], |row| {
-            let node = row.get(0)?;
-            let anchor = row.get(4)?;
-            Ok(((anchor, true, node), PostView {
-                message: node,
-                from: Some(row.get(1)?),
-                from_team: None,
-                to: "handoff".to_owned(),
-                body: row.get(2)?,
-                reply_to: None,
-                needs_reply: false,
-                created_ms: row.get(3)?,
-                options: Vec::new(),
-                multiple: false,
-                allow_custom: false,
-                answered: false,
-                selected_ids: Vec::new(),
-                deliveries: Vec::new(),
-                kind: Some("handoff".to_owned()),
-            }))
-        })?;
-        for entry in handoffs {
-            activity.push(entry?);
-        }
-    }
-    activity.sort_by_key(|(key, _)| *key);
-    if activity.len() > POSTS {
-        let drop_n = activity.len() - POSTS;
-        activity.drain(..drop_n);
-    }
-    let activity = activity.into_iter().map(|(_, post)| post).collect();
     let mut commits = HashMap::new();
     {
         let mut stmt = conn.prepare_cached(
@@ -328,6 +271,69 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             }
         }
     }
+    let main_posts = posts(
+        conn,
+        team,
+        "AND (m.target = 'user' OR m.source_node IS NULL)",
+        None,
+    )?;
+    let mut activity: Vec<_> = posts(
+        conn,
+        team,
+        "AND m.target <> 'user' AND m.source_node IS NOT NULL",
+        None,
+    )?.into_iter().map(|mut post| {
+        post.seq = commits.get(&(0, post.message)).copied();
+        ((post.message, false, post.message), post)
+    }).collect();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT * FROM (
+                SELECT n.id, s.uid, n.body, n.created_ms,
+                    COALESCE((SELECT MAX(msg.id) FROM message msg JOIN node source ON source.id = msg.source_node
+                        WHERE source.session_id = n.session_id AND source.id < n.id), 0),
+                    (SELECT MIN(c.seq) FROM change_log c WHERE c.session_id = n.session_id
+                        AND json_extract(c.payload_json, '$.ev.type') = 'node_committed'
+                        AND json_extract(c.payload_json, '$.ev.node.id') = n.id)
+                FROM node n
+                JOIN member m ON m.session_id = n.session_id
+                JOIN session s ON s.id = n.session_id
+                WHERE m.team_id = ?1 AND n.kind = 'compaction'
+                ORDER BY n.id DESC LIMIT ?2
+             ) ORDER BY 1",
+        )?;
+        let handoffs = stmt.query_map(params![team, POSTS as i64], |row| {
+            let node = row.get(0)?;
+            let anchor = row.get(4)?;
+            Ok(((anchor, true, node), PostView {
+                message: node,
+                seq: row.get::<_, Option<i64>>(5)?.and_then(|seq| u64::try_from(seq).ok()),
+                from: Some(row.get(1)?),
+                from_team: None,
+                to: "handoff".to_owned(),
+                body: row.get(2)?,
+                reply_to: None,
+                needs_reply: false,
+                created_ms: row.get(3)?,
+                options: Vec::new(),
+                multiple: false,
+                allow_custom: false,
+                answered: false,
+                selected_ids: Vec::new(),
+                deliveries: Vec::new(),
+                kind: Some("handoff".to_owned()),
+            }))
+        })?;
+        for entry in handoffs {
+            activity.push(entry?);
+        }
+    }
+    activity.sort_by_key(|(key, post)| (post.seq.or_else(|| commits.get(&(0, key.0)).copied()), *key));
+    if activity.len() > POSTS {
+        let drop_n = activity.len() - POSTS;
+        activity.drain(..drop_n);
+    }
+    let activity = activity.into_iter().map(|(_, post)| post).collect();
     let mut main: Vec<_> = main_posts.into_iter()
         .map(|post| ((0, post.message), MainEntry::Post(post))).collect();
     {
@@ -344,6 +350,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 run,
                 status: row.get(2)?,
                 at_ms: row.get(3)?,
+                seq: None,
                 applied: None,
                 diff_stats: None,
             }))
@@ -367,13 +374,17 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 run: 0,
                 status: "retired".to_owned(),
                 at_ms: row.get(1)?,
+                seq: None,
                 applied: Some(row.get(2)?),
                 diff_stats: Some(stats),
             }));
         }
     }
     main.sort_by_key(|(key, _)| (commits.get(key).copied().unwrap_or(key.1 as u64), *key));
-    let (main_seq, main) = main.into_iter().map(|(key, entry)| (commits.get(&key).copied(), entry)).unzip();
+    let main = main.into_iter().map(|(key, mut entry)| {
+        entry.set_seq(commits.get(&key).copied());
+        entry
+    }).collect();
     let external_leads = {
         let mut stmt = conn.prepare_cached(
             "SELECT t.id, s.title, s.uid, t.receive_external
@@ -461,7 +472,6 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             changes: Vec::new(),
             external_leads,
         },
-        main_seq,
         workspace: PathBuf::from(workspace),
         member_contexts,
         db_changes,
@@ -512,6 +522,7 @@ fn posts(
         .query_map(params![team, POSTS as i64, message], |row| {
             Ok(PostView {
                 message: row.get(0)?,
+                seq: None,
                 from: row.get(1)?,
                 to: row.get(2)?,
                 body: row.get(3)?,
@@ -568,35 +579,47 @@ fn posts(
     Ok(out)
 }
 
+// Delivery changes keep a post at its original commit position.
+const POST_COMMIT: &str = "SELECT MIN(c.seq)
+    FROM member m JOIN change_log c ON c.session_id = m.session_id
+    WHERE m.team_id = ?1
+      AND json_extract(c.payload_json, '$.ev.scope') IN ('team_mail', 'team_wake', 'team_run')
+      AND json_extract(c.payload_json, '$.ev.value.status') IN ('sent', 'delivered')
+      AND json_extract(c.payload_json, '$.ev.value.message') = ?2";
+
 /// The events of `team` after team sequence number `after`, one per number, from the logs of its
 /// members.
 fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamJournalEvent>, KernelError> {
     let mut stmt = conn.prepare_cached(EVENTS)?;
     let rows = stmt.query_map(
         params![team, i64::try_from(after).unwrap_or(i64::MAX)],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
+        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, i64>(3)?.max(0) as u64)),
     )?;
-    let mut grouped: BTreeMap<i64, Vec<(String, Value)>> = BTreeMap::new();
+    let mut grouped: BTreeMap<u64, (u64, Vec<(String, Value)>)> = BTreeMap::new();
     for row in rows {
-        let (seq, member, value) = row?;
+        let (seq, member, value, commit) = row?;
         let value: Value = serde_json::from_str(&value)
             .map_err(|err| KernelError::Invalid(format!("team event: {err}")))?;
-        grouped.entry(seq).or_default().push((member, value));
+        grouped.entry(seq).or_insert_with(|| (commit, Vec::new())).1.push((member, value));
     }
     grouped
         .into_iter()
-        .map(|(seq, rows)| {
-            let mut event = event(seq.max(0) as u64, rows);
+        .map(|(seq, (commit, rows))| {
+            let mut event = event(seq, rows);
             if let Some(message) = event.subject["message"].as_i64()
-                && let Some(post) = posts(conn, team, "", Some(message))?.into_iter().next()
+                && let Some(mut post) = posts(conn, team, "", Some(message))?.into_iter().next()
             {
+                post.seq = if event.kind == "post" {
+                    Some(commit)
+                } else {
+                    conn.query_row(POST_COMMIT, params![team, message], |row| row.get::<_, Option<i64>>(0))?
+                        .and_then(|seq| u64::try_from(seq).ok())
+                };
                 event.subject["post"] = json!(post);
+            }
+            if let Some(entry) = event.subject.get_mut("entry") {
+                entry["seq"] = json!(commit);
             }
             if event.kind == "run_closed"
                 && matches!(event.subject["status"].as_str(), Some("aborted" | "failed"))
@@ -615,6 +638,7 @@ fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamJournalEve
                     run,
                     status: status.to_owned(),
                     at_ms,
+                    seq: Some(commit),
                     applied: None,
                     diff_stats: None,
                 });
@@ -723,14 +747,9 @@ impl SessionKernel {
     /// The read-only view of team `team`. It reads one transaction, so its parts and `last_seq`
     /// agree.
     pub fn team_snapshot(&self, team: i64) -> Result<TeamSnapshot, KernelError> {
-        self.team_snapshot_with_order(team).map(|(snapshot, _)| snapshot)
-    }
-
-    pub(crate) fn team_snapshot_with_order(&self, team: i64) -> Result<(TeamSnapshot, Vec<Option<u64>>), KernelError> {
         self.reap_peers()?;
         let SnapshotData {
             mut snapshot,
-            main_seq,
             workspace,
             member_contexts,
             mut db_changes,
@@ -807,7 +826,7 @@ impl SessionKernel {
                 member.patch_state = TeamPatchState::Conflict;
             }
         }
-        Ok((snapshot, main_seq))
+        Ok(snapshot)
     }
 
     /// The events of team `team` after team sequence number `after`, then each new one. The

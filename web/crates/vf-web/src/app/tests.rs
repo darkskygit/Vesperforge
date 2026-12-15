@@ -1240,7 +1240,7 @@ fn a_pinned_or_busy_model_names_why_it_cannot_unload() {
     app.handle_hit_action("composer:evict_model", "model-a", &mut intents);
     assert!(intents.is_empty(), "a pinned model is not unloaded");
     // The selected model's efforts start with auto, checked like the chip.
-    app.state.model_selection = Some(crate::state::PathModelSelection { model: "model-a".to_owned(), effort: String::new() });
+    app.state.model_selection = Some(crate::state::PathModelSelection { model: "model-a".to_owned(), effort: vf_harness_proto::models::Effort::Auto });
     let menu = crate::bridge::build_model_menu(&app.state, false);
     assert_eq!(menu.efforts.first(), Some(&("auto".to_owned(), true)));
 }
@@ -1752,7 +1752,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: None,
         member: None,
         jobs: Vec::new(),
@@ -2000,7 +2000,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: None,
         member: None,
         jobs: Vec::new(),
@@ -2106,7 +2106,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: None,
         member: None,
         jobs: Vec::new(),
@@ -2538,6 +2538,7 @@ fn the_cached_line_follows_the_probe_and_whether_a_call_ran() {
         output_tokens: None,
         cache_read_tokens: Some(read),
         cache_write_tokens: None,
+        ..PathUsage::default()
     };
     let probe = |status: CacheProbeStatus, reusable: Option<u64>| {
         (
@@ -3575,7 +3576,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: None,
         member: None,
         jobs: Vec::new(),
@@ -5278,7 +5279,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
@@ -5416,7 +5417,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
             status: "parked".to_owned(),
             turn_key: Some("tk-1".to_owned()),
             resume_turn_key: None,
-            started_ms: None,
+            ..PathRunView::default()
         }),
         failure: None,
         approvals: Vec::new(),
@@ -5470,7 +5471,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
@@ -5539,7 +5540,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
             status: "parked".to_owned(),
             turn_key: Some("tk-esc".to_owned()),
             resume_turn_key: None,
-            started_ms: None,
+            ..PathRunView::default()
         }),
         failure: None,
         approvals: Vec::new(),
@@ -5593,7 +5594,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
@@ -6949,7 +6950,7 @@ fn launchpad_workspace_editor_lists_recent_completes_and_guards_non_selectable()
     );
     app.dispatch_ui_event(UiEvent::FsDirsLoaded {
         seq: 1,
-        response: crate::state::FsDirsResponse {
+        response: crate::state::FsDirsResponse { has_more: false,
             dirs: vec![
                 crate::state::FsDirEntry {
                     path: "/Users/lin/.vesperforge".to_owned(),
@@ -6967,7 +6968,7 @@ fn launchpad_workspace_editor_lists_recent_completes_and_guards_non_selectable()
     // Stale lower sequence is ignored.
     app.dispatch_ui_event(UiEvent::FsDirsLoaded {
         seq: 0,
-        response: crate::state::FsDirsResponse { dirs: vec![] },
+        response: crate::state::FsDirsResponse { has_more: false, dirs: vec![] },
     });
     assert_eq!(app.workspace_editor_rows().len(), 2);
     assert!(!app.workspace_editor.as_ref().unwrap().selection_active);
@@ -7000,7 +7001,7 @@ fn launchpad_workspace_editor_lists_recent_completes_and_guards_non_selectable()
     // Confirming a selectable row sends PATCH with cwd and arms the 150 ms spinner timer.
     app.dispatch_ui_event(UiEvent::FsDirsLoaded {
         seq: 2,
-        response: crate::state::FsDirsResponse {
+        response: crate::state::FsDirsResponse { has_more: false,
             dirs: vec![crate::state::FsDirEntry {
                 path: "/Users/lin/Source/alpha".to_owned(),
                 display: "~/Source/alpha".to_owned(),
@@ -7221,9 +7222,7 @@ fn empty_and_unreachable_model_catalog_hides_deck_controls_and_polls_determinist
 fn host_menu_sign_in_label_narrow_plugin_hash_and_no_trailing_separator() {
     use crate::state::ConnectionStatus;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
-    app.state.connection = ConnectionStatus::LoadError {
-        message: "Sign in required.".to_owned(),
-    };
+    app.state.connection = ConnectionStatus::AuthRequired;
     app.host_menu_open = true;
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     let overlay_texts: Vec<&str> = frame
@@ -8183,7 +8182,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
         wired_limit_bytes: None,
         selection: None,
         context: None,
-        can_sign_out: false,
+        steer: Vec::new(),        branch_map: Vec::new(),        can_sign_out: None,
         workspace: None,
         member: None,
         jobs: Vec::new(),
@@ -8332,7 +8331,7 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
             wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
             branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
-            wired_limit_bytes: None, selection: None, context: None, can_sign_out: false,
+            wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
             workspace: None, member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
         });
         app.state.apply_server_event(ServerEventEnvelope {
@@ -8602,7 +8601,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
             wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
             branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
-            wired_limit_bytes: None, selection: None, context: None, can_sign_out: false,
+            wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
             workspace: ws.map(str::to_owned), member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
         });
         app.state.apply_server_event(ServerEventEnvelope {
@@ -9247,7 +9246,6 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
     }
 }
 
-
 #[test]
 fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
     use crate::view_renderer::InputKind;
@@ -9279,4 +9277,84 @@ fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
     app.page_interaction.edit = Some((number, "8".into()));
     app.commit_page_edit(true, &mut intents);
     assert_eq!(app.state.local_states["studio/recipe/"]["draft"], 8.0);
+}
+
+#[test]
+fn stream_flags_skip_only_stale_events_and_unrelated_patches() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session":"active","branch":"main"}, "rev":0, "last_seq":10,
+        "plugins":[{"plugin_id":"demo","content_hash":"hash","origin":"project"}]
+    })).unwrap());
+    let mut ingest = |seq, mut event: Value| {
+        event["branch_id"] = json!("main");
+        if event.get("session_uid").is_none() {
+            event["session_uid"] = json!("active");
+        }
+        app.ingest_wire_event(serde_json::from_value(json!({
+            "seq": seq, "addr": {"session":"active","branch":"main"}, "ev": event
+        })).unwrap())
+    };
+
+    let stale = json!({"type":"ui_registry_updated","view_revision":11});
+    assert_eq!(ingest(Some(9), stale.clone()), 0);
+    assert_eq!(ingest(Some(10), stale), 0);
+    assert_eq!(ingest(Some(11), json!({
+        "type":"doc_patch","session_uid":"unrelated","scope":"surface","plugin_id":"demo","value":{}
+    })), 0);
+    assert_eq!(ingest(None, json!({"type":"plugin_view_patch","plugin_id":"unknown"})), 0);
+
+    let render = EVENT_NEEDS_RENDER;
+    let diff = render | EVENT_REFRESH_DIFF;
+    for (ev, want) in [
+        (json!({"type":"plugin_view_patch","plugin_id":"demo"}), render),
+        (json!({"type":"token_delta","run_id":1,"epoch":1,"delta":"x"}), render),
+        (json!({"type":"reasoning_delta","run_id":1,"epoch":1,"delta":"y"}), render),
+        (json!({"type":"run_progress","run_id":1,"epoch":1,"stage":"decoding"}), render),
+        (json!({"type":"usage_updated","used":42}), render),
+        (json!({"type":"branch_moved","rev":1}), render),
+        (json!({"type":"ui_registry_updated","view_revision":11}), render),
+        (json!({"type":"run_state","run_id":1,"epoch":1,"phase":"running"}), render),
+        (json!({"type":"run_state","run_id":1,"epoch":1,"phase":"done"}), diff),
+        (json!({"type":"file_rollback_settled","node_id":1,"outcomes":[]}), diff),
+        (json!({"type":"node_committed","node":{"id":1,"session_uid":"active","kind":"user","body":"hi","created_ms":0}}), render),
+        (json!({"type":"approval_requested","run_id":1,"approval":{"call_node_id":1,"fingerprint":"f"},"tool":"test","args":{},"principal":"user"}), render),
+        (json!({"type":"job_updated","job":{"job_id":"job","branch_id":"main","call_node_id":1,"command":"test","status":{"state":"running"},"started_ms":0}}), render),
+        (json!({"type":"plan_updated","run_id":1,"plan":{"items":[],"branch_id":"main","updated_node_id":1}}), render),
+        (json!({"type":"user_question_requested","run_id":1,"request":{"call_node_id":1,"fingerprint":"f","run_id":1,"question":"Continue?","options":[]}}), render),
+        (json!({"type":"review_updated","review":{"review_id":"review","status":"running","model":"example","started_ms":0,"findings":[]}}), render),
+        (json!({"type":"tree_updated","tree_rev":11}), render),
+        (json!({"type":"exec_output_delta","call_node_id":1,"chunk":"x"}), render),
+        (json!({"type":"error","code":"example","message":"An error"}), render),
+        (json!({"type":"doc_patch","scope":"surface","plugin_id":"demo","value":{}}), render | EVENT_SURFACE_DOC_PATCH),
+    ] {
+        assert_eq!(ingest(None, ev.clone()), want, "{ev}");
+    }
+    for (status, flags) in [("intent", render), ("done", diff), ("failed", diff), ("denied", diff)] {
+        assert_eq!(ingest(None, json!({
+            "type":"tool_call_updated","run_id":1,"call_node_id":1,"tool":"test","status":status
+        })), flags);
+    }
+}
+
+#[test]
+fn host_menu_offers_only_the_action_for_each_connection_failure() {
+    use crate::state::{ConnectionStatus, UnavailableTarget};
+
+    for (status, text, action) in [
+        (ConnectionStatus::AuthRequired, "Sign in required", Some("ring0:open_recovery")),
+        (ConnectionStatus::Unavailable { target: UnavailableTarget::Session }, "This session is no longer available", None),
+        (ConnectionStatus::Unavailable { target: UnavailableTarget::Team }, "This team is no longer available", None),
+        (ConnectionStatus::Error { message: "Server unavailable".to_owned() }, "Server unavailable", Some("ring0:reconnect")),
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.state.connection = status;
+        app.host_menu_open = true;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.overlay.iter().any(|cmd| matches!(
+            cmd, vf_gpui::scene::DrawCommand::Text { text: label, .. } if label == text
+        )), "{text}");
+        assert_eq!(frame.scene.hit_regions.iter().find(|hit| hit.id == "host_menu:reconnect")
+            .map(|hit| hit.action.as_str()), action);
+    }
 }

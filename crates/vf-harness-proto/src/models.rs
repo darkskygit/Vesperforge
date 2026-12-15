@@ -128,6 +128,7 @@ mod tests {
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     #[default]
+    #[serde(alias = "")]
     Auto,
     None,
     Off,
@@ -175,5 +176,6 @@ impl Effort {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelSelection {
     pub model: String,
+    #[serde(default)]
     pub effort: Effort,
 }

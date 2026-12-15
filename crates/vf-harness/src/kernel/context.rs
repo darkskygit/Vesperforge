@@ -2,7 +2,8 @@
 //! must stop. Pure policy. It reads no storage and knows no kernel types, so a caller passes the
 //! window and the limits of each layer.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+pub use vf_harness_proto::session::ContextLimits;
 
 /// Soft line as a share of the window when no layer sets one. Calibration may replace it per model.
 pub const DEFAULT_RATIO: u8 = 60;
@@ -12,45 +13,8 @@ pub const DEFAULT_RESERVE: u64 = 16_384;
 /// Bytes per token in an estimate of text the model has not counted yet.
 const BYTES_PER_TOKEN: u64 = 4;
 
-/// The limits one layer sets. A missing field keeps the value of the layer below.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContextLimits {
-    /// Absolute soft line in tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap: Option<u64>,
-    /// Soft line as a percentage of the window, from 1 to 100.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio: Option<u8>,
-    /// Tokens the hard line keeps free below the window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve: Option<u64>,
-}
-
-impl ContextLimits {
-    /// Rejects a ratio outside 1 to 100 and a zero cap.
-    pub fn check(&self) -> Result<(), &'static str> {
-        if self.ratio.is_some_and(|ratio| !(1..=100).contains(&ratio)) {
-            return Err("ratio must be from 1 to 100");
-        }
-        if self.cap == Some(0) {
-            return Err("cap must be positive");
-        }
-        Ok(())
-    }
-
-    /// `self` with each field that `over` sets replaced.
-    pub fn merged(self, over: Self) -> Self {
-        Self {
-            cap: over.cap.or(self.cap),
-            ratio: over.ratio.or(self.ratio),
-            reserve: over.reserve.or(self.reserve),
-        }
-    }
-}
-
 /// The layer that set a limit, lowest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitSource {
     Default,
@@ -58,6 +22,16 @@ pub enum LimitSource {
     User,
     /// A setting on the branch path.
     Branch,
+}
+
+impl LimitSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::User => "user",
+            Self::Branch => "branch",
+        }
+    }
 }
 
 /// The resolved limits of one model on one branch.

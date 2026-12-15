@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   capture, chromePort, closeChrome, configureReplay, findChrome, fixtureOptions, launchChrome,
-  pressKey, replayFrameText, writeReplayFrame,
+  observeWasmEvents, pressKey, replayFrameText, writeReplayFrame,
 } from "../tools/harness_web_e2e.mjs";
 
 const { harnessBin, webDir, screenshotsDir, replay } = await fixtureOptions("web/harness_slash_e2e.mjs", {
@@ -191,6 +191,7 @@ command = "audit"
   }
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     globalThis.slashFixture = { frame: null, events: [], forkReplies: [] };
+    (${observeWasmEvents.toString()})(({ ev }) => slashFixture.events.push(ev));
     const requestFrame = window.requestAnimationFrame.bind(window);
     let vsync = null;
     window.requestAnimationFrame = callback => requestFrame(timestamp => {
@@ -217,7 +218,6 @@ command = "audit"
           slashFixture.firstRecoveryFrame ??= slashFixture.frame;
         }
       }
-      if (out?.ev?.type) slashFixture.events.push(out.ev);
       if ((typeof out?.branch === "string" && Number.isSafeInteger(out.node) && Number.isSafeInteger(out.seq)) ||
           (out?.code === "invalid" && typeof out.message === "string" && out.message.includes("branch name is empty"))) {
         slashFixture.forkReplies.push(out);
