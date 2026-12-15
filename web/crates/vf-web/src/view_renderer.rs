@@ -113,7 +113,7 @@ pub(crate) struct Page<'a> {
     pub view: &'a PluginView,
     pub param: Option<&'a str>,
     pub offline: bool,
-    pub offline_since_ms: u64,
+    pub offline_since_ms: Option<u64>,
     pub local_ms: u64,
     pub service: Option<ServiceHealthView>,
     pub stage: bool,
@@ -207,10 +207,13 @@ impl Page<'_> {
 
     fn notice(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect, frame: &mut PageFrame) {
         let since = || {
-            let date = crate::tokens::format_month_day(self.offline_since_ms);
-            let clock = ui::text::format_clock(self.offline_since_ms);
-            let time = if self.local_ms / 86_400_000 == self.offline_since_ms / 86_400_000 { clock }
-                else { format!("{date}, {clock}") };
+            let Some(ts) = self.offline_since_ms else {
+                return if !self.offline && self.service == Some(ServiceHealthView::Stopped) { "Not running" }
+                    else { "Not updating" }.into();
+            };
+            let clock = ui::text::format_clock(ts);
+            let time = if self.local_ms / 86_400_000 == ts / 86_400_000 { clock }
+                else { format!("{}, {clock}", crate::tokens::format_month_day(ts)) };
             format!("Not updating since {time}")
         };
         let crash = |n| if n == 1 { "1 crash".into() } else { format!("{n} crashes") };
@@ -316,8 +319,9 @@ impl Draw<'_, '_> {
                 let w = (rect.w - 8.0 * (columns - 1) as f32) / columns as f32;
                 let h = rect.h.max(42.0) + if tiles { w + 8.0 } else { 0.0 };
                 let mut y = rect.y;
-                for (group, rows) in groups {
+                for (group_index, (group, rows)) in groups.into_iter().enumerate() {
                     if !group.is_empty() {
+                        if group_index > 0 { y += 8.0; }
                         ui::row::section_header(self.scene, self.pal, Rect { y, h: 24.0, ..rect }, &group);
                         y += 24.0;
                     }
@@ -402,8 +406,11 @@ impl Draw<'_, '_> {
             let name = self.text(s, item);
             IconId::ALL.iter().copied().find(|icon| icon.as_str() == name)
         });
-        let leading = if status.is_some() { Some(ui::row::RowLeading::Status { dot, icon }) }
-            else { icon.map(ui::row::RowLeading::Icon) };
+        let leading = if status.is_some() {
+            Some(ui::row::RowLeading::Status { dot, icon, has_icon_slot: leading.is_some() })
+        } else {
+            leading.as_ref().map(|_| icon.map_or(ui::row::RowLeading::EmptyIcon, ui::row::RowLeading::Icon))
+        };
         ui::row::list_row(self.scene, self.pal, self.measure, rect, ButtonHit::new(if act { "view:button" } else { "" }, id),
             ui::row::ListRow { title: &title, subtitle: &subtitle, progress, progress_text: &progress_text,
                 inactive: matches!(dot, Some(StatusDot::Inactive)), leading, detail: None, process_count: None,
@@ -559,7 +566,7 @@ mod tests {
         let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
         Page {
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
-            param: None, offline, offline_since_ms: 0, obscured: false, narrow: true, now_ms: 0,
+            param: None, offline, offline_since_ms: None, obscured: false, narrow: true, now_ms: 0,
             local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
         }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 44.0, 390.0, 800.0),
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
@@ -619,6 +626,54 @@ mod tests {
             }
         }
         assert_ne!(keys["lamp/1"], keys["fan"]);
+    }
+
+    #[test]
+    fn blank_and_unknown_leading_icons_keep_list_titles_aligned() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"recent_records":{"rows":[
+            {"title":"Known","icon":"power"}, {"title":"Unknown","icon":"typo"}, {"title":"Blank","icon":""}
+        ]}}));
+        for status in [None, Some("busy")] {
+            let template = json!({"kind":"item","title":"{$item.title}","leading":"{$item.icon}","status":status});
+            let view = serde_json::from_value(json!({"id":"devices","title":"Devices","data":{"rows":"records.rows"},
+                "spec":{"sections":[{"kind":"section","children":[
+                    {"kind":"list","source":"$doc.rows","template":template}
+                ]}]}
+            })).unwrap();
+            let scene = draw(&mut app, view, false);
+            let titles: Vec<_> = scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { x, text, .. } if matches!(text.as_str(), "Known" | "Unknown" | "Blank") => Some(*x),
+                _ => None,
+            }).collect();
+            assert_eq!(titles, [if status.is_some() { 56.0 } else { 40.0 }; 3]);
+            assert_eq!(scene.commands.iter().filter(|cmd| matches!(cmd, DrawCommand::Icon { id: IconId::Power, .. })).count(), 1);
+        }
+    }
+
+    #[test]
+    fn stopped_plugin_with_no_updates_has_a_clock_independent_notice() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.connection = crate::state::ConnectionStatus::Connected;
+        let view = serde_json::from_value(json!({"id":"devices","title":"Devices","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"item","title":"Lamp"}]}
+        ]}})).unwrap();
+        app.state.register_plugin_entry(crate::state::PluginRegistration {
+            plugin_id: "studio".into(), content_hash: "test".into(), views: vec![view],
+            service_health: Some(ServiceHealthView::Stopped), ..Default::default()
+        });
+        app.right_stage = crate::inspector::RightStageMode::PluginPanel {
+            plugin_id: "studio".into(), view_id: "devices".into(), param: None,
+        };
+        for clock in [60_000, 180_000] {
+            app.local_clock_ms = clock;
+            let frame = app.render_frame(1440.0, 900.0, 2.0);
+            let notices: Vec<_> = frame.scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, .. } if text.starts_with("Not ") => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(notices, ["Not running"]);
+        }
     }
 
     #[test]

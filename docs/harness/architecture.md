@@ -403,11 +403,23 @@ bindings. Missing bindings fall back to the static text, then to the view ID. Us
 sources cannot be declared as page data. Local edits and folded sections stay in browser memory.
 
 A list can supply `key` as an expression over each item. Nonempty string and numeric keys
-keep row actions and editing attached to the same record across reordering. The list uses
-positions when `key` is absent and skips missing or duplicate keys when it is present.
-`group_by` evaluates a group title for each item and keeps groups in first-seen order.
-`empty` supplies the message when the list has no rows. Item templates can bind `leading`
-to an icon name, `value` to a right-aligned value and `progress_text` to a step count.
+keep row actions and editing attached to the same record across reordering. When a list
+declares `key`, it skips items with missing or duplicate keys. Otherwise it uses item
+positions. `group_by` evaluates a group title for each item and keeps groups in the order
+they first appear. `empty` supplies the message when the list has no rows.
+
+An item template that declares `leading` reserves an icon slot in every row. The slot stays
+blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.
+
+`sidebar`, `inspector`, `plus`, `compose`, `chev_down`, `chev_right`, `chev_left`, `branch`,
+`fork`, `check`, `check_circle`, `x`, `shield`, `shield_check`, `lifebuoy`, `plugins`,
+`arrow_down`, `stop`, `terminal`, `file`, `file_plus`, `pencil`, `eye`, `undo`, `copy`,
+`more`, `spark`, `chip`, `logout`, `warning`, `clock`, `sliders`, `image`, `user`, `globe`,
+`box`, `pause`, `diff`, `retry`, `team`, `chat`, `star`, `agent`, `external`, `reply`,
+`maximize`, `steps`, `unload`, `handoff`, `arrow_up`, `at`, `folder`, `checklist`, `lock`,
+`sun`, `power`.
+
+Item templates can also bind `value` to a value aligned on the right and `progress_text` to a step count.
 
 A choice can declare static `options` or bind `options_source` to an array of objects with
 `value` and `label` strings. A number can display a `unit` while keeping its submitted value

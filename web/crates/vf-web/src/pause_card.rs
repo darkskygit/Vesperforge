@@ -416,6 +416,9 @@ pub fn render_ask_card(
 
     // Options
     let mut oy = card.y + header_h + 2.0;
+    let badge_w = if data.multiple { 14.0 } else if !narrow { 18.0 } else { 0.0 };
+    let badge_x = inner_x + 8.0;
+    let tx = badge_x + if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
     for (idx, opt) in data.options.iter().enumerate() {
         let (rh, wrap_detail) = row_heights.get(idx).copied().unwrap_or((base_row_h, false));
         let row_r = Rect::new(inner_x, oy, inner_w, rh);
@@ -430,17 +433,13 @@ pub fn render_ask_card(
         } else {
             row_r.y + row_r.h * 0.5
         };
-        let mut tx = row_r.x + 8.0;
-
         if data.multiple {
             let checked = data.selected.contains(&opt.id);
-            let cb = Rect::new(tx, rcy - 7.0, 14.0, 14.0);
+            let cb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
             crate::ui::toggle::option_checkbox(scene, pal, cb, checked);
-            tx += 22.0;
         } else if !narrow {
-            let kb = Rect::new(tx, rcy - 9.0, 18.0, 18.0);
+            let kb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
-            tx += 26.0;
         }
 
         let mut right_limit = row_r.right() - 8.0;
@@ -513,14 +512,16 @@ pub fn render_ask_card(
         let hit_id = format!("ask:other:{base_payload}");
         crate::ui::menu::menu_row(scene, pal, other_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
         let ocy = other_r.y + other_r.h * 0.5;
-        scene.icon(
-            IconId::Pencil,
-            Rect::new(other_r.x + 9.0, ocy - 7.0, 14.0, 14.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
+        if badge_w > 0.0 {
+            scene.icon(
+                IconId::Pencil,
+                Rect::new(badge_x + (badge_w - 14.0) * 0.5, ocy - 7.0, 14.0, 14.0),
+                pal.fg2,
+                ICON_STROKE,
+            );
+        }
         scene.text(
-            other_r.x + 30.0,
+            tx,
             ocy - ui_tm.line_height * 0.5,
             "Other",
             pal.fg2,

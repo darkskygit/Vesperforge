@@ -9,7 +9,8 @@ use crate::ui::{hit::hit_id, label};
 
 pub(crate) enum RowLeading {
     Icon(IconId),
-    Status { dot: Option<StatusDot>, icon: Option<IconId> },
+    EmptyIcon,
+    Status { dot: Option<StatusDot>, icon: Option<IconId>, has_icon_slot: bool },
 }
 
 pub(crate) struct ListRow<'a> {
@@ -88,30 +89,41 @@ pub(crate) fn list_row(
             status_dot(scene, pal, tail, cy, status);
         }
     }
-    if row.external {
+    let external_at_title = row.external && !row.value.is_empty();
+    if row.external && !external_at_title {
         tail -= 16.0;
         scene.icon(IconId::External, Rect::new(tail, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
+    let tm = TypeRole::Ui.metrics();
+    let title_y = cy - tm.line_height * 0.5 - if row.subtitle.is_empty() && row.progress_text.is_empty() { 0.0 } else { 7.0 };
+    let title_cy = title_y + tm.line_height * 0.5;
     let mut x = rect.x + 8.0;
     if let Some(leading) = row.leading {
+        let marker_cy = if row.progress_text.is_empty() { cy } else { title_cy };
         match leading {
-            RowLeading::Icon(icon) => scene.icon(icon, Rect::new(x, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE),
-            RowLeading::Status { dot, icon } => {
-                if let Some(dot) = dot { status_dot(scene, pal, x + 3.0, cy, dot); }
-                if let Some(icon) = icon {
+            RowLeading::Icon(icon) => scene.icon(icon, Rect::new(x, marker_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE),
+            RowLeading::EmptyIcon => {}
+            RowLeading::Status { dot, icon, has_icon_slot } => {
+                if let Some(dot) = dot { status_dot(scene, pal, x + 3.0, marker_cy, dot); }
+                if has_icon_slot {
                     x += 16.0;
-                    scene.icon(icon, Rect::new(x, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+                    if let Some(icon) = icon {
+                        scene.icon(icon, Rect::new(x, marker_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+                    }
                 }
             }
         }
         x += 16.0;
     }
-    let tm = TypeRole::Ui.metrics();
     let width = (tail - 8.0 - x).max(0.0);
-    let title = truncate_end(measure, row.title, tm.size, false, width);
+    let title_width = if external_at_title { (width - 16.0).max(0.0) } else { width };
+    let title = truncate_end(measure, row.title, tm.size, false, title_width);
     let ink = if row.inactive { pal.fg3 } else if row.emphasis { pal.fg1 } else { pal.fg2 };
-    let title_y = cy - tm.line_height * 0.5 - if row.subtitle.is_empty() && row.progress_text.is_empty() { 0.0 } else { 7.0 };
-    label(scene, x, title_y, title, ink, tm, FontWeight::Regular, width);
+    if external_at_title && width >= 16.0 {
+        let title_w = measure.measure_width(&title, tm.size, false).min(title_width);
+        scene.icon(IconId::External, Rect::new(x + title_w + 4.0, title_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+    }
+    label(scene, x, title_y, title, ink, tm, FontWeight::Regular, title_width);
     if !row.subtitle.is_empty() {
         let meta = TypeRole::Meta.metrics();
         let steps_w = if row.progress_text.is_empty() { 0.0 }
@@ -207,7 +219,7 @@ pub(crate) fn plugin_notice(scene: &mut SceneBuilder, pal: &Palette2026, measure
     scene.push_clip(rect);
     scene.fill_rect(rect, pal.well, 0.0);
     let cy = rect.y + rect.h * 0.5;
-    let mut end = rect.right() - 12.0;
+    let mut end = rect.right() - 16.0;
     if let Some(payload) = reset {
         let button = Rect::new(end - 50.0, rect.y, 50.0, rect.h);
         super::button(scene, pal, button, ButtonKind::Secondary.style().compact(), "Reset", ButtonHit::new("ring0:retry_plugin", payload));

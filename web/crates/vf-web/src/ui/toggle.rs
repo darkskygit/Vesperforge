@@ -58,7 +58,11 @@ pub(crate) fn segmented(
     let labels: Vec<&str> = segments.iter().map(|(l, _)| *l).collect();
     let w = segmented_width(measurer, &labels);
     let track = Rect::new(right - w, cy - SEG_H * 0.5, w, SEG_H);
-    scene.fill_rect(track, pal.control_well, R_CHIP);
+    let well = match surface {
+        ControlSurface::Paper => pal.page_segmented_well,
+        ControlSurface::Float(_) => pal.control_well,
+    };
+    scene.fill_rect(track, well, R_CHIP);
     let mut cells = Vec::with_capacity(segments.len());
     let mut x = track.x + 2.0;
     for label in &labels {
@@ -160,5 +164,28 @@ pub(crate) fn option_checkbox(scene: &mut SceneBuilder, pal: &Palette2026, rect:
             Color::rgb(255, 255, 255), ICON_STROKE);
     } else {
         scene.stroke_rect(rect, pal.line2, 1.0, radius, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::{scene::DrawCommand, text::CachedTextMeasurer};
+
+    #[test]
+    fn page_segmented_track_contrasts_with_both_backgrounds() {
+        for pal in [Palette2026::light(), Palette2026::dark()] {
+            let mut scene = SceneBuilder::new(200.0, 50.0, 2.0);
+            segmented(&mut scene, &pal, ControlSurface::Paper, &CachedTextMeasurer::new(),
+                190.0, 25.0, &[("All", "all"), ("Active", "active")], 0, 0.0, "test");
+            let well = pal.page_segmented_well;
+            assert!(matches!(scene.finish().commands.first(), Some(DrawCommand::FillRect { rect, color, .. })
+                if rect.h == SEG_H && *color == well.to_css()));
+            let alpha = (f32::from(well.a) * 100.0 / 255.0).round() / 100.0;
+            for bg in [pal.bg1, pal.bg2] {
+                let ratio = well.mix(bg, alpha).contrast_ratio(bg);
+                assert!(ratio >= 1.10, "{} track contrast is {ratio:.3}", bg.to_hex());
+            }
+        }
     }
 }

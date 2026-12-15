@@ -335,7 +335,7 @@ pub(crate) fn render_right_stage(
             }
             let page = crate::view_renderer::Page {
                 state: &app.state, interaction: &app.page_interaction, plugin: plugin_id, view, param, offline,
-                offline_since_ms: app.plugin_views.last_update(plugin_id).or(app.plugin_offline_since_ms).unwrap_or(app.local_clock_ms),
+                offline_since_ms: app.plugin_views.last_update(plugin_id).or(app.plugin_offline_since_ms),
                 local_ms: app.local_clock_ms, service, stage: maximized, obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
                 now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
                 anchor: app.plugin_views.anchor.as_ref().map(|(key, _)| key.as_str()),

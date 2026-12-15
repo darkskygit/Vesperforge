@@ -41,6 +41,7 @@ The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry 
 | `card-raised` | `#FFFFFF` | `#232528` | The run dock and raised cards in the work stream |
 | `well` | 2 percent black | 16 percent black | Recess for code, diffs and output over their parent surface |
 | `control_well` | 5 percent black | 16 percent black | Recess for segmented controls and switches |
+| `page_segmented_well` | 5 percent black | 65 percent black | Recess for a segmented control on a plugin page |
 | `float` | `#FCFCFB` | `#2E3034` | Solid menus, panels, dialogs, tooltips and glass fallback |
 | `float_2` | `#FCFCFB` | `#3A3C40` | A menu or tooltip drawn over another float |
 | `bubble` | `#F4F4F2` | `#1D1E21` | Prompt blocks and the pinned prompt row |

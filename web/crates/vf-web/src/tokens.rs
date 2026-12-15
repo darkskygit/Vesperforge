@@ -73,6 +73,7 @@ pub struct Palette2026 {
     pub bg2: Color,
     pub well: Color,
     pub control_well: Color,
+    pub page_segmented_well: Color,
     pub raised: Color,
     pub line: Color,
     pub line2: Color,
@@ -127,12 +128,14 @@ impl Palette2026 {
 
     pub const fn light() -> Self {
         let line2 = Color::rgba(0, 0, 0, 36);
+        let control_well = Color::rgba(0, 0, 0, 13);
         Self {
             bg0: Color::rgb(0xF3, 0xF3, 0xF1),
             bg1: Color::rgb(0xFF, 0xFF, 0xFF),
             bg2: Color::rgb(0xF4, 0xF4, 0xF2),
             well: Color::rgba(0, 0, 0, 5),
-            control_well: Color::rgba(0, 0, 0, 13),
+            control_well,
+            page_segmented_well: control_well,
             raised: Color::rgb(0xFF, 0xFF, 0xFF),
             line: Color::rgba(0, 0, 0, 20),
             line2,
@@ -180,6 +183,7 @@ impl Palette2026 {
             bg2: Color::rgb(0x1D, 0x1E, 0x21),
             well: Color::rgba(0, 0, 0, 41),
             control_well: Color::rgba(0, 0, 0, 41),
+            page_segmented_well: Color::rgba(0, 0, 0, 166),
             raised: Color::rgb(0x23, 0x25, 0x28),
             line: Color::rgba(255, 255, 255, 20),
             line2: Color::rgba(255, 255, 255, 36),
