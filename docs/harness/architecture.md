@@ -65,6 +65,7 @@ or unavailable.
 ## 3. Tree-Native Session Model and Run Fencing
 
 Conversation history is stored as an append-only causal tree (`node`) indexed by named branch pointers (`branch`), paired with an intent ledger (`exec`) and fenced runs (`run`) in a single WAL-mode SQLite database (`STRICT`, `foreign_keys = ON`) shared with `assetpack::RusqliteStore`.
+An in-place parse retry can raise an active run's `epoch`, so clients should clear its previous streaming drafts and deduplication buffers when they receive a `running` state with the same `run_id` and a higher `epoch`.
 
 ### Core Tables
 

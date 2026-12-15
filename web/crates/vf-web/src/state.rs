@@ -4846,6 +4846,76 @@ mod tests {
     }
 
     #[test]
+    fn higher_epoch_clears_streams_without_changing_the_turn() {
+        let mut state = ClientState::new(false);
+        state.session = Some(SessionMeta {
+            uid: "s1".to_owned(),
+            workspace_root: "/repo".to_owned(),
+            title: "Sample session".to_owned(),
+            active_branch: "main".to_owned(),
+            created_ms: 1,
+            archived: false,
+        });
+        let apply = |state: &mut ClientState, event| {
+            state.apply_server_event(ServerEventEnvelope {
+                seq: state.last_seq + 1,
+                event,
+            });
+        };
+        let running = |epoch| ServerEvent::RunState {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            phase: RunPhase::Running,
+            resume_turn_key: None,
+        };
+        let token = |epoch, delta: &str| ServerEvent::TokenDelta {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            delta: delta.to_owned(),
+        };
+        let thought = |epoch, delta: &str| ServerEvent::ReasoningDelta {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            delta: delta.to_owned(),
+        };
+        apply(&mut state, running(1));
+        state.active_runs.get_mut("main").unwrap().turn_key = Some("turn".to_owned());
+        apply(&mut state, thought(1, "Half a thought"));
+        apply(&mut state, token(1, "Half a reply"));
+        assert_eq!(state.active_runs["main"].streaming_text, "Half a reply");
+        assert_eq!(
+            state.active_runs["main"].streaming_reasoning,
+            "Half a thought"
+        );
+
+        apply(&mut state, running(2));
+        let run = &state.active_runs["main"];
+        assert_eq!(
+            (run.run_id, run.epoch, run.phase),
+            (10, 2, RunPhase::Running)
+        );
+        assert_eq!(run.turn_key.as_deref(), Some("turn"));
+        assert!(run.streaming_text.is_empty());
+        assert!(run.streaming_reasoning.is_empty());
+
+        apply(&mut state, thought(1, "late thought"));
+        apply(&mut state, token(1, "late reply"));
+        assert!(state.active_runs["main"].streaming_text.is_empty());
+        assert!(state.active_runs["main"].streaming_reasoning.is_empty());
+
+        apply(&mut state, thought(2, "New thought"));
+        apply(&mut state, token(2, "New reply"));
+        assert_eq!(state.active_runs["main"].streaming_text, "New reply");
+        assert_eq!(state.active_runs["main"].streaming_reasoning, "New thought");
+    }
+
+    #[test]
     fn epoch_fencing_drops_stale_deltas_and_checkout_is_zero_rerun() {
         let mut st = ClientState::new(false);
         st.load_snapshot(SessionSnapshot {

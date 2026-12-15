@@ -247,6 +247,7 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
         io.write(false, &format!("{line}\n")).await;
     }
     let (mut stop, mut phase, mut end) = (None::<u8>, None, End::default());
+    let mut active_epoch = 0u64; // The opening Running event supplies the epoch.
     let timer = tokio::time::sleep(args.timeout.unwrap_or(DRAIN));
     tokio::pin!(timer, shutdown);
     // The first stop cancels the run and leaves it `DRAIN` to close.
@@ -279,7 +280,12 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
             io.write(false, &format!("{}\n", serde_json::to_string(&env.ev).unwrap_or_default())).await;
         }
         match env.ev {
-            ServerEvent::TokenDelta { delta, .. } if !io.json => {
+            ServerEvent::RunState { run_id, epoch, phase: RunPhase::Running, .. } if !io.json && run_id == run && epoch > active_epoch => {
+                active_epoch = epoch;
+                io.streamed.clear();
+                io.split |= !io.line_start;
+            }
+            ServerEvent::TokenDelta { epoch, delta, .. } if !io.json && epoch >= active_epoch => {
                 io.streamed.push_str(&delta);
                 io.answer(&delta).await;
             }
@@ -330,4 +336,135 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
         _ => Some(Failure(code, status.into(), reason.into())),
     };
     io.finish(Some((&addr, run)), status, end).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::{BoxFuture, Registry};
+    use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+    use crate::kernel::{KernelConfig, db};
+    use std::sync::Arc;
+    use vf_harness_proto::events::Envelope;
+
+    struct UnusedModel;
+
+    impl Model for UnusedModel {
+        fn family(&self) -> &str {
+            "fixture"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            panic!("the replay fixture must not call a model")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn higher_epoch_separates_retry_output_and_drops_late_deltas() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data_dir = fixture.path().join("data");
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: data_dir.clone(),
+            model: Arc::new(UnusedModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+            streams: None,
+            log_poll: None,
+        })
+        .unwrap();
+        let addr = kernel
+            .open(workspace.clone(), HostInjection::default())
+            .await
+            .unwrap();
+        let snapshot = kernel.snapshot(&addr).unwrap();
+        let db = db::open(&data_dir.join("harness.sqlite")).unwrap();
+        let run = 10;
+        let state = |epoch, phase| ServerEvent::RunState {
+            session_uid: addr.session.clone(),
+            branch_id: addr.branch.clone(),
+            run_id: run,
+            epoch,
+            phase,
+            resume_turn_key: None,
+        };
+        let delta = |epoch, delta: &str| ServerEvent::TokenDelta {
+            session_uid: addr.session.clone(),
+            branch_id: addr.branch.clone(),
+            run_id: run,
+            epoch,
+            delta: delta.to_owned(),
+        };
+        let commit: ServerEvent = serde_json::from_value(json!({
+            "type": "node_committed", "session_uid": addr.session, "branch_id": addr.branch,
+            "node": {
+                "id": 3, "session_uid": addr.session, "kind": "assistant", "body": "Complete answer",
+                "created_ms": 1
+            }
+        }))
+        .unwrap();
+
+        for (case, first_retry_delta) in [None, Some("Complete")].into_iter().enumerate() {
+            let cursor: i64 = db
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let mut events = vec![
+                state(1, RunPhase::Running),
+                delta(1, "Half a draft"),
+                state(2, RunPhase::Running),
+                delta(1, " late"),
+            ];
+            events.extend(first_retry_delta.map(|text| delta(2, text)));
+            events.extend([commit.clone(), state(2, RunPhase::Done)]);
+            // Replay a fixed event sequence through the same subscription and driver as the CLI.
+            for (index, ev) in events.into_iter().enumerate() {
+                let env = Envelope {
+                    addr: addr.clone(),
+                    run: Some(run),
+                    seq: None,
+                    ev,
+                };
+                db.execute(
+                    "INSERT INTO change_log (session_id, op_id, payload_json)
+                     SELECT id, ?2, ?3 FROM session WHERE uid = ?1",
+                    rusqlite::params![
+                        addr.session,
+                        format!("fixture:{case}:{index}"),
+                        serde_json::to_string(&env).unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+            let events = kernel
+                .subscribe(&addr, Cursor::After(u64::try_from(cursor).unwrap()))
+                .unwrap();
+            let mut io = Output {
+                out: Vec::new(),
+                err: Vec::new(),
+                json: false,
+                streamed: String::new(),
+                split: false,
+                line_start: true,
+            };
+            let code = drive(
+                &kernel,
+                &RunArgs::default(),
+                addr.clone(),
+                (workspace.clone(), snapshot.clone(), events, run),
+                &mut io,
+                std::future::pending(),
+            )
+            .await;
+            assert_eq!(code, 0);
+            assert_eq!(io.out, b"Half a draft\nComplete answer\n");
+            assert!(io.err.is_empty());
+        }
+    }
 }

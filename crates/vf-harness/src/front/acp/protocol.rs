@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vf_harness_proto::events::{ApprovalDecision, ContentPart, ServerEvent};
+use vf_harness_proto::events::{ApprovalDecision, ContentPart, RunPhase, ServerEvent};
 use vf_harness_proto::ext::RpcError;
 use vf_harness_proto::tree::{ExecStatus, Node, NodeKind, SessionAddr};
 
@@ -373,11 +373,22 @@ fn rest_of(streamed: &mut String, body: &str) -> Option<String> {
     rest.filter(|r| !r.is_empty())
 }
 
+fn retry_chunks(session: &str, kind: &str, text: &str, split: &mut bool) -> Vec<Value> {
+    if !text.is_empty() && std::mem::take(split) {
+        return vec![chunk(session, kind, "\n\n"), chunk(session, kind, text)];
+    }
+    vec![chunk(session, kind, text)]
+}
+
 /// Translation state of one prompt turn.
+#[derive(Default)]
 pub struct Turn {
     session: String,
+    epoch: u64, // The opening Running event supplies the epoch.
     text: String,
     reasoning: String,
+    split_text: bool,
+    split_reasoning: bool,
     outputs: HashMap<i64, String>,
     /// Calls the client saw start but not end.
     open: BTreeSet<i64>,
@@ -388,16 +399,7 @@ pub struct Turn {
 
 impl Turn {
     pub fn new(session: String) -> Self {
-        Self {
-            session,
-            text: String::new(),
-            reasoning: String::new(),
-            outputs: HashMap::new(),
-            open: BTreeSet::new(),
-            used: None,
-            usage: None,
-            error: None,
-        }
+        Self { session, ..Self::default() }
     }
 
     /// `session/update` params for one kernel event of this turn's run.
@@ -407,20 +409,28 @@ impl Turn {
     pub fn updates(&mut self, ev: &ServerEvent) -> Vec<Value> {
         let s = self.session.as_str();
         match ev {
-            ServerEvent::TokenDelta { delta, .. } => {
-                self.text.push_str(delta);
-                vec![chunk(s, "agent_message_chunk", delta)]
+            ServerEvent::RunState { phase: RunPhase::Running, epoch, .. } if *epoch > self.epoch => {
+                self.epoch = *epoch;
+                self.split_text |= !self.text.is_empty();
+                self.split_reasoning |= !self.reasoning.is_empty();
+                self.text.clear();
+                self.reasoning.clear();
+                Vec::new()
             }
-            ServerEvent::ReasoningDelta { delta, .. } => {
+            ServerEvent::TokenDelta { epoch, delta, .. } if *epoch >= self.epoch => {
+                self.text.push_str(delta);
+                retry_chunks(s, "agent_message_chunk", delta, &mut self.split_text)
+            }
+            ServerEvent::ReasoningDelta { epoch, delta, .. } if *epoch >= self.epoch => {
                 self.reasoning.push_str(delta);
-                vec![chunk(s, "agent_thought_chunk", delta)]
+                retry_chunks(s, "agent_thought_chunk", delta, &mut self.split_reasoning)
             }
             ServerEvent::NodeCommitted { node, .. } => match node.kind {
                 NodeKind::Assistant => rest_of(&mut self.text, &node.body)
-                    .map(|rest| vec![chunk(s, "agent_message_chunk", &rest)])
+                    .map(|rest| retry_chunks(s, "agent_message_chunk", &rest, &mut self.split_text))
                     .unwrap_or_default(),
                 NodeKind::Reasoning => rest_of(&mut self.reasoning, &node.body)
-                    .map(|rest| vec![chunk(s, "agent_thought_chunk", &rest)])
+                    .map(|rest| retry_chunks(s, "agent_thought_chunk", &rest, &mut self.split_reasoning))
                     .unwrap_or_default(),
                 NodeKind::ToolCall => {
                     self.text.clear();
@@ -678,6 +688,79 @@ mod tests {
         assert_eq!(rest_of(&mut full, "hello"), None);
         assert_eq!(truncate("añb", 2), "añ");
         assert_eq!(truncate("ab", 5), "ab");
+    }
+
+    #[test]
+    fn higher_epoch_recovers_text_and_thought_with_independent_separators() {
+        let running = |epoch| ServerEvent::RunState {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            phase: RunPhase::Running,
+            resume_turn_key: None,
+        };
+        let token = |epoch, text: &str| ServerEvent::TokenDelta {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            delta: text.to_owned(),
+        };
+        let thought = |epoch, text: &str| ServerEvent::ReasoningDelta {
+            session_uid: "s".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 10,
+            epoch,
+            delta: text.to_owned(),
+        };
+        let commit = |kind, text| {
+            serde_json::from_value::<ServerEvent>(json!({
+                "type": "node_committed", "session_uid": "s", "branch_id": "main",
+                "node": { "id": 3, "session_uid": "s", "kind": kind, "body": text, "created_ms": 1 }
+            }))
+            .unwrap()
+        };
+        let (message, reasoning) = ("agent_message_chunk", "agent_thought_chunk");
+        for (old_text, old_thought) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut turn = Turn::new("s".to_owned());
+            assert!(turn.updates(&running(1)).is_empty());
+            if old_text {
+                assert_eq!(
+                    turn.updates(&token(1, "Half a reply")),
+                    [chunk("s", message, "Half a reply")]
+                );
+            }
+            if old_thought {
+                assert_eq!(
+                    turn.updates(&thought(1, "Half a thought")),
+                    [chunk("s", reasoning, "Half a thought")]
+                );
+            }
+            assert!(turn.updates(&running(2)).is_empty());
+            assert!(turn.updates(&token(1, "late reply")).is_empty());
+            assert!(turn.updates(&thought(1, "late thought")).is_empty());
+            for (split, update, node, text) in [
+                (old_thought, reasoning, NodeKind::Reasoning, "New thought"),
+                (old_text, message, NodeKind::Assistant, "New reply"),
+            ] {
+                let mut expected = Vec::new();
+                if split {
+                    expected.push(chunk("s", update, "\n\n"));
+                }
+                expected.push(chunk("s", update, text));
+                assert_eq!(turn.updates(&commit(node, text)), expected);
+            }
+            assert_eq!(
+                turn.updates(&token(2, "More")),
+                [chunk("s", message, "More")]
+            );
+            assert!(
+                turn.updates(&commit(NodeKind::Assistant, "More"))
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
