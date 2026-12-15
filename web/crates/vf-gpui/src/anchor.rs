@@ -167,13 +167,18 @@ mod tests {
         let resting = serde_json::to_value(DomAnchor::composer("composer", rect, true))?;
         assert!(resting.get("offset_y").is_none());
         let moving = DomAnchor::composer("composer", rect, true).with_offset_y(-212.5);
-        assert_eq!(serde_json::to_value(&moving)?["offset_y"], -212.5);
+        assert_eq!(
+            serde_json::to_value(&moving)?
+                .get("offset_y")
+                .and_then(serde_json::Value::as_f64),
+            Some(-212.5)
+        );
         assert_eq!(DomAnchor::composer("c", rect, true).with_offset_y(f32::NAN).offset_y, 0.0);
         let palette = DomAnchor::ephemeral_input("palette", "palette", rect, "Search", "mod");
         assert_eq!(
-            serde_json::to_value(&palette)?["kind"],
-            serde_json::json!({"kind": "ephemeral_input", "purpose": "palette",
-                "placeholder": "Search", "text": "mod"})
+            serde_json::to_value(&palette)?.get("kind"),
+            Some(&serde_json::json!({"kind": "ephemeral_input", "purpose": "palette",
+                "placeholder": "Search", "text": "mod"}))
         );
         assert!(palette.z_order > DomAnchor::composer("c", rect, true).z_order);
         Ok(())

@@ -245,12 +245,16 @@ impl SelectionIndex {
 
     fn remap_endpoint(&self, spans: &[TextSpanBox], pos: TextPos) -> Option<TextPos> {
         let old = self.spans.get(pos.span)?;
-        let old_start = self.spans[..pos.span].iter().rposition(|span| span.owner != old.owner)
+        let old_start = self
+            .spans
+            .get(..pos.span)?
+            .iter()
+            .rposition(|span| span.owner != old.owner)
             .map_or(0, |i| i + 1);
         let new_start = spans.iter().position(|span| span.owner == old.owner)?;
-        let new = &spans[new_start..];
+        let new = spans.get(new_start..)?;
         let relative = pos.span - old_start;
-        let before = &self.spans[old_start..pos.span];
+        let before = self.spans.get(old_start..pos.span)?;
         let endpoint = old.slice(0, pos.offset);
         if let Some((new_end, new_before)) = new.get(..=relative).and_then(|items| items.split_last())
             && new_end.owner == old.owner
@@ -836,7 +840,10 @@ mod tests {
             owned((2, 2), 60.0, "tail text", SpanBreak::None),
         ]);
         assert_eq!(index.selected_text(), "reply\n\ntail");
-        assert_eq!(index.highlight_rects(&Fixed)[0].y, 40.0);
+        assert_eq!(
+            index.highlight_rects(&Fixed).first().map(|rect| rect.y),
+            Some(40.0)
+        );
     }
 
     #[test]

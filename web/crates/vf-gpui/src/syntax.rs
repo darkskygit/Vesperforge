@@ -815,7 +815,10 @@ mod tests {
         let mut state = LineState::Normal;
         tokens(Lang::TypeScript, "const q = `line one", &mut state);
         assert_eq!(state, LineState::Str(Quote::Backtick));
-        assert_eq!(tokens(Lang::TypeScript, "two` + 1", &mut state)[0], t(Str, "two`"));
+        assert_eq!(
+            tokens(Lang::TypeScript, "two` + 1", &mut state).first(),
+            Some(&t(Str, "two`"))
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ impl SpringSpec {
     };
     pub const PANEL_PX: Self = Self::pixels(32.0);
     pub const WHEEL: Self = Self::pixels(58.0);
+    pub const FLING: Self = Self::pixels(4.0);
 
     const fn overlay(omega_0: f64) -> Self {
         Self {
@@ -49,7 +50,7 @@ impl SpringSpec {
     }
 }
 
-/// A spring whose position and velocity carry across changes of target.
+/// A spring that samples its current position and velocity when interrupted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringValue {
     position: f64,
@@ -57,6 +58,7 @@ pub struct SpringValue {
     target: f64,
     spec: SpringSpec,
     last_ms: f64,
+    flinging: bool,
 }
 
 impl SpringValue {
@@ -67,6 +69,7 @@ impl SpringValue {
             target: value,
             spec,
             last_ms: now_ms,
+            flinging: false,
         }
     }
 
@@ -87,6 +90,7 @@ impl SpringValue {
         self.position = value;
         self.target = value;
         self.velocity = 0.0;
+        self.flinging = false;
     }
 
     /// Samples the old trajectory at the event time before changing its target.
@@ -98,24 +102,79 @@ impl SpringValue {
         cause: MotionCause,
         reduced_motion: bool,
     ) {
+        if !target.is_finite() {
+            return;
+        }
         if reduced_motion || cause == MotionCause::Epistemic {
-            self.last_ms = self.last_ms.max(now_ms);
+            if now_ms.is_finite() {
+                self.last_ms = self.last_ms.max(now_ms);
+            }
             self.snap(target);
         } else {
             self.advance(now_ms);
             self.target = target;
+            // A closer target can only capture motion within the critical-damping limit.
+            let max_v = spec.omega_0 * (target - self.position).abs();
+            if (self.position - target) * self.velocity <= 0.0 && self.velocity.abs() > max_v {
+                self.velocity = if max_v == 0.0 {
+                    0.0
+                } else {
+                    self.velocity.signum() * max_v
+                };
+            }
+            self.flinging = false;
         }
         self.spec = spec;
     }
 
+    /// Starts a fling at `position` with `velocity` in pixels per second.
+    pub fn fling(
+        &mut self,
+        position: f64,
+        velocity: f64,
+        spec: SpringSpec,
+        now_ms: f64,
+        reduced_motion: bool,
+    ) {
+        if !position.is_finite() {
+            return;
+        }
+        if now_ms.is_finite() {
+            self.last_ms = self.last_ms.max(now_ms);
+        }
+        self.spec = spec;
+        if reduced_motion || !velocity.is_finite() || velocity.abs() <= spec.vel_eps {
+            self.snap(position);
+            return;
+        }
+        let velocity = velocity.clamp(-4000.0, 4000.0);
+        self.position = position;
+        self.velocity = velocity;
+        self.target = position + velocity / spec.omega_0;
+        self.flinging = true;
+    }
+
     /// Advances to a monotonic frame timestamp and returns whether another frame is needed.
     pub fn advance(&mut self, now_ms: f64) -> bool {
+        if !now_ms.is_finite() {
+            return self.is_animating();
+        }
         let now_ms = self.last_ms.max(now_ms);
         let dt = (now_ms - self.last_ms).min(64.0) / 1000.0;
         self.last_ms = now_ms;
         if dt > 0.0 && self.is_animating() {
-            // For critical damping, displacement is (offset + slope * t) * exp(-omega * t).
             let omega = self.spec.omega_0;
+            if self.flinging {
+                let exponent = -omega * dt;
+                self.position -= self.velocity * exponent.exp_m1() / omega;
+                self.velocity *= exponent.exp();
+                if self.velocity.abs() <= self.spec.vel_eps {
+                    self.snap(self.position);
+                }
+                return self.is_animating();
+            }
+
+            // For critical damping, displacement is (offset + slope * t) * exp(-omega * t).
             let offset = self.position - self.target;
             let slope = self.velocity + omega * offset;
             let decay = (-omega * dt).exp();
@@ -352,6 +411,170 @@ mod tests {
         assert!(spring.velocity() > 0.0);
         spring.advance(70.0);
         assert!(spring.velocity() < 0.0);
+    }
+
+    #[test]
+    fn spring_retarget_to_nearer_goal_never_overshoots() {
+        let spec = SpringSpec::PANEL_PX;
+        for direction in [-1.0, 1.0] {
+            let mut spring = SpringValue::new(0.0, spec, 0.0);
+            spring.retarget(direction * 350.0, spec, 0.0, LIVE, false);
+            assert!(spring.advance(32.0));
+            let start = spring.position();
+            let target = start + direction * 2.0;
+            let limit = spec.omega_0 * (target - start).abs();
+            assert!(direction * spring.velocity() > limit);
+            spring.retarget(target, spec, 32.0, LIVE, false);
+            assert_eq!(spring.position(), start);
+            assert_eq!(spring.velocity(), direction * limit);
+
+            let mut previous = start * direction;
+            for frame in 5..=60 {
+                spring.advance(f64::from(frame) * 8.0);
+                let next = spring.position() * direction;
+                assert!((previous..=target * direction).contains(&next));
+                previous = next;
+            }
+            assert_eq!(spring.position(), target);
+            assert!(!spring.is_animating());
+        }
+    }
+
+    #[test]
+    fn retarget_to_current_position_stops_immediately() {
+        let spec = SpringSpec::PANEL_PX;
+        for target in [-350.0, 350.0] {
+            let mut spring = SpringValue::new(0.0, spec, 0.0);
+            spring.retarget(target, spec, 0.0, LIVE, false);
+            assert!(spring.advance(32.0));
+            assert_ne!(spring.velocity(), 0.0);
+            let position = spring.position();
+            spring.retarget(position, spec, 32.0, LIVE, false);
+            assert_eq!(spring.velocity().to_bits(), 0.0_f64.to_bits());
+            assert!(!spring.is_animating());
+            assert!(!spring.advance(40.0));
+            assert_eq!(spring.position(), position);
+        }
+    }
+
+    #[test]
+    fn invalid_coordinates_and_times_preserve_finite_motion() {
+        let spec = SpringSpec::PANEL_PX;
+        let mut spring = SpringValue::new(0.0, spec, 0.0);
+        spring.retarget(100.0, spec, 0.0, LIVE, false);
+        assert!(spring.advance(32.0));
+        let running = spring;
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(spring.advance(invalid));
+            spring.retarget(invalid, spec, 40.0, LIVE, false);
+            spring.fling(invalid, 2000.0, SpringSpec::FLING, 40.0, false);
+            assert_eq!(spring, running);
+        }
+        spring.retarget(200.0, spec, f64::INFINITY, LIVE, false);
+        assert_eq!(spring.position(), running.position());
+        assert_eq!(spring.last_ms, running.last_ms);
+        assert!(spring.advance(40.0));
+        for frame in 6..=60 {
+            spring.advance(f64::from(frame) * 8.0);
+        }
+        assert!(!spring.advance(f64::NAN));
+        assert_eq!(spring.position(), 200.0);
+
+        spring.retarget(10.0, spec, f64::INFINITY, MotionCause::Epistemic, false);
+        spring.fling(10.0, 2000.0, SpringSpec::FLING, f64::INFINITY, false);
+        assert_eq!(spring.last_ms, 480.0);
+        assert!(spring.advance(488.0));
+        assert!(spring.position() > 10.0);
+    }
+
+    #[test]
+    fn fling_decays_monotonically_and_stops_without_a_tail_jump() {
+        let spec = SpringSpec::FLING;
+        let mut spring = SpringValue::new(0.0, spec, 0.0);
+        spring.fling(0.0, 2000.0, spec, 0.0, false);
+        assert!(spring.is_animating());
+        assert_eq!(spring.target, 500.0);
+        for frame in 1..=150 {
+            let previous = spring.position();
+            let previous_v = spring.velocity();
+            let active = spring.advance(f64::from(frame) * 8.0);
+            assert!(spring.position() >= previous);
+            assert!((0.0..previous_v).contains(&spring.velocity()));
+            if !active {
+                assert!(previous_v > 30.0);
+                assert_eq!(frame, 132);
+                assert!((490.0..500.0).contains(&spring.position()));
+                assert!((spring.position() - previous).abs() < 0.5);
+                break;
+            }
+            assert!(spring.velocity() > 30.0);
+        }
+        let resting = spring.position();
+        assert_eq!(spring.velocity(), 0.0);
+        assert_eq!(spring.target, resting);
+        assert!(!spring.is_animating());
+        assert!(!spring.advance(1216.0));
+        assert_eq!(spring.position(), resting);
+    }
+
+    #[test]
+    fn fling_caps_speed_and_respects_reduced_motion_and_rest_threshold() {
+        let spec = SpringSpec::FLING;
+        let mut spring = SpringValue::new(0.0, spec, 0.0);
+        for direction in [-1.0, 1.0] {
+            spring.fling(20.0, direction * 6000.0, spec, 0.0, false);
+            assert_eq!(spring.velocity(), direction * 4000.0);
+            assert_eq!(spring.target, 20.0 + direction * 1000.0);
+        }
+        for (velocity, reduced_motion) in [
+            (2000.0, true),
+            (-29.0, false),
+            (30.0, false),
+            (-30.0, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+            (f64::NEG_INFINITY, false),
+        ] {
+            spring.fling(42.0, velocity, spec, 10.0, reduced_motion);
+            assert_eq!(spring.position(), 42.0);
+            assert_eq!(spring.velocity(), 0.0);
+            assert!(!spring.is_animating());
+        }
+    }
+
+    #[test]
+    fn retarget_from_fling_samples_position_and_velocity_before_switching_modes() {
+        let mut spring = SpringValue::new(0.0, SpringSpec::FLING, 0.0);
+        spring.fling(0.0, 2000.0, SpringSpec::FLING, 0.0, false);
+        let mut continuing = spring;
+        assert!(continuing.advance(40.0));
+        spring.retarget(300.0, SpringSpec::PANEL_PX, 40.0, LIVE, false);
+        assert_eq!(spring.position(), continuing.position());
+        assert_eq!(spring.velocity(), continuing.velocity());
+        assert!(!spring.flinging);
+        for frame in 6..=60 {
+            spring.advance(f64::from(frame) * 8.0);
+        }
+        assert_eq!(spring.position(), 300.0);
+        assert!(!spring.is_animating());
+    }
+
+    #[test]
+    fn fling_distance_varies_by_less_than_a_pixel_across_frame_rates() {
+        let spec = SpringSpec::FLING;
+        let [at_60, at_125, at_240] = [60, 125, 240].map(|hz| {
+            let mut spring = SpringValue::new(0.0, spec, 0.0);
+            spring.fling(0.0, 2000.0, spec, 0.0, false);
+            for frame in 1..=2 * hz {
+                if !spring.advance(f64::from(frame) * 1000.0 / f64::from(hz)) {
+                    break;
+                }
+            }
+            assert!(!spring.is_animating());
+            spring.position()
+        });
+        let spread = at_60.max(at_125).max(at_240) - at_60.min(at_125).min(at_240);
+        assert!(spread < 1.0);
     }
 
     #[test]

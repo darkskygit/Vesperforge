@@ -770,7 +770,9 @@ impl SceneBuilder {
     }
 
     pub fn has_overlay(&self) -> bool {
-        !self.queues[LayerId::Overlay as usize].is_empty()
+        self.queues
+            .get(LayerId::Overlay.index())
+            .is_some_and(|queue| !queue.is_empty())
     }
 
     /// Moves drawing to `layer`. Open clips and layers move with it: they close on the canvas left
@@ -1524,7 +1526,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let cases: [(&str, CursorKind, Option<HitHoverStyle>, f32, Vec<(String, f32)>); 7] = [
+        type HoverCase<'a> = (&'a str, CursorKind, Option<HitHoverStyle>, f32, Vec<(String, f32)>);
+        let cases: [HoverCase<'_>; 7] = [
             ("plain", CursorKind::Pointer, None, 0.0, vec![(hover.to_css(), 6.0)]),
             ("plain_down", CursorKind::Pointer, None, 1.0, vec![(sel.to_css(), 6.0)]),
             (

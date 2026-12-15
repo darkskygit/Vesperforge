@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use serde::Deserialize;
-
 use crate::scene::FontWeight;
 use crate::theme::Color;
 
@@ -86,14 +84,14 @@ const WIDE_SAMPLE: char = '\u{4E2D}';
 /// Stand in for every emoji missing from a face table.
 const EMOJI_SAMPLE: char = '\u{1F600}';
 
-/// Advance widths of one font family and weight, measured by the browser at `size_px`.
+/// Advance widths of one font family and weight at `size_px`.
 #[derive(Clone, Debug, PartialEq)]
 struct FaceTable {
     size_px: f32,
     advances: BTreeMap<char, f32>,
 }
 
-/// Browser measurements that cannot be used. Nothing of a rejected batch is applied.
+/// Invalid text measurements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeasurementError {
     LengthMismatch { chars: usize, advances: usize },
@@ -115,39 +113,6 @@ impl std::fmt::Display for MeasurementError {
             Self::UnsupportedWeight(weight) => write!(f, "unsupported font weight {weight}"),
         }
     }
-}
-
-/// One batch of browser measurements, as `set_measured_widths_json` receives it: face tables
-/// before the first frame and exact widths of drawn strings after each frame.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasuredWidths {
-    #[serde(default)]
-    pub faces: Vec<MeasuredFace>,
-    #[serde(default)]
-    pub strings: Vec<MeasuredString>,
-}
-
-/// Advances of `chars`, by code point, measured at `size_px` in one family and CSS weight.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasuredFace {
-    pub mono: bool,
-    pub weight: u16,
-    pub size_px: f32,
-    pub chars: String,
-    pub advances: Vec<f32>,
-}
-
-/// Exact width of one drawn string.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasuredString {
-    pub text: String,
-    pub size_px: f32,
-    pub mono: bool,
-    pub weight: u16,
-    pub width: f32,
 }
 
 fn css_weight(weight: u16) -> Result<FontWeight, MeasurementError> {
@@ -185,9 +150,8 @@ impl FaceTable {
     }
 }
 
-/// Measures text from browser data: exact widths of drawn strings first, then per character
-/// advances of the face tables sent before the first frame. Without either it falls back to a
-/// deterministic estimate, which host tests use.
+/// Measures text using cached string widths, per-character face advances, then a deterministic
+/// estimate.
 #[derive(Clone, Debug, Default)]
 pub struct CachedTextMeasurer {
     exact_widths: BTreeMap<(String, u32, bool, u16), f32>,
@@ -260,11 +224,6 @@ impl CachedTextMeasurer {
         advances: &[f32],
     ) -> Result<(), MeasurementError> {
         let table = FaceTable::new(size_px, chars, advances)?;
-        self.install_face(mono, weight, table);
-        Ok(())
-    }
-
-    fn install_face(&mut self, mono: bool, weight: FontWeight, table: FaceTable) {
         let sk = size_key(table.size_px);
         let key = (mono, weight as u16, sk);
         let previous = self.face_for(mono, weight, table.size_px);
@@ -290,29 +249,6 @@ impl CachedTextMeasurer {
             });
         self.faces.insert(key, table);
         self.measurement_revision += u64::from(changed);
-    }
-
-    /// Checks a whole batch first and applies it only if every entry is valid.
-    pub fn load_measurements(&mut self, batch: MeasuredWidths) -> Result<(), MeasurementError> {
-        let mut faces = Vec::with_capacity(batch.faces.len());
-        for face in &batch.faces {
-            let table = FaceTable::new(face.size_px, &face.chars, &face.advances)?;
-            faces.push((face.mono, css_weight(face.weight)?, table));
-        }
-        let mut strings = Vec::with_capacity(batch.strings.len());
-        for entry in batch.strings {
-            let weight = css_weight(entry.weight)?;
-            if !entry.width.is_finite() || entry.width < 0.0 {
-                return Err(MeasurementError::InvalidWidth(entry.text));
-            }
-            strings.push((entry, weight));
-        }
-        for (mono, weight, table) in faces {
-            self.install_face(mono, weight, table);
-        }
-        for (entry, weight) in strings {
-            self.insert_width(entry.text, entry.size_px, entry.mono, weight, entry.width);
-        }
         Ok(())
     }
 
@@ -761,12 +697,52 @@ mod tests {
         use crate::scene::SceneBuilder;
         use crate::theme::{ThemeMode, ThemeTokenStore};
 
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Face {
+            mono: bool,
+            weight: u16,
+            size_px: f32,
+            chars: String,
+            advances: Vec<f32>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Width {
+            text: String,
+            size_px: f32,
+            mono: bool,
+            weight: u16,
+            width: f32,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WidthsFile {
+            #[serde(default)]
+            faces: Vec<Face>,
+            #[serde(default)]
+            strings: Vec<Width>,
+        }
+
         let theme = ThemeTokenStore::from_embedded();
         let mut measurer = CachedTextMeasurer::new();
         let measurements = std::fs::File::open(directory.join("widths.json"))?;
-        measurer
-            .load_measurements(serde_json::from_reader(measurements)?)
-            .map_err(|error| error.to_string())?;
+        let WidthsFile { faces, strings } = serde_json::from_reader(measurements)?;
+        for face in faces {
+            let weight = css_weight(face.weight).map_err(|error| error.to_string())?;
+            measurer
+                .insert_face(face.mono, weight, face.size_px, &face.chars, &face.advances)
+                .map_err(|error| error.to_string())?;
+        }
+        for entry in strings {
+            let weight = css_weight(entry.weight).map_err(|error| error.to_string())?;
+            if !entry.width.is_finite() || entry.width < 0.0 {
+                return Err(MeasurementError::InvalidWidth(entry.text).to_string().into());
+            }
+            measurer.insert_width(entry.text, entry.size_px, entry.mono, weight, entry.width);
+        }
         let body = type_metrics(theme.geometry().text_base, TypeStep::Body);
         let code = type_metrics(theme.geometry().text_base, TypeStep::Code);
         for (name, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
@@ -949,31 +925,6 @@ mod tests {
             measurer.insert_face(true, FontWeight::Regular, 100.0, "a", &[f32::NAN]),
             Err(MeasurementError::InvalidAdvance('a'))
         );
-
-        // The browser batch applies whole or not at all.
-        let batch = |raw: serde_json::Value| {
-            serde_json::from_value::<MeasuredWidths>(raw)
-                .unwrap_or_else(|err| panic!("batch shape: {err}"))
-        };
-        let bad = batch(serde_json::json!({
-            "faces": [{"mono": true, "weight": 400, "size_px": 100, "chars": "a", "advances": [60]}],
-            "strings": [{"text": "a", "size_px": 13, "mono": true, "weight": 700, "width": 8}],
-        }));
-        assert_eq!(
-            measurer.load_measurements(bad),
-            Err(MeasurementError::UnsupportedWeight(700))
-        );
-        assert!((measurer.measure_width("a", 10.0, true) - 6.0).abs() < 1e-4);
-        let good = batch(serde_json::json!({
-            "faces": [{"mono": true, "weight": 400, "size_px": 100, "chars": "a", "advances": [50]}],
-            "strings": [{"text": "aa", "size_px": 13, "mono": true, "weight": 400, "width": 12}],
-        }));
-        assert!(measurer.load_measurements(good).is_ok());
-        assert!((measurer.measure_width("a", 10.0, true) - 5.0).abs() < 1e-4);
-        assert_eq!(measurer.measure_width("aa", 13.0, true), 12.0);
-        let old_shape =
-            serde_json::json!([{"text": "a", "size_px": 13, "mono": false, "width": 7}]);
-        assert!(serde_json::from_value::<MeasuredWidths>(old_shape).is_err());
     }
 
     #[test]
@@ -989,16 +940,16 @@ mod tests {
         let corrected = measurer.measurement_revision();
         measurer.insert_width("abc", 10.0, false, weight, 20.0);
         assert_eq!(measurer.measurement_revision(), corrected);
-        measurer
-            .insert_face(false, weight, 10.0, "abc", &[5.0; 3])
-            .unwrap();
+        assert!(
+            measurer.insert_face(false, weight, 10.0, "abc", &[5.0; 3]).is_ok()
+        );
         assert_eq!(measurer.measure_width("abc", 10.0, false), 15.0);
         assert_ne!(measurer.measurement_revision(), corrected);
         let with_face = measurer.measurement_revision();
         measurer.insert_width("abc", 10.0, false, weight, 15.0);
-        measurer
-            .insert_face(false, weight, 10.0, "abc", &[5.0; 3])
-            .unwrap();
+        assert!(
+            measurer.insert_face(false, weight, 10.0, "abc", &[5.0; 3]).is_ok()
+        );
         assert_eq!(measurer.measurement_revision(), with_face);
     }
 
