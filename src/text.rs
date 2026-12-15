@@ -182,7 +182,9 @@ pub(crate) const LOAD_TENSORS_PER_STEP: usize = 64;
 
 const PREFILL_CHUNK: usize = 256;
 const DEEPSEEK_PREFILL_CHUNK_MIN: usize = 1024;
-const DEEPSEEK_PREFILL_CHUNK: usize = 2048;
+const DEEPSEEK_NARROW_PREFILL_CHUNK: usize = 2048;
+const DEEPSEEK_WIDE_PREFILL_CHUNK: usize = 1024;
+const DEEPSEEK_WIDE_PREFILL_MIN_STREAMS: usize = 3;
 /// Version of the DeepSeek prefill that shapes snapshot state. Version 1 could store state of
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
@@ -191,23 +193,32 @@ const DEEPSEEK_PREFILL_VERSION: u8 = 4;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 
-fn deepseek41_prefill_chunk_from_env(setting: Option<&OsStr>) -> usize {
+fn deepseek41_prefill_chunk_from_env(streams: usize, setting: Option<&OsStr>) -> usize {
     match setting.and_then(OsStr::to_str) {
         Some("1024") => 1024,
         Some("2048") => 2048,
         Some("4096") => 4096,
-        _ => DEEPSEEK_PREFILL_CHUNK,
+        _ if streams >= DEEPSEEK_WIDE_PREFILL_MIN_STREAMS => DEEPSEEK_WIDE_PREFILL_CHUNK,
+        _ => DEEPSEEK_NARROW_PREFILL_CHUNK,
     }
 }
 
-/// Default DeepSeek-V4.1 production prefill chunk width (2048), overridable to 1024, 2048, or 4096
+/// DeepSeek-V4.1 production prefill chunk width for the configured stream limit:
+/// 2048 for 1 or 2 streams and 1024 for 3 or more streams, overridable to 1024, 2048, or 4096
 /// via `VESPERFORGE_DSV41_PREFILL_CHUNK`.
-pub fn deepseek41_prefill_chunk() -> usize {
-    deepseek41_prefill_chunk_from_env(env::var_os("VESPERFORGE_DSV41_PREFILL_CHUNK").as_deref())
+pub fn deepseek41_prefill_chunk_for_streams(streams: usize) -> usize {
+    deepseek41_prefill_chunk_from_env(streams, env::var_os("VESPERFORGE_DSV41_PREFILL_CHUNK").as_deref())
 }
 
-pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
-    if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { deepseek41_prefill_chunk() }
+pub(crate) fn deepseek41_prefill_rows(
+    config: &crate::deepseek41_loader::DeepSeek41Config,
+    streams: usize,
+) -> usize {
+    if config.num_hidden_layers == 4 {
+        SNAPSHOT_BLOCK
+    } else {
+        deepseek41_prefill_chunk_for_streams(streams)
+    }
 }
 // An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
@@ -814,6 +825,7 @@ impl DeepSeekEngram {
         manifest: &DeepSeek41Manifest,
         pinned_files: &BTreeMap<PathBuf, PinnedShard>,
         hasher: DeepSeek41EngramHasher,
+        streams: usize,
     ) -> Result<Self, TextError> {
         let budget = crate::load_policy::deepseek41_engram_cache_bytes(manifest);
         let rows = RowTableReader::with_cache_budget_with_opener(
@@ -830,7 +842,7 @@ impl DeepSeekEngram {
             },
         )
         .map_err(|err| file_error(path, err))?;
-        let prefill_rows = deepseek41_prefill_rows(&manifest.config);
+        let prefill_rows = deepseek41_prefill_rows(&manifest.config, streams);
         Ok(Self { hasher, rows, generation: AtomicU64::new(0), row_counts: manifest.config.engram_num_embeddings, prefill_rows })
     }
 }
@@ -972,11 +984,11 @@ impl DeepSeekLayerHost {
         )
         .map_err(|err| file_error(&tokenizer_path, err))?
         .with_image_token_id(image_token_id);
-        let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(path, &manifest, &pinned_files, hasher)?);
+        let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(path, &manifest, &pinned_files, hasher, 1)?);
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), false, image_token_id as i32,
-                               &mut native, err, cap)
+                               engram.prefill_rows as i32, &mut native, err, cap)
         })?;
         let host = Self {
             native: NonNull::new(native).expect("successful DeepSeek model creation"),
@@ -1436,7 +1448,10 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => {
-                let chunk = self.deepseek_engram.as_ref().map_or_else(deepseek41_prefill_chunk, |e| e.prefill_rows);
+                let chunk = self.deepseek_engram.as_ref().map_or_else(
+                    || deepseek41_prefill_chunk_for_streams(self.streams),
+                    |e| e.prefill_rows,
+                );
                 (1, 4096.max(chunk.saturating_mul(sessions.len().min(4))), chunk)
             }
             ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
@@ -2467,7 +2482,7 @@ impl TextModel {
         .await
         .map_err(|err| file_error(path, err))?;
         let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(
-            path, &manifest, &pinned_files, hasher,
+            path, &manifest, &pinned_files, hasher, streams,
         )?);
         // With no digest set yet, this check accepts no metadata change, so each digest
         // covers the bytes that the shard held when it was pinned.
@@ -2482,7 +2497,8 @@ impl TextModel {
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
-                               image_token_id as i32, &mut native, err, cap)
+                               image_token_id as i32, engram.prefill_rows as i32,
+                               &mut native, err, cap)
         })?;
         if let Some(dspark) = &dspark_cfg {
             let target_ids: Vec<i32> = dspark.target_layer_ids.iter().map(|&l| l as i32).collect();
@@ -5965,7 +5981,10 @@ impl TextSession<'_> {
 
         if self.model.kind == ModelKind::DeepSeek41
             && vision.is_empty()
-            && token_ids.len() > self.model.deepseek_engram.as_ref().map_or(deepseek41_prefill_chunk(), |e| e.prefill_rows)
+            && token_ids.len() > self.model.deepseek_engram.as_ref().map_or_else(
+                || deepseek41_prefill_chunk_for_streams(self.model.streams),
+                |e| e.prefill_rows,
+            )
         {
             self.start_text_prefill(token_ids.to_vec())?;
             loop {
@@ -8555,7 +8574,7 @@ unsafe extern "C" {
     fn vf_text_model_free(model: *mut c_void);
     fn vf_dsv41_model_new(
         max_context: i32, ratios: *const i32, layers: usize, cone: bool, image_token: i32,
-        output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+        prefill_chunk_rows: i32, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_set_dspark(
         model: *mut c_void, num_stages: i32, block_size: i32, noise_token_id: i32,
@@ -9881,14 +9900,14 @@ mod tests {
         assert_eq!(last.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1, 2, 3]);
         assert_eq!(last.iter().map(|(_, r)| r.len()).collect::<Vec<_>>(), [72, 175, 166, 828]);
 
-        // Default 2048-token chunk grid aligns the same 200K prompts in half the steps.
+        // 2048-token chunk grid aligns the same 200K prompts in half the steps.
         let mut wide: Vec<_> = lens.iter().map(|&len| TextPrefill {
-            schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+            schedule: PrefillChunks::Full(DEEPSEEK_NARROW_PREFILL_CHUNK),
             tokens: vec![0; len],
             positions: Vec::new(),
             cursor: 0,
             next_position: len as i32,
-            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK),
+            stop: Some((len / DEEPSEEK_NARROW_PREFILL_CHUNK) * DEEPSEEK_NARROW_PREFILL_CHUNK),
             vision_spans: Vec::new(),
             multimodal: false,
         }).collect();
@@ -9897,7 +9916,7 @@ mod tests {
             let pending: Vec<_> = wide.iter().collect();
             let layout = deepseek_cohort_layout(&pending);
             for &(lane, ref range) in &layout {
-                assert_eq!(range.start % DEEPSEEK_PREFILL_CHUNK, 0);
+                assert_eq!(range.start % DEEPSEEK_NARROW_PREFILL_CHUNK, 0);
                 wide[lane].cursor = range.end;
                 if wide[lane].stop == Some(range.end) {
                     wide[lane].stop = None;
@@ -9907,21 +9926,21 @@ mod tests {
         }
         assert_eq!(wide_steps.len(), 99);
         assert_eq!(wide_steps[0].iter().map(|(l, _)| *l).collect::<Vec<_>>(), [1]);
-        assert!(wide_steps[1..98].iter().all(|s| s.len() == 4 && s.iter().all(|(_, r)| r.len() == DEEPSEEK_PREFILL_CHUNK)));
+        assert!(wide_steps[1..98].iter().all(|s| s.len() == 4 && s.iter().all(|(_, r)| r.len() == DEEPSEEK_NARROW_PREFILL_CHUNK)));
         assert_eq!(wide_steps.last().unwrap().iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
         // Bimodal mix (512 vs 200K): spread exceeds max(4096, min_rem/2), so the short
         // request advances immediately instead of starving behind the 200K prompt.
         let bimodal = [
             TextPrefill {
-                schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+                schedule: PrefillChunks::Full(DEEPSEEK_NARROW_PREFILL_CHUNK),
                 tokens: vec![0; 512],
                 positions: Vec::new(),
                 cursor: 0,
                 next_position: 512,
                 stop: None, vision_spans: Vec::new(), multimodal: false },
             TextPrefill {
-                schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+                schedule: PrefillChunks::Full(DEEPSEEK_NARROW_PREFILL_CHUNK),
                 tokens: vec![0; 200_000],
                 positions: Vec::new(),
                 cursor: 0,
@@ -9930,7 +9949,7 @@ mod tests {
         ];
         let pending: Vec<_> = bimodal.iter().collect();
         let first = deepseek_cohort_layout(&pending);
-        assert_eq!(first, vec![(0, 0..512), (1, 0..DEEPSEEK_PREFILL_CHUNK)]);
+        assert_eq!(first, vec![(0, 0..512), (1, 0..DEEPSEEK_NARROW_PREFILL_CHUNK)]);
 
         // Small synthetic fixtures (`width < DEEPSEEK_PREFILL_CHUNK_MIN`) keep advancing every lane
         // on the first cohort call, matching `flash_cohort_tail_layout`'s `>= 1024` gate.
@@ -14718,14 +14737,16 @@ mod tests {
     }
 
     #[test]
-    fn deepseek41_prefill_chunk_defaults_to_2048_and_distinguishes_cache_domains() {
-        assert_eq!(deepseek41_prefill_chunk_from_env(None), 2048);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("1024"))), 1024);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("2048"))), 2048);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("4096"))), 4096);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("512"))), 2048);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new(""))), 2048);
-        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new(" 1024"))), 2048);
+    fn deepseek41_prefill_chunk_sizes_by_streams_and_distinguishes_cache_domains() {
+        for (streams, expected_default) in [(1, 2048), (2, 2048), (3, 1024), (4, 1024), (8, 1024), (32, 1024)] {
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, None), expected_default);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new("1024"))), 1024);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new("2048"))), 2048);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new("4096"))), 4096);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new("512"))), expected_default);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new(""))), expected_default);
+            assert_eq!(deepseek41_prefill_chunk_from_env(streams, Some(OsStr::new(" 1024"))), expected_default);
+        }
 
         let weights = [0x43_u8; 32];
         let layout_1024 = TextLayout {

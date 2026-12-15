@@ -388,6 +388,7 @@ pub struct NativeText {
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
+    deepseek41_prefill_streams: usize,
     deepseek41_shared_cone_bytes: u64,
     deepseek41_dspark: bool,
     inkling2_mtp: Option<bool>,
@@ -906,7 +907,7 @@ impl NativeText {
                 .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
                 .map_or(0, |_| manifest.vision_bytes());
             let memory = load_policy::deepseek41_lane_memory(
-                &manifest.config, load_policy::deepseek41_cone_enabled(),
+                &manifest.config, load_policy::deepseek41_cone_enabled(), streams,
             );
             let shared_cone = if streams > text_engine::MAX_BATCH {
                 memory.prefill_cone_bytes(streams)
@@ -1101,6 +1102,7 @@ impl NativeText {
             lane_base_bytes,
             lane_bytes_per_token,
             deepseek41_lane_memory,
+            deepseek41_prefill_streams: streams,
             deepseek41_shared_cone_bytes,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
@@ -1219,6 +1221,17 @@ impl NativeText {
         }
     }
 
+    /// DeepSeek-V4.1 sizes prefill chunks and lane memory once during `load_with_limits`.
+    /// Reuse that preflight stream count at device startup so loaded chunk width and
+    /// admission budgets always agree.
+    pub fn resolved_device_streams(&self, lanes: usize) -> usize {
+        if self.deepseek41_lane_memory.is_some() {
+            self.deepseek41_prefill_streams
+        } else {
+            text_load_width(lanes, false)
+        }
+    }
+
     async fn start_device_steps(
         &self,
         wired_limit: Option<u64>,
@@ -1234,7 +1247,7 @@ impl NativeText {
             &EnvKnobs::from_env(),
         );
         let deepseek41 = self.deepseek41_lane_memory.is_some();
-        let streams = text_load_width(lanes, deepseek41);
+        let streams = self.resolved_device_streams(lanes);
         let pre_load_limits = vesperforge::bench_memory::wired_limits();
         let mut inkling2_live_mtp = self.inkling2_mtp;
         let planned_wired = if checkpoint.ernie55 {

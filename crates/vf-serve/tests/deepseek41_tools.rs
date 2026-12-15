@@ -1083,7 +1083,7 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
     let PreparedText { lane, budget, mut run } = native.prepare(request).unwrap();
     assert_eq!(budget.per_token, 105);
     let lane_memory = vesperforge::load_policy::deepseek41_lane_memory(
-        &manifest.config, vesperforge::load_policy::deepseek41_cone_enabled(),
+        &manifest.config, vesperforge::load_policy::deepseek41_cone_enabled(), 1,
     );
     assert_eq!(budget.base, lane_memory.base);
     assert!(budget.memory(32).unwrap().peak > budget.memory(32).unwrap().wired);
@@ -1104,7 +1104,7 @@ fn wide_deepseek_startup_selects_dspark_at_its_wired_floor_and_keeps_one_cone_re
     fixture.add_dspark(false);
     let manifest = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
     assert!(manifest.has_dspark_weights());
-    let memory = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
+    let memory = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled(), 32);
     let cone = memory.prefill_cone_bytes(32);
     assert_eq!(cone, memory.prefill_cone_bytes(4));
     assert!(cone > 0);
@@ -1270,14 +1270,14 @@ fn native_deepseek41_alias_without_jinja_binds_dsml_tools() {
 }
 
 
-fn production_deepseek_lane_budget(cone: bool) -> LaneBudget {
+fn production_deepseek_lane_budget(cone: bool, streams: usize) -> LaneBudget {
     let (fixture, _) = checkpoint_fixture::Fixture::new();
     let config = std::fs::read(fixture.0.join("config.json")).unwrap();
     let mut config: Value = serde_json::from_slice(&config).unwrap();
     let text = &mut config["text_config"];
     text["num_hidden_layers"] = json!(40);
     let config = serde_json::from_value(text.clone()).unwrap();
-    let deepseek = vesperforge::load_policy::deepseek41_lane_memory(&config, cone);
+    let deepseek = vesperforge::load_policy::deepseek41_lane_memory(&config, cone, streams);
     LaneBudget {
         base: deepseek.base,
         per_token: deepseek.per_token,
@@ -1291,15 +1291,28 @@ fn production_deepseek_lane_budget(cone: bool) -> LaneBudget {
 fn four_deepseek_cones_require_their_wired_memory() {
     use vf_serve::governor::AdmissionDeny;
 
-    let stock = production_deepseek_lane_budget(false).memory(8192).unwrap();
-    let cone = production_deepseek_lane_budget(true).memory(8192).unwrap();
-    let expected_cone_delta = match vesperforge::text::deepseek41_prefill_chunk() {
-        1024 => 151_283_392,
-        4096 => 277_161_664,
-        _ => 193_242_816,
-    };
-    assert_eq!(cone.wired - stock.wired, expected_cone_delta);
-    assert_eq!(cone.peak - stock.peak, expected_cone_delta);
+    let env_chunk = std::env::var("VESPERFORGE_DSV41_PREFILL_CHUNK").ok();
+    for streams in [1, 2, 3, 4, 8, 32] {
+        let stock = production_deepseek_lane_budget(false, streams).memory(8192).unwrap();
+        let cone = production_deepseek_lane_budget(true, streams).memory(8192).unwrap();
+        let expected_chunk = match env_chunk.as_deref() {
+            Some("1024") => 1024,
+            Some("2048") => 2048,
+            Some("4096") => 4096,
+            _ if streams <= 2 => 2048,
+            _ => 1024,
+        };
+        assert_eq!(vesperforge::text::deepseek41_prefill_chunk_for_streams(streams), expected_chunk);
+        let expected_cone_delta = match expected_chunk {
+            1024 => 151_283_392,
+            4096 => 277_161_664,
+            _ => 193_242_816,
+        };
+        assert_eq!(cone.wired - stock.wired, expected_cone_delta, "streams={streams}");
+        assert_eq!(cone.peak - stock.peak, expected_cone_delta, "streams={streams}");
+    }
+    let stock = production_deepseek_lane_budget(false, 4).memory(8192).unwrap();
+    let cone = production_deepseek_lane_budget(true, 4).memory(8192).unwrap();
     let mut caps = DualGateBudget {
         metal_cap_bytes: 4 * stock.wired + 1,
         policy_cap_bytes: 4 * cone.peak,
@@ -1327,6 +1340,45 @@ fn four_deepseek_cones_require_their_wired_memory() {
 }
 
 #[test]
+fn deepseek41_two_phase_load_reuses_preflight_streams_for_budget_and_model_parity() {
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let raw = std::fs::read(fixture.0.join("config.json")).unwrap();
+    let mut cfg_val: Value = serde_json::from_slice(&raw).unwrap();
+    cfg_val["text_config"]["num_hidden_layers"] = json!(40);
+    let prod_cfg = serde_json::from_value(cfg_val["text_config"].clone()).unwrap();
+
+    for (preflight_lanes, start_lanes) in [(4usize, 2usize), (2, 4), (32, 1), (1, 32)] {
+        let config = TextModelConfig {
+            id: format!("deepseek-two-phase-{preflight_lanes}-to-{start_lanes}"),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 32,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: Some(fixture.0.join("cache")),
+        };
+        let native = NativeText::load_with_limits(config, None, None, preflight_lanes).unwrap();
+        let resolved = native.resolved_device_streams(start_lanes);
+        assert_eq!(resolved, preflight_lanes, "preflight={preflight_lanes} start={start_lanes}");
+
+        let preflight_chunk = vesperforge::text::deepseek41_prefill_chunk_for_streams(preflight_lanes);
+        let start_chunk = vesperforge::text::deepseek41_prefill_chunk_for_streams(resolved);
+        assert_eq!(start_chunk, preflight_chunk);
+
+        let preflight_mem = vesperforge::load_policy::deepseek41_lane_memory(&prod_cfg, true, preflight_lanes);
+        let start_mem = vesperforge::load_policy::deepseek41_lane_memory(&prod_cfg, true, resolved);
+        assert_eq!(start_mem.base, preflight_mem.base);
+        assert_eq!(
+            start_mem.forward_workspace_peak_bytes(8192),
+            preflight_mem.forward_workspace_peak_bytes(8192),
+        );
+    }
+}
+
+#[test]
 fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
     use vf_serve::governor::AdmissionDeny;
 
@@ -1336,7 +1388,7 @@ fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
     cfg_val["text_config"]["num_hidden_layers"] = json!(40);
     let config = serde_json::from_value(cfg_val["text_config"].clone()).unwrap();
     let make_budget = |copy: bool| {
-        let ds = vesperforge::load_policy::deepseek41_lane_memory_with_copy(&config, true, copy);
+        let ds = vesperforge::load_policy::deepseek41_lane_memory_with_copy(&config, true, copy, 4);
         LaneBudget {
             base: ds.base,
             per_token: ds.per_token,
@@ -1372,7 +1424,7 @@ fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
 fn slab_growth_rechecks_host_peak_when_the_lease_expands() {
     use vf_serve::governor::AdmissionDeny;
 
-    let lane = production_deepseek_lane_budget(false);
+    let lane = production_deepseek_lane_budget(false, 4);
     let last = lane.memory(4096).unwrap();
     let next = lane.memory(8192).unwrap();
     let clock = 1 << 30;
@@ -1400,7 +1452,7 @@ fn slab_growth_rechecks_host_peak_when_the_lease_expands() {
 fn cohort_forward_workspace_rejects_under_two_gib_headroom_for_four_2048_lanes() {
     use vf_serve::governor::AdmissionDeny;
 
-    let lane = production_deepseek_lane_budget(false);
+    let lane = production_deepseek_lane_budget(false, 4);
     let m = lane.memory(2048).unwrap();
     // Scaled 8-layer production cohort forward peak at M=4096 (four 1024-row chunks,
     // half the M=8192 3,220.19 MiB measurement after fused hc_pre, hc_post, moe_sum).

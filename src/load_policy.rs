@@ -708,21 +708,25 @@ pub fn deepseek41_copy_enabled() -> bool {
 }
 
 pub fn deepseek41_lane_memory(
-    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool,
+    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool, streams: usize,
 ) -> DeepSeek41LaneMemory {
-    deepseek41_lane_memory_with_copy(config, cone, deepseek41_copy_enabled())
+    deepseek41_lane_memory_with_copy(config, cone, deepseek41_copy_enabled(), streams)
 }
 
 pub fn deepseek41_lane_memory_with_copy(
-    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool, copy_history: bool,
+    config: &crate::deepseek41_loader::DeepSeek41Config,
+    cone: bool,
+    copy_history: bool,
+    streams: usize,
 ) -> DeepSeek41LaneMemory {
-    deepseek41_lane_memory_with_chunk(config, cone, copy_history, None)
+    deepseek41_lane_memory_with_chunk(config, cone, copy_history, streams, None)
 }
 
 fn deepseek41_lane_memory_with_chunk(
     config: &crate::deepseek41_loader::DeepSeek41Config,
     cone: bool,
     copy_history: bool,
+    streams: usize,
     prefill_chunk: Option<u64>,
 ) -> DeepSeek41LaneMemory {
     let geometry = config.geometry().expect("supported DeepSeek checkpoint geometry");
@@ -745,7 +749,7 @@ fn deepseek41_lane_memory_with_chunk(
     let pending_bytes = ratio2_owners * kv_heads * head * 2 * 4;
     let slab_row_bytes = u64::from(geometry.slab_row_bytes);
     let prefill_rows = if geometry.num_layers == 40 {
-        prefill_chunk.unwrap_or_else(|| crate::text::deepseek41_prefill_chunk() as u64)
+        prefill_chunk.unwrap_or_else(|| crate::text::deepseek41_prefill_chunk_for_streams(streams) as u64)
     } else {
         u64::from(geometry.prefill_chunk_rows)
     };
@@ -809,7 +813,7 @@ fn deepseek41_wired_floor_with_vision(
     vision_bytes: u64,
     streams: usize,
 ) -> u64 {
-    let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
+    let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled(), streams);
     manifest
         .device_projection_bytes(false, false, lane.batch_base_bytes(streams))
         .saturating_add(vision_bytes)
@@ -2091,22 +2095,49 @@ mod tests {
                 }
             })).unwrap()
         };
-        let mini = deepseek41_lane_memory(&make_cfg(4), false);
+        let mini = deepseek41_lane_memory(&make_cfg(4), false, 1);
         assert_eq!(mini.per_token, 105);
         assert_eq!(mini.forward_workspace_peak_bytes(1), 6_280);
         let prod_cfg = make_cfg(40);
-        let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, Some(2048));
+        let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 1, Some(2048));
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(1024), 1024 * 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(4096), 2048 * 579_584);
-        let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, Some(2048));
+        let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 1, Some(2048));
         assert_eq!(cone.base - prod.base, 193_242_816);
-        assert_eq!(deepseek41_lane_memory(&make_cfg(4), true).base - mini.base, 146_784);
+        assert_eq!(deepseek41_lane_memory(&make_cfg(4), true, 4).base - mini.base, 146_784);
         for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
+        }
+        // Cover concurrency-selected defaults (respecting any active env override) across streams.
+        let env_chunk = std::env::var("VESPERFORGE_DSV41_PREFILL_CHUNK").ok();
+        for streams in [1, 2, 3, 4, 8, 32] {
+            let expected_chunk: u64 = match env_chunk.as_deref() {
+                Some("1024") => 1024,
+                Some("2048") => 2048,
+                Some("4096") => 4096,
+                _ if streams <= 2 => 2048,
+                _ => 1024,
+            };
+            let expected_cone = match expected_chunk {
+                1024 => 151_283_392,
+                4096 => 277_161_664,
+                _ => 193_242_816,
+            };
+            let plain = deepseek41_lane_memory_with_copy(&prod_cfg, false, true, streams);
+            let with_cone = deepseek41_lane_memory_with_copy(&prod_cfg, true, true, streams);
+            assert_eq!(with_cone.base - plain.base, expected_cone);
+            assert_eq!(with_cone.forward_workspace_peak_bytes(8192), expected_chunk * 579_584);
+            assert_eq!(
+                with_cone.batch_base_bytes(streams),
+                streams as u64 * plain.base + streams.min(4) as u64 * expected_cone,
+            );
+            // Mini 4-layer checkpoints stay at 256 regardless of stream count.
+            let mini_streams = deepseek41_lane_memory(&make_cfg(4), true, streams);
+            assert_eq!(mini_streams.base - mini.base, 146_784);
         }
         // Cover explicit 1024 / 2048 / 4096 chunk widths independent of host environment.
         for (override_chunk, expected_chunk, expected_cone_bytes) in [
@@ -2114,14 +2145,14 @@ mod tests {
             (Some(2048), 2048, 193_242_816),
             (Some(4096), 4096, 277_161_664),
         ] {
-            let plain = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, override_chunk);
-            let with_cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, override_chunk);
+            let plain = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 4, override_chunk);
+            let with_cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 4, override_chunk);
             assert_eq!(with_cone.base - plain.base, expected_cone_bytes);
             for tokens in [512, 1024, 2048, 4096, 8192] {
                 assert_eq!(plain.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
                 assert_eq!(with_cone.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
             }
-            for streams in [1, 4, 8, 16, 32] {
+            for streams in [1, 2, 3, 4, 8, 16, 32] {
                 assert_eq!(with_cone.batch_base_bytes(streams),
                     streams as u64 * plain.base + streams.min(4) as u64 * expected_cone_bytes);
                 assert_eq!(plain.batch_base_bytes(streams), streams as u64 * plain.base);
@@ -2131,8 +2162,8 @@ mod tests {
         assert_eq!(scaled_host_reserve(64 * GIB), 8 * GIB);
         assert_eq!(scaled_host_reserve(48 * GIB), 8 * GIB);
         assert_eq!(scaled_host_reserve(8 * GIB), 2 * GIB);
-        let no_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, false);
-        let with_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, true);
+        let no_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, false, 4);
+        let with_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, true, 4);
         assert_eq!(no_copy.base, with_copy.base);
         assert_eq!(no_copy.copy_history_host_bytes(), 0);
         assert_eq!(with_copy.copy_history_host_bytes(), 1_572_864);

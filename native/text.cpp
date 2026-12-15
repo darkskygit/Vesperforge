@@ -6359,15 +6359,17 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
 }
 
 int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
-                       bool cone, int32_t image_token, void** output, char* error, size_t capacity) noexcept {
+                       bool cone, int32_t image_token, int32_t prefill_chunk_rows,
+                       void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         vf::set_default_device(vf::mx::Device::gpu);
-        if (max_context <= 0 || (count != 4 && count != 40)) {
+        if (max_context <= 0 || (count != 4 && count != 40) || prefill_chunk_rows <= 0) {
             throw std::invalid_argument("invalid DeepSeek model geometry");
         }
         auto cfg = vf::dsv41::Config::checkpoint(static_cast<int>(count));
         cfg.max_position_embeddings = max_context;
         cfg.compress_ratios.assign(ratios, ratios + count);
+        cfg.prefill_chunk_rows = prefill_chunk_rows;
         auto model = std::make_unique<vf::Model>(false, false);
         model->max_context = max_context;
         model->deepseek.emplace(std::move(cfg), vf::Weights{}, "");
