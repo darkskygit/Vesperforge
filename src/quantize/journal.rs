@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs,
     io,
     path::{Path, PathBuf},
 };
@@ -29,23 +29,20 @@ pub(crate) fn work_dir(target: &Path) -> PathBuf {
 }
 
 /// An exclusive `flock` on the work directory, held until dropped.
-pub(crate) struct WorkLock(#[allow(dead_code)] File);
+pub(crate) struct WorkLock(#[allow(dead_code)] writer::FileLock);
 
 impl WorkLock {
     pub(crate) fn acquire(work: &Path) -> Result<Self, String> {
-        use std::os::fd::AsRawFd;
         fs::create_dir_all(work).map_err(|err| format!("{}: {err}", work.display()))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(work.join(LOCK))
-            .map_err(|err| err.to_string())?;
-        // SAFETY: `flock` takes an open descriptor and a flag set.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
-            return Err(format!("another quantize run holds {}", work.display()));
-        }
-        Ok(Self(file))
+        writer::FileLock::try_acquire(&work.join(LOCK))
+            .map(Self)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    format!("another quantize run holds {}", work.display())
+                } else {
+                    err.to_string()
+                }
+            })
     }
 }
 

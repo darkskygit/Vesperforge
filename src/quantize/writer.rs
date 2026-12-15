@@ -9,6 +9,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -47,9 +48,89 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Flush `path` to stable storage.
+pub(crate) fn full_sync_path(path: &Path) -> io::Result<()> {
+    full_sync(&File::open(path)?)
+}
+
 /// Make a rename or unlink inside `dir` durable.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    full_sync(&File::open(dir)?)
+    full_sync_path(dir)
+}
+
+/// An exclusive non-blocking `flock` held until dropped.
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    fn lock_nonblocking(file: File) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `flock` takes an open descriptor and a flag set.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+
+    /// Open or create `path` and acquire an exclusive non-blocking `flock`.
+    pub(crate) fn try_acquire(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        Self::lock_nonblocking(file)
+    }
+
+    /// Create a brand-new file at `path` and acquire an exclusive lock atomically before
+    /// any bytes are written.
+    pub(crate) fn try_acquire_new(path: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_EXLOCK | libc::O_NONBLOCK)
+                .open(path)?;
+            Ok(Self(file))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::fd::AsRawFd;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            // SAFETY: `flock` takes an open descriptor and a flag set.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(file))
+        }
+    }
+
+    /// Open an existing regular file at `path` without following symlinks and acquire an
+    /// exclusive non-blocking `flock`.
+    pub(crate) fn try_acquire_existing(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        Self::lock_nonblocking(file)
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
 }
 
 /// `<path>.part`, the name a file has until it is complete.
@@ -381,6 +462,27 @@ mod tests {
         writer.next_tensor().unwrap();
         writer.write(&[0; 4]).unwrap();
         assert!(writer.finish().is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_lock_enforces_mutual_exclusion_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("vf-quantize-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("lock");
+        let first = FileLock::try_acquire(&lock_path).unwrap();
+        let err = FileLock::try_acquire(&lock_path).err().expect("second lock must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        let second = FileLock::try_acquire(&lock_path).unwrap();
+        drop(second);
+
+        let target = dir.join("real");
+        fs::write(&target, b"ok").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(FileLock::try_acquire_existing(&link).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -16,7 +16,6 @@ use std::{
     ffi::{CString, c_char, c_void},
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,9 +24,10 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    session_cache::PinnedSource,
-    moss_lora::{PristineSource, Sha256, SafetensorsTensorMeta, hex_sha256},
+    moss_lora::{PristineSource, SafetensorsTensorMeta, Sha256, hex_sha256},
     quant_config::{Mode, QuantSpec, Quantization, Source, with_expert_banks},
+    quantize::writer::{self, FileLock},
+    session_cache::PinnedSource,
     weight_digest::{self, RegionKey},
 };
 
@@ -1094,19 +1094,8 @@ fn cache_key(
     hex_sha256(&hasher.finalize())
 }
 
-fn sync_file(path: &Path) -> Result<(), String> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|err| format!("{}: {err}", path.display()))
-}
-
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let part = path.with_extension("part");
-    let mut file = fs::File::create(&part).map_err(|err| format!("{}: {err}", part.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|err| format!("{}: {err}", part.display()))?;
-    fs::rename(&part, path).map_err(|err| format!("{}: {err}", path.display()))
+    writer::write_atomic(path, bytes).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// The MLX `config.json` of a converted checkpoint.
@@ -1134,7 +1123,10 @@ fn converted_config(raw: &Value, layouts: &Layouts) -> Value {
 const STAGING_MARKER: &str = ".vf-quant-staging";
 const STAGING_MAGIC: &str = "vf-quant-staging-v1";
 
-struct TempWork(Option<PathBuf>);
+struct TempWork {
+    dir: Option<PathBuf>,
+    _lock: Option<FileLock>,
+}
 
 impl TempWork {
     fn create(cache: &Path, key: &str) -> Result<Self, String> {
@@ -1145,16 +1137,19 @@ impl TempWork {
             let dir = cache.join(format!("{key}.partial.{pid}.{seq}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
-                    let guard = Self(Some(dir.clone()));
+                    let mut guard = Self { dir: Some(dir.clone()), _lock: None };
                     let marker = dir.join(STAGING_MARKER);
-                    let mut file = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&marker)
+                    // Acquire the exclusive flock before writing the staging magic so a
+                    // concurrent sweeper never sees an unlocked directory with a valid marker.
+                    let mut lock = FileLock::try_acquire_new(&marker)
                         .map_err(|err| format!("{}: {err}", marker.display()))?;
-                    file.write_all(format!("{STAGING_MAGIC}\n{pid}\n{seq}\n").as_bytes())
-                        .and_then(|()| file.sync_all())
+                    lock.file_mut()
+                        .write_all(format!("{STAGING_MAGIC}\n{pid}\n{seq}\n").as_bytes())
+                        .and_then(|()| writer::full_sync(lock.file()))
                         .map_err(|err| format!("{}: {err}", marker.display()))?;
+                    writer::sync_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+                    writer::sync_dir(cache).map_err(|err| format!("{}: {err}", cache.display()))?;
+                    guard._lock = Some(lock);
                     return Ok(guard);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1164,71 +1159,66 @@ impl TempWork {
     }
 
     fn path(&self) -> &Path {
-        self.0.as_deref().expect("work directory active")
+        self.dir.as_deref().expect("work directory active")
     }
 
     fn keep(&mut self) {
-        self.0 = None;
+        self.dir = None;
+        self._lock = None;
     }
 }
 
 impl Drop for TempWork {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
+        if let Some(dir) = self.dir.take() {
             let _ = fs::remove_dir_all(dir);
         }
+        self._lock = None;
     }
 }
 
-fn is_valid_staging_dir_name(name: &str) -> Option<libc::pid_t> {
-    let (key, rest) = name.split_once(".partial.")?;
+fn is_valid_staging_dir_name(name: &str) -> bool {
+    let Some((key, rest)) = name.split_once(".partial.") else {
+        return false;
+    };
     if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
+        return false;
     }
-    let (pid_str, seq_str) = rest.split_once('.')?;
+    let Some((pid_str, seq_str)) = rest.split_once('.') else {
+        return false;
+    };
     if pid_str.is_empty()
         || !pid_str.bytes().all(|b| b.is_ascii_digit())
         || pid_str.starts_with('0')
+        || pid_str.parse::<libc::pid_t>().ok().filter(|&p| p > 0).is_none()
     {
-        return None;
+        return false;
     }
-    let pid = pid_str.parse::<libc::pid_t>().ok().filter(|&p| p > 0)?;
-    if seq_str.is_empty()
-        || !seq_str.bytes().all(|b| b.is_ascii_digit())
-        || (seq_str.len() > 1 && seq_str.starts_with('0'))
-        || seq_str.parse::<u64>().is_err()
-    {
-        return None;
-    }
-    Some(pid)
+    !seq_str.is_empty()
+        && seq_str.bytes().all(|b| b.is_ascii_digit())
+        && (seq_str.len() == 1 || !seq_str.starts_with('0'))
+        && seq_str.parse::<u64>().is_ok()
 }
 
-fn has_valid_staging_marker(dir: &Path) -> bool {
+fn lock_if_abandoned_staging(dir: &Path) -> Option<FileLock> {
     let marker = dir.join(STAGING_MARKER);
-    let Ok(meta) = fs::symlink_metadata(&marker) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() > 4096 {
-        return false;
+    let meta = fs::symlink_metadata(&marker).ok()?;
+    if !meta.file_type().is_file() || meta.len() <= STAGING_MAGIC.len() as u64 || meta.len() > 4096 {
+        return None;
     }
-    let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&marker)
-    else {
-        return false;
-    };
+    let mut lock = FileLock::try_acquire_existing(&marker).ok()?;
     let mut buf = Vec::new();
-    if file.take(4096).read_to_end(&mut buf).is_err() {
-        return false;
+    if lock.file_mut().take(4096).read_to_end(&mut buf).is_err() {
+        return None;
     }
-    buf.split(|&b| b == b'\n').next() == Some(STAGING_MAGIC.as_bytes())
+    (buf.split(|&b| b == b'\n').next() == Some(STAGING_MAGIC.as_bytes())).then_some(lock)
 }
 
 /// Remove abandoned `{key}.partial.{pid}.{seq}` staging directories whose name, staging
-/// marker file and exited owning process confirm ownership by this converter.
+/// marker file and released `flock` confirm no converter owns them.
 fn sweep_stale_partials(cache: &Path) {
     let Ok(entries) = fs::read_dir(cache) else { return };
+    let mut removed = false;
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else { continue };
         if !file_type.is_dir() {
@@ -1236,15 +1226,18 @@ fn sweep_stale_partials(cache: &Path) {
         }
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
-        let Some(pid) = is_valid_staging_dir_name(text) else { continue };
-        if !has_valid_staging_marker(&entry.path()) {
+        if !is_valid_staging_dir_name(text) {
             continue;
         }
-        let alive = unsafe { libc::kill(pid, 0) == 0 }
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        if !alive {
-            let _ = fs::remove_dir_all(entry.path());
+        let Some(_lock) = lock_if_abandoned_staging(&entry.path()) else {
+            continue;
+        };
+        if fs::remove_dir_all(entry.path()).is_ok() {
+            removed = true;
         }
+    }
+    if removed {
+        let _ = writer::sync_dir(cache);
     }
 }
 
@@ -1333,8 +1326,9 @@ async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBu
         let part = work.join(format!("model-{shard:05}.part.safetensors"));
         let target = cstring(&part.to_string_lossy())?;
         call(|err, cap| unsafe { vf_quant_save(batch.0, target.as_ptr(), err, cap) })?;
-        sync_file(&part)?;
+        writer::full_sync_path(&part).map_err(|err| format!("{}: {err}", part.display()))?;
         fs::rename(&part, &file).map_err(|err| format!("{}: {err}", file.display()))?;
+        writer::sync_dir(&work).map_err(|err| format!("{}: {err}", work.display()))?;
         for tensor in crate::moss_lora::SafetensorsHeader::read(&file)
             .map_err(|err| err.to_string())?
             .tensors
@@ -1368,8 +1362,10 @@ async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBu
     }
     match fs::rename(&work, &done) {
         Ok(()) => {
-            work_guard.keep();
+            writer::sync_dir(cache).map_err(|err| format!("{}: {err}", cache.display()))?;
             let _ = fs::remove_file(done.join(STAGING_MARKER));
+            let _ = writer::sync_dir(&done);
+            work_guard.keep();
             Ok(done)
         }
         Err(err) => {
@@ -2235,67 +2231,72 @@ mod tests {
         }
 
         #[test]
-        fn sweep_stale_partials_requires_marker_strict_name_and_dead_pid() {
+        fn sweep_stale_partials_uses_flock_and_reclaims_pid_reused_dirs() {
             let cache = scratch("sweep-ownership");
             let _ = fs::remove_dir_all(&cache);
             fs::create_dir_all(&cache).unwrap();
-
-            let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-            let dead_pid = child.id() as libc::pid_t;
-            let status = child.wait().unwrap();
-            assert!(status.success());
-            let still_alive = unsafe { libc::kill(dead_pid, 0) == 0 }
-                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-            assert!(!still_alive, "reaped child pid must report ESRCH");
 
             let key_a = "0".repeat(64);
             let key_b = "1".repeat(64);
             let live_pid = std::process::id();
 
-            let owned_dead = cache.join(format!("{key_a}.partial.{dead_pid}.0"));
-            let no_marker = cache.join(format!("{key_b}.partial.{dead_pid}.0"));
-            let bad_key = cache.join(format!("not-hex-key.partial.{dead_pid}.0"));
-            let bad_seq = cache.join(format!("{key_a}.partial.{dead_pid}.badseq"));
-            let symlink_marker = cache.join(format!("{key_a}.partial.{dead_pid}.1"));
-            let wrong_magic = cache.join(format!("{key_a}.partial.{dead_pid}.2"));
-            let owned_live = cache.join(format!("{key_a}.partial.{live_pid}.0"));
+            // A staging directory carrying a live PID but without an active flock simulates
+            // PID reuse after a crash and must be reclaimed.
+            let abandoned_reused_pid = cache.join(format!("{key_a}.partial.{live_pid}.900"));
+            let no_marker = cache.join(format!("{key_b}.partial.{live_pid}.901"));
+            let bad_key = cache.join(format!("not-hex-key.partial.{live_pid}.902"));
+            let bad_seq = cache.join(format!("{key_a}.partial.{live_pid}.badseq"));
+            let symlink_marker = cache.join(format!("{key_a}.partial.{live_pid}.903"));
+            let wrong_magic = cache.join(format!("{key_a}.partial.{live_pid}.904"));
 
             for dir in [
-                &owned_dead,
+                &abandoned_reused_pid,
                 &no_marker,
                 &bad_key,
                 &bad_seq,
                 &symlink_marker,
                 &wrong_magic,
-                &owned_live,
             ] {
                 fs::create_dir_all(dir).unwrap();
             }
 
-            let valid_body = format!("{STAGING_MAGIC}\n{dead_pid}\n0\n");
-            fs::write(owned_dead.join(STAGING_MARKER), &valid_body).unwrap();
+            let valid_body = format!("{STAGING_MAGIC}\n{live_pid}\n900\n");
+            fs::write(abandoned_reused_pid.join(STAGING_MARKER), &valid_body).unwrap();
             fs::write(bad_key.join(STAGING_MARKER), &valid_body).unwrap();
             fs::write(bad_seq.join(STAGING_MARKER), &valid_body).unwrap();
             fs::write(wrong_magic.join(STAGING_MARKER), "other-tool-v1\n").unwrap();
-            fs::write(
-                owned_live.join(STAGING_MARKER),
-                format!("{STAGING_MAGIC}\n{live_pid}\n0\n"),
-            )
-            .unwrap();
 
             let outside_marker = cache.join("outside-marker");
             fs::write(&outside_marker, &valid_body).unwrap();
             std::os::unix::fs::symlink(&outside_marker, symlink_marker.join(STAGING_MARKER)).unwrap();
 
+            // Active TempWork holds an exclusive flock on its staging marker and must survive.
+            let active_work = TempWork::create(&cache, &key_a).unwrap();
+            let active_path = active_work.path().to_path_buf();
+
             sweep_stale_partials(&cache);
 
-            assert!(!owned_dead.exists(), "owned dead staging dir must be removed");
+            assert!(!abandoned_reused_pid.exists(), "unlocked staging dir must be reclaimed even if PID is reused");
+            assert!(active_path.is_dir(), "flock-held staging dir must stay");
             assert!(no_marker.is_dir(), "unmarked partial dir must stay");
             assert!(bad_key.is_dir(), "non-hex key dir must stay");
             assert!(bad_seq.is_dir(), "non-numeric seq dir must stay");
             assert!(symlink_marker.is_dir(), "symlink marker dir must stay");
             assert!(wrong_magic.is_dir(), "foreign marker dir must stay");
-            assert!(owned_live.is_dir(), "live process staging dir must stay");
+
+            // Simulate a crash by releasing the lock without deleting the directory.
+            let mut leaked = active_work;
+            leaked.keep();
+            assert!(active_path.is_dir());
+            sweep_stale_partials(&cache);
+            assert!(!active_path.exists(), "released staging dir must be reclaimed on next sweep");
+
+            // Atomic write leaves no stray .part file and replaces existing contents cleanly.
+            let target = cache.join("config.json");
+            write_synced(&target, b"{\"v\":1}").unwrap();
+            write_synced(&target, b"{\"v\":2}").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}");
+            assert!(!writer::part_path(&target).exists());
 
             let _ = fs::remove_dir_all(&cache);
         }

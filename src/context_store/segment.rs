@@ -7,6 +7,7 @@ use super::crypto::{self, EphemeralColdPolicy, SegmentCrypto};
 use super::key::{BlockKey, PayloadKind, RecordId};
 use super::memory::MemoryRecord;
 use super::residency::Singleflight;
+use crate::quantize::writer::{self, FileLock};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -156,14 +157,6 @@ fn put_number(bytes: &mut [u8], start: usize, value: u64) {
 
 fn corrupt(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn nocache(file: &File) -> io::Result<()> {
-    // SAFETY: the descriptor is live and F_NOCACHE takes an integer argument.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn exact_at(
@@ -321,7 +314,7 @@ impl SegmentFile {
             leases: AtomicU64::new(0),
         });
         let result = (|| {
-            nocache(&segment.file)?;
+            writer::nocache(&segment.file)?;
             segment.file.set_len(SEGMENT_BYTES)?;
             let mut page = Page::zero();
             page.0[..8].copy_from_slice(SEGMENT_MAGIC);
@@ -332,7 +325,8 @@ impl SegmentFile {
             page.0[32..64].copy_from_slice(&digest);
             segment.transform(0, &mut page.0)?;
             segment.write(0, &mut [IoSlice::new(&page.0)])?;
-            segment.root.dir.sync_all()
+            writer::full_sync(&segment.file)?;
+            writer::full_sync(&segment.root.dir)
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&segment.path);
@@ -389,19 +383,25 @@ impl SegmentFile {
             headers.push((directory, commit));
         }
         debug_assert!(!entries.is_empty());
-        let mut buffers = Vec::with_capacity(entries.len() * 3);
-        for (index, (directory, commit)) in headers.iter().enumerate() {
+        // Phase 1: write every directory page and payload, then barrier to stable storage
+        // before any commit page is issued so power loss cannot commit torn payload bytes.
+        for (index, (directory, _)) in headers.iter().enumerate() {
             let pages = encrypted
                 .get(index)
                 .map_or(records[index].pages, AlignedPages::bytes);
-            buffers.extend([
-                IoSlice::new(&directory.0),
-                IoSlice::new(pages),
-                IoSlice::new(&commit.0),
-            ]);
+            self.write(
+                entries[index].offset,
+                &mut [IoSlice::new(&directory.0), IoSlice::new(pages)],
+            )?;
         }
-        self.write(offset, &mut buffers)?;
-        self.file.sync_data()?;
+        writer::full_sync(&self.file)?;
+        #[cfg(test)]
+        self.root.after_payload_barrier()?;
+        // Phase 2: write commit pages and barrier them to stable storage.
+        for (index, (_, commit)) in headers.iter().enumerate() {
+            self.write(entries[index].next() - PAGE, &mut [IoSlice::new(&commit.0)])?;
+        }
+        writer::full_sync(&self.file)?;
         Ok((end, entries))
     }
 
@@ -938,13 +938,17 @@ pub(super) struct SegmentSet {
 struct StoreRoot {
     path: PathBuf,
     // The root lock also covers all connection-scoped ephemeral files.
-    _lock: File,
+    _lock: FileLock,
     dir: File,
     io: IoCounters,
     #[cfg(test)]
     write_gate: Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     failed_key: Mutex<Option<BlockKey>>,
+    #[cfg(test)]
+    payload_barriers: AtomicU64,
+    #[cfg(test)]
+    fail_before_commit: AtomicBool,
 }
 
 #[cfg(test)]
@@ -963,6 +967,14 @@ impl StoreRoot {
             gate.wait();
             gate.wait();
         }
+    }
+
+    fn after_payload_barrier(&self) -> io::Result<()> {
+        self.payload_barriers.fetch_add(1, Relaxed);
+        if self.fail_before_commit.swap(false, Acquire) {
+            return Err(io::Error::other("injected crash before commit write"));
+        }
+        Ok(())
     }
 }
 
@@ -1036,7 +1048,7 @@ impl SegmentSet {
 
     fn recover(&mut self, id: u64, path: PathBuf) -> io::Result<()> {
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
-        nocache(&file)?;
+        writer::nocache(&file)?;
         let segment = Arc::new(SegmentFile {
             file,
             path,
@@ -1084,7 +1096,7 @@ impl SegmentSet {
             }
         }
         // A power loss may leave a complete trailer and a torn final hot region.
-        // Cold cells are checked on demand, including those of the last record.
+        // Cold cells are verified on demand so reopening keeps O(1) startup I/O.
         while let Some(entry) = entries.last() {
             match segment.read_hot(entry) {
                 Ok(_) => break,
@@ -1102,7 +1114,7 @@ impl SegmentSet {
         }
         if truncate {
             segment.file.set_len(offset)?;
-            segment.file.sync_data()?;
+            writer::full_sync(&segment.file)?;
         }
         for entry in entries {
             self.index(&segment, entry);
@@ -1144,7 +1156,7 @@ impl SegmentSet {
         if self.active.is_some_and(|(active, _)| active == id) {
             self.active = None;
         }
-        self.root.dir.sync_all()
+        writer::full_sync(&self.root.dir)
     }
 
     /// The records of a capture batch that are not indexed yet, once each.
@@ -1260,23 +1272,16 @@ impl ContextStore {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
         let path = path.canonicalize()?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path.join(".context-store.lock"))?;
-        // SAFETY: the descriptor is live for the lifetime of StoreRoot.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
-            let error = io::Error::last_os_error();
+        let lock = FileLock::try_acquire(&path.join(".context-store.lock")).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
-                return Err(io::Error::new(
+                io::Error::new(
                     error.kind(),
                     format!("context store directory {} is locked by another process", path.display()),
-                ));
+                )
+            } else {
+                error
             }
-            return Err(error);
-        }
+        })?;
         let dir = File::open(&path)?;
         let root = Arc::new(StoreRoot {
             path,
@@ -1287,6 +1292,10 @@ impl ContextStore {
             write_gate: Mutex::new(None),
             #[cfg(test)]
             failed_key: Mutex::new(None),
+            #[cfg(test)]
+            payload_barriers: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_before_commit: AtomicBool::new(false),
         });
         let mut set = SegmentSet::new(root, None);
         let mut segments = BTreeMap::new();
@@ -1777,5 +1786,134 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn write_batch_barriers_payload_before_commit_and_recovers_miss_on_pre_commit_crash() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-barrier-{:016x}", u64::from_ne_bytes(nonce)));
+        let id1 = RecordId {
+            key: BlockKey([11; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 256,
+        };
+        let id2 = RecordId {
+            key: BlockKey([22; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 512,
+        };
+        let mut rec1 = AlignedPages::new(PAGE_BYTES + CELL_BYTES);
+        rec1.bytes_mut().fill(0x3a);
+        let mut rec2 = AlignedPages::new(PAGE_BYTES + CELL_BYTES);
+        rec2.bytes_mut().fill(0x5c);
+
+        {
+            let store = ContextStore::open(&path).unwrap();
+            store
+                .capture(&[WriteRecord {
+                    id: id1,
+                    length: rec1.bytes().len(),
+                    cell_count: 1,
+                    pages: rec1.bytes(),
+                }])
+                .unwrap();
+            let root = Arc::clone(&store.set.lock().unwrap().root);
+            assert_eq!(root.payload_barriers.load(Relaxed), 1);
+
+            root.fail_before_commit.store(true, Release);
+            let err = store
+                .capture(&[WriteRecord {
+                    id: id2,
+                    length: rec2.bytes().len(),
+                    cell_count: 1,
+                    pages: rec2.bytes(),
+                }])
+                .unwrap_err();
+            assert!(err.to_string().contains("injected crash before commit write"));
+            assert_eq!(root.payload_barriers.load(Relaxed), 2);
+            assert!(!store.contains(id2.key));
+        }
+
+        let reopened = ContextStore::open(&path).unwrap();
+        assert_eq!((*reopened.restore(id1.key).unwrap().unwrap()).as_ref(), rec1.bytes());
+        assert!(!reopened.contains(id2.key));
+        assert!(reopened.restore(id2.key).unwrap().is_none());
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn corrupted_cold_cell_degrades_to_cache_miss_on_recovery_and_restore() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-cold-corrupt-{:016x}", u64::from_ne_bytes(nonce)));
+        let id0 = RecordId {
+            key: BlockKey([31; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 256,
+        };
+        let id1 = RecordId {
+            key: BlockKey([32; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 512,
+        };
+        let mut rec0 = AlignedPages::new(PAGE_BYTES + 2 * CELL_BYTES);
+        rec0.bytes_mut().fill(0x11);
+        let mut rec1 = AlignedPages::new(PAGE_BYTES + 2 * CELL_BYTES);
+        rec1.bytes_mut().fill(0x22);
+
+        let (seg_path, rec0_cell_offset, rec1_cell_offset) = {
+            let store = ContextStore::open(&path).unwrap();
+            store
+                .capture(&[
+                    WriteRecord {
+                        id: id0,
+                        length: rec0.bytes().len(),
+                        cell_count: 2,
+                        pages: rec0.bytes(),
+                    },
+                    WriteRecord {
+                        id: id1,
+                        length: rec1.bytes().len(),
+                        cell_count: 2,
+                        pages: rec1.bytes(),
+                    },
+                ])
+                .unwrap();
+            let set = store.set.lock().unwrap();
+            let e0 = &set.index[&id0.key];
+            let e1 = &set.index[&id1.key];
+            let p = e0.segment.path.clone();
+            let o0 = e0.entry.offset + PAGE + (PAGE_BYTES + CELL_BYTES) as u64;
+            let o1 = e1.entry.offset + PAGE + (PAGE_BYTES + CELL_BYTES) as u64;
+            (p, o0, o1)
+        };
+
+        // Corrupt a cold cell of the trailing record on disk before reopening.
+        {
+            let file = OpenOptions::new().write(true).open(&seg_path).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&file, &[0xfe], rec1_cell_offset).unwrap();
+            writer::full_sync(&file).unwrap();
+        }
+
+        let reopened = ContextStore::open(&path).unwrap();
+        assert!(reopened.peek(id1.key).is_none());
+        assert!(reopened.restore(id1.key).unwrap().is_none());
+        assert!(!reopened.contains(id1.key));
+        assert_eq!((*reopened.restore(id0.key).unwrap().unwrap()).as_ref(), rec0.bytes());
+
+        // Corrupt a cold cell of an already-indexed record and verify restore degrades to a miss.
+        {
+            let file = OpenOptions::new().write(true).open(&seg_path).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&file, &[0xfd], rec0_cell_offset).unwrap();
+            writer::full_sync(&file).unwrap();
+        }
+        assert!(reopened.peek(id0.key).is_none());
+        assert!(reopened.restore(id0.key).unwrap().is_none());
+        assert!(!reopened.contains(id0.key));
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
     }
 }
