@@ -504,12 +504,18 @@ mod tests {
 
     #[tokio::test]
     async fn socket_credentials_reject_a_different_uid() {
-        let (peer, _) = UnixStream::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("p.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ((server, _), client) =
+            tokio::try_join!(listener.accept(), UnixStream::connect(&sock)).unwrap();
         let uid = unsafe { libc::geteuid() };
-        check_peer(&peer, uid).unwrap();
-        assert_eq!(
-            check_peer(&peer, uid ^ 1).unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
+        for peer in [&server, &client] {
+            check_peer(peer, uid).unwrap();
+            assert_eq!(
+                check_peer(peer, uid ^ 1).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
     }
 }
