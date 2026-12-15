@@ -1322,7 +1322,8 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    return (prefill ? plan & ~precision::c_ds41_prefill : plan) == precision::exact;
+    return (prefill ? (plan & ~precision::c_ds41_prefill)
+                    : (plan & ~precision::c_ds41_verify_nax)) == precision::exact;
 }
 
 void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
@@ -1360,11 +1361,12 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<dsv41::Session*> sessions{&session};
     Array scores(0.0f);
     if (decoding) {
+        const auto decode_plan = sampled_readout ? (plan & ~precision::c_ds41_verify_nax) : plan;
         const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled()
             && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
-                                   plan, scores, maintain_dspark);
+                                   decode_plan, scores, maintain_dspark);
     } else {
         std::vector<Array> result;
         const bool emit = seed != nullptr;
@@ -2886,11 +2888,12 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto engram = deepseek_engram(model, inputs);
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
+    const auto decode_plan = sample ? (plan & ~precision::c_ds41_verify_nax) : plan;
     const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
         && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
-                               plan, scores, maintain_dspark);
+                               decode_plan, scores, maintain_dspark);
     dsv41::profile_decode_readout(*sessions.front(), [&] {
         read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                           model.deepseek->config.vocab_size, "DeepSeek", sample);
@@ -8010,6 +8013,8 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         const auto* sampled = vf::sampled_readout;
+        // Single-lane copy verification never reaches 32 rows.
+        const auto target_plan = effective_plan & ~vf::precision::c_ds41_verify_nax;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());
         const int cap_left = ds.context_limit - ds.cursor;
@@ -8061,7 +8066,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                 && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
-                                            effective_plan, scores, maintain_dspark);
+                                            target_plan, scores, maintain_dspark);
             const uint32_t next = vf::dsv41::profile_decode_readout(ds, [&] { return vf::read_scores(scores, {}); });
             if (state.deepseek_copy && !multimodal) {
                 state.deepseek_copy->append({&token, 1});
@@ -8084,7 +8089,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
         auto result = vf::dsv41::forward_verify_step(
             *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
-            &engram, effective_plan, max_emit, state.stop_ids, nullptr, maintain_dspark,
+            &engram, target_plan, max_emit, state.stop_ids, nullptr, maintain_dspark,
             sampled ? &sampled->params : nullptr);
         if (state.deepseek_copy && result.kept_inputs > 0) {
             state.deepseek_copy->append(
@@ -8128,7 +8133,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::decode, nullptr, count));
         const auto effective_plan = vf::precision::current().effective();
         if (!model.deepseek || !vf::deepseek_plan_supported(effective_plan)) {
-            throw std::invalid_argument("DeepSeek copy batches need an exact DeepSeek model");
+            throw std::invalid_argument("DeepSeek copy batches need an exact or C_DS41_VERIFY_NAX DeepSeek model");
         }
 
         std::array<std::array<uint32_t, MAX_VERIFY_ROWS_PER_LANE>, MAX_DECODE_LANES> inputs{};

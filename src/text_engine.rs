@@ -1385,9 +1385,9 @@ impl StepSession for TextSession<'_> {
     }
 }
 
-/// Whether each lane of one device call runs a lossy plan, with the normalization the call uses.
+/// Whether each lane of one plain-decode call runs a lossy plan, with the normalization the call uses.
 fn lossy_lanes(plans: &[Plan], guards: &[bool]) -> Vec<bool> {
-    precision::effective_decode_plans_with_nax_guard(plans, |lane| guards[lane])
+    precision::effective_plain_decode_plans(plans, |lane| guards[lane])
         .into_iter()
         .map(|plan| !plan.for_decode().is_exact())
         .collect()
@@ -3913,6 +3913,20 @@ mod tests {
         assert!(
             recorded.iter().all(|c| !matches!(c, Call::Cohort(slots) if slots.contains(&1))),
             "media lane 1 must never join a prefill cohort: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn dsv41_verify_nax_plain_decode_strips_below_32_and_preserves_wide_cohorts() {
+        let plan = Plan::C_DS41_VERIFY_NAX;
+        assert_eq!(lossy_lanes(&[plan], &[false]), vec![false]);
+        assert_eq!(lossy_lanes(&vec![plan; 16], &vec![false; 16]), vec![false; 16]);
+        assert_eq!(lossy_lanes(&vec![plan; 31], &vec![false; 31]), vec![false; 31]);
+        assert_eq!(lossy_lanes(&vec![plan; 32], &vec![false; 32]), vec![true; 32]);
+        // Cohort verify at W=16 keeps bit 25 eligible so total_rows >= 32 can activate it.
+        assert_eq!(
+            precision::effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false),
+            vec![plan; 16],
         );
     }
 }

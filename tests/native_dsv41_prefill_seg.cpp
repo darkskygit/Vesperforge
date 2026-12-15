@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -181,6 +182,77 @@ void check_tail_and_fallback() {
     require(!seg::requested(), "the environment switch did not select stock");
 }
 
+std::pair<float, float> diff_stats(const Array& actual, const Array& expected) {
+    auto a = mx::contiguous(mx::astype(actual, mx::float32));
+    auto b = mx::contiguous(mx::astype(expected, mx::float32));
+    mx::eval(a, b);
+    const auto* ap = a.data<float>();
+    const auto* bp = b.data<float>();
+    const size_t n = a.size();
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        require(std::isfinite(ap[i]) && std::isfinite(bp[i]), "non-finite verify NAX MoE output");
+        const float d = std::fabs(ap[i] - bp[i]);
+        max_abs = std::max(max_abs, d);
+        diff_sq += static_cast<double>(d) * static_cast<double>(d);
+        ref_sq += static_cast<double>(bp[i]) * static_cast<double>(bp[i]);
+    }
+    const float rel_l2 = ref_sq > 0.0 ? static_cast<float>(std::sqrt(diff_sq / ref_sq)) : max_abs;
+    return {rel_l2, max_abs};
+}
+
+void check_verify_nax_routed() {
+    constexpr int test_experts = 16;
+    constexpr int w_hidden = 512;
+    constexpr int w_inner = 256;
+    dsv::Config cfg;
+    cfg.swiglu_limit = 7.0f;
+    for (const int gu_bits : {2, 3}) {
+        for (const int down_bits : {2, 3}) {
+            auto weights = make_weights(test_experts, w_hidden, w_inner, gu_bits, down_bits);
+            for (const bool rotated : {false, true}) {
+                if (rotated) {
+                    rotate_down(weights, w_inner, 256);
+                } else {
+                    weights.oqh.reset();
+                }
+                // R < 32 must stay 0-ULP identical to exact.
+                {
+                    const auto x16 = tokens(16, w_hidden);
+                    const auto sel16 = routing(16, test_experts, true, topk);
+                    const auto exact = dsv::moe_forward_routed(x16, sel16, weights, ffn, cfg, true, 1, nullptr, false);
+                    const auto before_seg = dsv::verify_nax_seg_calls;
+                    const auto cand = dsv::moe_forward_routed(x16, sel16, weights, ffn, cfg, true, 1, nullptr, true);
+                    require(dsv::verify_nax_seg_calls == before_seg,
+                            "C_DS41_VERIFY_NAX seg_nax fired below 32 rows");
+                    require(same(cand, exact), "C_DS41_VERIFY_NAX changed output below 32 rows");
+                }
+                for (const int rows : {32, 64, 128}) {
+                    const auto x = tokens(rows, w_hidden);
+                    const auto sel = routing(rows, test_experts, true, topk);
+                    const auto exact = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, false);
+                    const auto before_fused = vf::dsv41::moe_fused::calls;
+                    const auto before_seg = dsv::verify_nax_seg_calls;
+                    const auto cand = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
+                    const auto after_fused = vf::dsv41::moe_fused::calls;
+                    require(after_fused == before_fused, "C_DS41_VERIFY_NAX did not route through seg_nax");
+                    require(dsv::verify_nax_seg_calls == before_seg + 1,
+                            "C_DS41_VERIFY_NAX did not record a seg_nax hit");
+                    const auto [rel_l2, max_abs] = diff_stats(cand, exact);
+                    std::printf("verify_nax_moe rows=%d w13=%d w2=%d oqh=%d rel_L2=%.6f max_abs=%.6f\n",
+                                rows, gu_bits, down_bits, rotated ? 1 : 0, rel_l2, max_abs);
+                    require(rel_l2 < 0.02f && max_abs <= 1.5f,
+                            "C_DS41_VERIFY_NAX MoE exceeded tolerance against exact");
+                    mx::synchronize();
+                }
+                mx::clear_cache();
+            }
+        }
+    }
+}
+
 double evict_and_time(const Array& eviction, const auto& fn) {
     auto evicted = mx::add(eviction, Array(1u));
     mx::eval(evicted);
@@ -257,6 +329,7 @@ int main(int argc, char** argv) {
         } else {
             require(argc == 1, "unknown option");
             check_tail_and_fallback();
+            check_verify_nax_routed();
             check_production_widths();
         }
     } catch (const std::exception& error) {

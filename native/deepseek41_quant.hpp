@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dsv41_bf16_gemv.hpp"
+#include "precision.hpp"
 
 #include <mlx/mlx.h>
 #include <mlx/backend/metal/device.h>
@@ -51,6 +52,16 @@ inline mlx::core::array woa8_stock_bf16_reference(const mlx::core::array& o_wgn,
                        {total_n, o_groups * o_lora_rank}, stream);
 }
 
+inline constexpr int kVerifyNaxMinRows = 32;
+inline thread_local uint64_t woa8_qmm_calls = 0;
+
+inline bool verify_nax_active(vf::precision::Plan plan, int rows) {
+    return (plan & vf::precision::c_ds41_verify_nax) != 0 &&
+           rows >= kVerifyNaxMinRows &&
+           mlx::core::default_device() == mlx::core::Device::gpu &&
+           mlx::core::metal::is_nax_available();
+}
+
 // Single shared 3-tier 0-ULP WOA8 dispatch used by both the load-time probe
 // and runtime attention output projection.
 //
@@ -69,11 +80,27 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
                                       bool exact_lanes,
                                       Woa8Policy policy,
                                       Woa8Route* route_out = nullptr,
-                                      mlx::core::StreamOrDevice stream = {}) {
+                                      mlx::core::StreamOrDevice stream = {},
+                                      bool allow_verify_nax = false) {
     namespace mx = mlx::core;
     const int total_n = o_wgn.shape(0);
     const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
+
+    // Tier 2: native MLX mxfp8 quantized_matmul for M >= 32 prefill or explicit NAX verify when admitted.
+    if ((!exact_lanes || allow_verify_nax) && total_n >= kVerifyNaxMinRows &&
+        policy.allow_mxfp8_prefill && mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_nax_available()) {
+        auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
+        auto w_g = mx::reshape(w_c, {o_groups, o_lora_rank, group_in_dim / 4}, stream);
+        auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
+        auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
+                                           32, 8, "mxfp8", stream);
+        if (allow_verify_nax) ++woa8_qmm_calls;
+        if (route_out) *route_out = Woa8Route::mxfp8_qmm_prefill;
+        return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
+                           {total_n, o_groups * o_lora_rank}, stream);
+    }
 
     // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..128.
     const bool use_gemv = total_n == 1 || (exact_lanes && total_n >= 2 && total_n <= 128);
@@ -85,18 +112,6 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
     }
 
     auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
-
-    // Tier 2: native MLX mxfp8 quantized_matmul for M >= 32 prefill when certified 0-ULP.
-    if (!exact_lanes && total_n >= 32 && policy.allow_mxfp8_prefill &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
-        auto w_g = mx::reshape(w_c, {o_groups, o_lora_rank, group_in_dim / 4}, stream);
-        auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
-        auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
-                                           32, 8, "mxfp8", stream);
-        if (route_out) *route_out = Woa8Route::mxfp8_qmm_prefill;
-        return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
-                           {total_n, o_groups * o_lora_rank}, stream);
-    }
 
     // Tier 3: exact BF16 dequantize + stock BF16 matmul fallback.
     auto w_bf16 = mx::dequantize(w_c, s_c, std::nullopt, 32, 8, "mxfp8",

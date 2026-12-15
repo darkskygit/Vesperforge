@@ -376,6 +376,18 @@ impl Generation {
     }
 }
 
+/// Maximum target verify rows reachable by a DeepSeek-V4.1 cohort at `width`.
+/// Mirrors `vf_dsv41_copy_batch_step` in `native/text.cpp`.
+fn dsv41_max_reachable_rows(width: usize, cohort_copy_enabled: bool) -> usize {
+    if !cohort_copy_enabled || width < 2 {
+        width
+    } else if width <= 4 {
+        16
+    } else {
+        (width * 6).min(128)
+    }
+}
+
 /// Exact frontier of a lossy lane: the session savepoint right after the prefill seed and the
 /// lane state that goes with it.
 struct Frontier {
@@ -953,6 +965,7 @@ fn lane_plan(
     } else {
         let plan = text_engine::try_lane_plan(kind, mode, budget, decode_width)
             .map_err(|err| ("precision_plan", err))?;
+        let plan = plan.for_verify_rows(dsv41_max_reachable_rows(decode_width, true));
         (plan, false)
     };
     let plan = if special && !use_external_draft {
@@ -1631,7 +1644,13 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             row["verify_plan_bits"] = json!(dflash2_verify_plan.bits());
             row["final_plan_bits"] = json!(plan.bits());
         }
-        let committed_plan = if external_draft_enabled { dflash2_verify_plan } else { plan };
+        let committed_plan = if external_draft_enabled {
+            dflash2_verify_plan
+        } else if !guard.decoded_lossy {
+            plan.without(Plan::C_DS41_VERIFY_NAX)
+        } else {
+            plan
+        };
         if !committed_plan.is_exact() {
             row["plan"] = json!(committed_plan);
             row["plan_knobs"] = json!(committed_plan.names());
@@ -1761,6 +1780,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         margin: Option<f32>,
         ready_at: Duration,
     ) -> CliResult<bool> {
+        let max_slots = slots.len();
         let lane = slots[slot].as_mut().expect("active slot");
         if lane.generation.ids.is_empty()
             && self.observe_seeds
@@ -1822,11 +1842,20 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
                     let _ = lane.session.commit(frontier.savepoint);
                 }
             } else if previous == 0 && stop.is_none() && self.sentinel.mode == SentinelMode::Active
-                && !lane.plan.for_decode().is_exact() && lane.guard.frontier.is_none()
+                && lane.guard.frontier.is_none()
                 && lane.guard.rewound_for.is_none()
             {
+                let copy_batch_enabled = std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH")
+                    .is_none_or(|value| value != "0");
+                let reachable_rows = dsv41_max_reachable_rows(
+                    max_slots,
+                    !self.observe_margins && copy_batch_enabled,
+                );
+                let frontier_plan = lane.plan.for_decode().for_verify_rows(reachable_rows);
                 // Without a frontier a trigger only marks `fallback_recommended`.
-                if let Ok(savepoint) = lane.session.savepoint() {
+                if !frontier_plan.is_exact()
+                    && let Ok(savepoint) = lane.session.savepoint()
+                {
                     lane.guard.frontier = Some(Frontier {
                         savepoint,
                         ids: lane.generation.ids.len(),
@@ -2518,7 +2547,7 @@ fn decode_copy<'model>(
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok(step) => {
-            lane.guard.decoded_lossy |= !lane.plan.for_decode().is_exact();
+            lane.guard.decoded_lossy |= !lane.plan.for_decode().without(Plan::C_DS41_VERIFY_NAX).is_exact();
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
@@ -2563,10 +2592,11 @@ fn decode_copy_batch<'model>(
             let timed = batch_slots
                 .iter()
                 .any(|&slot| !slots[slot].as_ref().expect("active slot").warmup);
+            let total_rows: usize = steps.iter().map(|step| step.verify_rows()).sum();
             run.stats.record_decode(width, elapsed, timed);
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 let lane = slots[slot].as_mut().expect("active slot");
-                lane.guard.decoded_lossy |= !lane.plan.for_decode().is_exact();
+                lane.guard.decoded_lossy |= !lane.plan.for_decode().for_verify_rows(total_rows).is_exact();
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
@@ -2719,7 +2749,10 @@ fn decode_group<'model>(
         })
         .collect();
     let lossy_step = !effective_plan
-        .for_active_decode_width(inputs.len(), inputs[0].0.guards_nax_width()).for_decode().is_exact();
+        .for_active_decode_width(inputs.len(), inputs[0].0.guards_nax_width())
+        .for_verify_rows(inputs.len())
+        .for_decode()
+        .is_exact();
     let observe = run.sentinel.enabled() && (lossy_step || observe_history);
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
@@ -5652,5 +5685,113 @@ fn ernie55_batch_prompt_keeps_tool_mode_and_reasoning_tokens() {
         assert_eq!(prefix, if thinking { vec![open] } else { vec![] });
         let rendered = chat.tokenizer.decode(&ids, false).unwrap();
         assert_eq!(rendered.contains("parallel_tool_calls=True"), parallel);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_verify_nax_narrow_plain_strips_while_wide_cohort_and_rows_admit() {
+    let plan = Plan::C_DS41_VERIFY_NAX;
+    // Plain decode below 32 lanes and single-lane copy never mark lossy or emit bit 25.
+    for width in [1usize, 16, 31] {
+        assert!(plan.for_active_decode_width(width, false).for_verify_rows(width).for_decode().is_exact());
+    }
+    assert!(plan.for_decode().without(Plan::C_DS41_VERIFY_NAX).is_exact());
+    // Cohort verify at W=16 with R=32 keeps bit 25 active when total rows reach 32.
+    assert_eq!(plan.for_decode().for_verify_rows(31), Plan::EXACT);
+    assert_eq!(plan.for_decode().for_verify_rows(32), plan);
+    assert_eq!(plan.for_active_decode_width(32, false).for_verify_rows(32), plan);
+    // Non-NAX devices strip bit 25 at admission.
+    assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, false), Plan::EXACT);
+    assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, true), plan);
+    assert_eq!(dsv41_max_reachable_rows(2, true), 16);
+    assert_eq!(dsv41_max_reachable_rows(4, true), 16);
+    assert_eq!(dsv41_max_reachable_rows(16, true), 96);
+    assert_eq!(dsv41_max_reachable_rows(16, false), 16);
+    assert_eq!(dsv41_max_reachable_rows(32, false), 32);
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_verify_nax_w2_hidden_reasoning_skips_frontier_and_receipt_bit() {
+    let fixture = bailing_fixture::session_fixture("batch-dsv41-w2-frontier", false, false);
+    let model = TextModel::load(fixture.root()).unwrap();
+    let chat = Chat::load(fixture.root()).unwrap();
+    let mut output = Vec::new();
+    let mut run = Run {
+        observer: &mut (),
+        chat: &chat,
+        core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+        output: &mut output, comparison: None, token_sink: None,
+        observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+        started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(2),
+        sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+        retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+    };
+    let request = serde_json::from_value(json!({"id": "w2-narrow", "prompt_ids": [1, 3, 7], "max_tokens": 2})).unwrap();
+    let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                         (PrecisionMode::Auto, PrecisionMode::Auto), 2, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
+    assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+    lane.plan = Plan::C_DS41_VERIFY_NAX;
+    lane.session.set_plan(lane.plan).unwrap();
+    if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+        cfg.starts_in_reasoning = true;
+    }
+    lane.core.think_starts_in_reasoning = true;
+    lane.core.restart(&chat, &[]).unwrap();
+    let mut slots: [Option<Lane<'_>>; 2] = [Some(lane), None];
+    assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+    let guard = &slots[0].as_ref().unwrap().guard;
+    assert!(guard.frontier.is_none());
+    assert!(!guard.decoded_lossy);
+    assert!(!run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+    let row: Value = serde_json::from_slice(&output).unwrap();
+    assert!(row.get("plan").is_none());
+    assert!(row.get("plan_knobs").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_verify_nax_w31_short_tail_keeps_frontier_and_w16_observe_margins_skips() {
+    let fixture = bailing_fixture::session_fixture("batch-dsv41-r4-frontier", false, false);
+    let model = TextModel::load(fixture.root()).unwrap();
+    let chat = Chat::load(fixture.root()).unwrap();
+
+    for (width, observe_margins, expect_frontier) in [(31usize, false, true), (16usize, true, false)] {
+        let mut output = Vec::new();
+        let mut run = Run {
+            observer: &mut (),
+            chat: &chat,
+            core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+            output: &mut output, comparison: None, token_sink: None,
+            observe_margins, observe_seeds: false, glm_terminal_requires_eos: false,
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(width),
+            sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+            retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+        };
+        let request = serde_json::from_value(json!({
+            "id": format!("w{width}-om{}", observe_margins as u8),
+            "prompt_ids": [1, 3, 7],
+            "max_tokens": 2,
+        })).unwrap();
+        let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                             (PrecisionMode::Auto, PrecisionMode::Auto), width, (None, None), None, None,
+                             false, observe_margins, SentinelMode::Active).unwrap();
+        assert!(!lane.session.copy_ready());
+        assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+        lane.plan = Plan::C_DS41_VERIFY_NAX;
+        lane.session.set_plan(lane.plan).unwrap();
+        if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+            cfg.starts_in_reasoning = true;
+        }
+        lane.core.think_starts_in_reasoning = true;
+        lane.core.restart(&chat, &[]).unwrap();
+        let mut slots: Vec<Option<Lane<'_>>> = std::iter::once(Some(lane))
+            .chain(std::iter::repeat_with(|| None).take(width - 1))
+            .collect();
+        assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+        let guard = &slots[0].as_ref().unwrap().guard;
+        assert_eq!(guard.frontier.is_some(), expect_frontier,
+                   "width={width} observe_margins={observe_margins}");
     }
 }

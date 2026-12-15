@@ -69,12 +69,28 @@ def load_plans(binary):
     return catalog
 
 
+def known_plan_mask(catalog):
+    if "KNOWN" in catalog["masks"]:
+        return catalog["masks"]["KNOWN"]
+    mask = 0
+    for bits in catalog["plans"].values():
+        mask |= bits
+    return mask
+
+
+def check_known_plan(plan, *, catalog):
+    unknown = plan & ~known_plan_mask(catalog)
+    if unknown:
+        raise ValueError(f"plan {plan:#x} has unknown bits {unknown:#x}")
+
+
 def parse_plan(value, *, catalog):
     if value in catalog["plans"]:
         return catalog["plans"][value]
     plan = int(value, 16) if str(value).lower().startswith("0x") else int(value)
     if not 0 <= plan < 2**32:
         raise ValueError(f"plan {value} is not a u32")
+    check_known_plan(plan, catalog=catalog)
     return plan
 
 
@@ -423,8 +439,10 @@ def summarize_fr256(record):
     }
 
 
-def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False, dflash_sdpa=False):
+def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False, dflash_sdpa=False,
+                    allow_wide=False):
     require_observed = require_nax or require_nax_sdpa
+    max_w = 32 if allow_wide else 4
     divergent, invalid, unexercised = [], [], []
     distinct_divergent, nax_unexercised, nax_sdpa_unexercised, bit_inconsistent = [], [], [], []
     for record in records:
@@ -436,7 +454,7 @@ def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=Fals
         widths = record.get("widths")
         divergence = record.get("first_divergence_by_width")
         if not (isinstance(widths, list) and widths
-                and all(type(w) is int and 1 <= w <= 4 for w in widths)
+                and all(type(w) is int and 1 <= w <= max_w for w in widths)
                 and (mtp or any(w >= 2 for w in widths))
                 and len(set(widths)) == len(widths) and isinstance(divergence, dict)
                 and set(divergence) == {str(w) for w in widths}
@@ -540,8 +558,53 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
     has_dflash = external_draft or any("dflash_verify_rows" in r for r in records)
     nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
     nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
+    ds41_verify_nax = bool(plan & catalog["plans"].get("C_DS41_VERIFY_NAX", 0))
     dflash_sdpa = nax_sdpa and has_dflash
     dflash_qmv = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"]) and has_dflash
+    if ds41_verify_nax:
+        probes = [r for r in records if r.get("op") != "encode" and "error" not in r]
+        def _ds41_wide_hit(rec):
+            hits = rec.get("dsv41_verify_nax_hits")
+            max_rows = rec.get("max_verify_rows")
+            if not (isinstance(hits, int) and not isinstance(hits, bool) and hits > 0
+                    and isinstance(max_rows, int) and not isinstance(max_rows, bool) and max_rows >= 32):
+                return False
+            cohort_verify = rec.get("cohort_verify") is True
+            op = rec.get("op")
+            has_width = "width" in rec
+            has_widths = "widths" in rec
+            width = rec.get("width")
+            widths = rec.get("widths")
+            max_width = None
+            if op in ("width", "mtp"):
+                if has_width:
+                    return False
+                if not (isinstance(widths, list) and widths
+                        and all(isinstance(w, int) and not isinstance(w, bool) and w > 0 for w in widths)):
+                    return False
+                max_width = max(widths)
+            else:
+                if has_width and has_widths:
+                    return False
+                if isinstance(width, int) and not isinstance(width, bool) and width > 0:
+                    max_width = width
+                elif (isinstance(widths, list) and widths
+                      and all(isinstance(w, int) and not isinstance(w, bool) and w > 0 for w in widths)):
+                    max_width = max(widths)
+            if max_width is not None:
+                if cohort_verify:
+                    max_possible = 16 if max_width <= 4 else min(128, max_width * 6)
+                else:
+                    max_possible = max_width
+                if max_rows > max_possible:
+                    return False
+            elif not cohort_verify and op in ("session_batch", "session_prefix_batch"):
+                return False
+            return True
+        summary["dsv41_verify_nax_exercised"] = {
+            "probes": len(probes),
+            "missing": [r.get("id") for r in probes if not _ds41_wide_hit(r)],
+        }
     if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or dflash_sdpa or dflash_qmv:
         probes = [r for r in records if r.get("op") != "encode"]
         summary["dflash_verify_exercised"] = {
@@ -562,6 +625,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
             require_nax=nax_projections,
             require_nax_sdpa=nax_sdpa,
             dflash_sdpa=dflash_sdpa,
+            allow_wide=ds41_verify_nax,
         )
     if by_op["mtp"]:
         summary["mtp"] = summarize_width(
@@ -590,6 +654,15 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
         checks.append(check("dflash_verify_exercised", exercise, {"min_rows": 2, "min_steps": 1},
                             exercise["probes"] > 0 and not exercise["missing"]))
+    ds41_verify_nax_bit = catalog["plans"].get("C_DS41_VERIFY_NAX", 0)
+    if (ds41_verify_nax_bit and (plan & ds41_verify_nax_bit)) or "dsv41_verify_nax_exercised" in summary:
+        exercise = summary.get("dsv41_verify_nax_exercised", {"probes": 0, "missing": []})
+        checks.append(check(
+            "dsv41_verify_nax_missing_wide_hit_evidence",
+            exercise,
+            {"min_hits": 1, "min_verify_rows": 32},
+            exercise["probes"] > 0 and not exercise["missing"],
+        ))
     if "rollback" in required:
         rollback = summary.get("rollback")
         checks.append(check("stage0_rollback_evidence", rollback and rollback["invalid"], [],
@@ -710,6 +783,7 @@ def sha256(data):
 
 
 def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False, *, catalog):
+    check_known_plan(plan, catalog=catalog)
     required = tuple(required)
     summary = summarize(records, plan, external_draft, catalog=catalog)
     checks, passed = verdict(lossy_class, summary, required, plan, catalog=catalog)

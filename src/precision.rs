@@ -63,10 +63,10 @@ impl fmt::Display for PrecisionMode {
 /// Bit set of lossy knobs. Keep in sync with `native/precision.hpp`.
 ///
 /// Bit ranges:
-/// - `0..8`, `20..24` C class, compute precision (may act in prefill and decode).
+/// - `0..8`, `20..24`, `25` C class, compute precision (may act in prefill and decode).
 /// - `8..12`  K class, cache shadows (decode only).
 /// - `12..20` W class, hot weight overlays (decode only).
-/// - `24..31` explicit `fast` knobs (never enabled by `auto`).
+/// - `24`, `26..31` explicit `fast` knobs (never enabled by `auto`).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Plan(pub u32);
@@ -89,6 +89,9 @@ impl Plan {
     /// Affine NAX verify projections for weights with groups of 32, such as repacked GGUF
     /// tensors. `C_VERIFY_NAX_QMV` covers groups of 64 and 128. Only an explicit candidate sets it.
     pub const C_VERIFY_NAX_QMV_G32: Self = Self(1 << 23);
+    /// Wide greedy decode NAX projections and segmented MoE for DeepSeek-V4.1. Only an explicit
+    /// candidate sets it.
+    pub const C_DS41_VERIFY_NAX: Self = Self(1 << 25);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -98,10 +101,10 @@ impl Plan {
     // Fast class.
     pub const FAST_MOSS_NEWTON_SKIP: Self = Self(1 << 24);
 
-    pub const C_MASK: Self = Self(0x00f0_00ff);
+    pub const C_MASK: Self = Self(0x02f0_00ff);
     pub const K_MASK: Self = Self(0x0000_0f00);
     pub const W_MASK: Self = Self(0x000f_f000);
-    pub const FAST_MASK: Self = Self(0x7f00_0000);
+    pub const FAST_MASK: Self = Self(0x7d00_0000);
     /// Knobs that may only act in decode. Prefill always keeps a clean exact frontier.
     pub const DECODE_ONLY: Self = Self(
         Self::K_MASK.0
@@ -111,16 +114,21 @@ impl Plan {
             | Self::C_QWEN_DFLASH_QMM.0
             | Self::C_VERIFY_NAX_QMV.0
             | Self::C_VERIFY_NAX_SDPA.0
-            | Self::C_VERIFY_NAX_QMV_G32.0,
+            | Self::C_VERIFY_NAX_QMV_G32.0
+            | Self::C_DS41_VERIFY_NAX.0,
     );
 
     /// Decode knobs restricted to greedy lanes.
     pub const GREEDY_DECODE_ONLY: Self = Self(
-        Self::C_QWEN_WIDE_M4.0 | Self::C_VERIFY_NAX_QMV.0 | Self::C_VERIFY_NAX_SDPA.0 | Self::C_VERIFY_NAX_QMV_G32.0,
+        Self::C_QWEN_WIDE_M4.0
+            | Self::C_VERIFY_NAX_QMV.0
+            | Self::C_VERIFY_NAX_SDPA.0
+            | Self::C_VERIFY_NAX_QMV_G32.0
+            | Self::C_DS41_VERIFY_NAX.0,
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 17] = [
+    pub const KNOWN: [(Self, &'static str); 18] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -133,6 +141,7 @@ impl Plan {
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
         (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
         (Self::C_VERIFY_NAX_QMV_G32, "C_VERIFY_NAX_QMV_G32"),
+        (Self::C_DS41_VERIFY_NAX, "C_DS41_VERIFY_NAX"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -227,6 +236,27 @@ impl Plan {
     /// Strip decode-only knobs for a prefill call.
     pub const fn for_prefill(self) -> Self {
         self.without(Self::DECODE_ONLY)
+    }
+
+    /// Minimum target row count required to activate `C_DS41_VERIFY_NAX`.
+    pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 32;
+
+    /// Strip `C_DS41_VERIFY_NAX` when the target row count is below its activation threshold.
+    pub const fn for_verify_rows(self, rows: usize) -> Self {
+        if rows < Self::DSV41_VERIFY_NAX_MIN_ROWS {
+            self.without(Self::C_DS41_VERIFY_NAX)
+        } else {
+            self
+        }
+    }
+
+    /// Strip `C_DS41_VERIFY_NAX` when the model is not DeepSeek-V4.1 or the device lacks NAX.
+    pub const fn admit_dsv41_verify_nax(self, model: ModelKind, has_nax: bool) -> Self {
+        if matches!(model, ModelKind::DeepSeek41) && has_nax {
+            self
+        } else {
+            self.without(Self::C_DS41_VERIFY_NAX)
+        }
     }
 
     /// Strip width-4-only decode knobs when fewer than four lanes decode together.
@@ -499,6 +529,18 @@ pub fn effective_decode_plans_with_nax_guard(
             plan
         }
     }).collect()
+}
+
+/// Normalize plain-decode plans (one row per active lane), stripping `C_DS41_VERIFY_NAX`
+/// below 32 lanes while leaving cohort verification free to reach 32 or more rows at smaller widths.
+pub fn effective_plain_decode_plans(
+    plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
+) -> Vec<Plan> {
+    let rows = plans.len();
+    effective_decode_plans_with_nax_guard(plans, guard_nax)
+        .into_iter()
+        .map(|plan| plan.for_verify_rows(rows))
+        .collect()
 }
 
 /// Resolve a request's mode to a plan, returning an error on invalid `VESPERFORGE_CANDIDATE_PLAN`.
@@ -794,7 +836,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 17);
+        assert_eq!(Plan::KNOWN.len(), 18);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -804,6 +846,8 @@ mod tests {
             assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
         }
         assert_eq!(Plan::C_MASK.0 & Plan::K_MASK.0, 0);
+        assert_eq!(Plan::C_MASK.0 & Plan::W_MASK.0, 0);
+        assert_eq!(Plan::C_MASK.0 & Plan::FAST_MASK.0, 0);
         assert_eq!(Plan::K_MASK.0 & Plan::W_MASK.0, 0);
         assert_eq!(Plan::W_MASK.0 & Plan::FAST_MASK.0, 0);
     }
@@ -1006,6 +1050,47 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_verify_nax_plan_is_explicit_decode_and_greedy_only() {
+        let plan = Plan::C_DS41_VERIFY_NAX;
+        assert_eq!(plan.bits(), 1 << 25);
+        assert!(Plan::C_MASK.contains(plan));
+        assert!(!Plan::FAST_MASK.contains(plan));
+        assert!(Plan::DECODE_ONLY.contains(plan));
+        assert!(Plan::GREEDY_DECODE_ONLY.contains(plan));
+        assert_eq!(plan.names(), ["C_DS41_VERIFY_NAX"]);
+        assert_eq!(plan.validate(), Ok(plan));
+        assert_eq!(plan.for_prefill(), Plan::EXACT);
+        assert_eq!(plan.for_decode(), plan);
+        assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(1), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(31), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(32), plan);
+        assert_eq!(plan.for_verify_rows(128), plan);
+        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
+        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
+        assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), plan);
+        // Plain decode strips bit 25 below W=32, and cohort verify (W=16, R>=32) keeps it eligible.
+        assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![Plan::EXACT]);
+        assert_eq!(effective_plain_decode_plans(&vec![plan; 31], |_| false), vec![Plan::EXACT; 31]);
+        assert_eq!(effective_plain_decode_plans(&vec![plan; 32], |_| false), vec![plan; 32]);
+        assert_eq!(effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false), vec![plan; 16]);
+        assert_eq!(parse_candidate_plan_override(Some("C_DS41_VERIFY_NAX")), Ok(Some(plan)));
+        assert_eq!(parse_candidate_plan_override(Some("0x2000000")), Ok(Some(plan)));
+        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
+        for context in [1, 8192, 65_536, 262_145, 1_048_576] {
+            for width in [1, 2, 4, 32] {
+                for draft in [false, true] {
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, draft, None), Plan::EXACT);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, draft, None), Plan::EXACT);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
+                    assert_eq!(resolve_with_candidate(PrecisionMode::Exact, ModelKind::DeepSeek41, context, width, draft, Some(plan)), Plan::EXACT);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ernie_prefill_plan_is_explicit_and_stripped_from_decode() {
         let plan = Plan::C_ERNIE55_PREFILL;
         assert_eq!(auto_plan_for(ModelKind::Ernie55, 4096, 4), plan);
@@ -1025,6 +1110,7 @@ mod tests {
             | Plan::C_VERIFY_NAX_QMV
             | Plan::C_VERIFY_NAX_SDPA
             | Plan::C_VERIFY_NAX_QMV_G32
+            | Plan::C_DS41_VERIFY_NAX
             | Plan::K_QWEN_KV_Q8
             | Plan::W_HOT_HI6
             | Plan::FAST_MOSS_NEWTON_SKIP;
@@ -1038,6 +1124,7 @@ mod tests {
                 | Plan::C_VERIFY_NAX_QMV
                 | Plan::C_VERIFY_NAX_SDPA
                 | Plan::C_VERIFY_NAX_QMV_G32
+                | Plan::C_DS41_VERIFY_NAX
         );
         assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);

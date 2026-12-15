@@ -176,7 +176,15 @@ the stock sorted graph. Set `VESPERFORGE_DSV41_PREFILL_SEG=0` to select that gra
 `exact` runs the chunks of each lane individually. The explicit
 `Plan::C_DS41_PREFILL` candidate uses Metal 4 NAX for compatible sparse
 attention at any nonempty prefill length. Deferred Cone chunks replay with the prefill route
-that created them. Decode and DSpark keep their exact attention paths. By default, prefill skips
+that created them. Decode and DSpark keep their exact attention paths. The explicit
+`Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
+enabled by default `--precision auto` without an explicit candidate override, and never
+enabled by `--precision exact`) routes wide greedy decode and target verification with at least
+32 rows on NAX GPUs through matrix NAX projections (`wq_b`, `wo_b`, `shared_experts` and
+admitted `WOA8` layers) and segmented NAX routed MoE (`gate_up`, optional down rotation,
+`seg_down` and `indexed_sum` for eligible 2- and 3-bit group-64 banks). It keeps causal
+exact-lane attention, DSpark drafting, sampled lanes, batches below 32 rows and zero-copy
+`SessionTransaction` rollback to `Plan::EXACT` unchanged. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
 midpoint ring before a canonical anchor, decode or a savepoint. Set
 `VESPERFORGE_DSV41_CONE=0` to evaluate the full trunk on every chunk for A/B

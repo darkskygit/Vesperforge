@@ -45,6 +45,11 @@ unsafe extern "C" {
     fn vf_mlx_use_nax_tf32() -> bool;
 }
 
+pub(crate) fn is_nax_available() -> bool {
+    // SAFETY: vf_mlx_is_nax_available queries MLX Metal device capability without mutating state.
+    unsafe { vf_mlx_is_nax_available() }
+}
+
 fn snapshot_dialect_for(nax_hw: bool, nax_tf32: bool) -> &'static [u8] {
     if !nax_hw {
         NON_NAX_DIALECT

@@ -150,6 +150,23 @@ inline std::optional<Banks> banks(const Weights& weights, const std::string& pre
     return result;
 }
 
+inline std::optional<std::pair<Packed, int>> down_bank(const Weights& weights, const std::string& prefix,
+                                                       int hidden, int experts, int inner) {
+    const auto down = prefix + ".w2";
+    const auto quant = weights.quant(down);
+    if (!weights.affine(down) || quant.group_size != group || (quant.bits != 2 && quant.bits != 3) ||
+        !weights.has(down + ".weight") || !weights.has(down + ".scales") ||
+        !weights.has(down + ".biases")) {
+        return std::nullopt;
+    }
+    Packed packed{weights.get(down + ".weight"), weights.get(down + ".scales"), weights.get(down + ".biases")};
+    if (packed.weight.ndim() != 3 ||
+        !gp::matches(packed, experts, hidden, inner, mx::bfloat16, group, quant.bits)) {
+        return std::nullopt;
+    }
+    return std::pair{std::move(packed), quant.bits};
+}
+
 inline Array project(const Array& tokens, const Array& ids, const Array& row_map, const Array& row_w,
                      const Banks& b, Plan plan) {
     const auto sorted_ids = mx::contiguous(mx::astype(ids, mx::uint32), false);

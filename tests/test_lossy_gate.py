@@ -17,7 +17,10 @@ C_VERIFY_NAX_QMV = 1 << 20
 C_VERIFY_NAX_SDPA = 1 << 21
 CATALOG = {
     "plans": {
+        "C_TF32_PREFILL": 0x1,
         "C_QWEN_DFLASH_QMM": 0x80,
+        "K_QWEN_KV_Q8": 0x100,
+        "W_HOT_HI6": 0x1000,
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
     },
@@ -145,6 +148,69 @@ class PlanClassTest(unittest.TestCase):
             plan_class(1 << 24)
         self.assertEqual(parse_plan("0x1000"), 4096)
         self.assertEqual(parse_plan("4096"), 4096)
+        offline = gate.load_plans(None)
+        ds41_nax = gate.parse_plan("C_DS41_VERIFY_NAX", catalog=offline)
+        self.assertEqual(ds41_nax, 1 << 25)
+        self.assertEqual(gate.plan_class(ds41_nax, catalog=offline), "C")
+        self.assertEqual(offline["masks"]["FAST"] & ds41_nax, 0)
+        self.assertEqual(offline["masks"]["NAX_VERIFY_PROJECTIONS"] & ds41_nax, 0)
+
+    def test_dsv41_verify_nax_rejects_narrow_fixture_without_wide_hit_evidence(self):
+        offline = gate.load_plans(None)
+        plan = offline["plans"]["C_DS41_VERIFY_NAX"]
+        narrow = suite_records()
+        result = gate.receipt(plan, "C", narrow, catalog=offline)
+        self.assertFalse(result["pass"])
+        failed = {c["name"] for c in result["checks"] if not c["pass"]}
+        self.assertIn("dsv41_verify_nax_missing_wide_hit_evidence", failed)
+        self.assertEqual(result["summary"]["dsv41_verify_nax_exercised"]["missing"], ["r", "t", "f", "w", "n"])
+
+        # Contradictory narrow fixture: W=2 claiming max_verify_rows=32 (or conflicting scalar width=32) must fail.
+        for bad in ({"dsv41_verify_nax_hits": 4, "max_verify_rows": 32},
+                    {"dsv41_verify_nax_hits": 4, "max_verify_rows": 32, "width": 32},
+                    {"dsv41_verify_nax_hits": 4, "max_verify_rows": 32, "cohort_verify": True},
+                    {"dsv41_verify_nax_hits": 4, "max_verify_rows": 31},
+                    {"dsv41_verify_nax_hits": 0, "max_verify_rows": 32},
+                    {"dsv41_verify_nax_hits": True, "max_verify_rows": 32}):
+            with self.subTest(bad=bad):
+                records = [r | bad for r in suite_records()]
+                self.assertFalse(gate.receipt(plan, "C", records, catalog=offline)["pass"])
+
+        # Positive: wide W=32 fixture with consistent max_verify_rows=32 and hits passes.
+        wide = []
+        for r in suite_records():
+            row = r | {"dsv41_verify_nax_hits": 4, "max_verify_rows": 32}
+            if row["op"] == "width":
+                row["widths"] = [32]
+                row["first_divergence_by_width"] = {"32": [None] * 32}
+            wide.append(row)
+        self.assertTrue(gate.receipt(plan, "C", wide, catalog=offline)["pass"])
+
+        # Positive: W=16 cohort verify reaching R=32 also passes.
+        cohort = []
+        for r in suite_records():
+            row = r | {"dsv41_verify_nax_hits": 4, "max_verify_rows": 32, "cohort_verify": True}
+            if row["op"] == "width":
+                row["widths"] = [16]
+                row["first_divergence_by_width"] = {"16": [None] * 16}
+            cohort.append(row)
+        self.assertTrue(gate.receipt(plan, "C", cohort, catalog=offline)["pass"])
+
+        # Unknown plan bits must be rejected even with an explicit --class override.
+        old_catalog = {
+            "plans": {k: v for k, v in offline["plans"].items() if k != "C_DS41_VERIFY_NAX"},
+            "masks": offline["masks"] | {"C": offline["masks"]["C"] & ~plan, "FAST": offline["masks"]["FAST"] | plan},
+        }
+        with self.assertRaises(ValueError):
+            gate.parse_plan(hex(plan), catalog=old_catalog)
+        with self.assertRaises(ValueError):
+            gate.receipt(plan, "C", wide, catalog=old_catalog)
+        for reserved in (0x200, plan | 0x200):
+            with self.subTest(reserved=hex(reserved)):
+                with self.assertRaises(ValueError):
+                    gate.parse_plan(hex(reserved), catalog=offline)
+                with self.assertRaises(ValueError):
+                    gate.receipt(reserved, "C", wide, catalog=offline)
 
 
 class SummaryTest(unittest.TestCase):

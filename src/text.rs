@@ -326,7 +326,7 @@ fn resolve_decode_batch_plan(plans: &[Plan], guard_nax: impl Fn(usize) -> bool) 
 }
 
 fn single_decode_plan(plan: Plan, guard_nax: bool, sampled: bool) -> Plan {
-    let plan = plan.for_active_decode_width(1, guard_nax);
+    let plan = plan.for_active_decode_width(1, guard_nax).for_verify_rows(1);
     if sampled { plan.for_sampled_decode() } else { plan }
 }
 
@@ -1279,6 +1279,11 @@ impl TextModel {
             tap_layer_limit: None,
         };
         Ok((family.kind(), spec))
+    }
+
+    /// Check whether this model can use the DeepSeek-V4.1 wide NAX verify plan.
+    pub fn has_dsv41_verify_nax(&self) -> bool {
+        self.kind == ModelKind::DeepSeek41 && crate::session_cache::is_nax_available()
     }
 
     /// Check whether this model can use the NAX verify projection.
@@ -4092,7 +4097,8 @@ impl TextModel {
             resolve_sampled_decode_batch_plan(raw_plans, sampling, guard_nax)?
         } else {
             resolve_decode_batch_plan(raw_plans, guard_nax)?
-        };
+        }
+        .for_verify_rows(width);
         let mut inputs = [NativeDecodeLane::default(); MAX_DEEPSEEK_DECODE_LANES];
         let inputs = &mut inputs[..width];
         let mut max_projected = 0usize;
@@ -5199,6 +5205,7 @@ impl TextSession<'_> {
         if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !self.model.has_nax_sdpa() {
             plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
         }
+        plan = plan.admit_dsv41_verify_nax(self.model.kind, self.model.has_dsv41_verify_nax());
         self.plan = plan;
         self.guard_nax_width = guard;
         Ok(())
@@ -5209,7 +5216,9 @@ impl TextSession<'_> {
     }
 
     pub fn decode_plan_for_width(&self, width: usize) -> Plan {
-        self.plan.for_active_decode_width(width, self.guard_nax_width)
+        self.plan
+            .for_active_decode_width(width, self.guard_nax_width)
+            .for_verify_rows(width)
     }
 
     fn plain_decode_plan(&self) -> Plan {
@@ -6574,8 +6583,12 @@ impl TextSession<'_> {
         }
         self.check_ids(&[token], self.consumed)?;
         let native_cap = if self.model.kind == ModelKind::DeepSeek41 { DEEPSEEK_COPY_ROWS } else { 8 };
-        let plan = if self.model.kind == ModelKind::Inkling2 { self.plan.for_decode() } else { self.plan };
         let cap = max_emit.min(self.context_left()).min(native_cap).min(N);
+        let plan = match self.model.kind {
+            ModelKind::Inkling2 => self.plan.for_decode(),
+            ModelKind::DeepSeek41 => self.plan.for_decode().for_verify_rows(cap),
+            _ => self.plan,
+        };
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
         let mut tokens = [0u32; N];
         let mut count = 0usize;
@@ -8144,6 +8157,10 @@ pub struct DeepSeekCopyBatchStep {
 impl DeepSeekCopyBatchStep {
     pub fn committed(&self) -> &[u32] {
         &self.emitted[..self.count as usize]
+    }
+
+    pub fn verify_rows(&self) -> usize {
+        1 + self.drafted as usize
     }
 
     pub fn into_copy_step(self) -> CopyStep {

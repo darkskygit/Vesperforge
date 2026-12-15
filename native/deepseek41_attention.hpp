@@ -3894,8 +3894,15 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           const std::string& attn_prefix,
                                           const Config& cfg,
                                           bool exact_lanes,
-                                          std::optional<Woa8Policy> woa8_policy = std::nullopt) {
+                                          std::optional<Woa8Policy> woa8_policy = std::nullopt,
+                                          bool verify_nax = false) {
     const int total_n = o_all.shape(0);
+    const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    const auto project_wo_b = [&](const Array& in) {
+        return use_verify_nax ? weights.linear(in, attn_prefix + ".wo_b", false)
+                              : decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes);
+    };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;
     auto o = mx::reshape(o_all, {total_n, cfg.o_groups, group_in_dim});
@@ -3912,8 +3919,9 @@ inline Array attention_output_proj_cohort(const Array& o_all,
             !weights.biases(attn_prefix + ".wo_a").has_value()) {
             if (woa8_policy.has_value()) {
                 auto out = woa8_dispatch(o, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
-                                         group_in_dim, exact_lanes, *woa8_policy);
-                return decode_linear(weights, out, attn_prefix + ".wo_b", exact_lanes);
+                                         group_in_dim, exact_lanes, *woa8_policy, nullptr, {},
+                                         use_verify_nax);
+                return project_wo_b(out);
             }
         }
         const auto* mname = mode_name(qmode);
@@ -3939,7 +3947,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
         if (exact_lanes) {
             if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
-                return decode_linear(weights, *shared, attn_prefix + ".wo_b", exact_lanes);
+                return project_wo_b(*shared);
             }
         }
         auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
@@ -3949,7 +3957,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                      : mx::matmul(o_g, mx::transpose(woa, {0, 2, 1}));
     }
     o_proj = mx::reshape(mx::transpose(o_proj, {1, 0, 2}), {total_n, cfg.o_groups * cfg.o_lora_rank});
-    return decode_linear(weights, o_proj, attn_prefix + ".wo_b", exact_lanes);
+    return project_wo_b(o_proj);
 }
 
 }  // namespace vf::dsv41

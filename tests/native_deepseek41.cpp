@@ -4979,6 +4979,256 @@ void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
     std::printf("  [prefill-chunk] PASSED\n");
 }
 
+void test_verify_nax_wide_decode_and_rollback() {
+    std::printf("[VerifyNAX] Testing C_DS41_VERIFY_NAX (R=16/32/64/128, WOA8, oQh, rollback)...\n");
+    const bool has_nax = mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 1024;
+    cfg.q_lora_rank = 1024;
+    cfg.num_heads = 32;
+    cfg.o_lora_rank = 1024;
+    cfg.moe_inter_dim = 256;
+    cfg.engram_layers.clear();
+    auto model = build_mini_model(cfg, 9047u);
+    const auto pack = [&](const std::string& key, int group, int bits, vf::QuantMode mode) {
+        const bool affine = mode == vf::QuantMode::affine;
+        auto q = mx::quantize(model.weights.get(key + ".weight"), group, bits,
+                              affine ? "affine" : "mxfp8");
+        mx::eval(q);
+        model.weights.tensors.insert_or_assign(key + ".weight", std::move(q[0]));
+        model.weights.tensors.insert_or_assign(key + ".scales", std::move(q[1]));
+        if (affine) model.weights.tensors.insert_or_assign(key + ".biases", std::move(q[2]));
+        model.weights.overrides.insert_or_assign(key, vf::Quant{group, bits});
+        model.weights.modes.insert_or_assign(key, mode);
+    };
+    model.weights.oqh = std::make_unique<vf::oqh::Topology>();
+    std::vector<uint32_t> oqh_words(static_cast<size_t>(cfg.moe_inter_dim / 32), 0xa361076au);
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const auto lp = model.layer_key(l);
+        pack(lp + ".attn.wq_b", 32, 8, vf::QuantMode::mxfp8);
+        pack(lp + ".attn.wo_a", 32, 8, vf::QuantMode::mxfp8);
+        model.set_woa8_policy(l, Woa8Policy{.allow_mxfp8_prefill = has_nax});
+        for (const auto* key : {"w1", "w3", "w2"}) {
+            pack(lp + ".ffn.experts." + key, 64, l % 2 == 0 ? 2 : 3, vf::QuantMode::affine);
+        }
+        if (l % 2 == 1) {
+            model.weights.oqh->add(lp + ".ffn.experts.w2", 256, cfg.moe_inter_dim,
+                                   oqh_words.data(), oqh_words.size());
+        }
+    }
+
+    // Check WOA8 routing: admitted R>=32 takes QMM on NAX, and unadmitted or R<32 stays on GEMV (no BF16 dequant).
+    {
+        const auto lp0 = model.layer_key(0);
+        const auto& w_raw = model.weights.get(lp0 + ".attn.wo_a.weight");
+        const auto& s_raw = model.weights.get(lp0 + ".attn.wo_a.scales");
+        const int group_in = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
+        auto make_o = [&](int rows) {
+            return mx::reshape(
+                mx::astype(mx::sin(mx::arange(rows * cfg.o_groups * group_in, mx::float32) * Array(0.017f)),
+                           mx::bfloat16),
+                {rows, cfg.o_groups, group_in});
+        };
+        Woa8Route route = Woa8Route::dequant_bf16_fallback;
+        (void)woa8_dispatch(make_o(16), w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank, group_in,
+                            true, Woa8Policy{true}, &route, {}, true);
+        require_true(route == Woa8Route::gemv_q8_to_bf16, "WOA8 R<32 must stay on GEMV");
+        (void)woa8_dispatch(make_o(32), w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank, group_in,
+                            true, Woa8Policy{false}, &route, {}, true);
+        require_true(route == Woa8Route::gemv_q8_to_bf16,
+                     "WOA8 without admitted policy must stay on GEMV, never BF16 dequant");
+        (void)woa8_dispatch(make_o(32), w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank, group_in,
+                            true, Woa8Policy{true}, &route, {}, true);
+        require_true(route == (has_nax ? Woa8Route::mxfp8_qmm_prefill : Woa8Route::gemv_q8_to_bf16),
+                     "WOA8 admitted R>=32 must use mxfp8 QMM on NAX");
+    }
+
+    const SnapshotIdentity identity{7309u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    std::array<std::vector<std::vector<uint8_t>>, 2> blocks;
+    std::array<std::vector<uint8_t>, 2> anchors;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        Session session(cfg);
+        std::vector<Session*> lanes{&session};
+        std::vector<Array> logits;
+        std::vector<int32_t> prompt(static_cast<size_t>(cfg.swa_ring_size) - 1 + i);
+        std::iota(prompt.begin(), prompt.end(), 13);
+        forward_prefill_cohort(model, lanes, {{prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, logits);
+        blocks[i] = export_blocks(session, identity);
+        anchors[i] = export_anchor(session, identity);
+    }
+    const auto restore = [&](Session& lane, int index) {
+        const size_t i = static_cast<size_t>(index) % anchors.size();
+        import_snapshot(lane, blocks[i], anchors[i], identity);
+    };
+    const auto diff_stats = [](const Array& cand, const Array& ref) {
+        auto a = mx::contiguous(mx::astype(cand, mx::float32));
+        auto b = mx::contiguous(mx::astype(ref, mx::float32));
+        mx::eval(a, b);
+        const auto* ap = a.data<float>();
+        const auto* bp = b.data<float>();
+        double diff_sq = 0.0;
+        double ref_sq = 0.0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            require_true(std::isfinite(ap[i]) && std::isfinite(bp[i]),
+                         "non-finite logits in C_DS41_VERIFY_NAX");
+            const float d = std::fabs(ap[i] - bp[i]);
+            max_abs = std::max(max_abs, d);
+            diff_sq += static_cast<double>(d) * static_cast<double>(d);
+            ref_sq += static_cast<double>(bp[i]) * static_cast<double>(bp[i]);
+        }
+        const float rel_l2 = ref_sq > 0.0 ? static_cast<float>(std::sqrt(diff_sq / ref_sq)) : max_abs;
+        return std::pair{rel_l2, max_abs};
+    };
+
+    // 1. R < 32 (W=8, R=8 decode and W=8, R=17 verify) must match EXACT at 0 ULP.
+    {
+        constexpr int width = 8;
+        std::vector<Session> exact_s, cand_s;
+        exact_s.reserve(width);
+        cand_s.reserve(width);
+        std::vector<Session*> exact_p, cand_p;
+        std::vector<int32_t> toks;
+        for (int i = 0; i < width; ++i) {
+            exact_s.emplace_back(cfg);
+            cand_s.emplace_back(cfg);
+            restore(exact_s.back(), i);
+            restore(cand_s.back(), i);
+            exact_p.push_back(&exact_s.back());
+            cand_p.push_back(&cand_s.back());
+            toks.push_back((17 + i * 5) % cfg.vocab_size);
+        }
+        Array exact_lg(0.0f), cand_lg(0.0f);
+        forward_decode_batch(model, exact_p, toks, nullptr, nullptr, vf::precision::exact, exact_lg);
+        forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::c_ds41_verify_nax, cand_lg);
+        require_true(compare_exact_f32(exact_lg, cand_lg, "verify_nax R=8 decode").equal,
+                     "C_DS41_VERIFY_NAX at R<32 must be 0-ULP identical to exact");
+
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<VerifyCohortLane> exact_lanes, cand_lanes;
+        for (int i = 0; i < width; ++i) {
+            const int len = i == width - 1 ? 3 : 2;  // total R = 17 < 32
+            for (int r = 0; r < len; ++r) inputs[i].push_back((23 + i * 11 + r) % cfg.vocab_size);
+            exact_lanes.push_back({&exact_s[i], inputs[i], {}, len, {}});
+            cand_lanes.push_back({&cand_s[i], inputs[i], {}, len, {}});
+        }
+        Array exact_v(0.0f), cand_v(0.0f);
+        (void)forward_verify_cohort(model, exact_lanes, nullptr, vf::precision::exact, &exact_v);
+        (void)forward_verify_cohort(model, cand_lanes, nullptr, vf::precision::c_ds41_verify_nax, &cand_v);
+        require_true(compare_exact_f32(exact_v, cand_v, "verify_nax R=17 cohort").equal,
+                     "C_DS41_VERIFY_NAX cohort verify at R<32 must be 0-ULP identical to exact");
+    }
+
+    // 2. R = 32 decode + zero-copy SessionTransaction rollback to EXACT (0 ULP).
+    {
+        constexpr int width = 32;
+        std::vector<Session> exact_s, cand_s;
+        exact_s.reserve(width);
+        cand_s.reserve(width);
+        std::vector<Session*> exact_p, cand_p;
+        std::vector<uint64_t> marks;
+        std::vector<int32_t> toks;
+        for (int i = 0; i < width; ++i) {
+            exact_s.emplace_back(cfg);
+            cand_s.emplace_back(cfg);
+            restore(exact_s.back(), i);
+            restore(cand_s.back(), i);
+            marks.push_back(cand_s.back().save_turn_mark());
+            exact_p.push_back(&exact_s.back());
+            cand_p.push_back(&cand_s.back());
+            toks.push_back((31 + i * 7) % cfg.vocab_size);
+        }
+        Array exact_lg(0.0f), cand_lg(0.0f);
+        forward_decode_batch(model, exact_p, toks, nullptr, nullptr, vf::precision::exact, exact_lg);
+        const auto moe_before = moe_fused::calls;
+        const auto woa8_before = bf16_gemv::woa8_calls;
+        const auto seg_before = verify_nax_seg_calls;
+        const auto woa8_qmm_before = woa8_qmm_calls;
+        forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::c_ds41_verify_nax, cand_lg);
+        if (has_nax) {
+            require_true(moe_fused::calls == moe_before, "R=32 decode must bypass scalar moe_fused");
+            require_true(bf16_gemv::woa8_calls == woa8_before, "R=32 decode must bypass WOA8 GEMV");
+            require_true(verify_nax_seg_calls == seg_before + static_cast<uint64_t>(cfg.num_layers),
+                         "R=32 decode must record seg_nax hits on every layer");
+            require_true(woa8_qmm_calls == woa8_qmm_before + static_cast<uint64_t>(cfg.num_layers),
+                         "R=32 decode must record WOA8 QMM hits on every layer");
+            const auto [rel_l2, max_abs] = diff_stats(cand_lg, exact_lg);
+            std::printf("  [VerifyNAX] decode R=32 rel_L2=%.6f max_abs=%.6f\n", rel_l2, max_abs);
+            require_true(rel_l2 < 0.25f && max_abs < 5.0f, "R=32 decode exceeded tolerance");
+        } else {
+            require_true(verify_nax_seg_calls == seg_before, "non-NAX decode must not hit seg_nax");
+            require_true(woa8_qmm_calls == woa8_qmm_before, "non-NAX decode must not hit WOA8 QMM");
+            require_true(compare_exact_f32(exact_lg, cand_lg, "verify_nax non-NAX R=32 decode").equal,
+                         "non-NAX C_DS41_VERIFY_NAX decode must match EXACT at 0 ULP");
+        }
+
+        // Roll back the candidate cohort to the saved frontier and replay with EXACT at 0 ULP.
+        for (int i = 0; i < width; ++i) {
+            cand_s[i].rollback_turn(marks[i]);
+            cand_s[i].commit_turn(marks[i]);
+        }
+        Array replay_lg(0.0f);
+        forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::exact, replay_lg);
+        require_true(compare_exact_f32(exact_lg, replay_lg, "verify_nax R=32 rollback replay").equal,
+                     "SessionTransaction rollback from C_DS41_VERIFY_NAX to EXACT must be 0 ULP");
+    }
+
+    // 3. R = 32, 64, 128 cohort verify tolerance + rollback to EXACT (0 ULP).
+    for (const auto& [width, rows] : std::array{std::pair{16, 32}, std::pair{16, 64}, std::pair{32, 128}}) {
+        std::vector<Session> exact_s, cand_s;
+        exact_s.reserve(width);
+        cand_s.reserve(width);
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<VerifyCohortLane> exact_lanes, cand_lanes;
+        std::vector<uint64_t> marks;
+        for (int i = 0; i < width; ++i) {
+            exact_s.emplace_back(cfg);
+            cand_s.emplace_back(cfg);
+            restore(exact_s.back(), i);
+            restore(cand_s.back(), i);
+            marks.push_back(cand_s.back().save_turn_mark());
+            const int len = rows / width;
+            for (int r = 0; r < len; ++r) inputs[i].push_back((41 + i * 13 + r * 3) % cfg.vocab_size);
+            exact_lanes.push_back({&exact_s[i], inputs[i], {}, len, {}});
+            cand_lanes.push_back({&cand_s[i], inputs[i], {}, len, {}});
+        }
+        Array exact_v(0.0f), cand_v(0.0f);
+        (void)forward_verify_cohort(model, exact_lanes, nullptr, vf::precision::exact, &exact_v);
+        const auto moe_before = moe_fused::calls;
+        const auto woa8_before = bf16_gemv::woa8_calls;
+        const auto seg_before = verify_nax_seg_calls;
+        const auto woa8_qmm_before = woa8_qmm_calls;
+        (void)forward_verify_cohort(model, cand_lanes, nullptr, vf::precision::c_ds41_verify_nax, &cand_v);
+        if (has_nax) {
+            require_true(moe_fused::calls == moe_before, "cohort verify R>=32 must bypass scalar moe_fused");
+            require_true(bf16_gemv::woa8_calls == woa8_before, "cohort verify R>=32 must bypass WOA8 GEMV");
+            require_true(verify_nax_seg_calls == seg_before + static_cast<uint64_t>(cfg.num_layers),
+                         "cohort verify R>=32 must record seg_nax hits on every layer");
+            require_true(woa8_qmm_calls == woa8_qmm_before + static_cast<uint64_t>(cfg.num_layers),
+                         "cohort verify R>=32 must record WOA8 QMM hits on every layer");
+            const auto [rel_l2, max_abs] = diff_stats(cand_v, exact_v);
+            std::printf("  [VerifyNAX] verify W=%d R=%d rel_L2=%.6f max_abs=%.6f\n", width, rows, rel_l2, max_abs);
+            require_true(rel_l2 < 0.25f && max_abs < 5.0f, "cohort verify exceeded tolerance");
+        } else {
+            require_true(verify_nax_seg_calls == seg_before, "non-NAX cohort verify must not hit seg_nax");
+            require_true(woa8_qmm_calls == woa8_qmm_before, "non-NAX cohort verify must not hit WOA8 QMM");
+            require_true(compare_exact_f32(exact_v, cand_v, "verify_nax non-NAX cohort").equal,
+                         "non-NAX C_DS41_VERIFY_NAX cohort verify must match EXACT at 0 ULP");
+        }
+
+        for (int i = 0; i < width; ++i) {
+            cand_s[i].rollback_turn(marks[i]);
+            cand_s[i].commit_turn(marks[i]);
+        }
+        Array replay_v(0.0f);
+        (void)forward_verify_cohort(model, cand_lanes, nullptr, vf::precision::exact, &replay_v);
+        require_true(compare_exact_f32(exact_v, replay_v, "verify_nax cohort rollback replay").equal,
+                     "SessionTransaction cohort rollback from C_DS41_VERIFY_NAX to EXACT must be 0 ULP");
+    }
+    std::printf("  [VerifyNAX] PASSED\n");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -5032,6 +5282,7 @@ int main(int argc, char** argv) {
         test_gate_e_dspark_contract_oracle();
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
+        test_verify_nax_wide_decode_and_rollback();
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();

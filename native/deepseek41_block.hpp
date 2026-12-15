@@ -867,6 +867,8 @@ struct HessianTap {
 // Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, lazy execution).
 // Sort routed experts by ascending expert id, apply FP32 routing weights before BF16 cast and w2,
 // accumulate routed experts sequentially in FP32, then add shared_experts output last.
+inline thread_local uint64_t verify_nax_seg_calls = 0;
+
 inline Array moe_forward_routed(const Array& x,
                                 const GateSelection& sel,
                                 const Weights& weights,
@@ -874,11 +876,14 @@ inline Array moe_forward_routed(const Array& x,
                                 const Config& cfg,
                                 bool exact_lanes,
                                 int min_lane_len = -1,
-                                HessianTap* tap = nullptr) {
+                                HessianTap* tap = nullptr,
+                                bool verify_nax = false) {
     const int n = x.shape(0);
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
     const int dim = x.shape(1);
+    const bool use_verify_nax = verify_nax && n >= kVerifyNaxMinRows &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
 
     auto ord = mx::argsort(sel.indices, -1);
     auto sorted_idx = mx::take_along_axis(sel.indices, ord, -1);
@@ -951,28 +956,64 @@ inline Array moe_forward_routed(const Array& x,
         }
     } else if (tap) {
         throw std::invalid_argument("Hessian taps need the sorted prefill path");
-    } else if (one_input && (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
-                                                                cfg.swiglu_limit, down_rotation))) {
-        down = std::move(*fused);
     } else {
-        auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
-        auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
-        profile_eval(ProfilePhase::moe_take, sorted_idx, sorted_w, x_exp, x_exp_w3);
-        auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
-        auto u = weights.expert(x_exp_w3, sorted_idx, ep + ".w3");
-        auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
-        auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
-        auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
-        profile_eval(ProfilePhase::moe_w13, weighted);
-        down = mx::squeeze(weights.expert(weighted, sorted_idx, ep + ".w2"), 2);
-        profile_eval(ProfilePhase::moe_w2, down);
+        bool routed_seg_nax = false;
+        if (use_verify_nax && one_input && x_w1.dtype() == mx::bfloat16 && sorted_w.dtype() == mx::float32) {
+            if (auto banks = dsv41_prefill_seg::banks(weights, ep, dim, cfg.swiglu_limit)) {
+                if (auto down_b = dsv41_prefill_seg::down_bank(weights, ep, dim,
+                                                               banks->shape.experts, banks->shape.inner)) {
+                    auto flat_idx = mx::reshape(sorted_idx, {-1});
+                    auto order = mx::argsort(flat_idx);
+                    auto ids = mx::take(flat_idx, order, 0);
+                    auto [row_map, inv] = moe_route_maps_gpu(order, topk);
+                    auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
+                    const auto sorted_ids = mx::contiguous(mx::astype(ids, mx::uint32), false);
+                    const auto mapped_rows = mx::contiguous(mx::astype(row_map, mx::uint32), false);
+                    const auto seg_plan = dsv41_prefill_seg::plan_for();
+                    const auto tiles = glm_prefill_moe::scan_tiles(sorted_ids, banks->shape.experts, seg_plan);
+                    profile_eval(ProfilePhase::moe_take, tiles.tiles, tiles.count, inv, mapped_rows, w_sorted);
+                    auto act = dsv41_prefill_seg::gate_up(
+                        x_w1, banks->gate, banks->up, mapped_rows, w_sorted, tiles,
+                        banks->shape.bits, banks->shape.limit);
+                    auto weighted_act = rotate_down(act);
+                    profile_eval(ProfilePhase::moe_w13, weighted_act);
+                    down = glm_prefill_moe::seg_down(
+                        weighted_act, down_b->first, tiles, dsv41_prefill_seg::group, down_b->second);
+                    profile_eval(ProfilePhase::moe_w2, down);
+                    down_inverse = std::move(inv);
+                    ++verify_nax_seg_calls;
+                    routed_seg_nax = true;
+                }
+            }
+        }
+        if (!routed_seg_nax && one_input &&
+            (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
+                                               cfg.swiglu_limit, down_rotation))) {
+            down = std::move(*fused);
+        } else if (!routed_seg_nax) {
+            auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
+            auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
+            profile_eval(ProfilePhase::moe_take, sorted_idx, sorted_w, x_exp, x_exp_w3);
+            auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
+            auto u = weights.expert(x_exp_w3, sorted_idx, ep + ".w3");
+            auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
+            auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
+            auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
+            profile_eval(ProfilePhase::moe_w13, weighted);
+            down = mx::squeeze(weights.expert(weighted, sorted_idx, ep + ".w2"), 2);
+            profile_eval(ProfilePhase::moe_w2, down);
+        }
     }
 
+    const auto shared_linear = [&](const Array& in, const std::string& key) {
+        return use_verify_nax ? weights.linear(in, key, false)
+                              : decode_linear(weights, in, key, exact_lanes);
+    };
     const std::string sp = ffn_prefix + ".shared_experts";
-    auto sh_g = decode_linear(weights, x, sp + ".w1", exact_lanes);
-    auto sh_u = decode_linear(weights, x, sp + ".w3", exact_lanes);
+    auto sh_g = shared_linear(x, sp + ".w1");
+    auto sh_u = shared_linear(x, sp + ".w3");
     auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
-    auto shared_out = decode_linear(weights, sh_act, sp + ".w2", exact_lanes);
+    auto shared_out = shared_linear(sh_act, sp + ".w2");
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (down_inverse) {
         return moe_sum_routed_shared_indexed(down, *down_inverse, shared_out);
@@ -988,7 +1029,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const std::string& lp,
                                                 const Config& cfg,
                                                 bool exact_lanes,
-                                                HessianTap* tap = nullptr) {
+                                                HessianTap* tap = nullptr,
+                                                bool verify_nax = false) {
     auto ffn_mix = hc_mixes(h, weights.get(lp + ".hc_ffn_fn"),
                             weights.get(lp + ".hc_ffn_scale"),
                             weights.get(lp + ".hc_ffn_base"), cfg, exact_lanes);
@@ -1010,7 +1052,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         tap->route_weights = combined.weights;
     }
     auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                      min_lane_len, tap);
+                                      min_lane_len, tap, verify_nax);
     if (tap && tap->pass_a_only) {
         return {h, ffn_mix.pre};
     }
