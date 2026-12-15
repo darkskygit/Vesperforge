@@ -6,8 +6,9 @@
 // Preserves the exact M=1 stock reduction order of 8 E4M3 values per SIMD lane
 // per 256-element K step: FP32 8-element local dot product, multiply by the
 // group-32 E8M0 scale, accumulate across K, simd_sum, and round to BF16.
-// Loads each weight row once for W active lanes (1 <= W <= 6) with vectorized
-// 64-bit weight loads and 4-wide FP16 E4M3 unpacking.
+// Loads each weight row once per z-chunk across W active lanes (1 <= W <= 16;
+// 9..16 lanes split into 2 z-chunks of <= 8 lanes) with vectorized 64-bit
+// weight loads and 4-wide FP16 E4M3 unpacking.
 
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
@@ -32,11 +33,12 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Enable W=2..6 for all qualifying shapes because single-read weight sharing
-// avoids W-way DRAM re-reads. Leave W=1 on stock MLX fp_qmv_fast, which already
-// saturates DRAM bandwidth across the DeepSeek-V4.1 projections.
+// Enable W=2..16 for all qualifying shapes because weight sharing per z-chunk
+// (1 chunk for W=2..8, 2 chunks for W=9..16) avoids W-way DRAM re-reads. Leave
+// W=1 on stock MLX fp_qmv_fast, which already saturates DRAM bandwidth across
+// the DeepSeek-V4.1 projections.
 inline bool shape_qualified(int lanes, int k, int n) {
-    return lanes >= 2 && lanes <= 6 &&
+    return lanes >= 2 && lanes <= 16 &&
            n >= 512 && k >= 1024 && (k % 256) == 0;
 }
 
@@ -56,7 +58,7 @@ inline bool supports(const Array& x, const Array& w, const Array& scales,
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    if (lanes < 1 || lanes > 6 || n <= 0 || k <= 0 || (k % 256) != 0) {
+    if (lanes < 1 || lanes > 16 || n <= 0 || k <= 0 || (k % 256) != 0) {
         return false;
     }
     if (w.shape(1) != k / 4 || scales.shape(0) != n || scales.shape(1) != k / 32) {
@@ -75,59 +77,93 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         const int lid = int(thread_index_in_simdgroup);
         const int base_row = int(threadgroup_position_in_grid.y) * (SG * RPS) + sg * RPS;
         if (base_row >= N_OUT) return;
+        const int first_l = int(threadgroup_position_in_grid.z) * TILE_W;
+        const int active_l = min(TILE_W, W_LANES - first_l);
 
         const int k_u2 = K_IN / 8;
         const int k_g = K_IN / 32;
         const int k4 = K_IN / 4;
         const device uint2* w2 = (const device uint2*)w + size_t(base_row) * k_u2 + lid;
         const device uint8_t* scs = sc + size_t(base_row) * k_g + (lid >> 2);
-        const device bfloat4* x4 = (const device bfloat4*)x + lid * 2;
+        const device bfloat4* x4 = (const device bfloat4*)x + size_t(first_l) * k4 + lid * 2;
 
-        float res[RPS][W_LANES];
+        float res[RPS][TILE_W];
         #pragma unroll
         for (int r = 0; r < RPS; ++r) {
             #pragma unroll
-            for (int l = 0; l < W_LANES; ++l) {
+            for (int l = 0; l < TILE_W; ++l) {
                 res[r][l] = 0.0f;
             }
         }
 
         const int valid_rows = min(RPS, N_OUT - base_row);
         if (RPS == 1 && W_LANES > 4) {
-            for (int k = 0; k < K_IN; k += 256) {
-                const uint2 words = w2[0];
-                const float s = decode_e8m0_f(scs[0]);
-                const float4 wa = decode_e4m3x4_f(words.x);
-                const float4 wb = decode_e4m3x4_f(words.y);
-                #pragma unroll
-                for (int l = 0; l < W_LANES; ++l) {
-                    const device bfloat4* xl = x4 + size_t(l) * k4;
-                    const float4 xa = float4(xl[0]);
-                    const float4 xb = float4(xl[1]);
-                    float acc = 0.0f;
-                    acc += xa.x * wa.x;
-                    acc += xa.y * wa.y;
-                    acc += xa.z * wa.z;
-                    acc += xa.w * wa.w;
-                    acc += xb.x * wb.x;
-                    acc += xb.y * wb.y;
-                    acc += xb.z * wb.z;
-                    acc += xb.w * wb.w;
-                    res[0][l] += s * acc;
+            if (active_l == TILE_W) {
+                for (int k = 0; k < K_IN; k += 256) {
+                    const uint2 words = w2[0];
+                    const float s = decode_e8m0_f(scs[0]);
+                    const float4 wa = decode_e4m3x4_f(words.x);
+                    const float4 wb = decode_e4m3x4_f(words.y);
+                    #pragma unroll
+                    for (int l = 0; l < TILE_W; ++l) {
+                        const device bfloat4* xl = x4 + size_t(l) * k4;
+                        const float4 xa = float4(xl[0]);
+                        const float4 xb = float4(xl[1]);
+                        float acc = 0.0f;
+                        acc += xa.x * wa.x;
+                        acc += xa.y * wa.y;
+                        acc += xa.z * wa.z;
+                        acc += xa.w * wa.w;
+                        acc += xb.x * wb.x;
+                        acc += xb.y * wb.y;
+                        acc += xb.z * wb.z;
+                        acc += xb.w * wb.w;
+                        res[0][l] += s * acc;
+                    }
+                    w2 += 32;
+                    scs += 8;
+                    x4 += 64;
                 }
-                w2 += 32;
-                scs += 8;
-                x4 += 64;
+            } else {
+                for (int k = 0; k < K_IN; k += 256) {
+                    const uint2 words = w2[0];
+                    const float s = decode_e8m0_f(scs[0]);
+                    const float4 wa = decode_e4m3x4_f(words.x);
+                    const float4 wb = decode_e4m3x4_f(words.y);
+                    #pragma unroll
+                    for (int l = 0; l < TILE_W; ++l) {
+                        if (l < active_l) {
+                            const device bfloat4* xl = x4 + size_t(l) * k4;
+                            const float4 xa = float4(xl[0]);
+                            const float4 xb = float4(xl[1]);
+                            float acc = 0.0f;
+                            acc += xa.x * wa.x;
+                            acc += xa.y * wa.y;
+                            acc += xa.z * wa.z;
+                            acc += xa.w * wa.w;
+                            acc += xb.x * wb.x;
+                            acc += xb.y * wb.y;
+                            acc += xb.z * wb.z;
+                            acc += xb.w * wb.w;
+                            res[0][l] += s * acc;
+                        }
+                    }
+                    w2 += 32;
+                    scs += 8;
+                    x4 += 64;
+                }
             }
         } else if (valid_rows == RPS) {
             for (int k = 0; k < K_IN; k += 256) {
-                float4 xa[W_LANES];
-                float4 xb[W_LANES];
+                float4 xa[TILE_W];
+                float4 xb[TILE_W];
                 #pragma unroll
-                for (int l = 0; l < W_LANES; ++l) {
-                    const device bfloat4* xl = x4 + size_t(l) * k4;
-                    xa[l] = float4(xl[0]);
-                    xb[l] = float4(xl[1]);
+                for (int l = 0; l < TILE_W; ++l) {
+                    if (l < active_l) {
+                        const device bfloat4* xl = x4 + size_t(l) * k4;
+                        xa[l] = float4(xl[0]);
+                        xb[l] = float4(xl[1]);
+                    }
                 }
                 #pragma unroll
                 for (int r = 0; r < RPS; ++r) {
@@ -136,17 +172,19 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
                     const float4 wa = decode_e4m3x4_f(words.x);
                     const float4 wb = decode_e4m3x4_f(words.y);
                     #pragma unroll
-                    for (int l = 0; l < W_LANES; ++l) {
-                        float acc = 0.0f;
-                        acc += xa[l].x * wa.x;
-                        acc += xa[l].y * wa.y;
-                        acc += xa[l].z * wa.z;
-                        acc += xa[l].w * wa.w;
-                        acc += xb[l].x * wb.x;
-                        acc += xb[l].y * wb.y;
-                        acc += xb[l].z * wb.z;
-                        acc += xb[l].w * wb.w;
-                        res[r][l] += s * acc;
+                    for (int l = 0; l < TILE_W; ++l) {
+                        if (l < active_l) {
+                            float acc = 0.0f;
+                            acc += xa[l].x * wa.x;
+                            acc += xa[l].y * wa.y;
+                            acc += xa[l].z * wa.z;
+                            acc += xa[l].w * wa.w;
+                            acc += xb[l].x * wb.x;
+                            acc += xb[l].y * wb.y;
+                            acc += xb[l].z * wb.z;
+                            acc += xb[l].w * wb.w;
+                            res[r][l] += s * acc;
+                        }
                     }
                 }
                 w2 += 32;
@@ -155,13 +193,15 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
             }
         } else {
             for (int k = 0; k < K_IN; k += 256) {
-                float4 xa[W_LANES];
-                float4 xb[W_LANES];
+                float4 xa[TILE_W];
+                float4 xb[TILE_W];
                 #pragma unroll
-                for (int l = 0; l < W_LANES; ++l) {
-                    const device bfloat4* xl = x4 + size_t(l) * k4;
-                    xa[l] = float4(xl[0]);
-                    xb[l] = float4(xl[1]);
+                for (int l = 0; l < TILE_W; ++l) {
+                    if (l < active_l) {
+                        const device bfloat4* xl = x4 + size_t(l) * k4;
+                        xa[l] = float4(xl[0]);
+                        xb[l] = float4(xl[1]);
+                    }
                 }
                 for (int r = 0; r < valid_rows; ++r) {
                     const uint2 words = w2[size_t(r) * k_u2];
@@ -169,17 +209,19 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
                     const float4 wa = decode_e4m3x4_f(words.x);
                     const float4 wb = decode_e4m3x4_f(words.y);
                     #pragma unroll
-                    for (int l = 0; l < W_LANES; ++l) {
-                        float acc = 0.0f;
-                        acc += xa[l].x * wa.x;
-                        acc += xa[l].y * wa.y;
-                        acc += xa[l].z * wa.z;
-                        acc += xa[l].w * wa.w;
-                        acc += xb[l].x * wb.x;
-                        acc += xb[l].y * wb.y;
-                        acc += xb[l].z * wb.z;
-                        acc += xb[l].w * wb.w;
-                        res[r][l] += s * acc;
+                    for (int l = 0; l < TILE_W; ++l) {
+                        if (l < active_l) {
+                            float acc = 0.0f;
+                            acc += xa[l].x * wa.x;
+                            acc += xa[l].y * wa.y;
+                            acc += xa[l].z * wa.z;
+                            acc += xa[l].w * wa.w;
+                            acc += xb[l].x * wb.x;
+                            acc += xb[l].y * wb.y;
+                            acc += xb[l].z * wb.z;
+                            acc += xb[l].w * wb.w;
+                            res[r][l] += s * acc;
+                        }
                     }
                 }
                 w2 += 32;
@@ -191,10 +233,12 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         #pragma unroll
         for (int r = 0; r < RPS; ++r) {
             #pragma unroll
-            for (int l = 0; l < W_LANES; ++l) {
-                const float v = simd_sum(res[r][l]);
-                if (lid == 0 && r < valid_rows) {
-                    y[size_t(l) * N_OUT + (base_row + r)] = static_cast<bfloat16_t>(v);
+            for (int l = 0; l < TILE_W; ++l) {
+                if (l < active_l) {
+                    const float v = simd_sum(res[r][l]);
+                    if (lid == 0 && r < valid_rows) {
+                        y[size_t(first_l + l) * N_OUT + (base_row + r)] = static_cast<bfloat16_t>(v);
+                    }
                 }
             }
         }
@@ -222,14 +266,18 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
     const int n = w.shape(0);
     const int rows_per_tg = sg * rps;
     const int tg_y = (n + rows_per_tg - 1) / rows_per_tg;
+    // Cap per-threadgroup lane tile at <= 8 (at most 2 grid.z chunks for lanes <= 16)
+    // to prevent register spilling from unrolled 8-float-per-lane activation loads.
+    const int tile_w = (lanes <= 8) ? lanes : (lanes + 1) / 2;
+    const int z_tiles = (lanes + tile_w - 1) / tile_w;
     ++calls;
     return kernel(
         {x_contig, w, scales},
         {{lanes, n}},
         {mx::bfloat16},
-        {32u, static_cast<uint32_t>(tg_y * sg), 1u},
+        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(z_tiles)},
         {32u, static_cast<uint32_t>(sg), 1u},
-        {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+        {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"TILE_W", tile_w}, {"K_IN", k}, {"N_OUT", n}},
         std::nullopt,
         false,
         {})[0];

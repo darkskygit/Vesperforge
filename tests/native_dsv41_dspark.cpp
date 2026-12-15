@@ -1034,6 +1034,25 @@ void test_batched_w2_w4_dspark_cohort_verify_and_rollback() {
                                  "16row_ceiling_logits_lane" + std::to_string(i) + "_row" + std::to_string(k));
             }
         }
+        // Independently verify lane 1 rejected rows (zero-based rows 9, 10, 11) against single-lane decode.
+        {
+            Session lane1_ref(cfg);
+            std::vector<Session*> sv{&lane1_ref};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompts[1], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+            for (size_t k = 0; k < c1.size(); ++k) {
+                Array ref_logit(0.0f);
+                forward_decode_batch(model, sv, {c1[k]}, nullptr, nullptr,
+                                     vf::precision::exact, ref_logit, true);
+                if (k >= ceil_steps[1].count) {
+                    const int row = ceil_offsets[1] + static_cast<int>(k);
+                    assert_exact_f32(mx::slice(ceil_logits, {row, 0}, {row + 1, cfg.vocab_size}),
+                                     ref_logit,
+                                     "16row_ceiling_logits_lane1_rejected_row" + std::to_string(k));
+                }
+            }
+        }
 
         // Late-stage DSpark injection failure (missing stage 2 kv_norm.weight after stages 0..1 write)
         // must atomically roll back both trunk state and DSpark rings across every lane.

@@ -36,10 +36,6 @@ inline bool supported(const array& x, const array& w, const array& scales, const
         return false;
     }
 
-    if ((x.shape(0) > 8 || x.shape(0) == 7) &&
-        (x.dtype() != mx::bfloat16 || (bits != 4 && bits != 6 && bits != 8))) {
-        return false;
-    }
     const int k = x.shape(1);
     const int pack = bits == 3 || bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
     const int lane_k = pack * (bits == 2 ? 1 : 2);
@@ -246,10 +242,8 @@ inline bool use_tg_wide(int rows, int outputs) {
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
-    if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
-        if (x.shape(0) > 8 || x.shape(0) == 7) {
-            return launch_rows<Group, Bits>(x, w, scales, biases);
-        }
+    if (x.shape(0) > 8 || x.shape(0) == 7) {
+        return launch_rows<Group, Bits>(x, w, scales, biases);
     }
     if (rows_per_tile == x.shape(0) && use_tg_wide(rows_per_tile, w.shape(0))) {
         return launch_tg_wide<Group, Bits>(x, w, scales, biases);

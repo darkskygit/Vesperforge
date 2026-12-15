@@ -32,7 +32,10 @@ bool verify(int rows, int n, int k, int group, int bits, mx::Dtype dtype) {
 bool unsupported() {
     auto x = values(4, 128, mx::bfloat16, 11);
     auto pack = mx::quantize(values(16, 128, mx::bfloat16, 73), 32, 4);
-    return !row_exact_qmv::supports(x, pack[0], pack[1], pack[2], 32, 4);
+    auto x33 = values(33, 512, mx::bfloat16, 19);
+    auto pack33 = mx::quantize(values(22, 512, mx::bfloat16, 79), 64, 3);
+    return !row_exact_qmv::supports(x, pack[0], pack[1], pack[2], 32, 4) &&
+           !row_exact_qmv::supports(x33, pack33[0], pack33[1], pack33[2], 64, 3);
 }
 }
 
@@ -71,14 +74,28 @@ int main() {
             }
         }
         for (int k : {2560, 5120}) {
-            for (int bits : {4, 5, 6, 8}) {
-                for (int rows : {2, 4, 5, 6}) {
+            for (int bits : {2, 3, 4, 5, 6, 8}) {
+                for (int rows : {2, 4, 5, 6, 7, 8, 12, 16}) {
                     if (!verify(rows, 640, k, 64, bits, mx::bfloat16)) {
                         std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":64,\"bits\":%d,\"k\":%d,\"n\":640}\n",
                                     rows, bits, k);
                         return 1;
                     }
                     ++cases;
+                }
+            }
+        }
+        for (const auto dtype : {mx::bfloat16, mx::float16}) {
+            for (int group : {32, 64, 128}) {
+                for (int bits : {2, 3, 4, 5, 6, 8}) {
+                    for (int rows : {7, 8, 9, 12, 15, 16, 17, 32}) {
+                        if (!verify(rows, 22, 512, group, bits, dtype)) {
+                            std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":%d,\"bits\":%d,\"k\":512,\"n\":22,\"bf16\":%s}\n",
+                                        rows, group, bits, dtype == mx::bfloat16 ? "true" : "false");
+                            return 1;
+                        }
+                        ++cases;
+                    }
                 }
             }
         }

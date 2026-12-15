@@ -2,7 +2,7 @@
 
 // Row-exact shared-weight BF16 GEMV for DeepSeek-V4.1 batched decode.
 //
-// Reads each BF16 weight row once across W active lanes (2 <= W <= 6) while
+// Reads each BF16 weight row once across W active lanes (2 <= W <= 16) while
 // preserving the exact M=1 stock reduction order for N >= 1024 and K % 128 == 0:
 // 32 lanes per row, 4 BF16 elements per lane per 128-element K step, sequential
 // FP32 multiply-add within each 4-element vector, halving simd_shuffle_down
@@ -42,7 +42,7 @@ inline bool supports_2d(const Array& x, const Array& w) {
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    return lanes >= 2 && lanes <= 6 &&
+    return lanes >= 2 && lanes <= 16 &&
            w.shape(1) == k &&
            n >= 1024 && k >= 1024 && (k % 128) == 0;
 }
@@ -59,7 +59,7 @@ inline bool supports_grouped_wgn(const Array& x_wgn, const Array& w) {
     const int lanes = x_wgn.shape(0);
     const int groups = x_wgn.shape(1);
     const int k = x_wgn.shape(2);
-    if (lanes < 2 || lanes > 6 || groups < 1 || k < 1024 || (k % 128) != 0) {
+    if (lanes < 2 || lanes > 16 || groups < 1 || k < 1024 || (k % 128) != 0) {
         return false;
     }
     if (w.ndim() == 2) {
@@ -99,7 +99,19 @@ inline std::optional<Array> project(const Array& x, const Array& w) {
         }
 
         const int valid_rows = min(RPS, N_OUT - base_row);
-        if (valid_rows == RPS) {
+        if (RPS == 1 && W_LANES > 4) {
+            for (int k = lid; k < k4; k += 32) {
+                const bfloat4 wv = w_base[k];
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    const float4 xv = float4(x_base[size_t(l) * k4 + k]);
+                    acc[0][l] += wv.x * xv.x;
+                    acc[0][l] += wv.y * xv.y;
+                    acc[0][l] += wv.z * xv.z;
+                    acc[0][l] += wv.w * xv.w;
+                }
+            }
+        } else if (valid_rows == RPS) {
             for (int k = lid; k < k4; k += 32) {
                 float4 xv[W_LANES];
                 #pragma unroll
@@ -166,7 +178,7 @@ inline std::optional<Array> project(const Array& x, const Array& w) {
     const int k = x_contig.shape(1);
     const int n = w.shape(0);
     constexpr int sg = 2;
-    constexpr int rps = 2;
+    const int rps = (lanes <= 6) ? 2 : 1;
     const int rows_per_tg = sg * rps;
     const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
     ++calls;
@@ -214,7 +226,19 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
         }
 
         const int valid_rows = min(RPS, N_OUT - base_row);
-        if (valid_rows == RPS) {
+        if (RPS == 1 && W_LANES > 4) {
+            for (int k = lid; k < k4; k += 32) {
+                const bfloat4 wv = w_base[k];
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + k]);
+                    acc[0][l] += wv.x * xv.x;
+                    acc[0][l] += wv.y * xv.y;
+                    acc[0][l] += wv.z * xv.z;
+                    acc[0][l] += wv.w * xv.w;
+                }
+            }
+        } else if (valid_rows == RPS) {
             for (int k = lid; k < k4; k += 32) {
                 float4 xv[W_LANES];
                 #pragma unroll
@@ -343,7 +367,22 @@ for (int r = 0; r < RPS; ++r) {
 }
 
 const int valid_rows = min(RPS, N_OUT - base_row);
-if (valid_rows == RPS) {
+if (RPS == 1 && W_LANES > 4) {
+    for (int k = lid; k < k4; k += 32) {
+        const int gcol = k >> 3;
+        const uint32_t word = w_base[size_t(k)];
+        const float s = woa_decode_e8m0_f(sc_base[size_t(gcol)]);
+        const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
+            acc[0][l] += float(wv.x) * xv.x;
+            acc[0][l] += float(wv.y) * xv.y;
+            acc[0][l] += float(wv.z) * xv.z;
+            acc[0][l] += float(wv.w) * xv.w;
+        }
+    }
+} else if (valid_rows == RPS) {
     for (int k = lid; k < k4; k += 32) {
         float4 xv[W_LANES];
         #pragma unroll
@@ -423,7 +462,7 @@ inline bool supports_grouped_woa8_wgn(const Array& x_wgn, const Array& w_u32, co
     const int lanes = x_wgn.shape(0);
     const int groups = x_wgn.shape(1);
     const int k = x_wgn.shape(2);
-    if (lanes < 1 || lanes > 6 || groups < 1 || k < 1024 || (k % 128) != 0) {
+    if (lanes < 1 || lanes > 16 || groups < 1 || k < 1024 || (k % 128) != 0) {
         return false;
     }
     if (w_u32.ndim() == 2 && sc_u8.ndim() == 2) {
@@ -441,7 +480,7 @@ inline bool supports_grouped_woa8_wgn(const Array& x_wgn, const Array& w_u32, co
     return false;
 }
 
-// Grouped register-reconstructed WOA8 -> BF16 GEMV for W = 1..6.
+// Grouped register-reconstructed WOA8 -> BF16 GEMV for W = 1..16.
 // Reconstructs exact bfloat4 weights in registers from packed E4M3 codes and
 // 1x32 E8M0 scales and follows the exact BF16 mv reduction tree.
 inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
