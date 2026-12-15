@@ -1,8 +1,8 @@
 class Vesperforge < Formula
   desc "Native long-context LLM and multimodal inference engine for Apple silicon"
   homepage "https://vesperforge.dev"
-  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.55/vesperforge-0.0.55-aarch64-apple-darwin.tar.gz"
-  sha256 "2b1cda4f06627a7e4e3fb7e8013556e04f540a1308b2b43630c3c5546bd488e4"
+  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.56/vesperforge-0.0.56-aarch64-apple-darwin.tar.gz"
+  sha256 "bdf6d68d8a74e593fb0189050e3043d61e12d47d1e3dbe2cc5ffe7ce50e4820e"
   license "AGPL-3.0-only"
 
   depends_on arch: :arm64
@@ -16,14 +16,8 @@ class Vesperforge < Formula
     # @executable_path/../lib, so bin/, lib/ and include/ stay together under
     # libexec and only symlinks enter the prefix.
     libexec.install "bin", "lib", "include"
-    %w[
-      vesperforge
-      vesperforge-serve
-      vesperforge-image
-      vesperforge-upscale
-      vesperforge-bench
-    ].each { |b| bin.install_symlink libexec/"bin"/b }
-    doc.install "README.md", "THIRD_PARTY.md"
+    %w[vesperforge vesperforge-harness].each { |b| bin.install_symlink libexec/"bin"/b }
+    doc.install "LICENSE", "README.md", "THIRD_PARTY.md"
   end
 
   def post_install
@@ -36,11 +30,13 @@ class Vesperforge < Formula
       The server reads ~/.vesperforge/vesperforge.toml and creates it on first start.
       Put checkpoints in ~/.vesperforge/models and add a [models.<id>] table for each.
       Run `brew services start vesperforge` to start the server at login.
+      Run `vesperforge-harness serve` and open http://127.0.0.1:7878
+      to use the bundled Web client with the local server.
     EOS
   end
 
   service do
-    run [opt_bin/"vesperforge-serve"]
+    run [opt_bin/"vesperforge", "serve"]
     keep_alive crashed: true
     working_dir var/"vesperforge"
     log_path var/"log/vesperforge.log"
@@ -49,14 +45,28 @@ class Vesperforge < Formula
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/vesperforge --version")
-    assert_match version.to_s, shell_output("#{bin}/vesperforge-serve --version")
-    assert_match version.to_s, shell_output("#{bin}/vesperforge-image --version")
-    assert_match version.to_s, shell_output("#{bin}/vesperforge-upscale --version")
-    assert_match version.to_s, shell_output("#{bin}/vesperforge-bench --version")
-    assert_match "vesperforge", shell_output("#{bin}/vesperforge --help")
-    assert_match "vesperforge-serve", shell_output("#{bin}/vesperforge-serve --help")
-    assert_match "vesperforge-image", shell_output("#{bin}/vesperforge-image --help")
-    refute_path_exists bin/"vesperforge-lossy-gate"
+    %w[vesperforge vesperforge-harness].each do |binary|
+      assert_match version.to_s, shell_output("#{bin}/#{binary} --version")
+      assert_match binary, shell_output("#{bin}/#{binary} --help")
+    end
+
+    %w[serve image upscale].each do |subcommand|
+      assert_match version.to_s, shell_output("#{bin}/vesperforge #{subcommand} --version")
+      assert_match "vesperforge #{subcommand}", shell_output("#{bin}/vesperforge #{subcommand} --help")
+    end
+
+    %w[
+      vesperforge-serve
+      vesperforge-image
+      vesperforge-upscale
+      vesperforge-bench
+      vesperforge-check
+      vesperforge-quality
+      vesperforge-glm-teacher
+      vesperforge-lossy-gate
+    ].each do |binary|
+      refute_path_exists bin/binary
+      refute_path_exists libexec/"bin"/binary
+    end
   end
 end
