@@ -33,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -482,6 +483,15 @@ void test_gate_a_official_oracle() {
         auto err = mx::max(mx::abs(mx::subtract(mx::astype(x, mx::float32),
                                                 mx::astype(inv, mx::float32)))).item<float>();
         require_true(err < 0.05f, "RoPE inverse round-trip error too large");
+        for (const auto bad_count : {2u, 4u}) {
+            bool rejected = false;
+            try {
+                (void)rope::apply_partial_traditional(x, std::vector<int>(bad_count), inv_freqs, 64);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require_true(rejected, "RoPE accepted a position count different from its row count");
+        }
     }
 
     // 4. Asymmetric SwiGLU clamp (gate clamped only from above at +10, up clamped [-10, +10])
@@ -1345,6 +1355,9 @@ void test_gate_b_mini_ced_parity() {
                     if (pending.has_pending) {
                         require_true(pending.kv_f32->is_available() && pending.score_f32->is_available(),
                                      "ratio-2 tail was not materialized");
+                        require_true(pending.kv_f32->buffer_size() <= 2 * pending.kv_f32->nbytes() &&
+                                         pending.score_f32->buffer_size() <= 2 * pending.score_f32->nbytes(),
+                                     "ratio-2 prefill tail retained the projection buffer");
                     }
                 }
                 require_true(static_cast<bool>(s.cone.active) == (use_cone && !flush),
@@ -4024,6 +4037,155 @@ void test_wide_decode_and_verify_zero_ulp() {
     }
 }
 
+void test_single_row_cohort_rollback_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.engram_layers.clear();
+    auto model = build_mini_model(cfg, 6043u);
+    const auto comp = model.layer_key(1) + ".attn.compressor";
+    for (const auto* projection : {".wkv", ".wgate"}) {
+        const auto key = comp + projection;
+        auto packed = mx::quantize(model.weights.get(key + ".weight"), 32, 8, "mxfp8");
+        mx::eval(packed);
+        model.weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+        model.weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+        model.weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+        model.weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+    }
+
+    const SnapshotIdentity identity{6043u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const std::array starts{cfg.swa_ring_size - 1, cfg.swa_ring_size + 2,
+                            cfg.swa_ring_size - 2, cfg.swa_ring_size + 1};
+    std::array<std::vector<std::vector<uint8_t>>, starts.size()> blocks;
+    std::array<std::vector<uint8_t>, starts.size()> anchors;
+    for (size_t i = 0; i < starts.size(); ++i) {
+        Session session(cfg);
+        std::vector<Session*> single{&session};
+        std::vector<Array> logits;
+        std::vector<int32_t> prompt(static_cast<size_t>(starts[i]));
+        std::iota(prompt.begin(), prompt.end(), 11 + static_cast<int>(i) * 13);
+        forward_prefill_cohort(model, single, {{prompt, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, logits);
+        blocks[i] = export_blocks(session, identity);
+        anchors[i] = export_anchor(session, identity);
+    }
+
+    for (const int width : {2, 4, 8, 13, 14, 16, 17, 32}) {
+        const auto label = "single-row W=" + std::to_string(width);
+        std::vector<Session> serial, cohort;
+        serial.reserve(width);
+        cohort.reserve(width);
+        std::vector<Session*> lanes;
+        std::vector<uint64_t> serial_turn, cohort_turn, serial_step, cohort_step;
+        for (int i = 0; i < width; ++i) {
+            const auto seed = static_cast<size_t>(i) % starts.size();
+            serial.emplace_back(cfg);
+            cohort.emplace_back(cfg);
+            import_snapshot(serial.back(), blocks[seed], anchors[seed], identity);
+            import_snapshot(cohort.back(), blocks[seed], anchors[seed], identity);
+            cohort.back().profiling = width == 2;
+            lanes.push_back(&cohort.back());
+            serial_turn.push_back(serial.back().save_turn_mark());
+            cohort_turn.push_back(cohort.back().save_turn_mark());
+            serial_step.push_back(serial.back().save_step_mark());
+            cohort_step.push_back(cohort.back().save_step_mark());
+        }
+
+        const auto check_owner_rows = [&] {
+            // Wait for the work that decode already submitted without evaluating its lazy roots.
+            mx::synchronize();
+            const auto check_row = [&](const Array& row, std::unordered_set<const void*>& buffers,
+                                       const std::string& context) {
+                require_true(row.is_available() && !row.has_primitive(), context + " was not materialized");
+                require_true(row.buffer_size() <= 2 * row.nbytes(), context + " retained a projection buffer");
+                const auto* buffer = row.buffer().raw_ptr();
+                require_true(buffer != nullptr && buffers.insert(buffer).second,
+                             context + " shares a buffer with another row");
+            };
+            std::unordered_set<const void*> pending_buffers, tape_buffers;
+            const auto owner = static_cast<size_t>(cfg.kv_source_index(1));
+            for (int i = 0; i < width; ++i) {
+                const auto& lane = cohort[i];
+                const auto context = label + " lane " + std::to_string(i);
+                const auto& pending = lane.ratio2_pending[owner];
+                require_true(pending.has_pending == (lane.cursor % 2 != 0), context + " pending parity");
+                if (pending.has_pending) {
+                    check_row(*pending.kv_f32, pending_buffers, context + " pending KV");
+                    check_row(*pending.score_f32, pending_buffers, context + " pending score");
+                }
+                if (lane.active_step) {
+                    const auto& tape = lane.active_step->ratio2_tape[owner];
+                    if (pending.has_pending) {
+                        require_true(!tape.empty() && tape.back().pos == lane.cursor - 1,
+                                     context + " missing the retained step row");
+                    }
+                    for (const auto& entry : tape) {
+                        check_row(entry.kv_f32, tape_buffers, context + " tape KV");
+                        check_row(entry.score_f32, tape_buffers, context + " tape score");
+                    }
+                }
+            }
+        };
+
+        const auto decode = [&](int token_base, bool compare) {
+            std::vector<int32_t> tokens(width);
+            for (int i = 0; i < width; ++i) tokens[i] = (token_base + i * 7) % cfg.vocab_size;
+            Array got(0.0f);
+            forward_decode_batch(model, lanes, tokens, nullptr, nullptr, vf::precision::exact, got);
+            check_owner_rows();
+            if (compare) {
+                for (int i = 0; i < width; ++i) {
+                    Array expected(0.0f);
+                    std::vector<Session*> single{&serial[i]};
+                    forward_decode_batch(model, single, {tokens[i]}, nullptr, nullptr,
+                                         vf::precision::exact, expected);
+                    const auto row = mx::slice(got, {i, 0}, {i + 1, cfg.vocab_size});
+                    require_true(compare_exact_f32(expected, row, label + " token " +
+                                                   std::to_string(tokens[i])).equal,
+                                 label + " logits diverged from serial");
+                }
+            } else {
+                mx::eval(got);
+            }
+            return tokens;
+        };
+        const auto check_state = [&](const std::string& stage) {
+            for (int i = 0; i < width; ++i) {
+                require_true(export_anchor(cohort[i], identity) == export_anchor(serial[i], identity),
+                             label + " lane " + std::to_string(i) + " state diverged " + stage);
+            }
+        };
+
+        const auto accepted = decode(31, true);
+        decode(71, false);
+        for (int i = 0; i < width; ++i) {
+            cohort[i].rollback_step(cohort_step[i], 1, &accepted[i]);
+        }
+        check_state("after partial step rollback");
+        for (int i = 0; i < width; ++i) {
+            serial[i].rollback_step(serial_step[i]);
+            cohort[i].rollback_step(cohort_step[i]);
+        }
+        decode(101, true);
+        for (int i = 0; i < width; ++i) {
+            serial[i].commit_step(serial_step[i]);
+            cohort[i].commit_step(cohort_step[i]);
+            serial[i].rollback_turn(serial_turn[i]);
+            cohort[i].rollback_turn(cohort_turn[i]);
+        }
+        check_state("after turn rollback");
+        decode(131, true);
+        for (int i = 0; i < width; ++i) {
+            serial[i].rollback_turn(serial_turn[i]);
+            cohort[i].rollback_turn(cohort_turn[i]);
+            serial[i].commit_turn(serial_turn[i]);
+            cohort[i].commit_turn(cohort_turn[i]);
+        }
+        decode(151, true);
+        check_state("after turn reuse and next decode");
+        std::printf("[single-row decode] W=%d 0-ULP logits, rollback state, and isolated owner rows\n", width);
+    }
+}
+
 void test_compact_candidate_cone() {
     constexpr int rows = 32771;
     constexpr int heads = 32;
@@ -4861,6 +5023,7 @@ int main(int argc, char** argv) {
         test_speculative_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
+        test_single_row_cohort_rollback_zero_ulp();
         test_sampled_copy_residual_distribution();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
