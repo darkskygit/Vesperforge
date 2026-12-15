@@ -17,6 +17,8 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::protocol::SemanticEvent;
+
 /// How the sentinel acts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,23 +113,10 @@ pub enum ContractKind {
     Json,
 }
 
-/// The answer after the last `</think>`, or the whole text without a think block. A think
-/// block that never closed has no visible answer. Prompts may open the block themselves, so
-/// the output can start inside it.
-pub fn visible_answer(text: &str) -> &str {
-    const CLOSE: &str = "</think>";
-    if let Some(end) = text.rfind(CLOSE) {
-        return text[end + CLOSE.len()..].trim();
-    }
-    if text.trim_start().starts_with("<think>") {
-        return "";
-    }
-    text.trim()
-}
-
-/// Check a stopped response against its contract.
-pub fn contract_holds(spec: &ContractSpec, text: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(visible_answer(text)) else {
+/// Check a stopped response's visible text (from [`crate::stream_parser::StreamParser`] or
+/// [`crate::stream_parser::ThinkParser`]) against its contract.
+pub fn contract_holds(spec: &ContractSpec, visible_text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(visible_text.trim()) else {
         return false;
     };
     match spec {
@@ -223,39 +212,62 @@ pub fn schema_holds(schema: &Value, value: &Value) -> bool {
     true
 }
 
-/// Tracks whether a lane has streamed a visible (non-`<think>`) token.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Visibility {
-    think_open: Option<u32>,
-    think_close: Option<u32>,
-    inside: bool,
+/// Tracks visible (non-reasoning) output emitted by [`crate::stream_parser::StreamParser`]
+/// or [`crate::stream_parser::ThinkParser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleStream {
+    collect_text: bool,
+    text: String,
     visible: bool,
 }
 
-impl Visibility {
-    /// `prompt_opens_think` is true when the prompt already ends inside a think block.
-    pub fn new(think_open: Option<u32>, think_close: Option<u32>, prompt_opens_think: bool) -> Self {
-        Self { think_open, think_close, inside: prompt_opens_think, visible: false }
+impl Default for VisibleStream {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl VisibleStream {
+    /// When `collect_text` is false, only visibility is tracked and no text buffer is accumulated.
+    pub fn new(collect_text: bool) -> Self {
+        Self { collect_text, text: String::new(), visible: false }
     }
 
-    pub fn accept(&mut self, token: u32) {
-        if Some(token) == self.think_open {
-            self.inside = true;
-        } else if Some(token) == self.think_close {
-            self.inside = false;
-        } else if !self.inside {
-            self.visible = true;
+    /// Observe one semantic event from the stream parser.
+    pub fn observe_event(&mut self, event: &SemanticEvent) {
+        match event {
+            SemanticEvent::OutputTextDelta { text, .. } => {
+                if !text.is_empty() {
+                    self.visible = true;
+                    if self.collect_text {
+                        self.text.push_str(text);
+                    }
+                }
+            }
+            SemanticEvent::ToolCallAdded { .. }
+            | SemanticEvent::ToolCallArgsDelta { .. }
+            | SemanticEvent::ToolCallDone { .. } => {
+                self.visible = true;
+            }
+            _ => {}
         }
     }
 
-    /// True once a token outside a think block was streamed.
+    /// Observe a batch of semantic events from the stream parser.
+    pub fn observe_events<'a>(&mut self, events: impl IntoIterator<Item = &'a SemanticEvent>) {
+        for event in events {
+            self.observe_event(event);
+        }
+    }
+
+    /// True once any visible text or tool call event was emitted.
     pub fn visible(&self) -> bool {
         self.visible
     }
 
-    /// True while a think block is open.
-    pub fn thinking(&self) -> bool {
-        self.inside
+    /// Accumulated visible answer text, excluding reasoning and tool call framing.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 }
 
@@ -525,10 +537,10 @@ mod tests {
     #[test]
     fn contracts_check_json_and_schema() {
         let json: ContractSpec = serde_json::from_value(json!("json")).unwrap();
-        assert!(contract_holds(&json, "<think>plan</think>\n {\"a\": 1}\n"));
+        assert!(contract_holds(&json, "\n {\"a\": 1}\n"));
         assert!(!contract_holds(&json, "{\"a\": 1"));
-        assert!(!contract_holds(&json, "<think>unfinished {\"a\": 1}"));
-        assert!(contract_holds(&json, "reasoning opened by the prompt</think>[1, 2]"));
+        assert!(!contract_holds(&json, ""));
+        assert!(contract_holds(&json, "[1, 2]"));
         let schema: ContractSpec = serde_json::from_value(json!({"json_schema": {
             "type": "object",
             "required": ["file", "lines"],
@@ -551,17 +563,196 @@ mod tests {
     }
 
     #[test]
-    fn visibility_ignores_think_blocks() {
-        let mut lane = Visibility::new(Some(1), Some(2), false);
-        for token in [1, 50, 51, 2] {
-            lane.accept(token);
+    fn visible_stream_handles_split_think_tags_across_tokens() {
+        use crate::stream_parser::ThinkParser;
+
+        let json: ContractSpec = serde_json::from_value(json!("json")).unwrap();
+        let mut parser = ThinkParser::new(false);
+        let mut visible = VisibleStream::default();
+        // Split `<think>` and `</think>` across arbitrary token boundaries.
+        for (i, chunk) in ["<th", "ink>", "plan ", "</th", "ink>", "{\"ok\":", "true}"].into_iter().enumerate() {
+            let events = parser.push(chunk.as_bytes());
+            visible.observe_events(&events);
+            if i < 5 {
+                assert!(!visible.visible(), "chunk {chunk:?} must not mark output visible");
+            }
         }
-        assert!(!lane.visible() && !lane.thinking());
-        lane.accept(60);
-        assert!(lane.visible());
-        let mut opened = Visibility::new(Some(1), Some(2), true);
-        opened.accept(40);
-        assert!(!opened.visible() && opened.thinking());
+        if let Some(event) = parser.finish() {
+            visible.observe_event(&event);
+        }
+        assert!(visible.visible());
+        assert!(!parser.in_reasoning());
+        assert!(contract_holds(&json, visible.text()));
+
+        // An unclosed think block produces no visible output and fails a JSON contract.
+        let mut unclosed = ThinkParser::new(false);
+        let mut unclosed_visible = VisibleStream::default();
+        for chunk in ["<th", "ink>", "{\"ok\":true}"] {
+            let events = unclosed.push(chunk.as_bytes());
+            unclosed_visible.observe_events(&events);
+        }
+        assert!(unclosed.in_reasoning());
+        if let Some(event) = unclosed.finish() {
+            unclosed_visible.observe_event(&event);
+        }
+        assert!(!unclosed_visible.visible());
+        assert!(!contract_holds(&json, unclosed_visible.text()));
+    }
+
+    #[test]
+    fn visible_stream_consumes_multi_dialect_parsers_and_tool_call_boundaries() {
+        use crate::dialect::{ControlIds, Dialect, DialectKind, ToolDef};
+        use crate::protocol::StopReason;
+        use crate::stream_parser::{ParserConfig, StreamParser};
+
+        let json: ContractSpec = serde_json::from_value(json!("json")).unwrap();
+
+        // 1. Multi-token Bailing `<think>` / `</think>` split across tokens.
+        let bailing_ids = ControlIds::resolve(DialectKind::Bailing, |_| None, &[999]).unwrap();
+        let mut bailing = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(DialectKind::Bailing, bailing_ids).unwrap(),
+            tools: Vec::new(),
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: false,
+            call_id_prefix: "b".into(),
+        });
+        let mut visible = VisibleStream::default();
+        for (i, chunk) in ["<th", "ink>", "hidden", "</th", "ink>", "{\"a\":1}"].into_iter().enumerate() {
+            bailing.push(10 + i as u32, chunk.as_bytes());
+            visible.observe_events(&bailing.take_events());
+            if i < 5 {
+                assert!(!visible.visible(), "bailing chunk {chunk:?} should stay hidden");
+            }
+        }
+        assert!(!bailing.in_reasoning());
+        bailing.finish(None, StopReason::EndTurn);
+        visible.observe_events(&bailing.take_events());
+        assert!(visible.visible());
+        assert!(contract_holds(&json, visible.text()));
+
+        // 2. ERNIE-5.5 control-token think block followed by JSON answer.
+        let ernie_ids = ControlIds::resolve(
+            DialectKind::Ernie55,
+            |token| crate::ernie55_chat::Control::ALL.iter().find(|c| c.spelling() == token).map(|c| *c as u32),
+            &crate::ernie55_chat::STOP_IDS,
+        )
+        .unwrap();
+        let mut ernie = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(DialectKind::Ernie55, ernie_ids).unwrap(),
+            tools: Vec::new(),
+            starts_in_reasoning: true,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: false,
+            call_id_prefix: "e".into(),
+        });
+        let mut ernie_visible = VisibleStream::default();
+        ernie.push(100, b"thinking");
+        ernie_visible.observe_events(&ernie.take_events());
+        assert!(!ernie_visible.visible());
+        assert!(ernie.in_reasoning());
+        ernie.push(crate::ernie55_chat::Control::ThinkClose as u32, b"");
+        ernie_visible.observe_events(&ernie.take_events());
+        assert!(!ernie_visible.visible());
+        assert!(!ernie.in_reasoning());
+        ernie.push(101, br#"{"ernie":true}"#);
+        ernie_visible.observe_events(&ernie.take_events());
+        ernie.finish(None, StopReason::EndTurn);
+        ernie_visible.observe_events(&ernie.take_events());
+        assert!(ernie_visible.visible());
+        assert!(contract_holds(&json, ernie_visible.text()));
+
+        // 3. Inkling-2 `<|content_thinking|>` block followed by `<|content_text|>` JSON answer.
+        let inkling_controls = [
+            ("<|end_message|>", 300u32),
+            ("<|content_thinking|>", 301),
+            ("<|content_invoke_tool_json|>", 302),
+            ("<|content_text|>", 303),
+            ("<|content_invoke_tool_text|>", 304),
+            ("<|content_tool_error|>", 305),
+            ("<|content_xml|>", 306),
+            ("<|message_system|>", 307),
+            ("<|message_user|>", 308),
+            ("<|message_model|>", 309),
+            ("<|message_tool|>", 310),
+            ("<|begin_of_text|>", 311),
+            ("<|content_model_end_sampling|>", crate::inkling2_loader::EOS_TOKEN_ID),
+        ];
+        let inkling_lookup = |token: &str| inkling_controls.iter().find(|(name, _)| *name == token).map(|(_, id)| *id);
+        let inkling_ids = ControlIds::resolve(
+            DialectKind::Inkling2,
+            inkling_lookup,
+            &[crate::inkling2_loader::EOS_TOKEN_ID],
+        )
+        .unwrap();
+        let mut inkling = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(DialectKind::Inkling2, inkling_ids).unwrap(),
+            tools: Vec::new(),
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: false,
+            call_id_prefix: "i".into(),
+        });
+        let mut inkling_visible = VisibleStream::default();
+        inkling.push(309, b""); // <|message_model|>
+        inkling.push(301, b""); // <|content_thinking|>
+        inkling.push(100, b"hidden thought");
+        inkling_visible.observe_events(&inkling.take_events());
+        assert!(!inkling_visible.visible());
+        assert!(inkling.in_reasoning());
+        inkling.push(300, b""); // <|end_message|>
+        inkling.push(309, b""); // <|message_model|>
+        inkling.push(303, b""); // <|content_text|>
+        inkling_visible.observe_events(&inkling.take_events());
+        assert!(!inkling_visible.visible());
+        assert!(!inkling.in_reasoning());
+        inkling.push(101, br#"{"inkling":2}"#);
+        inkling_visible.observe_events(&inkling.take_events());
+        inkling.push(300, b""); // <|end_message|>
+        inkling.finish(Some(crate::inkling2_loader::EOS_TOKEN_ID), StopReason::EndTurn);
+        inkling_visible.observe_events(&inkling.take_events());
+        assert!(inkling_visible.visible());
+        assert!(contract_holds(&json, inkling_visible.text()));
+
+        // 4. Qwen tool call boundary marks the lane visible even with zero content text.
+        let controls = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>"];
+        let lookup = |token: &str| controls.iter().position(|&c| c == token).map(|i| 256 + i as u32);
+        let qwen_ids = ControlIds::resolve(DialectKind::Qwen38, lookup, &[lookup("<|im_end|>").unwrap()]).unwrap();
+        let (think_open, think_close, tool_open, tool_close) =
+            (qwen_ids.think_open, qwen_ids.think_close, qwen_ids.tool_open, qwen_ids.tool_close);
+        let tool = ToolDef::from_value(&json!({
+            "name": "ping",
+            "parameters": {"type": "object", "properties": {"host": {"type": "string"}}}
+        }))
+        .unwrap();
+        let mut qwen = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(DialectKind::Qwen38, qwen_ids).unwrap(),
+            tools: vec![tool],
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: true,
+            call_id_prefix: "q".into(),
+        });
+        let mut qwen_visible = VisibleStream::default();
+        qwen.push(think_open, b"<think>");
+        qwen.push(50, b"plan");
+        qwen.push(think_close, b"</think>");
+        qwen_visible.observe_events(&qwen.take_events());
+        assert!(!qwen_visible.visible());
+        qwen.push(tool_open, b"<tool_call>");
+        for byte in b"<function=ping>\n<parameter=host>\nexample.com\n</parameter>\n</function>" {
+            qwen.push(u32::from(*byte), &[*byte]);
+            qwen_visible.observe_events(&qwen.take_events());
+        }
+        assert!(qwen_visible.visible(), "tool call boundary must mark output visible");
+        assert!(qwen_visible.text().is_empty());
+        qwen.push(tool_close, b"</tool_call>");
+        qwen_visible.observe_events(&qwen.take_events());
+        assert!(qwen_visible.visible());
     }
 
     #[test]

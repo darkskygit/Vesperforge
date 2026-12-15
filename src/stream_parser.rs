@@ -161,6 +161,10 @@ impl ThinkParser {
         self.reasoning_tokens
     }
 
+    pub fn in_reasoning(&self) -> bool {
+        self.mode == ThinkMode::Reasoning
+    }
+
     fn reasoning(&mut self, text: String) -> Option<SemanticEvent> {
         if text.is_empty() {
             return None;
@@ -855,6 +859,15 @@ impl StreamParser {
 
     pub fn hit_literal_stop(&self) -> bool {
         self.bailing_stopped
+    }
+
+    /// True while the parser is inside an open reasoning block.
+    pub fn in_reasoning(&self) -> bool {
+        if self.cfg.dialect.kind == DialectKind::Inkling2 {
+            matches!(self.inkling2, Inkling2Frame::Reasoning)
+        } else {
+            self.mode == Mode::Reasoning
+        }
     }
 
     /// Feed one generated token: its ID and its raw bytes (control tokens' bytes ignored).

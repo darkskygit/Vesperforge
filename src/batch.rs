@@ -26,9 +26,9 @@ use vesperforge::{
     reclaim_telemetry::{self, Stage},
     scheduler::{self, Rotation},
     session_cache::CacheScope,
-    sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
+    sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, VisibleStream},
     sampling::StopRules,
-    stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
+    stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
     text::{DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession},
     text_engine::{self, Capture, Retired},
 };
@@ -385,13 +385,12 @@ struct Frontier {
     ids: usize,
     margins: usize,
     first_eos: Option<usize>,
-    visibility: Visibility,
 }
 
 /// Sentinel state of one request.
 struct Guard {
     contract: Option<ContractSpec>,
-    visibility: Visibility,
+    visible_stream: VisibleStream,
     frontier: Option<Frontier>,
     /// A decode step used a lossy plan since the saved frontier.
     decoded_lossy: bool,
@@ -520,6 +519,13 @@ struct LaneCore {
     constraint: Option<Constraint>,
     parser_cfg: Option<ParserConfig>,
     parser: Option<StreamParser>,
+    track_think: bool,
+    think_starts_in_reasoning: bool,
+    think_parser: Option<ThinkParser>,
+    think_events: Vec<SemanticEvent>,
+    emit_output: bool,
+    finished: Option<(ParseOutcome, bool, Vec<SemanticEvent>)>,
+    ended_in_reasoning: Option<bool>,
     detok: Detok,
     stream: bool,
     emitter: EventEmitter,
@@ -539,6 +545,12 @@ impl LaneCore {
     fn restart(&mut self, chat: &Chat, ids: &[u32]) -> Result<(), (&'static str, String)> {
         self.constraint = self.grammar.clone().map(Constraint::new);
         self.parser = self.parser_cfg.clone().map(StreamParser::new);
+        self.think_parser =
+            (self.parser_cfg.is_none() && self.track_think).then(|| ThinkParser::new(self.think_starts_in_reasoning));
+        self.think_events.clear();
+        self.finished = None;
+        self.ended_in_reasoning = None;
+        self.stop_token = None;
         self.detok = Detok::default();
         for &id in ids {
             self.observe(chat, id)?;
@@ -546,6 +558,7 @@ impl LaneCore {
         if let Some(parser) = &mut self.parser {
             parser.take_events();
         }
+        self.think_events.clear();
         self.outbox.clear();
         Ok(())
     }
@@ -555,12 +568,76 @@ impl LaneCore {
         if let Some(constraint) = &mut self.constraint {
             constraint.advance(id).map_err(|err| ("grammar", err.to_string()))?;
         }
-        let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
-        if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55)) {
-            return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
+        if let Some(parser) = &mut self.parser {
+            if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55)) {
+                return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
+            }
+            let text = self.detok.step(chat, id).map_err(|err| ("detokenize", err.to_string()))?;
+            return Ok(parser.push(id, text.as_bytes()));
         }
-        let text = self.detok.step(chat, id).map_err(|err| ("detokenize", err.to_string()))?;
-        Ok(parser.push(id, text.as_bytes()))
+        if let Some(think) = &mut self.think_parser {
+            let text = self.detok.step(chat, id).map_err(|err| ("detokenize", err.to_string()))?;
+            self.think_events.extend(think.push(text.as_bytes()));
+        }
+        Ok(Step::Continue)
+    }
+
+    fn in_reasoning(&self) -> bool {
+        if let Some(ended) = self.ended_in_reasoning {
+            return ended;
+        }
+        if let Some(parser) = &self.parser {
+            parser.in_reasoning()
+        } else if let Some(think) = &self.think_parser {
+            think.in_reasoning()
+        } else {
+            false
+        }
+    }
+
+    /// Reasoning state at request completion. Non-streaming `shadow` lanes without a contract
+    /// skip per-token parsing on the decode hot path and compute `in_reasoning()` once here
+    /// after timing has closed.
+    fn finish_in_reasoning(&self, chat: &Chat, text_core: &TextCore, ids: &[u32]) -> bool {
+        if self.ended_in_reasoning.is_some() || self.parser.is_some() || self.think_parser.is_some() {
+            return self.in_reasoning();
+        }
+        if let Some(dialect) = &text_core.dialect {
+            let mut parser = StreamParser::new(ParserConfig {
+                dialect: dialect.clone(),
+                tools: Vec::new(),
+                starts_in_reasoning: self.think_starts_in_reasoning,
+                reasoning_prefix: Vec::new(),
+                parallel_tool_calls: true,
+                tools_enabled: false,
+                call_id_prefix: String::new(),
+            });
+            for &id in ids {
+                parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default());
+            }
+            parser.in_reasoning()
+        } else {
+            let mut think = ThinkParser::new(self.think_starts_in_reasoning);
+            if let Ok(text) = chat.tokenizer.decode(ids, false) {
+                think.push(text.as_bytes());
+            }
+            think.in_reasoning()
+        }
+    }
+
+    fn flush_for_contract(&mut self, stop_token: Option<u32>, reason: StopReason, visible: &mut VisibleStream) {
+        self.ended_in_reasoning = Some(self.in_reasoning());
+        if let Some(mut parser) = self.parser.take() {
+            let literal_stop = parser.hit_literal_stop();
+            let outcome = parser.finish(stop_token, reason);
+            let events = parser.take_events();
+            visible.observe_events(&events);
+            self.finished = Some((outcome, literal_stop, events));
+        } else if let Some(mut think) = self.think_parser.take() {
+            if let Some(event) = think.finish() {
+                visible.observe_event(&event);
+            }
+        }
     }
 
     fn mask(&self) -> Option<Arc<grammar::TokenMask>> {
@@ -903,6 +980,11 @@ pub(crate) fn check_batch_mtp_file(
     }
 }
 
+fn needs_sentinel_stream(mode: SentinelMode, has_contract: bool) -> bool {
+    mode == SentinelMode::Active || (mode != SentinelMode::Off && has_contract)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
@@ -918,6 +1000,7 @@ fn admit<'model>(
     cache: Option<(&CacheScope, [u8; 32])>,
     require_mtp: bool,
     observe_margins: bool,
+    sentinel_mode: SentinelMode,
 ) -> Result<Lane<'model>, (&'static str, String)> {
     let line_no = request.line_no;
     let tools = dialect::canonical_tools(&request.tools)
@@ -979,22 +1062,37 @@ fn admit<'model>(
         .map_err(|err| ("output_grammar", err.to_string()))?;
     let special = !spec.is_greedy_unconstrained() || grammar.is_some();
     let stream = request.stream || core.stream_all;
-    let parser_cfg = (stream || !tools.is_empty() || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55))
-        .then(|| -> Result<ParserConfig, (&'static str, String)> {
-            Ok(ParserConfig {
-                dialect: core.dialect.clone().ok_or((
-                    "stream_unsupported",
-                    "checkpoint has no streaming dialect".to_owned(),
-                ))?,
-                tools: tools.clone(),
-                starts_in_reasoning: prompt_opens_think,
-                reasoning_prefix,
-                parallel_tool_calls: parallel,
-                tools_enabled: !tools.is_empty(),
-                call_id_prefix: format!("call_{}", request.id),
-            })
+    let emit_output = stream
+        || !tools.is_empty()
+        || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55);
+    let need_sentinel_stream = needs_sentinel_stream(sentinel_mode, request.contract.is_some());
+    let parser_cfg = if emit_output {
+        Some(ParserConfig {
+            dialect: core.dialect.clone().ok_or((
+                "stream_unsupported",
+                "checkpoint has no streaming dialect".to_owned(),
+            ))?,
+            tools: tools.clone(),
+            starts_in_reasoning: prompt_opens_think,
+            reasoning_prefix,
+            parallel_tool_calls: parallel,
+            tools_enabled: !tools.is_empty(),
+            call_id_prefix: format!("call_{}", request.id),
         })
-        .transpose()?;
+    } else if need_sentinel_stream {
+        core.dialect.clone().map(|dialect| ParserConfig {
+            dialect,
+            tools: tools.clone(),
+            starts_in_reasoning: prompt_opens_think,
+            reasoning_prefix,
+            parallel_tool_calls: parallel,
+            tools_enabled: false,
+            call_id_prefix: format!("call_{}", request.id),
+        })
+    } else {
+        None
+    };
+    let track_think = need_sentinel_stream && parser_cfg.is_none();
     let mut lane_core = LaneCore {
         spec,
         special,
@@ -1002,6 +1100,13 @@ fn admit<'model>(
         constraint: None,
         parser_cfg,
         parser: None,
+        track_think,
+        think_starts_in_reasoning: prompt_opens_think,
+        think_parser: None,
+        think_events: Vec::new(),
+        emit_output,
+        finished: None,
+        ended_in_reasoning: None,
         detok: Detok::default(),
         stream,
         emitter: EventEmitter::new(EventCreditBudget::default()),
@@ -1106,8 +1211,8 @@ fn admit<'model>(
         external_draft_enabled: use_external_draft,
         dflash2_verify_plan: Plan::EXACT,
         guard: Guard {
+            visible_stream: VisibleStream::new(request.contract.is_some()),
             contract: request.contract,
-            visibility: Visibility::new(think.0, think.1, prompt_opens_think),
             frontier: None,
             decoded_lossy: false,
             rewound_for: None,
@@ -1534,39 +1639,47 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             row["fallback_suppressed"] = json!(true);
         }
         if self.sentinel.enabled() {
-            self.sentinel.observe_finish(guard.visibility.thinking());
+            self.sentinel
+                .observe_finish(core.finish_in_reasoning(self.chat, &self.core, &generation.ids));
         }
         let terminal_ready_s =
             (!self.glm_terminal_requires_eos || reason == "eos").then(|| ready_at.as_secs_f64());
         if let Some(seconds) = terminal_ready_s {
             row["terminal_ready_s"] = json!(seconds);
         }
-        if let Some(mut parser) = core.parser.take() {
-            let literal_stop = parser.hit_literal_stop();
-            let stop = match reason {
-                "eos" => StopReason::EndTurn,
-                "stop" => StopReason::StopSequence,
-                "tool_calls" => StopReason::ToolCalls,
-                _ => StopReason::MaxOutputTokens,
-            };
-            let outcome = parser.finish(core.stop_token, stop);
-            row["output"] = json!({
-                "reasoning": outcome.reasoning, "content": outcome.content,
-                "tool_calls": outcome.tool_calls, "stop_reason": outcome.stop_reason,
-                "replay_segments": outcome.replay, "parse_errors": outcome.errors,
+        if core.emit_output {
+            let parsed = core.finished.take().or_else(|| {
+                core.parser.take().map(|mut parser| {
+                    let literal_stop = parser.hit_literal_stop();
+                    let stop = match reason {
+                        "eos" => StopReason::EndTurn,
+                        "stop" => StopReason::StopSequence,
+                        "tool_calls" => StopReason::ToolCalls,
+                        _ => StopReason::MaxOutputTokens,
+                    };
+                    let outcome = parser.finish(core.stop_token, stop);
+                    let events = parser.take_events();
+                    (outcome, literal_stop, events)
+                })
             });
-            if literal_stop {
-                row["text"] = row["output"]["content"].clone();
-            }
-            if core.stream {
-                let mut events = parser.take_events();
-                events.push(SemanticEvent::Completed {
-                    output_tokens: generation.ids.len() as u64,
-                    stop_reason: outcome.stop_reason,
-                    replay_segments: outcome.replay,
-                    tip_block_key: None,
+            if let Some((outcome, literal_stop, mut events)) = parsed {
+                row["output"] = json!({
+                    "reasoning": outcome.reasoning, "content": outcome.content,
+                    "tool_calls": outcome.tool_calls, "stop_reason": outcome.stop_reason,
+                    "replay_segments": outcome.replay, "parse_errors": outcome.errors,
                 });
-                self.send_events(&id, &mut core, events)?;
+                if literal_stop {
+                    row["text"] = row["output"]["content"].clone();
+                }
+                if core.stream {
+                    events.push(SemanticEvent::Completed {
+                        output_tokens: generation.ids.len() as u64,
+                        stop_reason: outcome.stop_reason,
+                        replay_segments: outcome.replay,
+                        tip_block_key: None,
+                    });
+                    self.send_events(&id, &mut core, events)?;
+                }
             }
         }
         if let Some(constraint) = &core.constraint {
@@ -1663,22 +1776,24 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
                     return Ok(false);
                 }
             }
-            if let Some(parser) = &mut lane.core.parser {
+            let events = if let Some(parser) = &mut lane.core.parser {
                 // Non-streamed lanes only keep the final outcome.
                 if let Some(reason) = literal_stop_reason(lane.generation.ignore_eos, parser.hit_literal_stop()) {
                     stop = Some(reason);
                 }
-                let events = parser.take_events();
-                if lane.core.stream {
-                    lane.core.outbox.extend(events);
-                }
+                parser.take_events()
+            } else {
+                std::mem::take(&mut lane.core.think_events)
+            };
+            lane.guard.visible_stream.observe_events(&events);
+            if lane.core.stream {
+                lane.core.outbox.extend(events);
             }
         } else if stop.is_some() {
             lane.core.stop_token = Some(token);
         }
         let observable = lane.core.sealed || !lane.core.outbox.is_empty();
         if pushed {
-            lane.guard.visibility.accept(token);
             let window = lane.token_window.get_or_insert((ready_at, ready_at));
             window.1 = ready_at;
             self.token_event(|| json!({
@@ -1690,7 +1805,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             // Once visible tokens have been emitted, streaming contract forbids rewinding, so
             // release any held prefill frontier immediately instead of pinning recurrent handles.
             // A streamed lane seals before its first semantic event (reasoning included) leaves.
-            if lane.guard.visibility.visible() || observable {
+            if lane.guard.visible_stream.visible() || observable {
                 if let Some(frontier) = lane.guard.frontier.take() {
                     let _ = lane.session.commit(frontier.savepoint);
                 }
@@ -1705,7 +1820,6 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
                         ids: lane.generation.ids.len(),
                         margins: lane.generation.margins.len(),
                         first_eos: lane.generation.first_eos,
-                        visibility: lane.guard.visibility,
                     });
                 }
             }
@@ -1719,10 +1833,14 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             }
             let lane = slots[slot].as_mut().expect("active slot");
             if stop == Some("eos")
-                && let Some(contract) = &lane.guard.contract
+                && let Some(contract) = lane.guard.contract.clone()
             {
-                let text = self.chat.tokenizer.decode(&lane.generation.ids, false)?;
-                if !sentinel::contract_holds(contract, &text)
+                lane.core.flush_for_contract(
+                    lane.core.stop_token,
+                    StopReason::EndTurn,
+                    &mut lane.guard.visible_stream,
+                );
+                if !sentinel::contract_holds(&contract, lane.guard.visible_stream.text())
                     && self.trigger(slots, slot, Trigger::Contract, ready_at)?
                 {
                     return Ok(false);
@@ -1777,7 +1895,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         let facts = LaneFacts {
             lossy: lane.has_lossy_state(),
             rerun: lane.guard.rewound_for.is_some(),
-            visible: lane.guard.visibility.visible(),
+            visible: lane.guard.visible_stream.visible(),
             rerun_cost: lane.decode_seconds,
         };
         match self.sentinel.decide(trigger, facts, ready_at.as_secs_f64()) {
@@ -1833,7 +1951,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         lane.generation.ids.truncate(frontier.ids);
         lane.generation.margins.truncate(frontier.margins);
         lane.generation.first_eos = frontier.first_eos;
-        lane.guard.visibility = frontier.visibility;
+        lane.guard.visible_stream = VisibleStream::new(lane.guard.contract.is_some());
         lane.guard.rewound_for = Some(trigger);
         lane.guard.decoded_lossy = false;
         lane.guard.repetition_seen = false;
@@ -3692,7 +3810,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                 let admission = admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
                             options.context_length, snapshot_scope.as_ref().map(|(scope, weights)| (scope, *weights)),
-                            options.mtp_file.is_some(), observe_margins);
+                            options.mtp_file.is_some(), observe_margins, run.sentinel.mode);
                 reclaim_telemetry::set_stage(Stage::Decode);
                 match admission {
                     Ok(lane) => {
@@ -4322,6 +4440,7 @@ mod tests {
                     None,
                     false,
                     false,
+                    SentinelMode::Off,
                 )
                 .unwrap();
                 assert!(!lane.session.is_decode_ready());
@@ -4440,11 +4559,15 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_QWEN_DFLASH_QMM;
         lane.session.set_plan(lane.plan).unwrap();
-        lane.guard.visibility = Visibility::new(None, None, true);
+        if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+            cfg.starts_in_reasoning = true;
+        }
+        lane.core.think_starts_in_reasoning = true;
+        lane.core.restart(&chat, &[]).unwrap();
         let mut slots = [Some(lane)];
         assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
         let guard = &slots[0].as_ref().unwrap().guard;
@@ -4492,12 +4615,16 @@ mod tests {
                 "id": "sample", "prompt_ids": [1, 3, 7], "sampling": {"temperature": 0.7},
             })).unwrap();
             let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
+                                 (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
             assert!(lane.core.special);
             assert!(lane.session.prefill_step_greedy().unwrap().is_some());
             lane.plan = Plan::C_VERIFY_NAX_QMV;
             lane.session.set_plan(lane.plan).unwrap();
-            lane.guard.visibility = Visibility::new(None, None, true);
+            if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+                cfg.starts_in_reasoning = true;
+            }
+            lane.core.think_starts_in_reasoning = true;
+            lane.core.restart(&chat, &[]).unwrap();
             let mut slots = [Some(lane)];
             assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
             let lane = slots[0].as_ref().unwrap();
@@ -4548,11 +4675,15 @@ mod tests {
         };
         let request = serde_json::from_value(json!({"id": "rewind", "prompt_ids": [1, 3, 7]})).unwrap();
         let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
-                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false).unwrap();
+                             (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
         assert!(lane.session.prefill_step_greedy().unwrap().is_some());
         lane.plan = Plan::C_VERIFY_NAX_QMV;
         lane.session.set_plan(lane.plan).unwrap();
-        lane.guard.visibility = Visibility::new(None, None, true);
+        if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+            cfg.starts_in_reasoning = true;
+        }
+        lane.core.think_starts_in_reasoning = true;
+        lane.core.restart(&chat, &[]).unwrap();
         let mut slots = [Some(lane)];
         assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
         let step = MtpStep { tokens: [3; MTP_VERIFY_ROWS], count: 1, draft: 9 };
@@ -4570,8 +4701,10 @@ mod tests {
 
         let active = slots[0].as_mut().unwrap();
         if case.visible {
-            active.guard.visibility = Visibility::default();
-            active.guard.visibility.accept(3);
+            active.guard.visible_stream.observe_event(&SemanticEvent::OutputTextDelta {
+                item_index: 0,
+                text: "x".into(),
+            });
         }
         if !case.keep_frontier {
             let frontier = active.guard.frontier.take().unwrap();
@@ -4615,6 +4748,190 @@ mod tests {
     }
 
     #[test]
+    fn sentinel_contract_rewind_and_think_parser_lifecycle() {
+        let fixture = bailing_fixture::session_fixture("batch-sentinel-contract", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        let eos = chat.eos_token_ids[0];
+
+        // 1. Non-Bailing (Qwen38) dialect non-streaming EOS contract holds and `finish`
+        // reuses the cached `ParseOutcome` without calling `parser.finish` twice.
+        let controls = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>"];
+        let lookup = |token: &str| controls.iter().position(|&c| c == token).map(|i| 256 + i as u32);
+        let qwen_ids = ControlIds::resolve(DialectKind::Qwen38, lookup, &[lookup("<|im_end|>").unwrap()]).unwrap();
+        let qwen_dialect = Dialect::new(DialectKind::Qwen38, qwen_ids).unwrap();
+        let mut qwen_parser = StreamParser::new(ParserConfig {
+            dialect: qwen_dialect,
+            tools: Vec::new(),
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: false,
+            call_id_prefix: "q".into(),
+        });
+        qwen_parser.push(50, br#"{"ok":true}"#);
+        let mut qwen_visible = VisibleStream::new(true);
+        qwen_visible.observe_events(&qwen_parser.take_events());
+        let mut qwen_core = LaneCore {
+            spec: SamplingSpec::default(),
+            special: false,
+            grammar: None,
+            constraint: None,
+            parser_cfg: None,
+            parser: Some(qwen_parser),
+            track_think: false,
+            think_starts_in_reasoning: false,
+            think_parser: None,
+            think_events: Vec::new(),
+            emit_output: true,
+            finished: None,
+            ended_in_reasoning: None,
+            detok: Detok::default(),
+            stream: false,
+            emitter: EventEmitter::new(EventCreditBudget::default()),
+            sealed: false,
+            outbox: Vec::new(),
+            stop_token: Some(eos),
+        };
+        qwen_core.flush_for_contract(Some(eos), StopReason::EndTurn, &mut qwen_visible);
+        assert!(qwen_core.parser.is_none(), "parser is consumed once by flush_for_contract");
+        assert!(qwen_core.finished.is_some(), "ParseOutcome is cached for Run::finish");
+        assert!(!qwen_core.in_reasoning());
+        let json_contract: ContractSpec = serde_json::from_value(json!("json")).unwrap();
+        assert!(sentinel::contract_holds(&json_contract, qwen_visible.text()));
+
+        // 2. Contract failure on EOS with an open frontier rewinds cleanly: rebuilds parser,
+        // clears `finished` and `stop_token`, and completes cleanly on the exact rerun.
+        let mut output = Vec::new();
+        let mut run = Run {
+            observer: &mut (),
+            chat: &chat,
+            core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+            output: &mut output, comparison: None, token_sink: None,
+            observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+            retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+        };
+        let request = serde_json::from_value(json!({
+            "id": "contract-rewind",
+            "prompt_ids": [1, 3, 7],
+            "contract": "json"
+        }))
+        .unwrap();
+        let mut lane = admit(
+            &model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+            (PrecisionMode::Exact, PrecisionMode::Exact), 1, (None, None), None, None, false, false, SentinelMode::Active,
+        )
+        .unwrap();
+        assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+        lane.plan = Plan::C_QWEN_DFLASH_QMM;
+        lane.session.set_plan(lane.plan).unwrap();
+        if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+            cfg.starts_in_reasoning = true;
+        }
+        lane.core.restart(&chat, &[]).unwrap();
+        let mut slots = [Some(lane)];
+        // First token stays inside reasoning, keeping the frontier open.
+        assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+        let lane = slots[0].as_mut().unwrap();
+        assert!(lane.guard.frontier.is_some());
+        lane.guard.decoded_lossy = true;
+        // EOS inside unclosed reasoning violates the JSON contract and triggers a rewind.
+        assert!(!run.accept(&mut slots, 0, eos, None, Duration::ZERO).unwrap());
+        let lane = slots[0].as_ref().unwrap();
+        assert_eq!(lane.guard.rewound_for, Some(Trigger::Contract));
+        assert_eq!(lane.plan, Plan::EXACT);
+        assert!(lane.core.parser.is_some(), "rewind must rebuild parser");
+        assert!(lane.core.finished.is_none(), "rewind must clear cached ParseOutcome");
+        assert_eq!(lane.core.stop_token, None, "rewind must clear stale EOS stop_token");
+        // On exact rerun, EOS now finishes the lane normally without rewinding again.
+        assert!(!run.accept(&mut slots, 0, eos, None, Duration::ZERO).unwrap());
+        assert!(slots[0].is_none());
+        let line = std::str::from_utf8(&output).unwrap();
+        assert!(line.contains(r#""id":"contract-rewind""#), "{line}");
+        assert!(line.contains(r#""output":"#), "{line}");
+
+        // 3. Dialect-less ThinkParser preserves `in_reasoning()` across `flush_for_contract`.
+        for (chunks, expected_in_reasoning) in [
+            (&["<think>", "still thinking"][..], true),
+            (&["<think>", "done", "</think>", "{\"ok\":1}"][..], false),
+        ] {
+            let mut tp = ThinkParser::new(false);
+            let mut visible = VisibleStream::new(true);
+            for chunk in chunks {
+                visible.observe_events(&tp.push(chunk.as_bytes()));
+            }
+            let mut core = LaneCore {
+                spec: SamplingSpec::default(),
+                special: false,
+                grammar: None,
+                constraint: None,
+                parser_cfg: None,
+                parser: None,
+                track_think: true,
+                think_starts_in_reasoning: false,
+                think_parser: Some(tp),
+                think_events: Vec::new(),
+                emit_output: false,
+                finished: None,
+                ended_in_reasoning: None,
+                detok: Detok::default(),
+                stream: false,
+                emitter: EventEmitter::new(EventCreditBudget::default()),
+                sealed: false,
+                outbox: Vec::new(),
+                stop_token: Some(eos),
+            };
+            core.flush_for_contract(Some(eos), StopReason::EndTurn, &mut visible);
+            assert!(core.think_parser.is_none());
+            assert_eq!(core.in_reasoning(), expected_in_reasoning, "chunks={chunks:?}");
+        }
+
+        // 4. Non-streaming sentinel parser gating: default `shadow` without a contract
+        // skips per-token parsing; `active` and `shadow`+contract enable it.
+        for (mode, has_contract, expected) in [
+            (SentinelMode::Off, false, false),
+            (SentinelMode::Off, true, false),
+            (SentinelMode::Shadow, false, false),
+            (SentinelMode::Shadow, true, true),
+            (SentinelMode::Active, false, true),
+            (SentinelMode::Active, true, true),
+        ] {
+            assert_eq!(needs_sentinel_stream(mode, has_contract), expected, "{mode:?} contract={has_contract}");
+        }
+
+        // 5. Shadow mode without a contract skips per-token parsing on the decode hot path
+        // yet still reports `unclosed_think_requests` accurately via `finish_in_reasoning`.
+        let shadow_core = LaneCore {
+            spec: SamplingSpec::default(),
+            special: false,
+            grammar: None,
+            constraint: None,
+            parser_cfg: None,
+            parser: None,
+            track_think: false,
+            think_starts_in_reasoning: true,
+            think_parser: None,
+            think_events: Vec::new(),
+            emit_output: false,
+            finished: None,
+            ended_in_reasoning: None,
+            detok: Detok::default(),
+            stream: false,
+            emitter: EventEmitter::new(EventCreditBudget::default()),
+            sealed: false,
+            outbox: Vec::new(),
+            stop_token: None,
+        };
+        let shadow_text_core = TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true);
+        let mut shadow_sentinel = Sentinel::new(SentinelMode::Shadow);
+        assert!(shadow_core.finish_in_reasoning(&chat, &shadow_text_core, &[3, 7]));
+        shadow_sentinel.observe_finish(shadow_core.finish_in_reasoning(&chat, &shadow_text_core, &[3, 7]));
+        assert_eq!(shadow_sentinel.summary(0.0, None)["telemetry"]["unclosed_think_requests"], 1);
+    }
+
+    #[test]
     fn nax_mtp_nonfinite_in_the_exact_replay_ends_the_lane() {
         check_nax_mtp_nonfinite(MtpNonfiniteRun { visible: false, keep_frontier: true, exact_replay: true });
     }
@@ -4644,6 +4961,13 @@ mod tests {
             constraint: None,
             parser_cfg: None,
             parser: None,
+            track_think: false,
+            think_starts_in_reasoning: false,
+            think_parser: None,
+            think_events: Vec::new(),
+            emit_output: false,
+            finished: None,
+            ended_in_reasoning: None,
             detok: Detok::default(),
             stream: false,
             emitter: EventEmitter::new(EventCreditBudget::default()),
