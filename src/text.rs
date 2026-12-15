@@ -597,18 +597,24 @@ pub struct MtpStats {
     pub norm_repairs: u64,
 }
 
+// Mirrors MAX_SINGLE_VERIFY_ROWS in native/deepseek41_state.hpp.
+const DEEPSEEK_COPY_ROWS: usize = 16;
+
 /// Output of one lossless speculative verification step (copy or DSpark).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CopyStep {
-    pub tokens: [u32; 8],
+pub struct CopyStep<const N: usize = 8> {
+    pub tokens: [u32; N],
     pub count: usize,
 }
 
-impl CopyStep {
+impl<const N: usize> CopyStep<N> {
     pub fn committed(&self) -> &[u32] {
         &self.tokens[..self.count]
     }
 }
+
+/// Output buffer for the full DeepSeek single-lane verify width.
+pub type DeepSeekCopyStep = CopyStep<DEEPSEEK_COPY_ROWS>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DeepSeekCopyStats {
@@ -6445,7 +6451,7 @@ impl TextSession<'_> {
     pub fn copy_ready(&self) -> bool {
         self.ready && self.context_left() >= 2 && unsafe {
             match self.model.kind {
-                ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr()),
+                ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr(), false),
                 ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_ready(self.native.as_ptr()),
                 ModelKind::Ernie55 => ernie55_runtime::vf_ernie55_dspark_ready(self.native.as_ptr()),
                 _ => false,
@@ -6460,14 +6466,42 @@ impl TextSession<'_> {
     /// Run one lossless single-lane DeepSeek greedy step with unanchored n-gram copy drafting.
     /// `max_emit` bounds the number of tokens committed in this call. On an n-gram miss this
     /// falls straight through to a plain single-row decode with zero rollback overhead.
-    pub fn deepseek_copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+    pub fn deepseek_copy_step(&mut self, token: u32, max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
         if self.model.kind != ModelKind::DeepSeek41 {
             return Err(TextError::other("this model does not support DeepSeek copy drafting".into()));
         }
-        self.copy_step(token, max_emit)
+        self.copy_step_wide(token, max_emit)
+    }
+
+    /// Verify deterministic copy drafts with the ordinary target draws at their absolute
+    /// positions. Returns `None` if sampled copy drafting is unavailable.
+    pub fn copy_step_sampled(
+        &mut self, token: u32, max_emit: usize, spec: &SamplingSpec,
+    ) -> Result<Option<DeepSeekCopyStep>, TextError> {
+        if self.model.kind != ModelKind::DeepSeek41
+            || !spec.supports_dflash2()
+            || spec.temperature <= 0.0
+            || !self.ready
+            || max_emit.min(self.context_left()) < 2
+            || !unsafe { vf_dsv41_copy_ready(self.native.as_ptr(), true) }
+        {
+            return Ok(None);
+        }
+        self.with_sampling(spec, self.consumed as u64 + 1, None, |session| {
+            session.copy_step_wide(token, max_emit).map(Some)
+        })
     }
 
     pub fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+        self.copy_step_into(token, max_emit)
+    }
+
+    /// Run a single-lane copy or DSpark step with room for DeepSeek's widest verify step.
+    pub fn copy_step_wide(&mut self, token: u32, max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
+        self.copy_step_into(token, max_emit)
+    }
+
+    fn copy_step_into<const N: usize>(&mut self, token: u32, max_emit: usize) -> Result<CopyStep<N>, TextError> {
         let step = match self.model.kind {
             ModelKind::DeepSeek41 => vf_dsv41_copy_step,
             ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_step,
@@ -6481,11 +6515,11 @@ impl TextSession<'_> {
             return Err(TextError::other("copy step requires max_emit >= 1".into()));
         }
         self.check_ids(&[token], self.consumed)?;
-        let native_cap = if matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55) { 8 } else { 6 };
+        let native_cap = if self.model.kind == ModelKind::DeepSeek41 { DEEPSEEK_COPY_ROWS } else { 8 };
         let plan = if self.model.kind == ModelKind::Inkling2 { self.plan.for_decode() } else { self.plan };
-        let cap = max_emit.min(self.context_left()).min(native_cap);
+        let cap = max_emit.min(self.context_left()).min(native_cap).min(N);
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
-        let mut tokens = [0u32; 8];
+        let mut tokens = [0u32; N];
         let mut count = 0usize;
         self.ready = false;
         native_call(|err, capacity| unsafe {
@@ -8632,7 +8666,7 @@ unsafe extern "C" {
     fn vf_text_session_state_probe(
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
-    fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
+    fn vf_dsv41_copy_ready(session: *const c_void, sampled: bool) -> bool;
     fn vf_dsv41_nax_sparse_prefill_calls() -> u64;
     fn vf_dsv41_indexer_shard_stats(out: *mut u64);
     fn vf_dsv41_finish_generation_profile(session: *mut c_void);

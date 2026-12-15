@@ -29,6 +29,7 @@ using Array = mx::array;
 
 inline constexpr int kDefaultGlobalPageRows = 4096;
 inline constexpr int kDefaultRingSlack = 8;
+inline constexpr int MAX_SINGLE_VERIFY_ROWS = 16;
 inline constexpr int kEngramHistoryLen = 3;
 
 struct Config {
@@ -85,7 +86,7 @@ struct Config {
 
     // Paged storage geometry and cone midpoint rows.
     int global_page_rows = kDefaultGlobalPageRows;
-    int swa_ring_size = 136;  // window_size + 8 slack for zero-copy verify
+    int swa_ring_size = window_size + MAX_SINGLE_VERIFY_ROWS;  // Zero-copy verify slack.
     int cone_rows = default_cone_rows();
     int prefill_chunk_rows = 1024;
 
@@ -144,7 +145,6 @@ struct Config {
         c.index_sources = {2, 8, 14, 20, 24, 28, 32, 36};
         c.engram_layers = {1, 14};
         c.candidate_source_layer = 20;
-        c.swa_ring_size = c.window_size + kDefaultRingSlack;
         c.cone_rows = c.default_cone_rows();
         return c;
     }
@@ -197,7 +197,7 @@ struct Config {
         c.engram_head_dim = 32;
         c.engram_pad_id = 2;
         c.global_page_rows = 32;
-        c.swa_ring_size = 16;
+        c.swa_ring_size = c.window_size + MAX_SINGLE_VERIFY_ROWS;
         c.cone_rows = c.default_cone_rows();
         return c;
     }
@@ -608,7 +608,7 @@ private:
     std::shared_ptr<GlobalKvSlab> slab_;
 };
 
-// Single-page COW GPU sliding-window ring buffer (RING = 136 default, 71.8 KiB).
+// Single-page COW GPU sliding-window ring buffer.
 // ring_array() returns the GPU buffer directly with zero concatenation.
 // Outer TurnMark captures the shared_ptr handle in O(1). Subsequent writes COW-copy
 // the single page only while an outer mark is active.
@@ -734,7 +734,7 @@ public:
     }
 
 private:
-    int ring_size_ = 136;
+    int ring_size_ = 128 + MAX_SINGLE_VERIFY_ROWS;
     int window_size_ = 128;
     int stride_ = 528;
     int length_ = 0;
@@ -986,7 +986,7 @@ struct ConeState {
     uint64_t skipped_upper_rows = 0;
 };
 
-// Outer transaction savepoint (supports rolling back past RING=136 via COW SWA GPU pages).
+// Outer transaction savepoint can roll back past the SWA ring via COW GPU pages.
 struct TurnMark {
     uint64_t id = 0;
     int cursor = 0;

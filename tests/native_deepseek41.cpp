@@ -11,6 +11,7 @@
 #include "deepseek41.hpp"
 #include "deepseek41_reference.hpp"
 #include "flash_mtp.hpp"
+#include "sampling_readout.hpp"
 #include "session_snapshot.hpp"
 #include "text_readout.hpp"
 #include "weights_fixture.hpp"
@@ -31,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -3165,6 +3167,17 @@ void test_woa8_model_lifecycle() {
 void test_copy_history_unanchored() {
     using vf::flash_mtp::CopyHistory;
 
+    CopyDraftWindow width;
+    for (const auto& [proposed, accepted, next] : std::array{
+             std::array{4, 4, 8}, std::array{4, 4, 8}, std::array{8, 8, 15},
+             std::array{15, 15, 15}, std::array{15, 14, 4}, std::array{4, 4, 8},
+             std::array{0, 0, 4}, std::array{3, 3, 4},
+         }) {
+        width.settle(proposed, accepted);
+        require_true(width.drafts() == next, "adaptive copy window chose the wrong width");
+    }
+    std::puts("[copy window] 4, 8 and 15 drafts with immediate rejection and miss backoff");
+
     const auto never_stop = [](uint32_t) { return false; };
 
     // 1. Unanchored n=4 and n=6 matching, newest-match priority, limit and stop truncation.
@@ -3274,6 +3287,30 @@ void test_copy_history_unanchored() {
     }
 
     std::puts("[CopyHistory] suffix confirmation, wrap, stop, reset and anchored parity PASS");
+}
+
+void test_sampled_copy_residual_distribution() {
+    const std::array logits{0.0f, std::log(2.0f), std::log(4.0f), std::log(8.0f)};
+    // Top-k drops weight 1. Top-p then keeps weights 4 and 8 (12/14 >= 0.8).
+    sampling::Params sample{271828, 0, 1.0f, sampling::top_p_one * 4 / 5, 3, 0};
+    constexpr uint32_t draft = 2;
+    constexpr int draws = 24000;
+    std::array<int, 4> counts{};
+    for (int i = 0; i < draws; ++i) {
+        sample.abs_pos = i;
+        const uint32_t target = sampling::reference_sample(logits, sample, {}).value();
+        ++counts[target];
+    }
+    const double expected_accepts = draws / 3.0;
+    const double expected_rejects = draws - expected_accepts;
+    const double accept_error = counts[draft] - expected_accepts;
+    const double reject_error = counts[3] - expected_rejects;
+    const double chi_square = accept_error * accept_error / expected_accepts
+                            + reject_error * reject_error / expected_rejects;
+    require_true(counts[0] == 0 && counts[1] == 0 && chi_square < 20.0,
+                 "copy acceptance or residual draws broke the filtered target distribution");
+    std::printf("[sampled copy law] %d accepts, %d residual draws, chi-square %.3f\n",
+                counts[draft], counts[3], chi_square);
 }
 
 void test_speculative_verify_zero_ulp() {
@@ -3417,12 +3454,12 @@ void test_speculative_verify_zero_ulp() {
         return {rows_out.size() == 1 ? rows_out[0] : mx::concatenate(rows_out, 0), std::move(preds)};
     };
 
-    // 1. Full FP32 logits 0-ULP parity for K=1..4 at both even and odd frontiers.
+    // 1. Full FP32 logits 0-ULP parity up to the row ceiling at even and odd frontiers.
     for (int prompt_len : {14, 15}) {
         std::vector<int32_t> prompt(static_cast<size_t>(prompt_len));
         for (int i = 0; i < prompt_len; ++i) prompt[static_cast<size_t>(i)] = (i * 13 + 5) % cfg.vocab_size;
 
-        for (int k_drafts : {1, 2, 3, 4}) {
+        for (int k_drafts : {1, 2, 3, 4, 8, MAX_SINGLE_VERIFY_ROWS - 1}) {
             Session s_ref(cfg);
             Session s_ver(cfg);
             std::vector<Session*> sv_ref{&s_ref};
@@ -3488,7 +3525,7 @@ void test_speculative_verify_zero_ulp() {
             {"acc0", {greedy_inputs[0], wrong(greedy_preds[0]), wrong(greedy_preds[1])}, 0, {}, 0, 1},
             {"acc1", {greedy_inputs[0], greedy_inputs[1], wrong(greedy_preds[1]), wrong(greedy_preds[2])}, 0, {}, 1, 2},
             {"accK", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 0, {}, 2, 3},
-            {"stop_trunc", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 0, {greedy_preds[0]}, 2, 1},
+            {"stop_trunc", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 0, {greedy_preds[0]}, 1, 1},
             {"budget_trunc", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 2, {}, 2, 2},
         };
 
@@ -3527,6 +3564,59 @@ void test_speculative_verify_zero_ulp() {
             assert_sessions_bit_equal(s_ver, s_ref, tag + "_post_next");
         }
     }
+
+    // At a wrapped ring frontier, couple deterministic copy to the serial target
+    // draws. Exercise full acceptance, a rejected suffix, and early termination.
+    for (const auto& [temperature, top_p, top_k, match, stop_after, max_emit] : std::array{
+             std::tuple{0.7f, sampling::top_p_one, 11u, 15, 0, 16},
+             std::tuple{1.4f, sampling::top_p_one * 3 / 4, 7u, 8, 0, 16},
+             std::tuple{0.8f, sampling::top_p_one / 2, 9u, 0, 0, 16},
+             std::tuple{0.9f, sampling::top_p_one, 1u, 15, 1, 16},
+             std::tuple{0.9f, sampling::top_p_one, 0u, 15, 0, 5},
+         }) {
+        Session serial(cfg), copy(cfg);
+        const std::vector<int32_t> prompt(2 * cfg.swa_ring_size + 1, 17);
+        const auto eng = make_engram(serial, prompt, nullptr);
+        std::vector<Array> unused;
+        for (auto* session : {&serial, &copy}) {
+            std::vector<Session*> lane{session};
+            forward_prefill_cohort(model, lane, {{prompt, {}, true, false, false}}, &eng,
+                                   vf::precision::exact, false, unused);
+        }
+        const sampling::Params sample{314159, static_cast<uint64_t>(serial.cursor) + 1,
+                                      temperature, top_p, top_k, 0};
+        auto pos = sample;
+        std::vector<int32_t> inputs{19};
+        std::vector<uint32_t> expected;
+        const int kept = std::min({match + 1, max_emit, stop_after ? stop_after : max_emit});
+        for (int i = 0; i < kept; ++i, ++pos.abs_pos) {
+            const auto [logits, _] = run_seq_1row(serial, {inputs.back()}, nullptr);
+            auto row = sampling::sample_readout(logits, {&pos, 1}, {});
+            mx::eval(row);
+            require_true(row.data<uint32_t>()[0] == 1, "non-finite oracle sample");
+            expected.push_back(row.data<uint32_t>()[1]);
+            if (i < match) inputs.push_back(static_cast<int32_t>(expected.back()));
+        }
+        if (match + 1 == kept && match < MAX_SINGLE_VERIFY_ROWS - 1) {
+            inputs.push_back(static_cast<int32_t>((expected.back() + 1) % cfg.vocab_size));
+        }
+        inputs.resize(MAX_SINGLE_VERIFY_ROWS, 63);
+        const std::span<const uint32_t> stops = stop_after
+            ? std::span<const uint32_t>{expected.data(), 1} : std::span<const uint32_t>{};
+        const auto copy_eng = make_engram(copy, inputs, nullptr);
+        const auto verified = forward_verify_step(model, copy, inputs, nullptr, &copy_eng,
+                                                   vf::precision::exact, max_emit, stops,
+                                                   nullptr, true, &sample);
+        require_true(verified.emitted == expected && verified.kept_inputs == kept,
+                     "coupled copy changed the serial target draw or kept the wrong prefix");
+        assert_sessions_bit_equal(copy, serial, "sampled copy frontier");
+        const int32_t next = static_cast<int32_t>(expected.back());
+        const auto [copy_logits, copy_preds] = run_seq_1row(copy, {next}, nullptr);
+        const auto [serial_logits, serial_preds] = run_seq_1row(serial, {next}, nullptr);
+        require_true(compare_exact_f32(serial_logits, copy_logits, "sampled copy next").equal,
+                     "sampled copy changed the next logits after rollback");
+    }
+    std::puts("[sampled copy] same seeded target draws, stop and budget handling, and exact rollback");
 
     // 3. Verify after snapshot restore and exception rollback to 0 rows.
     {
@@ -4400,6 +4490,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
             test_copy_history_unanchored();
             test_speculative_verify_zero_ulp();
+            test_sampled_copy_residual_distribution();
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -4417,6 +4508,7 @@ int main(int argc, char** argv) {
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
         test_speculative_verify_zero_ulp();
+        test_sampled_copy_residual_distribution();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

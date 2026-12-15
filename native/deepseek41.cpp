@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "deepseek41.hpp"
+#include "sampling_readout.hpp"
 #include "text_readout.hpp"
 
 #include <algorithm>
@@ -1186,12 +1187,14 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      int max_emit,
                                      std::span<const uint32_t> stop_tokens,
                                      Array* out_logits,
-                                     bool maintain_dspark) {
+                                     bool maintain_dspark,
+                                     const sampling::Params* sample) {
     vf::precision::check(plan);
-    const int rows = static_cast<int>(tokens.size());
-    if (rows < 1 || rows > 6) {
-        throw std::invalid_argument("verify step expects 1 to 6 tokens");
+    if (tokens.empty() || tokens.size() > MAX_SINGLE_VERIFY_ROWS ||
+        tokens.size() > static_cast<size_t>(session.config.swa_ring_size - session.config.window_size)) {
+        throw std::invalid_argument("invalid DeepSeek single-lane verify rows");
     }
+    const int rows = static_cast<int>(tokens.size());
     if (is_image != nullptr && !is_image->empty() && static_cast<int>(is_image->size()) != rows) {
         throw std::invalid_argument("verify step is_image length mismatch");
     }
@@ -1213,6 +1216,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         profile->totals.draft_tokens += rows - 1;
     }
 
+    std::vector<DsparkRingMark> dspark_marks;
     const uint64_t mark = session.save_step_mark();
     try {
         const Config& cfg = model.config;
@@ -1276,7 +1280,18 @@ VerifyStepResult forward_verify_step(const Model& model,
         session.cursor += rows;
 
         Array logits = final_readout(model, h, pre_mix, exact_lanes);
-        Array readout = vf::verify_readout(logits);
+        // Copy proposes a point mass at the draft token. Take the ordinary target
+        // draw at each position. Equality accepts with p(draft), and conditional
+        // on inequality the draw already has the normalized residual law.
+        const auto readout = [&] {
+            if (!sample) return vf::verify_readout(logits);
+            std::array<sampling::Params, MAX_SINGLE_VERIFY_ROWS> params;
+            for (int r = 0; r < rows; ++r) {
+                params[r] = *sample;
+                params[r].abs_pos += r;
+            }
+            return sampling::sample_readout(logits, {params.data(), tokens.size()}, {});
+        }();
         std::vector<Array> eval_roots{readout};
         if (out_logits != nullptr) {
             eval_roots.push_back(logits);
@@ -1301,35 +1316,27 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
 
         VerifyStepResult result;
-        result.argmax.resize(static_cast<size_t>(rows));
         const uint32_t* selected = readout.data<uint32_t>();
-        for (int r = 0; r < rows; ++r) {
-            result.argmax[static_cast<size_t>(r)] = selected[2 * r + 1];
+        const auto prediction = [&](int r) { return selected[2 * r + 1]; };
+        if (!sample) {
+            result.argmax.reserve(tokens.size());
+            for (int r = 0; r < rows; ++r) result.argmax.push_back(prediction(r));
         }
-        if (!selected[0]) {
-            throw std::runtime_error("non-finite text logits");
-        }
-
-        int accepted = 0;
-        const int drafts = rows - 1;
-        while (accepted < drafts &&
-               result.argmax[static_cast<size_t>(accepted)] ==
-                   static_cast<uint32_t>(tokens[static_cast<size_t>(accepted + 1)])) {
-            ++accepted;
-            if (!selected[2 * accepted]) {
-                throw std::runtime_error("non-finite text logits");
-            }
-        }
-        result.accepted_drafts = accepted;
-
         const auto is_stop = [&](uint32_t tok) {
             return std::find(stop_tokens.begin(), stop_tokens.end(), tok) != stop_tokens.end();
         };
-        const int emit_limit = max_emit > 0 ? std::min(1 + accepted, max_emit) : (1 + accepted);
+        const int emit_limit = max_emit > 0 ? std::min(rows, max_emit) : rows;
         result.emitted.reserve(static_cast<size_t>(emit_limit));
-        for (int j = 0; j < emit_limit; ++j) {
-            const uint32_t tok = result.argmax[static_cast<size_t>(j)];
+        for (int r = 0; r < emit_limit; ++r) {
+            if (!selected[2 * r]) {
+                throw std::runtime_error("non-finite text logits");
+            }
+            const uint32_t tok = prediction(r);
             result.emitted.push_back(tok);
+            if (r + 1 == rows || tok != static_cast<uint32_t>(tokens[r + 1])) {
+                break;
+            }
+            ++result.accepted_drafts;
             if (is_stop(tok)) {
                 break;
             }
@@ -1338,9 +1345,10 @@ VerifyStepResult forward_verify_step(const Model& model,
 
         const uint8_t* img_ptr = (is_image != nullptr && !is_image->empty()) ? is_image->data() : nullptr;
         session.rollback_step(mark, result.kept_inputs, tokens.data(), img_ptr);
-        session.commit_step(mark);
 
-        if (track_dspark && result.kept_inputs > 0) {
+        if (track_dspark) {
+            dspark_marks.reserve(session.dspark_rings.size());
+            for (const auto& ring : session.dspark_rings) dspark_marks.push_back(ring.capture_cow());
             std::vector<Array> kept_taps;
             kept_taps.reserve(verify_taps.size());
             for (const auto& t : verify_taps) {
@@ -1356,9 +1364,10 @@ VerifyStepResult forward_verify_step(const Model& model,
             for (const auto& ring : session.dspark_rings) {
                 dspark_roots.push_back(ring.ring_array());
             }
-            profile_eval(ProfilePhase::sync_eval, dspark_roots);
-            vf::async_eval(std::move(dspark_roots));
+            ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
+            mx::eval(std::move(dspark_roots));
         }
+        session.commit_step(mark);
 
         if (out_logits != nullptr) {
             *out_logits = std::move(logits);
@@ -1369,6 +1378,9 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         return result;
     } catch (...) {
+        for (size_t i = 0; i < dspark_marks.size(); ++i) {
+            session.dspark_rings[i].restore_cow(dspark_marks[i]);
+        }
         if (session.active_step.has_value() && session.active_step->id == mark) {
             session.rollback_step(mark, 0);
             session.commit_step(mark);

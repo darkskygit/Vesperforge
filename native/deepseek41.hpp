@@ -8,6 +8,7 @@
 #include "deepseek41_snapshot.hpp"
 #include "precision.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,8 @@
 #include <span>
 #include <string>
 #include <vector>
+
+namespace vf::sampling { struct Params; }
 
 namespace vf::dsv41 {
 
@@ -141,16 +144,16 @@ void forward_decode_batch(const Model& model,
 
 // Result of a single-session speculative verification step over [tok0, d1, ..., dK].
 struct VerifyStepResult {
-    int accepted_drafts = 0;        // Consecutive draft tokens matched before first mismatch.
+    int accepted_drafts = 0;        // Consecutive emitted tokens that matched the drafts.
     int kept_inputs = 0;            // Input rows retained in session state after rollback.
-    std::vector<uint32_t> argmax;   // Device argmax prediction for each verified row.
+    std::vector<uint32_t> argmax;   // Device argmax for each row in greedy verification.
     std::vector<uint32_t> emitted;  // Committed output tokens after stop and budget truncation.
 };
 
-// Verify one committed token plus K draft tokens (1 <= tokens.size() <= 6) for one session
-// at 0-ULP parity against sequential single-row decode. Flushes any active cone tail before
+// Verify one committed token plus K draft tokens (at most MAX_SINGLE_VERIFY_ROWS total)
+// for one session at 0-ULP parity against sequential single-row decode. Flushes any active cone tail before
 // saving the step mark, runs causal multi-row forward with exact_lanes enabled, reads back
-// device argmax once, and rolls back rejected suffix rows through save_step_mark, rollback_step
+// the greedy or sampled tokens once, and rolls back rejected suffix rows through save_step_mark, rollback_step
 // and commit_step. Rolls back to zero kept rows if an exception occurs.
 VerifyStepResult forward_verify_step(const Model& model,
                                      Session& session,
@@ -161,9 +164,27 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      int max_emit = 0,
                                      std::span<const uint32_t> stop_tokens = {},
                                      Array* out_logits = nullptr,
-                                     bool maintain_dspark = true);
+                                     bool maintain_dspark = true,
+                                     const sampling::Params* sample = nullptr);
+
+class CopyDraftWindow {
+public:
+    int drafts() const { return drafts_; }
+
+    void settle(int proposed, int accepted) {
+        if (proposed == 0 || accepted < proposed) {
+            drafts_ = 4;
+        } else if (proposed == drafts_) {
+            drafts_ = std::min(drafts_ * 2, MAX_SINGLE_VERIFY_ROWS - 1);
+        }
+    }
+
+private:
+    int drafts_ = 4;
+};
 
 inline constexpr int MAX_COHORT_VERIFY_ROWS = 16;
+static_assert(MAX_SINGLE_VERIFY_ROWS <= moe_fused::kMaxRows);
 static_assert(MAX_COHORT_VERIFY_ROWS <= moe_fused::kMaxRows);
 inline constexpr int MAX_COPY_BATCH_EMIT = 8;
 inline constexpr size_t MAX_COHORT_VERIFY_LANES = 4;

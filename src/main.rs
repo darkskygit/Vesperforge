@@ -26,7 +26,7 @@ use vesperforge::sentinel::SentinelMode;
 use vesperforge::sampling::{SampleParams, reference_sample};
 use vesperforge::session_cache::{CacheScope, SessionCache};
 use vesperforge::stream_parser::{ParserConfig, StreamParser, ThinkParser};
-use vesperforge::text::{CopyStep, DFlash2Step, MtpStep, SavepointId, TextError, TextOutput, TextSession};
+use vesperforge::text::{DFlash2Step, DeepSeekCopyStep, MtpStep, SavepointId, TextError, TextOutput, TextSession};
 use vesperforge::vision::{self, Vision};
 
 const DEFAULT_MODEL: &str = "Qwen3.8-Flash-Next-oQ4e-mtp";
@@ -191,7 +191,12 @@ trait PromptSession {
     fn mtp_draft(&mut self, token: u32) -> Result<u32, TextError>;
     fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError>;
     fn copy_ready(&self) -> bool;
-    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError>;
+    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<DeepSeekCopyStep, TextError>;
+    fn copy_step_sampled(
+        &mut self, _token: u32, _max_emit: usize, _spec: &SamplingSpec,
+    ) -> Result<Option<DeepSeekCopyStep>, TextError> {
+        Ok(None)
+    }
     fn dflash2_active(&self) -> bool;
     fn dflash2_verify_steps(&self) -> u64;
     fn dflash2_qmv_calls(&self) -> u64;
@@ -272,8 +277,14 @@ impl PromptSession for TextSession<'_> {
         TextSession::copy_ready(self)
     }
 
-    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
-        TextSession::copy_step(self, token, max_emit)
+    fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
+        TextSession::copy_step_wide(self, token, max_emit)
+    }
+
+    fn copy_step_sampled(
+        &mut self, token: u32, max_emit: usize, spec: &SamplingSpec,
+    ) -> Result<Option<DeepSeekCopyStep>, TextError> {
+        TextSession::copy_step_sampled(self, token, max_emit, spec)
     }
 
     fn dflash2_active(&self) -> bool {
@@ -390,6 +401,10 @@ impl Decoder {
             return Ok(step.tokens[0]);
         }
         if self.sampling.temperature > 0.0 {
+            if let Some(step) = session.copy_step_sampled(last, remaining, &self.sampling)? {
+                self.queue.extend(&step.committed()[1..]);
+                return Ok(step.tokens[0]);
+            }
             return session.decode_sampled(last, &self.sampling, None, None);
         }
         match self.mode {
@@ -3205,7 +3220,7 @@ mod prompt_decoder_tests {
             false
         }
 
-        fn copy_step(&mut self, _token: u32, _max_emit: usize) -> Result<CopyStep, TextError> {
+        fn copy_step(&mut self, _token: u32, _max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
             unreachable!("copy step not exercised")
         }
 

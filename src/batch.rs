@@ -2501,7 +2501,7 @@ fn decode_copy<'model>(
     let token = *lane.generation.ids.last().expect("decode input token");
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let start = Instant::now();
-    let result = lane.session.copy_step(token, remaining);
+    let result = lane.session.copy_step_wide(token, remaining);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {
@@ -2577,6 +2577,22 @@ fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: 
     let lossy_step = !lane.session.decode_plan_for_width(1).for_sampled_decode().for_decode().is_exact();
     let mask = lane.core.mask();
     let start = Instant::now();
+    if !run.observe_margins && mask.is_none() {
+        let remaining = lane.generation.limit - lane.generation.ids.len();
+        if let Some(result) = lane.session.copy_step_sampled(token, remaining, &lane.core.spec).transpose() {
+            let finished = Instant::now();
+            let elapsed = (finished - start).as_secs_f64();
+            return match result {
+                Ok(step) => {
+                    lane.record_decode(1, elapsed);
+                    let warmup = lane.warmup;
+                    run.stats.record_decode(1, elapsed, !warmup);
+                    run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None)
+                }
+                Err(err) => run.fail_sampled_decode(slots, slot, err, lossy_step, finished - run.started),
+            };
+        }
+    }
     let result = lane.session.decode_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()), None);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();

@@ -123,6 +123,22 @@ verifies every proposed token with the exact decode path.
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
 cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).
+The wide single-lane interface and CLI start with a four-token copy draft
+limit. Accepting the full limit advances it to eight and then fifteen drafts.
+A rejection or a miss resets it to four. Verification includes the current
+input and fits within sixteen rows, the context, the output budget and SWA
+ring slack. The `TextEngine` service path uses up to eight rows, including at
+most seven drafts. `VESPERFORGE_DSV41_COPY_DRAFT_K` selects a fixed single-lane
+draft limit from zero (copy disabled) to four.
+
+Unconstrained single-lane CLI sampling uses the ordinary target sampler on each
+verified row with the same seed and absolute position as single-token decode.
+A copy draft is deterministic, so its acceptance probability is its target
+probability. If the target draws another token, that draw has the conditional
+residual distribution and the verifier discards the remaining draft inputs.
+This preserves the seeded token sequence with temperature, top-k and top-p.
+Neural DSpark drafting remains greedy.
+
 Greedy decode with two to four lanes verifies copied continuations in up to
 six rows total by default, or up to sixteen rows total (`MAX_COHORT_VERIFY_ROWS = 16`)
 when batched neural DSpark is enabled (`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`,

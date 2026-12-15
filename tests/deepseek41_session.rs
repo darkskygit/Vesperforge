@@ -10,6 +10,7 @@ use vesperforge::{
     deepseek41_loader::DeepSeek41Manifest,
     load_policy,
     precision::{ModelKind, PrecisionMode},
+    protocol::{OutputContract, SamplingSpec},
     session_cache,
     text::{SnapshotRecord, TextModel, TextSession},
 };
@@ -517,6 +518,35 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
     let after_bits: Vec<u32> = after.logits.iter().map(|v| v.to_bits()).collect();
     assert_eq!(after_bits, expected_logits);
 
+    let sampling = SamplingSpec { temperature: 0.9, top_p: 0.8, top_k: Some(12), seed: 31, ..SamplingSpec::default() };
+    let mut sampled_plain = model.session(2048).unwrap();
+    let mut sampled_copy = model.session(2048).unwrap();
+    let mut tok = sampled_plain.prefill(&prompt).unwrap().token_id;
+    assert_eq!(sampled_copy.prefill(&prompt).unwrap().token_id, tok);
+    let consumed = sampled_copy.consumed();
+    for ineligible in [
+        SamplingSpec { contract: OutputContract::JsonObject, ..sampling.clone() },
+        SamplingSpec { temperature: f32::NAN, ..sampling.clone() },
+        SamplingSpec { temperature: f32::INFINITY, ..sampling.clone() },
+    ] {
+        assert!(sampled_copy.copy_step_sampled(tok, 4, &ineligible).unwrap().is_none());
+        assert_eq!(sampled_copy.consumed(), consumed);
+    }
+    let mut left = 20;
+    while left > 1 {
+        let step = sampled_copy.copy_step_sampled(tok, left, &sampling).unwrap().unwrap();
+        assert!(step.count >= 1 && step.count <= left);
+        for &verified in step.committed() {
+            tok = sampled_plain.decode_sampled(tok, &sampling, None, None).unwrap();
+            assert_eq!(verified, tok);
+        }
+        left -= step.count;
+    }
+    assert!(sampled_copy.deepseek_copy_stats().draft_steps > 0);
+    let plain_logits = sampled_plain.decode(tok).unwrap().logits;
+    let copy_logits = sampled_copy.decode(tok).unwrap().logits;
+    assert!(plain_logits.iter().map(|v| v.to_bits()).eq(copy_logits.iter().map(|v| v.to_bits())));
+
     // 2. Stop-token truncation stops cleanly on an early stop ID without over-emitting.
     let stop_idx = (2..expected_tokens.len())
         .find(|&i| !expected_tokens[..i].contains(&expected_tokens[i]))
@@ -574,15 +604,15 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
 
     // 4. Batch CLI with COPY_DRAFT_K=0 vs =2 vs =3 vs =4 produces byte-identical output and stats.
     let req_file = root.join("copy_reqs.jsonl");
-    let line = json!({
+    let mut request = json!({
         "id": "copy-0",
         "prompt_ids": prompt,
         "max_tokens": 16,
         "ignore_eos": true,
-    })
-    .to_string();
-    fs::write(&req_file, format!("{line}\n")).unwrap();
-    let run_cli = |copy_k: &str| -> (Value, Value) {
+        "return_token_ids": true,
+    });
+    let run_cli = |request: &Value, copy_k: &str| -> (Value, Value) {
+        fs::write(&req_file, format!("{request}\n")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
             .arg("--model")
             .arg(root)
@@ -612,13 +642,16 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
         }
         (req.unwrap(), summary.unwrap())
     };
-    let (off_req, off_sum) = run_cli("0");
-    let (k2_req, k2_sum) = run_cli("2");
-    let (k3_req, k3_sum) = run_cli("3");
-    let (k4_req, k4_sum) = run_cli("4");
+    let (off_req, off_sum) = run_cli(&request, "0");
+    let (k2_req, k2_sum) = run_cli(&request, "2");
+    let (k3_req, k3_sum) = run_cli(&request, "3");
+    let (k4_req, k4_sum) = run_cli(&request, "4");
     assert_eq!(off_req["text"], k2_req["text"]);
     assert_eq!(off_req["text"], k3_req["text"]);
     assert_eq!(off_req["text"], k4_req["text"]);
+    for result in [&k2_req, &k3_req, &k4_req] {
+        assert_eq!(off_req["token_ids"], result["token_ids"]);
+    }
     assert_eq!(off_req["output_tokens"], 16);
     assert_eq!(k2_req["output_tokens"], 16);
     assert_eq!(k3_req["output_tokens"], 16);
@@ -628,6 +661,16 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
         assert!(sum["deepseek_copy"]["steps"].as_u64().unwrap() > 0);
         assert!(sum["deepseek_copy"]["draft_steps"].as_u64().unwrap() > 0);
     }
+
+    request["sampling"] = json!({
+        "temperature": sampling.temperature, "top_p": sampling.top_p,
+        "top_k": sampling.top_k, "seed": sampling.seed,
+    });
+    let (plain, _) = run_cli(&request, "0");
+    let (coupled, copy_stats) = run_cli(&request, "4");
+    assert_eq!(plain["output_tokens"], 16);
+    assert_eq!(plain["token_ids"], coupled["token_ids"]);
+    assert!(copy_stats["deepseek_copy"]["draft_steps"].as_u64().unwrap() > 0);
 
     // 5. With an active outer step savepoint (turn + step), copy_ready returns false and a
     // direct copy_step falls back to plain 1-row decode while preserving both outer marks,

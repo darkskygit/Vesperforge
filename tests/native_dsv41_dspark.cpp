@@ -8,6 +8,7 @@
 //   /tmp/native_dsv41_dspark
 
 #include "deepseek41.hpp"
+#include "sampling_readout.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1079,6 +1080,37 @@ void test_batched_w2_w4_dspark_cohort_verify_and_rollback() {
         }
         Model broken_model = build_mini_dspark_model(cfg, 1001u);
         broken_model.weights.tensors.erase("language_model.mtp.2.attn.kv_norm.weight");
+        {
+            Session single(cfg);
+            std::vector<Session*> lane{&single};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, lane, {{.tokens = prompts[0], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+            const sampling::Params sample{31, static_cast<uint64_t>(single.cursor) + 1,
+                                          0.9f, sampling::top_p_one * 3 / 4, 8, 0};
+            bool failed_injection = false;
+            try {
+                (void)forward_verify_step(broken_model, single, c0, nullptr, nullptr,
+                                          vf::precision::exact, 6, {}, nullptr, true, &sample);
+            } catch (const std::runtime_error& err) {
+                failed_injection = std::string(err.what()).find("mtp.2.attn.kv_norm.weight") != std::string::npos;
+            }
+            require(failed_injection, "sampled copy must fail during late-stage DSpark injection");
+            require(!single.active_step && single.cursor == before_cursors[0],
+                    "failed sampled copy must restore cursor and release its step mark");
+            for (size_t st = 0; st < single.dspark_rings.size(); ++st) {
+                const auto& ring = single.dspark_rings[st];
+                require(ring.length() == before_ring_lens[0][st] && ring.valid_start() == before_ring_vstarts[0][st],
+                        "failed sampled copy must restore DSpark ring lengths and valid starts");
+                assert_exact_bf16(ring.read_window_gpu(single.cursor), before_ring_wins[0][st],
+                                  "failed_sampled_copy_dspark_ring_" + std::to_string(st));
+            }
+            Array next(0.0f);
+            forward_decode_batch(model, lane, {static_cast<int32_t>(seeds[0])}, nullptr, nullptr,
+                                 vf::precision::exact, next, true);
+            assert_exact_f32(next, gt_logits[0][0], "failed_sampled_copy_next_logits");
+            std::puts("[sampled copy rollback] restored DSpark rings and next logits at 0 ULP");
+        }
         std::array<VerifyCohortLane, 3> fail_lanes{{
             {&fail_sess[0], c0, {}, 6, {}},
             {&fail_sess[1], c1, {}, 6, {}},
