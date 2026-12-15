@@ -1,0 +1,267 @@
+// DeepSeek-V4.1 sorted routed MoE NAX parity and cold DRAM microbenchmark.
+// Build and run with tools/run_native_tests.py --suite native_dsv41_prefill_seg.
+// Run the resulting binary with --bench for paired production-geometry timings.
+
+#include "deepseek41_block.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+namespace dsv = vf::dsv41;
+namespace seg = vf::dsv41_prefill_seg;
+using vf::Array;
+
+constexpr int hidden = 5120;
+constexpr int inner = 2304;
+constexpr int topk = 6;
+constexpr int production_experts = 384;
+constexpr auto ffn = "layers.0.ffn";
+constexpr auto experts_prefix = "layers.0.ffn.experts";
+constexpr auto env = "VESPERFORGE_DSV41_PREFILL_SEG";
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+bool same(const Array& a, const Array& b) {
+    return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+           mx::array_equal(mx::view(a, mx::uint16), mx::view(b, mx::uint16)).item<bool>();
+}
+
+Array hashed_words(const mx::Shape& shape, int size, uint32_t seed) {
+    auto words = mx::arange(size, mx::uint32) + Array(seed);
+    words = mx::bitwise_xor(words, mx::right_shift(words, Array(16u))) * Array(0x7feb352du);
+    words = mx::bitwise_xor(words, mx::right_shift(words, Array(15u))) * Array(0x846ca68bu);
+    return mx::reshape(mx::bitwise_xor(words, mx::right_shift(words, Array(16u))), shape);
+}
+
+vf::Weights make_weights(int experts, int width, int expansion, int gu_bits, int down_bits) {
+    vf::Weights weights;
+    const auto add = [&](const std::string& name, int n, int k, int bits, uint32_t seed) {
+        auto words = hashed_words({experts, n, k * bits / 32}, experts * n * (k * bits / 32), seed);
+        auto scales = mx::astype(mx::remainder(mx::arange(experts * n * (k / 64)), Array(31)), mx::float32);
+        scales = mx::reshape((scales + Array(1.0f)) * Array(0.002f), {experts, n, k / 64});
+        auto biases = mx::astype(scales * Array(-float(1 << (bits - 1)) + 0.25f), mx::bfloat16);
+        scales = mx::astype(scales, mx::bfloat16);
+        mx::eval(words, scales, biases);
+        weights.tensors.emplace(name + ".weight", std::move(words));
+        weights.tensors.emplace(name + ".scales", std::move(scales));
+        weights.tensors.emplace(name + ".biases", std::move(biases));
+        weights.overrides.emplace(name, vf::Quant{64, bits});
+    };
+    const std::string ep = experts_prefix;
+    add(ep + ".w1", expansion, width, gu_bits, 7789u);
+    add(ep + ".w3", expansion, width, gu_bits, 97609u);
+    add(ep + ".w2", width, expansion, down_bits, 539389u);
+    const std::string sp = std::string(ffn) + ".shared_experts";
+    // Use the same shared-expert work in both arms.
+    const auto dense = [](int n, int k, float freq) {
+        return mx::reshape(mx::astype(mx::sin(mx::arange(n * k, mx::float32) * Array(freq)) *
+                                       Array(0.01f), mx::bfloat16), {n, k});
+    };
+    weights.tensors.emplace(sp + ".w1.weight", dense(expansion, width, 0.011f));
+    weights.tensors.emplace(sp + ".w3.weight", dense(expansion, width, 0.023f));
+    weights.tensors.emplace(sp + ".w2.weight", dense(width, expansion, 0.037f));
+    for (auto& [name, value] : weights.tensors) {
+        if (name.starts_with(sp)) {
+            mx::eval(value);
+        }
+    }
+    return weights;
+}
+
+Array tokens(int rows, int width) {
+    const auto seq = mx::arange(rows * width, mx::float32);
+    return mx::reshape(mx::astype(mx::sin(seq * Array(0.031f)) * Array(2.5f), mx::bfloat16), {rows, width});
+}
+
+dsv::GateSelection routing(int rows, int experts, bool skew, int hot_experts) {
+    std::vector<uint32_t> indices;
+    std::vector<float> weights;
+    for (int r = 0; r < rows; ++r) {
+        const int permuted = (r * 53 + 11) % rows;
+        const int spread = skew && r % 2 == 0 ? hot_experts : experts;
+        for (int k = 0; k < topk; ++k) {
+            indices.push_back(((permuted * topk + k) * 7) % spread);
+            weights.push_back(float((r * 31 + k * 71 + 13) % 997) / 997.0f);
+        }
+    }
+    const mx::Shape shape{rows, topk};
+    return {Array(indices.data(), shape, mx::uint32), Array(weights.data(), shape, mx::float32)};
+}
+
+Array routed(const Array& x, const dsv::GateSelection& sel, const vf::Weights& weights,
+             float limit, bool fused, dsv::HessianTap* tap = nullptr) {
+    setenv(env, fused ? "1" : "0", 1);
+    dsv::Config cfg;
+    cfg.swiglu_limit = limit;
+    return dsv::moe_forward_routed(x, sel, weights, ffn, cfg, false, -1, tap);
+}
+
+void rotate_down(vf::Weights& weights, int cols, int block) {
+    std::vector<uint32_t> words(cols / 32, 0xa361076au);
+    weights.oqh = std::make_unique<vf::oqh::Topology>();
+    weights.oqh->add(std::string(experts_prefix) + ".w2", block, cols, words.data(), words.size());
+}
+
+void check_production_widths() {
+    constexpr int test_experts = 11;
+    for (const int gu_bits : {2, 3}) {
+        for (const int down_bits : {2, 3, 4}) {
+            auto weights = make_weights(test_experts, hidden, inner, gu_bits, down_bits);
+            for (const float limit : {7.0f, 10.0f, 0.0f}) {
+                if (limit == 10.0f) {
+                    rotate_down(weights, inner, 256);
+                } else {
+                    weights.oqh.reset();
+                }
+                setenv(env, "1", 1);
+                seg::prewarm(weights, experts_prefix, hidden, limit);
+                const auto b = seg::banks(weights, experts_prefix, hidden, limit);
+                require(b.has_value(), "the supported bank was rejected");
+                for (const int rows : {64, 128, 1024, 4096}) {
+                    const auto plan = seg::plan_for();
+                    require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false), "load did not qualify the gate plan");
+                    const auto x = tokens(rows, hidden);
+                    // Skipped experts, repeated token rows, and runs above 128
+                    // sorted rows exercise row weights across tiles and simdgroups.
+                    const auto sel = routing(rows, test_experts - 1, true, topk);
+                    const auto fused = routed(x, sel, weights, limit, true);
+                    const auto stock = routed(x, sel, weights, limit, false);
+                    std::printf("parity rows=%d w13=%d w2=%d limit=%.1f rotation=%d\n",
+                                rows, gu_bits, down_bits, limit, weights.oqh != nullptr);
+                    require(same(fused, stock), "sorted routed MoE differs from stock");
+                    mx::synchronize();
+                }
+                mx::clear_cache();
+            }
+        }
+    }
+}
+
+void check_tail_and_fallback() {
+    require(!seg::stock_uses_sorted_qmm(16 - 1, 1) && seg::stock_uses_sorted_qmm(16, 1) &&
+            !seg::stock_uses_sorted_qmm(production_experts * 4 - 1, production_experts) &&
+             seg::stock_uses_sorted_qmm(production_experts * 4, production_experts),
+            "the fused route must follow the stock matrix reduction boundary");
+    constexpr int tail = 2368;
+    constexpr int rows = 128;
+    auto weights = make_weights(11, hidden + 64, tail, 2, 3);
+    const auto x = tokens(rows, hidden + 64);
+    const auto sel = routing(rows, 10, true, topk);
+    const auto b = seg::banks(weights, experts_prefix, x.shape(1), 7.0f);
+    require(b.has_value(), "the K-tail bank was rejected");
+    const auto plan = seg::plan_for();
+    const auto key = seg::key(plan, b->shape);
+    const auto stock = routed(x, sel, weights, 7.0f, false);
+    require(same(routed(x, sel, weights, 7.0f, true), stock) &&
+            !seg::verdicts().find(key).has_value(), "a request qualified an unseen specialization");
+    seg::prewarm(weights, experts_prefix, x.shape(1), 7.0f);
+    const vf::glm_prefill_moe::Plan tail_plan{0, 64, 128, vf::glm_prefill_moe::seg_gx, 0};
+    require(seg::qualify(tail_plan, b->shape), "a partial K step differs from stock");
+    require(seg::verdicts().find(key).value_or(false), "load failed to qualify K-tail fixture");
+    require(same(routed(x, sel, weights, 7.0f, true), stock), "the K-tail fixture differs from stock");
+    dsv::HessianTap tap;
+    require(same(routed(x, sel, weights, 7.0f, true, &tap), stock) &&
+            tap.weighted_act.has_value() && tap.expert_ids.has_value(), "Hessian tap lost the stock activation");
+    routed(x, sel, weights, 7.0f, false);
+    require(!seg::requested(), "the environment switch did not select stock");
+}
+
+double evict_and_time(const Array& eviction, const auto& fn) {
+    auto evicted = mx::add(eviction, Array(1u));
+    mx::eval(evicted);
+    mx::synchronize();
+    const auto start = std::chrono::steady_clock::now();
+    const auto output = fn();
+    mx::eval(output);
+    mx::synchronize();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+void bench(int gu_bits, int pairs, bool primary) {
+    auto weights = make_weights(production_experts, hidden, inner, gu_bits, 3);
+    setenv(env, "1", 1);
+    seg::prewarm(weights, experts_prefix, hidden, 10.0f);
+    const auto b = seg::banks(weights, experts_prefix, hidden, 10.0f);
+    require(b.has_value(), "the benchmark bank was rejected");
+    const auto eviction = mx::arange(1 << 26, mx::uint32);
+    mx::eval(eviction);
+    for (const int rows : {1024, 2048, 4096, 128, 255, 256, 512}) {
+        if (primary && rows < 1024) {
+            continue;
+        }
+        const auto plan = seg::plan_for();
+        const bool eligible = seg::stock_uses_sorted_qmm(rows * topk, production_experts);
+        require(!eligible || seg::verdicts().find(seg::key(plan, b->shape)).value_or(false),
+                "benchmark would use the stock route twice");
+        for (const bool skew : {false, true}) {
+            const auto x = tokens(rows, hidden);
+            const auto sel = routing(rows, production_experts, skew, 24);
+            mx::eval(x, sel.indices, sel.weights);
+            const auto stock = [&] { return routed(x, sel, weights, 10.0f, false); };
+            const auto fused = [&] { return routed(x, sel, weights, 10.0f, true); };
+            require(same(fused(), stock()), "production benchmark input differs from stock");
+            for (int pair = 0; pair < pairs; ++pair) {
+                double a, b_ms;
+                if (pair % 2 == 0) {
+                    a = evict_and_time(eviction, stock);
+                    b_ms = evict_and_time(eviction, fused);
+                } else {
+                    b_ms = evict_and_time(eviction, fused);
+                    a = evict_and_time(eviction, stock);
+                }
+                std::printf("%d,%d,3,%s,%d,%s,%.6f,%.6f,%s,%d,%d,%d,%d\n", rows, gu_bits,
+                            skew ? "skewed" : "uniform", pair, pair % 2 == 0 ? "AB" : "BA", a, b_ms,
+                            eligible ? "nax" : "stock",
+                            plan.sched, plan.bm, plan.bk, plan.gx);
+                std::fflush(stdout);
+            }
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        require(mx::metal::is_nax_available() || argc == 1, "benchmark requires a NAX GPU");
+        if (!mx::metal::is_nax_available()) {
+            std::puts("SKIP: requires a NAX GPU");
+            return 0;
+        }
+        mx::set_default_device(mx::Device::gpu);
+        if (argc >= 2 && std::string_view(argv[1]) == "--bench") {
+            require(argc == 5, "usage: --bench <w13_bits> <pairs> <primary|all>");
+            const int bits = std::stoi(argv[2]);
+            const int pairs = std::stoi(argv[3]);
+            require((bits == 2 || bits == 3) && pairs > 0, "invalid benchmark bits or pair count");
+            const std::string_view window = argv[4];
+            require(window == "primary" || window == "all", "invalid benchmark row selection");
+            std::puts("rows,w13_bits,w2_bits,distribution,pair,order,stock_ms,seg_ms,"
+                      "default_route,gate_sched,gate_bm,gate_bk,gate_gx");
+            bench(bits, pairs, window == "primary");
+        } else {
+            require(argc == 1, "unknown option");
+            check_tail_and_fallback();
+            check_production_widths();
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    return 0;
+}

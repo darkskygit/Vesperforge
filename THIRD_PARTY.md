@@ -16,7 +16,7 @@ source.
 | `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
 | `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
-| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile (`split_gate_up.hpp`), and the segmented / double-buffered sorted NAX gather schedules (`seg_nax.hpp`, 64/96/128-row tiles, 64/128-deep K steps, tile-on-x layout, extended locally with 5-bit and 6-bit TileLoader unpacking) shared across GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next prefill gate/up and down projections, license text in `native/vendor/omlx_qsa/` |
+| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile (`split_gate_up.hpp`), and the segmented / double-buffered sorted NAX gather schedules (`seg_nax.hpp`, 64/96/128-row tiles, 64/128-deep K steps, tile-on-x layout, extended locally with 2/3/5/6-bit unpacking and weighted SwiGLU) used in GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next prefill gate/up and down projections and DeepSeek-V4.1 prefill gate/up, license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
 | `native/vendor/kq_verify_nax.hpp` | MIT | Split-K affine projection with FP32 scaling after each quantization group and the `16×32×16` cooperative tensor mapping adapted from [asher/mlx-kquant](https://github.com/asher/mlx-kquant/blob/b871506d95d97344b486cfe038ee8fb5273e1f00/metal/mlx/backend/metal/kernels/kq_verify_nax.h), SHA-256 `66222cfdfacc9bcf8b86b280388fa10418665cc7eab61a22da23e4acc73084cf` and full MIT notice in the header |
 | `tests/fixtures/deepseek41/chat_template_0909.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
@@ -145,7 +145,7 @@ Chat templates and encoder test cases copied verbatim from `deepseek-ai/DeepSeek
 | `omlx_gdn/decode_source.hpp` | `omlx/patches/qwen35_gdn_prework.py` | `60062ff1…298ef9d` |
 | `omlx_gdn/tb12_source.hpp` | `custom_kernels/attention/gated_delta.py` | `ed383cc5…62a6c` |
 | `omlx_moe/split_gate_up.hpp` | `omlx/patches/m5_gather_qmm_nax.py` | `a5ca8e9f…b557` |
-| `omlx_moe/seg_nax.hpp` | `omlx/patches/m5_gather_qmm_nax.py` (segmented / double-buffered sorted NAX gather shared across GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next, locally extended with 5-bit and 6-bit unpacking) | `a5ca8e9f…b557` |
+| `omlx_moe/seg_nax.hpp` | `omlx/patches/m5_gather_qmm_nax.py` (segmented / double-buffered sorted NAX gather shared across GLM-5.3, Qwen4-35B-A3B, Qwen3.8-Flash-Next and DeepSeek-V4.1, locally extended with 2/3/5/6-bit unpacking and weighted SwiGLU) | `a5ca8e9f…b557` |
 | `omlx_hc/v2_source.hpp` | `hc_fused.py`, `hc_projection.py` | in header |
 | `omlx_row_exact_qmv/source.hpp` | `omlx/patches/row_exact_qmv.py`, `omlx/patches/moe_verify_gather.py` | in header |
 | `omlx_router/*.hpp` | `omlx/patches/qwen35_moe_router.py` | `7ae83d75…9d72` |

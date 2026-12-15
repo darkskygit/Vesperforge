@@ -134,6 +134,14 @@ uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that path
 on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a prefix of
 3 to 16 tokens.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
+For sorted routed prefill with at least 64 rows per lane, qualified NAX
+kernels accept 2- and 3-bit affine gate/up banks with group size 64.
+Gate and up read the original token rows and write one weighted BF16
+activation for the stock down projection, with a Hadamard transform for
+a rotated down bank. Below four routes per expert on average, prefill
+keeps MLX's original matvec reduction. The final sum reads the sorted down
+rows in token order without copying them. Load checks both kernels bit for bit against
+the stock sorted graph. Set `VESPERFORGE_DSV41_PREFILL_SEG=0` to select that graph.
 `exact` runs the chunks of each lane individually. The explicit
 `Plan::C_DS41_PREFILL` candidate uses Metal 4 NAX for compatible sparse
 attention at any nonempty prefill length. Deferred Cone chunks replay with the prefill route

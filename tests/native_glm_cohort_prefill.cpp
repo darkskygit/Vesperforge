@@ -122,8 +122,11 @@ void test_moe() {
     const auto up = packed("up_proj");
     const auto down = packed("down_proj");
     const int routes = rows * pm::active_experts;
-    check(pm::plan_for(routes, experts, pm::hidden, 2 * pm::intermediate) == pm::seg128,
-          "C1 plan is not the 128-row schedule");
+    check(pm::uncapped_plan_for(routes, experts, pm::hidden, 2 * pm::intermediate) == pm::seg128,
+          "C1 dense plan is not the 128-row schedule");
+    const auto device_plan = pm::cap_tile_rows(pm::seg128, pm::gpu_cores());
+    check(pm::plan_for(routes, experts, pm::hidden, 2 * pm::intermediate) == device_plan,
+          "C1 plan does not match the device tile limit");
 
     auto tiles = pm::scan_tiles(sorted, experts, pm::seg128);
     auto ref_act = pm::reference_gate_up(x, gate, up, sorted, row_map);

@@ -10,6 +10,7 @@
 #include "deepseek41_attention.hpp"
 #include "deepseek41_engram.hpp"
 #include "dsv41_moe_fused.hpp"
+#include "dsv41_prefill_seg.hpp"
 
 #include <algorithm>
 #include <array>
@@ -787,6 +788,18 @@ inline Array moe_sum_routed_shared(const Array& down, const Array& shared_out) {
                   std::nullopt, false, {})[0];
 }
 
+// Read each sorted expert row in token order without copying the down tensor.
+inline Array moe_sum_routed_shared_indexed(const Array& down, const Array& inv, const Array& shared_out) {
+    if (down.dtype() == mx::bfloat16 && shared_out.dtype() == mx::bfloat16) {
+        return dsv41_prefill_seg::indexed_sum(down, inv, shared_out);
+    }
+    const int n = shared_out.shape(0);
+    const int dim = shared_out.shape(1);
+    const int topk = inv.shape(0) / n;
+    auto token_order = mx::reshape(mx::take(mx::squeeze(down, 1), inv, 0), {n, topk, dim});
+    return moe_sum_routed_shared(token_order, shared_out);
+}
+
 // GPU Metal kernel: build row_map and inverse permutation for sorted MoE routing in one pass.
 inline std::pair<Array, Array> moe_route_maps_gpu(const Array& order, int topk) {
     const int routes = order.shape(0);
@@ -834,34 +847,7 @@ inline Array swiglu_clamped_weighted_bf16_gpu(const Array& gate_raw,
         return mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(route_w, -1), -1)),
                           gate_raw.dtype());
     }
-    static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_swiglu_weighted_bf16",
-        {"gate", "up", "route_w", "limit_arr", "total_arr"},
-        {"out"},
-        R"metal(
-        const uint gid = thread_position_in_grid.x;
-        if (gid >= total_arr) return;
-        const uint r = gid / uint(INTER);
-        float g = float(gate[gid]);
-        float u = float(up[gid]);
-        const float lim = limit_arr;
-        if (lim > 0.0f) {
-            u = clamp(u, -lim, lim);
-            g = min(g, lim);
-        }
-        const float y = 1.0f / (1.0f + metal::precise::exp(fabs(g)));
-        const float sig = (g < 0.0f) ? y : (1.0f - y);
-        const float act = (g * sig) * u;
-        out[gid] = bfloat(act * route_w[r]);
-        )metal");
-    const uint32_t total_u32 = static_cast<uint32_t>(total_elems);
-    const uint32_t gx = ((total_u32 + 255u) / 256u) * 256u;
-    return kernel({mx::contiguous(gate_raw), mx::contiguous(up_raw), mx::contiguous(route_w),
-                   Array(limit, mx::float32), Array(total_u32, mx::uint32)},
-                  {{routes, 1, inter}}, {mx::bfloat16},
-                  {gx, 1u, 1u}, {256u, 1u, 1u},
-                  {{"INTER", inter}},
-                  std::nullopt, false, {})[0];
+    return dsv41_prefill_seg::stock_activation(gate_raw, up_raw, route_w, limit);
 }
 
 // Inputs of the routed experts captured for calibration Hessians. A forward that receives
@@ -914,23 +900,38 @@ inline Array moe_forward_routed(const Array& x,
         return down_rotation ? oqh::fwht(weighted, *down_rotation) : weighted;
     };
     Array down(0.0f);
+    std::optional<Array> down_inverse;
     std::optional<Array> fused;
     if (!exact_lanes && eff_min_lane >= 64) {
-        // Group tokens by expert id for sorted NAX gather_qmm during prefill. Gating on
-        // min_lane_len >= 64 keeps equal-length cohorts and exact cohorts (>= 128 rows/lane) on
-        // the same stock MLX gather_qmm path on both sides of 63/64 (mixed auto cohorts with a
-        // < 64 lane fall back to unsorted). Uses mx::take instead of lhs_indices for NAX safety.
+        // Group routes by expert for the sorted prefill projections. Small lanes
+        // keep the unsorted path so a cohort cannot change their reduction.
         auto flat_idx = mx::reshape(sorted_idx, {-1});
         auto order = mx::argsort(flat_idx);
         auto ids = mx::take(flat_idx, order, 0);
         auto [row_map, inv] = moe_route_maps_gpu(order, topk);
-        auto x_sorted = mx::expand_dims(mx::take(x_w1, row_map, 0), 1);
-        auto x_sorted_w3 = one_input ? x_sorted : mx::expand_dims(mx::take(x_w3, row_map, 0), 1);
-        auto g = weights.expert(x_sorted, ids, ep + ".w1", true);
-        auto u = weights.expert(x_sorted_w3, ids, ep + ".w3", true);
         auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
-        profile_eval(ProfilePhase::moe_take, ids, inv, x_sorted, x_sorted_w3, w_sorted);
-        auto weighted_act = rotate_down(swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit));
+        const bool eligible = one_input && !tap && x_w1.dtype() == mx::bfloat16 &&
+                              w_sorted.dtype() == mx::float32 && dsv41_prefill_seg::requested();
+        auto banks = eligible ? dsv41_prefill_seg::banks(weights, ep, dim, cfg.swiglu_limit) : std::nullopt;
+        std::optional<Array> act;
+        if (banks && dsv41_prefill_seg::stock_uses_sorted_qmm(ids.shape(0), banks->shape.experts)) {
+            const auto plan = dsv41_prefill_seg::plan_for();
+            if (dsv41_prefill_seg::verdicts().find(dsv41_prefill_seg::key(plan, banks->shape)).value_or(false)) {
+                profile_eval(ProfilePhase::moe_take, ids, inv, row_map, w_sorted);
+                act = dsv41_prefill_seg::project(x_w1, ids, row_map, w_sorted, *banks, plan);
+            }
+        }
+        const bool indexed = act.has_value();
+        if (!act) {
+            // With lhs_indices MLX would dispatch a row-by-row quantized matvec.
+            auto x_sorted = mx::expand_dims(mx::take(x_w1, row_map, 0), 1);
+            auto x_sorted_w3 = one_input ? x_sorted : mx::expand_dims(mx::take(x_w3, row_map, 0), 1);
+            auto g = weights.expert(x_sorted, ids, ep + ".w1", true);
+            auto u = weights.expert(x_sorted_w3, ids, ep + ".w3", true);
+            profile_eval(ProfilePhase::moe_take, ids, inv, x_sorted, x_sorted_w3, w_sorted);
+            act = swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit);
+        }
+        auto weighted_act = rotate_down(*act);
         profile_eval(ProfilePhase::moe_w13, weighted_act);
         if (tap) {
             tap->weighted_act = mx::reshape(weighted_act, {n * topk, weighted_act.shape(-1)});
@@ -941,8 +942,13 @@ inline Array moe_forward_routed(const Array& x,
         }
         auto down_sorted = weights.expert(weighted_act, ids, ep + ".w2", true);
         profile_eval(ProfilePhase::moe_w2, down_sorted);
-        down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
-        profile_eval(ProfilePhase::moe_take, down);
+        if (indexed) {
+            down = std::move(down_sorted);
+            down_inverse = std::move(inv);
+        } else {
+            down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
+            profile_eval(ProfilePhase::moe_take, down);
+        }
     } else if (tap) {
         throw std::invalid_argument("Hessian taps need the sorted prefill path");
     } else if (one_input && (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
@@ -968,6 +974,9 @@ inline Array moe_forward_routed(const Array& x,
     auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
     auto shared_out = decode_linear(weights, sh_act, sp + ".w2", exact_lanes);
     profile_eval(ProfilePhase::moe_shared, shared_out);
+    if (down_inverse) {
+        return moe_sum_routed_shared_indexed(down, *down_inverse, shared_out);
+    }
     return moe_sum_routed_shared(down, shared_out);
 }
 

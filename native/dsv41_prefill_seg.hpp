@@ -1,0 +1,293 @@
+#pragma once
+
+// Sorted DeepSeek-V4.1 routed experts on NAX. Gate/up reads the token rows
+// through the route map and writes weighted BF16 for the stock down projection.
+
+#include "deepseek41_profile.hpp"
+#include "device_verdicts.hpp"
+#include "glm_prefill_moe.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace vf::dsv41_prefill_seg {
+namespace gp = glm_prefill_moe;
+using gp::Packed;
+using gp::Plan;
+
+inline constexpr int group = 64;
+
+// Set VESPERFORGE_DSV41_PREFILL_SEG=0 to select the stock sorted graph.
+inline bool requested() {
+    const auto* setting = std::getenv("VESPERFORGE_DSV41_PREFILL_SEG");
+    return (!setting || std::string_view(setting) != "0") && mx::default_device() == mx::Device::gpu &&
+           mx::metal::is_nax_available();
+}
+
+// The stock sorted graph materializes gate and up as BF16 before this step.
+inline Array stock_activation(const Array& gate, const Array& up, const Array& route_w, float limit,
+                              mx::StreamOrDevice stream = {}) {
+    const int routes = gate.shape(0);
+    const int inner = gate.shape(2);
+    const uint32_t elems = static_cast<uint32_t>(size_t(routes) * inner);
+    const uint32_t grid = ((elems - 1) / 256 + 1) * 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_swiglu_weighted_bf16",
+        {"gate", "up", "route_w", "limit_arr", "total_arr"},
+        {"out"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        if (gid >= total_arr) return;
+        const uint r = gid / uint(INTER);
+        float g = float(gate[gid]);
+        float u = float(up[gid]);
+        const float lim = limit_arr;
+        if (lim > 0.0f) {
+            u = clamp(u, -lim, lim);
+            g = min(g, lim);
+        }
+        const float y = 1.0f / (1.0f + metal::precise::exp(fabs(g)));
+        const float sig = (g < 0.0f) ? y : (1.0f - y);
+        const float act = (g * sig) * u;
+        out[gid] = bfloat(act * route_w[r]);
+        )metal");
+    return kernel({mx::contiguous(gate, false, stream), mx::contiguous(up, false, stream),
+                   mx::contiguous(route_w, false, stream), Array(limit, mx::float32),
+                   Array(elems, mx::uint32)}, {{routes, 1, inner}}, {mx::bfloat16},
+                  {grid, 1u, 1u}, {256u, 1u, 1u}, {{"INTER", inner}}, std::nullopt, false, stream)[0];
+}
+
+struct Shape {
+    int hidden, inner, experts, bits;
+    float limit;
+};
+
+inline auto key(Plan plan, const Shape& shape) {
+    return std::tuple{mx::default_device(), plan.sched, plan.bm, plan.bk, plan.gx, plan.pad,
+                      shape.hidden, shape.inner, shape.experts, shape.bits, std::bit_cast<uint32_t>(shape.limit)};
+}
+
+// Mirror GatherQMM::eval_gpu for one input row per sorted route. Below
+// this threshold MLX selects gather_qmv, with a different reduction.
+inline bool stock_uses_sorted_qmm(int routes, int experts) {
+    return routes >= 16 && routes / experts >= 4;
+}
+
+inline constexpr Plan plan_for() {
+    return {0, 64, 64, 0, 0};
+}
+
+inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
+                     const Array& row_w, const gp::Tiles& tiles, int bits, float limit,
+                     mx::StreamOrDevice stream = {}) {
+    static const auto project = vf::metal_kernel(
+        "vf_dsv41_prefill_seg_gate_up",
+        {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params", "lim", "rmap", "row_w"},
+        {"y"}, omlx_moe::seg::split_weighted_act_source(), gp::seg_header());
+    const auto& plan = tiles.plan;
+    const int routes = row_map.shape(0);
+    const int inner = gate.weight.shape(1);
+    const int k = tokens.shape(-1);
+    const auto grid = gp::seg_grid(tiles, inner * 2);
+    return project(
+        {mx::contiguous(tokens, false, stream), gate.weight, gate.scales, gate.biases,
+         up.weight, up.scales, up.biases, tiles.tiles, tiles.count, Array({inner * 2, k}),
+         mx::reshape(Array(limit, mx::float32), {1}, stream), row_map,
+         mx::contiguous(row_w, false, stream)},
+        {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, plan.bm / 32},
+        {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
+         {"EPI", 4}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
+         {"GX", plan.gx}, {"PAD", plan.pad}}, std::nullopt, false, stream)[0];
+}
+
+struct Banks {
+    Packed gate, up;
+    Shape shape;
+};
+
+inline std::optional<Banks> banks(const Weights& weights, const std::string& prefix, int hidden, float limit) {
+    const auto gate = prefix + ".w1";
+    const auto up = prefix + ".w3";
+    const auto valid_bits = [](int bits) { return bits == 2 || bits == 3; };
+    for (const auto* name : {&gate, &up}) {
+        const auto quant = weights.quant(*name);
+        if (!weights.affine(*name) || quant.group_size != group || !valid_bits(quant.bits) ||
+            !weights.has(*name + ".weight") || !weights.has(*name + ".scales") ||
+            !weights.has(*name + ".biases")) {
+            return std::nullopt;
+        }
+    }
+    const auto bits = weights.quant(gate).bits;
+    if (weights.quant(up).bits != bits) {
+        return std::nullopt;
+    }
+    const auto packed = [&](const std::string& name) -> Packed {
+        return {weights.get(name + ".weight"), weights.get(name + ".scales"), weights.get(name + ".biases")};
+    };
+    Banks result{packed(gate), packed(up), {}};
+    if (result.gate.weight.ndim() != 3) {
+        return std::nullopt;
+    }
+    const int experts = result.gate.weight.shape(0);
+    const int inner = result.gate.weight.shape(1);
+    if (experts > 1024 || inner < 256 || inner % 64 || hidden % 64 ||
+        !gp::matches(result.gate, experts, inner, hidden, mx::bfloat16, group, bits) ||
+        !gp::matches(result.up, experts, inner, hidden, mx::bfloat16, group, bits)) {
+        return std::nullopt;
+    }
+    result.shape = {hidden, inner, experts, bits, limit};
+    return result;
+}
+
+inline Array project(const Array& tokens, const Array& ids, const Array& row_map, const Array& row_w,
+                     const Banks& b, Plan plan) {
+    const auto sorted_ids = mx::contiguous(mx::astype(ids, mx::uint32), false);
+    const auto mapped_rows = mx::contiguous(mx::astype(row_map, mx::uint32), false);
+    const auto gate_tiles = gp::scan_tiles(sorted_ids, b.shape.experts, plan);
+    dsv41::profile_eval(dsv41::ProfilePhase::moe_take, gate_tiles.tiles, gate_tiles.count, mapped_rows);
+    return gate_up(tokens, b.gate, b.up, mapped_rows, row_w, gate_tiles, b.shape.bits, b.shape.limit);
+}
+
+// Gather down rows and sum them in the original token and top-k order.
+inline Array indexed_sum(const Array& down, const Array& inv, const Array& shared_out,
+                         mx::StreamOrDevice stream = {}) {
+    const int n = shared_out.shape(0);
+    const int dim = shared_out.shape(1);
+    const int topk = inv.shape(0) / n;
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_sum_indexed", {"down", "inv", "shared_out", "params"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const uint dim = params[0];
+        const uint topk = params[1];
+        if (d >= dim) return;
+        float acc = 0.0f;
+        for (uint k = 0; k < topk; ++k) {
+            const uint r = inv[size_t(t) * topk + k];
+            acc += float(down[size_t(r) * dim + d]);
+        }
+        const size_t pos = size_t(t) * dim + d;
+        acc += float(shared_out[pos]);
+        out[pos] = bfloat(acc);
+        )metal");
+    const int gx = ((dim + 255) / 256) * 256;
+    return kernel({mx::contiguous(down, false, stream), mx::contiguous(inv, false, stream),
+                   mx::contiguous(shared_out, false, stream),
+                   Array({static_cast<uint32_t>(dim), static_cast<uint32_t>(topk)})},
+                  {{n, dim}}, {mx::bfloat16}, {gx, n, 1}, {256, 1, 1}, {}, std::nullopt, false, stream)[0];
+}
+
+inline bool same_bf16(const Array& a, const Array& b, mx::Stream stream) {
+    return mx::array_equal(mx::view(a, mx::uint16, stream),
+                           mx::view(b, mx::uint16, stream), false, stream).item<bool>();
+}
+
+inline bool probe_indexed_sum(mx::Stream stream) {
+    constexpr int n = 2, topk = 6, dim = 64;
+    const auto seq = mx::arange(n * topk * dim, mx::float32, stream);
+    const auto down = mx::reshape(mx::astype(mx::sin(seq, stream), mx::bfloat16, stream),
+                                  {n * topk, 1, dim}, stream);
+    const auto inv = mx::arange(n * topk - 1, -1, -1, mx::uint32, stream);
+    const auto shared_out = mx::ones({n, dim}, mx::bfloat16, stream);
+    const auto sorted = mx::reshape(mx::take(down, inv, 0, stream), {n, topk, dim}, stream);
+    auto acc = mx::zeros({n, dim}, mx::float32, stream);
+    for (int k = 0; k < topk; ++k) {
+        const auto routed = mx::squeeze(mx::slice(sorted, {0, k, 0}, {n, k + 1, dim}, stream), 1, stream);
+        acc = mx::add(acc, mx::astype(routed, mx::float32, stream), stream);
+    }
+    const auto expected = mx::astype(mx::add(acc, mx::astype(shared_out, mx::float32, stream), stream),
+                                     mx::bfloat16, stream);
+    return same_bf16(indexed_sum(down, inv, shared_out, stream), expected, stream);
+}
+
+// Probe every Metal specialization at the model's widths and scan expert count.
+// The synthetic banks only need weights for the experts exercised by the probe.
+inline bool probe(Plan plan, const Shape& shape, mx::Stream stream) {
+    constexpr std::array counts{70, 0, 5, 33, 64, 17, 140, 11, 129, 3};
+    constexpr int token_rows = 211;
+    const int experts = std::min(shape.experts, static_cast<int>(counts.size()));
+    const auto pack = [&](int n, int k, uint32_t seed, int bits) {
+        const mx::Shape weights{experts, n, k * bits / 32};
+        const mx::Shape params{experts, n, k / group};
+        auto words = mx::arange(experts * n * weights[2], mx::uint32, stream);
+        words = mx::add(mx::multiply(words, Array(1664525u), stream), Array(seed), stream);
+        auto groups = mx::arange(experts * n * params[2], mx::int32, stream);
+        auto scale = mx::astype(mx::remainder(groups, Array(29), stream), mx::float32, stream);
+        scale = mx::multiply(mx::add(scale, Array(1.0f), stream), Array(0.002f), stream);
+        auto bias = mx::multiply(scale, Array(-float(1 << (bits - 1)) + 0.25f), stream);
+        return std::array{mx::reshape(words, weights, stream),
+                mx::reshape(mx::astype(scale, mx::bfloat16, stream), params, stream),
+                mx::reshape(mx::astype(bias, mx::bfloat16, stream), params, stream)};
+    };
+    const auto [gw, gs, gb] = pack(shape.inner, shape.hidden, 33253u, shape.bits);
+    const auto [uw, us, ub] = pack(shape.inner, shape.hidden, 1013904223u, shape.bits);
+    const Packed gate{gw, gs, gb}, up{uw, us, ub};
+    auto seq = mx::arange(token_rows * shape.hidden, mx::float32, stream);
+    auto x = mx::reshape(
+        mx::astype(mx::multiply(mx::sin(mx::multiply(seq, Array(0.0731f), stream), stream),
+                                Array(2.5f), stream), mx::bfloat16, stream),
+        {token_rows, shape.hidden}, stream);
+    std::vector<uint32_t> route, rows;
+    std::vector<float> weights;
+    for (int expert = 0; expert < experts; ++expert) {
+        for (int n = 0; n < counts[expert]; ++n) {
+            const auto r = route.size();
+            route.push_back(expert);
+            rows.push_back((r * 53 + 11) % token_rows);
+            weights.push_back(float((r * 71 + 13) % 997) / 997.0f);
+        }
+    }
+    const mx::Shape route_shape{static_cast<int>(route.size())};
+    const Array ids(route.data(), route_shape, mx::uint32);
+    const Array row_map(rows.data(), route_shape, mx::uint32);
+    const Array row_w(weights.data(), route_shape, mx::float32);
+    const auto sorted = mx::expand_dims(mx::take(x, row_map, 0, stream), 1, stream);
+    const auto stock = [&](const Array& input, const Packed& w, int bits) {
+        return mx::gather_qmm(input, w.weight, w.scales, w.biases, std::nullopt, ids, true,
+                              group, bits, "affine", std::nullopt, true, stream);
+    };
+    const auto expected = stock_activation(stock(sorted, gate, shape.bits), stock(sorted, up, shape.bits),
+                                           row_w, shape.limit, stream);
+    const auto tiles = gp::scan_tiles(ids, shape.experts, plan, stream);
+    const auto activated = gate_up(x, gate, up, row_map, row_w, tiles, shape.bits, shape.limit, stream);
+    return same_bf16(activated, expected, stream) && probe_indexed_sum(stream);
+}
+
+inline auto& verdicts() {
+    static DeviceVerdicts<decltype(key(std::declval<Plan>(), std::declval<Shape>())), bool> table;
+    return table;
+}
+
+inline bool qualify(Plan plan, const Shape& shape) {
+    return verdicts().get(key(plan, shape), [&] {
+        try {
+            return probe(plan, shape, mx::new_stream(mx::default_device()));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: DeepSeek prefill MoE seg probe failed: %s\n", error.what());
+            return false;
+        }
+    });
+}
+
+inline void prewarm(const Weights& weights, const std::string& prefix, int hidden, float limit) {
+    if (!requested()) {
+        return;
+    }
+    if (const auto b = banks(weights, prefix, hidden, limit)) {
+        (void)qualify(plan_for(), b->shape);
+    }
+}
+
+} // namespace vf::dsv41_prefill_seg

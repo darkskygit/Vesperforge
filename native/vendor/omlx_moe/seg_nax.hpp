@@ -5,8 +5,10 @@
 // with BM 64/96/128, BK 64/128, the tile-on-x layout and threadgroup padding:
 // the plain affine product (MoE down projection) and the row-mapped split
 // affine clamped SwiGLU (MoE gate/up). The FP4 operand is left out.
-// Extended locally with 5-bit and 6-bit TileLoader unpacking.
+// Extended locally with 2/3/5/6-bit TileLoader unpacking and weighted SwiGLU.
 #pragma once
+
+#include <string>
 
 namespace vf::omlx_moe::seg {
 
@@ -92,6 +94,7 @@ METAL_FUNC bool loads_up(const uint lid) {
 
 // Epilogue operands. EPI 2 reads limit, in T.
 // EPI 3 reads the float SwiGLU-OAI constants and the tile's expert scales.
+// EPI 4 reads the FP32 limit and route weights in sorted row order.
 template <typename T>
 struct ActArgs {
   T limit;
@@ -100,6 +103,8 @@ struct ActArgs {
   float beta;
   float gate_scale;
   float up_scale;
+  float weighted_limit;
+  const device float* row_w;
 };
 
 // Activation epilogue of a paired simdgroup block (defined with the
@@ -110,6 +115,7 @@ METAL_FUNC void store_act(
     device T* y,
     const int ld,
     const int rows,
+    const int row_start,
     thread const ActArgs<T>& args);
 
 // Weight-tile loader: loader thread lid owns row lid / kTPR of the
@@ -185,13 +191,49 @@ struct TileLoader {
     }
   }
 
+  template <bool FULL = false>
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
+    if constexpr (FULL && kBits == 2) {
+      STEEL_PRAGMA_UNROLL
+      for (short w = 0; w < kWords; ++w) {
+        const auto pg = p[w / kWPG];
+        const float sc[4] = {pg.s, pg.s * 0.25f, pg.s * 0.0625f, pg.s * 0.015625f};
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; ++h) {
+          vec<WT, 8> v;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 8; ++i) {
+            const short shift = (i % 4) * 2;
+            const uint32_t byte = raw[w] >> (h * 16 + (i / 4) * 8);
+            v[i] = static_cast<WT>(sc[i % 4] * float(byte & (3u << shift)) + pg.b);
+          }
+          *(threadgroup vec<WT, 8>*)(dst + w * 16 + h * 8) = v;
+        }
+      }
+    } else if constexpr (FULL && kBits == 3) {
+      STEEL_PRAGMA_UNROLL
+      for (short g8 = 0; g8 < kVPT; g8 += 8) {
+        vec<WT, 8> v;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 8; ++j) {
+          const short i = g8 + j;
+          const short bit = i * kBits;
+          const short word = bit / 32;
+          const short shift = bit % 32;
+          uint32_t code = raw[word] >> shift;
+          if (shift > 32 - kBits && word + 1 < kWords) {
+            code |= raw[word + 1] << (32 - shift);
+          }
+          v[j] = Q::dq(p[i / kGV], code & kMask);
+        }
+        *(threadgroup vec<WT, 8>*)(dst + g8) = v;
+      }
+    } else if constexpr (kBits == 2 || kBits == 3 || kBits == 5 || kBits == 6) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
+        if (FULL || col + i < k_valid) {
           const short bit = i * kBits;
           const short word = bit / 32;
           const short shift = bit % 32;
@@ -205,7 +247,7 @@ struct TileLoader {
     } else {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kWords; i++) {
-        if (col + i * kPer < k_valid) {
+        if (FULL || col + i * kPer < k_valid) {
           vec<WT, kPer> v;
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < kPer; j++) {
@@ -218,7 +260,7 @@ struct TileLoader {
   }
 
   METAL_FUNC void store(threadgroup WT* Ws) const thread {
-    store_words(Ws, G::kBK);
+    store_words<true>(Ws, G::kBK);
   }
 
   METAL_FUNC void zero(threadgroup WT* Ws) const thread {
@@ -540,7 +582,7 @@ METAL_FUNC void gather_seg(
     if constexpr (kPair) {
       if (sg_active) {
         store_act<T, EPI>(
-            Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), args);
+            Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), row_start + tm, args);
       }
     } else if (kAlignedM.value && sgp_sn == kSN) {
       Dtile.store(y + tm * N + tn, N);
@@ -689,6 +731,7 @@ METAL_FUNC void gather_db(
           y + size_t(row_start + m0) * half_n + w_col + (kSN / 2) * (sgid % kWN),
           half_n,
           rows,
+          row_start + m0,
           args);
     }
   } else {
@@ -744,8 +787,20 @@ namespace omlx_gqmm {
 // Gate and up are scaled per expert and clipped as above.
 // The result is gate * sigmoid(alpha * gate) * (up + beta).
 template <typename T, int EPI>
-METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a) {
-  if constexpr (EPI == 3) {
+METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a, float row_w) {
+  if constexpr (EPI == 4) {
+    float fg = float(g);
+    float fu = float(u);
+    const float lim = a.weighted_limit;
+    if (lim > 0.0f) {
+      fu = clamp(fu, -lim, lim);
+      fg = min(fg, lim);
+    }
+    const float y = 1.0f / (1.0f + metal::precise::exp(fabs(fg)));
+    const float sig = (fg < 0.0f) ? y : (1.0f - y);
+    const float weighted = ((fg * sig) * fu) * row_w;
+    return static_cast<T>(weighted);
+  } else if constexpr (EPI == 3) {
     const float fg = Minimum()(Multiply()(float(g), a.gate_scale), a.bound);
     const float fu = Minimum()(
         Maximum()(Multiply()(float(u), a.up_scale), -a.bound), a.bound);
@@ -772,6 +827,7 @@ METAL_FUNC void store_act(
     device T* y,
     const int ld,
     const int rows,
+    const int row_start,
     thread const ActArgs<T>& args) {
   const short2 sc = BaseNAXFrag::get_coord();
   STEEL_PRAGMA_UNROLL
@@ -781,6 +837,10 @@ METAL_FUNC void store_act(
       const int r = i * BaseNAXFrag::kFragRows +
           h * BaseNAXFrag::kElemRowsJump + sc.y;
       if (r < rows) {
+        float row_w = 1.0f;
+        if constexpr (EPI == 4) {
+          row_w = args.row_w[row_start + r];
+        }
         vec<T, BaseNAXFrag::kElemCols> v;
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < BaseNAXFrag::kElemCols; j++) {
@@ -788,7 +848,7 @@ METAL_FUNC void store_act(
           v[j] = act<T, EPI>(
               static_cast<T>(D.frag_at(i, 0)[e]),
               static_cast<T>(D.frag_at(i, 1)[e]),
-              args);
+              args, row_w);
         }
         *(device vec<T, BaseNAXFrag::kElemCols>*)(y + size_t(r) * ld + sc.x) =
             v;
@@ -833,7 +893,8 @@ inline constexpr auto plain_source = R"nax(
 // Row-mapped split affine SwiGLU: inputs x, w, scales, biases, wu, su, bu,
 // tiles, tile_count, params, lim, rmap.
 // Templates T, GS, BITS, SCHED, EPI, ALIGN_K, BM, BK, GX, PAD.
-inline constexpr auto split_act_source = R"nax(
+inline std::string split_act_source(const char* operands = "    const omlx_gqmm::ActArgs<T> args{lim[0]};\n") {
+    return std::string(R"nax(
     using Q = omlx_gqmm::AffineQ<T, GS, BITS>;
     using G = omlx_gqmm::Geo<BM, BK>;
     using WT = typename Q::WT;
@@ -851,7 +912,7 @@ inline constexpr auto split_act_source = R"nax(
         simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup);
     Q q{up_row ? su : scales, up_row ? bu : biases};
     const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);
-    const omlx_gqmm::ActArgs<T> args{lim[0]};
+)nax") + operands + R"nax(
     if constexpr (SCHED == 1) {
         omlx_gqmm::gather_db<T, Q, G, EPI, true, true>(
             x, rmap, w_sel, q, desc, y_col, y, params[0],
@@ -864,5 +925,11 @@ inline constexpr auto split_act_source = R"nax(
             thread_index_in_simdgroup, args);
     }
 )nax";
+}
+
+// The weighted epilogue also reads the FP32 row_w input and FP32 limit.
+inline std::string split_weighted_act_source() {
+    return split_act_source("    const omlx_gqmm::ActArgs<T> args{T(0), 0, 0, 0, 0, 0, lim[0], row_w};\n");
+}
 
 } // namespace vf::omlx_moe::seg

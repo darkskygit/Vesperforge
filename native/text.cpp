@@ -4,6 +4,7 @@
 #include "deepseek41.hpp"
 #include "deepseek41_calib.hpp"
 #include "deepseek41_quant.hpp"
+#include "dsv41_prefill_seg.hpp"
 #include "cohort_types.hpp"
 #include "flash_geometry.hpp"
 #include "flash_batch_attention.hpp"
@@ -7074,6 +7075,13 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             if (weights.oqh) {
                 vf::check_deepseek_oqh(deepseek);
+            }
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const auto experts = deepseek.layer_key(layer) + ".ffn.experts";
+                const auto* rotation = weights.rotation(experts);
+                if (!rotation || rotation->gate == rotation->up) {
+                    vf::dsv41_prefill_seg::prewarm(weights, experts, cfg.hidden_size, cfg.swiglu_limit);
+                }
             }
             return;
         }

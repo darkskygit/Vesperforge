@@ -49,7 +49,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
         "vf_flash_prefill_seg_gate_up",
         {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
          "lim", "rmap"},
-        {"y"}, omlx_moe::seg::split_act_source, gp::seg_header());
+        {"y"}, omlx_moe::seg::split_act_source(), gp::seg_header());
     const auto& plan = tiles.plan;
     const int half_n = gate.weight.shape(1);
     const int n = half_n * 2;
