@@ -793,7 +793,7 @@ fn external_draft_plan(
     plan: Plan,
 ) -> Result<(Plan, bool), (&'static str, String)> {
     let draft_sdpa = kind == precision::ModelKind::Qwen27 && plan == Plan::C_VERIFY_NAX_SDPA;
-    let mut wide = if matches!(mode, PrecisionMode::Auto | PrecisionMode::Fast)
+    let mut wide = if mode.allows_certified_defaults()
         && (plan.is_exact() || draft_sdpa)
         && prefer_wide
         && width >= 2
@@ -3413,9 +3413,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
         let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;
-        if options.precision == PrecisionMode::Fast && target_kind != precision::ModelKind::Qwen27 {
-            return Err("--draft-model requires --precision exact or --precision auto for this model".into());
-        }
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
         if matches!(
             target_kind,

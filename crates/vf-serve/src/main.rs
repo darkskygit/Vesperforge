@@ -36,7 +36,7 @@ Without --config or --model, reads $VESPERFORGE_HOME/vesperforge.toml
       --host IP                        Override the listening IP
       --port PORT                      Override the listening port
       --bearer-token-env ENV           Read the token from ENV
-      --precision MODE                 auto or exact
+      --precision MODE                 auto, exact or fast
       --no-preload                     Defer model loading until the first request in model mode
       --database PATH                  Set the SQLite path
       --context-cache DIR              Set the cache directory
@@ -141,11 +141,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             }
             "--precision" => {
                 opts.model_only_option = Some(flag.into());
-                let precision = text()?;
-                if !matches!(precision.as_str(), "auto" | "exact") {
-                    return Err("--precision must be auto or exact".into());
-                }
-                opts.model_entry.precision = precision.parse()?;
+                opts.model_entry.precision = text()?.parse()?;
             }
             "--no-preload" if inline.is_none() => {
                 opts.model_only_option = Some(flag.into());
@@ -579,6 +575,23 @@ mod tests {
 
         let err = parse_args(["--no-preload"].map(OsString::from)).err().unwrap();
         assert_eq!(err, "--no-preload requires --model");
+    }
+
+    #[test]
+    fn parse_args_accepts_auto_exact_and_fast_precision() {
+        for (raw, expected) in [
+            ("auto", vesperforge::precision::PrecisionMode::Auto),
+            ("exact", vesperforge::precision::PrecisionMode::Exact),
+            ("fast", vesperforge::precision::PrecisionMode::Fast),
+        ] {
+            let Command::Serve(opts) =
+                parse_args(["--model", "/tmp/inkling2", "--precision", raw].map(OsString::from)).unwrap()
+            else {
+                panic!("expected serve command");
+            };
+            assert_eq!(opts.model_entry.precision, expected);
+        }
+        assert!(parse_args(["--model", "/tmp/inkling2", "--precision", "lossy"].map(OsString::from)).is_err());
     }
 
     #[test]

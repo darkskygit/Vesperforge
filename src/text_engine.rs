@@ -825,15 +825,16 @@ impl TextEngine {
             self.prefill_cursor = lead + 1;
         }
         let facts = self.device.facts(lead);
-        let cohort =
-            !facts.has_media && self.slot(lead).readout.greedy() && facts.mode == PrecisionMode::Auto;
+        let cohort = !facts.has_media
+            && self.slot(lead).readout.greedy()
+            && facts.mode.allows_certified_defaults();
         let group: Vec<usize> = if cohort {
             candidates.into_iter()
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
                     !other.has_media
                         && self.lanes[slot].as_ref().expect("open lane").readout.greedy()
-                        && other.mode == facts.mode
+                        && other.mode.allows_certified_defaults()
                         && other.plan.for_prefill() == facts.plan.for_prefill()
                 })
                 .take(MAX_BATCH)
@@ -2299,8 +2300,10 @@ mod tests {
             for short_slot in 0..lane_count {
                 for (mode, greedy) in [
                     (PrecisionMode::Auto, true),
+                    (PrecisionMode::Fast, true),
                     (PrecisionMode::Exact, true),
                     (PrecisionMode::Auto, false),
+                    (PrecisionMode::Fast, false),
                 ] {
                     let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
                     let lanes: Vec<_> = (0..lane_count).map(|slot| {
@@ -2318,7 +2321,7 @@ mod tests {
                     }).collect();
                     assert_eq!(started, [lanes[short_slot]]);
                     let calls = calls.borrow();
-                    if mode == PrecisionMode::Auto && greedy {
+                    if mode.allows_certified_defaults() && greedy {
                         let mut group = vec![short_slot];
                         group.extend((0..lane_count).filter(|&slot| slot != short_slot).take(MAX_BATCH - 1));
                         assert_eq!(calls[0], Call::Cohort(group));
@@ -2346,6 +2349,31 @@ mod tests {
         let calls = calls.borrow();
         assert_eq!(calls[0], Call::Cohort(vec![2, 3, 1, 0]));
         assert_eq!(calls[2], Call::Cohort(vec![3, 2, 1, 0]));
+    }
+
+    #[test]
+    fn auto_and_fast_share_prefill_cohort_only_when_prefill_plans_match() {
+        // Matching prefill plans (`C_BAILING_PREFILL`) form one ragged cohort across Auto and Fast.
+        let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let mut auto_lane = spec(1024, 1, PrecisionMode::Auto, true, false);
+        auto_lane.open.plan = Plan::C_BAILING_PREFILL;
+        let mut fast_lane = spec(2048, 1, PrecisionMode::Fast, true, false);
+        fast_lane.open.plan = Plan::C_BAILING_PREFILL | Plan::K_QWEN_KV_Q8;
+        engine.admit(auto_lane).unwrap();
+        engine.admit(fast_lane).unwrap();
+        engine.tick();
+        assert_eq!(calls.borrow()[0], Call::Cohort(vec![0, 1]));
+
+        // Divergent prefill plans (`EXACT` vs `C_TF32_PREFILL`) stay isolated.
+        let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let mut auto_lane = spec(1024, 1, PrecisionMode::Auto, true, false);
+        auto_lane.open.plan = Plan::EXACT;
+        let mut fast_lane = spec(2048, 1, PrecisionMode::Fast, true, false);
+        fast_lane.open.plan = Plan::C_TF32_PREFILL;
+        engine.admit(auto_lane).unwrap();
+        engine.admit(fast_lane).unwrap();
+        engine.tick();
+        assert_eq!(calls.borrow()[0], Call::Prefill(0));
     }
 
     #[test]

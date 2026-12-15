@@ -33,6 +33,12 @@ impl PrecisionMode {
             Self::Fast => "fast",
         }
     }
+
+    /// True when the mode inherits certified `auto` defaults (MTP, GLM sparse NAX, ragged cohort
+    /// prefill and certified plans). `Exact` keeps bit-exact paths only.
+    pub const fn allows_certified_defaults(self) -> bool {
+        matches!(self, Self::Auto | Self::Fast)
+    }
 }
 
 impl FromStr for PrecisionMode {
@@ -1158,6 +1164,9 @@ mod tests {
         assert_eq!("auto".parse::<PrecisionMode>(), Ok(PrecisionMode::Auto));
         assert_eq!("exact".parse::<PrecisionMode>(), Ok(PrecisionMode::Exact));
         assert_eq!("fast".parse::<PrecisionMode>(), Ok(PrecisionMode::Fast));
+        assert!(PrecisionMode::Auto.allows_certified_defaults());
+        assert!(PrecisionMode::Fast.allows_certified_defaults());
+        assert!(!PrecisionMode::Exact.allows_certified_defaults());
         assert!("Exact".parse::<PrecisionMode>().is_err());
         let mode: PrecisionMode = serde_json::from_str("\"fast\"").unwrap();
         assert_eq!(mode, PrecisionMode::Fast);

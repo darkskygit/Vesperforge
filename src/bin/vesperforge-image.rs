@@ -538,11 +538,10 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
                 });
             }
             "--precision" => {
-                options.precision = Some(match text()?.as_str() {
-                    "exact" => DenoisePrecision::Exact,
-                    "auto" => DenoisePrecision::Auto,
-                    "fast" => DenoisePrecision::Fast,
-                    _ => return Err("Use exact, auto or fast for --precision.".into()),
+                options.precision = Some(match text()?.parse::<vesperforge::precision::PrecisionMode>()? {
+                    vesperforge::precision::PrecisionMode::Exact => DenoisePrecision::Exact,
+                    vesperforge::precision::PrecisionMode::Auto => DenoisePrecision::Auto,
+                    vesperforge::precision::PrecisionMode::Fast => DenoisePrecision::Fast,
                 });
             }
             "--sampler" => options.sampler = Some(CliSampler::parse(&text()?)?),

@@ -54,7 +54,7 @@ Options:
       --raw              Encode the prompt without applying a chat template
       --hide-thinking    Hide reasoning tokens on stdout in --prompt runs
   -q, --quiet            Suppress non-error status and note lines on stderr
-      --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
+      --glm-sparse-nax   Enable GLM long indexed NAX prefill (default for GLM under --precision auto and fast)
       --wired-gib N      Process-local Metal wired limit in GiB
       --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
       --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
@@ -1545,8 +1545,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Ok(());
     }
 
-    // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
-    // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
+    // Under `auto` and `fast`, GLM defaults to long indexed NAX prefill, a host-admitted wired
+    // budget and a 2 GiB MLX cache; explicit flags and `--precision exact` keep their meaning.
     if checkpoint.ernie55 && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
@@ -1601,10 +1601,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let draft_setup = if let Some(draft_dir) = &options.draft_model
         && sampling.supports_dflash2()
     {
-        let (target_kind, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
-        if options.precision == PrecisionMode::Fast && target_kind != precision::ModelKind::Qwen27 {
-            return Err("--draft-model requires --precision exact or --precision auto for this model".into());
-        }
+        let (_target_kind, target_spec) = vesperforge::text::TextModel::probe_dflash2_target(&model_path)?;
         let manifest = vesperforge::dflash2::load_and_validate_manifest(draft_dir, true)?;
         vesperforge::dflash2::check_target_compatibility(&manifest.config, &target_spec)?;
         let quant = options.draft_quant.unwrap_or(vesperforge::dflash2::DraftQuant::Q4);
@@ -2144,6 +2141,10 @@ mod batch_cli_tests {
             panic!("expected batch mode");
         };
         assert_eq!(exact.precision, PrecisionMode::Exact);
+        let Command::Batch(fast) = parse(&["--requests", "-", "--precision", "fast"]).unwrap() else {
+            panic!("expected batch mode");
+        };
+        assert_eq!(fast.precision, PrecisionMode::Fast);
         assert!(parse(&["--requests", "-", "--precision", "lossy"]).is_err());
         assert_eq!(options.sentinel, SentinelMode::Shadow);
         let Command::Batch(active) = parse(&["--requests", "-", "--sentinel", "active"]).unwrap() else {

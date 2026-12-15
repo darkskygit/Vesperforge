@@ -533,7 +533,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             cache_limit_bytes: Some(DEEPSEEK41_PREFILL_CACHE_BYTES),
         };
     }
-    let auto = input.precision == PrecisionMode::Auto && !env.candidate_plan;
+    let auto = input.precision.allows_certified_defaults() && !env.candidate_plan;
     let (defaults, auto_mtp, flash_mtp, glm_mtp, load_mtp) = match input.entry {
         Entry::Batch { streams } => {
             let defaults = auto && !input.comparison && !env.mtp_disabled();
@@ -1855,6 +1855,39 @@ mod tests {
     }
 
     #[test]
+    fn fast_mode_inherits_certified_auto_defaults_while_exact_disables_them() {
+        let env = EnvKnobs::default();
+        for (entry, checkpoint) in [
+            (Entry::Batch { streams: 4 }, GLM),
+            (Entry::Batch { streams: 4 }, FLASH),
+            (Entry::Batch { streams: 4 }, DENSE),
+            (Entry::Prompt, GLM),
+            (Entry::Serve, GLM),
+        ] {
+            let mut auto_in = input(entry);
+            auto_in.precision = PrecisionMode::Auto;
+            let mut fast_in = input(entry);
+            fast_in.precision = PrecisionMode::Fast;
+            let mut exact_in = input(entry);
+            exact_in.precision = PrecisionMode::Exact;
+
+            let auto_pol = resolve(&auto_in, &checkpoint, &env);
+            let fast_pol = resolve(&fast_in, &checkpoint, &env);
+            let exact_pol = resolve(&exact_in, &checkpoint, &env);
+
+            assert_eq!(fast_pol, auto_pol, "fast must match auto defaults for {entry:?} / {checkpoint:?}");
+            assert!(!exact_pol.auto_mtp, "exact must not enable auto_mtp for {entry:?}");
+            assert!(!exact_pol.flash_mtp, "exact must not enable flash_mtp for {entry:?}");
+            assert!(!exact_pol.glm_sparse_nax, "exact must not enable glm_sparse_nax for {entry:?}");
+        }
+        // Spot-check that GLM batch actually turns on certified defaults under Auto and Fast.
+        let mut glm_fast = input(Entry::Batch { streams: 4 });
+        glm_fast.precision = PrecisionMode::Fast;
+        let pol = resolve(&glm_fast, &GLM, &env);
+        assert!(pol.auto_mtp && pol.glm_mtp && pol.glm_sparse_nax);
+    }
+
+    #[test]
     fn checkpoint_probe_reads_model_type_and_nextn_index() {
         let dir = std::env::temp_dir().join(format!("vf-load-policy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1954,7 +1987,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_defaults_apply_under_auto_only() {
+    fn prompt_defaults_apply_under_auto_and_fast() {
         let env = EnvKnobs::default();
         let auto = resolve(&input(Entry::Prompt), &GLM, &env);
         assert_eq!(auto.load, ModelLoad::GlmSparseNax { mtp: false });
