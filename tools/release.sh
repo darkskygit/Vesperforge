@@ -2,23 +2,24 @@
 # Release helpers shared by `.github/workflows/release.yml` and local dry runs.
 #
 #   tools/release.sh mlx <dir>                  fetch pinned Apple MLX into <dir>/mlx
-#   tools/release.sh package <version> <mlx> <out>
+#   tools/release.sh package <version> <mlx> <out> [harness-binary]
 #                                               assemble, check and sign <out>/<name>/
 #   tools/release.sh smoke <out>/<name>         run the relocated binaries
 #   tools/release.sh archive <out>/<name>       write <name>.tar.gz and .sha256
 #   tools/release.sh stage-harness-web <bindgen-output> <new-stage>
-#   tools/release.sh package-harness <version> <binary> <out>
 set -euo pipefail
 
 MLX_VERSION=0.32.5
 MLX_WHEEL=mlx_metal-${MLX_VERSION}-py3-none-macosx_26_0_arm64.whl
 MLX_WHEEL_SHA256=b63657c86bcdce634536717b2415464da7b944ef09134cb96e90b3dc8ad043eb
 TARGET=aarch64-apple-darwin
-BINARIES=(
+ENGINE_BINARIES=(
   vesperforge
   vesperforge-serve
   vesperforge-image
   vesperforge-upscale
+)
+DEVELOPMENT_BINARIES=(
   vesperforge-bench
   vesperforge-check
   vesperforge-quality
@@ -54,10 +55,11 @@ fetch_mlx() {
 
 # Fails if any load command or string names a build-machine path.
 check_paths() {
-  local file=$1 leak
+  local file=$1 leak load_commands
   shift
+  load_commands=$(otool -l "$file" | tail -n +2)
   for leak in "$@"; do
-    if otool -l "$file" | grep -F -- "$leak" >/dev/null; then
+    if grep -F -- "$leak" <<< "$load_commands" >/dev/null; then
       die "$file: load commands mention $leak"
     fi
     if strings -a "$file" | grep -F -- "$leak" >/dev/null; then
@@ -67,18 +69,29 @@ check_paths() {
   done
 }
 
+check_minimum_macos() {
+  local file=$1 load_commands=$2 minos
+  minos=$(awk '/cmd LC_BUILD_VERSION/ { in_version = 1 } in_version && $1 == "minos" { print $2; exit }' <<< "$load_commands")
+  [[ $minos == 26.2 ]] || die "$file: expected minimum macOS version 26.2, got $minos"
+}
+
 package() {
-  local version=$1 mlx=$2 out=$3
+  local version=$1 mlx=$2 out=$3 harness=${4:-target/release/vesperforge-harness}
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid release version: $version"
+  [[ -f $harness && ! -L $harness && -x $harness ]] \
+    || die "expected a regular harness executable at $harness"
   local name=vesperforge-${version}-${TARGET}
   local root=$out/$name
+  local binary file load_commands rpaths
   local leaks=("$HOME" "$PWD" "$mlx")
   [[ -n ${RUNNER_TEMP:-} ]] && leaks+=("$RUNNER_TEMP")
   rm -rf "$root"
   mkdir -p "$root/bin" "$root/lib" "$root/include/mlx/backend/metal/kernels"
 
-  for binary in "${BINARIES[@]}"; do
+  for binary in "${ENGINE_BINARIES[@]}"; do
     install -m 755 "target/release/$binary" "$root/bin/$binary"
   done
+  install -m 755 "$harness" "$root/bin/vesperforge-harness"
   install -m 755 "$mlx/lib/libmlx.dylib" "$mlx/lib/libjaccl.dylib" "$root/lib/"
   install -m 644 "$mlx/lib/mlx.metallib" "$root/lib/"
   for file in "${RUNTIME_METAL_HEADERS[@]}"; do
@@ -97,32 +110,57 @@ package() {
 
   [[ $(otool -D "$root/lib/libmlx.dylib" | tail -1) == "@rpath/libmlx.dylib" ]] \
     || die "libmlx.dylib install name is not @rpath/libmlx.dylib"
-  for binary in "${BINARIES[@]}"; do
-    local file=$root/bin/$binary rpaths
-    otool -L "$file" | grep -F '@rpath/libmlx.dylib' >/dev/null \
+  for binary in "${ENGINE_BINARIES[@]}"; do
+    file=$root/bin/$binary
+    otool -L "$file" | awk '$1 == "@rpath/libmlx.dylib" { found = 1 } END { exit !found }' \
       || die "$binary does not load @rpath/libmlx.dylib"
-    rpaths=$(otool -l "$file" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')
+    load_commands=$(otool -l "$file")
+    rpaths=$(awk '/cmd LC_RPATH/ { getline; getline; print $2 }' <<< "$load_commands")
     [[ $rpaths == "@executable_path/../lib" ]] \
       || die "$binary rpaths are not exactly @executable_path/../lib: $rpaths"
+    check_minimum_macos "$file" "$load_commands"
     check_paths "$file" "${leaks[@]}"
   done
+  check_harness "$root/bin/vesperforge-harness" "${leaks[@]}" \
+    /opt/homebrew/ /usr/local/Cellar/ /usr/local/opt/
 
   for file in "$root"/lib/*.dylib "$root"/bin/*; do
     codesign --force --sign - "$file"
+    codesign --verify --strict "$file"
   done
   echo "packaged $root"
 }
 
+check_harness() {
+  local file=$1 load_commands dependencies
+  shift
+  [[ $(lipo -archs "$file") == arm64 ]] || die "harness must be arm64"
+  load_commands=$(otool -l "$file")
+  if grep -F 'cmd LC_RPATH' <<< "$load_commands" >/dev/null; then
+    die "unexpected harness rpath"
+  fi
+  check_minimum_macos "$file" "$load_commands"
+  dependencies=$(otool -L "$file")
+  if awk 'NR > 1 && ($1 !~ /^\/(usr\/lib|System\/Library)\// || $1 ~ /\/libmlx\.dylib$/) {
+    invalid = 1
+    print
+  } END { exit !invalid }' <<< "$dependencies"; then
+    die "harness loads a non-system library"
+  fi
+  check_paths "$file" "$@"
+}
+
 smoke() {
-  local root=$1
+  local root=$1 file binary
   for file in "${RUNTIME_METAL_HEADERS[@]}"; do
     [[ -f $root/$file ]] || die "missing bundled runtime Metal header $file"
   done
-  for binary in vesperforge vesperforge-serve vesperforge-image vesperforge-upscale; do
+  for binary in "${ENGINE_BINARIES[@]}" vesperforge-harness; do
     "$root/bin/$binary" --help >/dev/null || die "$binary --help failed"
-  done
-  for binary in vesperforge vesperforge-serve vesperforge-image vesperforge-upscale vesperforge-bench; do
     "$root/bin/$binary" --version >/dev/null || die "$binary --version failed"
+  done
+  for binary in "${DEVELOPMENT_BINARIES[@]}"; do
+    [[ ! -e $root/bin/$binary && ! -L $root/bin/$binary ]] || die "unexpected development binary $binary"
   done
   "$root/bin/vesperforge" probe --list >/dev/null || die "vesperforge probe --list failed"
   # One small case runs a worker through the check and the report.
@@ -199,51 +237,11 @@ except (OSError, ValueError) as error:
 PYTHON
 }
 
-package_harness() {
-  local version=$1 binary=$2 out=$3 target
-  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid harness version: $version"
-  [[ -f $binary && ! -L $binary && -x $binary ]] || die "expected a regular harness executable"
-  case "$(uname -s)" in
-    Darwin) target=$TARGET ;;
-    Linux) target="$(uname -m)-unknown-linux-gnu" ;;
-    *) die "unsupported harness package platform" ;;
-  esac
-  local root=$out/vesperforge-harness-${version}-${target}
-  mkdir -p "$out"
-  mkdir "$root"
-  mkdir "$root/bin"
-  install -m 755 "$binary" "$root/bin/vesperforge-harness"
-  install -m 644 LICENSE THIRD_PARTY.md "$root"
-
-  if [[ $target == "$TARGET" ]]; then
-    local file=$root/bin/vesperforge-harness load_commands dependencies
-    local leaks=("$HOME" "$PWD" /opt/homebrew/ /usr/local/Cellar/ /usr/local/opt/)
-    [[ -n ${RUNNER_TEMP:-} ]] && leaks+=("$RUNNER_TEMP")
-    [[ $(lipo -archs "$file") == arm64 ]] || die "harness must be arm64"
-    load_commands=$(otool -l "$file")
-    if grep -F 'cmd LC_RPATH' <<< "$load_commands" >/dev/null; then
-      die "unexpected harness rpath"
-    fi
-    local minos
-    minos=$(awk '/cmd LC_BUILD_VERSION/ { in_version = 1 } in_version && $1 == "minos" { print $2; exit }' <<< "$load_commands")
-    [[ $minos == 26.2 ]] || die "expected harness minimum macOS version 26.2, got $minos"
-    dependencies=$(otool -L "$file")
-    if awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { invalid = 1; print } END { exit !invalid }' <<< "$dependencies"; then
-      die "harness loads a non-system library"
-    fi
-    check_paths "$file" "${leaks[@]}"
-    codesign --force --sign - "$file"
-    codesign --verify --strict "$file"
-  fi
-  archive "$root"
-}
-
 case "${1:-}" in
   mlx)     fetch_mlx "${2:?missing dir}" ;;
-  package) package "${2:?missing version}" "${3:?missing mlx}" "${4:?missing out}" ;;
+  package) package "${2:?missing version}" "${3:?missing mlx}" "${4:?missing out}" "${5:-}" ;;
   smoke)   smoke "${2:?missing archive dir}" ;;
   archive) archive "${2:?missing archive dir}" ;;
   stage-harness-web) stage_harness_web "${2:?missing bindgen output}" "${3:?missing staging directory}" ;;
-  package-harness) package_harness "${2:?missing version}" "${3:?missing binary}" "${4:?missing out}" ;;
-  *)       die "usage: $0 {mlx|package|smoke|archive|stage-harness-web|package-harness} ..." ;;
+  *)       die "usage: $0 {mlx|package|smoke|archive|stage-harness-web} ..." ;;
 esac

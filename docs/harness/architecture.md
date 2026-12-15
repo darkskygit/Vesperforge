@@ -904,15 +904,14 @@ stay independent of HTTP and ACP.
 
 ## 12. Distribution and Source Builds
 
-The release workflow builds a standalone harness archive for Apple silicon on
-macOS 26.2 or newer. Download `vesperforge-harness-<version>-aarch64-apple-darwin.tar.gz`
-and its `.tar.gz.sha256` from the same GitHub release and verify the checksum
-with `shasum -a 256 -c`. Unpack the archive and run `bin/vesperforge-harness`
-from any directory. The archive contains the executable, license and
-third-party notices. The Web client is compiled into the executable. The
-harness connects to a model endpoint you provide and needs no local MLX
-installation. The inference archive and its Homebrew formula continue to
-distribute the inference and benchmark binaries with Apple MLX.
+Starting with v0.0.56, `brew install vesperforge` installs the harness and
+inference binaries together on Apple silicon with macOS 26.2 or newer. You can
+also download `vesperforge-<version>-aarch64-apple-darwin.tar.gz` and its
+`.tar.gz.sha256` from the same GitHub release. Verify the checksum with
+`shasum -a 256 -c`, unpack the archive and run `bin/vesperforge-harness`.
+The executable embeds the Web client and connects to a model endpoint you
+provide. It runs independently of the Apple MLX libraries bundled for the
+inference binaries.
 
 ```sh
 bin/vesperforge-harness --version
@@ -979,6 +978,7 @@ at compile time.
 assets=$(mktemp -d)
 wasm-bindgen --target web --out-dir "$assets/bindgen" web/target/wasm32-unknown-unknown/release/vf_web.wasm
 tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
+MACOSX_DEPLOYMENT_TARGET=26.2 \
 VF_HARNESS_EMBED_WEB_DIR="$assets/stage" \
   cargo build -p vf-harness --bin vesperforge-harness --features embed-web --release --locked
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the standalone harness archive and its relocated executable."""
+"""Check the Vesperforge release archive and its relocated harness."""
 
 import argparse
 from contextlib import contextmanager
@@ -17,6 +17,9 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 BINARY = "vesperforge-harness"
+BINARIES = {
+    "vesperforge", "vesperforge-serve", BINARY, "vesperforge-image", "vesperforge-upscale",
+}
 TIMEOUT = 15
 ENDPOINT = ("--model", "fixture", "--base-url", "http://127.0.0.1:1/v1")
 WASM_HEADER = b"\0asm\x01\0\0\0"
@@ -46,32 +49,44 @@ def sha256(path):
 
 
 def unpack(archive, version, destination):
-    check(archive.name.endswith(".tar.gz"), "expected a .tar.gz archive")
-    root = archive.name.removesuffix(".tar.gz")
-    check(root.startswith(f"{BINARY}-{version}-"), f"unexpected archive name: {archive.name}")
+    root = f"vesperforge-{version}-aarch64-apple-darwin"
+    check(archive.name == f"{root}.tar.gz", f"unexpected archive name: {archive.name}")
     digest = sha256(archive)
     checksum = archive.with_name(f"{archive.name}.sha256").read_text().split()
     check(checksum == [digest, archive.name], "archive checksum or checksum filename differs")
-    files = {
-        f"{root}/bin/{BINARY}": 0o755,
-        f"{root}/LICENSE": 0o644,
-        f"{root}/THIRD_PARTY.md": 0o644,
+    executables = {f"bin/{binary}" for binary in BINARIES}
+    documents = {"LICENSE", "THIRD_PARTY.md", "README.md"}
+    libraries = {"lib/libmlx.dylib", "lib/libjaccl.dylib", "lib/mlx.metallib"}
+    required_files = executables | documents | libraries
+    library_licenses = {"lib/MLX-LICENSE", "lib/METAL-CPP-LICENSE"}
+    headers = "include/mlx/backend/metal/kernels/"
+    directories = {
+        "", "bin", "lib", "include", "include/mlx", "include/mlx/backend",
+        "include/mlx/backend/metal", headers.rstrip("/"),
     }
-    directories = {root, f"{root}/bin"}
     with tarfile.open(archive, "r:gz") as package:
         seen = set()
         for member in package:
             name = member.name
-            check(name not in seen, f"duplicate archive entry: {name}")
-            seen.add(name)
-            if name in directories:
+            top, _, relative = name.partition("/")
+            check(top == root and not {"", ".", ".."}.intersection(name.split("/"))
+                  and "\\" not in name, f"invalid archive path: {name}")
+            check(relative not in seen, f"duplicate archive entry: {name}")
+            seen.add(relative)
+            if relative in directories or (relative.startswith(headers) and member.isdir()):
                 check(member.isdir(), f"expected directory: {name}")
             else:
-                check(name in files, f"unexpected archive entry: {name}")
+                check(relative in required_files or relative in library_licenses
+                      or (relative.startswith(headers) and relative.endswith(".h")),
+                      f"unexpected archive entry: {name}")
                 check(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and member.size > 0,
                       f"expected a regular, nonempty file: {name}")
-                check(member.mode == files[name], f"unexpected permissions: {name}")
-        check(seen == directories | files.keys(), "incomplete archive")
+                if relative in executables:
+                    check(member.mode == 0o755, f"unexpected permissions: {name}")
+                elif relative in documents:
+                    check(member.mode == 0o644, f"unexpected permissions: {name}")
+        missing = (required_files | {"", "bin", "lib"}) - seen
+        check(not missing, f"incomplete archive, missing: {', '.join(sorted(missing))}")
         package.extractall(destination, filter="data")
     binary = destination / root / "bin" / BINARY
     if sys.platform == "darwin":

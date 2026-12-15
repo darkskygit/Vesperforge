@@ -392,19 +392,20 @@ brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
 brew install vesperforge
 ```
 
-The archives are also attached to each
-[GitHub release](https://github.com/darkskygit/Vesperforge/releases):
-`bin/` holds the binaries, `lib/` the bundled MLX they load through
-`@executable_path/../lib`, and `include/` the runtime Metal headers compiled
-inline by custom kernels, so the unpacked directory can live anywhere.
+Starting with v0.0.56, each
+[GitHub release](https://github.com/darkskygit/Vesperforge/releases) includes
+one `vesperforge-<version>-aarch64-apple-darwin.tar.gz` archive. Verify its
+companion `.tar.gz.sha256` with `shasum -a 256 -c` before unpacking. The
+`bin/` directory holds the inference binaries and `vesperforge-harness`.
+The inference binaries find the bundled MLX in `lib/` through
+`@executable_path/../lib` and compile custom kernels with the runtime Metal
+headers in `include/`. You can move the unpacked directory as a unit.
 
-### Standalone harness
+### Harness
 
-The release workflow publishes a separate
-`vesperforge-harness-<version>-aarch64-apple-darwin.tar.gz` for Apple silicon
-on macOS 26.2 or newer. Verify its companion `.tar.gz.sha256` and unpack it
-to get `bin/vesperforge-harness`. The executable serves the bundled Web
-client and Recovery and also supports ACP and JavaScript worker mode.
+Starting with v0.0.56, `brew install vesperforge` also installs
+`vesperforge-harness`. The executable serves the bundled Web client and
+Recovery and also supports ACP and JavaScript worker mode.
 It runs without Apple MLX and connects to a model endpoint you provide.
 If that endpoint serves one request at a time, pass `--streams N` to `serve` or
 `acp` so team runs share `N` model streams fairly. Without it, team model steps
@@ -430,9 +431,9 @@ libraries from the `mlx-metal` wheel into `<dir>/mlx`. Without `MLX_ROOT`,
 [oMLX](https://github.com/jundot/omlx) app; all sparse-attention, sampling,
 diffusion and super-resolution Metal kernels compile inline and run on any
 standard MLX `0.32.5` installation without external `.metallib` files.
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds, tests,
-packages and publishes the inference archive. A parallel job builds and tests
-the standalone harness, which is attached to the same release when ready.
+Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds and tests
+the inference binaries and the harness with its embedded Web client, then
+publishes them in one archive.
 
 ## Usage
 
