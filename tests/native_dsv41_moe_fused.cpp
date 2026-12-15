@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +188,8 @@ enum class OverlapKind {
     full_shared,
     disjoint,
     partial_random,
+    uniform,
+    global_reverse,
 };
 
 // Build deliberately unsorted raw router selections covering boundary expert ids 0 and E-1.
@@ -234,7 +237,7 @@ vf::dsv41::GateSelection make_unsorted_routes(int width,
         std::vector<uint32_t> row;
         row.reserve(static_cast<size_t>(topk));
         if (kind == OverlapKind::full_shared) {
-            // Every lane hits the exact same 6 experts in a different unsorted rotation.
+            // Every lane hits the exact same topk experts in a different unsorted rotation.
             for (int t = 0; t < topk; ++t) {
                 row.push_back(shared_set[static_cast<size_t>((t + l * 2 + 1) % topk)]);
             }
@@ -249,8 +252,30 @@ vf::dsv41::GateSelection make_unsorted_routes(int width,
             }
             // Reverse each row to exercise route sorting.
             std::reverse(row.begin(), row.end());
+        } else if (kind == OverlapKind::uniform) {
+            // Uniform round-robin spread across all experts.
+            std::set<uint32_t> lane_seen;
+            for (int t = 0; t < topk; ++t) {
+                uint32_t id = static_cast<uint32_t>((l * topk + t) % num_experts);
+                while (!lane_seen.insert(id).second) {
+                    id = (id + 1u) % static_cast<uint32_t>(num_experts);
+                }
+                row.push_back(id);
+            }
+            std::reverse(row.begin(), row.end());
+        } else if (kind == OverlapKind::global_reverse) {
+            // Globally descending expert ids from E-1 down to 0 across all rows.
+            std::set<uint32_t> lane_seen;
+            for (int t = 0; t < topk; ++t) {
+                const uint32_t flat = static_cast<uint32_t>(l * topk + t);
+                uint32_t id = last - (flat % static_cast<uint32_t>(num_experts));
+                while (!lane_seen.insert(id).second) {
+                    id = (id == 0u) ? last : (id - 1u);
+                }
+                row.push_back(id);
+            }
         } else {
-            // Mix of 4-way, 3-way, 2-way and unique hits with boundary ids 0 and E-1.
+            // Mix of high-overlap and unique hits with boundary ids 0 and E-1.
             std::set<uint32_t> lane_seen;
             auto push_unique = [&](uint32_t id) {
                 id %= static_cast<uint32_t>(num_experts);
@@ -261,8 +286,8 @@ vf::dsv41::GateSelection make_unsorted_routes(int width,
             };
             push_unique(last);
             if (l < 3) push_unique(0u);
-            if (l % 2 == 0) push_unique(127u);
-            if (l >= 1) push_unique(255u);
+            if (l % 2 == 0) push_unique(127u % static_cast<uint32_t>(num_experts));
+            if (l >= 1) push_unique(255u % static_cast<uint32_t>(num_experts));
             uint32_t state = seed + static_cast<uint32_t>(l) * 2654435761u;
             while (static_cast<int>(row.size()) < topk) {
                 state = state * 1664525u + 1013904223u;
@@ -382,9 +407,13 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
         const auto wact_got = width == 1
             ? fused::project_w13_swiglu_single(
                 x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit, true)
-            : fused::project_w13_swiglu_union(
-                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w,
-                fused::expert_union(sorted_idx), w13_bits, swiglu_limit, true);
+            : (width <= fused::kSmallMaxRows
+                ? fused::project_w13_swiglu_union(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w,
+                    fused::expert_union(sorted_idx), w13_bits, swiglu_limit, true)
+                : fused::project_w13_swiglu_union_compact(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w,
+                    fused::expert_union_compact(sorted_idx, num_experts), w13_bits, swiglu_limit, true));
         const std::string tag = std::string(label) + "_R" + std::to_string(width) + "_" + overlap_name;
         require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid_wact");
 
@@ -421,15 +450,22 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
         require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
     };
 
-    for (int width : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
-        run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
+    for (int width : {1, 2, 6, 16, 17, 32, 64, 96, 128}) {
+        if (width * topk <= num_experts) {
+            run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
+        } else {
+            run_width_overlap(width, OverlapKind::uniform, "uniform", static_cast<uint32_t>(101 + width));
+        }
         run_width_overlap(width, OverlapKind::partial_random, "partial", static_cast<uint32_t>(201 + width));
         run_width_overlap(width, OverlapKind::full_shared, "shared", static_cast<uint32_t>(301 + width));
+        if (width >= 17) {
+            run_width_overlap(width, OverlapKind::global_reverse, "reverse", static_cast<uint32_t>(401 + width));
+        }
     }
 
     weights.tensors.clear();
     mx::clear_cache();
-    std::printf("PASS [%s]: R=1,2,3,4,5,6,8,12,16 (disjoint/partial/shared) mid BF16 + rotated and unrotated output 0-ULP\n", label);
+    std::printf("PASS [%s]: R=1,2,6,16,17,32,64,96,128 (disjoint/uniform/partial/shared/reverse) mid BF16 + rotated and unrotated output 0-ULP\n", label);
 }
 
 // Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
@@ -509,7 +545,7 @@ void run_exhaustive_codes_and_guards() {
         }
 
         // Multirow routing is opt-out within the supported width and declines over the limit.
-        for (int multi_w : {2, 3, 4, 5, 6, 7, 16, 17}) {
+        for (int multi_w : {2, 3, 4, 5, 6, 7, 16, 17, 32, 64, 96, 128, 129}) {
             auto xm = make_distinct_lanes_bf16(multi_w, hidden, 65000u + static_cast<uint64_t>(multi_w));
             auto selm = make_unsorted_routes(multi_w, topk, num_experts, OverlapKind::partial_random,
                                              65010u + static_cast<uint32_t>(multi_w));
@@ -524,7 +560,7 @@ void run_exhaustive_codes_and_guards() {
             auto batch_opt = vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim);
             if (multi_w <= vf::dsv41::moe_fused::kMaxRows) {
                 require_true(batch_opt.has_value(),
-                             "R=2..16 must run fused MoE by default");
+                             "R=2..128 must run fused MoE by default");
                 auto x_exp = mx::expand_dims(mx::expand_dims(xm, 1), 2);
                 auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidxm, true, gs, w13_bits);
                 auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidxm, true, gs, w13_bits);
@@ -538,7 +574,7 @@ void run_exhaustive_codes_and_guards() {
                                   "exhaustive_batch_W" + std::to_string(multi_w));
             } else {
                 require_true(!batch_opt.has_value(),
-                             "R=17 must decline fused MoE by default");
+                             "R=129 must decline fused MoE by default");
             }
         }
 
@@ -550,15 +586,29 @@ void run_exhaustive_codes_and_guards() {
             auto expected = mx::astype(
                 vf::dsv41::swiglu_clamped(g, u, lim) * mx::expand_dims(mx::expand_dims(sw, -1), -1),
                 mx::bfloat16);
-            const auto table = fused::expert_union(ids);
-            auto actual = fused::project_w13_swiglu_union(
-                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
-            require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
-
+            const int r_rows = x.shape(0);
+            const bool use_compact = r_rows > fused::kSmallMaxRows;
+            array actual(0.0f);
             const auto down = mx::squeeze(weights.expert(expected, ids, ep + ".w2"), 2);
-            if (const auto bits = weights.quant(ep + ".w2").bits; bits == 2 || bits == 3) {
-                auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, bits);
-                require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+            const int w2_qbits = weights.quant(ep + ".w2").bits;
+            if (!use_compact) {
+                const auto table = fused::expert_union(ids);
+                actual = fused::project_w13_swiglu_union(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
+                require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
+                if (w2_qbits == 2 || w2_qbits == 3) {
+                    auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, w2_qbits);
+                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+                }
+            } else {
+                const auto table = fused::expert_union_compact(ids, num_experts);
+                actual = fused::project_w13_swiglu_union_compact(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
+                require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
+                if (w2_qbits == 2 || w2_qbits == 3) {
+                    auto union_down = fused::project_w2_union_compact(actual, w2_w, w2_s, w2_b, table, w2_qbits);
+                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+                }
             }
             const auto output = fused::project_routed(x, ids, sw, weights, ep, lim);
             require_true(output.has_value(), tag + " did not invoke fused MoE");
@@ -574,22 +624,52 @@ void run_exhaustive_codes_and_guards() {
                                mx::slice(short_w, {0, 0}, {2, k}), "constant_weight_topk" + std::to_string(k));
         }
 
-        // Two duplicated slots per row make this expert's hit count exceed the number of rows.
-        constexpr int wide = fused::kMaxRows;
+        // Exercise topk in {3, 6, 16} across wide rows with uniform, high-overlap, shared, and reverse routes.
+        for (int k : {3, 6, 16}) {
+            for (int rw : {17, 32, 64, 96, 128}) {
+                const auto rx = make_distinct_lanes_bf16(rw, hidden, 66000u + static_cast<uint64_t>(rw * 17 + k));
+                for (auto [kind, kname] : std::vector<std::pair<OverlapKind, const char*>>{
+                         {OverlapKind::uniform, "uniform"},
+                         {OverlapKind::partial_random, "partial"},
+                         {OverlapKind::full_shared, "shared"},
+                         {OverlapKind::global_reverse, "reverse"}}) {
+                    const auto rsel = make_unsorted_routes(
+                        rw, k, num_experts, kind, static_cast<uint32_t>(67000 + rw * 31 + k));
+                    const auto rord = mx::argsort(rsel.indices, -1);
+                    const auto rids = mx::take_along_axis(rsel.indices, rord, -1);
+                    const auto rsw = mx::take_along_axis(rsel.weights, rord, -1);
+                    check_union_routes(rx, rids, rsw,
+                                       "wide_R" + std::to_string(rw) + "_k" + std::to_string(k) + "_" + kname);
+                }
+            }
+        }
+
+        // Two duplicated slots per row make this expert's hit count exceed the number of rows (small and wide).
+        for (int wide : {fused::kSmallMaxRows, fused::kMaxRows}) {
+            const auto wx = make_distinct_lanes_bf16(wide, hidden, 65022u + static_cast<uint64_t>(wide));
+            const auto routes = make_unsorted_routes(wide, topk, num_experts, OverlapKind::full_shared,
+                                                     65023u + static_cast<uint32_t>(wide));
+            const auto repeated = mx::concatenate(
+                {mx::zeros({wide, 2}, mx::uint32), mx::slice(mx::sort(routes.indices, -1), {0, 2}, {wide, topk})}, 1);
+            check_union_routes(wx, repeated, routes.weights,
+                               "same_row_duplicate_experts_R" + std::to_string(wide));
+
+            auto padded = make_distinct_lanes_bf16(wide, hidden + 32, 65024u + static_cast<uint64_t>(wide));
+            auto view = mx::slice(padded, {0, 8}, {wide, hidden + 8});
+            mx::eval(view);
+            require_true(!view.flags().row_contiguous, "multirow activation slice is contiguous");
+            const auto order = mx::argsort(routes.indices, -1);
+            const auto ids = mx::take_along_axis(routes.indices, order, -1);
+            const auto sw = mx::take_along_axis(routes.weights, order, -1);
+            check_union_routes(view, ids, sw, "non_contiguous_union_rows_R" + std::to_string(wide));
+        }
+
+        const int wide = fused::kMaxRows;
         const auto wx = make_distinct_lanes_bf16(wide, hidden, 65022u);
         const auto routes = make_unsorted_routes(wide, topk, num_experts, OverlapKind::full_shared, 65023u);
-        const auto repeated = mx::concatenate(
-            {mx::zeros({wide, 2}, mx::uint32), mx::slice(mx::sort(routes.indices, -1), {0, 2}, {wide, topk})}, 1);
-        check_union_routes(wx, repeated, routes.weights, "same_row_duplicate_experts");
-
-        auto padded = make_distinct_lanes_bf16(wide, hidden + 32, 65024u);
-        auto view = mx::slice(padded, {0, 8}, {wide, hidden + 8});
-        mx::eval(view);
-        require_true(!view.flags().row_contiguous, "multirow activation slice is contiguous");
         const auto order = mx::argsort(routes.indices, -1);
         const auto ids = mx::take_along_axis(routes.indices, order, -1);
         const auto sw = mx::take_along_axis(routes.weights, order, -1);
-        check_union_routes(view, ids, sw, "non_contiguous_union_rows");
 
         // Guard test: non-contiguous sliced W=1 input must still match 0-ULP.
         auto x_pad = make_distinct_lanes_bf16(1, hidden + 32, 65003u);
@@ -610,10 +690,153 @@ void run_exhaustive_codes_and_guards() {
         weights.overrides.at(ep + ".w2") = vf::Quant{gs, 4};
         check_union_routes(wx, ids, sw, "union_with_4bit_w2");
 
+        // DSpark draft shape (E=128, topk=3) wide-batch check.
+        {
+            constexpr int draft_experts = 128;
+            constexpr int draft_topk = 3;
+            vf::Weights draft_weights;
+            auto dw1_w = make_exhaustive_packed(draft_experts, inter, hidden, w13_bits);
+            auto dw1_s = make_sb_bf16({draft_experts, inter, hidden / gs}, 68001u + w13_bits);
+            auto dw1_b = make_sb_bf16({draft_experts, inter, hidden / gs}, 68011u + w13_bits);
+            auto dw3_w = make_exhaustive_packed(draft_experts, inter, hidden, w13_bits);
+            auto dw3_s = make_sb_bf16({draft_experts, inter, hidden / gs}, 68021u + w13_bits);
+            auto dw3_b = make_sb_bf16({draft_experts, inter, hidden / gs}, 68031u + w13_bits);
+            auto dw2_w = make_exhaustive_packed(draft_experts, hidden, inter, w2_bits);
+            auto dw2_s = make_sb_bf16({draft_experts, hidden, inter / gs}, 68041u + w2_bits);
+            auto dw2_b = make_sb_bf16({draft_experts, hidden, inter / gs}, 68051u + w2_bits);
+            mx::eval(dw1_w, dw1_s, dw1_b, dw3_w, dw3_s, dw3_b, dw2_w, dw2_s, dw2_b);
+            auto dattach = [&](const std::string& key, array w, array s, array b, int bits) {
+                draft_weights.tensors.emplace(key + ".weight", std::move(w));
+                draft_weights.tensors.emplace(key + ".scales", std::move(s));
+                draft_weights.tensors.emplace(key + ".biases", std::move(b));
+                draft_weights.overrides.emplace(key, vf::Quant{gs, bits});
+                draft_weights.modes.emplace(key, vf::QuantMode::affine);
+            };
+            dattach(ep + ".w1", dw1_w, dw1_s, dw1_b, w13_bits);
+            dattach(ep + ".w3", dw3_w, dw3_s, dw3_b, w13_bits);
+            dattach(ep + ".w2", dw2_w, dw2_s, dw2_b, w2_bits);
+            for (int rw : {17, 64, 128}) {
+                const auto dx = make_distinct_lanes_bf16(rw, hidden, 68100u + static_cast<uint64_t>(rw));
+                const auto dsel = make_unsorted_routes(rw, draft_topk, draft_experts, OverlapKind::partial_random,
+                                                       68200u + static_cast<uint32_t>(rw));
+                const auto dord = mx::argsort(dsel.indices, -1);
+                const auto dids = mx::take_along_axis(dsel.indices, dord, -1);
+                const auto dsw = mx::take_along_axis(dsel.weights, dord, -1);
+                auto dxp = mx::expand_dims(mx::expand_dims(dx, 1), 2);
+                auto dg = draft_weights.expert(dxp, dids, ep + ".w1");
+                auto du = draft_weights.expert(dxp, dids, ep + ".w3");
+                auto dexp = mx::astype(
+                    vf::dsv41::swiglu_clamped(dg, du, lim) * mx::expand_dims(mx::expand_dims(dsw, -1), -1),
+                    mx::bfloat16);
+                auto ddown = mx::squeeze(draft_weights.expert(dexp, dids, ep + ".w2"), 2);
+                auto dout = fused::project_routed(dx, dids, dsw, draft_weights, ep, lim);
+                require_true(dout.has_value(), "dspark_E128_k3_R" + std::to_string(rw) + " did not use fused path");
+                require_zero_diff(compare_bf16(ddown, *dout), "dspark_E128_k3_R" + std::to_string(rw));
+            }
+            draft_weights.tensors.clear();
+        }
+
         weights.tensors.clear();
         mx::clear_cache();
     }
     std::printf("PASS [exhaustive_codes_and_guards]: all 2-bit/3-bit codes + bits 30..31 + V16 w2 + guards 0-ULP\n");
+}
+
+void run_cold_dram_bench() {
+    constexpr int num_experts = 384;
+    constexpr int hidden = 5120;
+    constexpr int inter = 2304;
+    constexpr int topk = 6;
+    constexpr int gs = 64;
+    constexpr float swiglu_limit = 7.0f;
+
+    // 64 MiB flush buffer to evict SLC between timed calls.
+    auto flush_buf = mx::zeros({16 << 20}, mx::uint32);
+    mx::eval(flush_buf);
+
+    for (auto [w13_bits, w2_bits, tag] : std::vector<std::tuple<int, int, const char*>>{
+             {2, 3, "b2_3"}, {3, 3, "b3_3"}}) {
+        vf::Weights weights;
+        const std::string ffn = "layer.ffn";
+        const std::string ep = ffn + ".experts";
+        const uint64_t base_seed = 90000u + static_cast<uint64_t>(w13_bits) * 100u + static_cast<uint64_t>(w2_bits);
+
+        auto w1_w = make_full_u32({num_experts, inter, (hidden * w13_bits) / 32}, base_seed + 1u);
+        auto w1_s = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 2u);
+        auto w1_b = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 3u);
+        auto w3_w = make_full_u32({num_experts, inter, (hidden * w13_bits) / 32}, base_seed + 4u);
+        auto w3_s = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 5u);
+        auto w3_b = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 6u);
+        auto w2_w = make_full_u32({num_experts, hidden, (inter * w2_bits) / 32}, base_seed + 7u);
+        auto w2_s = make_sb_bf16({num_experts, hidden, inter / gs}, base_seed + 8u);
+        auto w2_b = make_sb_bf16({num_experts, hidden, inter / gs}, base_seed + 9u);
+        mx::eval(w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, w2_w, w2_s, w2_b);
+
+        auto attach = [&](const std::string& key, array w, array s, array b, int bits) {
+            weights.tensors.emplace(key + ".weight", std::move(w));
+            weights.tensors.emplace(key + ".scales", std::move(s));
+            weights.tensors.emplace(key + ".biases", std::move(b));
+            weights.overrides.emplace(key, vf::Quant{gs, bits});
+            weights.modes.emplace(key, vf::QuantMode::affine);
+        };
+        attach(ep + ".w1", w1_w, w1_s, w1_b, w13_bits);
+        attach(ep + ".w3", w3_w, w3_s, w3_b, w13_bits);
+        attach(ep + ".w2", w2_w, w2_s, w2_b, w2_bits);
+        add_shared_experts(weights, ffn + ".shared_experts", hidden, inter, base_seed + 20u);
+
+        vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
+        cfg.swiglu_limit = swiglu_limit;
+
+        auto flush_slc = [&]() {
+            auto s = mx::sum(flush_buf);
+            mx::eval(s);
+            mx::synchronize();
+        };
+
+        for (int width : {16, 32, 64, 128}) {
+            auto x = make_distinct_lanes_bf16(width, hidden, base_seed + 100u + static_cast<uint64_t>(width));
+            auto sel = make_unsorted_routes(width, topk, num_experts, OverlapKind::partial_random,
+                                            static_cast<uint32_t>(base_seed + 200u + width));
+            mx::eval(x);
+
+            auto measure_us = [&](bool use_fused) {
+                if (use_fused) {
+                    unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+                } else {
+                    setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+                }
+                // Warmup
+                for (int i = 0; i < 2; ++i) {
+                    auto out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1);
+                    mx::eval(out);
+                    mx::synchronize();
+                }
+                constexpr int iters = 7;
+                std::vector<double> samples;
+                samples.reserve(iters);
+                for (int i = 0; i < iters; ++i) {
+                    flush_slc();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1);
+                    mx::eval(out);
+                    mx::synchronize();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                }
+                unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+                std::sort(samples.begin(), samples.end());
+                return samples[iters / 2];
+            };
+
+            const double stock_us = measure_us(false);
+            const double fused_us = measure_us(true);
+            std::printf("BENCH [%s E=%d topk=%d R=%d]: stock=%.1f us fused=%.1f us speedup=%.2fx\n",
+                        tag, num_experts, topk, width, stock_us, fused_us, stock_us / fused_us);
+        }
+        weights.tensors.clear();
+        mx::clear_cache();
+        mx::synchronize();
+    }
 }
 
 }  // namespace
@@ -621,12 +844,17 @@ void run_exhaustive_codes_and_guards() {
 int main(int argc, char** argv) {
     try {
         const bool full_experts = argc == 2 && std::string_view(argv[1]) == "--full-experts";
-        if (argc != 1 && !full_experts) {
-            std::fprintf(stderr, "usage: %s [--full-experts]\n", argv[0]);
+        const bool bench_only = argc == 2 && std::string_view(argv[1]) == "--bench";
+        if (argc != 1 && !full_experts && !bench_only) {
+            std::fprintf(stderr, "usage: %s [--full-experts|--bench]\n", argv[0]);
             return 2;
         }
         mx::set_default_device(mx::Device::gpu);
         mx::set_cache_limit(128 << 20);
+        if (bench_only) {
+            run_cold_dram_bench();
+            return 0;
+        }
         run_exhaustive_codes_and_guards();
         // Keep production matrix dimensions for each expert while bounding local memory.
         const int experts = full_experts ? 384 : 16 * 6;

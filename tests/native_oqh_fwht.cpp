@@ -1148,7 +1148,7 @@ void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
         mx::eval(out);
         const bool sorted = !exact && rows >= 64;
         const bool fused = ds::moe_fused::calls != before;
-        CHECK(fused == (fusable && rows <= ds::moe_fused::kMaxRows), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
+        CHECK(fused == (!sorted && fusable && rows <= ds::moe_fused::kMaxRows), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
               fused ? "ran" : "did not run");
         const auto miss = mismatches(out, ds_reference(w, ffn, x, sel, sorted));
         CHECK(miss == 0, "%s %s rows %d: %" PRIu64 " elements differ", b.tag, ffn.c_str(), rows, miss);
