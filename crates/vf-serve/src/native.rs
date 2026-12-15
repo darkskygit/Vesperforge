@@ -315,7 +315,7 @@ impl ContextStoreBackend for MemoryContextStore {
                 None => return false,
             },
         };
-        self.store.contains(id, BlockKey(*key), true)
+        self.store.contains(id, BlockKey(*key))
     }
 
     fn session_scope(&self, scope: &ContextScope) -> Option<CacheScope> {

@@ -12,6 +12,7 @@
 //! chunks, so its outputs match a prefill from zero bit for bit. Decoded rows never enter a
 //! snapshot: a decode step runs other kernels than the prefill chunk a later prompt runs.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -26,7 +27,7 @@ use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
 use crate::context_store::memory::SHARED_SCOPE;
 use crate::context_store::{
     BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore, KeyDomain, MemoryStore,
-    RecordId,
+    PayloadKind, RecordId,
 };
 use crate::deepseek41_loader::{PinnedShard, RegionDigest};
 use crate::moss_lora::Sha256;
@@ -166,10 +167,15 @@ impl Domain {
     }
 
     /// Chained keys of the blocks that end at 256, 512, ... up to `end`.
+    #[cfg(test)]
     fn blocks(&self, tokens: &[u32], end: usize) -> Vec<RecordId> {
+        self.chain(tokens, end).blocks
+    }
+
+    fn chain(&self, tokens: &[u32], end: usize) -> BlockChain {
         let mut chain = BlockChain::default();
         chain.extend_to(self, tokens, end);
-        chain.blocks
+        chain
     }
 
     fn anchor(&self, parent: BlockKey, end: usize, part: u64) -> RecordId {
@@ -185,6 +191,8 @@ impl Domain {
 #[derive(Clone, Debug, Default)]
 pub struct BlockChain {
     blocks: Vec<RecordId>,
+    /// The first part key of the anchor that ends on each block.
+    anchors: Vec<BlockKey>,
     /// Leading records of this prefill's export chain that a memory scope already stored.
     stored: usize,
     /// A memory scope evicted or could not fit a record of this prefill, so it stops capturing.
@@ -194,6 +202,7 @@ pub struct BlockChain {
 impl BlockChain {
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.anchors.clear();
         self.stored = 0;
         self.abandoned = false;
     }
@@ -202,6 +211,7 @@ impl BlockChain {
         let target = end / SNAPSHOT_BLOCK;
         if target < self.blocks.len() {
             self.blocks.truncate(target);
+            self.anchors.truncate(target);
         }
         if target > self.blocks.len() {
             let keys = domain.keys();
@@ -217,6 +227,7 @@ impl BlockChain {
                     .expect("aligned block keys are valid");
                 parent = Some(id.key);
                 self.blocks.push(id);
+                self.anchors.push(domain.anchor(id.key, stop, 0).key);
             }
         }
         &self.blocks
@@ -232,9 +243,72 @@ pub struct SnapshotPlan {
     pub tip: BlockKey,
     /// Leading tokens whose attention blocks live under the canonical domain.
     pub canonical_prefix: usize,
+    /// Keys of the blocks and anchors within `canonical_prefix`.
+    canonical: Domain,
     domain: Domain,
     parent: BlockKey,
     blocks: Vec<BlockKey>,
+    /// The first part key of the anchor that ends on each block.
+    anchors: Vec<BlockKey>,
+}
+
+impl SnapshotPlan {
+    fn keys(&self) -> ChainKeys<'_> {
+        ChainKeys {
+            canonical: &self.canonical,
+            canonical_blocks: self.canonical_prefix / SNAPSHOT_BLOCK,
+            domain: &self.domain,
+            parent: self.parent,
+            blocks: &self.blocks,
+            anchors: &self.anchors,
+        }
+    }
+}
+
+/// The keys of one snapshot chain. The first `canonical_blocks` blocks and the anchors that end
+/// on them use `canonical`, the rest use `domain`. `parent` names the anchor at the end.
+struct ChainKeys<'a> {
+    canonical: &'a Domain,
+    canonical_blocks: usize,
+    domain: &'a Domain,
+    parent: BlockKey,
+    blocks: &'a [BlockKey],
+    /// The first part key of the anchor that ends on each block.
+    anchors: &'a [BlockKey],
+}
+
+impl ChainKeys<'_> {
+    /// The anchor that ends on block `index`.
+    fn anchor(&self, index: usize, part: u64) -> BlockKey {
+        if part == 0 {
+            return self.anchors[index];
+        }
+        let domain = if index < self.canonical_blocks { self.canonical } else { self.domain };
+        domain.anchor(self.blocks[index], (index + 1) * SNAPSHOT_BLOCK, part).key
+    }
+
+    /// The anchor at the end of the chain.
+    fn tip(&self, part: u64) -> BlockKey {
+        self.domain.anchor(self.parent, self.blocks.len() * SNAPSHOT_BLOCK, part).key
+    }
+
+    /// Whether `id` is a block of this chain or the first part or metadata of one of its anchors.
+    fn holds(&self, id: &RecordId) -> bool {
+        let end = id.end as usize;
+        let Some(index) = (end / SNAPSHOT_BLOCK).checked_sub(1).filter(|&index| index < self.blocks.len()) else {
+            return false;
+        };
+        match id.kind {
+            PayloadKind::Attention => self.blocks[index] == id.key,
+            PayloadKind::Anchor => {
+                end.is_multiple_of(SNAPSHOT_BLOCK)
+                    && [0, RAGGED_META_PART].into_iter().any(|part| {
+                        self.anchor(index, part) == id.key
+                            || (index + 1 == self.blocks.len() && self.tip(part) == id.key)
+                    })
+            }
+        }
+    }
 }
 
 /// A snapshot located in the store, ready to stream block by block into a session.
@@ -588,7 +662,7 @@ impl CacheScope {
                     || if self.read_only { cache.store.indexed(key) } else { cache.store.contains(key) }
             }
             Records::Memory { store, scope } => {
-                Self::memory_scopes(*scope).any(|scope| store.contains(scope, key, !self.read_only))
+                Self::memory_scopes(*scope).any(|scope| store.contains(scope, key))
             }
         }
     }
@@ -615,6 +689,38 @@ impl CacheScope {
         cache.store.restore(key).ok().flatten()
     }
 
+    /// Make a used chain the most recent records of a memory store, in an order that evicts its
+    /// deepest records first: the anchor at the end, then each block from the deepest to the
+    /// root, every shallower anchor just before the block it ends on. A deeper snapshot needs
+    /// every shallower block, so evicting a few records falls back to the previous anchor
+    /// instead of dropping the whole prefix.
+    fn refresh(&self, chain: &ChainKeys<'_>) {
+        let Records::Memory { store, scope } = &self.records else { return };
+        if self.read_only {
+            return;
+        }
+        let scopes: Vec<u64> = Self::memory_scopes(*scope).collect();
+        let count = chain.blocks.len();
+        // Anchor slots from the deepest: `None` ends the chain, `Some(index)` ends on a block.
+        let slots: Vec<Option<usize>> = std::iter::once(None).chain((0..count).rev().map(Some)).collect();
+        let key = |slot: Option<usize>, part| slot.map_or_else(|| chain.tip(part), |index| chain.anchor(index, part));
+        let firsts: Vec<BlockKey> = slots.iter().map(|&slot| key(slot, 0)).collect();
+        let mut found = store.peek_many(&scopes, &firsts).into_iter();
+        let mut keys = Vec::with_capacity(2 * count + 1);
+        let mut push_anchor = |keys: &mut Vec<BlockKey>, slot: Option<usize>| {
+            let Some(Some(first)) = found.next() else { return };
+            let bytes: &[u8] = (*first).as_ref();
+            let parts = bytes.get(..ANCHOR_HEADER).map_or(1, |head| u64::from_le_bytes(head.try_into().unwrap()));
+            keys.extend([0, RAGGED_META_PART].into_iter().chain(1..parts).map(|part| key(slot, part)));
+        };
+        push_anchor(&mut keys, None);
+        for index in (0..count).rev() {
+            push_anchor(&mut keys, Some(index));
+            keys.push(chain.blocks[index]);
+        }
+        store.touch_many(&scopes, &keys);
+    }
+
     /// Locate the deepest canonical snapshot of `tokens` that ends at one of `boundaries`
     /// without reading any block or anchor payload bytes.
     pub fn probe(&self, domain: &Domain, tokens: &[u32], boundaries: &[usize]) -> Option<SnapshotPlan> {
@@ -622,11 +728,12 @@ impl CacheScope {
             return None;
         }
         let deepest = *boundaries.iter().max()?;
-        let chain = domain.blocks(tokens, deepest);
+        let chain = domain.chain(tokens, deepest);
         let mut ends = boundaries.to_vec();
         ends.sort_unstable_by(|a, b| b.cmp(a));
-        ends.into_iter().find_map(|end| {
-            let slice = &chain[..end / SNAPSHOT_BLOCK];
+        let plan = ends.into_iter().find_map(|end| {
+            let n = end / SNAPSHOT_BLOCK;
+            let slice = &chain.blocks[..n];
             let parent = slice.last()?.key;
             let tip = domain.anchor(parent, end, 0).key;
             if !self.present(tip) || !slice.iter().all(|block| self.present(block.key)) {
@@ -636,11 +743,16 @@ impl CacheScope {
                 end,
                 tip,
                 canonical_prefix: end,
+                canonical: domain.clone(),
                 domain: domain.clone(),
                 parent,
                 blocks: slice.iter().map(|block| block.key).collect(),
+                anchors: chain.anchors[..n].to_vec(),
             })
-        })
+        })?;
+        // A hit is about to be used. Admission may reclaim records before the load.
+        self.refresh(&plan.keys());
+        Some(plan)
     }
 
     /// Locate the deepest ragged snapshot of `tokens` that ends at one of `boundaries`,
@@ -657,14 +769,13 @@ impl CacheScope {
             return None;
         }
         let deepest = *boundaries.iter().max()?;
-        let ragged_chain = ragged.blocks(tokens, deepest);
-        let mut canonical_chain: Option<Vec<RecordId>> = None;
+        let ragged_chain = ragged.chain(tokens, deepest);
+        let mut canonical_chain: Option<BlockChain> = None;
         let mut ends = boundaries.to_vec();
         ends.sort_unstable_by(|a, b| b.cmp(a));
-        ends.into_iter().find_map(|end| {
+        let plan = ends.into_iter().find_map(|end| {
             let n = end / SNAPSHOT_BLOCK;
-            let r_slice = &ragged_chain[..n];
-            let parent = r_slice.last()?.key;
+            let parent = ragged_chain.blocks[..n].last()?.key;
             let tip = ragged.anchor(parent, end, 0).key;
             if !self.present(tip) {
                 return None;
@@ -674,35 +785,35 @@ impl CacheScope {
                 return None;
             }
             let c_blocks = canonical_prefix / SNAPSHOT_BLOCK;
+            let hybrid = |c_blocks: usize, c_chain: &BlockChain| {
+                let blocks: Vec<BlockKey> = c_chain.blocks[..c_blocks]
+                    .iter()
+                    .chain(&ragged_chain.blocks[c_blocks..n])
+                    .map(|block| block.key)
+                    .collect();
+                let anchors = [&c_chain.anchors[..c_blocks], &ragged_chain.anchors[c_blocks..n]].concat();
+                blocks.iter().all(|&key| self.present(key)).then(|| SnapshotPlan {
+                    end,
+                    tip,
+                    canonical_prefix: c_blocks * SNAPSHOT_BLOCK,
+                    canonical: canonical.clone(),
+                    domain: ragged.clone(),
+                    parent,
+                    blocks,
+                    anchors,
+                })
+            };
             if c_blocks > 0 {
-                let c_chain = canonical_chain.get_or_insert_with(|| canonical.blocks(tokens, deepest));
-                let mut keys = Vec::with_capacity(n);
-                keys.extend(c_chain[..c_blocks].iter().map(|block| block.key));
-                keys.extend(r_slice[c_blocks..].iter().map(|block| block.key));
-                if keys.iter().all(|&key| self.present(key)) {
-                    return Some(SnapshotPlan {
-                        end,
-                        tip,
-                        canonical_prefix,
-                        domain: ragged.clone(),
-                        parent,
-                        blocks: keys,
-                    });
+                let c_chain = canonical_chain.get_or_insert_with(|| canonical.chain(tokens, deepest));
+                if let Some(plan) = hybrid(c_blocks, c_chain) {
+                    return Some(plan);
                 }
             }
-            let keys: Vec<BlockKey> = r_slice.iter().map(|block| block.key).collect();
-            if !keys.iter().all(|&key| self.present(key)) {
-                return None;
-            }
-            Some(SnapshotPlan {
-                end,
-                tip,
-                canonical_prefix: 0,
-                domain: ragged.clone(),
-                parent,
-                blocks: keys,
-            })
-        })
+            hybrid(0, &ragged_chain)
+        })?;
+        // A hit is about to be used. Admission may reclaim records before the load.
+        self.refresh(&plan.keys());
+        Some(plan)
     }
 
     fn read_ragged_prefix(&self, ragged: &Domain, parent: BlockKey, end: usize) -> Option<usize> {
@@ -777,6 +888,7 @@ impl CacheScope {
         if paging.is_none() && !plan.blocks.iter().all(|&key| self.present(key)) {
             return None;
         }
+        self.refresh(&plan.keys());
         Some(Restored {
             end: plan.end,
             tip: plan.tip,
@@ -978,6 +1090,7 @@ impl CacheScope {
         }
         let prior = state.stored;
         let ragged_chain: Vec<RecordId> = state.extend_to(domain, tokens, end).to_vec();
+        let ragged_anchors = state.anchors.clone();
         let parent = ragged_chain.last()?.key;
         let tip = domain.anchor(parent, end, 0);
         let target = self.target();
@@ -997,17 +1110,26 @@ impl CacheScope {
             self.present(key) || queued.contains_key(&(target, key))
         };
         let meta_id = canonical.as_ref().map(|_| domain.anchor(parent, end, RAGGED_META_PART));
+        let canonical_domain = canonical.as_ref().map(|canonical| canonical.0);
         let mut local_canon = BlockChain::default();
         let mut hybrid_buf = Vec::new();
+        let mut anchors = ragged_anchors.clone();
         let (chain, shared_prefix): (&[RecordId], usize) = match canonical {
             Some((canon_domain, canon_chain, hint_prefix)) if hint_prefix >= SNAPSHOT_BLOCK => {
                 let capped = hint_prefix.min(end) / SNAPSHOT_BLOCK * SNAPSHOT_BLOCK;
-                let canon_chain = match canon_chain {
-                    Some(chain) => chain.extend_to(canon_domain, tokens, capped),
-                    None => local_canon.extend_to(canon_domain, tokens, capped),
+                let canon: &BlockChain = match canon_chain {
+                    Some(chain) => {
+                        chain.extend_to(canon_domain, tokens, capped);
+                        chain
+                    }
+                    None => {
+                        local_canon.extend_to(canon_domain, tokens, capped);
+                        &local_canon
+                    }
                 };
                 // Reuse only the contiguous leading prefix that is still stored in canonical.
-                let shared_blocks = canon_chain
+                let shared_blocks = canon
+                    .blocks
                     .iter()
                     .take_while(|block| stored(block.key, queued))
                     .count();
@@ -1017,15 +1139,38 @@ impl CacheScope {
                     && self.present(tip.key)
                     && ragged_chain.iter().all(|block| self.present(block.key))
                 {
+                    let blocks: Vec<BlockKey> = ragged_chain.iter().map(|block| block.key).collect();
+                    self.refresh(&ChainKeys {
+                        canonical: domain,
+                        canonical_blocks: 0,
+                        domain,
+                        parent,
+                        blocks: &blocks,
+                        anchors: &ragged_anchors,
+                    });
                     return Some(tip.key);
                 }
                 hybrid_buf.reserve(ragged_chain.len());
-                hybrid_buf.extend_from_slice(&canon_chain[..shared_blocks]);
+                hybrid_buf.extend_from_slice(&canon.blocks[..shared_blocks]);
                 hybrid_buf.extend_from_slice(&ragged_chain[shared_blocks..]);
+                anchors[..shared_blocks].copy_from_slice(&canon.anchors[..shared_blocks]);
                 (&hybrid_buf, shared_blocks * SNAPSHOT_BLOCK)
             }
             _ => (&ragged_chain[..], 0),
         };
+        let block_keys: Vec<BlockKey> = chain.iter().map(|block| block.key).collect();
+        let keys = ChainKeys {
+            canonical: canonical_domain.unwrap_or(domain),
+            canonical_blocks: shared_prefix / SNAPSHOT_BLOCK,
+            domain,
+            parent,
+            blocks: &block_keys,
+            anchors: &anchors,
+        };
+        // A memory capture never evicts its own chain: its blocks and, until it writes its own
+        // anchor, the anchors of the shallower snapshots it extends.
+        let writing_anchor = Cell::new(false);
+        let keep = |id: &RecordId| (id.kind == PayloadKind::Attention || !writing_anchor.get()) && keys.holds(id);
         // A record this prefill already stored in memory and now misses was evicted. Exporting
         // it again would evict the next older record in turn, so each record is exported at most
         // once per prefill and the lane stops capturing until its prefill restarts.
@@ -1050,13 +1195,13 @@ impl CacheScope {
         if !anchor {
             if missing.is_empty() {
                 settle(true);
-                return Some(parent);
+                return self.refreshed(&keys, Some(parent));
             }
             let mut queued_blocks = 0_usize;
             let exported = export(&missing, &mut |record| match record {
                 SnapshotRecord::Block { end, bytes, cells } => {
                     let id = chain[end / SNAPSHOT_BLOCK - 1];
-                    let ok = self.enqueue(queued, target, weights, id, bytes, cells, &[]).is_some();
+                    let ok = self.enqueue(queued, target, weights, id, bytes, cells, &[], &keep).is_some();
                     if ok {
                         queued_blocks += 1;
                     }
@@ -1064,48 +1209,64 @@ impl CacheScope {
                 }
                 SnapshotRecord::Anchor { .. } => true,
             });
-            return settle(exported && queued_blocks == missing.len()).then_some(parent);
+            let result = settle(exported && queued_blocks == missing.len()).then_some(parent);
+            return self.refreshed(&keys, result);
         }
         let meta_stored = meta_id.is_none_or(|id| shared_prefix == 0 || stored(id.key, queued));
         // A stored first anchor part implies the other parts, because it is written only after
         // them. This check reads no payload.
         if stored(tip.key, queued) && missing.is_empty() && meta_stored {
             settle(true);
-            return Some(tip.key);
+            return self.refreshed(&keys, Some(tip.key));
         }
         let mut complete = false;
         let exported = export(&missing, &mut |record| match record {
             SnapshotRecord::Block { end, bytes, cells } => {
                 let id = chain[end / SNAPSHOT_BLOCK - 1];
-                self.enqueue(queued, target, weights, id, bytes, cells, &[]).is_some()
+                self.enqueue(queued, target, weights, id, bytes, cells, &[], &keep).is_some()
             }
             SnapshotRecord::Anchor { bytes, .. } => {
+                writing_anchor.set(true);
                 let head = bytes.len().min(MAX_PAYLOAD_BYTES - ANCHOR_HEADER);
                 let parts = 1 + (bytes.len() - head).div_ceil(MAX_PAYLOAD_BYTES);
                 let mut first = Vec::with_capacity(head + ANCHOR_HEADER);
                 first.extend_from_slice(&(parts as u64).to_le_bytes());
                 first.extend_from_slice(&bytes[..head]);
+                let meta = (shared_prefix as u64).to_le_bytes();
+                let meta = meta_id.filter(|_| shared_prefix > 0).map(|id| (id, &meta[..], 0));
+                let tail = bytes[head..]
+                    .chunks(MAX_PAYLOAD_BYTES)
+                    .enumerate()
+                    .map(|(index, part)| (domain.anchor(parent, end, index as u64 + 1), part, 0));
+                // A memory store takes the anchor parts together, and only while every block of
+                // the chain is still stored, so it never keeps a part or an anchor alone.
+                if let Records::Memory { store, scope } = &self.records {
+                    let records: Vec<_> = meta.into_iter().chain(tail).chain([(tip, &first[..], 0)]).collect();
+                    complete = store.insert_many_keeping(*scope, &records, weights, &keep, &block_keys);
+                    return complete;
+                }
                 // The first part names the part count. Queue it last and require the metadata
                 // and every other part, so it never becomes durable without them.
                 let mut requires = Vec::with_capacity(parts);
                 let mut queue = |id, bytes: &[u8], requires: &mut Vec<CaptureTicket>| {
-                    self.enqueue(queued, target, weights, id, bytes, 0, &[]).map(|ticket| requires.push(ticket)).is_some()
+                    let ticket = self.enqueue(queued, target, weights, id, bytes, 0, &[], &keep);
+                    ticket.map(|ticket| requires.push(ticket)).is_some()
                 };
-                let meta_ok = match meta_id {
-                    Some(id) if shared_prefix > 0 => {
-                        queue(id, &(shared_prefix as u64).to_le_bytes(), &mut requires)
-                    }
-                    _ => true,
-                };
-                complete = meta_ok
-                    && bytes[head..].chunks(MAX_PAYLOAD_BYTES).enumerate().all(|(index, part)| {
-                        queue(domain.anchor(parent, end, index as u64 + 1), part, &mut requires)
-                    })
-                    && self.enqueue(queued, target, weights, tip, &first, 0, &requires).is_some();
+                complete = meta.into_iter().chain(tail).all(|(id, bytes, _)| queue(id, bytes, &mut requires))
+                    && self.enqueue(queued, target, weights, tip, &first, 0, &requires, &keep).is_some();
                 complete
             }
         });
-        settle(exported && complete).then_some(tip.key)
+        let result = settle(exported && complete).then_some(tip.key);
+        self.refreshed(&keys, result)
+    }
+
+    /// Order the chain of a snapshot that a store kept or wrote, then return `result`.
+    fn refreshed(&self, keys: &ChainKeys<'_>, result: Option<BlockKey>) -> Option<BlockKey> {
+        if result.is_some() {
+            self.refresh(keys);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1118,12 +1279,15 @@ impl CacheScope {
         bytes: &[u8],
         cells: usize,
         requires: &[CaptureTicket],
+        keep: &dyn Fn(&RecordId) -> bool,
     ) -> Option<CaptureTicket> {
         let cache = match &self.records {
             Records::Disk { cache, .. } => cache,
             // A record that every requirement precedes is complete once stored.
             Records::Memory { store, scope } => {
-                return store.insert(*scope, id, bytes, cells, weights).then(CaptureTicket::stored);
+                return store
+                    .insert_many_keeping(*scope, &[(id, bytes, cells)], weights, keep, &[])
+                    .then(CaptureTicket::stored);
             }
         };
         if self.wait_for_ring && !cache.ring.wait_for_space(bytes.len()) {
@@ -2271,8 +2435,8 @@ mod tests {
             .anchor(Some(v1_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
             .unwrap();
         let mut queued = HashMap::new();
-        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_block, b"legacy-v1-block", 0, &[]).is_some());
-        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_anchor, b"legacy-v1-anchor", 0, &[]).is_some());
+        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_block, b"legacy-v1-block", 0, &[], &|_| false).is_some());
+        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_anchor, b"legacy-v1-anchor", 0, &[], &|_| false).is_some());
         drop(queued);
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();
@@ -2376,6 +2540,14 @@ mod tests {
         // Growing again after truncation matches full recomputation.
         let end_4 = 4 * SNAPSHOT_BLOCK;
         assert_eq!(chain.extend_to(&domain, &tokens, end_4), domain.blocks(&tokens, end_4).as_slice());
+
+        // Each cached anchor key names the anchor that ends on its block, also after truncation.
+        let expected: Vec<BlockKey> = chain
+            .blocks
+            .iter()
+            .map(|block| domain.anchor(block.key, block.end as usize, 0).key)
+            .collect();
+        assert_eq!(chain.anchors, expected);
 
         // Clearing and rebuilding for a new prompt matches full recomputation.
         let other: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3)).map(|i| (i as u32) + 999).collect();
@@ -2606,10 +2778,11 @@ mod tests {
                 stopped = Some(boundary);
             }
         }
-        // Once the store evicted the lane's oldest block, the lane stops instead of exporting
-        // that block again, so it never copies more than its chain.
+        // Once the chain fills the store, the next block does not fit without evicting the
+        // chain itself, so the lane stops and never copies more than its chain.
         assert!(exported <= 10 * PAGE_BYTES, "exported {exported} bytes");
-        assert_eq!(stopped, Some(5));
+        assert_eq!(stopped, Some(4));
+        assert_eq!(store.stats().evictions, 0);
         assert!(chain.abandoned);
         chain.clear();
         assert!(!chain.abandoned && chain.stored == 0);
@@ -2660,6 +2833,172 @@ mod tests {
         assert_eq!(store_snapshot(&scope, &domain, &tokens, b"anchor"), tip);
         assert!(store.clear_weights(domain.weights) > 0);
         assert!(scope.probe(&domain, &tokens, &[768]).is_none());
+    }
+
+
+    /// Two turns of one conversation in a memory store of `limit` bytes: the first stores a
+    /// snapshot at 512, the second restores it and stores one at 1024 boundary by boundary.
+    /// Return the store, its scope, the domain, the tokens and whether the second turn stored.
+    fn two_turns(limit: u64) -> (Arc<MemoryStore>, CacheScope, Domain, Vec<u32>, bool) {
+        let tokens: Vec<u32> = (0..1280).collect();
+        let store = MemoryStore::new(limit);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([14; 32], vec![1]);
+        assert!(store_snapshot(&scope, &domain, &tokens[..512], b"first").is_some());
+        let plan = scope.probe(&domain, &tokens[..1024], &[256, 512, 768]).unwrap();
+        assert_eq!(plan.end, 512);
+        assert!(scope.load(&plan).is_some());
+        let mut chain = BlockChain::default();
+        let mut stored = true;
+        for end in [768, 1024] {
+            let export = |missing: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+                missing.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                    && sink(SnapshotRecord::Anchor { end, bytes: b"second" })
+            };
+            stored &= scope.store_parts(&domain, Some(&mut chain), None, &tokens, end, end == 1024, export).is_some();
+        }
+        (store, scope, domain, tokens, stored)
+    }
+
+    #[test]
+    fn memory_eviction_takes_the_deepest_snapshot_first_and_keeps_shallower_prefixes() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let boundaries = [256, 512, 768, 1024];
+        // Reclaimed records and the deepest prefix a later turn still restores. Every record is
+        // one page. The second turn leaves the anchor at 1024, blocks 4 and 3, the anchor at
+        // 512 and blocks 2 and 1 in eviction order.
+        for (reclaimed, expected) in [(0, Some(1024)), (1, Some(512)), (2, Some(512)), (3, Some(512)), (4, None)] {
+            let (store, scope, domain, tokens, stored) = two_turns(1 << 30);
+            assert!(stored);
+            assert_eq!(store.stats().records, 6);
+            assert_eq!(store.reclaim(reclaimed * PAGE_BYTES as u64), reclaimed * PAGE_BYTES as u64);
+            let hit = scope.probe(&domain, &tokens, &boundaries);
+            assert_eq!(hit.as_ref().map(|plan| plan.end), expected, "after reclaiming {reclaimed} records");
+            if let Some(plan) = hit {
+                assert!(scope.load(&plan).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn memory_restore_reads_leave_the_root_block_last_in_eviction_order() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let (store, scope, domain, tokens, _) = two_turns(1 << 30);
+        let plan = scope.probe(&domain, &tokens, &[1024]).unwrap();
+        let restored = scope.load(&plan).unwrap();
+        // A restore streams the blocks from the root. Reading changes no eviction order.
+        for index in 0..restored.block_count() {
+            assert!(restored.read_block(index).is_some());
+        }
+        drop(restored);
+        assert_eq!(store.reclaim(5 * PAGE_BYTES as u64), 5 * PAGE_BYTES as u64);
+        assert_eq!(store.stats().records, 1);
+        assert!(store.contains(SHARED_SCOPE, plan.blocks[0]));
+    }
+
+    #[test]
+    fn memory_capture_into_a_full_store_never_leaves_a_broken_snapshot() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        // Four pages hold the first snapshot and one more block. The second turn cannot fit
+        // without evicting the snapshot it extends, so it stops and keeps 512.
+        // Five pages hold the second snapshot once its anchor replaces the anchor at 512.
+        for (pages, stored, expected) in [(4, false, 512), (5, true, 1024)] {
+            let (store, scope, domain, tokens, done) = two_turns(pages * PAGE_BYTES as u64);
+            assert_eq!(done, stored, "{pages} pages");
+            let plan = scope.probe(&domain, &tokens, &[256, 512, 768, 1024]).expect("a restorable prefix");
+            assert_eq!(plan.end, expected, "{pages} pages");
+            assert!(scope.load(&plan).is_some());
+            // A capture that stopped wrote no anchor at 1024.
+            let tip = domain.anchor(domain.blocks(&tokens, 1024)[3].key, 1024, 0).key;
+            assert_eq!(store.contains(SHARED_SCOPE, tip), stored, "{pages} pages");
+            assert_eq!(store.stats().records, pages, "{pages} pages");
+            if !stored {
+                // The block past the last anchor goes first, so pressure keeps 512.
+                assert_eq!(store.reclaim(PAGE_BYTES as u64), PAGE_BYTES as u64);
+                let plan = scope.probe(&domain, &tokens, &[256, 512, 768, 1024]).expect("512 after pressure");
+                assert_eq!(plan.end, 512);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_ragged_capture_into_a_full_store_keeps_the_canonical_snapshot() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        // Five pages hold the canonical snapshot at 512 and the two ragged blocks. The ragged
+        // metadata and anchor need two more pages, and only the canonical anchor could make
+        // room, so the store takes neither and keeps 512.
+        let tokens: Vec<u32> = (0..1280).collect();
+        let store = MemoryStore::new(5 * PAGE_BYTES as u64);
+        let scope = CacheScope::memory(store.clone());
+        let canonical = Domain::new([16; 32], b"canonical".to_vec());
+        let ragged = Domain::new([16; 32], b"ragged".to_vec());
+        assert!(store_snapshot(&scope, &canonical, &tokens[..512], b"canonical").is_some());
+        let export = |missing: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+            missing.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"ragged" })
+        };
+        assert!(scope.store_ragged(&canonical, &ragged, 512, &tokens, 1024, export).is_none());
+        let parent = ragged.blocks(&tokens, 1024)[3].key;
+        for part in [0, RAGGED_META_PART] {
+            assert!(!store.contains(SHARED_SCOPE, ragged.anchor(parent, 1024, part).key));
+        }
+        assert_eq!(scope.probe(&canonical, &tokens, &[256, 512, 768, 1024]).map(|plan| plan.end), Some(512));
+        assert_eq!(store.stats().evictions, 0);
+    }
+
+    #[test]
+    fn memory_probe_hit_survives_admission_pressure_before_its_load() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let store = MemoryStore::new(1 << 30);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([17; 32], vec![1]);
+        let older: Vec<u32> = (0..512).collect();
+        let newer: Vec<u32> = (5000..5512).collect();
+        assert!(store_snapshot(&scope, &domain, &older, b"older").is_some());
+        assert!(store_snapshot(&scope, &domain, &newer, b"newer").is_some());
+        // The older conversation returns. Its hit outlives the newer chain under pressure.
+        let plan = scope.probe(&domain, &older, &[256, 512]).unwrap();
+        assert_eq!(store.reclaim(PAGE_BYTES as u64), PAGE_BYTES as u64);
+        assert_eq!(scope.load(&plan).unwrap().anchor(), b"older");
+        assert!(scope.probe(&domain, &newer, &[256, 512]).is_none());
+    }
+
+    #[test]
+    fn memory_ragged_snapshot_keeps_its_canonical_prefix_anchor_under_pressure() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let tokens: Vec<u32> = (0..1280).collect();
+        let boundaries = [256, 512, 768, 1024];
+        let export = |missing: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+            missing.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"ragged" })
+        };
+        // Reclaimed records and the deepest canonical and ragged hits. The ragged snapshot at
+        // 1024 shares the canonical blocks below 512 and leaves its anchor and metadata, its
+        // own blocks 4 and 3, the canonical anchor at 512 and blocks 2 and 1 in eviction order.
+        for (reclaimed, canonical_hit, ragged_hit) in
+            [(0, Some(512), Some(1024)), (1, Some(512), None), (4, Some(512), None), (5, None, None)]
+        {
+            let store = MemoryStore::new(1 << 30);
+            let scope = CacheScope::memory(store.clone());
+            let canonical = Domain::new([15; 32], b"canonical".to_vec());
+            let ragged = Domain::new([15; 32], b"ragged".to_vec());
+            assert!(store_snapshot(&scope, &canonical, &tokens[..512], b"canonical").is_some());
+            assert!(scope.store_ragged(&canonical, &ragged, 512, &tokens, 1024, export).is_some());
+            assert_eq!(store.stats().records, 7);
+            let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).unwrap();
+            assert_eq!((plan.end, plan.canonical_prefix), (1024, 512));
+            assert!(scope.load(&plan).is_some());
+            assert_eq!(store.reclaim(reclaimed * PAGE_BYTES as u64), reclaimed * PAGE_BYTES as u64);
+            let exact = scope.probe(&canonical, &tokens, &boundaries).map(|plan| plan.end);
+            let auto = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).map(|plan| plan.end);
+            assert_eq!((exact, auto), (canonical_hit, ragged_hit), "after reclaiming {reclaimed} records");
+        }
     }
 
     #[test]

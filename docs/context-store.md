@@ -64,7 +64,13 @@ records and restore paths as the disk store, so a restore matches a prefill
 from zero bit for bit. Each record is its own allocation. A capture writes the
 record directly, without a ring or a writer thread, and nothing is allocated
 before the first capture. When a record does not fit, the store evicts whole
-records in least recently used order by bytes. A lease keeps an evicted record
+records in least recently used order by bytes, but never a record of the chain
+that the capture extends. A capture stores an anchor with its metadata and
+parts at once, and only while every block of its chain is still stored. Reads
+leave the order alone. A probe hit, a restore or a capture refreshes its chain
+from the deepest record to the root, each anchor just before the block it ends
+on, so eviction drops the deepest snapshot first and falls back to the next
+shallower one. A lease keeps an evicted record
 readable until the lease ends, and its bytes count as freed only then. A prefill
 exports each record at most once. When the store evicts one of its records or a
 record does not fit, the lane stops capturing until its prefill restarts, so a

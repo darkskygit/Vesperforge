@@ -1,8 +1,10 @@
 //! Bounded in-memory snapshot records for a server without a context store directory.
 //!
 //! Each record is its own allocation. The store evicts whole records in least recently used
-//! order until the bytes it indexes fit its limit. A lease holds its record by reference count,
-//! so an evicted record frees its memory when the last lease ends. Records are written directly
+//! order until the bytes it indexes fit its limit. Only a store and [`MemoryStore::touch_many`]
+//! change the order, so the caller that uses a chain of records decides their eviction order.
+//! A lease holds its record by reference count, so an evicted record frees its memory when the
+//! last lease ends. Records are written directly
 //! at capture time: there is no write-behind ring, no writer thread and nothing is allocated
 //! before the first capture. Scope `0` holds the shared records. Every temporary scope holds
 //! its own records and drops them all when it is released. The store is the cheapest memory
@@ -151,21 +153,33 @@ impl MemoryStore {
         }
     }
 
-    /// Whether `key` is indexed in `scope`. `touch` refreshes its recency.
-    pub fn contains(&self, scope: u64, key: BlockKey, touch: bool) -> bool {
-        let mut index = self.index.lock().unwrap();
-        let present = index.entries.contains_key(&(scope, key));
-        if present && touch {
-            index.touch((scope, key));
-        }
-        present
+    /// Whether `key` is indexed in `scope`.
+    pub fn contains(&self, scope: u64, key: BlockKey) -> bool {
+        self.index.lock().unwrap().entries.contains_key(&(scope, key))
     }
 
     pub fn lease(&self, scope: u64, key: BlockKey) -> Option<BlockLease> {
-        let mut index = self.index.lock().unwrap();
+        let index = self.index.lock().unwrap();
         let record = Arc::clone(&index.entries.get(&(scope, key))?.record);
-        index.touch((scope, key));
         Some(BlockLease::memory(scope, record))
+    }
+
+    /// Read each key from the first of `scopes` that holds it, under one lock.
+    pub fn peek_many(&self, scopes: &[u64], keys: &[BlockKey]) -> Vec<Option<Arc<Payload>>> {
+        let index = self.index.lock().unwrap();
+        let read = |key| scopes.iter().find_map(|&scope| index.entries.get(&(scope, key)));
+        keys.iter().map(|&key| read(key).map(|entry| Arc::clone(&entry.record.payload))).collect()
+    }
+
+    /// Refresh the records of `keys` in order under one lock, so the last key becomes the most
+    /// recent. Each key is refreshed in the first of `scopes` that holds it.
+    pub fn touch_many(&self, scopes: &[u64], keys: &[BlockKey]) {
+        let mut index = self.index.lock().unwrap();
+        for &key in keys {
+            if let Some(&scope) = scopes.iter().find(|&&scope| index.entries.contains_key(&(scope, key))) {
+                index.touch((scope, key));
+            }
+        }
     }
 
     /// Read a record without touching it.
@@ -174,11 +188,10 @@ impl MemoryStore {
         Some(Arc::clone(&index.entries.get(&(scope, key))?.record.payload))
     }
 
-    /// Read a record and refresh its recency.
+    /// Read a record for a restore and count the hit.
     pub fn restore(&self, scope: u64, key: BlockKey) -> Option<Arc<Payload>> {
-        let mut index = self.index.lock().unwrap();
+        let index = self.index.lock().unwrap();
         let payload = Arc::clone(&index.entries.get(&(scope, key))?.record.payload);
-        index.touch((scope, key));
         self.hits.fetch_add(1, Relaxed);
         Some(payload)
     }
@@ -209,42 +222,87 @@ impl MemoryStore {
     /// `false` and store nothing when the store is paused, the limit is too small or the
     /// layout is invalid. `weights` names the model that wrote the record.
     pub fn insert(&self, scope: u64, id: RecordId, bytes: &[u8], cells: usize, weights: [u8; 32]) -> bool {
-        if self.paused.load(Relaxed) || bytes.len() > MAX_PAYLOAD_BYTES || !valid_layout(bytes.len(), cells) {
+        self.insert_many_keeping(scope, &[(id, bytes, cells)], weights, &|_| false, &[])
+    }
+
+    /// Store `(id, bytes, cells)` records in `scope` together under one lock, evicting older
+    /// records that `keep` rejects. Store them only while every key in `requires` is indexed in
+    /// `scope` or the shared scope. When anything fails, evict nothing and store nothing.
+    pub fn insert_many_keeping(
+        &self,
+        scope: u64,
+        records: &[(RecordId, &[u8], usize)],
+        weights: [u8; 32],
+        keep: &dyn Fn(&RecordId) -> bool,
+        requires: &[BlockKey],
+    ) -> bool {
+        let invalid = |&(_, bytes, cells): &(RecordId, &[u8], usize)| {
+            bytes.len() > MAX_PAYLOAD_BYTES || !valid_layout(bytes.len(), cells)
+        };
+        if self.paused.load(Relaxed) || records.iter().any(invalid) {
             return false;
         }
         let limit = self.limit.load(Relaxed);
-        // Skip a record that can never fit before copying it.
-        if padded(bytes.len()).max(PAGE_BYTES) as u64 > limit {
+        // Skip records that can never fit before copying them.
+        let size: u64 = records.iter().map(|&(_, bytes, _)| padded(bytes.len()).max(PAGE_BYTES) as u64).sum();
+        if size > limit {
             return false;
         }
-        let Some(payload) = Payload::try_copied(bytes) else { return false };
-        let record = MemoryRecord {
-            id,
-            hot_length: bytes.len() - cells * super::CELL_BYTES,
-            cell_count: cells,
-            invalidated: AtomicBool::new(false),
-            payload: Arc::new(payload),
-        };
-        let size = record.bytes();
+        let mut copies = Vec::with_capacity(records.len());
+        for &(id, bytes, cells) in records {
+            let Some(payload) = Payload::try_copied(bytes) else { return false };
+            copies.push(MemoryRecord {
+                id,
+                hot_length: bytes.len() - cells * super::CELL_BYTES,
+                cell_count: cells,
+                invalidated: AtomicBool::new(false),
+                payload: Arc::new(payload),
+            });
+        }
+        let size: u64 = copies.iter().map(MemoryRecord::bytes).sum();
         let mut removed = Vec::new();
         let stored = {
             let mut index = self.index.lock().unwrap();
-            removed.extend(index.remove((scope, id.key)));
-            loop {
-                if index.bytes + size <= limit {
-                    index.tick += 1;
-                    let tick = index.tick;
-                    index.bytes += size;
-                    index.order.insert(tick, (scope, id.key));
-                    index.entries.insert((scope, id.key), Entry { record: Arc::new(record), tick, weights });
-                    break true;
-                }
-                match index.evict_oldest() {
-                    Some(entry) => {
-                        self.evictions.fetch_add(1, Relaxed);
-                        removed.push(entry);
+            let indexed = |key| [scope, SHARED_SCOPE].iter().any(|&scope| index.entries.contains_key(&(scope, key)));
+            if !requires.iter().all(|&key| indexed(key)) {
+                false
+            } else {
+                // Records under the same keys are replaced. Then the oldest records `keep`
+                // rejects make room.
+                let mut doomed: Vec<(u64, BlockKey)> = copies
+                    .iter()
+                    .map(|record| (scope, record.id.key))
+                    .filter(|slot| index.entries.contains_key(slot))
+                    .collect();
+                let replaced = doomed.len();
+                let mut room = limit.saturating_sub(index.bytes)
+                    + doomed.iter().map(|slot| index.entries[slot].record.bytes()).sum::<u64>();
+                for slot in index.order.values() {
+                    if room >= size {
+                        break;
                     }
-                    None => break false,
+                    let record = &index.entries[slot].record;
+                    if !doomed.contains(slot) && !keep(&record.id) {
+                        room += record.bytes();
+                        doomed.push(*slot);
+                    }
+                }
+                if room < size {
+                    false
+                } else {
+                    self.evictions.fetch_add((doomed.len() - replaced) as u64, Relaxed);
+                    for slot in doomed {
+                        removed.extend(index.remove(slot));
+                    }
+                    for record in copies {
+                        index.tick += 1;
+                        let tick = index.tick;
+                        let slot = (scope, record.id.key);
+                        index.bytes += record.bytes();
+                        index.order.insert(tick, slot);
+                        index.entries.insert(slot, Entry { record: Arc::new(record), tick, weights });
+                    }
+                    true
                 }
             }
         };
@@ -385,18 +443,37 @@ mod tests {
         for byte in 1..=3 {
             assert!(store.insert(SHARED_SCOPE, id(byte), &[byte; 100], 0, [0; 32]));
         }
-        // Reading record 1 makes record 2 the oldest.
-        assert!(store.restore(SHARED_SCOPE, id(1).key).is_some());
+        // A read only counts a hit. Touching record 1 makes record 2 the oldest.
+        assert!(store.restore(SHARED_SCOPE, id(3).key).is_some());
+        store.touch_many(&[SHARED_SCOPE], &[id(1).key]);
         assert!(store.insert(SHARED_SCOPE, id(4), &[4; 100], 0, [0; 32]));
-        assert!(!store.contains(SHARED_SCOPE, id(2).key, false));
+        assert!(!store.contains(SHARED_SCOPE, id(2).key));
         for byte in [1, 3, 4] {
-            assert!(store.contains(SHARED_SCOPE, id(byte).key, false));
+            assert!(store.contains(SHARED_SCOPE, id(byte).key));
         }
         let stats = store.stats();
         assert_eq!((stats.bytes, stats.records, stats.evictions, stats.hits), (3 * page, 3, 1, 1));
         // A record larger than the limit is skipped without evicting anything.
         assert!(!store.insert(SHARED_SCOPE, id(5), &vec![5; 4 * PAGE_BYTES], 0, [0; 32]));
         assert_eq!(store.stats().records, 3);
+        // A kept record is skipped. When the others cannot make room, nothing is evicted.
+        let keep = |record: &RecordId| record.key == id(1).key;
+        assert!(store.insert_many_keeping(SHARED_SCOPE, &[(id(6), &[6; 100][..], 0)], [0; 32], &keep, &[]));
+        assert!(store.contains(SHARED_SCOPE, id(1).key) && !store.contains(SHARED_SCOPE, id(3).key));
+        let keep = |record: &RecordId| record.key != id(7).key;
+        assert!(!store.insert_many_keeping(SHARED_SCOPE, &[(id(7), &[7; 100][..], 0)], [0; 32], &keep, &[]));
+        assert_eq!(store.stats().records, 3);
+        assert_eq!(store.stats().evictions, 2);
+        // Records stored together fit together or not at all, and only while what they
+        // require stays indexed.
+        let pair = [(id(8), &[8; 100][..], 0), (id(9), &[9; 100][..], 0)];
+        let keep = |record: &RecordId| record.key != id(6).key;
+        assert!(!store.insert_many_keeping(SHARED_SCOPE, &pair, [0; 32], &keep, &[]));
+        assert!(!store.insert_many_keeping(SHARED_SCOPE, &pair, [0; 32], &|_| false, &[id(2).key]));
+        assert_eq!((store.stats().records, store.stats().evictions), (3, 2));
+        assert!(store.insert_many_keeping(SHARED_SCOPE, &pair, [0; 32], &|_| false, &[id(6).key]));
+        assert_eq!((store.stats().records, store.stats().evictions), (3, 4));
+        assert!(store.contains(SHARED_SCOPE, id(6).key) && store.contains(SHARED_SCOPE, id(9).key));
     }
 
     #[test]
@@ -410,7 +487,7 @@ mod tests {
         let lease = store.lease(SHARED_SCOPE, id(1).key).unwrap();
         assert_eq!(lease.cell_count().unwrap(), 1);
         assert!(store.insert(SHARED_SCOPE, id(2), &vec![1; PAGE_BYTES + 1], 0, [0; 32]));
-        assert!(!store.contains(SHARED_SCOPE, id(1).key, false));
+        assert!(!store.contains(SHARED_SCOPE, id(1).key));
         // Eviction leaves the leased record readable. Its bytes no longer count.
         assert_eq!(lease.read_hot().unwrap().as_ref(), &bytes[..PAGE_BYTES]);
         let cells = BlockLease::read_cells_batch(&[crate::context_store::CellReadRequest { lease: &lease, index: 0 }]);
@@ -437,12 +514,12 @@ mod tests {
         assert!(store.insert(SHARED_SCOPE, id(1), b"shared", 0, [1; 32]));
         assert!(store.insert(temp, id(2), b"temp", 0, [1; 32]));
         assert!(store.insert(SHARED_SCOPE, id(3), b"other", 0, [2; 32]));
-        assert!(!store.contains(SHARED_SCOPE, id(2).key, false));
+        assert!(!store.contains(SHARED_SCOPE, id(2).key));
         store.release_scope(temp);
-        assert!(!store.contains(temp, id(2).key, false));
+        assert!(!store.contains(temp, id(2).key));
         assert!(store.clear_weights([1; 32]) > 0);
-        assert!(!store.contains(SHARED_SCOPE, id(1).key, false));
-        assert!(store.contains(SHARED_SCOPE, id(3).key, false));
+        assert!(!store.contains(SHARED_SCOPE, id(1).key));
+        assert!(store.contains(SHARED_SCOPE, id(3).key));
         store.set_paused(true);
         assert!(!store.insert(SHARED_SCOPE, id(4), b"paused", 0, [2; 32]));
         store.set_paused(false);
