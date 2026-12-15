@@ -1543,43 +1543,6 @@ VfImageEmbedding* vf_vision_encode_coords_thw(
     }
 }
 
-VfImageEmbedding* vf_vision_encode_coords(
-    const VfVision* vision, const float* pixels, size_t pixel_count,
-    const int32_t* patch_y, const int32_t* patch_x, size_t patch_count,
-    uint32_t grid_h, uint32_t grid_w, uint32_t patch_extent,
-    char* error, size_t error_capacity) {
-    return vf_vision_encode_coords_thw(
-        vision, pixels, pixel_count, patch_y, patch_x, patch_count,
-        1, grid_h, grid_w, patch_extent, error, error_capacity);
-}
-
-VfImageEmbedding* vf_vision_encode(
-    const VfVision* vision, const float* pixels, uint32_t grid_h, uint32_t grid_w,
-    uint32_t patch_extent, char* error, size_t error_capacity) {
-    try {
-        if (!vision || !pixels) {
-            throw std::invalid_argument("Vision encode received a null buffer pointer");
-        }
-        const size_t patch_count = static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w);
-        std::vector<int32_t> patch_y(patch_count);
-        std::vector<int32_t> patch_x(patch_count);
-        if (!vf_vision_patch_coordinates(grid_h, grid_w, patch_y.data(), patch_x.data(), patch_count)) {
-            throw std::invalid_argument("Invalid vision patch grid dimensions");
-        }
-        const size_t pixel_count = patch_count *
-                                   static_cast<size_t>(temporal_patch_size) *
-                                   static_cast<size_t>(patch_extent) *
-                                   static_cast<size_t>(patch_extent) *
-                                   static_cast<size_t>(channels);
-        return vf_vision_encode_coords(
-            vision, pixels, pixel_count, patch_y.data(), patch_x.data(), patch_count,
-            grid_h, grid_w, patch_extent, error, error_capacity);
-    } catch (const std::exception& failure) {
-        set_error(error, error_capacity, failure);
-        return nullptr;
-    }
-}
-
 VfImageEmbedding* vf_inkling2_vision_encode(
     const VfVision* vision, const float* pixels, size_t pixel_count,
     uint32_t grid_rows, uint32_t grid_cols, char* error, size_t error_capacity) {

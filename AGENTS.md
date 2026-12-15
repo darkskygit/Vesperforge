@@ -9,8 +9,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   templates and dialects, grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`,
   `src/batch.rs`, `src/text_engine.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
   (`src/load_policy.rs`), the `F_NOCACHE` context store (`src/context_store/`), `vesperforge probe`
-  (`src/probe.rs`, `native/probe.cpp`, `docs/probe.md`) and `vesperforge quantize` (`src/quantize/`). `src/bin/` holds the image,
-  upscale, benchmark, quality and lossy-gate tools.
+  (`src/probe.rs`, `native/probe.cpp`, `docs/probe.md`) and `vesperforge quantize` (`src/quantize/`). `src/bin/` holds
+  `vesperforge-image`, `vesperforge-upscale` and `vesperforge-lossy-gate`.
 - `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,
   Chat Completions and image-job daemon. Its wire contract is `docs/text-api.md`, `docs/runtime.md` and
   `docs/operations.md`.
@@ -28,7 +28,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.
 - `tests/`: `native_*.cpp` operator parity suites, Rust integration tests and Python harness tests.
   `crates/vf-serve/tests/` holds the daemon tests.
-- `tools/`: validation, quality, benchmark and lossy-gate harnesses, and `tools/release.sh`.
+- `tools/`: validation, benchmark and lossy-gate harnesses, and `tools/release.sh`.
 - `site/`: the `vesperforge.dev` page and its Cloudflare Worker. `site/README.md` holds its rules.
 - `Formula/vesperforge.rb` and `.github/workflows/release.yml`: the Homebrew formula and the tagged release build.
 
@@ -141,8 +141,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
   modes and only compile suites that require external weights, use `--all-synthetic` for all suites or repeat
   `--affected PATH` with existing source paths relative to the repository root to select by dependency.
   Use `--compile-only` to build any selection without running it.
-- A new native translation unit goes into the file list in `build.rs`. A new C ABI entry point that a binary must keep
-  goes into the `-Wl,-u` list in `build.rs`.
+- A new native translation unit goes into the file list in `build.rs`.
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
   a flaky result. Find the uncontrolled input and remove it.
 - A test waits on an event, a channel, a pipe or the paused tokio clock, never on the wall clock.

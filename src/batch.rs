@@ -17,8 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
     bench_memory::Memory,
+    chat::{Chat, CliResult},
     dialect::{self, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions},
-    gguf,
+    gguf, glm_wired,
     grammar::{self, Constraint, Grammar, GrammarSpec, Vocabulary},
     load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput},
     precision::{self, Plan, PrecisionMode, VfHealth},
@@ -33,10 +34,7 @@ use vesperforge::{
     text_engine::{self, Capture, Retired},
 };
 
-use crate::{
-    chat::{Chat, CliResult},
-    glm_wired, private_pipe,
-};
+use crate::private_pipe;
 
 pub struct Options {
     pub model: Option<PathBuf>,

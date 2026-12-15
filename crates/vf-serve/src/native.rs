@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
+    chat::{Chat, CliResult},
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore, MemoryStore},
     session_cache::{CacheScope, SessionCache},
     dialect::{
@@ -82,107 +83,7 @@ type ImageStart = Box<dyn FnOnce(
     &mut dyn ImageDevice, &[ProcessorSpec], bool,
 ) -> Result<Box<dyn ImageRun>> + Send>;
 
-#[allow(dead_code)]
-mod tokenizer {
-    include!("../../../src/chat.rs");
-
-    impl Chat {
-        pub(super) fn transcript(&self, messages: &[Value], thinking: bool) -> CliResult<Vec<u32>> {
-            if let ChatTemplate::Qwen4 = self.template {
-                let mut ids = Vec::new();
-                let mut append = |text: &str, special| -> CliResult<()> {
-                    ids.extend_from_slice(self.tokenizer.encode(text, special)?.get_ids());
-                    Ok(())
-                };
-                let mut off = !thinking;
-                if off && !messages.iter().any(|msg| msg["role"] == "system") {
-                    append("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", true)?;
-                    off = false;
-                }
-                for msg in messages {
-                    let role = msg["role"].as_str().unwrap();
-                    append(&format!("<|im_start|>{role}\n"), true)?;
-                    if role == "assistant" {
-                        append("<think>", true)?;
-                        if let Some(reasoning) = msg["reasoning_content"].as_str() {
-                            append(reasoning, false)?;
-                        }
-                        append("</think>", true)?;
-                    }
-                    let content = msg["content"].as_str().unwrap();
-                    if role == "system" && off {
-                        append(&format!("Reasoning effort is set to off.\n\n{content}"), false)?;
-                        off = false;
-                    } else {
-                        append(content, false)?;
-                    }
-                    append("<|im_end|>\n", true)?;
-                }
-                append("<|im_start|>assistant\n<think>", true)?;
-                if !thinking {
-                    append("</think>", true)?;
-                }
-                return Ok(ids);
-            }
-            if self.is_deepseek41 && matches!(self.template, ChatTemplate::DeepSeek41 | ChatTemplate::Jinja(..)) {
-                let rendered = render_deepseek41(messages, None, Some(thinking), None, true, true)?;
-                return self.encode_deepseek41_prompt(&rendered);
-            }
-            let ChatTemplate::Jinja(template, path) = &self.template else {
-                unreachable!()
-            };
-            let rendered = self.render_jinja_messages(template, path, messages, thinking)?;
-            let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
-            Ok(self
-                .tokenizer
-                .encode(&rendered, recognize_special)?
-                .get_ids()
-                .to_vec())
-        }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn qwen4_transcript_merges_the_off_instruction_into_the_system_turn() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use std::fmt::Write;
-
-        let mut fixture = String::new();
-        for byte in 0..=u8::MAX {
-            writeln!(fixture, "{} {byte}", STANDARD.encode([byte])).unwrap();
-        }
-        let config = json!({"added_tokens_decoder":{
-            "256":{"content":"<|im_start|>"},
-            "257":{"content":"<|im_end|>"},
-            "258":{"content":"<think>"},
-            "259":{"content":"</think>"}
-        }});
-        let chat = Chat {
-            tokenizer: ChatTokenizer::Tiktoken(
-                Qwen4Tiktoken::from_reader(fixture.as_bytes(), &config, 256).unwrap(),
-            ),
-            eos_token_ids: vec![257],
-            template: ChatTemplate::Qwen4,
-            image_token: "",
-            gguf_tokens: None,
-            is_deepseek41: false,
-            inkling2_ordinary: None,
-            deepseek41_literal: None,
-        };
-        let messages = [
-            json!({"role":"system","content":"Fixture instructions"}),
-            json!({"role":"user","content":"Question"}),
-        ];
-        let tokens = chat.transcript(&messages, false).unwrap();
-        let rendered = chat.tokenizer.decode(&tokens, false).unwrap();
-        assert_eq!(rendered.matches("<|im_start|>system").count(), 1);
-        assert!(rendered.starts_with(
-            "<|im_start|>system\nReasoning effort is set to off.\n\nFixture instructions<|im_end|>",
-        ));
-    }
-}
-
-struct ChatCodec<'a>(&'a tokenizer::Chat);
+struct ChatCodec<'a>(&'a Chat);
 
 impl Codec for ChatCodec<'_> {
     fn encode_text(&self, text: &str) -> Vec<u32> {
@@ -475,7 +376,7 @@ pub struct NativeText {
     digest_cache: Option<PathBuf>,
     convert_options: vesperforge::quant_convert::Options,
     model: Model,
-    chat: Arc<tokenizer::Chat>,
+    chat: Arc<Chat>,
     dialect: Option<Dialect>,
     vision_spec: Option<Arc<VisionSpec>>,
     /// Cleared if the vision tower fails to initialize on device, degrading cleanly to text-only.
@@ -857,8 +758,8 @@ impl NativeText {
             (context, vocab)
         };
         let chat = match &gguf {
-            Some(gguf) => tokenizer::Chat::from_gguf(&checkpoint, gguf),
-            None => tokenizer::Chat::load(&checkpoint),
+            Some(gguf) => Chat::from_gguf(&checkpoint, gguf),
+            None => Chat::load(&checkpoint),
         };
         let chat = Arc::new(chat.map_err(|error| {
             eprintln!("Tokenizer initialization failed: {error}");
@@ -3139,11 +3040,11 @@ impl Device for ArbiterDevice {
     }
 }
 
-type Decode<'a> = Box<dyn FnMut(u32) -> tokenizer::CliResult<Option<String>> + Send + 'a>;
+type Decode<'a> = Box<dyn FnMut(u32) -> CliResult<Option<String>> + Send + 'a>;
 
 self_cell::self_cell! {
     struct Decoder {
-        owner: Arc<tokenizer::Chat>,
+        owner: Arc<Chat>,
         #[not_covariant]
         dependent: Decode,
     }
@@ -3153,7 +3054,7 @@ self_cell::self_cell! {
 /// parser and the detokenizer.
 struct NativeRun {
     revision: u64,
-    chat: Arc<tokenizer::Chat>,
+    chat: Arc<Chat>,
     decoder: Decoder,
     parser: Option<StreamParser>,
     think_parser: Option<(ThinkParser, (Option<u32>, Option<u32>))>,
@@ -5699,7 +5600,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
 #[test]
 fn native_inkling2_reasoning_controls_prompt_effort() {
     let fixture = inkling2_fixture::session_fixture();
-    let chat = tokenizer::Chat::load(&fixture.0).unwrap();
+    let chat = Chat::load(&fixture.0).unwrap();
     let kind = DialectKind::Inkling2;
     let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids()).unwrap();
     let dialect = Dialect::new(kind, ids).unwrap();
@@ -5747,7 +5648,7 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
 #[test]
 fn native_requested_stop_token_ends_before_parsing_or_visible_output() {
     let fixture = inkling2_fixture::session_fixture();
-    let chat = Arc::new(tokenizer::Chat::load(&fixture.0).unwrap());
+    let chat = Arc::new(Chat::load(&fixture.0).unwrap());
     let decoder = Decoder::new(chat.clone(), |chat| {
         let mut stream = chat.tokenizer.decode_stream(true);
         Box::new(move |id| stream.step(id))
@@ -5788,7 +5689,7 @@ fn native_requested_stop_token_ends_before_parsing_or_visible_output() {
 #[tokio::test]
 async fn incomplete_tools_fail_at_eos_and_finish_at_token_or_memory_limits() {
     let fixture = inkling2_fixture::session_fixture();
-    let chat = Arc::new(tokenizer::Chat::load(&fixture.0).unwrap());
+    let chat = Arc::new(Chat::load(&fixture.0).unwrap());
     let eos = chat.eos_ids()[0];
     for kind in [DialectKind::Inkling2, DialectKind::Qwen4] {
         let ids = ControlIds::resolve(kind, |token| {
@@ -7200,7 +7101,7 @@ fn omitted_reasoning_keeps_the_model_default_thinking() {
 #[test]
 fn inkling_reasoning_usage_counts_unterminated_reasoning_text() {
     let fixture = inkling2_fixture::session_fixture();
-    let chat = tokenizer::Chat::load(&fixture.0).unwrap();
+    let chat = Chat::load(&fixture.0).unwrap();
     let controls = ControlIds::resolve(
         DialectKind::Inkling2, |token| chat.tokenizer.token_to_id(token), chat.eos_ids(),
     ).unwrap();

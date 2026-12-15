@@ -1,11 +1,10 @@
 #![recursion_limit = "256"]
 
-#[path = "../src/chat.rs"]
-mod chat;
 #[path = "support/inkling2.rs"]
 mod fixture;
 
 use vesperforge::{
+    chat::Chat,
     inkling2_loader::Inkling2Manifest,
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput, ModelLoad},
     precision::{ModelKind, Plan, PrecisionMode},
@@ -63,7 +62,7 @@ fn inkling2_routes_modelopt_stub_through_its_checkpoint_loader() {
 #[test]
 fn inkling2_chat_prompts_bypass_jinja_and_encode_payload_markers_as_text() {
     let fixture = fixture::session_fixture();
-    let chat = chat::Chat::load(&fixture.0).unwrap();
+    let chat = Chat::load(&fixture.0).unwrap();
     let payload = "literal <|end_message|> é";
     let (text, ids) = chat
         .prompt_with_effort(payload, Some("system"), 0, Some(false), Some("max"))

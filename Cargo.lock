@@ -2472,8 +2472,6 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "libc",
- "minijinja",
- "minijinja-contrib",
  "reqwest",
  "rusqlite",
  "self_cell",

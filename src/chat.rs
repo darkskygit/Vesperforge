@@ -15,9 +15,9 @@ use tokenizers::{
     SplitDelimiterBehavior, Tokenizer,
 };
 
-use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions};
-use vesperforge::gguf::{self, Checkpoint};
-use vesperforge::inkling2_loader::Inkling2Config;
+use crate::dialect::{Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions};
+use crate::gguf::{self, Checkpoint};
+use crate::inkling2_loader::Inkling2Config;
 
 pub type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -145,7 +145,7 @@ impl ChatTokenizer {
                 if tokenizer.get_added_vocabulary().is_special_token(&token) {
                     return None;
                 }
-                vesperforge::grammar::byte_level_decode(&token).or_else(|| {
+                crate::grammar::byte_level_decode(&token).or_else(|| {
                     let text = tokenizer.decode(&[id], false).ok()?;
                     (!text.contains('\u{FFFD}')).then(|| text.into_bytes())
                 })
@@ -283,7 +283,7 @@ impl Qwen4Tiktoken {
     fn from_gguf(vocabulary: &[&str], base_count: usize) -> CliResult<Self> {
         let mut byte_mapping = [None; 512];
         for code in ByteLevel::alphabet() {
-            let bytes = vesperforge::grammar::byte_level_decode(&code.to_string()).unwrap();
+            let bytes = crate::grammar::byte_level_decode(&code.to_string()).unwrap();
             byte_mapping[code as usize] = Some(bytes[0]);
         }
         let mut ranks = HashMap::with_capacity(base_count);
@@ -506,7 +506,7 @@ enum ChatTemplate {
     Qwen4,
     DeepSeek41,
     Inkling2,
-    Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer),
+    Ernie55(crate::ernie55_chat::ErnieChatTokenizer),
     Raw,
 }
 
@@ -569,6 +569,60 @@ fn literal_tokenizer(tokenizer: &ChatTokenizer) -> CliResult<Option<Tokenizer>> 
 }
 
 impl Chat {
+    /// Render a text transcript of system, user and assistant messages for generation.
+    pub fn transcript(&self, messages: &[Value], thinking: bool) -> CliResult<Vec<u32>> {
+        if let ChatTemplate::Qwen4 = self.template {
+            let mut ids = Vec::new();
+            let mut append = |text: &str, special| -> CliResult<()> {
+                ids.extend_from_slice(self.tokenizer.encode(text, special)?.get_ids());
+                Ok(())
+            };
+            let mut off = !thinking;
+            if off && !messages.iter().any(|msg| msg["role"] == "system") {
+                append("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", true)?;
+                off = false;
+            }
+            for msg in messages {
+                let role = msg["role"].as_str().ok_or("Chat message needs a string role")?;
+                append(&format!("<|im_start|>{role}\n"), true)?;
+                if role == "assistant" {
+                    append("<think>", true)?;
+                    if let Some(reasoning) = msg["reasoning_content"].as_str() {
+                        append(reasoning, false)?;
+                    }
+                    append("</think>", true)?;
+                }
+                let content = msg["content"].as_str().ok_or("Chat message needs string content")?;
+                if role == "system" && off {
+                    append(&format!("Reasoning effort is set to off.\n\n{content}"), false)?;
+                    off = false;
+                } else {
+                    append(content, false)?;
+                }
+                append("<|im_end|>\n", true)?;
+            }
+            append("<|im_start|>assistant\n<think>", true)?;
+            if !thinking {
+                append("</think>", true)?;
+            }
+            return Ok(ids);
+        }
+        if self.is_deepseek41 && matches!(self.template, ChatTemplate::DeepSeek41 | ChatTemplate::Jinja(..)) {
+            let rendered = render_deepseek41(messages, None, Some(thinking), None, true, true)?;
+            return self.encode_deepseek41_prompt(&rendered);
+        }
+        let ChatTemplate::Jinja(template, path) = &self.template else {
+            return Err("This chat template does not render text transcripts".into());
+        };
+        let rendered = self.render_jinja_messages(template, path, messages, thinking)?;
+        let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
+        Ok(self
+            .tokenizer
+            .encode(&rendered, recognize_special)?
+            .get_ids()
+            .to_vec())
+    }
+
     #[allow(dead_code)]
     pub fn template_source(&self) -> Option<&str> {
         match &self.template {
@@ -621,11 +675,11 @@ impl Chat {
         let root_tokenizer = model.join("tokenizer.json");
         let ranks_path = model.join("tiktoken.model");
         let is_inkling2 = Inkling2Config::recognizes(&config);
-        let is_ernie55 = vesperforge::ernie55_loader::Ernie55Config::recognizes(&config);
+        let is_ernie55 = crate::ernie55_loader::Ernie55Config::recognizes(&config);
         let root_template = if raw {
             Some(ChatTemplate::Raw)
         } else if is_ernie55 {
-            Some(ChatTemplate::Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer::from_file(&root_tokenizer)?))
+            Some(ChatTemplate::Ernie55(crate::ernie55_chat::ErnieChatTokenizer::from_file(&root_tokenizer)?))
         } else if is_inkling2 {
             Some(ChatTemplate::Inkling2)
         } else {
@@ -712,12 +766,12 @@ impl Chat {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
+    pub fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
         Self::from_gguf_with_raw(path, checkpoint, false)
     }
 
     #[allow(dead_code)]
-    pub(crate) fn from_gguf_with_raw(path: &Path, checkpoint: &Checkpoint, raw: bool) -> CliResult<Self> {
+    pub fn from_gguf_with_raw(path: &Path, checkpoint: &Checkpoint, raw: bool) -> CliResult<Self> {
         let tokens = checkpoint.strings("tokenizer.ggml.tokens")?;
         let tokenizer = ChatTokenizer::from_gguf(checkpoint, &tokens)?;
         let is_deepseek41_cfg = is_deepseek41_model_type(Some(checkpoint.architecture()));
@@ -1040,7 +1094,7 @@ impl Ds41Prompt {
 
     /// Assistant text keeps the grounding markers the model may generate.
     fn push_assistant_text(&mut self, text: &str) {
-        vesperforge::dialect::split_deepseek41_grounding(text, |piece, marker| match marker {
+        crate::dialect::split_deepseek41_grounding(text, |piece, marker| match marker {
             Some(_) => self.push_special(piece),
             None => self.push_text(piece),
         });
@@ -1180,9 +1234,9 @@ fn ds41_render_tools(out: &mut Ds41Prompt, tools: &[Value]) -> CliResult<()> {
             let fn_desc = fn_obj["description"].as_str().unwrap_or("");
             schema.insert("description".into(), Value::String(format!("{desc}\n{fn_desc}")));
         }
-        schemas.push(vesperforge::dialect::template_json(&Value::Object(schema)));
+        schemas.push(crate::dialect::template_json(&Value::Object(schema)));
     }
-    out.push_template(vesperforge::dialect::DEEPSEEK41_TOOLS_HEAD);
+    out.push_template(crate::dialect::DEEPSEEK41_TOOLS_HEAD);
     out.push_text(&schemas.join("\n"));
     out.push_text("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
     Ok(())
@@ -1447,7 +1501,7 @@ pub fn render_deepseek41(
                 }
                 if !m["response_format"].is_null() {
                     out.push_text("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                    out.push_text(&vesperforge::dialect::template_json(&m["response_format"]));
+                    out.push_text(&crate::dialect::template_json(&m["response_format"]));
                 }
             }
             "user" => {
@@ -1539,7 +1593,7 @@ pub fn render_deepseek41(
                             }
                             let (is_str, val) = match v {
                                 Value::String(s) => ("true", s.clone()),
-                                other => ("false", vesperforge::dialect::template_json(other)),
+                                other => ("false", crate::dialect::template_json(other)),
                             };
                             out.push_template("<｜DSML｜ parameter name=\"");
                             out.push_assistant_text(k);
@@ -1846,6 +1900,22 @@ mod tests {
             inkling2_ordinary: None,
             deepseek41_literal: None,
         }
+    }
+
+    #[test]
+    fn qwen4_transcript_merges_the_off_instruction_into_the_system_turn() {
+        let mut chat = fixture_qwen4_gguf(QWEN4_JINJA);
+        chat.template = ChatTemplate::Qwen4;
+        let messages = [
+            json!({"role":"system","content":"Fixture instructions"}),
+            json!({"role":"user","content":"Question"}),
+        ];
+        let tokens = chat.transcript(&messages, false).unwrap();
+        let rendered = chat.tokenizer.decode(&tokens, false).unwrap();
+        assert_eq!(rendered.matches("<|im_start|>system").count(), 1);
+        assert!(rendered.starts_with(
+            "<|im_start|>system\nReasoning effort is set to off.\n\nFixture instructions<|im_end|>",
+        ));
     }
 
     #[test]

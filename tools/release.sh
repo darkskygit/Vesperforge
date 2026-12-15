@@ -19,6 +19,7 @@ ENGINE_BINARIES=(
   vesperforge-image
   vesperforge-upscale
 )
+# Reject stale development binaries from older build directories as well.
 DEVELOPMENT_BINARIES=(
   vesperforge-bench
   vesperforge-check

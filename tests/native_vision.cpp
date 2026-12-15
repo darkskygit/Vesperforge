@@ -37,8 +37,9 @@
 
 namespace mx = mlx::core;
 
-// Standalone C++ test stub for the Rust-exported 2x2 patch coordinate helper.
-extern "C" bool vf_vision_patch_coordinates(
+namespace {
+
+bool fill_patch_coordinates(
     uint32_t grid_h, uint32_t grid_w, int32_t* patch_y, int32_t* patch_x, size_t patch_count) {
     if (grid_h == 0 || grid_w == 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0 ||
         static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w) != patch_count ||
@@ -59,8 +60,6 @@ extern "C" bool vf_vision_patch_coordinates(
     }
     return true;
 }
-
-namespace {
 
 template <typename T, auto Release>
 using CfOwned = std::unique_ptr<std::remove_pointer_t<T>, decltype(Release)>;
@@ -436,7 +435,7 @@ void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path&
         constexpr size_t frame_patches = gh * gw;
         constexpr size_t patch_elems = 2 * pe * pe * 3;
         std::vector<int32_t> py1(frame_patches), px1(frame_patches);
-        require(vf_vision_patch_coordinates(gh, gw, py1.data(), px1.data(), frame_patches),
+        require(fill_patch_coordinates(gh, gw, py1.data(), px1.data(), frame_patches),
                 "patch coordinates failed");
 
         std::vector<float> frame0(frame_patches * patch_elems);
@@ -646,7 +645,7 @@ void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path&
         constexpr size_t frame_patches = gh * gw;
         constexpr size_t patch_elems = 2 * pe * pe * 3;
         std::vector<int32_t> py(frame_patches), px(frame_patches);
-        require(vf_vision_patch_coordinates(gh, gw, py.data(), px.data(), frame_patches),
+        require(fill_patch_coordinates(gh, gw, py.data(), px.data(), frame_patches),
                 "Bailing patch coordinates failed");
         std::vector<float> f0(frame_patches * patch_elems);
         for (size_t i = 0; i < f0.size(); ++i) {

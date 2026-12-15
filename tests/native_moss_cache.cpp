@@ -1,20 +1,12 @@
-"""Run the production Newton coefficients and skip policy without MLX."""
+// Exercise the Newton coefficients and skip window without running a model.
+// c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative tests/native_moss_cache.cpp -o target/native_moss_cache
 
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-import unittest
-
-
-class MossCacheTest(unittest.TestCase):
-    def test_native_cache_math_and_skip_window(self):
-        native = Path(__file__).resolve().parents[1] / "native"
-        source = r"""
 #include "moss_cache.hpp"
+
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <initializer_list>
 
 using namespace vf::moss;
 
@@ -58,14 +50,3 @@ int main() {
     assert(!may_predict(11, 50, 3, 9));
     assert(may_predict(11, 50, 3, 10)); // A rejected prediction records a full step.
 }
-"""
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "moss-cache-test"
-            compiler = os.environ.get("CXX", "clang++")
-            subprocess.run([compiler, "-std=c++20", "-I", str(native), "-x", "c++", "-",
-                            "-o", str(binary)], input=source, text=True, check=True, cwd=directory)
-            subprocess.run([str(binary)], check=True, cwd=directory)
-
-
-if __name__ == "__main__":
-    unittest.main()

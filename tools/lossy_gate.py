@@ -17,9 +17,9 @@ Thresholds follow the unified precision certification plan, per lossy class:
 C (compute), K (cache shadow), W (hot weights).
 
 usage:
-  lossy_gate.py run --binary PATH --model PATH --plan BITS --suite SUITE.json [--class C|K|W]
+  lossy_gate.py run --binary PATH --model PATH --plan PLAN --suite SUITE.json [--class C|K|W]
                     [--out RECEIPT.json] [--records RECORDS.jsonl]
-  lossy_gate.py evaluate --plan BITS --records RECORDS.jsonl [--class C|K|W] [--out RECEIPT.json]
+  lossy_gate.py evaluate [--binary PATH] --plan PLAN --records RECORDS.jsonl [--class C|K|W] [--out RECEIPT.json]
 """
 import argparse
 import hashlib
@@ -30,16 +30,7 @@ import subprocess
 import sys
 import threading
 
-# Bit ranges of Plan(u32), kept in sync with src/precision.rs.
-C_MASK = 0x00f0_00ff
-K_MASK = 0x0000_0F00
-W_MASK = 0x000F_F000
-DFLASH_QMM = 0x80
-C_VERIFY_NAX_QMV = 1 << 20
-C_VERIFY_NAX_SDPA = 1 << 21
-C_VERIFY_NAX_QMV_G32 = 1 << 23
-NAX_VERIFY_PROJECTIONS = C_VERIFY_NAX_QMV | C_VERIFY_NAX_QMV_G32
-FAST_MASK = 0x7F00_0000
+OFFLINE_CATALOG = Path(__file__).with_name("lossy_gate_plans.json")
 
 THRESHOLDS = {
     "C": {"mean_kl": 1e-4, "p99_kl": 2e-3, "flip_rate": 0.0, "delta_nll": 0.001},
@@ -60,23 +51,38 @@ PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch
 DFLASH_QMV_WIDE_PROBES = frozenset({"width", "mtp", "session_batch", "session_prefix_batch"})
 
 
-def parse_plan(value):
-    if value == "C_VERIFY_NAX_SDPA":
-        return C_VERIFY_NAX_SDPA
+def load_plans(binary):
+    if binary is None:
+        source = str(OFFLINE_CATALOG)
+        catalog = json.loads(OFFLINE_CATALOG.read_text(encoding="utf-8"))
+    else:
+        source = f"{binary} --list-plans"
+        catalog = json.loads(subprocess.check_output([str(binary), "--list-plans"], text=True))
+    for field, required in (
+        ("plans", ("C_QWEN_DFLASH_QMM", "C_VERIFY_NAX_QMV", "C_VERIFY_NAX_SDPA")),
+        ("masks", ("C", "K", "W", "NAX_VERIFY_PROJECTIONS")),
+    ):
+        entries = catalog.get(field) if isinstance(catalog, dict) else None
+        if (not isinstance(entries, dict) or set(required) - entries.keys()
+                or any(type(bits) is not int or not 0 <= bits < 2**32 for bits in entries.values())):
+            raise ValueError(f"invalid {field} in {source}")
+    return catalog
+
+
+def parse_plan(value, *, catalog):
+    if value in catalog["plans"]:
+        return catalog["plans"][value]
     plan = int(value, 16) if str(value).lower().startswith("0x") else int(value)
     if not 0 <= plan < 2**32:
         raise ValueError(f"plan {value} is not a u32")
     return plan
 
 
-def plan_class(plan):
+def plan_class(plan, *, catalog):
     """The loosest class present decides the thresholds: W, then K, then C."""
-    if plan & W_MASK:
-        return "W"
-    if plan & K_MASK:
-        return "K"
-    if plan & C_MASK:
-        return "C"
+    for lossy_class in ("W", "K", "C"):
+        if plan & catalog["masks"][lossy_class]:
+            return lossy_class
     raise ValueError("the exact plan or a fast-only plan has no lossy class to gate")
 
 
@@ -515,7 +521,7 @@ def summarize_rollback(records):
     return {"probes": len(records), "bit_mismatches": mismatches, "invalid": invalid}
 
 
-def summarize(records, plan=0, external_draft=False):
+def summarize(records, plan=0, external_draft=False, *, catalog):
     errors = []
     by_op = {stage: [] for stage in GATE_STAGES}
     seen_keys = set()
@@ -532,9 +538,11 @@ def summarize(records, plan=0, external_draft=False):
             by_op[op].append(record)
     summary = {"errors": errors}
     has_dflash = external_draft or any("dflash_verify_rows" in r for r in records)
-    dflash_sdpa = bool(plan & C_VERIFY_NAX_SDPA) and has_dflash
-    dflash_qmv = bool(plan & C_VERIFY_NAX_QMV) and has_dflash
-    if plan & DFLASH_QMM or dflash_sdpa or dflash_qmv:
+    nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
+    nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
+    dflash_sdpa = nax_sdpa and has_dflash
+    dflash_qmv = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"]) and has_dflash
+    if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or dflash_sdpa or dflash_qmv:
         probes = [r for r in records if r.get("op") != "encode"]
         summary["dflash_verify_exercised"] = {
             "probes": len(probes),
@@ -551,16 +559,16 @@ def summarize(records, plan=0, external_draft=False):
     if by_op["width"]:
         summary["width"] = summarize_width(
             by_op["width"],
-            require_nax=bool(plan & NAX_VERIFY_PROJECTIONS),
-            require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
+            require_nax=nax_projections,
+            require_nax_sdpa=nax_sdpa,
             dflash_sdpa=dflash_sdpa,
         )
     if by_op["mtp"]:
         summary["mtp"] = summarize_width(
             by_op["mtp"],
             mtp=True,
-            require_nax=bool(plan & NAX_VERIFY_PROJECTIONS),
-            require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
+            require_nax=nax_projections,
+            require_nax_sdpa=nax_sdpa,
         )
     if by_op["needles"]:
         summary["needles"] = summarize_needles(by_op["needles"])
@@ -571,14 +579,14 @@ def check(name, value, limit, passed):
     return {"name": name, "value": value, "limit": limit, "pass": bool(passed)}
 
 
-def verdict(lossy_class, summary, required=STAGES, plan=0):
+def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
     """Every required stage must be present and pass. Missing stages fail."""
     required = tuple(required)
     if not required or set(required) - set(GATE_STAGES):
         return [check("required_stages", list(required), list(GATE_STAGES), False)], False
     limits = THRESHOLDS[lossy_class]
     checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
-    if plan & DFLASH_QMM or "dflash_verify_exercised" in summary:
+    if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or "dflash_verify_exercised" in summary:
         exercise = summary.get("dflash_verify_exercised", {"probes": 0, "missing": []})
         checks.append(check("dflash_verify_exercised", exercise, {"min_rows": 2, "min_steps": 1},
                             exercise["probes"] > 0 and not exercise["missing"]))
@@ -646,22 +654,24 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             present and not mtp["divergent"]))
         checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
                             present and not mtp["invalid"] and not mtp["unexercised"]))
-    if plan & (NAX_VERIFY_PROJECTIONS | C_VERIFY_NAX_SDPA):
+    sdpa_bit = catalog["plans"]["C_VERIFY_NAX_SDPA"]
+    nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
+    if nax_projections or plan & sdpa_bit:
         for stage in ("width", "mtp"):
             if stage in required or stage in summary:
                 evidence = summary.get(stage)
                 present = evidence is not None and evidence["probes"] > 0 and not evidence["invalid"]
-                if plan & NAX_VERIFY_PROJECTIONS:
+                if nax_projections:
                     checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
                                         present and not evidence["nax_unexercised"]))
-                if plan & C_VERIFY_NAX_SDPA:
+                if plan & sdpa_bit:
                     checks.append(check(f"{stage}_nax_sdpa_exercised",
                                         evidence and evidence["nax_sdpa_unexercised"], [],
                                         present and not evidence["nax_sdpa_unexercised"]))
                 checks.append(check(f"{stage}_distinct_invariance_divergent",
                                     evidence and evidence["distinct_divergent"], [],
                                     present and not evidence["distinct_divergent"]))
-                if stage != "width" or plan != C_VERIFY_NAX_SDPA or "dflash_verify_exercised" not in summary:
+                if stage != "width" or plan != sdpa_bit or "dflash_verify_exercised" not in summary:
                     checks.append(check(f"{stage}_bit_exact_inconsistent",
                                         evidence and evidence["bit_inconsistent"], [],
                                         present and not evidence["bit_inconsistent"]))
@@ -699,10 +709,10 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False):
+def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES, external_draft=False, *, catalog):
     required = tuple(required)
-    summary = summarize(records, plan, external_draft)
-    checks, passed = verdict(lossy_class, summary, required, plan)
+    summary = summarize(records, plan, external_draft, catalog=catalog)
+    checks, passed = verdict(lossy_class, summary, required, plan, catalog=catalog)
     records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
     return {
         "plan": plan,
@@ -774,6 +784,8 @@ def main(argv=None):
     run.add_argument("--suite", required=True)
     run.add_argument("--records")
     evaluate = sub.add_parser("evaluate")
+    evaluate.add_argument("--binary",
+                          help="read plan definitions from this probe binary (default: bundled catalog)")
     evaluate.add_argument("--records", required=True)
     evaluate.add_argument("--external-draft", action="store_true")
     for command in (run, evaluate):
@@ -790,13 +802,17 @@ def main(argv=None):
     run.add_argument("--mlx-cache-gib", type=int)
     args = parser.parse_args(argv)
 
-    plan = parse_plan(args.plan)
-    lossy_class = args.lossy_class or plan_class(plan)
     required = tuple(s for s in args.stages.split(",") if s)
     if not required:
         parser.error("--stages requires at least one stage")
     if set(required) - set(GATE_STAGES):
         parser.error(f"--stages accepts {','.join(GATE_STAGES)}")
+    try:
+        catalog = load_plans(args.binary)
+        plan = parse_plan(args.plan, catalog=catalog)
+        lossy_class = args.lossy_class or plan_class(plan, catalog=catalog)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
     suite_bytes = None
     if args.command == "run":
         suite_bytes = Path(args.suite).read_bytes()
@@ -806,7 +822,7 @@ def main(argv=None):
             parser.error(str(error))
         if "mtp" not in required:
             probes = [probe for probe in probes if probe["op"] != "mtp"]
-        if args.draft_model is not None and plan & C_VERIFY_NAX_QMV:
+        if args.draft_model is not None and plan & catalog["plans"]["C_VERIFY_NAX_QMV"]:
             if args.dflash_block_rows not in (None, 8) or args.draft_quant != "q4":
                 parser.error("DFlash2 NAX projection requires eight verify rows and --draft-quant q4")
             if DFLASH_QMV_WIDE_PROBES.intersection(required):
@@ -857,7 +873,7 @@ def main(argv=None):
     else:
         records = [json.loads(line) for line in Path(args.records).read_text().splitlines() if line.strip()]
     external_draft = args.draft_model is not None if args.command == "run" else args.external_draft
-    result = receipt(plan, lossy_class, records, suite_bytes, required, external_draft)
+    result = receipt(plan, lossy_class, records, suite_bytes, required, external_draft, catalog=catalog)
     if args.command == "run" and args.draft_model is not None:
         result.update(draft_model=args.draft_model, draft_quant=args.draft_quant,
                       dflash_block_rows=args.dflash_block_rows or next(

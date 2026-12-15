@@ -1,7 +1,8 @@
-use crate::chat::CliResult;
-use serde::Serialize;
 use std::path::Path;
-use vesperforge::{dflash2, load_policy, quant_convert};
+
+use serde::Serialize;
+
+use crate::{chat::CliResult, dflash2, load_policy, quant_convert};
 
 const GIB: u64 = 1 << 30;
 
@@ -13,20 +14,20 @@ pub enum Budget<'a> {
 impl<'a> Budget<'a> {
     pub fn for_checkpoint(
         budget_gib: u64, path: &Path, load: load_policy::ModelLoad, target: quant_convert::Target, streams: usize,
-        gguf: Option<&vesperforge::gguf::Checkpoint>,
+        gguf: Option<&crate::gguf::Checkpoint>,
     ) -> CliResult<Self> {
         let requested = budget_gib
             .checked_mul(GIB)
             .ok_or_else(|| {
-                vesperforge::text::TextError::wired_admission("The wired budget is too large".into())
+                crate::text::TextError::wired_admission("The wired budget is too large".into())
             })?;
-        let limits = vesperforge::bench_memory::wired_limits();
-        let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+        let limits = crate::bench_memory::wired_limits();
+        let host = crate::text::host_memory_bytes().unwrap_or(0);
         let checkpoint = load_policy::planned_resident_weight_bytes_with_gguf(
             path, load, target, streams, limits, host, requested, gguf,
         )?;
         if requested < checkpoint {
-            return Err(vesperforge::text::TextError::wired_admission(format!(
+            return Err(crate::text::TextError::wired_admission(format!(
                 "The wired budget must cover {:.2} GiB of resident checkpoint weights",
                 gib(checkpoint),
             ))
@@ -38,7 +39,7 @@ impl<'a> Budget<'a> {
     pub fn default_for_checkpoint(
         path: &Path, candidates_gib: Option<&'a [u64]>, load: load_policy::ModelLoad,
         target: quant_convert::Target, streams: usize,
-        gguf: Option<&vesperforge::gguf::Checkpoint>,
+        gguf: Option<&crate::gguf::Checkpoint>,
         draft: Option<(&dflash2::DFlash2Config, dflash2::DraftQuant)>,
     ) -> CliResult<Option<Self>> {
         let extra_resident = if let Some((config, quant)) =
@@ -58,7 +59,7 @@ impl<'a> Budget<'a> {
     }
 
     pub fn enter_observed(self, observe: impl FnOnce(Admission)) -> CliResult<Scope> {
-        let limits = vesperforge::bench_memory::wired_limits()
+        let limits = crate::bench_memory::wired_limits()
             .ok_or("Could not read Metal or host memory limits for the wired budget")?;
         let (requested, _) = self.selected();
         if let Self::Explicit { .. } = self {
@@ -67,14 +68,14 @@ impl<'a> Budget<'a> {
                 admit(requested, limits)?;
             }
             let needed = requested.saturating_add(load_policy::scaled_host_reserve(recommended));
-            if let Some(total) = vesperforge::text::host_memory_bytes().filter(|&total| needed > total) {
+            if let Some(total) = crate::text::host_memory_bytes().filter(|&total| needed > total) {
                 return Err(shortfall("total host memory", needed, total).into());
             }
         }
         let needed = requested.saturating_add(load_policy::scaled_host_reserve(limits[0]));
-        let limits = vesperforge::governor::wait_for_wired_memory(
+        let limits = crate::governor::wait_for_wired_memory(
             limits, 20, needed, |limits| load_policy::wired_admits(requested, limits),
-            vesperforge::governor::resample_wired_memory,
+            crate::governor::resample_wired_memory,
         )?;
         let admission = self.admission(limits, observe)?;
         let requested = admission.requested_bytes;
@@ -82,7 +83,7 @@ impl<'a> Budget<'a> {
             Self::Automatic(plan) => plan.reserved_model_limit(requested),
             Self::Explicit { .. } => None,
         };
-        let lease = vesperforge::governor::WiredLimitArbiter::global()
+        let lease = crate::governor::WiredLimitArbiter::global()
             .wired_lease(requested)?;
         let previous = lease.previous_limits().0;
         Ok(Scope {
@@ -292,12 +293,12 @@ pub struct Admission {
 }
 
 pub struct Scope {
-    lease: Option<vesperforge::governor::WiredLease<'static>>,
+    lease: Option<crate::governor::WiredLease<'static>>,
     receipt: Receipt,
 }
 
 impl Scope {
-    pub(crate) fn receipt(&self) -> Receipt {
+    pub fn receipt(&self) -> Receipt {
         self.receipt
     }
 

@@ -1,6 +1,7 @@
 //! Same-process exact/candidate probes for `tools/lossy_gate.py`.
 //!
-//! usage: vesperforge-lossy-gate --model PATH --plan BITS [--glm-sparse-nax] [--mlx-cache-gib N] [--wired-gib N]
+//! usage: vesperforge-lossy-gate --list-plans
+//!    or: vesperforge-lossy-gate --model PATH --plan BITS [--glm-sparse-nax] [--mlx-cache-gib N] [--wired-gib N]
 //!
 //! Reads one JSON probe per stdin line and writes one JSON result per stdout line:
 //! - `rollback`: Stage-0. Decode N steps with the candidate plan, roll back, decode again;
@@ -15,11 +16,9 @@
 //! - `mtp`: compare greedy decode with and without the native draft head at each requested width.
 //! - `needles`: one prefill of a haystack, then every question from one savepoint.
 
-#[path = "../chat.rs"]
-mod chat;
-
 use std::{
     cell::{Cell, OnceCell},
+    collections::BTreeMap,
     env,
     io::{self, BufRead, Write},
     path::PathBuf,
@@ -30,6 +29,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
+    chat,
     dflash2::{self, DFlash2Manifest, DraftQuant, TargetArchSpec},
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
@@ -1428,8 +1428,29 @@ fn session_model<'a>(session: &TextSession<'a>) -> &'a TextModel {
     session.model()
 }
 
+fn plan_catalog() -> Value {
+    let plans: BTreeMap<_, _> = Plan::KNOWN.iter().copied()
+        .map(|(plan, name)| (name, plan.bits()))
+        .chain([("EXACT", Plan::EXACT.bits())])
+        .collect();
+    json!({
+        "masks": {
+            "C": Plan::C_MASK.bits(),
+            "FAST": Plan::FAST_MASK.bits(),
+            "K": Plan::K_MASK.bits(),
+            "NAX_VERIFY_PROJECTIONS": Plan::NAX_VERIFY_PROJECTIONS.bits(),
+            "W": Plan::W_MASK.bits(),
+        },
+        "plans": plans,
+    })
+}
+
 fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let args: Vec<String> = args.into_iter().collect();
+    if args == ["--list-plans"] {
+        println!("{}", plan_catalog());
+        return Ok(());
+    }
     let mut model = None;
     let mut plan = None;
     let mut draft_path = None;
@@ -1446,6 +1467,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 let value = iter.next().ok_or("--plan requires a value")?;
                 plan = Some(if let Some(&(named, _)) = Plan::KNOWN.iter().find(|(_, name)| *name == value.as_str()) {
                     named
+                } else if value == "EXACT" {
+                    Plan::EXACT
                 } else {
                     let bits = match value.strip_prefix("0x") {
                         Some(hex) => u32::from_str_radix(hex, 16)?,
@@ -1466,7 +1489,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         }
     }
     let (Some(model), Some(plan)) = (model, plan) else {
-        return Err("usage: vesperforge-lossy-gate --model PATH --plan BITS".into());
+        return Err("usage: vesperforge-lossy-gate --list-plans | --model PATH --plan PLAN".into());
     };
     if plan.contains(Plan::C_QWEN_DFLASH_QMM) && draft_path.is_none() {
         return Err("the DFlash2 QMM plan requires --draft-model".into());
@@ -1607,6 +1630,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_catalog_matches_list_plans_output() {
+        assert_eq!(
+            include_str!("../../tools/lossy_gate_plans.json"),
+            format!("{}\n", plan_catalog()),
+            "Regenerate tools/lossy_gate_plans.json with vesperforge-lossy-gate --list-plans",
+        );
+    }
 
     #[test]
     fn encode_rounds_teacher_targets_to_complete_dflash_blocks() {

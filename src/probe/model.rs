@@ -10,13 +10,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use vesperforge::{
+    chat::CliResult,
+    glm_wired,
     load_policy::ModelLoad,
     moss_lora::{Sha256, hex_sha256, sha256_bytes},
     precision::{self, ModelKind, Plan},
     text::{self, TextModel, TextSession},
 };
 
-use crate::{batch, chat::CliResult, glm_wired};
+use crate::batch;
 
 use super::{catalog::PROTOCOL, host, report, runner};
 

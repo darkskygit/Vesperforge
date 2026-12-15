@@ -63,35 +63,6 @@ VfRgbImage* vf_vision_read_rgb_bytes_checkerboard(
     size_t error_capacity);
 void vf_vision_free_rgb(VfRgbImage* image);
 
-bool vf_vision_patch_coordinates(
-    uint32_t grid_h,
-    uint32_t grid_w,
-    int32_t* patch_y,
-    int32_t* patch_x,
-    size_t patch_count);
-
-VfImageEmbedding* vf_vision_encode(
-    const VfVision* vision,
-    const float* pixels,
-    uint32_t grid_h,
-    uint32_t grid_w,
-    uint32_t patch_extent,
-    char* error,
-    size_t error_capacity);
-
-VfImageEmbedding* vf_vision_encode_coords(
-    const VfVision* vision,
-    const float* pixels,
-    size_t pixel_count,
-    const int32_t* patch_y,
-    const int32_t* patch_x,
-    size_t patch_count,
-    uint32_t grid_h,
-    uint32_t grid_w,
-    uint32_t patch_extent,
-    char* error,
-    size_t error_capacity);
-
 VfImageEmbedding* vf_vision_encode_coords_thw(
     const VfVision* vision,
     const float* pixels,

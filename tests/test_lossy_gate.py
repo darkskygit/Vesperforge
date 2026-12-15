@@ -1,3 +1,4 @@
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -6,8 +7,38 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import lossy_gate as gate
+
+
+# Fake probe catalog for testing the judge without building the MLX binary.
+C_VERIFY_NAX_QMV = 1 << 20
+C_VERIFY_NAX_SDPA = 1 << 21
+CATALOG = {
+    "plans": {
+        "C_QWEN_DFLASH_QMM": 0x80,
+        "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
+        "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
+    },
+    "masks": {
+        "C": 0xff | C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA,
+        "K": 0x100,
+        "W": 0x1000,
+        "NAX_VERIFY_PROJECTIONS": C_VERIFY_NAX_QMV,
+    },
+}
+
+parse_plan = partial(gate.parse_plan, catalog=CATALOG)
+plan_class = partial(gate.plan_class, catalog=CATALOG)
+receipt_for = partial(gate.receipt, catalog=CATALOG)
+summarize = partial(gate.summarize, catalog=CATALOG)
+verdict = partial(gate.verdict, catalog=CATALOG)
+
+
+def run_gate(args):
+    with patch.object(gate, "load_plans", return_value=CATALOG):
+        return gate.main(args)
 
 
 def stats(kl=0.0, margin=3.0, exact_top1=7, cand_top1=7, nll_exact=2.0, nll_cand=2.0, finite=1):
@@ -104,16 +135,16 @@ def dflash_suite_records(rows=8, teacher_blocks=64, fr_committed=None):
 
 class PlanClassTest(unittest.TestCase):
     def test_loosest_class_decides(self):
-        self.assertEqual(gate.plan_class(0x1), "C")
-        self.assertEqual(gate.plan_class(0x100), "K")
-        self.assertEqual(gate.plan_class(0x1000 | 0x1), "W")
-        self.assertEqual(gate.plan_class(0x101), "K")
+        self.assertEqual(plan_class(0x1), "C")
+        self.assertEqual(plan_class(0x100), "K")
+        self.assertEqual(plan_class(0x1000 | 0x1), "W")
+        self.assertEqual(plan_class(0x101), "K")
         with self.assertRaises(ValueError):
-            gate.plan_class(0)
+            plan_class(0)
         with self.assertRaises(ValueError):
-            gate.plan_class(1 << 24)
-        self.assertEqual(gate.parse_plan("0x1000"), 4096)
-        self.assertEqual(gate.parse_plan("4096"), 4096)
+            plan_class(1 << 24)
+        self.assertEqual(parse_plan("0x1000"), 4096)
+        self.assertEqual(parse_plan("4096"), 4096)
 
 
 class SummaryTest(unittest.TestCase):
@@ -162,27 +193,27 @@ class SummaryTest(unittest.TestCase):
                 ):
                     record = next(row for row in records if row["op"] == "teacher")
                     record.update(counts)
-                    receipt = gate.receipt(plan, "C", records, required=("teacher",))
+                    receipt = receipt_for(plan, "C", records, required=("teacher",))
                     self.assertEqual(receipt["summary"]["teacher"]["transitions_complete"], expected)
                     self.assertEqual(receipt["pass"], expected)
 
         records = dflash_suite_records(teacher_blocks=1)
         records[1].update(requested_transitions=8, evaluated_transitions=8, dflash_verify_steps=2)
-        receipt = gate.receipt(0x80, "C", records, required=("teacher",))
+        receipt = receipt_for(0x80, "C", records, required=("teacher",))
         self.assertFalse(receipt["summary"]["teacher"]["transitions_complete"])
         self.assertFalse(receipt["pass"])
 
     def test_dflash_rejects_unexercised_probes(self):
         records = suite_records()
-        self.assertTrue(gate.receipt(1, "C", records)["pass"])
-        self.assertFalse(gate.receipt(0x80, "C", records)["pass"])
+        self.assertTrue(receipt_for(1, "C", records)["pass"])
+        self.assertFalse(receipt_for(0x80, "C", records)["pass"])
         dflash_records = dflash_suite_records()
-        self.assertTrue(gate.receipt(0x80, "C", dflash_records)["pass"])
+        self.assertTrue(receipt_for(0x80, "C", dflash_records)["pass"])
         partial_fr = dflash_suite_records(fr_committed=[8] * 31 + [7, 3])
-        self.assertTrue(gate.receipt(0x80, "C", partial_fr)["pass"])
+        self.assertTrue(receipt_for(0x80, "C", partial_fr)["pass"])
         for rows, steps in [(1, 3), (8, 0), (None, 3), (8, None)]:
             dflash_records[-1].update(dflash_verify_rows=rows, dflash_verify_steps=steps)
-            receipt = gate.receipt(0x80, "C", dflash_records)
+            receipt = receipt_for(0x80, "C", dflash_records)
             self.assertFalse(receipt["pass"])
             self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["prefix_batch"])
 
@@ -190,60 +221,60 @@ class SummaryTest(unittest.TestCase):
         truncated = dflash_suite_records()
         truncated[1]["dflash_verify_steps"] = 4
         truncated[1]["steps"] = truncated[1]["steps"][:1]
-        receipt = gate.receipt(0x80, "C", truncated)
+        receipt = receipt_for(0x80, "C", truncated)
         self.assertFalse(receipt["pass"])
         self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["t"])
-        self.assertFalse(gate.verdict("C", gate.summarize(truncated), required=("teacher",))[1])
+        self.assertFalse(verdict("C", summarize(truncated), required=("teacher",))[1])
 
         duplicate_row = dflash_suite_records()
         duplicate_row[1]["steps"][1]["row_idx"] = 0
-        receipt = gate.receipt(0x80, "C", duplicate_row)
+        receipt = receipt_for(0x80, "C", duplicate_row)
         self.assertFalse(receipt["pass"])
         self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["t"])
-        self.assertFalse(gate.verdict("C", gate.summarize(duplicate_row), required=("teacher",))[1])
+        self.assertFalse(verdict("C", summarize(duplicate_row), required=("teacher",))[1])
 
         bad_fr_len = dflash_suite_records(fr_committed=[8] * 31 + [3])
         bad_fr_len[2]["steps"].pop()
-        receipt = gate.receipt(0x80, "C", bad_fr_len)
+        receipt = receipt_for(0x80, "C", bad_fr_len)
         self.assertFalse(receipt["pass"])
         self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
 
         bad_fr_dup = dflash_suite_records(fr_committed=[8] * 31 + [3])
         bad_fr_dup[2]["steps"][-1]["row_idx"] = 0
-        receipt = gate.receipt(0x80, "C", bad_fr_dup)
+        receipt = receipt_for(0x80, "C", bad_fr_dup)
         self.assertFalse(receipt["pass"])
         self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
-        self.assertFalse(gate.verdict("C", gate.summarize(bad_fr_dup), required=("fr256",))[1])
+        self.assertFalse(verdict("C", summarize(bad_fr_dup), required=("fr256",))[1])
 
         reversed_teacher = dflash_suite_records()
         for idx, val in enumerate(reversed(range(8))):
             reversed_teacher[1]["steps"][idx]["row_idx"] = val
-        self.assertFalse(gate.receipt(0x80, "C", reversed_teacher)["pass"])
-        self.assertFalse(gate.verdict("C", gate.summarize(reversed_teacher), required=("teacher",))[1])
+        self.assertFalse(receipt_for(0x80, "C", reversed_teacher)["pass"])
+        self.assertFalse(verdict("C", summarize(reversed_teacher), required=("teacher",))[1])
 
         reversed_fr = dflash_suite_records()
         for idx, val in enumerate(reversed(range(8))):
             reversed_fr[2]["steps"][idx]["row_idx"] = val
-        self.assertFalse(gate.receipt(0x80, "C", reversed_fr)["pass"])
-        self.assertFalse(gate.verdict("C", gate.summarize(reversed_fr), required=("fr256",))[1])
+        self.assertFalse(receipt_for(0x80, "C", reversed_fr)["pass"])
+        self.assertFalse(verdict("C", summarize(reversed_fr), required=("fr256",))[1])
 
         for const_idx in (0, 5):
             const_fr = dflash_suite_records()
             del const_fr[2]["committed"]
             for step in const_fr[2]["steps"]:
                 step["row_idx"] = const_idx
-            receipt = gate.receipt(0x80, "C", const_fr)
+            receipt = receipt_for(0x80, "C", const_fr)
             self.assertFalse(receipt["pass"])
             self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
-            self.assertFalse(gate.verdict("C", gate.summarize(const_fr), required=("fr256",))[1])
+            self.assertFalse(verdict("C", summarize(const_fr), required=("fr256",))[1])
 
         bad_fr_oob = dflash_suite_records()
         del bad_fr_oob[2]["committed"]
         bad_fr_oob[2]["steps"][0]["row_idx"] = 8
-        receipt = gate.receipt(0x80, "C", bad_fr_oob)
+        receipt = receipt_for(0x80, "C", bad_fr_oob)
         self.assertFalse(receipt["pass"])
         self.assertEqual(receipt["summary"]["dflash_verify_exercised"]["missing"], ["f"])
-        self.assertFalse(gate.verdict("C", gate.summarize(bad_fr_oob), required=("fr256",))[1])
+        self.assertFalse(verdict("C", summarize(bad_fr_oob), required=("fr256",))[1])
 
     def test_depth_buckets_take_their_own_p99(self):
         shallow = teacher([1e-5] * 100, depth=100)
@@ -285,7 +316,7 @@ class SummaryTest(unittest.TestCase):
 
 class VerdictTest(unittest.TestCase):
     def verdict(self, records, lossy_class):
-        return gate.verdict(lossy_class, gate.summarize(records))
+        return verdict(lossy_class, summarize(records))
 
     def test_lossless_candidate_passes_every_class(self):
         for lossy_class in "CKW":
@@ -345,8 +376,8 @@ class VerdictTest(unittest.TestCase):
         records = suite_records()
         self.assertFalse(self.verdict(records[1:], "W")[1])
         self.assertFalse(self.verdict(records + [{"id": "x", "error": "boom"}], "W")[1])
-        summary = gate.summarize(records[1:2])
-        _, passed = gate.verdict("W", summary, required=("teacher",))
+        summary = summarize(records[1:2])
+        _, passed = verdict("W", summary, required=("teacher",))
         self.assertTrue(passed)
 
     def test_fewer_than_64_needles_fail(self):
@@ -383,8 +414,8 @@ class VerdictTest(unittest.TestCase):
         record = fr256([0.0] * 2, [0.0, 0.0, 0.0])
         for state, step in zip(record["states"], (0, 1, 256)):
             state["step"] = step
-        summary = gate.summarize([record])
-        checks, passed = gate.verdict("C", summary, required=("fr256",))
+        summary = summarize([record])
+        checks, passed = verdict("C", summary, required=("fr256",))
         self.assertFalse(passed)
         self.assertEqual({c["name"] for c in checks if not c["pass"]},
                          {"fr256_trajectory_length", "fr256_state_positions"})
@@ -394,7 +425,7 @@ class VerdictTest(unittest.TestCase):
         for last, expected in ((3, True), (256, False), (2, False), (-1, False), (3.0, False)):
             with self.subTest(last=last):
                 record["states"][-1]["step"] = last
-                self.assertEqual(gate.receipt(1, "C", [record], required=("fr256",))["pass"], expected)
+                self.assertEqual(receipt_for(1, "C", [record], required=("fr256",))["pass"], expected)
 
     def test_rejects_malformed_stage_evidence(self):
         for scenario, values, failed_check in (
@@ -414,28 +445,28 @@ class VerdictTest(unittest.TestCase):
                         records[0]["steps"] = value
                     else:
                         records[-1]["hits"] = [value] * 64
-                    result = gate.receipt(1, "C", records)
+                    result = receipt_for(1, "C", records)
                     self.assertFalse(result["pass"])
                     self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
 
     def test_fr256_state_samples_follow_decode_and_draft_boundaries(self):
         ordinary = fr256([0.0] * 55, [0.0] * 3)
         ordinary["requested_steps"] = 55
-        self.assertTrue(gate.receipt(1, "C", [ordinary], required=("fr256",))["pass"])
+        self.assertTrue(receipt_for(1, "C", [ordinary], required=("fr256",))["pass"])
 
         records = dflash_suite_records(fr_committed=[7] * 37)
         self.assertEqual(records[2]["states"][-1]["step"], 259)
-        self.assertTrue(gate.receipt(0x80, "C", records)["pass"])
+        self.assertTrue(receipt_for(0x80, "C", records)["pass"])
         records[2]["states"][-1]["step"] = 256
-        result = gate.receipt(0x80, "C", records)
+        result = receipt_for(0x80, "C", records)
         self.assertFalse(result["pass"])
         self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], ["fr256_state_positions"])
 
     def test_rejects_empty_required_stages(self):
-        checks, passed = gate.verdict("C", gate.summarize([]), required=())
+        checks, passed = verdict("C", summarize([]), required=())
         self.assertFalse(passed)
         self.assertEqual([c["name"] for c in checks if not c["pass"]], ["required_stages"])
-        result = gate.receipt(1, "C", [], required=[])
+        result = receipt_for(1, "C", [], required=[])
         self.assertFalse(result["pass"])
         self.assertEqual(result["stages"], [])
 
@@ -443,14 +474,14 @@ class VerdictTest(unittest.TestCase):
         for tail, expected in (([7, 3], True), ([8, 2], False)):
             with self.subTest(tail=tail):
                 records = dflash_suite_records(fr_committed=[8] * 31 + tail)
-                self.assertEqual(gate.receipt(0x80, "C", records)["pass"], expected)
+                self.assertEqual(receipt_for(0x80, "C", records)["pass"], expected)
 
     def test_width_two_checks_both_lane_results(self):
         for divergence in (None, 37):
             with self.subTest(divergence=divergence):
                 record = width_record("width", widths=(2,))
                 record["first_divergence_by_width"]["2"][1] = divergence
-                result = gate.receipt(1, "C", [record], required=("width",))
+                result = receipt_for(1, "C", [record], required=("width",))
                 self.assertEqual(result["summary"]["width"]["invalid"], [])
                 self.assertEqual(result["summary"]["width"]["divergent"], [] if divergence is None else ["width"])
                 self.assertEqual(result["pass"], divergence is None)
@@ -465,7 +496,7 @@ class VerdictTest(unittest.TestCase):
         ):
             with self.subTest(op=op, widths=widths):
                 record = width_record(op, widths)
-                result = gate.receipt(1, "C", [record], required=(op,))
+                result = receipt_for(1, "C", [record], required=(op,))
                 self.assertEqual(result["pass"], passed)
                 self.assertEqual(result["summary"][op]["invalid"], [] if passed else [op])
 
@@ -475,7 +506,7 @@ class VerdictTest(unittest.TestCase):
                 with self.subTest(op=op, step=step):
                     record = width_record(op, widths=(2,))
                     record["first_divergence_by_width"]["2"][1] = step
-                    result = gate.receipt(1, "C", [record], required=(op,))
+                    result = receipt_for(1, "C", [record], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [] if valid else [op])
                     self.assertEqual(result["summary"][op]["divergent"], [op] if valid else [])
@@ -483,7 +514,7 @@ class VerdictTest(unittest.TestCase):
     def test_width_rejects_legacy_only_lane_evidence(self):
         record = {"id": "w", "op": "width", "steps": 256, "seeds_equal": True,
                   "first_divergence": [None, None]}
-        result = gate.receipt(1, "C", [record], required=("width",))
+        result = receipt_for(1, "C", [record], required=("width",))
         self.assertFalse(result["pass"])
         self.assertEqual(result["summary"]["width"]["invalid"], ["w"])
 
@@ -511,8 +542,8 @@ class VerdictTest(unittest.TestCase):
 
     def test_mtp_is_opt_in_and_requires_parity_and_verification_at_each_width(self):
         record = width_record("mtp", widths=(1, 2, 3, 4))
-        self.assertTrue(gate.receipt(1, "C", [record], required=("mtp",))["pass"])
-        self.assertFalse(gate.receipt(1, "C", [], required=("mtp",))["pass"])
+        self.assertTrue(receipt_for(1, "C", [record], required=("mtp",))["pass"])
+        self.assertFalse(receipt_for(1, "C", [], required=("mtp",))["pass"])
         for width in record["widths"]:
             for change, check in (
                 ({"mtp_verify_steps_by_width": record["mtp_verify_steps_by_width"] | {str(width): 0}},
@@ -522,20 +553,20 @@ class VerdictTest(unittest.TestCase):
             ):
                 with self.subTest(width=width, check=check):
                     changed = record | change
-                    result = gate.receipt(1, "C", [changed], required=("mtp",))
+                    result = receipt_for(1, "C", [changed], required=("mtp",))
                     self.assertFalse(result["pass"])
                     self.assertIn(check, {c["name"] for c in result["checks"] if not c["pass"]})
-                    self.assertTrue(gate.receipt(1, "C", suite_records() + [changed])["pass"])
+                    self.assertTrue(receipt_for(1, "C", suite_records() + [changed])["pass"])
 
     def test_width_and_mtp_reject_missing_or_malformed_lane_evidence(self):
         for op in ("width", "mtp"):
             good = width_record(op)
-            self.assertTrue(gate.receipt(1, "C", [good], required=(op,))["pass"])
+            self.assertTrue(receipt_for(1, "C", [good], required=(op,))["pass"])
             for field in ("widths", "first_divergence_by_width"):
                 with self.subTest(op=op, missing=field):
                     record = good.copy()
                     del record[field]
-                    result = gate.receipt(1, "C", [record], required=(op,))
+                    result = receipt_for(1, "C", [record], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [op])
             for change in (
@@ -546,12 +577,12 @@ class VerdictTest(unittest.TestCase):
                 {"first_divergence_by_width": good["first_divergence_by_width"] | {"1": [False]}},
             ):
                 with self.subTest(op=op, change=change):
-                    result = gate.receipt(1, "C", [good | change], required=(op,))
+                    result = receipt_for(1, "C", [good | change], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual(result["summary"][op]["invalid"], [op])
         mtp = width_record("mtp")
         for verifies in ({}, {"1": 32, "2": 32, "4": True}, {"1": 32, "2": 32, "4": -1}):
-            self.assertFalse(gate.receipt(
+            self.assertFalse(receipt_for(
                 1, "C", [mtp | {"mtp_verify_steps_by_width": verifies}], required=("mtp",)
             )["pass"])
 
@@ -564,12 +595,12 @@ class VerdictTest(unittest.TestCase):
                     del step["kl_full"]
                 else:
                     step["kl_full"] = bad
-                summary = gate.summarize(records)
+                summary = summarize(records)
                 run = summary["fr256"][0]
                 self.assertEqual(run["steps"], 256)
                 self.assertEqual(run["kl_nonfinite"], 1)
                 self.assertEqual(run["kl_ratio"], math.inf)
-                checks, passed = gate.verdict("W", summary)
+                checks, passed = verdict("W", summary)
                 self.assertFalse(passed)
                 self.assertEqual({c["name"] for c in checks if not c["pass"]},
                                  {"fr256_nonfinite_steps", "fr256_kl_ratio"})
@@ -584,7 +615,7 @@ class VerdictTest(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 records = suite_records()
                 mutate(records)
-                result = gate.receipt(1, "C", records)
+                result = receipt_for(1, "C", records)
                 self.assertFalse(result["pass"])
                 self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
 
@@ -592,7 +623,7 @@ class VerdictTest(unittest.TestCase):
         records = suite_records()
         records[1]["steps"][0]["stats"]["kl_full"] = -1e-7
         records[2]["steps"][0]["kl_full"] = -1e-7
-        self.assertTrue(gate.receipt(1, "C", records)["pass"])
+        self.assertTrue(receipt_for(1, "C", records)["pass"])
 
     def test_recurrent_missing_state_samples_fail(self):
         records = suite_records(fr_errors=[])
@@ -647,7 +678,6 @@ class SuiteAndCliTest(unittest.TestCase):
             gate.probes_from_suite({"stage2": []})
 
     def test_run_rejects_duplicate_probe_ids_before_launch(self):
-        from unittest.mock import patch
         duplicate = {"width": [{"id": "width-1"}, {"id": "width-1"}]}
         for suite in (duplicate, {"width": [{"id": "width-1"}, {}]}):
             with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, r"duplicate probe \('width', 'width-1'\)"):
@@ -657,13 +687,12 @@ class SuiteAndCliTest(unittest.TestCase):
             suite.write_text(json.dumps(duplicate))
             args = ["run", "--binary", "B", "--model", "M", "--suite", str(suite), "--plan", "1"]
             with patch.object(gate, "run_probes") as run, patch("sys.stderr"), self.assertRaises(SystemExit) as error:
-                gate.main(args)
+                run_gate(args)
             self.assertEqual(error.exception.code, 2)
             run.assert_not_called()
         self.assertEqual(len(gate.probes_from_suite({"width": [{"id": "a"}], "mtp": [{"id": "a"}]})), 2)
 
     def test_run_rejects_any_missing_requested_response(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
@@ -676,26 +705,25 @@ class SuiteAndCliTest(unittest.TestCase):
                 with self.subTest(dropped=dropped["id"]), patch.object(
                     gate, "run_probes", return_value=[row.copy() for row in rows if row != dropped]
                 ):
-                    self.assertEqual(gate.main(args), 1)
+                    self.assertEqual(run_gate(args), 1)
                     self.assertEqual(json.loads(out.read_text())["summary"]["errors"], [dropped["id"]])
 
     def test_evaluate_cannot_count_duplicate_needles_twice(self):
         first = {"op": "needles", "id": "half", "hits": [True] * 32}
         records = [first, first.copy()]
-        self.assertTrue(gate.receipt(1, "C", [first, first | {"id": "other"}], required=("needles",))["pass"])
+        self.assertTrue(receipt_for(1, "C", [first, first | {"id": "other"}], required=("needles",))["pass"])
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             log = tmp / "records.jsonl"
             log.write_text("".join(json.dumps(row) + "\n" for row in records))
             out = tmp / "receipt.json"
-            self.assertEqual(gate.main(["evaluate", "--records", str(log), "--plan", "1",
+            self.assertEqual(run_gate(["evaluate", "--records", str(log), "--plan", "1",
                                         "--stages", "needles", "--out", str(out)]), 1)
             result = json.loads(out.read_text())
             self.assertEqual(result["summary"]["errors"], ["duplicate needles response: half"])
             self.assertEqual(result["summary"]["needles"]["hits"], 32)
 
     def test_run_counts_a_typed_probe_error_without_a_missing_response(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
@@ -704,14 +732,13 @@ class SuiteAndCliTest(unittest.TestCase):
             out = tmp / "receipt.json"
             error = {"op": "width", "id": "w", "error": "probe failed"}
             with patch.object(gate, "run_probes", return_value=[error]):
-                self.assertEqual(gate.main(["run", "--binary", "B", "--model", "M", "--suite", str(suite),
+                self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--suite", str(suite),
                                             "--plan", "1", "--stages", "width", "--records", str(log),
                                             "--out", str(out)]), 1)
             self.assertEqual(json.loads(out.read_text())["summary"]["errors"], ["w"])
             self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [error])
 
     def test_explicit_width_requests_require_matching_responses(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
@@ -730,14 +757,13 @@ class SuiteAndCliTest(unittest.TestCase):
                 ([width, nax_width_record("mtp", widths=(1, 2), id="m1"), m2], False),
             ]:
                 with self.subTest(passed=passed), patch.object(gate, "run_probes", return_value=rows) as run:
-                    self.assertEqual(gate.main(argv), 0 if passed else 1)
+                    self.assertEqual(run_gate(argv), 0 if passed else 1)
                     self.assertEqual([key["op"] for key in run.call_args.args[3]], ["width", "mtp", "mtp"])
             with patch.object(gate, "run_probes", return_value=[width]) as run:
-                self.assertEqual(gate.main(argv[:-4] + ["--stages", "width", "--out", str(out)]), 0)
+                self.assertEqual(run_gate(argv[:-4] + ["--stages", "width", "--out", str(out)]), 0)
                 self.assertEqual([probe["op"] for probe in run.call_args.args[3]], ["width"])
 
     def test_default_width_requests_require_every_response(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
@@ -749,12 +775,12 @@ class SuiteAndCliTest(unittest.TestCase):
             second = first | {"id": "width-1"}
             for response in ([], [second], [second | {"steps": 64}], [second | {"widths": [2]}]):
                 with self.subTest(response=response), patch.object(gate, "run_probes", return_value=[first] + response):
-                    self.assertEqual(gate.main(args), 0 if response == [second] else 1)
+                    self.assertEqual(run_gate(args), 0 if response == [second] else 1)
 
     def test_nax_width_and_mtp_reject_zero_hits_and_distinct_lane_divergence(self):
         for op in ("width", "mtp"):
             good = nax_width_record(op)
-            self.assertTrue(gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [good], required=(op,))["pass"])
+            self.assertTrue(receipt_for(C_VERIFY_NAX_QMV, "C", [good], required=(op,))["pass"])
             for width in good["widths"]:
                 for record, check in (
                     (good | {"nax_verify_calls_by_width": good["nax_verify_calls_by_width"] | {str(width): 0}},
@@ -764,7 +790,7 @@ class SuiteAndCliTest(unittest.TestCase):
                      f"{op}_distinct_invariance_divergent"),
                 ):
                     with self.subTest(op=op, width=width, check=check):
-                        result = gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [record], required=(op,))
+                        result = receipt_for(C_VERIFY_NAX_QMV, "C", [record], required=(op,))
                         self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], [check])
                         self.assertFalse(result["pass"])
 
@@ -772,25 +798,25 @@ class SuiteAndCliTest(unittest.TestCase):
         for op in ("width", "mtp"):
             with self.subTest(op=op):
                 record = nax_width_record(op) | {"bit_exact_self_consistent": False}
-                result = gate.receipt(gate.C_VERIFY_NAX_QMV, "C", [record], required=(op,))
+                result = receipt_for(C_VERIFY_NAX_QMV, "C", [record], required=(op,))
                 self.assertFalse(result["pass"])
                 failures = [c for c in result["checks"] if not c["pass"]]
                 self.assertEqual(failures, [gate.check(f"{op}_bit_exact_inconsistent", [op], [], False)])
 
     def test_nax_sdpa_and_combined_plans_check_per_bit_counters(self):
-        combined = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        combined = C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA
         for op in ("width", "mtp"):
             good = nax_width_record(op)
             sdpa_only = {k: v for k, v in good.items() if k != "nax_verify_calls_by_width"}
-            self.assertTrue(gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [sdpa_only], required=(op,))["pass"])
-            self.assertTrue(gate.receipt(combined, "C", [good], required=(op,))["pass"])
+            self.assertTrue(receipt_for(C_VERIFY_NAX_SDPA, "C", [sdpa_only], required=(op,))["pass"])
+            self.assertTrue(receipt_for(combined, "C", [good], required=(op,))["pass"])
             for width in good["widths"]:
                 with self.subTest(op=op, plan="sdpa", width=width):
                     zero_sdpa = sdpa_only | {
                         "nax_verify_sdpa_calls_by_width": sdpa_only["nax_verify_sdpa_calls_by_width"]
                         | {str(width): 0}
                     }
-                    result = gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [zero_sdpa], required=(op,))
+                    result = receipt_for(C_VERIFY_NAX_SDPA, "C", [zero_sdpa], required=(op,))
                     self.assertFalse(result["pass"])
                     self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
                                      [f"{op}_nax_sdpa_exercised"])
@@ -800,66 +826,66 @@ class SuiteAndCliTest(unittest.TestCase):
                 ):
                     with self.subTest(op=op, plan="combined", width=width, field=field):
                         zero_one = good | {field: good[field] | {str(width): 0}}
-                        result = gate.receipt(combined, "C", [zero_one], required=(op,))
+                        result = receipt_for(combined, "C", [zero_one], required=(op,))
                         self.assertFalse(result["pass"])
                         self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]], [check_name])
             with self.subTest(op=op, plan="sdpa_bit_inconsistent"):
                 bad_bits = sdpa_only | {"bit_exact_self_consistent": False}
-                result = gate.receipt(gate.C_VERIFY_NAX_SDPA, "C", [bad_bits], required=(op,))
+                result = receipt_for(C_VERIFY_NAX_SDPA, "C", [bad_bits], required=(op,))
                 self.assertFalse(result["pass"])
                 self.assertEqual([c["name"] for c in result["checks"] if not c["pass"]],
                                  [f"{op}_bit_exact_inconsistent"])
 
     def test_dflash_projection_requires_eight_rows_and_each_selected_kernel(self):
-        qmv = gate.C_VERIFY_NAX_QMV
-        stack = qmv | gate.C_VERIFY_NAX_SDPA
+        qmv = C_VERIFY_NAX_QMV
+        stack = qmv | C_VERIFY_NAX_SDPA
         row = dict(id="r", op="rollback", steps=16, bit_mismatches=0,
                    dflash_verify_rows=8, dflash_verify_steps=4, dflash_nax_verify_calls=4)
         counts = [0] * 33
         counts[8] = 4
         stacked = row | {"dflash_nax_sdpa_calls_by_rows": counts}
         for plan, record in ((qmv, row), (stack, stacked)):
-            self.assertTrue(gate.receipt(plan, "C", [record], required=("rollback",), external_draft=True)["pass"])
+            self.assertTrue(receipt_for(plan, "C", [record], required=("rollback",), external_draft=True)["pass"])
             for bad in ({"dflash_verify_rows": 7}, {"dflash_nax_verify_calls": 0}, {"dflash_nax_verify_calls": True}):
-                self.assertFalse(gate.receipt(plan, "C", [record | bad], required=("rollback",),
+                self.assertFalse(receipt_for(plan, "C", [record | bad], required=("rollback",),
                                               external_draft=True)["pass"])
             for count in (1, 2, 5, 34, 32):
                 replay = record | {"dflash_verify_steps": count, "dflash_nax_verify_calls": count}
                 if plan == stack:
                     replay["dflash_nax_sdpa_calls_by_rows"] = [0] * 8 + [count] + [0] * 24
-                self.assertEqual(gate.receipt(plan, "C", [replay], required=("rollback",),
+                self.assertEqual(receipt_for(plan, "C", [replay], required=("rollback",),
                                               external_draft=True)["pass"], count == 32)
             for op in ("width", "mtp", "session_batch", "session_prefix_batch"):
                 incompatible = record | {"op": op, "id": "wide"}
-                result = gate.receipt(plan, "C", [record, incompatible], required=("rollback",), external_draft=True)
+                result = receipt_for(plan, "C", [record, incompatible], required=("rollback",), external_draft=True)
                 self.assertIn("wide", result["summary"]["dflash_verify_exercised"]["missing"])
                 self.assertFalse(result["pass"])
-        self.assertFalse(gate.receipt(stack, "C", [row], required=("rollback",), external_draft=True)["pass"])
+        self.assertFalse(receipt_for(stack, "C", [row], required=("rollback",), external_draft=True)["pass"])
         counts[7], counts[8] = counts[8], 0
-        self.assertFalse(gate.receipt(stack, "C", [stacked], required=("rollback",), external_draft=True)["pass"])
+        self.assertFalse(receipt_for(stack, "C", [stacked], required=("rollback",), external_draft=True)["pass"])
 
     def test_stacked_dflash_sdpa_requires_a_hit_per_verify_step(self):
-        stack = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        stack = C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA
         rollback = dict(id="r", op="rollback", steps=16, bit_mismatches=0,
                         dflash_verify_rows=8, dflash_verify_steps=32, dflash_nax_verify_calls=32)
         for hits in (4, 31, 32, 64):
             row = rollback | {"dflash_nax_sdpa_calls_by_rows": [0] * 8 + [hits] + [0] * 24}
-            result = gate.receipt(stack, "C", [row], required=("rollback",), external_draft=True)
+            result = receipt_for(stack, "C", [row], required=("rollback",), external_draft=True)
             self.assertEqual(result["pass"], hits >= 32, result["checks"])
 
     def test_stacked_dflash_fr256_counts_verify_and_dual_replay_for_each_kernel(self):
-        stack = gate.C_VERIFY_NAX_QMV | gate.C_VERIFY_NAX_SDPA
+        stack = C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA
         fr256 = dflash_suite_records()[2]
         self.assertEqual(fr256["dflash_verify_steps"], 32)
         for qmv_calls, sdpa_calls, passed in ((63, 64, False), (64, 63, False), (64, 64, True)):
             with self.subTest(qmv_calls=qmv_calls, sdpa_calls=sdpa_calls):
                 row = fr256 | {"dflash_nax_verify_calls": qmv_calls,
                                "dflash_nax_sdpa_calls_by_rows": [0] * 8 + [sdpa_calls] + [0] * 24}
-                result = gate.receipt(stack, "C", [row], required=("fr256",), external_draft=True)
+                result = receipt_for(stack, "C", [row], required=("fr256",), external_draft=True)
                 self.assertEqual(result["pass"], passed, result["checks"])
 
     def test_dflash_sdpa_requires_full_verify_row_buckets(self):
-        plan = gate.C_VERIFY_NAX_SDPA
+        plan = C_VERIFY_NAX_SDPA
         row = width_record("width", widths=(1, 4),
                            dflash_verify_rows=8, dflash_verify_steps=40,
                            distinct_divergence_by_width={"1": [None], "4": [None] * 4},
@@ -867,15 +893,15 @@ class SuiteAndCliTest(unittest.TestCase):
         counts = [0] * 33
         counts[8] = counts[32] = 16
         row["dflash_nax_sdpa_calls_by_rows"] = counts
-        self.assertTrue(gate.receipt(plan, "C", [row], required=("width",), external_draft=True)["pass"])
+        self.assertTrue(receipt_for(plan, "C", [row], required=("width",), external_draft=True)["pass"])
         for bucket in (8, 32):
             bad_counts = counts.copy()
             bad_counts[bucket] = 0
             bad_counts[bucket // 8] = 16
             bad = row | {"dflash_nax_sdpa_calls_by_rows": bad_counts}
-            self.assertFalse(gate.receipt(plan, "C", [bad], required=("width",), external_draft=True)["pass"])
+            self.assertFalse(receipt_for(plan, "C", [bad], required=("width",), external_draft=True)["pass"])
         unarmed = {"id": "r", "op": "rollback", "steps": 32, "bit_mismatches": 0}
-        self.assertFalse(gate.receipt(plan, "C", [unarmed], required=("rollback",), external_draft=True)["pass"])
+        self.assertFalse(receipt_for(plan, "C", [unarmed], required=("rollback",), external_draft=True)["pass"])
 
     def test_run_forwards_dflash_options_and_records_effective_rows(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -889,9 +915,8 @@ class SuiteAndCliTest(unittest.TestCase):
             for row in rows:
                 row.update(dflash_verify_rows=8, dflash_verify_steps=1)
             out = tmp / "receipt.json"
-            from unittest.mock import patch
             with patch.object(gate, "run_probes", return_value=rows) as run:
-                self.assertEqual(gate.main(["run", "--binary", "B", "--model", "M", "--plan", "0x80",
+                self.assertEqual(run_gate(["run", "--binary", "B", "--model", "M", "--plan", "0x80",
                                             "--suite", str(suite), "--stages", "teacher", "--out", str(out),
                                             "--draft-model", "draft", "--draft-quant", "q8", "--dflash-block-rows", "8"]), 0)
                 self.assertEqual([p["op"] for p in run.call_args.args[3]], ["teacher", "session_prefix_batch"])
@@ -902,8 +927,6 @@ class SuiteAndCliTest(unittest.TestCase):
                              ("draft", "q8", 8))
 
     def test_run_and_evaluate_use_explicit_short_fr256_request(self):
-        from unittest.mock import patch
-
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             suite = tmp / "suite.json"
@@ -917,17 +940,36 @@ class SuiteAndCliTest(unittest.TestCase):
             run = ["run", "--binary", "B", "--model", "M", "--suite", str(suite)]
             options = ["--plan", "1", "--stages", "fr256", "--records", str(records), "--out", str(out)]
             with patch.object(gate, "run_probes", return_value=[row]):
-                self.assertEqual(gate.main(run + options), 0)
-                self.assertEqual(gate.main(["evaluate"] + options), 0)
+                self.assertEqual(run_gate(run + options), 0)
+                self.assertEqual(run_gate(["evaluate"] + options), 0)
             self.assertEqual(json.loads(records.read_text())["probe_every"], 1)
             self.assertEqual(json.loads(out.read_text())["stages"], ["fr256"])
 
             for mismatch in (2, 256):
                 with self.subTest(mismatch=mismatch):
                     with patch.object(gate, "run_probes", return_value=[dict(row, requested_steps=mismatch)]):
-                        self.assertEqual(gate.main(run + options), 1)
+                        self.assertEqual(run_gate(run + options), 1)
                     result = json.loads(out.read_text())
                     self.assertEqual(result["summary"]["errors"], ["f"])
+
+    def test_evaluate_offline_with_bundled_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            script = tools / "lossy_gate.py"
+            script.write_bytes(Path(gate.__file__).read_bytes())
+            (tools / "lossy_gate_plans.json").write_bytes(gate.OFFLINE_CATALOG.read_bytes())
+            records = root / "records.jsonl"
+            records.write_text("".join(json.dumps(row) + "\n" for row in suite_records()))
+            result = subprocess.run(
+                [sys.executable, "-B", str(script), "evaluate", "--plan", "W_HOT_HI6",
+                 "--records", str(records)], cwd=root, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertTrue(receipt["pass"])
+            self.assertEqual(receipt["class"], "W")
 
     def test_evaluate_and_run_with_a_fake_binary(self):
         records = suite_records()
@@ -936,7 +978,29 @@ class SuiteAndCliTest(unittest.TestCase):
             path = tmp / "records.jsonl"
             path.write_text("".join(json.dumps(r) + "\n" for r in records))
             out = tmp / "receipt.json"
-            self.assertEqual(gate.main(["evaluate", "--plan", "0x1000", "--records", str(path),
+            # A fake probe binary answers every probe from the canned records by op.
+            canned = tmp / "canned.json"
+            canned_records = {r["op"]: r for r in records}
+            canned_records["width"] = width_record("width", widths=(1, 2), steps=256)
+            canned.write_text(json.dumps(canned_records))
+            fake = tmp / "fake-gate"
+            catalog = {
+                "plans": CATALOG["plans"] | {"K_TEST": 0x2},
+                "masks": CATALOG["masks"] | {"C": CATALOG["masks"]["C"] & ~0x2, "K": 0x2},
+            }
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "if sys.argv[1:] == ['--list-plans']:\n"
+                f"    print(json.dumps({catalog!r}))\n"
+                "    sys.exit(0)\n"
+                f"canned = json.load(open({str(canned)!r}))\n"
+                "assert sys.argv[1:5] == ['--model', 'M', '--plan', '2'], sys.argv\n"
+                "for line in sys.stdin:\n"
+                "    probe = json.loads(line)\n"
+                "    print(json.dumps(dict(canned[probe['op']], id=probe['id'])))\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            self.assertEqual(gate.main(["evaluate", "--binary", str(fake), "--plan", "0x1000", "--records", str(path),
                                         "--out", str(out)]), 0)
             receipt = json.loads(out.read_text())
             self.assertTrue(receipt["pass"])
@@ -944,24 +1008,9 @@ class SuiteAndCliTest(unittest.TestCase):
             self.assertEqual(receipt["stages"], list(gate.STAGES))
             self.assertEqual(len(receipt["records_sha256"]), 64)
 
-            # A fake probe binary answers every probe from the canned records by op.
-            canned = tmp / "canned.json"
-            canned_records = {r["op"]: r for r in records}
-            canned_records["width"] = width_record("width", widths=(1, 2), steps=256)
-            canned.write_text(json.dumps(canned_records))
-            fake = tmp / "fake-gate"
-            fake.write_text(
-                f"#!{sys.executable}\n"
-                "import json, sys\n"
-                f"canned = json.load(open({str(canned)!r}))\n"
-                "assert sys.argv[1:5] == ['--model', 'M', '--plan', '256'], sys.argv\n"
-                "for line in sys.stdin:\n"
-                "    probe = json.loads(line)\n"
-                "    print(json.dumps(dict(canned[probe['op']], id=probe['id'])))\n")
-            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
             suite = tmp / "suite.json"
             suite.write_text(json.dumps({stage: [{"prompt_ids": [1]}] for stage in gate.STAGES}))
-            code = gate.main(["run", "--binary", str(fake), "--model", "M", "--plan", "0x100",
+            code = gate.main(["run", "--binary", str(fake), "--model", "M", "--plan", "K_TEST",
                               "--suite", str(suite), "--out", str(out), "--records", str(tmp / "r.jsonl")])
             self.assertEqual(code, 0)
             receipt = json.loads(out.read_text())

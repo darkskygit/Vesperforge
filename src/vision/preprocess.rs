@@ -449,48 +449,6 @@ fn fill_patch_coordinates(grid_h: usize, grid_w: usize, rows: &mut [i32], column
     }
 }
 
-/// C-ABI helper used by legacy 7-argument `vf_vision_encode` callers so
-/// 2x2 merged patch coordinates have a single Rust implementation.
-///
-/// # Safety
-/// When `patch_count > 0`, `patch_y` and `patch_x` must each point to
-/// writable storage for `patch_count` `i32` elements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vf_vision_patch_coordinates(
-    grid_h: u32,
-    grid_w: u32,
-    patch_y: *mut i32,
-    patch_x: *mut i32,
-    patch_count: usize,
-) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let h = grid_h as usize;
-        let w = grid_w as usize;
-        if h == 0
-            || w == 0
-            || h % MERGE_SIZE != 0
-            || w % MERGE_SIZE != 0
-            || h > i32::MAX as usize
-            || w > i32::MAX as usize
-            || h.checked_mul(w) != Some(patch_count)
-            || patch_y.is_null()
-            || patch_x.is_null()
-        {
-            return false;
-        }
-        // SAFETY: Validated non-null writable buffers of length patch_count.
-        let (rows, columns) = unsafe {
-            (
-                std::slice::from_raw_parts_mut(patch_y, patch_count),
-                std::slice::from_raw_parts_mut(patch_x, patch_count),
-            )
-        };
-        fill_patch_coordinates(h, w, rows, columns);
-        true
-    }))
-    .unwrap_or(false)
-}
-
 fn pack(image: &RgbImage<'_>, patch_size: usize, processor: &Processor) -> PreparedImage {
     let grid = [image.height / patch_size, image.width / patch_size];
     let patch_count = grid[0] * grid[1];
@@ -842,19 +800,6 @@ mod tests {
         assert_eq!(image.grid, [4, 4]);
         assert_eq!(image.y, [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]);
         assert_eq!(image.x, [0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3]);
-        let mut c_y = [0_i32; 16];
-        let mut c_x = [0_i32; 16];
-        assert!(unsafe {
-            vf_vision_patch_coordinates(4, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 16)
-        });
-        assert_eq!(c_y.as_slice(), image.y.as_slice());
-        assert_eq!(c_x.as_slice(), image.x.as_slice());
-        assert!(!unsafe {
-            vf_vision_patch_coordinates(3, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 12)
-        });
-        assert!(!unsafe {
-            vf_vision_patch_coordinates(4, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 15)
-        });
         assert_eq!(&image.patches[..6], &[0.0, -1.0, -4.0, 1.0, 1.0, 0.0]);
         // The third patch in the first merged block starts the next patch row.
         assert_eq!(&image.patches[2 * patch..2 * patch + 3], &[1.0, 1.0, 0.0]);

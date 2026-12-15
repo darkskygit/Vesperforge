@@ -6,9 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use vesperforge::{gguf, moss_lora::SafetensorsHeader};
-
-use crate::chat::CliResult;
+use vesperforge::{chat::CliResult, gguf, moss_lora::SafetensorsHeader};
 
 use super::digest;
 

@@ -1,8 +1,6 @@
 mod batch;
-mod chat;
 mod private_pipe;
 mod probe;
-mod glm_wired;
 
 use std::collections::VecDeque;
 use std::env;
@@ -14,9 +12,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chat::{Chat, CliResult};
 use serde_json::json;
+use vesperforge::chat::{Chat, CliResult};
 use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind};
+use vesperforge::glm_wired;
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
 use vesperforge::precision::{self, Plan, PrecisionMode, VfHealth};
 use vesperforge::protocol::{SamplingSpec, SemanticEvent, StopReason};

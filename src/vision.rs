@@ -15,8 +15,6 @@ use crate::text::VisionSpan;
 
 mod preprocess;
 pub use preprocess::PreparedImage;
-#[doc(hidden)]
-pub use preprocess::vf_vision_patch_coordinates;
 
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];

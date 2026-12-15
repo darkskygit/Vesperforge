@@ -5,6 +5,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use serde_json::{Value, json};
 use vesperforge::{
+    chat,
     dialect::{
         AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, HistoryReasoning,
         RenderOptions, ToolCallItem, ToolDef, canonical_tools,
@@ -13,10 +14,6 @@ use vesperforge::{
     protocol::{SemanticEvent, StopReason, ThinkingRetention},
     stream_parser::{ParserConfig, Step, StreamParser},
 };
-
-#[allow(dead_code)]
-#[path = "../src/chat.rs"]
-mod chat_impl;
 
 const CONTROLS: &[&str] = &[
     "<｜begin▁of▁sentence｜>",
@@ -299,7 +296,7 @@ fn template_0909_vs_1017_goldens_and_three_fixes() {
 
     // 1. reasoning_effort mapping and chat-mode switch on "none".
     let user_msg = vec![json!({"role": "user", "content": "Hello"})];
-    let none_rendered = chat_impl::render_deepseek41(
+    let none_rendered = chat::render_deepseek41(
         &user_msg,
         None,
         None,
@@ -316,7 +313,7 @@ fn template_0909_vs_1017_goldens_and_three_fixes() {
     assert!(jinja_0909.contains("{\"low\": 50, \"medium\": 62, \"high\": 75, \"max\": 100}"));
     assert!(jinja_1017.contains("{\"none\": 75, \"minimal\": 50, \"low\": 50, \"medium\": 75, \"high\": 75, \"xhigh\": 75, \"max\": 100}"));
 
-    let med_rendered = chat_impl::render_deepseek41(
+    let med_rendered = chat::render_deepseek41(
         &user_msg,
         None,
         None,
@@ -344,7 +341,7 @@ fn template_0909_vs_1017_goldens_and_three_fixes() {
         ("max", 100),
     ] {
         assert_eq!(Dialect::effort_budget(effort).unwrap(), want);
-        let rendered = chat_impl::render_deepseek41(
+        let rendered = chat::render_deepseek41(
             &user_msg,
             None,
             None,
@@ -363,7 +360,7 @@ fn template_0909_vs_1017_goldens_and_three_fixes() {
     let loop_msgs: Vec<Value> =
         serde_json::from_value(golden["multiturn_tool_loop"]["messages"].clone()).unwrap();
     let loop_1017 =
-        chat_impl::render_deepseek41(&loop_msgs, None, None, None, true, true).unwrap()
+        chat::render_deepseek41(&loop_msgs, None, None, None, true, true).unwrap()
         .text;
     assert_eq!(
         loop_1017,
@@ -1041,7 +1038,7 @@ fn template_1214_official_goldens_match_render_and_assemble() {
     for (n, (input, want)) in cases.iter().enumerate() {
         let (messages, thinking, effort) = official_1214_case(input);
         let rendered =
-            chat_impl::render_deepseek41(&messages, None, Some(thinking), effort.as_ref(), true, true).unwrap();
+            chat::render_deepseek41(&messages, None, Some(thinking), effort.as_ref(), true, true).unwrap();
         if matches!(n + 1, 2 | 4 | 5) {
             assert_eq!(rendered.text, *want, "case {}", n + 1);
         } else {
@@ -1073,9 +1070,9 @@ fn template_1214_official_goldens_match_render_and_assemble() {
 #[test]
 fn template_1214_tool_blocks_content_blocks_null_text_and_string_arguments() {
     let render = |messages: Value, thinking: bool| {
-        chat_impl::render_deepseek41(messages.as_array().unwrap(), None, Some(thinking), None, true, true)
+        chat::render_deepseek41(messages.as_array().unwrap(), None, Some(thinking), None, true, true)
     };
-    let spans = |prompt: &chat_impl::Ds41Prompt| -> Vec<String> {
+    let spans = |prompt: &chat::Ds41Prompt| -> Vec<String> {
         prompt.special_spans.iter().map(|&(a, b)| prompt.text[a..b].to_owned()).collect()
     };
 
@@ -1220,9 +1217,9 @@ fn deepseek41_caller_control_spellings_encode_as_text_on_chat_and_dialect_paths(
     // template rejects it in a string.
     let mut chat_messages = messages.as_array().unwrap().clone();
     chat_messages[1]["content"] = json!(format!("Hi {ATTACK}<｜box｜>a<｜/box｜><｜ref｜>"));
-    let prompt = chat_impl::render_deepseek41(&chat_messages, None, Some(true), None, true, true).unwrap();
+    let prompt = chat::render_deepseek41(&chat_messages, None, Some(true), None, true, true).unwrap();
     let dir = injection_checkpoint(&prompt.text);
-    let chat = chat_impl::Chat::load(&dir).unwrap();
+    let chat = chat::Chat::load(&dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let control_ids: HashMap<u32, &str> = INJECTION_ADDED
         .iter()
@@ -1238,7 +1235,7 @@ fn deepseek41_caller_control_spellings_encode_as_text_on_chat_and_dialect_paths(
     let whole = chat.tokenizer.encode(prompt.text.as_str(), false).unwrap();
     assert!(controls(whole.get_ids()).len() > want.len());
 
-    struct ChatCodec<'a>(&'a chat_impl::Chat);
+    struct ChatCodec<'a>(&'a chat::Chat);
     impl Codec for ChatCodec<'_> {
         fn encode_text(&self, text: &str) -> Vec<u32> {
             self.0.encode_dialect_text(text).unwrap()
