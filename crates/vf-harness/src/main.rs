@@ -40,6 +40,10 @@ serve, acp and run options:
                             teams (default unbounded, for a backend that batches concurrent
                             streams)
 
+serve and acp options:
+  --max-model-calls N       model calls per run tree before a final summary (default unbounded)
+  --max-tool-calls N        tool calls per run tree (default unbounded)
+
 serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
   --web-dir DIR             override the bundled web shell with this directory
@@ -182,6 +186,8 @@ struct Args {
     permission: PermissionMode,
     memory: bool,
     streams: Option<NonZeroUsize>,
+    max_model_calls: Option<usize>,
+    max_tool_calls: Option<usize>,
     mcp: McpConfig,
     run: cli::RunArgs,
     prompt: Option<String>,
@@ -201,6 +207,7 @@ impl Args {
         let mut permission = PermissionMode::SandboxAuto;
         let mut memory = true;
         let mut streams = None;
+        let (mut max_model_calls, mut max_tool_calls) = (None, None);
         let mut mcp_config = None;
         let (mut cli, mut prompt) = (cli::RunArgs::default(), None);
         let mut iter = args.into_iter();
@@ -266,6 +273,15 @@ impl Args {
                         other => return Err(format!("unknown format {other}")),
                     };
                 }
+                "--max-model-calls" | "--max-tool-calls" if !run => {
+                    let count = value()?.parse::<usize>()
+                        .map_err(|_| format!("{flag} needs a nonnegative count"))?;
+                    if flag == "--max-model-calls" {
+                        max_model_calls = Some(count);
+                    } else {
+                        max_tool_calls = Some(count);
+                    }
+                }
                 "--max-turns" if run => {
                     let n = value()?.parse::<NonZeroUsize>().ok().filter(|n| n.get() <= 256);
                     cli.max_turns = Some(n.ok_or("--max-turns needs a count from 1 to 256")?);
@@ -323,6 +339,8 @@ impl Args {
             permission,
             memory,
             streams,
+            max_model_calls,
+            max_tool_calls,
             mcp: McpConfig::load(mcp_config.as_deref())?,
             run: cli::RunArgs {
                 model: model.filter(|_| run),
@@ -336,6 +354,9 @@ impl Args {
     async fn kernel(
         self,
     ) -> Result<(SessionKernel, McpHandle, String, Option<PathBuf>, bool), String> {
+        if self.max_model_calls.is_some() || self.max_tool_calls.is_some() {
+            SessionKernel::configure_process_loop_budget(self.max_model_calls, self.max_tool_calls)?;
+        }
         if !self.data_dir.join("harness.sqlite").exists()
             && let Some(legacy) = vf_harness::kernel::home::legacy_sqlite_path()
             && legacy.exists()
@@ -446,6 +467,13 @@ fn acp(args: Args) -> ExitCode {
         }
     });
     let code = runtime.block_on(async move {
+        let shutdown = match cli::shutdown_signal() {
+            Ok(shutdown) => shutdown,
+            Err(err) => {
+                eprintln!("vesperforge-harness acp: signals: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         let (kernel, mcp) = match args.kernel().await {
             Ok((kernel, mcp, _, _, _)) => (kernel, mcp),
             Err(msg) => {
@@ -454,7 +482,7 @@ fn acp(args: Args) -> ExitCode {
             }
         };
         let reader = tokio::io::BufReader::new(input);
-        let result = vf_harness::front::acp::serve(kernel, reader, output).await;
+        let result = vf_harness::front::acp::serve_with_shutdown(kernel, reader, output, shutdown).await;
         mcp.shutdown().await;
         match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -468,6 +496,7 @@ fn acp(args: Args) -> ExitCode {
     if writer.join().is_err() {
         eprintln!("vesperforge-harness acp: stdout thread panicked");
     }
+    runtime.shutdown_background();
     code
 }
 
@@ -484,8 +513,8 @@ fn run(mut args: Args) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let run = cli::RunArgs { prompt, ..std::mem::take(&mut args.run) };
-    runtime.block_on(async move {
-        let started = match shutdown() {
+    let code = runtime.block_on(async move {
+        let started = match cli::shutdown_signal() {
             Ok(shutdown) => args.kernel().await.map(|(kernel, mcp, ..)| (shutdown, kernel, mcp)),
             Err(err) => Err(format!("signals: {err}")),
         };
@@ -501,29 +530,9 @@ fn run(mut args: Args) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-    })
-}
-
-/// Resolves with 130 on SIGINT and 143 on SIGTERM. A second signal ends the process at once.
-#[cfg(unix)]
-fn shutdown() -> std::io::Result<impl Future<Output = u8>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (mut int, mut term) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
-    Ok(async move {
-        let code = tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 };
-        tokio::spawn(async move {
-            std::process::exit(tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 })
-        });
-        code
-    })
-}
-
-#[cfg(not(unix))]
-fn shutdown() -> std::io::Result<impl Future<Output = u8>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-        130
-    })
+    });
+    runtime.shutdown_background();
+    code
 }
 
 /// The inbound bearer token from `VF_HARNESS_TOKEN`, if set. Errors name the variable only.
@@ -550,7 +559,14 @@ fn serve(args: Args) -> ExitCode {
     let Some(runtime) = runtime("serve") else {
         return ExitCode::FAILURE;
     };
-    runtime.block_on(async move {
+    let code = runtime.block_on(async move {
+        let shutdown = match cli::shutdown_signal() {
+            Ok(shutdown) => shutdown,
+            Err(err) => {
+                eprintln!("vesperforge-harness serve: signals: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         let web_dir = args.web_dir.clone();
         let (kernel, mcp, listen, default_workspace, service) = match args.kernel().await {
             Ok(started) => started,
@@ -574,7 +590,7 @@ fn serve(args: Args) -> ExitCode {
                 .map_err(|err| format!("bind {listen}: {err}"))
                 .and_then(|addr| {
                     let app = vf_harness::front::web::serve_router(
-                        kernel,
+                        kernel.clone(),
                         web_dir,
                         default_workspace,
                         service,
@@ -589,14 +605,21 @@ fn serve(args: Args) -> ExitCode {
                 }
             };
             eprintln!("vesperforge-harness: listening on http://{addr}");
-            let shutdown = async {
-                // A failed signal hook leaves only process termination as the way out, which is safe.
-                let _ = tokio::signal::ctrl_c().await;
+            let (draining, started) = tokio::sync::oneshot::channel();
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                shutdown.await;
+                let _ = draining.send(());
+            });
+            let drain_deadline = async {
+                let _ = started.await;
+                // Event streams can outlive the HTTP drain until the client disconnects.
+                tokio::time::sleep(Duration::from_secs(5)).await;
             };
-            match axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await
-            {
+            let result = tokio::select! {
+                result = server => result,
+                () = drain_deadline => Ok(()),
+            };
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("vesperforge-harness serve: {err}");
@@ -604,9 +627,12 @@ fn serve(args: Args) -> ExitCode {
                 }
             }
         }.await;
+        cli::persist_search_index(kernel, "serve").await;
         mcp.shutdown().await;
         result
-    })
+    });
+    runtime.shutdown_background();
+    code
 }
 
 #[cfg(test)]

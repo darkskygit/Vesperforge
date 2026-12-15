@@ -77,7 +77,7 @@ pub(crate) struct RunStart {
     pub selection: Option<ModelSelection>,
     pub interactive: bool,
     pub inherited_guards: Vec<crate::ext::Contribution>,
-    /// The model call limit of a root run whose host asked for one.
+    /// A headless root run limit that also caps the final model call.
     pub max_model_calls: Option<std::num::NonZeroUsize>,
 }
 
@@ -487,11 +487,8 @@ async fn pin_driver(
                 provider,
             }) as Arc<dyn LoopDriver>)
         });
-    let budget = budget.or_else(|| start.max_model_calls.map(RunBudget::with_model_calls));
-    Ok(match budget {
-        Some(budget) => Driver::with_budget(snap.core_driver(), alternate, budget),
-        None => Driver::new(snap.core_driver(), alternate),
-    })
+    let budget = budget.unwrap_or_else(|| RunBudget::root(start.max_model_calls));
+    Ok(Driver::with_budget(snap.core_driver(), alternate, budget))
 }
 
 pub(super) fn owns_head(
@@ -752,7 +749,75 @@ async fn step_loop(
             start,
             snap: &snap,
         };
-        driver.charge(&next, pending)?;
+        if let Some(limit) = driver.charge(&next, pending)? {
+            for (node, call) in calls.drain(..) {
+                let fenced = kernel.commit_result(
+                    addr, start, node, &call, ToolOutput::error(limit), Some(Denial::Rejected),
+                )?;
+                if fenced {
+                    return Ok(End::Fenced);
+                }
+            }
+
+            let max_turns = start.max_model_calls.is_some() && limit == loop_driver::MODEL_LIMIT;
+            let summary = if principal.is_root() && !max_turns {
+                let view = kernel.request_view(addr, start)?;
+                let (request, _) = kernel.build_request(addr, start, &view)?;
+                let mut request = super::handoff::build_handoff(request, false);
+                if let Some(Message::User { text, .. }) = request.messages.last_mut() {
+                    *text = format!("The run reached its budget. {text}");
+                }
+                let call = kernel.inner.model.complete(request, &|_| {});
+                tokio::select! {
+                    biased;
+                    () = cancelled(cancel) => return Ok(End::Cancelled),
+                    result = kernel.side_request(start.session_id, view.rev, estimate, None, call) => {
+                        result.ok().and_then(|(turn, gen_id)| {
+                            (!turn.text.trim().is_empty()).then_some((turn.text, gen_id))
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+
+            if *cancel.borrow() {
+                return Ok(End::Cancelled);
+            }
+            let closed = kernel.write(|tx| {
+                if !owns_head(tx, kernel.owner(), addr, start)? {
+                    return Ok(None);
+                }
+                let mut envs = Vec::new();
+                if max_turns {
+                    envs.push(tree::log(
+                        tx, start.session_id, None, addr, Some(start.run_id),
+                        ServerEvent::Error {
+                            code: "driver_budget".into(),
+                            message: limit.into(),
+                            pointer: None,
+                        },
+                    )?);
+                } else {
+                    let (text, gen_id) = match summary {
+                        Some((text, gen_id)) => (text, Some(gen_id)),
+                        None => ("The run stopped at its budget. Continue from this conversation.".to_owned(), None),
+                    };
+                    append_chain(tx, addr, start, vec![(
+                        NodeKind::Assistant, gen_id, None, None, text,
+                        Some(json!({"source":"driver"})),
+                    )], &[], &mut envs)?;
+                }
+                envs.extend(kernel.close_run(
+                    tx, addr, start.run_id, start.epoch, "done", Some("driver_budget"),
+                )?);
+                Ok(Some(envs))
+            })?;
+            return Ok(match closed {
+                Some(envs) => End::Done(None, envs),
+                None => End::Fenced,
+            });
+        }
         phase = DriverPhase::Ready;
         // A stream taken for a handoff serves only the model step right after it.
         let handoff_stream = handoffs

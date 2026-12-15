@@ -642,71 +642,41 @@ fn wire_directives_reject_extra_fields_and_invalid_transitions() {
 }
 
 #[tokio::test]
-async fn tool_budget_rejects_an_entire_batch_before_any_call_runs() {
-    let alternate = ScriptDriver::new(|phase| match phase {
-        DriverPhase::ToolsPending => Directive::RunTools {},
-        _ => Directive::CallModel {},
-    });
-    let mut fixture = Fixture::start(Some(alternate.clone()), 257, ToolDecision::AskHuman).await;
-    let run_id = fixture.prompt().await;
-    let error = fixture
-        .next_matching(|event| {
-            assert!(!matches!(
-                event,
-                ServerEvent::ApprovalRequested { .. }
-                    | ServerEvent::ToolCallUpdated {
-                        status: ExecStatus::Awaiting | ExecStatus::Intent,
-                        ..
-                    }
-            ));
-            matches!(event, ServerEvent::Error { .. })
-        })
-        .await;
-    assert!(matches!(error, ServerEvent::Error { code, .. } if code == "driver_budget"));
-    assert_eq!(fixture.end().await, RunPhase::Failed);
-    assert_eq!(fixture.model_calls(), 1);
-    assert_eq!(
-        *alternate.seen.lock().unwrap(),
-        [DriverPhase::Ready, DriverPhase::ToolsPending]
-    );
-    assert!(fixture.tool.inputs.lock().unwrap().is_empty());
-    assert!(fixture.guard.seen.lock().unwrap().is_empty());
-    assert!(
-        fixture
-            .kernel
-            .snapshot(&fixture.addr)
-            .unwrap()
-            .approvals
-            .is_empty()
-    );
-    let conn = db::open(&fixture.dir.path().join("state/harness.sqlite")).unwrap();
-    let exec_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM exec WHERE run_id = ?1",
-            [run_id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(exec_count, 0);
+async fn the_default_tool_budget_accepts_a_batch_larger_than_256() {
+    let mut fixture = Fixture::start(None, 257, ToolDecision::Allow).await;
+    fixture.prompt().await;
+    assert_eq!(fixture.end().await, RunPhase::Done);
+    assert_eq!(fixture.model_calls(), 2);
+    assert_eq!(fixture.tool.inputs.lock().unwrap().len(), 257);
+    assert_eq!(fixture.guard.seen.lock().unwrap().len(), 257);
 }
 
 #[tokio::test]
-async fn model_budget_prevents_an_alternate_from_repeating_forever() {
-    let alternate = ScriptDriver::new(|_| Directive::CallModel {});
+async fn the_default_model_budget_allows_more_than_64_calls() {
+    struct LongTurn(AtomicUsize);
+
+    impl LoopDriver for LongTurn {
+        fn decide<'a>(&'a self, input: &'a DriverInput) -> BoxFuture<'a, Result<Directive, String>> {
+            Box::pin(async move {
+                let answer = match input.phase {
+                    DriverPhase::Ready => Directive::CallModel {},
+                    DriverPhase::ToolsPending => Directive::RunTools {},
+                    DriverPhase::ModelComplete if self.0.fetch_add(1, Ordering::Relaxed) < 64 => {
+                        Directive::CallModel {}
+                    }
+                    DriverPhase::ModelComplete => Directive::Finish {},
+                };
+                Ok(answer)
+            })
+        }
+    }
+
+    let alternate = Arc::new(LongTurn(AtomicUsize::new(0)));
     let mut fixture = Fixture::start(Some(alternate), 0, ToolDecision::Allow).await;
     fixture.prompt().await;
-    let error = fixture
-        .next_matching(|event| matches!(event, ServerEvent::Error { .. }))
-        .await;
-    let ServerEvent::Error { code, message, .. } = error else {
-        unreachable!("matched an error")
-    };
-    assert_eq!(code, "driver_budget");
-    assert_eq!(fixture.end().await, RunPhase::Failed);
-    assert_eq!(fixture.model_calls(), 64);
-    // A reload still shows why the latest run failed.
-    let failure = fixture.kernel.snapshot(&fixture.addr).unwrap().failure.unwrap();
-    assert_eq!(failure.message, message);
+    assert_eq!(fixture.end().await, RunPhase::Done);
+    assert_eq!(fixture.model_calls(), 65);
+    assert!(fixture.kernel.snapshot(&fixture.addr).unwrap().failure.is_none());
 }
 
 #[tokio::test]

@@ -138,7 +138,7 @@ struct Pipe {
 impl Pipe {
     fn spawn(config: Arc<Config>, mut owner: watch::Receiver<()>) -> McpResult<Self> {
         let mut child = config.spawn()?;
-        let group = ProcessGroup(child.id());
+        let mut group = ProcessGroup(child.id());
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -152,8 +152,7 @@ impl Pipe {
             let diagnostics = tokio::spawn(async move {
                 tail.send_replace(stderr_tail(stderr, &config).await);
             });
-            let mut exited = false;
-            let graceful = {
+            let exited = {
                 let write = async move {
                     while let Some(message) = outgoing.recv().await {
                         let mut bytes = serde_json::to_vec(&message)?;
@@ -164,23 +163,19 @@ impl Pipe {
                 };
                 tokio::select! {
                     biased;
-                    _ = closing.changed() => true,
-                    _ = owner.changed() => true,
+                    _ = closing.changed() => false,
+                    _ = owner.changed() => false,
                     _ = read(stdout, &replies, &waiters) => false,
                     _ = write => false,
-                    result = child.wait() => { exited = result.is_ok(); false }
+                    result = child.wait() => result.is_ok(),
                 }
             };
             waiters.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            if graceful {
-                exited = tokio::time::timeout(Duration::from_millis(250), child.wait())
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-            }
-            drop(group);
-            if !exited {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+            if exited {
+                // The child's group ID is no longer owned once wait reaps it.
+                group.0.take();
+            } else {
+                group.terminate(&mut child).await;
             }
             // The child may have passed stderr to a process outside its group.
             if !diagnostics.is_finished() {

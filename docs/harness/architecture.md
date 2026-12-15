@@ -441,9 +441,12 @@ The reply is a JSON object with a `kind` discriminator.
 | `finish` | | End the host turn after settling queued input. |
 
 The kernel rejects unknown fields. A question fits in 4 KiB and a prompt in 16 KiB of UTF-8.
-Both must contain non-whitespace text. A run tree shares a budget of 64 model calls, 256 logical
-tool calls and 32 subtask starts. Child depth is at most four. The executor charges a tool batch
-as a unit before any member starts and reports `driver_budget` on exhaustion.
+Both must contain non-whitespace text. A run tree shares a budget of 32 subtask starts.
+Child depth is at most four. Model and tool calls have no default limit. Set
+`--max-model-calls` or `--max-tool-calls` on `serve` or `acp` to cap either count.
+The executor charges a tool batch as a unit before any call starts. On exhaustion
+it denies any pending batch and gives the root one extra request for a handoff with
+tools disabled. Headless `run --max-turns` stops at its cap and exits with code 4.
 
 A driver park records `resume_turn_key` in the `RunState` event and `snapshot.run`. Send
 `Steer` with that value as `turn_key` to continue the same run. Approval waits and parent waits

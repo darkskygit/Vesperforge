@@ -22,6 +22,38 @@ pub const MAX_STDIN_PROMPT: usize = 4 << 20;
 /// How long a cancelled run may take to close before the front end stops waiting.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// Resolves with 130 on SIGINT and 143 on SIGTERM. A second signal ends the process at once.
+#[cfg(unix)]
+pub fn shutdown_signal() -> std::io::Result<impl Future<Output = u8>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut int, mut term) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
+    Ok(async move {
+        let code = tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 };
+        tokio::spawn(async move {
+            std::process::exit(tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 })
+        });
+        code
+    })
+}
+
+#[cfg(not(unix))]
+pub fn shutdown_signal() -> std::io::Result<impl Future<Output = u8>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    })
+}
+
+/// Saves the final search checkpoint and reports errors on stderr.
+pub async fn persist_search_index(kernel: SessionKernel, host: &str) {
+    let result = tokio::task::spawn_blocking(move || kernel.persist_search_index()).await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("vesperforge-harness {host}: persist search index: {err}"),
+        Err(err) => eprintln!("vesperforge-harness {host}: persist search index: {err}"),
+    }
+}
+
 /// A new session, `<uid>` (its active branch) or `<uid>_<branch>`, or the latest session
 /// outside a team that works in the workspace.
 #[derive(Default)]
@@ -160,8 +192,7 @@ where
         io.write(true, &format!("vesperforge-harness run: stop jobs: {err}\n")).await;
     }
     overlay.close();
-    let search = kernel.clone();
-    let _ = tokio::task::spawn_blocking(move || search.persist_search_index()).await;
+    persist_search_index(kernel, "run").await;
     code
 }
 
@@ -326,8 +357,9 @@ async fn drive<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
         (Some(3), _) => (3, "approval_required", "a tool call needs approval and nobody can give it"),
         (Some(124), _) => (124, "timed_out", "the run took longer than --timeout"),
         (Some(code), _) => (code, "aborted", "a signal stopped the run"),
+        (None, _) if budget => (4, "max_turns", ""),
         (None, Some(RunPhase::Done)) => (0, "done", ""),
-        _ => if budget { (4, "max_turns", "") } else { (1, "failed", "") },
+        _ => (1, "failed", ""),
     };
     end.error = match (code, end.error.take()) {
         (0, _) => None,

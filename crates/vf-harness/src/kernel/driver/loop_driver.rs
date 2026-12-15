@@ -1,15 +1,39 @@
 //! Run-local driver selection and the shared budget for its run tree.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ext::loop_driver::{CoreReactDriver, Directive, DriverInput, DriverPhase, LoopDriver};
-use crate::kernel::{KernelError, lock};
+use crate::kernel::{KernelError, SessionKernel, lock};
 
-const MODEL_CALLS: usize = 64;
-const TOOL_CALLS: usize = 256;
 const SUBTASKS: usize = 32;
 const MAX_SUBTASK_DEPTH: u8 = 4;
+
+#[derive(Clone, Copy, Default)]
+struct LoopBudget {
+    max_model_calls: Option<usize>,
+    max_tool_calls: Option<usize>,
+}
+
+static PROCESS_BUDGET: OnceLock<LoopBudget> = OnceLock::new();
+
+impl SessionKernel {
+    /// Sets the binary's default limits before it starts any sessions. An unset limit is unbounded.
+    pub fn configure_process_loop_budget(
+        max_model_calls: Option<usize>,
+        max_tool_calls: Option<usize>,
+    ) -> Result<(), &'static str> {
+        PROCESS_BUDGET
+            .set(LoopBudget {
+                max_model_calls,
+                max_tool_calls,
+            })
+            .map_err(|_| "run budget already configured")
+    }
+}
+
+pub(super) const MODEL_LIMIT: &str = "model call budget exhausted";
+pub(super) const TOOL_LIMIT: &str = "tool call budget exhausted";
 
 #[derive(Debug)]
 pub(super) enum CheckedDirective {
@@ -22,8 +46,8 @@ pub(super) enum CheckedDirective {
 }
 
 struct Remaining {
-    model_calls: usize,
-    tool_calls: usize,
+    model_calls: Option<usize>,
+    tool_calls: Option<usize>,
     subtasks: usize,
 }
 
@@ -33,22 +57,23 @@ pub(super) struct RunBudget {
 }
 
 impl RunBudget {
-    fn root() -> Self {
+    pub(super) fn root(model_limit: Option<NonZeroUsize>) -> Self {
+        let mut limits = PROCESS_BUDGET.get().copied().unwrap_or_default();
+        if let Some(limit) = model_limit {
+            limits.max_model_calls = Some(limit.get());
+        }
+        Self::new(limits)
+    }
+
+    fn new(limits: LoopBudget) -> Self {
         Self {
             remaining: Arc::new(Mutex::new(Remaining {
-                model_calls: MODEL_CALLS,
-                tool_calls: TOOL_CALLS,
+                model_calls: limits.max_model_calls,
+                tool_calls: limits.max_tool_calls,
                 subtasks: SUBTASKS,
             })),
             depth: 0,
         }
-    }
-
-    /// A root budget whose run tree makes at most `model_calls` model calls.
-    pub(super) fn with_model_calls(model_calls: NonZeroUsize) -> Self {
-        let budget = Self::root();
-        lock(&budget.remaining).model_calls = model_calls.get();
-        budget
     }
 
     fn input(&self, phase: DriverPhase, pending_tools: usize) -> DriverInput {
@@ -56,8 +81,8 @@ impl RunBudget {
         DriverInput {
             phase,
             pending_tools,
-            model_calls_left: remaining.model_calls,
-            tool_calls_left: remaining.tool_calls,
+            model_calls_left: remaining.model_calls.unwrap_or(usize::MAX),
+            tool_calls_left: remaining.tool_calls.unwrap_or(usize::MAX),
             subtasks_left: remaining.subtasks,
             depth: self.depth,
         }
@@ -67,31 +92,48 @@ impl RunBudget {
         &self,
         directive: &CheckedDirective,
         pending_tools: usize,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Option<&'static str>, KernelError> {
         let mut remaining = lock(&self.remaining);
-        match directive {
-            CheckedDirective::CallModel => reserve(&mut remaining.model_calls, 1),
-            CheckedDirective::RunTools => reserve(&mut remaining.tool_calls, pending_tools),
-            CheckedDirective::SpawnSubtask { .. } if self.depth >= MAX_SUBTASK_DEPTH => {
-                Err(KernelError::Rejected {
-                    code: "driver_budget",
-                    message: "subtask depth limit reached",
-                })
+        let exhausted = match directive {
+            CheckedDirective::CallModel => {
+                (!reserve(&mut remaining.model_calls, 1)).then_some(MODEL_LIMIT)
             }
-            CheckedDirective::SpawnSubtask { .. } => reserve(&mut remaining.subtasks, 1),
+            CheckedDirective::RunTools => {
+                (!reserve(&mut remaining.tool_calls, pending_tools)).then_some(TOOL_LIMIT)
+            }
+            CheckedDirective::SpawnSubtask { .. } => {
+                let message = if self.depth >= MAX_SUBTASK_DEPTH {
+                    Some("subtask depth limit reached")
+                } else if let Some(left) = remaining.subtasks.checked_sub(1) {
+                    remaining.subtasks = left;
+                    None
+                } else {
+                    Some("subtask budget exhausted")
+                };
+                if let Some(message) = message {
+                    return Err(KernelError::Rejected {
+                        code: "driver_budget",
+                        message,
+                    });
+                }
+                None
+            }
             CheckedDirective::Park
             | CheckedDirective::AwaitUser { .. }
-            | CheckedDirective::Finish => Ok(()),
-        }
+            | CheckedDirective::Finish => None,
+        };
+        Ok(exhausted)
     }
 }
 
-fn reserve(remaining: &mut usize, amount: usize) -> Result<(), KernelError> {
-    *remaining = remaining.checked_sub(amount).ok_or(KernelError::Rejected {
-        code: "driver_budget",
-        message: "run budget exhausted",
-    })?;
-    Ok(())
+fn reserve(remaining: &mut Option<usize>, amount: usize) -> bool {
+    if let Some(current) = remaining {
+        let Some(left) = current.checked_sub(amount) else {
+            return false;
+        };
+        *current = left;
+    }
+    true
 }
 
 pub(super) struct Driver {
@@ -101,13 +143,6 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    pub(super) fn new(
-        core: Option<Arc<dyn LoopDriver>>,
-        alternate: Option<Arc<dyn LoopDriver>>,
-    ) -> Self {
-        Self::with_budget(core, alternate, RunBudget::root())
-    }
-
     pub(super) fn with_budget(
         core: Option<Arc<dyn LoopDriver>>,
         alternate: Option<Arc<dyn LoopDriver>>,
@@ -180,7 +215,7 @@ impl Driver {
         &mut self,
         directive: &CheckedDirective,
         pending_tools: usize,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Option<&'static str>, KernelError> {
         self.budget.charge(directive, pending_tools)
     }
 
@@ -208,4 +243,50 @@ fn check(directive: Directive, input: &DriverInput) -> Result<CheckedDirective, 
         Directive::SpawnSubtask { prompt } => CheckedDirective::SpawnSubtask { prompt },
         Directive::Finish {} => CheckedDirective::Finish,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_and_tool_limits_are_optional_and_batches_charge_atomically() {
+        let unbounded = RunBudget::new(LoopBudget::default());
+        for _ in 0..300 {
+            assert_eq!(
+                unbounded.charge(&CheckedDirective::CallModel, 0).unwrap(),
+                None
+            );
+            assert_eq!(
+                unbounded.charge(&CheckedDirective::RunTools, 1).unwrap(),
+                None
+            );
+        }
+
+        let limited = RunBudget::new(LoopBudget {
+            max_model_calls: Some(1),
+            max_tool_calls: Some(2),
+        });
+        let child = RunBudget {
+            depth: 1,
+            remaining: limited.remaining.clone(),
+        };
+        assert_eq!(child.charge(&CheckedDirective::CallModel, 0).unwrap(), None);
+        assert_eq!(
+            limited.charge(&CheckedDirective::CallModel, 0).unwrap(),
+            Some(MODEL_LIMIT)
+        );
+        assert_eq!(
+            child.charge(&CheckedDirective::RunTools, 3).unwrap(),
+            Some(TOOL_LIMIT)
+        );
+        assert_eq!(
+            limited.charge(&CheckedDirective::RunTools, 2).unwrap(),
+            None
+        );
+        assert_eq!(
+            child.charge(&CheckedDirective::RunTools, 1).unwrap(),
+            Some(TOOL_LIMIT)
+        );
+    }
 }

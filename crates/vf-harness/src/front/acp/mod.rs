@@ -40,6 +40,20 @@ where
     R: AsyncBufRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_with_shutdown(kernel, reader, writer, std::future::pending()).await
+}
+
+/// Serves ACP until EOF, an output error or a shutdown signal.
+pub async fn serve_with_shutdown<R, W>(
+    kernel: SessionKernel,
+    reader: R,
+    writer: W,
+    shutdown: impl Future<Output = u8>,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (peer, frames) = transport::channel();
     let (output_open, mut output_closed) = watch::channel(());
     let output = tokio::spawn(async move {
@@ -51,6 +65,8 @@ where
     let (incoming, frames) = mpsc::channel(1);
     let read = async {
         let result = tokio::select! {
+            biased;
+            _ = shutdown => Ok(()),
             _ = output_closed.changed() => Ok(()),
             result = read_frames(reader, incoming) => result,
         };
@@ -58,7 +74,7 @@ where
         result
     };
     let conn = Arc::new(Conn {
-        kernel: kernel.without_sandbox_grants(),
+        kernel: kernel.clone().without_sandbox_grants(),
         peer: peer.clone(),
         client: Mutex::new(ClientCaps::default()),
         sessions: Mutex::new(HashMap::new()),
@@ -73,6 +89,7 @@ where
         Ok(written) => written,
         Err(err) => Err(std::io::Error::other(err)),
     };
+    super::cli::persist_search_index(kernel, "acp").await;
     read.and(written)
 }
 

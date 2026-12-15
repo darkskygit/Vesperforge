@@ -229,18 +229,40 @@ tokio::task_local! {
     pub(crate) static OUTPUT_SINK: OutputSink;
 }
 
-/// Sends `SIGKILL` to process group `pgid` only after verifying `pgid > 1`.
+pub(super) const PROCESS_GROUP_GRACE: Duration = Duration::from_millis(250);
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: libc::c_int) -> bool {
+    let Some(pgid) = i32::try_from(pgid).ok().filter(|&id| id > 1) else {
+        return false;
+    };
+    // SAFETY: The group ID comes from a child started with process_group(0).
+    (unsafe { libc::killpg(pgid, signal) }) == 0
+}
+
+/// Sends SIGKILL to an owned process group.
 pub(crate) fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
-    if let Some(pgid) = i32::try_from(pgid).ok().filter(|&id| id > 1) {
-        // SAFETY: `killpg` only sends a signal. The group id came from a child spawned as a group
-        // leader (`process_group(0)`). An empty group returns ESRCH, which is harmless.
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
+    signal_process_group(pgid, libc::SIGKILL);
     #[cfg(not(unix))]
     let _ = pgid;
+}
+
+/// Gives the group time to stop after SIGTERM. The caller keeps the leader unreaped
+/// throughout the grace period, so the OS cannot recycle the group ID.
+pub(super) async fn terminate_process_group(pgid: u32, grace: Duration) {
+    #[cfg(unix)]
+    terminate_with_grace(grace, |signal| signal_process_group(pgid, signal)).await;
+    #[cfg(not(unix))]
+    let _ = (pgid, grace);
+}
+
+#[cfg(unix)]
+async fn terminate_with_grace(grace: Duration, mut signal: impl FnMut(libc::c_int) -> bool) {
+    if signal(libc::SIGTERM) {
+        tokio::time::sleep(grace).await;
+        signal(libc::SIGKILL);
+    }
 }
 
 /// Reads `stream` to its end, keeps at most `limit` bytes in `Capture`, and pushes line-buffered
@@ -331,19 +353,48 @@ struct Finished {
     stderr: Capture,
 }
 
+#[cfg(unix)]
+async fn wait_for_group_leader(pgid: u32) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            // SAFETY: waitid writes to info on success. WNOWAIT leaves reaping to Child::wait.
+            if unsafe {
+                libc::waitid(libc::P_PID, pgid as libc::id_t, info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT)
+            } == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }).await.map_err(std::io::Error::other)?
+}
+
 /// Waits for `child` while both pipes drain at once, so neither can fill up and stall it.
 async fn finish(
     child: &mut tokio::process::Child,
     stdout_limit: usize,
-    provider_group: Option<&mut ProcessGroup>,
+    group: Option<&mut ProcessGroup>,
+    cleanup_native: bool,
     on_chunk: Option<&OutputSink>,
 ) -> std::io::Result<Finished> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let wait = async {
+        let mut group = group;
+        #[cfg(unix)]
+        if cleanup_native && let Some(group) = group.as_deref_mut() && let Some(pgid) = group.0 {
+            wait_for_group_leader(pgid).await?;
+            // The leader exited on its own. Clean up native helpers before reaping it.
+            drop(ProcessGroup(group.0.take()));
+        }
+        #[cfg(not(unix))]
+        let _ = cleanup_native;
         let status = child.wait().await?;
-        // Release the reaped runner's group ID even while its pipes are still draining.
-        if let Some(group) = provider_group {
+        if let Some(group) = group {
             group.0 = None;
         }
         Ok::<_, std::io::Error>(status)
@@ -920,7 +971,7 @@ async fn confined_file(
         Ok::<(), std::io::Error>(())
     };
     // One byte over the limit is enough to tell an oversized file apart.
-    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1, None, None));
+    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1, None, false, None));
     let output =
         output.map_err(|err| runner_failure(format!("wait for confined file tool: {err}")))?;
     if !output.status.success() {
@@ -950,6 +1001,18 @@ struct BashTool {
 /// Kills the command's process group on drop while a group ID is set.
 pub(super) struct ProcessGroup(pub(super) Option<u32>);
 
+impl ProcessGroup {
+    pub(super) async fn terminate(&mut self, child: &mut tokio::process::Child) {
+        if let Some(pgid) = self.0 {
+            terminate_process_group(pgid, PROCESS_GROUP_GRACE).await;
+            self.0 = None;
+        }
+        #[cfg(not(unix))]
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Some(pgid) = self.0 {
@@ -965,16 +1028,16 @@ pub(crate) async fn collect_command(
     kind: SandboxKind,
     policy: SandboxPolicy,
 ) -> ToolOutput {
-    // Native commands keep group cleanup for background children. Provider runners reap their
-    // own helpers, so Core releases their group ID as soon as it reaps the runner.
     let mut group = ProcessGroup(child.id());
-    let provider_group = kind.is_provider().then_some(&mut group);
     let sink = OUTPUT_SINK.try_with(Clone::clone).ok();
-    let output = finish(&mut child, STREAM_LIMIT, provider_group, sink.as_ref());
+    let output = finish(&mut child, STREAM_LIMIT, Some(&mut group), !kind.is_provider(), sink.as_ref());
     let waited = match timeout_ms {
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), output).await {
             Ok(waited) => waited,
-            Err(_) => return ToolOutput::error(format!("timed out after {ms} ms")),
+            Err(_) => {
+                group.terminate(&mut child).await;
+                return ToolOutput::error(format!("timed out after {ms} ms"));
+            }
         },
         None => output.await,
     };
@@ -1094,6 +1157,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn process_group_receives_term_before_kill_with_a_grace_period() {
+        for exists in [true, false] {
+            let start = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            terminate_with_grace(PROCESS_GROUP_GRACE, |signal| {
+                sent.push((signal, start.elapsed()));
+                exists
+            }).await;
+            let mut expected = vec![(libc::SIGTERM, Duration::ZERO)];
+            if exists {
+                expected.push((libc::SIGKILL, PROCESS_GROUP_GRACE));
+            }
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn finish_disarms_the_supplied_group_after_wait() {
         for disarm in [true, false] {
@@ -1107,7 +1188,7 @@ mod tests {
             let original_group = group.0;
             assert!(original_group.is_some());
             let provider_group = disarm.then_some(&mut *group);
-            let output = finish(&mut child, STREAM_LIMIT, provider_group, None)
+            let output = finish(&mut child, STREAM_LIMIT, provider_group, false, None)
                 .await
                 .unwrap();
             assert!(output.status.success());

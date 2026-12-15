@@ -1075,7 +1075,7 @@ pub(super) fn acknowledge_closed_recipients(
          WHERE (?1 IS NULL OR waiter.session_id = ?1) AND (?2 IS NULL OR recipient.session_id = ?2)
            AND waiter.status = 'active' AND NOT ws.archived
            AND (request.needs_reply OR request.sender_scope = 'brief')
-           AND (recipient.status = 'exited' OR (r.status IN ('done', 'failed', 'aborted')
+           AND (recipient.status = 'exited' OR (r.status IN ('done', 'failed', 'aborted', 'interrupted')
                 AND d.status = 'picked_up' AND d.adopted_node <= r.tail_node_id))
            AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = recipient.session_id
                 AND {live} AND recipient.status = 'active')

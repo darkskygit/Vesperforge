@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -241,6 +241,10 @@ fn contribution(item: Item) -> Contribution {
 }
 
 fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
+    static BUDGETS: Once = Once::new();
+    BUDGETS.call_once(|| {
+        SessionKernel::configure_process_loop_budget(Some(64), Some(256)).unwrap();
+    });
     let mut items = vec![
         contribution(Item::Driver(script.clone())),
         contribution(Item::Tool(script.clone())),
@@ -640,12 +644,21 @@ fn count(dir: &Path, sql: &str) -> i64 {
 
 #[tokio::test]
 async fn shared_model_budget_and_depth_limit_stop_before_the_excess_effect() {
-    for (depth, mode, runs, requests) in [(1, Mode::Exhaust, 2, 64), (5, Mode::Normal, 5, 0)] {
+    for (depth, mode, runs, requests, phase) in [
+        (1, Mode::Exhaust, 2, 65, RunPhase::Done),
+        (5, Mode::Normal, 5, 0, RunPhase::Failed),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut turn = Turn::start(dir.path(), ToolDecision::Allow, depth, mode).await;
-        turn.until(|e| matches!(e, ServerEvent::Error { code, .. } if code == "driver_budget"))
-            .await;
-        turn.terminal(RunPhase::Failed).await;
+        if phase == RunPhase::Failed {
+            turn.until(|e| matches!(e, ServerEvent::Error { code, .. } if code == "driver_budget"))
+                .await;
+        }
+        turn.terminal(phase).await;
+        if mode == Mode::Exhaust {
+            let requests = turn.script.requests.lock().unwrap();
+            assert!(requests.last().unwrap().contains("write a handoff note"));
+        }
         assert_eq!(turn.script.requests.lock().unwrap().len(), requests);
         assert_eq!(
             count(dir.path(), "SELECT count(*) FROM generation"),
@@ -1089,9 +1102,13 @@ async fn sibling_spawns_and_tool_batches_share_the_root_limits() {
     for mode in [Mode::ExhaustSpawns, Mode::ExhaustTools] {
         let dir = tempfile::tempdir().unwrap();
         let mut turn = Turn::start(dir.path(), ToolDecision::Allow, 1, mode).await;
-        turn.until(|e| matches!(e, ServerEvent::Error { code, .. } if code == "driver_budget"))
-            .await;
-        turn.terminal(RunPhase::Failed).await;
+        if mode == Mode::ExhaustSpawns {
+            turn.until(|e| matches!(e, ServerEvent::Error { code, .. } if code == "driver_budget"))
+                .await;
+            turn.terminal(RunPhase::Failed).await;
+        } else {
+            turn.terminal(RunPhase::Done).await;
+        }
         let inputs = turn.script.inputs.lock().unwrap();
         let rejected = inputs.last().unwrap();
         assert_eq!(rejected.depth, 0);
@@ -1110,6 +1127,14 @@ async fn sibling_spawns_and_tool_batches_share_the_root_limits() {
             assert_eq!(rejected.tool_calls_left, 255);
             assert_eq!(turn.script.calls.load(Ordering::SeqCst), 1);
             assert_eq!(count(dir.path(), "SELECT count(*) FROM exec"), 1);
+            assert_eq!(
+                count(
+                    dir.path(),
+                    "SELECT count(*) FROM node WHERE kind = 'tool_result'
+                     AND body = 'tool call budget exhausted'"
+                ),
+                256
+            );
             assert_eq!(
                 count(
                     dir.path(),

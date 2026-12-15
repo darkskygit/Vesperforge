@@ -1,7 +1,6 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const HANDOFF: &str = "protocol-handoff.lock";
 
@@ -145,29 +144,32 @@ impl ProcLock {
     }
 }
 
-/// Waits on a helper thread for an OS lock on `path`, shared or exclusive, and returns the open
-/// lock. Dropping the future stops the wait. The lock file keeps its inode across
-/// holders, and the OS releases the lock when its holder exits.
+/// Waits for a shared or exclusive OS lock. Dropping the future abandons the result.
+/// A blocking lock already in progress is released as soon as it can be acquired.
 pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<FileLock> {
+    let file = tokio::task::spawn_blocking(move || open_lock_file(&path))
+        .await
+        .map_err(io::Error::other)??;
+    if take_lock(&file, shared)? {
+        return Ok(FileLock(file));
+    }
+
+    // The holder may need Tokio's blocking pool for file I/O before it can unlock.
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("vf-file-lock".to_owned())
         .spawn(move || {
-            let result = (|| {
-                let file = open_lock_file(&path)?;
-                while !send.is_closed() {
-                    match take_lock(&file, shared) {
-                        Ok(true) => return Ok(FileLock(file)),
-                        Ok(false) => std::thread::park_timeout(Duration::from_millis(10)),
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(err) => return Err(err),
-                    }
+            if send.is_closed() {
+                return;
+            }
+            let result = loop {
+                let acquired = if shared { file.lock_shared() } else { file.lock() };
+                match acquired {
+                    Ok(()) => break Ok(FileLock(file)),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => break Err(err),
                 }
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "file lock request cancelled",
-                ))
-            })();
+            };
             let _ = send.send(result);
         })?;
     receive.await.map_err(io::Error::other)?
@@ -176,13 +178,7 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
 /// Takes an OS lock on `path` without waiting. Returns `None` while another holder keeps it.
 pub(crate) fn try_lock_file(path: &Path, shared: bool) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(path)?;
-    loop {
-        match take_lock(&file, shared) {
-            Ok(taken) => return Ok(taken.then(|| FileLock(file))),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
+    Ok(take_lock(&file, shared)?.then(|| FileLock(file)))
 }
 
 fn open_lock_file(path: &Path) -> io::Result<File> {
@@ -196,17 +192,16 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Tries once to lock `file`. Returns `false` while another holder keeps it.
+/// Tries to lock `file` without waiting. Returns `false` while another holder keeps it.
 fn take_lock(file: &File, shared: bool) -> io::Result<bool> {
-    let taken = if shared {
-        file.try_lock_shared()
-    } else {
-        file.try_lock()
-    };
-    match taken {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(err)) => Err(err),
+    loop {
+        let taken = if shared { file.try_lock_shared() } else { file.try_lock() };
+        match taken {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
     }
 }
 
@@ -271,6 +266,31 @@ fn reject_legacy_holders(locks_dir: &Path, own: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::ProcLock;
+
+    #[tokio::test]
+    async fn blocking_lock_waits_and_drop_unlocks_inherited_handles() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        use super::{try_lock_file, wait_for_lock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("write.lock");
+        let guard = try_lock_file(&path, false).unwrap().unwrap();
+        let inherited_handle = guard.0.try_clone().unwrap();
+        let mut next = std::pin::pin!(wait_for_lock(path.clone(), true));
+        poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        drop(guard);
+        let shared = next.await.unwrap();
+        assert!(try_lock_file(&path, true).unwrap().is_some());
+        assert!(try_lock_file(&path, false).unwrap().is_none());
+        drop(shared);
+        assert!(try_lock_file(&path, false).unwrap().is_some());
+        drop(inherited_handle);
+    }
 
     #[test]
     fn live_lock_is_never_claimed_and_dead_lock_is() {
