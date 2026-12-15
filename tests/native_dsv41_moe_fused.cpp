@@ -96,7 +96,7 @@ array make_distinct_lanes_bf16(int lanes, int cols, uint64_t seed) {
         auto u = mx::random::normal({1, cols}, mx::float32, 0.0f, 1.0f, key);
         auto idx = mx::arange(cols, mx::int32);
         auto spike = mx::equal(mx::remainder(idx + array(l * 5), array(19)), array(0));
-        const float scale = static_cast<float>(1 << (3 + l * 2));
+        const float scale = static_cast<float>(1u << (3 + (l % 8) * 2));
         auto row = mx::where(spike, u * array(scale), u * array(0.15f * static_cast<float>(l + 1)));
         rows.push_back(mx::astype(row, mx::bfloat16));
     }
@@ -227,6 +227,8 @@ vf::dsv41::GateSelection make_unsorted_routes(int width,
         }
     }
 
+    require_true(kind != OverlapKind::disjoint || width * topk <= num_experts,
+                 "disjoint routing requires one expert per route");
     uint32_t cursor = 1u;
     for (int l = 0; l < width; ++l) {
         std::vector<uint32_t> row;
@@ -238,21 +240,14 @@ vf::dsv41::GateSelection make_unsorted_routes(int width,
             }
         } else if (kind == OverlapKind::disjoint) {
             // Completely disjoint across all lanes while covering 0 and E-1.
-            std::set<uint32_t> lane_seen;
             if (l == 0) {
                 row.push_back(last);
-                lane_seen.insert(last);
                 row.push_back(0u);
-                lane_seen.insert(0u);
             }
             while (static_cast<int>(row.size()) < topk) {
-                while (cursor == 0u || cursor == last || !lane_seen.insert(cursor).second) {
-                    cursor = (cursor + 7u) % static_cast<uint32_t>(num_experts);
-                }
-                row.push_back(cursor);
-                cursor = (cursor + 7u) % static_cast<uint32_t>(num_experts);
+                row.push_back(cursor++);
             }
-            // Reverse middle slice so ids are strictly unsorted.
+            // Reverse each row to exercise route sorting.
             std::reverse(row.begin(), row.end());
         } else {
             // Mix of 4-way, 3-way, 2-way and unique hits with boundary ids 0 and E-1.
@@ -354,6 +349,11 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
     attach(ep + ".w2", w2_w, w2_s, w2_b, w2_bits);
     add_shared_experts(weights, ffn + ".shared_experts", hidden, inter, base_seed + 200u);
 
+    vf::oqh::Topology rotation;
+    std::vector<uint32_t> signs(inter / 32, 0xa9854c3eu);
+    rotation.add(ep + ".w2", 128, inter, signs.data(), signs.size());
+    const auto& mask = *rotation.find(ep)->down;
+
     vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
     cfg.swiglu_limit = swiglu_limit;
 
@@ -378,10 +378,24 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
             mx::multiply(act_ref, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1)),
             mx::bfloat16);
 
-        array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
-            x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit, true);
-        const std::string tag = std::string(label) + "_W" + std::to_string(width) + "_" + overlap_name;
+        namespace fused = vf::dsv41::moe_fused;
+        const auto wact_got = width == 1
+            ? fused::project_w13_swiglu_single(
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit, true)
+            : fused::project_w13_swiglu_union(
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w,
+                fused::expert_union(sorted_idx), w13_bits, swiglu_limit, true);
+        const std::string tag = std::string(label) + "_R" + std::to_string(width) + "_" + overlap_name;
         require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid_wact");
+
+        for (const vf::oqh::Mask* down : {static_cast<const vf::oqh::Mask*>(nullptr), &mask}) {
+            const auto ref_input = down ? vf::oqh::fwht(wact_ref, *down) : wact_ref;
+            const auto ref_output = mx::squeeze(weights.expert(ref_input, sorted_idx, ep + ".w2"), 2);
+            const auto output = fused::project_routed(x, sorted_idx, sorted_w, weights, ep, swiglu_limit, down);
+            const std::string output_tag = tag + (down ? "_rotated_down" : "_down");
+            require_true(output.has_value(), output_tag + " did not invoke fused MoE");
+            require_zero_diff(compare_bf16(ref_output, *output), output_tag);
+        }
 
         // 2. Full moe_forward_routed (unsorted selection -> sort -> fused vs stock -> moe_sum).
         unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
@@ -407,8 +421,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
         require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
     };
 
-    run_width_overlap(1, OverlapKind::partial_random, "partial", 17u);
-    for (int width : {2, 3, 4, 5, 6}) {
+    for (int width : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
         run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
         run_width_overlap(width, OverlapKind::partial_random, "partial", static_cast<uint32_t>(201 + width));
         run_width_overlap(width, OverlapKind::full_shared, "shared", static_cast<uint32_t>(301 + width));
@@ -416,7 +429,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
 
     weights.tensors.clear();
     mx::clear_cache();
-    std::printf("PASS [%s]: W=1..6 (disjoint/partial/shared) mid BF16 + final moe_routed 0-ULP\n", label);
+    std::printf("PASS [%s]: R=1,2,3,4,5,6,8,12,16 (disjoint/partial/shared) mid BF16 + rotated and unrotated output 0-ULP\n", label);
 }
 
 // Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
@@ -495,9 +508,8 @@ void run_exhaustive_codes_and_guards() {
             require_zero_diff(compare_bf16(stock, fused), tag + "_final");
         }
 
-        // Guard test: with VESPERFORGE_DSV41_MOE_FUSED_BATCH=0, W = 2..7 decline.
-        // With VESPERFORGE_DSV41_MOE_FUSED_BATCH unset (default 1), W = 2..6 run at 0-ULP and W = 7 declines.
-        for (int multi_w : {2, 3, 4, 5, 6, 7}) {
+        // Multirow routing is opt-out within the supported width and declines over the limit.
+        for (int multi_w : {2, 3, 4, 5, 6, 7, 16, 17}) {
             auto xm = make_distinct_lanes_bf16(multi_w, hidden, 65000u + static_cast<uint64_t>(multi_w));
             auto selm = make_unsorted_routes(multi_w, topk, num_experts, OverlapKind::partial_random,
                                              65010u + static_cast<uint32_t>(multi_w));
@@ -510,9 +522,9 @@ void run_exhaustive_codes_and_guards() {
 
             unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
             auto batch_opt = vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim);
-            if (multi_w <= 6) {
+            if (multi_w <= vf::dsv41::moe_fused::kMaxRows) {
                 require_true(batch_opt.has_value(),
-                             "W=2..6 must run fused MoE by default");
+                             "R=2..16 must run fused MoE by default");
                 auto x_exp = mx::expand_dims(mx::expand_dims(xm, 1), 2);
                 auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidxm, true, gs, w13_bits);
                 auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidxm, true, gs, w13_bits);
@@ -526,9 +538,58 @@ void run_exhaustive_codes_and_guards() {
                                   "exhaustive_batch_W" + std::to_string(multi_w));
             } else {
                 require_true(!batch_opt.has_value(),
-                             "W = 7 must decline fused MoE by default");
+                             "R=17 must decline fused MoE by default");
             }
         }
+
+        namespace fused = vf::dsv41::moe_fused;
+        auto check_union_routes = [&](const array& x, const array& ids, const array& sw, const std::string& tag) {
+            auto xp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+            auto g = weights.expert(xp, ids, ep + ".w1");
+            auto u = weights.expert(xp, ids, ep + ".w3");
+            auto expected = mx::astype(
+                vf::dsv41::swiglu_clamped(g, u, lim) * mx::expand_dims(mx::expand_dims(sw, -1), -1),
+                mx::bfloat16);
+            const auto table = fused::expert_union(ids);
+            auto actual = fused::project_w13_swiglu_union(
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
+            require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
+
+            const auto down = mx::squeeze(weights.expert(expected, ids, ep + ".w2"), 2);
+            if (const auto bits = weights.quant(ep + ".w2").bits; bits == 2 || bits == 3) {
+                auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, bits);
+                require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+            }
+            const auto output = fused::project_routed(x, ids, sw, weights, ep, lim);
+            require_true(output.has_value(), tag + " did not invoke fused MoE");
+            require_zero_diff(compare_bf16(down, *output), tag + "_routed");
+        };
+
+        // MLX passes an array with fewer than eight elements in constant address space.
+        const auto short_x = make_distinct_lanes_bf16(2, hidden, 65021u);
+        const array short_idx({0u, 4u, 7u, 0u, 5u, 7u}, {2, 3}, mx::uint32);
+        const array short_w({0.6f, 0.3f, 0.1f, 0.4f, 0.35f, 0.25f}, {2, 3}, mx::float32);
+        for (int k : {1, 2, 3}) {
+            check_union_routes(short_x, mx::slice(short_idx, {0, 0}, {2, k}),
+                               mx::slice(short_w, {0, 0}, {2, k}), "constant_weight_topk" + std::to_string(k));
+        }
+
+        // Two duplicated slots per row make this expert's hit count exceed the number of rows.
+        constexpr int wide = fused::kMaxRows;
+        const auto wx = make_distinct_lanes_bf16(wide, hidden, 65022u);
+        const auto routes = make_unsorted_routes(wide, topk, num_experts, OverlapKind::full_shared, 65023u);
+        const auto repeated = mx::concatenate(
+            {mx::zeros({wide, 2}, mx::uint32), mx::slice(mx::sort(routes.indices, -1), {0, 2}, {wide, topk})}, 1);
+        check_union_routes(wx, repeated, routes.weights, "same_row_duplicate_experts");
+
+        auto padded = make_distinct_lanes_bf16(wide, hidden + 32, 65024u);
+        auto view = mx::slice(padded, {0, 8}, {wide, hidden + 8});
+        mx::eval(view);
+        require_true(!view.flags().row_contiguous, "multirow activation slice is contiguous");
+        const auto order = mx::argsort(routes.indices, -1);
+        const auto ids = mx::take_along_axis(routes.indices, order, -1);
+        const auto sw = mx::take_along_axis(routes.weights, order, -1);
+        check_union_routes(view, ids, sw, "non_contiguous_union_rows");
 
         // Guard test: non-contiguous sliced W=1 input must still match 0-ULP.
         auto x_pad = make_distinct_lanes_bf16(1, hidden + 32, 65003u);
@@ -542,6 +603,12 @@ void run_exhaustive_codes_and_guards() {
         auto stock_slice = vf::dsv41::moe_forward_routed(x_slice, sel1, weights, ffn, cfg, false, 1);
         unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
         require_zero_diff(compare_bf16(stock_slice, fused_slice), "non_contiguous_slice_w1");
+
+        // The fused gate and up projections also accept a down bank handled by MLX.
+        weights.tensors.insert_or_assign(ep + ".w2.weight",
+                                         make_full_u32({num_experts, hidden, inter / 8}, 65025u));
+        weights.overrides.at(ep + ".w2") = vf::Quant{gs, 4};
+        check_union_routes(wx, ids, sw, "union_with_4bit_w2");
 
         weights.tensors.clear();
         mx::clear_cache();
@@ -562,7 +629,8 @@ int main(int argc, char** argv) {
         mx::set_cache_limit(128 << 20);
         run_exhaustive_codes_and_guards();
         // Keep production matrix dimensions for each expert while bounding local memory.
-        const int experts = full_experts ? 384 : 32;
+        const int experts = full_experts ? 384 : 16 * 6;
+        run_production_type_suite("prod_type22_lim7", 2, 2, 7.0f, experts);
         run_production_type_suite("prod_type23_lim7", 2, 3, 7.0f, experts);
         run_production_type_suite("prod_type33_lim10", 3, 3, 10.0f, experts);
         std::printf("ALL native_dsv41_moe_fused TESTS PASSED (0-ULP)\n");

@@ -2,10 +2,9 @@
 
 // Bit-exact fused routed MoE decode projection for DeepSeek-V4.1.
 //
-// Fuses w1, w3 and clamped weighted SwiGLU into one direct [N_blocks, 1, W * topk]
-// dispatch with no pre-pass, sort or deduplication barrier, matching stock MLX affine
-// gather_qmm and BF16 rounding bit for bit. Enabled by default for W = 1..6 decode.
-// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1.
+// Fuses w1, w3 and clamped weighted SwiGLU. Multirow batches share the
+// expert weights for both projections while keeping each route's MLX reduction.
+// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to one row.
 
 #include "metal_kernel.hpp"
 
@@ -15,6 +14,7 @@
 
 #include <mlx/mlx.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,7 +34,7 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to disable direct W=2..4 fused w1+w3+SwiGLU.
+// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to disable the multirow fused path.
 inline bool batch_enabled() {
     const char* env = std::getenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
     return env == nullptr || std::strcmp(env, "0") != 0;
@@ -79,10 +79,11 @@ inline float dsv41_qdot_b2_v16_reg(uchar4 wb, const thread float* xt, float s, f
     return s * accum + sum * b;
 }
 
-inline float dsv41_load_vec_b3_v16(const device bfloat* x, thread float* xt) {
+template <int V>
+inline float dsv41_load_vec_b3(const device bfloat* x, thread float* xt) {
     float sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 16; i += 8) {
+    for (int i = 0; i < V; i += 8) {
         sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
                float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
         xt[i]     = float(x[i]);
@@ -97,11 +98,12 @@ inline float dsv41_load_vec_b3_v16(const device bfloat* x, thread float* xt) {
     return sum;
 }
 
-inline float dsv41_qdot_b3_v16_reg(const thread uint8_t* w, const thread float* xt, float s, float b,
+template <int V>
+inline float dsv41_qdot_b3_reg(const thread uint8_t* w, const thread float* xt, float s, float b,
                                  float sum, const threadgroup float2* lut, bool use_lut) {
     float accum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < V / 8; ++i) {
         const thread float* xv = xt + 8 * i;
         const thread uint8_t* wb = w + 3 * i;
         // Keep both contributions of a code that crosses a byte boundary.
@@ -188,7 +190,7 @@ const int valid = min(RPS, N_OUT - out_row);
 for (int k = 0; k < K_IN; k += 512) {
     float xt[16];
     const float sum = (BITS == 2) ? dsv41_load_vec_b2_v16(xp, xt)
-                                  : dsv41_load_vec_b3_v16(xp, xt);
+                                  : dsv41_load_vec_b3<16>(xp, xt);
     #pragma unroll
     for (int r = 0; r < RPS; ++r) {
         if (r < valid) {
@@ -209,8 +211,8 @@ for (int k = 0; k < K_IN; k += 512) {
                     w1b[b] = p1[b];
                     w3b[b] = p3[b];
                 }
-                acc1[r] += dsv41_qdot_b3_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum, lut6, USE_LUT);
-                acc3[r] += dsv41_qdot_b3_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum, lut6, USE_LUT);
+                acc1[r] += dsv41_qdot_b3_reg<16>(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum, lut6, USE_LUT);
+                acc3[r] += dsv41_qdot_b3_reg<16>(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum, lut6, USE_LUT);
             }
         }
     }
@@ -279,6 +281,337 @@ inline Array project_w13_swiglu_single(const Array& x,
 }
 
 
+inline constexpr int kMaxRows = 16;
+inline constexpr int kMaxTopK = 16;
+inline constexpr int kMaxRoutes = kMaxRows * kMaxTopK;
+inline constexpr int kMaxTableStride = kMaxRoutes + 2;
+
+inline Array expert_union(const Array& sorted_idx) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_expert_union", {"sidx"}, {"table"}, R"metal(
+// Compact the first occurrence of each expert into [hit count, expert id, hits...].
+// Each entry can hold every route, including repeated expert IDs within a row.
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lid = thread_index_in_simdgroup;
+threadgroup uint ids[ROUTES];
+threadgroup uint counts[GROUPS];
+if (tid < ROUTES) ids[tid] = sidx[tid];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+bool first = tid < ROUTES;
+const uint expert = first ? ids[tid] : 0u;
+for (uint i = 0; i < tid && first; ++i) first = ids[i] != expert;
+
+const uint local_rank = simd_prefix_exclusive_sum(uint(first));
+const uint count = simd_sum(uint(first));
+if (lid == 0) counts[sg] = count;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint rank = local_rank;
+for (uint i = 0; i < sg; ++i) rank += counts[i];
+if (first) {
+    device uint* entry = table + rank * TABLE_STRIDE;
+    entry[1] = expert;
+    uint hits = 0;
+    for (uint i = tid; i < ROUTES; ++i) {
+        if (ids[i] == expert) entry[2 + hits++] = i;
+    }
+    entry[0] = hits;
+}
+uint total = 0;
+for (uint i = 0; i < GROUPS; ++i) total += counts[i];
+if (tid >= total && tid < ROUTES) table[tid * TABLE_STRIDE] = 0;
+)metal");
+    const int routes = sorted_idx.size();
+    const int groups = (routes + 31) / 32;
+    return kernel({sorted_idx}, {{routes, kMaxTableStride}}, {mx::uint32},
+                  {32 * groups, 1, 1}, {32 * groups, 1, 1},
+                  {{"TABLE_STRIDE", kMaxTableStride}, {"ROUTES", routes}, {"GROUPS", groups}},
+                  std::nullopt, false, {})[0];
+}
+
+// Store packed bytes in registers. The dot helpers keep the original lane
+// reduction and the split contributions of 3-bit codes that cross byte boundaries.
+inline constexpr const char* kPackedQuantHeader = R"metal(
+template <int BITS, int V>
+inline float dsv41_load_vec(const device bfloat* x, thread float* values) {
+    if constexpr (BITS == 2) return dsv41_load_vec_b2_v16(x, values);
+    else return dsv41_load_vec_b3<V>(x, values);
+}
+
+template <int BITS, int V>
+struct Dsv41Packed {
+    uchar bytes[V * BITS / 8];
+
+    void load(const device uint8_t* w) thread {
+        if constexpr (BITS == 2) {
+            const uchar4 packed = as_type<uchar4>(*(const device uint32_t*)w);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) bytes[i] = packed[i];
+        } else {
+            #pragma unroll
+            for (int i = 0; i < V * BITS / 8; ++i) bytes[i] = w[i];
+        }
+    }
+
+    float dot(const thread float* values, float s, float b, float sum,
+              const threadgroup float4* byte_lut, const threadgroup float2* lut6,
+              bool use_lut) const thread {
+        if constexpr (BITS == 2) {
+            return dsv41_qdot_b2_v16_reg(uchar4(bytes[0], bytes[1], bytes[2], bytes[3]),
+                                         values, s, b, sum, byte_lut, use_lut);
+        } else {
+            return dsv41_qdot_b3_reg<V>(bytes, values, s, b, sum, lut6, use_lut);
+        }
+    }
+};
+)metal";
+
+// Keep at most two activations per SIMD lane live. More hits traverse the
+// same output tile again while its packed weights are cache-resident.
+inline constexpr const char* kW13UnionHeader = R"metal(
+template <int BITS, int K, int N, int TOPK, int RPS, int H, bool USE_LUT>
+inline void dsv41_w13_tile(const device bfloat* x, const device uint32_t* w1,
+                          const device bfloat* s1, const device bfloat* b1,
+                          const device uint32_t* w3, const device bfloat* s3,
+                          const device bfloat* b3, float2 route_weights,
+                          const device uint* hits, uint expert, uint col, uint lane,
+                          float limit, device bfloat* out,
+                          const threadgroup float4* byte_lut, const threadgroup float2* lut6) {
+    constexpr uint V = 16;
+    constexpr uint STEP = 32 * V;
+    constexpr uint W_STRIDE = K * BITS / 8;
+    constexpr uint G_STRIDE = K / 64;
+    const size_t row = size_t(expert) * N + col;
+    const size_t word = row * W_STRIDE + lane * (V * BITS / 8);
+    const size_t group = row * G_STRIDE + lane / (64 / V);
+    uint routes[H];
+    uint inputs[H];
+    float gate[H][RPS] = {};
+    float up[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = (routes[h] / TOPK) * K + lane * V;
+    }
+
+    for (uint k = 0; k < K; k += STEP) {
+        float values[H][V];
+        float sums[H];
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            sums[h] = dsv41_load_vec<BITS, V>(x + inputs[h] + k, values[h]);
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const size_t offset = word + k * BITS / 8 + r * W_STRIDE;
+            const size_t affine = group + k / 64 + r * G_STRIDE;
+            const float gs = float(s1[affine]);
+            const float gb = float(b1[affine]);
+            const float us = float(s3[affine]);
+            const float ub = float(b3[affine]);
+            Dsv41Packed<BITS, V> g;
+            Dsv41Packed<BITS, V> u;
+            g.load((const device uint8_t*)w1 + offset);
+            u.load((const device uint8_t*)w3 + offset);
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                gate[h][r] += g.dot(values[h], gs, gb, sums[h], byte_lut, lut6, USE_LUT);
+                up[h][r] += u.dot(values[h], us, ub, sums[h], byte_lut, lut6, USE_LUT);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float g = simd_sum(gate[h][r]);
+            const float u = simd_sum(up[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * N + col + r] =
+                dsv41_swiglu_clamped_weighted_bf16(g, u, route_weights[h], limit);
+        }
+    }
+}
+)metal";
+
+inline Array project_w13_swiglu_union(const Array& x,
+                                      const Array& w1, const Array& s1, const Array& b1,
+                                      const Array& w3, const Array& s3, const Array& b3,
+                                      const Array& sorted_w, const Array& table,
+                                      int bits, float limit, bool use_lut) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w13_union",
+        {"x", "w1", "s1", "b1", "w3", "s3", "b3", "sw", "table", "limit_arr"},
+        {"out"}, R"metal(
+const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+threadgroup float4 byte_lut[(USE_LUT && BITS == 2) ? 256 : 1];
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if constexpr (USE_LUT) {
+    const uint tid = thread_index_in_threadgroup;
+    if constexpr (BITS == 2) {
+        for (uint code = tid; code < 256; code += SG * 32) {
+            byte_lut[code] = float4(code & 3, code & 12, code & 48, code & 192);
+        }
+    } else if (tid < 64) {
+        lut6[tid] = float2(tid & 7, tid & 56);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+// MLX binds small routing-weight arrays in the constant address space.
+uint h = 0;
+for (; h + 1 < count; h += 2) {
+    const float2 route_weights(sw[hits[h]], sw[hits[h + 1]]);
+    dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
+        x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
+        limit_arr, out, byte_lut, lut6);
+}
+if (h < count) {
+    const float2 route_weights(sw[hits[h]], 0.0f);
+    dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
+        x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
+        limit_arr, out, byte_lut, lut6);
+}
+)metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW13UnionHeader);
+    const int rows = sorted_w.shape(0);
+    const int topk = sorted_w.shape(1);
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    return kernel({x, w1, s1, b1, w3, s3, b3, sorted_w, table, Array(limit, mx::float32)},
+                  {{rows, topk, 1, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w1.shape(0))},
+                  {sg * 32, 1, 1},
+                  {{"BITS", bits}, {"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"TABLE_STRIDE", kMaxTableStride},
+                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", use_lut}},
+                  std::nullopt, false, {})[0];
+}
+
+inline constexpr const char* kW2UnionHeader = R"metal(
+template <int BITS, int V, int K, int RPS, int H>
+inline void dsv41_w2_block(const device bfloat* x, const device uint8_t* w,
+                           const device bfloat* s, const device bfloat* b,
+                           const thread uint (&inputs)[H], uint k, thread float (&acc)[H][RPS]) {
+    constexpr uint W_STRIDE = K * BITS / 8;
+    constexpr uint G_STRIDE = K / 64;
+    float values[H][V];
+    float sums[H];
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        sums[h] = dsv41_load_vec<BITS, V>(x + inputs[h] + k, values[h]);
+    }
+    #pragma unroll
+    for (uint r = 0; r < RPS; ++r) {
+        Dsv41Packed<BITS, V> packed;
+        packed.load(w + r * W_STRIDE);
+        const float scale = float(s[r * G_STRIDE]);
+        const float bias = float(b[r * G_STRIDE]);
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            acc[h][r] += packed.dot(values[h], scale, bias, sums[h], nullptr, nullptr, false);
+        }
+    }
+}
+
+template <int BITS, int V, int K, int N, int RPS, int H>
+inline void dsv41_w2_tile(const device bfloat* x, const device uint32_t* w,
+                          const device bfloat* s, const device bfloat* b,
+                          const device uint* hits, uint expert, uint col, uint lane,
+                          device bfloat* out) {
+    constexpr uint STEP = 32 * V;
+    constexpr uint K_ALIGNED = K / STEP * STEP;
+    const size_t row = size_t(expert) * N + col;
+    const auto* wl = (const device uint8_t*)w + row * (K * BITS / 8) + lane * (V * BITS / 8);
+    const size_t group = row * (K / 64) + lane / (64 / V);
+    uint routes[H];
+    uint inputs[H];
+    float acc[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = routes[h] * K + lane * V;
+    }
+    for (uint k = 0; k < K_ALIGNED; k += STEP) {
+        dsv41_w2_block<BITS, V, K, RPS, H>(
+            x, wl + k * BITS / 8, s + group + k / 64, b + group + k / 64, inputs, k, acc);
+    }
+    if constexpr (K_ALIGNED < K) {
+        if (lane * V < K - K_ALIGNED) {
+            dsv41_w2_block<BITS, V, K, RPS, H>(
+                x, wl + K_ALIGNED * BITS / 8, s + group + K_ALIGNED / 64,
+                b + group + K_ALIGNED / 64, inputs, K_ALIGNED, acc);
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float value = simd_sum(acc[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * N + col + r] = bfloat(value);
+        }
+    }
+}
+)metal";
+
+inline Array project_w2_union(const Array& wact, const Array& w, const Array& s,
+                              const Array& b, const Array& table, int bits) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w2_union", {"x", "w", "s", "b", "table"}, {"out"}, R"metal(
+const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+uint h = 0;
+for (; h + 1 < count; h += 2) {
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 2>(x, w, s, b, hits + h, expert, col, lane, out);
+}
+if (h < count) {
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 1>(x, w, s, b, hits + h, expert, col, lane, out);
+}
+)metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW2UnionHeader);
+    const int rows = wact.shape(0);
+    const int topk = wact.shape(1);
+    const int k = wact.shape(-1);
+    const int n = w.shape(1);
+    // MLX uses an eight-value lane on 3-bit generic qmv, including K=2304.
+    const int v = (bits == 3 && k % 512 != 0) ? 8 : 16;
+    constexpr int sg = 2;
+    constexpr int rps = 4;
+    return kernel({wact, w, s, b, table}, {{rows, topk, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w.shape(0))},
+                  {sg * 32, 1, 1},
+                  {{"BITS", bits}, {"V", v}, {"K_IN", k}, {"N_OUT", n},
+                   {"TABLE_STRIDE", kMaxTableStride}, {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
+inline bool has_packed_affine(const Weights& weights, const std::string& key) {
+    return !weights.is_iq4_nl(key) && weights.affine(key) && !weights.global_scale(key) &&
+           weights.has(key + ".weight") && weights.has(key + ".scales") && weights.has(key + ".biases");
+}
+
+inline bool packed_affine_layout(const Weights& weights, const std::string& key,
+                                 int experts, int n, int k, int bits) {
+    const mx::Shape packed_shape{experts, n, k * bits / 32};
+    const mx::Shape affine_shape{experts, n, k / 64};
+    const auto valid = [](const Array& a, mx::Dtype dtype, const mx::Shape& shape) {
+        return a.dtype() == dtype && a.shape() == shape && a.flags().row_contiguous;
+    };
+    return valid(weights.get(key + ".weight"), mx::uint32, packed_shape) &&
+           valid(weights.get(key + ".scales"), mx::bfloat16, affine_shape) &&
+           valid(weights.get(key + ".biases"), mx::bfloat16, affine_shape);
+}
+
 inline std::optional<int> check_layout(const Array& x,
                                        const Array& sorted_idx,
                                        const Array& sorted_w,
@@ -295,8 +628,8 @@ inline std::optional<int> check_layout(const Array& x,
     const int w = x.shape(0);
     const int k_in = x.shape(1);
     const int topk = sorted_idx.shape(1);
-    const bool width_ok = (w == 1) || (w >= 2 && w <= 6 && batch_enabled());
-    if (!width_ok || topk < 1 || topk > 16 ||
+    const bool width_ok = (w == 1) || (w >= 2 && w <= kMaxRows && batch_enabled());
+    if (!width_ok || topk < 1 || topk > kMaxTopK ||
         sorted_idx.shape(0) != w || sorted_w.shape(0) != w || sorted_w.shape(1) != topk) {
         return std::nullopt;
     }
@@ -306,12 +639,8 @@ inline std::optional<int> check_layout(const Array& x,
 
     const std::string k1 = ep + ".w1";
     const std::string k3 = ep + ".w3";
-    for (const auto* key : {&k1, &k3}) {
-        if (weights.is_iq4_nl(*key) || !weights.affine(*key) || weights.global_scale(*key).has_value() ||
-            !weights.has(*key + ".weight") || !weights.has(*key + ".scales") ||
-            !weights.has(*key + ".biases")) {
-            return std::nullopt;
-        }
+    if (!has_packed_affine(weights, k1) || !has_packed_affine(weights, k3)) {
+        return std::nullopt;
     }
 
     const auto q1 = weights.quant(k1);
@@ -324,31 +653,14 @@ inline std::optional<int> check_layout(const Array& x,
     }
 
     const auto& w1_w = weights.get(k1 + ".weight");
-    const auto& w1_s = weights.get(k1 + ".scales");
-    const auto& w1_b = weights.get(k1 + ".biases");
-    const auto& w3_w = weights.get(k3 + ".weight");
-    const auto& w3_s = weights.get(k3 + ".scales");
-    const auto& w3_b = weights.get(k3 + ".biases");
-    if (w1_w.ndim() != 3 || w3_w.ndim() != 3) {
+    if (w1_w.ndim() != 3) {
         return std::nullopt;
     }
-    const int num_experts = w1_w.shape(0);
+    const int experts = w1_w.shape(0);
     const int inter = w1_w.shape(1);
-    if (num_experts <= 0 || inter < 256 || (inter % 256) != 0) {
-        return std::nullopt;
-    }
-
-    const mx::Shape w13_w_shape{num_experts, inter, (k_in * q1.bits) / 32};
-    const mx::Shape w13_g_shape{num_experts, inter, k_in / 64};
-    auto valid_packed = [](const Array& a, const mx::Shape& expected) {
-        return a.dtype() == mx::uint32 && a.shape() == expected && a.flags().row_contiguous;
-    };
-    auto valid_bf16 = [](const Array& a, const mx::Shape& expected) {
-        return a.dtype() == mx::bfloat16 && a.shape() == expected && a.flags().row_contiguous;
-    };
-
-    if (!valid_packed(w1_w, w13_w_shape) || !valid_bf16(w1_s, w13_g_shape) || !valid_bf16(w1_b, w13_g_shape) ||
-        !valid_packed(w3_w, w13_w_shape) || !valid_bf16(w3_s, w13_g_shape) || !valid_bf16(w3_b, w13_g_shape)) {
+    if (experts <= 0 || inter < 256 || inter % 256 != 0 ||
+        !packed_affine_layout(weights, k1, experts, inter, k_in, q1.bits) ||
+        !packed_affine_layout(weights, k3, experts, inter, k_in, q3.bits)) {
         return std::nullopt;
     }
     return q1.bits;
@@ -359,8 +671,8 @@ inline bool moe_lut_enabled() {
     return !env || std::strcmp(env, "0") != 0;
 }
 
-// Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..6 by default
-// (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1), matching stock
+// Compute routed expert down outputs [R, topk, hidden] in BF16 for R = 1..16 by default
+// (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to one row), matching stock
 // gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit. `x` feeds both w1 and w3
 // (rotated when the bank is), and `down` rotates the weighted activations before w2.
 inline std::optional<Array> project_routed(const Array& x,
@@ -385,15 +697,36 @@ inline std::optional<Array> project_routed(const Array& x,
     const auto& w3_b = weights.get(k3 + ".biases");
 
     ++calls;
-    profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w);
-    auto wact = project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
-                                          sorted_idx, sorted_w, *w13_bits, swiglu_limit,
-                                          moe_lut_enabled());
+    const bool use_lut = moe_lut_enabled();
+    std::optional<Array> table;
+    auto wact = [&] {
+        if (x.shape(0) == 1) {
+            profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w);
+            return project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
+                                             sorted_idx, sorted_w, *w13_bits, swiglu_limit, use_lut);
+        }
+        table = expert_union(sorted_idx);
+        profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w, *table);
+        return project_w13_swiglu_union(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w, *table,
+                                        *w13_bits, swiglu_limit, use_lut);
+    }();
     if (down) {
         wact = oqh::fwht(wact, *down);
     }
     profile_eval(ProfilePhase::moe_w13, wact);
-    auto output = mx::squeeze(weights.expert(wact, sorted_idx, k2), 2);
+    auto output = [&] {
+        if (table && has_packed_affine(weights, k2)) {
+            const auto q = weights.quant(k2);
+            if (q.group_size == 64 && (q.bits == 2 || q.bits == 3) &&
+                packed_affine_layout(weights, k2, w1_w.shape(0), x.shape(1), wact.shape(-1), q.bits)) {
+                const auto& w2_w = weights.get(k2 + ".weight");
+                const auto& w2_s = weights.get(k2 + ".scales");
+                const auto& w2_b = weights.get(k2 + ".biases");
+                return project_w2_union(wact, w2_w, w2_s, w2_b, *table, q.bits);
+            }
+        }
+        return mx::squeeze(weights.expert(wact, sorted_idx, k2), 2);
+    }();
     profile_eval(ProfilePhase::moe_w2, output);
     return output;
 }

@@ -1140,7 +1140,7 @@ void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
     uint64_t seen[2] = {};
     struct Run { int rows; bool exact; };
     for (const auto [rows, exact] : {Run{1, true}, Run{2, true}, Run{4, true}, Run{6, true}, Run{16, true},
-                                     Run{64, false}}) {
+                                     Run{17, true}, Run{64, false}}) {
         const auto x = activations(rows, ds_hidden, seed + 100 + rows);
         const auto sel = ds_routes(rows, seed + 200 + rows);
         const auto before = ds::moe_fused::calls;
@@ -1148,7 +1148,7 @@ void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
         mx::eval(out);
         const bool sorted = !exact && rows >= 64;
         const bool fused = ds::moe_fused::calls != before;
-        CHECK(fused == (fusable && rows <= 6), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
+        CHECK(fused == (fusable && rows <= ds::moe_fused::kMaxRows), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
               fused ? "ran" : "did not run");
         const auto miss = mismatches(out, ds_reference(w, ffn, x, sel, sorted));
         CHECK(miss == 0, "%s %s rows %d: %" PRIu64 " elements differ", b.tag, ffn.c_str(), rows, miss);
