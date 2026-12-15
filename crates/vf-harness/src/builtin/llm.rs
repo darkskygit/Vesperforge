@@ -32,14 +32,14 @@ use crate::kernel::model::{
     is_public_model_id, title_messages,
 };
 
-/// Stream event in which `vesperforge-serve` reports the stage of a response.
+/// Stream event in which `vesperforge serve` reports the stage of a response.
 const PROGRESS_EVENT: &str = "response.vf.progress";
 /// How long a request may wait for its response head before the model snapshot is read, and how
 /// often it is read after that. A backend that answers at once is never asked.
 const LOAD_POLL: Duration = Duration::from_millis(250);
 pub(crate) const STREAM_ERROR: &str = "the model stream reported an error";
 
-/// One configured chat endpoint, such as a local `vesperforge-serve` or a remote API.
+/// One configured chat endpoint, such as a local `vesperforge serve` instance or a remote API.
 pub struct AdapterModel {
     protocol: ChatProtocol,
     base_url: String,
@@ -441,7 +441,7 @@ impl AdapterModel {
         Ok(collector.finish())
     }
     /// Waits for the response head. While it waits on an OpenAI style endpoint it reads the
-    /// model snapshot, so a model that `vesperforge-serve` is still loading reports
+    /// model snapshot, so a model that `vesperforge serve` is still loading reports
     /// `loading_weights` with the percent the snapshot holds. The head arrives only after the
     /// model is resident, so a load that was seen ends in `prefilling`.
     async fn send_watching_load(
@@ -504,13 +504,13 @@ impl AdapterModel {
         serde_json::from_slice(&body).ok()
     }
 
-    /// Asks `vesperforge-serve` to make `model` resident. Another endpoint, or a server without
+    /// Asks `vesperforge serve` to make `model` resident. Another endpoint, or a server without
     /// a model catalog, has no such control.
     async fn warm_model(&self, model: &str) -> ResidencyOutcome {
         self.control_model(model, "load").await
     }
 
-    /// Asks `vesperforge-serve` to unload `model` after its running requests finish.
+    /// Asks `vesperforge serve` to unload `model` after its running requests finish.
     async fn evict_model(&self, model: &str) -> ResidencyOutcome {
         self.control_model(model, "unload?drain=true").await
     }

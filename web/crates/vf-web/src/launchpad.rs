@@ -762,7 +762,7 @@ fn render_empty_catalog_notice(
         EmptyCatalogNotice::ConfigPath { display, full_path } => {
             push_words(&mut tokens, "No models yet. Add one to ", pal.fg2);
             tokens.push((display.clone(), true, pal.fg1));
-            push_words(&mut tokens, " and restart vesperforge-serve.", pal.fg2);
+            push_words(&mut tokens, " and restart vesperforge serve.", pal.fg2);
             copy_path = Some(full_path.as_str());
         }
         EmptyCatalogNotice::NoModels => {

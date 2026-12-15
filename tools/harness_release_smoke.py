@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 BINARY = "vesperforge-harness"
-BINARIES = {"vesperforge", "vesperforge-serve", BINARY}
+BINARIES = {"vesperforge", BINARY}
 TIMEOUT = 15
 ENDPOINT = ("--model", "fixture", "--base-url", "http://127.0.0.1:1/v1")
 WASM_HEADER = b"\0asm\x01\0\0\0"

@@ -1,4 +1,4 @@
-//! Run progress from a `vesperforge-serve` style endpoint to the kernel event stream, and the
+//! Run progress from an endpoint like `vesperforge serve` to the kernel event stream, and the
 //! warm route of the web front end.
 
 use std::sync::Arc;

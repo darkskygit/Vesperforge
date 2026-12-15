@@ -13,12 +13,10 @@ MLX_VERSION=0.32.5
 MLX_WHEEL=mlx_metal-${MLX_VERSION}-py3-none-macosx_26_0_arm64.whl
 MLX_WHEEL_SHA256=b63657c86bcdce634536717b2415464da7b944ef09134cb96e90b3dc8ad043eb
 TARGET=aarch64-apple-darwin
-ENGINE_BINARIES=(
-  vesperforge
-  vesperforge-serve
-)
+ENGINE_BINARIES=(vesperforge)
 # Reject stale development binaries from older build directories as well.
 DEVELOPMENT_BINARIES=(
+  vesperforge-serve
   vesperforge-bench
   vesperforge-check
   vesperforge-quality
@@ -163,7 +161,7 @@ smoke() {
   for binary in "${DEVELOPMENT_BINARIES[@]}"; do
     [[ ! -e $root/bin/$binary && ! -L $root/bin/$binary ]] || die "unexpected development binary $binary"
   done
-  for subcommand in image upscale; do
+  for subcommand in serve image upscale; do
     "$root/bin/vesperforge" "$subcommand" --help >/dev/null || die "vesperforge $subcommand --help failed"
     "$root/bin/vesperforge" "$subcommand" --version >/dev/null || die "vesperforge $subcommand --version failed"
   done

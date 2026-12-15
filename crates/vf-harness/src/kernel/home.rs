@@ -64,7 +64,7 @@ pub fn default_workspace_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set, pass --default-workspace".to_owned())
 }
 
-/// Default `--base-url` for a local `vesperforge-serve` daemon.
+/// Default `--base-url` for a local `vesperforge serve` daemon.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 
 /// Legacy database path from earlier builds (`~/.vf/harness.sqlite`).

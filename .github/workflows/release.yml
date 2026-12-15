@@ -47,17 +47,20 @@ jobs:
           def read(path):
               return tomllib.loads(Path(path).read_text(encoding="utf-8"))
 
-          manifests = [
-              "Cargo.toml", "crates/vf-serve/Cargo.toml",
+          version = read("Cargo.toml")["workspace"]["package"]["version"]
+          manifests = (
+              "Cargo.toml", "crates/vf-cli/Cargo.toml", "crates/vf-serve/Cargo.toml",
               "crates/vf-harness-proto/Cargo.toml", "crates/vf-harness/Cargo.toml",
-          ]
-          versions = [read(path)["package"]["version"] for path in manifests]
-          versions.append(read("web/Cargo.toml")["workspace"]["package"]["version"])
+          )
+          for path in manifests:
+              inherited = read(path)["package"].get("version")
+              if not isinstance(inherited, dict) or inherited.get("workspace") is not True:
+                  raise SystemExit(f"{path} must set package.version.workspace = true")
+          versions = [version, read("web/Cargo.toml")["workspace"]["package"]["version"]]
           packages = read("web/Cargo.lock")["package"]
           for name in ("vf-web", "vf-harness-proto"):
-              version, = [package["version"] for package in packages if package["name"] == name]
-              versions.append(version)
-          version = versions[0]
+              locked, = [package["version"] for package in packages if package["name"] == name]
+              versions.append(locked)
           if any(other != version for other in versions):
               raise SystemExit(f"release versions differ: {versions}")
           bindgen, = [package["version"] for package in packages if package["name"] == "wasm-bindgen"]
@@ -97,10 +100,9 @@ jobs:
           echo "CFLAGS=$native_flags" >> "$GITHUB_ENV"
           echo "CXXFLAGS=$native_flags" >> "$GITHUB_ENV"
 
-      - name: Build the engine binaries
+      - name: Build the engine binary
         run: |
-          cargo build --release --locked -p vesperforge -p vf-serve \
-            --bin vesperforge --bin vesperforge-serve
+          cargo build --release --locked -p vf-cli --bin vesperforge
 
       - name: Test the workspace and Web client
         run: |
@@ -195,11 +197,7 @@ jobs:
               # @executable_path/../lib, so bin/, lib/ and include/ stay together under
               # libexec and only symlinks enter the prefix.
               libexec.install "bin", "lib", "include"
-              %w[
-                vesperforge
-                vesperforge-serve
-                vesperforge-harness
-              ].each { |b| bin.install_symlink libexec/"bin"/b }
+              %w[vesperforge vesperforge-harness].each { |b| bin.install_symlink libexec/"bin"/b }
               doc.install "LICENSE", "README.md", "THIRD_PARTY.md"
             end
 
@@ -219,7 +217,7 @@ jobs:
             end
 
             service do
-              run [opt_bin/"vesperforge-serve"]
+              run [opt_bin/"vesperforge", "serve"]
               keep_alive crashed: true
               working_dir var/"vesperforge"
               log_path var/"log/vesperforge.log"
@@ -228,21 +226,18 @@ jobs:
             end
 
             test do
-              %w[
-                vesperforge
-                vesperforge-serve
-                vesperforge-harness
-              ].each do |binary|
+              %w[vesperforge vesperforge-harness].each do |binary|
                 assert_match version.to_s, shell_output("#{bin}/#{binary} --version")
                 assert_match binary, shell_output("#{bin}/#{binary} --help")
               end
 
-              %w[image upscale].each do |subcommand|
+              %w[serve image upscale].each do |subcommand|
                 assert_match version.to_s, shell_output("#{bin}/vesperforge #{subcommand} --version")
                 assert_match "vesperforge #{subcommand}", shell_output("#{bin}/vesperforge #{subcommand} --help")
               end
 
               %w[
+                vesperforge-serve
                 vesperforge-image
                 vesperforge-upscale
                 vesperforge-bench
@@ -287,7 +282,7 @@ jobs:
             exit 0
           fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          One archive for Apple silicon on macOS 26.2 or newer includes the inference binaries, Apple MLX 0.32.5 and \`vesperforge-harness\` with its embedded Web client.
+          One archive for Apple silicon on macOS 26.2 or newer includes \`vesperforge\`, Apple MLX 0.32.5 and \`vesperforge-harness\` with its embedded Web client.
 
           See \`docs/harness/architecture.md\` for installation and startup.
 
