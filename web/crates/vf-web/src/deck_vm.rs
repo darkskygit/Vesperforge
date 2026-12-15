@@ -38,32 +38,11 @@ pub(crate) fn build_deck_vm(
                 .then(|| m.effort.as_str().to_owned())
         })
         .unwrap_or_else(|| Some("High".to_owned()));
-    let ctx_frac = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && app.demo.context.is_none() {
-            if app.demo.empty_state { 0.0 } else { 0.31 }
-        } else {
-            app.state.context.as_ref().map_or(0.0, |c| {
-                let win = c.window.unwrap_or(0);
-                let used = c.used.unwrap_or(0);
-                if win > 0 {
-                    (used as f32 / win as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        app.state.context.as_ref().map_or(0.0, |c| {
-            let win = c.window.unwrap_or(0);
-            let used = c.used.unwrap_or(0);
-            if win > 0 {
-                (used as f32 / win as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-    };
+    let ctx_frac = app.state.context.as_ref().map_or(0.0, |c| {
+        let win = c.window.unwrap_or(0);
+        let used = c.used.unwrap_or(0);
+        if win > 0 { (used as f32 / win as f32).clamp(0.0, 1.0) } else { 0.0 }
+    });
     let handoff_frac = app.state.context.as_ref().map_or(0.60, |c| {
         let win = c.window.unwrap_or(0);
         let eff = c.effective.unwrap_or((win * 60) / 100);
@@ -144,9 +123,9 @@ pub(crate) fn build_deck_vm(
                 [one, rest @ ..] => format!("{one} +{}", rest.len()),
             }
         }),
-        model_name,
         model_effort,
-        model_residency: deck_residency(app),
+        model_residency: deck_residency(app, &model_name),
+        model_name,
         show_model_controls,
         permission_label: perm_label,
         permission_mode,
@@ -158,20 +137,8 @@ pub(crate) fn build_deck_vm(
         menu: build_deck_menu(app, is_team, is_launchpad),
         disabled,
         is_launchpad,
-        workspace_git: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_git = app.demo.active && app.demo.workspace_git;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_git = false;
-            demo_git || app.state.workspace_diff.as_ref().is_some_and(|d| d.git)
-        },
-        workspace_worktree: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_wt = app.demo.active && app.demo.workspace_worktree;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_wt = false;
-            demo_wt || app.launchpad_worktree
-        },
+        workspace_git: app.state.workspace_diff.as_ref().is_some_and(|d| d.git),
+        workspace_worktree: app.launchpad_worktree,
         border_pulse: app.deck_border_pulse(),
         queue_editing: app
             .composer
@@ -190,25 +157,15 @@ pub(crate) fn build_deck_vm(
 }
 
 fn draft_attachments(app: &VfWebApp) -> Vec<crate::composer::DraftAttachment> {
-    #[cfg(feature = "visual-fixture")]
-    if let Some(items) = &app.demo.draft_attachments {
-        return items.clone();
-    }
     let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
         return Vec::new();
     };
     app.composer.draft_for(&session.uid, branch).attachments
 }
 
-/// The chip's dot follows the selected model's reported state.
-fn deck_residency(app: &VfWebApp) -> Option<ModelResidency> {
-    #[cfg(feature = "visual-fixture")]
-    if app.demo.active && app.state.models.is_empty() {
-        return Some(app.demo.deck_residency.clone().unwrap_or(ModelResidency::Hot {
-            context_label: String::new(),
-        }));
-    }
-    let model = crate::bridge::selected_model(&app.state)?;
+/// The chip's dot follows the reported state of the model named on it.
+fn deck_residency(app: &VfWebApp, model_name: &str) -> Option<ModelResidency> {
+    let model = app.state.models.iter().find(|model| model.id == model_name)?;
     crate::bridge::model_residency(model, String::new)
 }
 

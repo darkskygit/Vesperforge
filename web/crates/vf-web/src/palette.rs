@@ -656,7 +656,7 @@ pub(crate) fn render_omni_palette(
     keys: Keycaps,
     now_ms: u64,
 ) -> (Rect, Rect, f32) {
-    let warm_label = format!("{} warm", keys.chord("Alt+Enter"));
+    let warm_key = keys.chord("Alt+Enter");
     // Scrim backdrop
     let full = Rect::new(0.0, 0.0, vw, vh);
     block_hits(scene, full, "palette:scrim");
@@ -769,7 +769,7 @@ pub(crate) fn render_omni_palette(
             scene.mark_hit_styled_with_radius(&hit_id, R_DECK_BTN);
 
             match prow {
-                PaletteRow::Local(m) => draw_local_row(scene, pal, measurer, m, row, is_sel, query, &warm_label),
+                PaletteRow::Local(m) => draw_local_row(scene, pal, measurer, m, row, is_sel, query, &warm_key),
                 PaletteRow::Message(hit) => draw_message_row(scene, pal, measurer, hit, row, vw < NARROW_BREAKPOINT, list.wall_ms),
             }
 
@@ -803,7 +803,7 @@ fn draw_local_row(
     row: Rect,
     is_sel: bool,
     query: &str,
-    warm_label: &str,
+    warm_key: &str,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
@@ -834,12 +834,7 @@ fn draw_local_row(
         rx_text += 10.0;
         let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
         let tag_rect = Rect::new(rx_text, rcy - 9.0, tw, 18.0);
-        scene.fill_rect(tag_rect, pal.sel, crate::tokens::R_CHIP - 2.0);
-        let indices = fuzzy_score(tag, needle).map_or_else(Vec::new, |(_, indices)| indices);
-        match_label(
-            scene, measurer, Rect::new(tag_rect.x + 5.0, rcy - meta_tm.line_height * 0.5, tw - 10.0, meta_tm.line_height),
-            tag, meta_tm, &match_spans(tag, &indices), (pal.fg2, pal.fg1),
-        );
+        crate::ui::chip::chip(scene, pal, tag_rect, tag, None, crate::ui::chip::ChipTone::Neutral);
     }
 
     // Right side: residency (`● hot ↵` / `⌥↵ warm  ○ cold`) or date
@@ -850,19 +845,7 @@ fn draw_local_row(
                 if is_sel {
                     let kw = measurer.measure_width("↵", meta_tm.size, true) + 10.0;
                     let kr = Rect::new(right_cursor - kw, rcy - 8.5, kw, 17.0);
-                    scene.stroke_rect(kr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
-                    scene.text(
-                        kr.x + 5.0,
-                        rcy - meta_tm.line_height * 0.5,
-                        "↵",
-                        pal.fg3,
-                        meta_tm.size,
-                        meta_tm.line_height,
-                        true,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
+                    crate::ui::keycap(scene, pal, kr, "↵", crate::ui::KeycapStyle::Default);
                     right_cursor = kr.x - 7.0;
                 }
                 let hot_w = measurer.measure_width("hot", meta_tm.size, true);
@@ -903,21 +886,13 @@ fn draw_local_row(
                     crate::tokens::capsule_radius(6.0),
                     false,
                 );
-                let warm_w = measurer.measure_width(warm_label, meta_tm.size, true) + 10.0;
-                let wr = Rect::new(dot_x - 10.0 - warm_w, rcy - 8.5, warm_w, 17.0);
-                scene.stroke_rect(wr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
-                scene.text(
-                    wr.x + 5.0,
-                    rcy - meta_tm.line_height * 0.5,
-                    warm_label,
-                    pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                let warm_tm = TypeRole::Meta.metrics();
+                let warm_x = dot_x - 10.0 - measurer.measure_width("warm", warm_tm.size, false);
+                let key_w = measurer.measure_width(warm_key, meta_tm.size, true) + 10.0;
+                let key = Rect::new(warm_x - 5.0 - key_w, rcy - 8.5, key_w, 17.0);
+                crate::ui::keycap(scene, pal, key, warm_key, crate::ui::KeycapStyle::Default);
+                scene.text(warm_x, rcy - warm_tm.line_height * 0.5, "warm", pal.fg3,
+                     warm_tm.size, warm_tm.line_height, false, FontWeight::Regular, false, None);
             }
             ModelResidency::Loading { percent: None } => {}
             ModelResidency::Loading { percent: Some(percent) } => {

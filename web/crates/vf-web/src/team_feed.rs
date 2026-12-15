@@ -1,3 +1,4 @@
+use crate::ui::button::{button, ButtonHit, ButtonKind};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::selection::SpanBreak;
@@ -747,23 +748,19 @@ fn question(
     }
     let key = post.message.to_string();
     if post.options.is_empty() {
-        question_button(
+        let rect = Rect::new(x + 13.0, row_y, if focused && !narrow { 76.0 } else { 60.0 },
+            if narrow { 44.0 } else { 28.0 });
+        button(
             scene,
             pal,
-            Rect::new(
-                x + 13.0,
-                row_y,
-                if focused && !narrow { 76.0 } else { 60.0 },
-                if narrow { 44.0 } else { 28.0 },
-            ),
+            rect,
+            ButtonKind::Primary.style(),
             if focused && !narrow {
                 "Reply ↵"
             } else {
                 "Reply"
             },
-            "team:reply_to",
-            &key,
-            true,
+            ButtonHit { target: Some(rect), ..ButtonHit::new("team:reply_to", &key) },
         );
     } else {
         let chosen = team.question_choices.get(&post.message);
@@ -865,52 +862,18 @@ fn question(
             row_y += row_h;
         }
         if post.multiple {
-            question_button(
+            let enabled = chosen.is_some_and(|ids| !ids.is_empty())
+                && team.question_armed(post.message, now_ms);
+            button(
                 scene,
                 pal,
                 Rect::new(x + 13.0, row_y + 6.0, 68.0, 28.0),
+                ButtonKind::Primary.style().disabled(!enabled),
                 "Submit",
-                "team:ask_submit",
-                &key,
-                chosen.is_some_and(|ids| !ids.is_empty())
-                    && team.question_armed(post.message, now_ms),
+                ButtonHit::new("team:ask_submit", &key),
             );
         }
     }
     scene.pop_clip();
     card.bottom()
-}
-
-fn question_button(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    rect: Rect,
-    text: &str,
-    action: &str,
-    key: &str,
-    enabled: bool,
-) {
-    scene.fill_rect(rect, if enabled { pal.accent_bg } else { pal.bg2 }, crate::tokens::R_CHIP);
-    label(
-        scene,
-        Rect::new(rect.x + 10.0, rect.y + (rect.h - 18.0) * 0.5, rect.w - 14.0, 18.0),
-        text,
-        if enabled {
-            vf_gpui::theme::Color::rgb(255, 255, 255)
-        } else {
-            pal.fg3
-        },
-        TypeRole::Ui.metrics().size,
-        false,
-        true,
-    );
-    if enabled {
-        crate::ui::hit_styled(
-            scene,
-            rect,
-            action,
-            key,
-            vf_gpui::scene::HitHoverStyle::Solid { radius: 6.0 },
-        );
-    }
 }

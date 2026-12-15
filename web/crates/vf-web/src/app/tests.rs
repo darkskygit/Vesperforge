@@ -3678,7 +3678,7 @@ fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
         "I'll add the retry in one place so every caller gets it.",
         "Fixed optical centering in", "and the glass budget check. Context accounting now matches the pill.",
         "covers the cap and the timeout-only path. Callers need no cha",
-        "DeepSeek-V4.1", "Qwen3.8-27B", "High", "Qwen4-35B-A3B",
+        "DeepSeek-V4.1", "Qwen3.8-27B", "High", "high", "Qwen4-35B-A3B",
         "Resume fetch retry backoff", "Review 3 modified files", "New session",
         "worker-1", "worker-2", "worker-3", "worker-4", "worker-5", "worker-6",
         "worker-7", "worker-8", "worker-9", "worker-10", "worker-11", "spawned", "wants to run",
@@ -3968,6 +3968,7 @@ fn bottom_approval_split_menu_flips_upward_and_wins_the_hit_test() {
     for (w, h) in [(1440.0, 900.0), (390.0, 844.0)] {
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.load_demo_state("approval-split-menu-bottom");
+        app.render_frame(w, h, 2.0);
         let frame = app.render_frame(w, h, 2.0);
         let Some(allow_session) = frame
             .scene
@@ -4085,7 +4086,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Thought 3.0s",
         "Checked the layout and rule markers.",
         "Qwen3.8-27B",
-        "High",
+        "High", "high",
         "Glass alignment check",
         "Release 0.9 checklist",
         "fetch retry backoff",
@@ -4167,6 +4168,11 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Ask a side question that stays out of the history",
         "/btw",
         "Run security audit",
+        "Start a team",
+        "Resume fetch retry backoff",
+        "Qwen4-35B-A3B",
+        "DeepSeek-V4.1",
+        "Warm",
     ];
     for scene_name in [
         "approval-plain",
@@ -4848,7 +4854,12 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
         ("drawer-narrow-mid", drawer_tabs),
         ("drawer-narrow-line-focused", drawer_tabs),
         ("drawer-narrow-apply-row", &["Details", "Changes", "Team", "Apply"]),
-        ("drawer-narrow-details", &["Details", "Changes", "Team", "Model", "Workspace"]),
+        ("drawer-narrow-details", &[
+            "Details", "Changes", "Team", "Model", "Workspace", "Available", "Effort", "high",
+            "Run", "running", "Context", "Used", "310k of 1.0M (31%)", "~/Source/Vesperforge",
+            "Tools and plugins", "bash", "edit", "write", "1 call", "Files", "A", "M",
+            "Branches", "Branch", "Current", "fix-timeout (12 nodes)", "branch-1",
+        ]),
         ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity"]),
         ("drawer-narrow-peek", &["Changes", "Team", "Apply", "No changes yet"]),
     ];
@@ -4956,9 +4967,10 @@ fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
     let fixture_data = [
         "vesperforge",
         "Plan before editing",
+        "Prepare the plan.",
         "main",
         "Qwen3.8-27B",
-        "High",
+        "High", "high",
         "Inspect the permission guard before making changes.",
         "Inspect the permission guard before",
         "making changes.",
@@ -7658,6 +7670,7 @@ fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
             fixture.load_demo_state(name);
             let mut live = VfWebApp::new(ThemeMode::Light, false);
             live.load_team_snapshot(snap);
+            live.set_local_clock_ms(crate::demo::TEAM_WALL_MS);
             live.sessions = fixture.sessions.clone();
             live.right_stage = demo.right_stage;
             live.mention_open = name == "at-team-members";
@@ -7719,7 +7732,7 @@ fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
 fn team_composers_keep_chrome_copy_to_the_whitelist() {
     for (scene, allowed) in [
         ("team", &["@Lead", "Workspace write", "Stop all"][..]),
-        ("team-launchpad", &["Workspace write", "Send", "Qwen3.8-27B", "High"][..]),
+        ("team-launchpad", &["Workspace write", "Send", "Qwen3.8-27B", "High", "high"][..]),
     ] {
         let mut app = VfWebApp::new(ThemeMode::Light, false);
         app.set_reduced_motion(true);

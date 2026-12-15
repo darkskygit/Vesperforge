@@ -1133,8 +1133,8 @@ fn craft_ratchet_component_boundaries() {
             ("layout_row.rs", 1),
             ("lightbox.rs", 2),
             ("member.rs", 8),
-            ("palette.rs", 7),
-            ("pause_card.rs", 9),
+            ("palette.rs", 4),
+            ("pause_card.rs", 6),
             ("plan_row.rs", 2),
             ("pulse.rs", 10),
             ("rail.rs", 2),
@@ -1142,13 +1142,13 @@ fn craft_ratchet_component_boundaries() {
             ("ring0.rs", 10),
             ("rollback.rs", 10),
             ("stream.rs", 37),
-            ("team_feed.rs", 10),
+            ("team_feed.rs", 9),
             ("team_strip.rs", 12),
             ("team_tab.rs", 5),
-            ("topbar.rs", 4),
+            ("topbar.rs", 2),
             ("tray_attachments.rs", 6),
             ("tray_queue.rs", 3),
-            ("tree_nav.rs", 4),
+            ("tree_nav.rs", 3),
             ("turn_detail.rs", 7),
             ("workbench.rs", 3),
         ]),
@@ -1162,6 +1162,16 @@ fn craft_ratchet_component_boundaries() {
             }
         },
     );
+}
+
+#[test]
+fn workbench_renders_only_production_state() {
+    let file = root().join("../../web/crates/vf-web/src/workbench.rs");
+    let source = fs::read_to_string(file).unwrap();
+    for marker in ["visual-fixture", "app.demo"] {
+        assert_eq!(source.matches(marker).count(), 0,
+            "workbench.rs contains {marker}. Load canonical PathSnapshot, TeamSnapshot or GitDiffView data into ClientState and render through production. Keep fixture branches out of renderers.");
+    }
 }
 
 #[test]

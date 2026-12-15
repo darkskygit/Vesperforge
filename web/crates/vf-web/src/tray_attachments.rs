@@ -158,10 +158,6 @@ pub fn measure_height(app: &VfWebApp) -> f32 {
 }
 
 fn draft_items(app: &VfWebApp) -> Vec<DraftAttachment> {
-    #[cfg(feature = "visual-fixture")]
-    if let Some(items) = &app.demo.draft_attachments {
-        return items.clone();
-    }
     let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
         return Vec::new();
     };

@@ -56,6 +56,7 @@ pub struct InteractionState {
     hovered_id: Option<String>,
     pressed_id: Option<String>,
     tracks: BTreeMap<String, MotionTrack>,
+    pinned: BTreeMap<String, ControlMotion>,
     last_tick_ms: Option<u64>,
     reduced_motion: bool,
 }
@@ -187,6 +188,11 @@ impl InteractionState {
         })
     }
 
+    /// Pins a control at a known motion position for a deterministic capture.
+    pub fn pin_control_motion(&mut self, id: &str, motion: ControlMotion) {
+        self.pinned.insert(id.to_owned(), motion);
+    }
+
     /// Produces a compact map of currently non-zero eased control motions for `SceneBuilder`.
     pub fn snapshot(&self) -> BTreeMap<String, ControlMotion> {
         let mut out = BTreeMap::new();
@@ -201,6 +207,7 @@ impl InteractionState {
                 );
             }
         }
+        out.extend(self.pinned.iter().map(|(id, motion)| (id.clone(), *motion)));
         out
     }
 }

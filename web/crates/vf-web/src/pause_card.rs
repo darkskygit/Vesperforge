@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 
@@ -9,7 +9,7 @@ use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
 use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, button_face, icon_button};
-use crate::ui::{Keycaps, MetaOverflow, hit, hit_styled, meta_row};
+use crate::ui::{Keycaps, MetaOverflow, hit, meta_row};
 
 /// Pending Plan card data rendered inline in the stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -420,9 +420,10 @@ pub fn render_ask_card(
         let (rh, wrap_detail) = row_heights.get(idx).copied().unwrap_or((base_row_h, false));
         let row_r = Rect::new(inner_x, oy, inner_w, rh);
         let is_cursor = data.focused && data.cursor == idx;
-        if is_cursor {
-            scene.fill_rect(row_r, pal.sel, R_CHIP);
-        }
+        let action = if data.multiple { "ask:toggle" } else { "ask:pick" };
+        let opt_payload = format!("{base_payload}:{}", opt.id);
+        let hit_id = format!("{action}:{opt_payload}");
+        crate::ui::menu::menu_row(scene, pal, row_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
 
         let rcy = if wrap_detail {
             row_r.y + 16.0
@@ -501,15 +502,7 @@ pub fn render_ask_card(
             }
         }
 
-        let action = if data.multiple { "ask:toggle" } else { "ask:pick" };
-        let opt_payload = format!("{base_payload}:{}", opt.id);
-        hit_styled(
-            scene,
-            row_r,
-            action,
-            opt_payload,
-            HitHoverStyle::Neutral { radius: R_CHIP },
-        );
+        hit(scene, row_r, action, opt_payload);
         oy += rh + 2.0;
     }
 
@@ -517,9 +510,8 @@ pub fn render_ask_card(
     if data.allow_custom {
         let other_r = Rect::new(inner_x, oy, inner_w, base_row_h);
         let is_cursor = data.focused && data.cursor == data.options.len();
-        if is_cursor {
-            scene.fill_rect(other_r, pal.sel, R_CHIP);
-        }
+        let hit_id = format!("ask:other:{base_payload}");
+        crate::ui::menu::menu_row(scene, pal, other_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
         let ocy = other_r.y + other_r.h * 0.5;
         scene.icon(
             IconId::Pencil,
@@ -539,13 +531,7 @@ pub fn render_ask_card(
             false,
             None,
         );
-        hit_styled(
-            scene,
-            other_r,
-            "ask:other",
-            base_payload.clone(),
-            HitHoverStyle::Neutral { radius: R_CHIP },
-        );
+        hit(scene, other_r, "ask:other", base_payload.clone());
         oy += base_row_h + 2.0;
     }
 
@@ -592,11 +578,7 @@ pub fn render_ask_row(
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
     let payload = data.call_node_id.to_string();
     let hit_id = format!("ask:toggle_row:{payload}");
-    let motion = scene.motion(&hit_id);
-    scene.mark_hit_styled(&hit_id);
-    if motion.hover > 0.0 {
-        scene.fill_rect(row, pal.hover.faded(motion.hover), R_CHIP);
-    }
+    crate::ui::menu::menu_row_hover(scene, pal, row, &hit_id);
 
     let ui_tm = TypeRole::Ui.metrics();
     let cy = row.y + 14.0;

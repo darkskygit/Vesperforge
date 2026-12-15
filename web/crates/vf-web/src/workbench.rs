@@ -18,14 +18,10 @@ use crate::bridge::{
     build_member_peek, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
-#[cfg(feature = "visual-fixture")]
-use crate::deck::DeckViewModel;
 use crate::deck::{bottom_deck_rect, render_command_deck};
 use crate::deck_vm::build_deck_vm;
 use crate::dialogs::render_security_dialog;
 use crate::inspector::{RightStageMode, render_right_stage};
-#[cfg(feature = "visual-fixture")]
-use crate::launchpad::ModelResidency;
 use crate::launchpad::render_launchpad;
 use crate::palette::render_omni_palette;
 use crate::pulse::PulseState;
@@ -214,20 +210,10 @@ pub fn render_workbench_frame(
     let narrow = vw < NARROW_BREAKPOINT;
     let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
 
-    #[cfg(feature = "visual-fixture")]
-    let demo_active = app.demo.active;
-    #[cfg(not(feature = "visual-fixture"))]
-    let demo_active = false;
-
-    #[cfg(feature = "visual-fixture")]
-    let demo_deck_showcase = app.demo.active && app.demo.deck_states_showcase;
-    #[cfg(not(feature = "visual-fixture"))]
-    let demo_deck_showcase = false;
-
     let has_team = app.team.is_some();
     let current_uid_owned = app.active_rail_uid().map(ToOwned::to_owned);
     let current_uid = current_uid_owned.as_deref();
-    let rail_open = if narrow || demo_deck_showcase {
+    let rail_open = if narrow {
         false
     } else {
         app.rail_open_override.unwrap_or_else(|| {
@@ -242,32 +228,12 @@ pub fn render_workbench_frame(
     } else if app.detail_selection.is_dragging() {
         app.scroll_text_selection();
     }
-    let active_right = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && !has_team {
-            app.demo.right_stage.clone()
-        } else {
-            app.right_stage.clone()
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.right_stage.clone()
-        }
-    };
+    let active_right = app.right_stage.clone();
     let member_session = app.state.is_read_only_member();
     let right_drawer_open = active_right.is_drawer();
     let right_open = !narrow && right_drawer_open;
     let security_dialog_open = app.has_blocking_dialog();
-    let palette_open = {
-        #[cfg(feature = "visual-fixture")]
-        {
-            app.command_palette_open || (app.demo.active && app.demo.palette_open)
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.command_palette_open
-        }
-    };
+    let palette_open = app.command_palette_open;
     let process_count = if app.team.is_none() && !app.state.is_read_only_member() && !app.address_loading {
         app.processes.rows(&app.state).len()
     } else {
@@ -284,19 +250,6 @@ pub fn render_workbench_frame(
     let mut plates = crate::ui::surface::Plates::default();
     app.interaction.tick(app.now_ms);
     let motion = app.control_motion();
-    #[cfg(feature = "visual-fixture")]
-    let motion = {
-        let mut motion = motion;
-        if app.demo.active {
-            for id in &app.demo.hovered {
-                motion.insert(id.clone(), vf_gpui::input::ControlMotion { hover: 1.0, press: 0.0 });
-            }
-            if app.demo.state_name == "deck-button-pressed" {
-                motion.insert("composer:attach".to_owned(), vf_gpui::input::ControlMotion { hover: 1.0, press: 1.0 });
-            }
-        }
-        motion
-    };
     let new_scene = || {
         let mut scene = SceneBuilder::new(vw, vh, dpr);
         scene.set_interaction(motion.clone());
@@ -311,47 +264,10 @@ pub fn render_workbench_frame(
     // Update smooth typewriter reveal (`CATCHUP_RATE = 42.0`)
     if !has_team { app.sync_streaming_reveal(); }
 
-    // Full-screen stage background (honors project theme `paper` override outside safe/demo mode)
-    let stage_bg = if demo_active || app.state.safe_mode {
-        pal.bg1
-    } else {
-        app.theme.color(app.mode, "paper")
-    };
-    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), stage_bg, 0.0);
+    paint_stage_background(app, &mut scene, &pal, Rect::new(0.0, 0.0, vw, vh));
 
-    let is_empty = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && !has_team {
-            app.demo.empty_state
-        } else {
-            app.is_empty_launchpad()
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.is_empty_launchpad()
-        }
-    };
-
-    // Metadata for Topbar & Rail
+    let is_empty = app.is_empty_launchpad();
     let (ws_name, ws_path) = app.workspace_identity();
-    let demo_selected_uid: Option<&str> = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
-            match app.demo.state_name.as_str() {
-                "active" | "narrow" | "changes" | "map" | "danger" | "context" => Some("demo-fetch"),
-                "cmdk-error" => Some("demo-glass"),
-                _ => None,
-            }
-        } else {
-            None
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            None
-        }
-    };
-
-    let demo_selected_uid = if has_team { current_uid } else { demo_selected_uid };
     let drawer_spec = if narrow { SpringSpec::PANEL_UNIT } else { SpringSpec::OVERLAY };
     let left_open = if narrow { app.panels.drawer_left_open } else { rail_open };
     if !left_open {
@@ -362,7 +278,7 @@ pub fn render_workbench_frame(
         let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 0.0, false, &scene);
         if motion.open {
             paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(0.0, 0.0, RAIL_WIDTH, vh),
-                is_empty, demo_selected_uid, keys, false, motion, 1.0);
+                is_empty, keys, false, motion, 1.0);
         }
     }
 
@@ -375,50 +291,21 @@ pub fn render_workbench_frame(
         });
         (app.current_title_string(), String::new(), 0, summary, Vec::new())
     } else {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
-            (
-                app.demo.session_title.clone(),
-                app.demo.branch_name.clone(),
-                app.demo.branch_count,
-                app.demo.changes.clone(),
-                app.demo.changed_files.clone(),
-            )
-        } else {
-            let raw_title = app.current_title_string();
-            let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
-            let (chg, files) = build_changes(&app.state);
-            let b_name = app
-                .state
-                .active_branch_id()
-                .and_then(|id| app.state.branches.get(id))
-                .map_or_else(|| "main".to_owned(), |b| b.name.clone());
-            (
-                short_session_title(&raw_title, uid),
-                b_name,
-                app.state.branches.len(),
-                chg,
-                files,
-            )
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            let raw_title = app.current_title_string();
-            let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
-            let (chg, files) = build_changes(&app.state);
-            let b_name = app
-                .state
-                .active_branch_id()
-                .and_then(|id| app.state.branches.get(id))
-                .map_or_else(|| "main".to_owned(), |b| b.name.clone());
-            (
-                short_session_title(&raw_title, uid),
-                b_name,
-                app.state.branches.len(),
-                chg,
-                files,
-            )
-        }
+        let raw_title = app.current_title_string();
+        let uid = app.state.session.as_ref().map_or("", |s| s.uid.as_str());
+        let (chg, files) = build_changes(&app.state);
+        let b_name = app
+            .state
+            .active_branch_id()
+            .and_then(|id| app.state.branches.get(id))
+            .map_or_else(|| "main".to_owned(), |b| b.name.clone());
+        (
+            short_session_title(&raw_title, uid),
+            b_name,
+            app.state.branches.len(),
+            chg,
+            files,
+        )
     };
 
     let mut changes_summary = changes_summary;
@@ -478,77 +365,12 @@ pub fn render_workbench_frame(
 
 
     // Shared diff revert metadata for both docked desktop and narrow overlay Right Stage.
-    let hunk_revertable_map = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
-            if !app.demo.hunk_revertable.is_empty() {
-                app.demo.hunk_revertable.clone()
-            } else {
-                let mut m = std::collections::BTreeMap::new();
-                for f in &changed_files {
-                    if !f.binary && f.has_revert {
-                        let hunks = f.preview_lines.iter().filter(|l| l.is_hunk_sep).count() + 1;
-                        for hi in 0..hunks {
-                            m.insert((f.path.clone(), hi), true);
-                        }
-                    }
-                }
-                m
-            }
-        } else {
-            app.state
-                .workspace_diff
-                .as_ref()
-                .map(crate::bridge::hunk_revertable_map)
-                .unwrap_or_default()
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.state
-                .workspace_diff
-                .as_ref()
-                .map(crate::bridge::hunk_revertable_map)
-                .unwrap_or_default()
-        }
-    };
-    let diff_workspace_busy = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
-            app.demo.workspace_busy
-        } else {
-            app.run_busy()
-                || app
-                    .state
-                    .workspace_diff
-                    .as_ref()
-                    .is_some_and(|d| d.workspace_busy)
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.run_busy()
-                || app
-                    .state
-                    .workspace_diff
-                    .as_ref()
-                    .is_some_and(|d| d.workspace_busy)
-        }
-    };
-    let diff_pending_revert: Option<(String, Option<usize>, u64)> = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
-            app.demo.pending_revert.clone()
-        } else {
-            app.pending_diff_revert
-                .as_ref()
-                .map(|p| (p.path.clone(), p.hunk_idx, p.started_ms))
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            app.pending_diff_revert
-                .as_ref()
-                .map(|p| (p.path.clone(), p.hunk_idx, p.started_ms))
-        }
-    };
+    let hunk_revertable_map = app.state.workspace_diff.as_ref()
+        .map(crate::bridge::hunk_revertable_map).unwrap_or_default();
+    let diff_workspace_busy = app.run_busy()
+        || app.state.workspace_diff.as_ref().is_some_and(|diff| diff.workspace_busy);
+    let diff_pending_revert = app.pending_diff_revert.as_ref()
+        .map(|pending| (pending.path.clone(), pending.hunk_idx, pending.started_ms));
 
     let plugin_panel = matches!(active_right, RightStageMode::PluginPanel { .. });
     let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
@@ -638,7 +460,7 @@ pub fn render_workbench_frame(
             narrow,
             workspace_busy: diff_workspace_busy,
             hunk_revertable: Some(&hunk_revertable_map),
-            pending_revert: diff_pending_revert.as_ref().map(|(p, h, s)| (p.as_str(), *h, *s)),
+            pending_revert: diff_pending_revert.as_ref().map(|(path, hunk, started)| (path.as_str(), *hunk, *started)),
             file_action_menu: if narrow { app.file_action_menu.as_deref() } else { None },
             review: (!has_team).then_some(&review_overlay),
             review_key: (!has_team).then_some(review_key),
@@ -684,14 +506,13 @@ pub fn render_workbench_frame(
         app.composer.draft_for(session_uid, &branch_id).text
     };
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
-    let mut active_deck_rect: Option<Rect> = None;
+    let active_deck_rect;
     let mut composer_pointer_inert = overlay_obscuring
         || app.sessions_new_menu_open
         || app.sessions.menu.is_some()
         || app.viewer.is_open();
 
-    let selection_enabled = !demo_deck_showcase
-        && !is_empty
+    let selection_enabled = !is_empty
         && !app.has_modal_overlay()
         && !app.address_loading
         && !app.processes.open
@@ -700,38 +521,12 @@ pub fn render_workbench_frame(
     app.selection_bounds = Rect::default();
     if !selection_enabled { app.selection.set_spans(Vec::new()); }
 
-    if demo_deck_showcase {
-        app.stream_paint = None;
-        #[cfg(feature = "visual-fixture")]
-        render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), stage, app.now_ms, narrow, keys);
-    } else if is_empty {
+    if is_empty {
         app.stream_paint = None;
         app.btw.rect = None;
         app.sync_presence(PresenceKey::Btw, None, true, SpringSpec::OVERLAY);
-        let starters = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
-                app.demo.starters.clone()
-            } else {
-                build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files)
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files)
-            }
-        };
-        let models = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && !app.demo.models.is_empty() {
-                app.demo.models.clone()
-            } else {
-                build_launchpad_models(&app.state)
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                build_launchpad_models(&app.state)
-            }
-        };
+        let starters = build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files);
+        let models = build_launchpad_models(&app.state);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let attachments_target_h = if app.team_preset().is_some() { 0.0 } else { crate::tray_attachments::measure_height(app) };
         let (_, attachments_h) = app.deck_tray.sync(0.0, attachments_target_h, app.now_ms);
@@ -747,7 +542,7 @@ pub fn render_workbench_frame(
                 selected: editor.selection_active.then_some(editor.selected),
                 show_spinner,
                 error: editor.error.as_deref(),
-                live_input: !demo_active,
+                live_input: app.native_text_input(),
             }
         });
         let empty_catalog = app.empty_catalog_notice();
@@ -772,7 +567,7 @@ pub fn render_workbench_frame(
         let deck_rect = launchpad_drawn.deck_rect;
         if let (Some(input_rect), Some(editor)) =
             (launchpad_drawn.workspace_input_rect, app.workspace_editor.as_ref())
-            && !demo_active
+            && app.native_text_input()
             && !palette_open
             && !security_dialog_open
         {
@@ -830,18 +625,7 @@ pub fn render_workbench_frame(
         render_split_menu(app, &mut scene, &pal, keys, &mut plates);
     } else {
         // Active / Team / Completed Single-Axis Work Stream
-        let pulse = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && !has_team {
-                app.demo.pulse.clone().unwrap_or(PulseState::Idle)
-            } else {
-                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
-            }
-        };
+        let pulse = build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms());
         let pulse_open = !matches!(pulse, PulseState::Idle);
         if pulse_open {
             app.last_active_pulse = Some(pulse.clone());
@@ -925,16 +709,7 @@ pub fn render_workbench_frame(
             _ => None,
         };
         let turns = if has_team { Vec::new() } else {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
-                app.demo.turns.clone()
-            } else {
-                build_stream_turns(&app.state, app.job_wall_ms())
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                build_stream_turns(&app.state, app.job_wall_ms())
-            }
+            build_stream_turns(&app.state, app.job_wall_ms())
         };
 
         let first_prompt = turns.first().filter(|turn| !turn.hide_prompt);
@@ -971,46 +746,23 @@ pub fn render_workbench_frame(
         });
         let btw_room = btw_layout.map_or(0.0, |layout| layout.rect.h + crate::btw_card::BTW_GAP);
         let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0 + btw_room;
-        let is_demo_active_scene = {
-            #[cfg(feature = "visual-fixture")]
-            {
-                app.demo.state_name == "active"
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                false
-            }
-        };
-        if !demo_active && app.transcript_scroll.follow_tail
+        if app.transcript_scroll.follow_tail
             && let Some(previous) = app.last_transcript_metrics.first()
         {
             app.transcript_scroll.scroll_y =
                 (previous.height - app.stream_bottom_pad + bottom_pad - stage.h).max(0.0);
         }
         app.stream_bottom_pad = bottom_pad;
-        let effective_scroll_y = if demo_active
-            && narrow
-            && !has_team
-            && app.transcript_scroll.scroll_y == 0.0
-            && is_demo_active_scene
-        {
-            146.5
-        } else {
-            app.transcript_scroll.scroll_y
-        };
+        let effective_scroll_y = app.transcript_scroll.scroll_y;
         app.fold.inspected_turn = app.turn_detail_target().map(|(turn, _)| turn);
         app.fold.waiting_job = matches!(draw_pulse, PulseState::WaitingJob { .. });
         app.fold.has_draft = !draft_text.trim().is_empty();
         // The approval split menu flips up from the card top while a card shows.
         app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
         app.locate_before_stream();
-        let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
-        #[cfg(feature = "visual-fixture")]
-        let split_at_tail = app.demo.state_name == "approval-split-menu-bottom";
-        #[cfg(not(feature = "visual-fixture"))]
-        let split_at_tail = false;
-        let align_moving_tail = split_at_tail || (!demo_active && app.transcript_scroll.follow_tail
-            && (app.pulse_progress.is_animating() || app.launchpad_deck_y.is_animating()));
+        let anchoring = !app.transcript_scroll.follow_tail;
+        let align_moving_tail = app.transcript_scroll.follow_tail
+            && (app.pulse_progress.is_animating() || app.launchpad_deck_y.is_animating());
         let tail_offset = |layout: StreamLayout, drawn_y: f32| {
             let target = (layout.total_h - stage.h).max(0.0);
             (align_moving_tail && (target - drawn_y).abs() * dpr > 0.5).then_some(target)
@@ -1120,13 +872,10 @@ pub fn render_workbench_frame(
         }];
         // Keep the newest step in view while the reader follows the tail. A changed offset
         // paints once more at the new position.
-        // A fixture with a tray still settles at the end, so the deck never covers the last turn.
-        if !demo_active || tray_h > 0.0 || has_team {
-            let before = app.transcript_scroll.scroll_y;
-            app.transcript_scroll.reconcile(&app.last_transcript_metrics, stage.h);
-            if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
-                app.needs_rerender = true;
-            }
+        let before = app.transcript_scroll.scroll_y;
+        app.transcript_scroll.reconcile(&app.last_transcript_metrics, stage.h);
+        if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
+            app.needs_rerender = true;
         }
 
         app.register_scroll("timeline", Rect::new(stage.x, stage.y, stage.w, (deck_rect.y - stage.y).max(0.0)),
@@ -1228,7 +977,7 @@ pub fn render_workbench_frame(
             motion.alpha = 1.0;
             let w = RAIL_WIDTH.min(vw - 44.0);
             paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(-w * (1.0 - progress), 0.0, w, vh),
-                is_empty, demo_selected_uid, keys, true, motion, progress);
+                is_empty, keys, true, motion, progress);
         }
     }
     if narrow || plugin_full {
@@ -1239,9 +988,6 @@ pub fn render_workbench_frame(
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let palette_blocked = security_dialog_open || app.tree_nav.is_visible();
     let palette_snapshot = (palette_open && !palette_blocked).then(|| {
-        #[cfg(feature = "visual-fixture")]
-        let query = if app.demo.active && app.demo.palette_open { &app.demo.palette_query } else { &app.palette_query };
-        #[cfg(not(feature = "visual-fixture"))]
         let query = &app.palette_query;
         let list = app.palette_list();
         let sel = app.palette_selected().min(list.rows.len().saturating_sub(1));
@@ -1257,10 +1003,10 @@ pub fn render_workbench_frame(
         let (input_rect, scroll_rect, max_scroll) = motion.paint(&mut scene, |scene| render_omni_palette(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             vw, vh, &mut plates, query, list, *sel, app.palette_scroll,
-            !demo_active, keys, app.now_ms,
+            app.native_text_input(), keys, app.now_ms,
         ));
         motion.plates(&mut plates, first, dpr);
-        if !demo_active {
+        if app.native_text_input() {
             let mut anchor = vf_gpui::anchor::DomAnchor::ephemeral_input(
                 "vf-cmdk", "palette", motion.rect(input_rect), "Search, or / @ :", query,
             );
@@ -1308,13 +1054,6 @@ pub fn render_workbench_frame(
         scene.set_layer(prev);
     }
     let menu_top = topbar_h + 4.0;
-    #[cfg(feature = "visual-fixture")]
-    let (host_button, menu_top) = if app.demo.state_name == "dialog-host-menu" {
-        let button = Rect::new(vw * 0.5 + 56.0, vh * 0.4 - 26.0, 100.0, 26.0);
-        (button, button.bottom())
-    } else {
-        (host_button, menu_top)
-    };
     let previous_layer = scene.layer();
     app.sync_presence(PresenceKey::HostMenu, app.host_menu_open.then_some(PresenceSnapshot::Unit),
         false, SpringSpec::OVERLAY);
@@ -1570,6 +1309,11 @@ pub fn render_workbench_frame(
     }
 }
 
+pub(crate) fn paint_stage_background(app: &VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    let color = if app.state.safe_mode { pal.bg1 } else { app.theme.color(app.mode, "paper") };
+    scene.fill_rect(rect, color, 0.0);
+}
+
 fn render_rename(app: &mut VfWebApp, scene: &mut SceneBuilder, rail_open: bool) {
     let key = PresenceKey::Rename;
     let occluded = !rail_open || app.has_modal_overlay() || app.viewer.is_open();
@@ -1768,7 +1512,7 @@ fn render_split_menu(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
 fn paint_rail(
     app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026,
     plates: &mut crate::ui::surface::Plates, rect: Rect, is_empty: bool,
-    selected: Option<&str>, keys: Keycaps, narrow: bool, motion: SurfaceMotion, progress: f32,
+    keys: Keycaps, narrow: bool, motion: SurfaceMotion, progress: f32,
 ) {
     let prev = scene.layer();
     if narrow {
@@ -1778,9 +1522,10 @@ fn paint_rail(
         plates.track_drawer(rect, viewport);
         if motion.open { crate::ui::block_hits(scene, viewport, "rail:scrim"); }
     }
+    let active_uid = app.active_rail_uid().map(str::to_owned);
     motion.paint(scene, |scene| render_run_rail(
         scene, pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-        &mut app.sessions, &app.state, rect, is_empty, selected, app.now_ms, narrow, keys,
+        &mut app.sessions, &app.state, rect, is_empty, active_uid.as_deref(), app.now_ms, narrow, keys,
     ));
     if motion.open {
         app.register_scroll("rail", motion.rect(app.sessions.list_rect), ScrollAxes::Vertical,
@@ -1801,147 +1546,6 @@ fn paint_rail(
         });
     }
     scene.set_layer(prev);
-}
-
-#[cfg(feature = "visual-fixture")]
-fn render_deck_states_showcase(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn vf_gpui::text::TextMeasurer,
-    stage: Rect,
-    now_ms: u64,
-    narrow: bool,
-    keys: Keycaps,
-) {
-    let (_axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, narrow);
-    let states: [(&str, PulseState, bool); 6] = [
-        (
-            "Prefill, no progress",
-            PulseState::Prefilling {
-                progress: None,
-                tok_s: None,
-                sparkline: Vec::new(),
-                cached_percent: Some(54),
-                elapsed_s: 1.2,
-            },
-            true,
-        ),
-        (
-            "Loading weights, determinate",
-            PulseState::LoadingWeights {
-                percent: 74.0,
-                elapsed_s: 6.1,
-            },
-            true,
-        ),
-        (
-            "Prefill, determinate",
-            PulseState::Prefilling {
-                progress: Some((64_000, 140_000)),
-                tok_s: Some(1_900.0),
-                sparkline: vec![1_620.0, 1_780.0, 1_850.0, 1_910.0, 1_880.0, 1_900.0],
-                cached_percent: Some(54),
-                elapsed_s: 3.2,
-            },
-            true,
-        ),
-        (
-            "Decoding",
-            PulseState::Decoding {
-                tok_s: Some(47.3),
-                sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
-                cached_percent: Some(94),
-                prefill_tok_s: Some(1_900.0),
-                elapsed_s: 12.4,
-            },
-            true,
-        ),
-        (
-            "Tool running",
-            PulseState::RunningTool {
-                command: "cargo test -p net".to_owned(),
-                elapsed_s: 3.1,
-            },
-            true,
-        ),
-        (
-            "Approval out of view",
-            PulseState::ApprovalOutOfView {
-                command: "node scripts/glass_shots.mjs --update".to_owned(),
-                approval_id: "appr-1".to_owned(),
-            },
-            true,
-        ),
-    ];
-
-    let mut y = stage.y + 9.0;
-    let meta_tm = TypeRole::Meta.metrics();
-    let deck_x = stage.x + (stage.w - axis_w) * 0.5;
-    for (lbl, pulse, running) in states {
-        let is_loading = matches!(pulse, PulseState::LoadingWeights { .. });
-        scene.text(
-            deck_x + 2.0,
-            y,
-            lbl,
-            pal.fg3,
-            meta_tm.size,
-            meta_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        y += 20.0;
-        let deck_h = pulse.height() + 82.0;
-        let deck_rect = Rect::new(deck_x, y, axis_w, deck_h);
-        let vm = DeckViewModel {
-            pulse,
-            keys,
-            input_text: String::new(),
-            placeholder: if running {
-                "Steer or queue".to_owned()
-            } else {
-                "Ask, or type / for commands".to_owned()
-            },
-            running,
-            is_team: false,
-            team_launchpad: false,
-            reply_bound: false,
-            wider_project_guards: false,
-            recipient_label: None,
-            model_name: "Qwen3.8-27B".to_owned(),
-            model_effort: Some("High".to_owned()),
-            model_residency: Some(if is_loading {
-                ModelResidency::Loading { percent: Some(74.0) }
-            } else {
-                ModelResidency::Hot {
-                    context_label: "1M".to_owned(),
-                }
-            }),
-            show_model_controls: true,
-            permission_label: "Ask".to_owned(),
-            permission_mode: Some(crate::state::PermissionMode::Ask),
-            has_session_rules: false,
-            context_fraction: if is_loading { 0.0 } else { 0.31 },
-            handoff_fraction: 0.60,
-            context_popover_open: false,
-            context_popover: crate::deck_popovers::ContextPopover::default(),
-            menu: None,
-            model_menu: None,
-            send: crate::deck::SendState::Ready,
-            drop_target: false,
-            disabled: true,
-            is_launchpad: false,
-            workspace_git: false,
-            workspace_worktree: false,
-            border_pulse: 0.0,
-            queue_editing: false,
-            queue_only: false,
-            input_extra_h: 0.0,
-        };
-        let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
-        y += deck_h + 9.0;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2010,282 +1614,6 @@ fn render_top_right_toast(
     crate::ui::button::icon_button(scene, pal, close, ButtonKind::Ghost.style().compact(),
         vf_gpui::scene::IconId::X, ButtonHit::new("toast:dismiss", ""), ("Dismiss notification", None));
     scene.set_layer(prev);
-}
-
-#[cfg(all(test, feature = "visual-fixture"))]
-mod tests {
-    use vf_gpui::scene::DrawCommand;
-    use vf_gpui::theme::ThemeMode;
-
-    use crate::app::{UiEvent, VfWebApp};
-
-    #[test]
-    fn renders_all_seven_2026_golden_demo_states_cleanly() {
-        for (name, mode, vw, vh) in [
-            ("empty", ThemeMode::Light, 1440.0, 900.0),
-            ("active", ThemeMode::Light, 1440.0, 900.0),
-            ("active", ThemeMode::Dark, 1440.0, 900.0),
-            ("cmdk-error", ThemeMode::Light, 1440.0, 900.0),
-            ("team", ThemeMode::Light, 1440.0, 900.0),
-            ("narrow", ThemeMode::Light, 390.0, 844.0),
-            ("deck-states", ThemeMode::Light, 1440.0, 900.0),
-        ] {
-            let mut app = VfWebApp::new(mode, false);
-            app.load_demo_state(name);
-            let frame = app.render_frame(vw, vh, 2.0);
-            assert!(
-                !frame.scene.commands.is_empty(),
-                "demo state {name} produced empty scene"
-            );
-            let texts: Vec<&str> = frame
-                .scene
-                .commands
-                .iter()
-                .filter_map(|c| match c {
-                    DrawCommand::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            match name {
-                "empty" => assert!(texts.contains(&"vesperforge")),
-                "active" => assert!(texts.contains(&"Decoding")),
-                "cmdk-error" => assert!(texts.contains(&"Remove image and retry")),
-                "team" => assert!(texts.contains(&"tester") && texts.contains(&"Coordinate the release")),
-                "narrow" => assert!(!texts.contains(&"New session")),
-                "deck-states" => assert!(texts.contains(&"Loading weights")),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn cmd_k_fuzzy_filters_and_cmd_b_toggles_rail() {
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_demo_state("active");
-        let _ = app.render_frame(1440.0, 900.0, 1.0);
-        // Toggle rail off with topbar:sidebar
-        app.dispatch_ui_event(UiEvent::KeyDown {
-            mod_primary: true,
-            ctrl: false,
-            alt: false,
-            shift: false,
-            key: "b".to_owned(),
-            repeat: false,
-        });
-        assert_eq!(app.rail_open_override, Some(false));
-    }
-
-    #[test]
-    fn queue_and_deck_fixtures_keep_to_their_words() {
-        let queued = ["Also cap the retry delay at 5 s", "Then run the whole net test suite", "Rename MAX_RETRIES to RETRY_LIMIT",
-            "Add a doc comment on fetch about timeouts", "Log each retry at debug level", "Check the CLI still builds",
-            "Bench fetch with a cold server", "Write the changelog line", "Prefer jitter over a fixed delay"];
-        for (name, vw, vh) in [("tray-queue-3", 1440.0, 900.0), ("tray-queue-paused", 1440.0, 900.0), ("tray-queue-editing", 1440.0, 900.0),
-            ("tray-queue-6-fold", 390.0, 844.0), ("tray-queue-6-open", 1440.0, 900.0), ("tray-queue-and-attach", 1440.0, 900.0)] {
-            let mut app = VfWebApp::new(ThemeMode::Light, false);
-            app.set_reduced_motion(true);
-            app.load_demo_state(name);
-            let _ = app.render_frame(vw, vh, 1.0);
-            let frame = app.render_frame(vw, vh, 1.0);
-            let Some(tray) = app.queue_tray.rect else { panic!("{name}: tray drawn") };
-            crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(tray), &queued, &[]);
-        }
-        let mut app = VfWebApp::new(ThemeMode::Light, false);
-        app.load_demo_state("deck-running-typing");
-        let frame = app.render_frame(1440.0, 900.0, 1.0);
-        let Some(deck) = frame.scene.hit_regions.iter().rev().find(|h| h.action == "deck:bg").map(|h| h.rect) else { panic!("deck") };
-        let ctl = vf_gpui::layout::Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
-        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
-
-    }
-
-    /// Every scene of the engine, cache and image slice renders in both themes and at phone
-    /// width, keeps its standing copy within the budget and stops asking for frames once still.
-    #[test]
-    fn engine_cache_and_image_scenes_keep_the_copy_budget_and_settle() {
-        use crate::ui::assert_chrome_copy_whitelist;
-        use vf_gpui::layout::Rect;
-        // (scene, hit region whose rect bounds the checked copy, allowed labels, settles)
-        let scenes: [(&str, &str, &[&str], bool); 18] = [
-            ("tray-attach-1", "tray:attachments", &[], true),
-            ("tray-attach-5-scroll", "tray:attachments", &[], true),
-            ("tray-attach-uploading", "tray:attachments", &[], false),
-            ("tray-attach-failed", "tray:attachments", &[], true),
-            ("tray-attach-unsupported", "tray:attachments", &[], true),
-            ("stream-thumbs", "viewer:open", &[], true),
-            ("viewer-fit", "viewer:scrim", &[], true),
-            ("viewer-100", "viewer:scrim", &[], true),
-            ("model-menu-3-states", "composer:menu_bg", &[], true),
-            ("model-menu-no-state", "composer:menu_bg", &[], true),
-            ("model-menu-evict-busy", "composer:menu_bg", &[], false),
-            ("launchpad-resident", "composer:select_model", &["Warm"], true),
-            ("ctx-popover-full", "composer:usage_popover", &["Context", "Cached"], true),
-            ("ctx-popover-no-kv", "composer:usage_popover", &["Context"], true),
-            ("ctx-popover-zero", "composer:usage_popover", &["Context", "Cached"], true),
-            ("ctx-popover-off", "composer:usage_popover", &["Context", "Cached"], true),
-            ("ctx-popover-no-window", "composer:usage_popover", &["Context"], true),
-            ("ctx-popover-pending", "composer:usage_popover", &["Context", "Cached"], false),
-        ];
-        let long = "DeepSeek-V4.1-Terminus-Long-Context-Preview";
-        // A long model name is data in any of its shortened forms.
-        let shortened: Vec<String> = (1..long.len()).map(|n| format!("{}…", &long[..n])).collect();
-        let mut data = vec![
-            "Qwen3.8-27B", "Qwen3.8-VL-32B", "Qwen4-35B-A3B", "gpt-6.2", "claude-opus", long,
-            "Compare the light session against these captures and list what is still off.",
-        ];
-        data.extend(shortened.iter().map(String::as_str));
-        let texts_of = |frame: &vf_gpui::scene::SceneFrame| -> Vec<String> {
-            frame.commands.iter().chain(frame.overlay.iter()).filter_map(|c| match c {
-                DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => Some(text.trim().to_owned()),
-                _ => None,
-            }).collect()
-        };
-        for (name, anchor, allowed, settles) in scenes {
-            for (mode, vw, vh) in [(ThemeMode::Light, 1440.0, 900.0), (ThemeMode::Dark, 1440.0, 900.0), (ThemeMode::Light, 390.0, 844.0)] {
-                // What the page draws under a popover is the scene's content, not its chrome.
-                let mut under = Vec::new();
-                for base in ["active", "empty"] {
-                    let mut b = VfWebApp::new(mode, false);
-                    b.load_demo_state(base);
-                    under.extend(texts_of(&b.render_frame(vw, vh, 2.0).scene));
-                }
-                let mut data = data.clone();
-                data.extend(under.iter().map(String::as_str));
-                let mut app = VfWebApp::new(mode, false);
-                app.set_now_ms(1_000);
-                app.load_demo_state(name);
-                let _ = app.render_frame(vw, vh, 2.0);
-                app.set_now_ms(5_000);
-                let frame = app.render_frame(vw, vh, 2.0);
-                let region = frame
-                    .scene
-                    .hit_regions
-                    .iter()
-                    .filter(|r| r.action == anchor)
-                    .map(|r| r.rect)
-                    .reduce(|a, b| {
-                        let x = a.x.min(b.x);
-                        let y = a.y.min(b.y);
-                        Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
-                    });
-                let Some(region) = region else {
-                    panic!("{name} at {vw}: no {anchor} region");
-                };
-                // A viewer's copy is its own overlay.
-                let mut checked = frame.scene.clone();
-                if anchor == "viewer:scrim" {
-                    checked.commands.clear();
-                }
-                assert_chrome_copy_whitelist(&checked, Some(region), &data, allowed);
-                // The copy this slice removed stays gone anywhere on the page.
-                let all = texts_of(&frame.scene);
-                for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
-                    "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write", "KV"] {
-                    assert!(!all.iter().any(|t| t == cut), "{name} at {vw} draws removed copy {cut:?}");
-                }
-                if settles {
-                    app.set_now_ms(9_000);
-                    let _ = app.render_frame(vw, vh, 2.0);
-                    assert_eq!(app.compute_next_timer_ms(), None, "{name} at {vw} keeps animating");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tray_attach_failed_at_390x844_draws_two_visible_thumbnails_and_retry_badge() {
-        use crate::tokens::RectExt;
-        use vf_gpui::scene::IconId;
-        let expected_hashes = [crate::demo::DEMO_IMAGES[0].0, crate::demo::DEMO_IMAGES[2].0];
-        for (mode, vw, vh) in [
-            (ThemeMode::Dark, 390.0, 844.0),
-            (ThemeMode::Light, 390.0, 844.0),
-            (ThemeMode::Dark, 1440.0, 900.0),
-        ] {
-            let mut app = VfWebApp::new(mode, false);
-            app.set_now_ms(1_000);
-            app.load_demo_state("tray-attach-failed");
-            let _ = app.render_frame(vw, vh, 2.0);
-            app.set_now_ms(5_000);
-            let frame = app.render_frame(vw, vh, 2.0);
-            assert!(
-                !app.deck_tray.is_animating(app.now_ms)
-                    && !app.tray_attachments.borrow().is_animating(app.now_ms),
-                "tray-attach-failed at {vw}x{vh} should settle tray and thumbnails in one entrance cycle"
-            );
-            let Some(tray_rect) = frame
-                .scene
-                .hit_regions
-                .iter()
-                .find(|r| r.action == "tray:attachments")
-                .map(|r| r.rect)
-            else {
-                panic!("missing tray:attachments hit region at {vw}x{vh}");
-            };
-            assert!(tray_rect.w > 100.0 && tray_rect.h >= 48.0, "bad tray rect {tray_rect:?}");
-
-            let mut alpha_stack = vec![1.0_f32];
-            let mut thumbs = Vec::new();
-            let mut retry_icons = Vec::new();
-            for cmd in &frame.scene.commands {
-                match cmd {
-                    DrawCommand::PushLayer { alpha, .. } => {
-                        let cur = *alpha_stack.last().unwrap_or(&1.0);
-                        alpha_stack.push(cur * alpha);
-                    }
-                    DrawCommand::PopLayer => {
-                        if alpha_stack.len() > 1 {
-                            alpha_stack.pop();
-                        }
-                    }
-                    DrawCommand::Image { hash, rect, .. } => {
-                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
-                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
-                            thumbs.push((hash.clone(), *rect, cur_alpha));
-                        }
-                    }
-                    DrawCommand::Icon { id: IconId::Retry, rect, .. } => {
-                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
-                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
-                            retry_icons.push((*rect, cur_alpha));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            assert_eq!(
-                thumbs.len(),
-                2,
-                "expected 2 attachment thumbnail images at {vw}x{vh}, got {thumbs:?}"
-            );
-            for (idx, (hash, rect, alpha)) in thumbs.iter().enumerate() {
-                assert_eq!(Some(hash.as_str()), expected_hashes.get(idx).copied(), "thumb {idx} hash mismatch");
-                assert_eq!(rect.w, crate::tray_attachments::THUMB);
-                assert_eq!(rect.h, crate::tray_attachments::THUMB);
-                assert!(
-                    rect.x >= 0.0 && rect.right() <= vw && rect.y >= 0.0 && rect.bottom() <= vh,
-                    "thumb {idx} outside viewport {vw}x{vh}: {rect:?}"
-                );
-                assert!(
-                    *alpha >= 0.99,
-                    "thumb {idx} at {vw}x{vh} rendered with alpha={alpha}"
-                );
-            }
-            let Some((_, failed_rect, _)) = thumbs.get(1) else {
-                panic!("missing second thumb at {vw}x{vh}");
-            };
-            assert!(
-                retry_icons.iter().any(|(r, alpha)| {
-                    *alpha >= 0.99
-                        && r.x >= failed_rect.x
-                        && r.right() <= failed_rect.right()
-                        && r.y >= failed_rect.y
-                        && r.bottom() <= failed_rect.bottom()
-                }),
-                "missing visible Retry icon inside failed thumb {failed_rect:?} at {vw}x{vh}: {retry_icons:?}"
-            );
-        }
-    }
 }
 
 #[cfg(test)]

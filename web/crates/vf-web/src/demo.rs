@@ -1,3 +1,17 @@
+//! Seed visual fixtures with canonical PathSnapshot, TeamSnapshot and GitDiffView data in
+//! ClientState and render through the production path. Keep fixture branches out of renderers.
+
+use serde_json::{Value, json};
+use vf_harness_proto::{
+    events::{ApprovalId, ApprovalSource, RunProgressStage}, models::Effort,
+    plan::{AskUserQuestion, AskUserRequest, PlanItem, PlanSnapshot},
+    session::{ApprovalView, ModelSelection, RunFailure, RunView},
+    tree::{BlobRef, Branch, Node, NodeKind, SiblingTurnRef, TurnSummary},
+    workspace::{GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind},
+};
+use crate::{pulse::TelemetryTracker, state::RunProgressState};
+use vf_gpui::{layout::Rect, scene::{FontWeight, SceneBuilder}};
+use crate::{deck::{DeckViewModel, render_command_deck}, tokens::{Palette2026, TypeRole}, ui::Keycaps};
 use vf_gpui::theme::ThemeMode;
 
 use crate::app::sessions::SessionListView;
@@ -12,7 +26,6 @@ use crate::stream::{
     ChangedFile, StreamAttachment, StreamCard, StreamTurn,
     ToolStatus, ToolStep, TurnBlock, TurnReceipt,
 };
-use crate::topbar::TopbarChanges;
 
 pub(crate) const TEAM_STICKY_DRAFT: &str = "Keep the preview in the staging channel.\n\
     Verify the archive checksum.\n\
@@ -30,7 +43,6 @@ pub struct DemoOverride {
     pub session_title: String,
     pub branch_name: String,
     pub branch_count: usize,
-    pub changes: TopbarChanges,
     pub empty_state: bool,
     pub pulse: Option<PulseState>,
     pub deck_states_showcase: bool,
@@ -67,7 +79,6 @@ pub struct DemoOverride {
     /// A model catalog with server status, the wired limit and the selected model, loaded into
     /// the client state so the real menu and chip draw it.
     pub catalog: Option<(Vec<PathModelOption>, Option<u64>, String)>,
-    pub deck_residency: Option<ModelResidency>,
     /// Context lines, the last call's usage and whether a preset waits, loaded into the state.
     pub context: Option<(PathContext, Option<PathUsage>)>,
     pub model_menu_open: bool,
@@ -89,8 +100,6 @@ pub struct DemoOverride {
     pub workspace_busy: bool,
     /// In-flight revert `(path, Some(hunk_idx) | None, started_ms)`.
     pub pending_revert: Option<(String, Option<usize>, u64)>,
-    /// Fixed narrow drawer animation progress (`0.0..=1.0`) for mid-slide fixture shots.
-    pub drawer_progress: Option<f32>,
     /// Pre-focused diff line `(path, line_idx)` for touch/keyboard fixture shots.
     pub focused_diff_line: Option<(String, usize)>,
     /// Pre-hovered hit id for diff hover fixture shots.
@@ -108,6 +117,320 @@ pub struct DemoOverride {
     pub empty_catalog_page: Option<crate::state::ModelCatalogPage>,
     /// Pre-opened inline Launchpad workspace path editor for visual fixtures.
     pub workspace_editor: Option<crate::app::WorkspaceEditorState>,
+}
+
+pub(crate) const NOW_MS: u64 = 1_000;
+pub(crate) const TEAM_WALL_MS: u64 = 1_781_532_030_000;
+impl DemoOverride {
+    pub(crate) fn path_snapshot(&self, uid: &str) -> crate::state::PathSnapshot {
+        let mut path = FixturePath::new(uid, &self.branch_name, &self.session_title, &self.workspace_path);
+        for turn in &self.turns {
+            path.add_turn(turn, self.pulse.is_some());
+        }
+        let mut snap = path.snap;
+        for index in 1..self.branch_count {
+            let id = format!("branch-{index}");
+            snap.branches.push(Branch { id: id.clone(), name: id, session_uid: uid.into(),
+                head_node_id: snap.head, rev: snap.rev, updated_ms: 0 });
+        }
+        let (models, wired, selected, effort) = if let Some((models, wired, selected)) = &self.catalog {
+            (models.clone(), *wired, selected.clone(), Effort::Auto)
+        } else {
+            let models = self.models.iter().map(|model| {
+                let status = match model.residency {
+                    Some(ModelResidency::Hot { .. }) => json!({"state": "loaded", "active_lanes": 0}),
+                    Some(ModelResidency::Loading { percent }) => json!({"state": "loading", "load_progress_pct": percent}),
+                    Some(ModelResidency::Cold) => json!({"state": "cold"}),
+                    None => json!({}),
+                };
+                demo_model(&model.name, status)
+            }).collect::<Vec<_>>();
+            let models = if models.is_empty() && self.empty_catalog_page.is_none() {
+                vec![demo_model("Qwen3.8-27B", json!({"state": "loaded", "active_lanes": 0}))]
+            } else { models };
+            let selected = self.models.iter().find(|model| model.selected)
+                .map_or("Qwen3.8-27B", |model| model.name.as_str()).to_owned();
+            (models, None, selected, Effort::High)
+        };
+        snap.selection = (self.catalog.is_some() || self.empty_state && !self.models.is_empty())
+            .then_some(ModelSelection { model: selected.clone(), effort });
+        snap.models = models;
+        snap.wired_limit_bytes = wired;
+        snap.can_sign_out = Some(self.can_sign_out);
+        snap.review = self.review.clone();
+        if let Some((context, usage)) = &self.context {
+            snap.context = Some(context.clone());
+            snap.usage = usage.clone();
+        } else if !self.empty_state || !self.models.is_empty() {
+            snap.context = Some(serde_json::from_value(json!({
+                "model": selected, "window": 1_000_000,
+                "used": if self.empty_state { 0 } else { 310_000 },
+            })).expect("fixture context"));
+        }
+        let parked = !snap.questions.is_empty() || !snap.approvals.is_empty();
+        let running = self.turns.last().is_some_and(|turn| turn.is_live) && self.pulse.is_some();
+        if parked || running {
+            snap.run = Some(RunView {
+                id: 1, epoch: 1, status: if parked { "parked" } else { "running" }.into(),
+                turn_key: (!parked).then(|| "fixture".into()), started_ms: SEARCH_WALL_MS as i64,
+                principal: "user".into(), ..Default::default()
+            });
+        }
+        snap
+    }
+
+    pub(crate) fn workspace_diff(&self) -> GitDiffView {
+        let mut files: Vec<_> = self.changed_files.iter().map(|file| {
+            let hunks = file.preview_lines.split(|line| line.is_hunk_sep).enumerate()
+                .filter(|(_, lines)| !lines.is_empty() || file.has_revert && !file.binary)
+                .map(|(idx, lines)| {
+                    let lines: Vec<_> = lines.iter().map(|line| {
+                        let kind = match line.sign { '+' => GitLineKind::Added, '-' => GitLineKind::Removed, _ => GitLineKind::Context };
+                        let n = line.line_no.map(|n| n as u64);
+                        GitDiffLine { kind, old_line: (kind != GitLineKind::Added).then_some(n).flatten(),
+                            new_line: (kind != GitLineKind::Removed).then_some(n).flatten(), text: line.text.clone(), no_newline: false }
+                    }).collect();
+                    GitDiffHunk {
+                        old_start: lines.iter().find_map(|line| line.old_line).unwrap_or(0),
+                        new_start: lines.iter().find_map(|line| line.new_line).unwrap_or(0),
+                        old_lines: lines.iter().filter(|line| line.old_line.is_some()).count() as u64,
+                        new_lines: lines.iter().filter(|line| line.new_line.is_some()).count() as u64,
+                        can_revert: self.hunk_revertable.get(&(file.path.clone(), idx)).copied().unwrap_or(file.has_revert),
+                        lines,
+                    }
+                }).collect();
+            GitFileDiff { path: file.path.clone(), status: match file.status_char {
+                'A' => GitFileStatus::Added, 'D' => GitFileStatus::Deleted, _ => GitFileStatus::Modified,
+            }, added: file.added as u64, removed: file.removed as u64, binary: file.binary,
+                truncated: file.truncated, can_revert: file.has_revert, hunks }
+        }).collect();
+        if matches!(self.state_name.as_str(), "cmdk-error" | "perm-menu-rules" | "step-rule-marker"
+            | "at-empty-query" | "at-files" | "at-folder-drill" | "slash-with-skills") {
+            files.extend([("web/boot.js", 18, 4), ("web/crates/vf-web/src/state.rs", 20, 7)]
+                .into_iter().map(|(path, added, removed)| GitFileDiff {
+                    path: path.into(), status: GitFileStatus::Modified, added, removed,
+                    binary: false, truncated: false, can_revert: true, hunks: Vec::new(),
+                }));
+        }
+        if self.starters.iter().any(|action| matches!(action, StarterAction::ReviewModified { .. })) {
+            files.extend(["src/net.rs", "tests/net_retry.rs", "README.md"].into_iter().map(|path| GitFileDiff {
+                path: path.into(), status: GitFileStatus::Modified, added: 1, removed: 0,
+                binary: false, truncated: false, can_revert: true, hunks: Vec::new(),
+            }));
+        }
+        GitDiffView { git: self.workspace_git, has_baseline: true, workspace_busy: self.workspace_busy,
+            files, ..Default::default() }
+    }
+
+    pub(crate) fn restore_run(&self, state: &mut crate::state::ClientState, telemetry: &mut TelemetryTracker) {
+        *telemetry = TelemetryTracker::default();
+        let Some(branch) = state.active_branch_id().map(str::to_owned) else { return };
+        let Some(run) = state.active_runs.get_mut(&branch) else { return };
+        if let Some(turn) = self.turns.last().filter(|turn| turn.show_caret)
+            && let Some(TurnBlock::Prose(text)) = turn.blocks.last() {
+            run.streaming_text = text.clone();
+        }
+        use RunProgressStage::*;
+        let (stage, elapsed, counts, detail) = match self.pulse.as_ref() {
+            Some(PulseState::Decoding { tok_s, sparkline, cached_percent, prefill_tok_s, elapsed_s }) => {
+                if let Some(rate) = tok_s { telemetry.window.extend([(0, 1), (10_000, (rate * 10.0).round() as u64)]); }
+                telemetry.sparkline = sparkline.clone();
+                telemetry.prefill_tok_s = *prefill_tok_s;
+                telemetry.cached_percent = *cached_percent;
+                (Decoding, (*elapsed_s * 1000.0).round() as u64, None, None)
+            }
+            Some(PulseState::Prefilling { progress, tok_s, sparkline, cached_percent, elapsed_s }) => {
+                telemetry.prefill_sparkline = sparkline.clone();
+                telemetry.prefill_tok_s = *tok_s;
+                telemetry.cached_percent = *cached_percent;
+                (Prefilling, (*elapsed_s * 1000.0).round() as u64, *progress, None)
+            }
+            Some(PulseState::RunningTool { command, elapsed_s }) => {
+                (RunningTool, (*elapsed_s * 1000.0).round() as u64, None, Some(command.clone()))
+            }
+            Some(PulseState::WaitingJob { target, elapsed_ms, .. }) => {
+                let queued = target.contains("queue");
+                let stage = WaitingJob { job_id: "image".into(), pattern: None,
+                    backend_stage: Some(if queued { "queued" } else { "denoising" }.into()),
+                    queue_position: queued.then_some(3) };
+                (stage, *elapsed_ms, (!queued).then_some((12, 50)), None)
+            }
+            Some(PulseState::QuestionOutOfView { question, call_node_id }) => {
+                state.question_out_of_view = Some((*call_node_id, question.clone()));
+                return;
+            }
+            _ => return,
+        };
+        run.started_ms = SEARCH_WALL_MS.saturating_sub(elapsed) as i64;
+        run.progress = Some(RunProgressState { stage, completed: counts.map(|(done, _)| done),
+            total: counts.map(|(_, total)| total), percent: None, detail });
+    }
+}
+
+pub(crate) fn session_uid(name: &str) -> &str {
+    match name {
+        "active" | "narrow" | "changes" | "map" | "danger" | "context" => "demo-fetch",
+        "cmdk-error" => "demo-glass",
+        "tree-reply-heading" => "demo-tree",
+        "perm-menu-rules" | "at-empty-query" | "at-files" | "at-folder-drill" | "slash-with-skills" => "s-demo",
+        _ => "demo-session",
+    }
+}
+
+pub(crate) fn launchpad_commands(demo: &DemoOverride) -> Vec<crate::composer::ProjectSlashCommand> {
+    demo.starters.iter().filter_map(|action| {
+        let StarterAction::SlashCommand { cmd } = action else { return None };
+        Some(crate::composer::ProjectSlashCommand { label: cmd.clone(), action: format!("project:{cmd}"),
+            description: String::new(), template: None })
+    }).collect()
+}
+
+struct FixturePath {
+    snap: crate::state::PathSnapshot,
+    synthetic_id: i64,
+}
+
+impl FixturePath {
+    fn new(uid: &str, branch: &str, title: &str, workspace: &str) -> Self {
+        let snap = serde_json::from_value(json!({
+            "addr": {"session": uid, "branch": "main"}, "title": title, "workspace": workspace, "rev": 1,
+            "branches": [{"session_uid": uid, "id": "main", "name": branch, "rev": 1, "updated_ms": 0}],
+        })).expect("fixture path");
+        Self { snap, synthetic_id: 10_000 }
+    }
+
+    fn node(&mut self, id: Option<i64>, kind: NodeKind, body: &str, meta: Value, ms: i64) -> &mut Node {
+        let id = id.unwrap_or_else(|| { self.synthetic_id += 1; self.synthetic_id });
+        let parent_id = self.snap.head.replace(id);
+        self.snap.nodes.push(Node { id, session_uid: self.snap.addr.session.clone(), parent_id,
+            gen_id: None, kind, call_node_id: None, call_id: None, body: body.into(),
+            body_bytes: None, body_truncated: false, meta: (!meta.is_null()).then_some(meta),
+            blobs: Vec::new(), created_ms: ms });
+        self.snap.nodes.last_mut().expect("fixture node")
+    }
+
+    fn tool(&mut self, id: Option<i64>, name: &str, args: Value, result: Option<(&str, Value)>, ms: i64) -> i64 {
+        let id = self.node(id, NodeKind::ToolCall, "", json!({"tool": name, "args": args, "status": "intent"}), ms).id;
+        if let Some((body, meta)) = result {
+            self.node(None, NodeKind::ToolResult, body, meta, ms).call_node_id = Some(id);
+        }
+        id
+    }
+
+    fn plan(&mut self, id: i64, title: &Option<String>, summary: &Option<String>, items: &[PlanItem], ready: bool, ms: i64) {
+        let plan = PlanSnapshot { title: title.clone(), summary: summary.clone(), items: items.to_vec(),
+            branch_id: self.snap.addr.branch.clone(), updated_node_id: id, ready_to_implement: ready };
+        let call = self.tool(None, "update_plan", json!({}), None, ms);
+        self.node(Some(id), NodeKind::ToolResult, "", json!({"tool": "update_plan", "plan": plan}), ms)
+            .call_node_id = Some(call);
+        self.snap.plan = Some(plan);
+    }
+
+    fn add_turn(&mut self, turn: &StreamTurn, run_active: bool) {
+        let receipt = turn.receipt.clone().unwrap_or_default();
+        let start = if turn.start_ms != 0 { turn.start_ms }
+            else if receipt.duration_ms.is_some() { SEARCH_WALL_MS as i64 - 60_000 }
+            else { 0 };
+        let end = start + receipt.duration_ms.unwrap_or(0) as i64;
+        if turn.hide_prompt && let Some(StreamCard::PlanRow(row)) = turn.cards().next() {
+            self.node(None, NodeKind::User, "Prepare the plan.", Value::Null, 0);
+            self.plan(row.node_id, &row.title, &row.summary, &row.items, true, 0);
+        }
+        let prompt = self.node(Some(turn.node_id), NodeKind::User, &turn.prompt,
+            if turn.hide_prompt { json!({"plan_action": "implement"}) } else { Value::Null }, start);
+        prompt.blobs = turn.attachments.iter().map(|a| BlobRef {
+            slot: a.name.clone(), content_hash: a.content_hash.clone(), recipe_hash: a.content_hash.clone(),
+            mime: a.mime.clone(), byte_len: a.byte_len, image_size: a.size, audience: None,
+        }).collect();
+        for (index, block) in turn.blocks.iter().enumerate() {
+            let last = index + 1 == turn.blocks.len();
+            let ms = turn.ends_ms.get(index).copied().filter(|ms| *ms != 0)
+                .unwrap_or(if last { end } else { 0 });
+            match block {
+                TurnBlock::Prose(text) if !(last && turn.show_caret && turn.is_live && run_active) => {
+                    self.node(None, NodeKind::Assistant, text, Value::Null, ms);
+                }
+                TurnBlock::Prose(_) => {}
+                TurnBlock::Thought { node_id, duration_ms, detail, .. } => {
+                    self.node(Some(*node_id).filter(|id| *id != turn.node_id), NodeKind::Reasoning,
+                        detail, json!({"duration_ms": duration_ms}), ms);
+                }
+                TurnBlock::Tool(step) => {
+                    let args = step.changed.as_ref().map(|f| file_args(&f.path, f.added, f.removed))
+                        .unwrap_or_else(|| json!({"path": step.summary, "command": step.summary}));
+                    let settled = step.status != ToolStatus::Running;
+                    self.tool(Some(step.node_id), &step.tool, args, settled.then(|| (step.output.as_str(), json!({
+                        "tool": step.tool, "duration_ms": step.duration_ms, "is_error": step.status == ToolStatus::Failed,
+                        "approved_by_rule": step.approved_by_rule, "policy_blocked": step.policy_blocked.then_some("plan"),
+                    }))), ms);
+                }
+                TurnBlock::Summary { node_id, text } => { self.node(Some(*node_id), NodeKind::Compaction, text, Value::Null, ms); }
+                TurnBlock::Card(card) => self.card(card, turn.hide_prompt, ms),
+            }
+        }
+        let siblings = (0..turn.sibling_total).filter(|_| turn.is_fork).map(|index| {
+            let id = if index + 1 == turn.sibling_idx { turn.node_id } else { -((index + 1) as i64) };
+            SiblingTurnRef { turn_node_id: id, leaf_node_id: id, branch_id: None }
+        }).collect();
+        self.snap.turn_summaries.push(TurnSummary {
+            turn_node_id: turn.node_id, tip_node_id: self.snap.head.unwrap_or(turn.node_id),
+            prompt_tokens: 100, cache_read: u64::from(receipt.cached_percent.unwrap_or(0)),
+            prefill_tok_s: receipt.prefill_tok_s, decode_tok_s: receipt.decode_tok_s, siblings,
+            ..Default::default()
+        });
+    }
+
+    fn card(&mut self, card: &StreamCard, proxy: bool, ms: i64) {
+        match card {
+            StreamCard::Diff { file, .. } => {
+                let tool = if file.status_char == 'A' { "write" } else { "edit" };
+                self.tool(None, tool, file_args(&file.path, file.added, file.removed),
+                    Some(("", json!({"tool": tool}))), ms);
+            }
+            StreamCard::Command { cmd, elapsed, tail, .. } => {
+                let duration = elapsed.strip_suffix('s').and_then(|s| s.parse::<f64>().ok())
+                    .map(|s| (s * 1000.0).round() as u64);
+                self.tool(None, "bash", json!({"command":cmd}),
+                    Some((&tail.join("\n"), json!({"tool":"bash", "duration_ms":duration}))), ms);
+            }
+            StreamCard::ErrorRecovery { reason, code, .. } => {
+                self.snap.failure = Some(RunFailure { run: 1, message: format!("{code}: {reason}") });
+            }
+            StreamCard::Approval { who, reason, scope_tags, session_rule, .. } => {
+                let args = if who == "bash" { json!({"command": "cargo test -p vf-web"}) }
+                    else { json!({"entity_id":"lock.front_door", "service":"lock"}) };
+                let id = self.tool(None, who, args.clone(), None, ms);
+                self.snap.approvals.push(ApprovalView {
+                    approval: ApprovalId { call_node_id: id, fingerprint: "fixture".into() },
+                    tool: who.clone(), args, session_rule: session_rule.clone(), reason: reason.clone(),
+                    scope_tags: scope_tags.iter().filter(|tag| *tag != who).cloned().collect(),
+                    source: ApprovalSource { addr: self.snap.addr.clone(), run_id: 1, principal: "user".into() },
+                    class: None,
+                });
+            }
+            StreamCard::PlanCard(card) => self.plan(card.node_id, &card.title, &card.summary, &card.items, true, ms),
+            StreamCard::PlanRow(row) if !proxy => self.plan(row.node_id, &row.title, &row.summary, &row.items, row.dimmed, ms),
+            StreamCard::PlanRow(_) => {}
+            StreamCard::AskCard(card) => {
+                let question = AskUserQuestion { question: card.question.clone(), options: card.options.clone(),
+                    multiple: card.multiple, allow_custom: card.allow_custom, placeholder: None };
+                self.tool(Some(card.call_node_id), "ask_user", json!(question), None, ms);
+                self.snap.questions.push(AskUserRequest { call_node_id: card.call_node_id,
+                    fingerprint: card.fingerprint.clone(), run_id: 1, question });
+            }
+            StreamCard::AskRow(row) => {
+                let args = json!({"question": row.question, "options": row.options});
+                let answer = json!({"selected": row.selected, "custom_text": row.custom_text, "skipped": row.skipped});
+                self.tool(Some(row.call_node_id), "ask_user", args,
+                    Some((&answer.to_string(), json!({"tool": "ask_user"}))), ms);
+            }
+        }
+    }
+}
+
+fn file_args(path: &str, added: usize, removed: usize) -> Value {
+    json!({"path": path, "old": "old line\n".repeat(removed), "new": "new line\n".repeat(added),
+        "content": "new line\n".repeat(added)})
 }
 
 /// One finding of the fixture review.
@@ -231,7 +554,6 @@ fn load_review_demo(name: &str, mode: ThemeMode) -> Option<DemoOverride> {
         }
         "review-no-changes" => {
             d.changed_files.clear();
-            d.changes = TopbarChanges::default();
             d.toast = Some(("No changes to review".to_owned(), crate::state::ToastTone::Default));
         }
         _ => return None,
@@ -1270,7 +1592,9 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     if name.starts_with("plugin-view-") {
         let mut demo = load_demo("active", mode);
         demo.state_name = name.to_owned();
-        demo.pulse = None;
+        demo.pulse = if name == "plugin-view-studio-gallery-full" {
+            load_demo("image-generating", mode).pulse
+        } else { None };
         demo.right_stage = RightStageMode::PluginPanel { plugin_id: "studio".into(), view_id: "gallery".into(), param: None };
         return demo;
     }
@@ -1624,12 +1948,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 session_title: "Mentions and rules".to_owned(),
                 branch_name: "main".to_owned(),
                 branch_count: 1,
-                changes: TopbarChanges {
-                    files: 2,
-                    added: 38,
-                    removed: 11,
-                    ..Default::default()
-                },
                 models: base_models,
                 turns,
                 ..Default::default()
@@ -1694,12 +2012,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             session_title: "Glass alignment check".to_owned(),
             branch_name: "main".to_owned(),
             branch_count: 1,
-            changes: TopbarChanges {
-                files: 2,
-                added: 38,
-                removed: 11,
-                ..Default::default()
-            },
             turns: demo_turns(vec![
                 DemoTurn {
                     node_id: 1,
@@ -1728,43 +2040,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                                 status_char: 'M',
                                 added: 18,
                                 removed: 4,
-                                preview_lines: vec![
-                                    DiffPreviewLine {
-                                        line_no: Some(142),
-                                        sign: '-',
-                                        text: "ctx.textBaseline = \"top\";".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(142),
-                                        sign: '+',
-                                        text: "const cap = capHeight(ctx, cmd.font);".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(143),
-                                        sign: '+',
-                                        text: "ctx.textBaseline = \"alphabetic\";".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(144),
-                                        sign: '+',
-                                        text: "const y = cmd.y + (cmd.line_height + cap) / 2;".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(145),
-                                        sign: ' ',
-                                        text: "ctx.fillText(cmd.text, cmd.x, y);".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                ],
+                                preview_lines: Vec::new(),
                                 binary: false,
                                 truncated: false,
                                 has_revert: true,
                             },
-                            more_lines: 12,
+                            more_lines: 0,
                             expanded: false,
                         },
                         StreamCard::Diff {
@@ -1951,9 +2232,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 d.pulse = None;
             }
             match name {
-                "drawer-narrow-mid" => {
-                    d.drawer_progress = Some(0.55);
-                }
                 "drawer-narrow-line-focused" => {
                     d.focused_diff_line = Some(("src/net.rs".to_owned(), 1));
                 }
@@ -2052,9 +2330,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     },
                 ],
             });
-            d.changes.files = d.changed_files.len();
-            d.changes.added = d.changed_files.iter().map(|f| f.added).sum();
-            d.changes.removed = d.changed_files.iter().map(|f| f.removed).sum();
             d
         }
         "changes-8-collapsed" => {
@@ -2077,7 +2352,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     }],
                 })
                 .collect();
-            d.changes.files = 8;
             d
         }
         "changes-long-path" | "changes-binary" | "changes-bash-file" => {
@@ -2110,7 +2384,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     preview_lines: Vec::new(),
                 },
             ];
-            d.changes.files = d.changed_files.len();
             d
         }
         // "active" and "narrow" share the same active session content
@@ -2122,12 +2395,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             session_title: "fetch retry backoff".to_owned(),
             branch_name: "fix-timeout".to_owned(),
             branch_count: 2,
-            changes: TopbarChanges {
-                files: 2,
-                added: 39,
-                removed: 1,
-                ..Default::default()
-            },
             pulse: Some(PulseState::Decoding {
                 tok_s: Some(47.3),
                 sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
@@ -2222,43 +2489,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                                 status_char: 'M',
                                 added: 8,
                                 removed: 1,
-                                preview_lines: vec![
-                                    DiffPreviewLine {
-                                        line_no: Some(41),
-                                        sign: ' ',
-                                        text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(42),
-                                        sign: '-',
-                                        text: "    self.send(req).await".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(42),
-                                        sign: '+',
-                                        text: "    let mut delay = Duration::from_millis(200);".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(43),
-                                        sign: '+',
-                                        text: "    for _ in 0..MAX_RETRIES {".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                    DiffPreviewLine {
-                                        line_no: Some(44),
-                                        sign: '+',
-                                        text: "        match self.send(req.clone()).await {".to_owned(),
-                                        is_hunk_sep: false,
-                                    },
-                                ],
+                                preview_lines: Vec::new(),
                                 binary: false,
                                 truncated: false,
                                 has_revert: true,
                             },
-                            more_lines: 6,
+                            more_lines: 0,
                             expanded: false,
                         },
                         StreamCard::Diff {
@@ -2279,7 +2515,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                             call_node_id: 0,
                             job: None,
                             cmd: "cargo test -p net".to_owned(),
-                            passed_label: Some("12 passed".to_owned()),
+                            passed_label: None,
                             elapsed: "4.2s".to_owned(),
                             running: false,
                             tail: Vec::new(),
@@ -2370,12 +2606,6 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
         session_title: "Plan before editing".to_owned(),
         branch_name: "main".to_owned(),
         branch_count: 1,
-        changes: TopbarChanges {
-            added: 0,
-            removed: 0,
-            files: 0,
-            ..Default::default()
-        },
         pulse,
         turns,
         ..DemoOverride::default()
@@ -3248,10 +3478,6 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
     };
     let plugin = if home_scene { "home-assistant" } else { "image-studio" };
     app.right_stage = mode(plugin, view, param);
-    app.demo.right_stage = app.right_stage.clone();
-    if scene == "plugin-view-studio-gallery-full" {
-        app.demo.pulse = load_demo("image-generating", app.mode).pulse;
-    }
     app.state.connection = ConnectionStatus::Connected;
     if param.is_some() {
         app.plugin_views.parents.push(mode(plugin, if home_scene { "devices" } else { "recipes" }, None));
@@ -3273,5 +3499,434 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
             label: "Unlock".into(), plugin_title: "Home Assistant".into(), action: "s0/a0".into(),
             instance: format!("{plugin}/{view}/lock.front_door"),
         }, reason: "lock always asks".into(), confirm_focused: false });
+    }
+}
+
+pub(crate) fn render_deck_showcase_frame(
+    app: &mut crate::app::VfWebApp, width: f32, height: f32, dpr: f32,
+) -> crate::app::RenderedAppFrame {
+    use crate::tokens::{NARROW_BREAKPOINT, TOPBAR_H, TOPBAR_H_NARROW};
+    app.rail_open_override = Some(false);
+    let mut frame = crate::workbench::render_workbench_frame(app, width, height, dpr);
+    let (width, height) = (frame.scene.width, frame.scene.height);
+    let narrow = width < NARROW_BREAKPOINT;
+    let top = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    let stage = Rect::new(0.0, top, width, height - top);
+    let mut scene = SceneBuilder::new(width, height, dpr);
+    let pal = Palette2026::for_mode(app.mode);
+    crate::workbench::paint_stage_background(app, &mut scene, &pal, stage);
+    render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        stage, app.now_ms, narrow, Keycaps::new(app.key_router.control_is_mod()));
+    frame.scene.commands.extend(scene.finish().commands);
+    frame.scene.hit_regions.retain(|hit| hit.rect.y + hit.rect.h <= top);
+    frame.scene.dom_anchors.clear();
+    frame.content_unchanged = false;
+    frame.content_damage = None;
+    frame
+}
+
+fn render_deck_states_showcase(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn vf_gpui::text::TextMeasurer,
+    stage: Rect,
+    now_ms: u64,
+    narrow: bool,
+    keys: Keycaps,
+) {
+    let (_axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, narrow);
+    let states: [(&str, PulseState); 6] = [
+        (
+            "Prefill, no progress",
+            PulseState::Prefilling {
+                progress: None,
+                tok_s: None,
+                sparkline: Vec::new(),
+                cached_percent: Some(54),
+                elapsed_s: 1.2,
+            },
+        ),
+        (
+            "Loading weights, determinate",
+            PulseState::LoadingWeights {
+                percent: 74.0,
+                elapsed_s: 6.1,
+            },
+        ),
+        (
+            "Prefill, determinate",
+            PulseState::Prefilling {
+                progress: Some((64_000, 140_000)),
+                tok_s: Some(1_900.0),
+                sparkline: vec![1_620.0, 1_780.0, 1_850.0, 1_910.0, 1_880.0, 1_900.0],
+                cached_percent: Some(54),
+                elapsed_s: 3.2,
+            },
+        ),
+        (
+            "Decoding",
+            PulseState::Decoding {
+                tok_s: Some(47.3),
+                sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
+                cached_percent: Some(94),
+                prefill_tok_s: Some(1_900.0),
+                elapsed_s: 12.4,
+            },
+        ),
+        (
+            "Tool running",
+            PulseState::RunningTool {
+                command: "cargo test -p net".to_owned(),
+                elapsed_s: 3.1,
+            },
+        ),
+        (
+            "Approval out of view",
+            PulseState::ApprovalOutOfView {
+                command: "node scripts/glass_shots.mjs --update".to_owned(),
+                approval_id: "appr-1".to_owned(),
+            },
+        ),
+    ];
+
+    let mut y = stage.y + 9.0;
+    let meta_tm = TypeRole::Meta.metrics();
+    let deck_x = stage.x + (stage.w - axis_w) * 0.5;
+    for (lbl, pulse) in states {
+        let is_loading = matches!(pulse, PulseState::LoadingWeights { .. });
+        scene.text(
+            deck_x + 2.0,
+            y,
+            lbl,
+            pal.fg3,
+            meta_tm.size,
+            meta_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        y += 20.0;
+        let deck_h = pulse.height() + 82.0;
+        let deck_rect = Rect::new(deck_x, y, axis_w, deck_h);
+        let vm = DeckViewModel {
+            pulse,
+            keys,
+            input_text: String::new(),
+            placeholder: "Steer or queue".to_owned(),
+            running: true,
+            is_team: false,
+            team_launchpad: false,
+            reply_bound: false,
+            wider_project_guards: false,
+            recipient_label: None,
+            model_name: "Qwen3.8-27B".to_owned(),
+            model_effort: Some("High".to_owned()),
+            model_residency: Some(if is_loading {
+                ModelResidency::Loading { percent: Some(74.0) }
+            } else {
+                ModelResidency::Hot {
+                    context_label: "1M".to_owned(),
+                }
+            }),
+            show_model_controls: true,
+            permission_label: "Ask".to_owned(),
+            permission_mode: Some(crate::state::PermissionMode::Ask),
+            has_session_rules: false,
+            context_fraction: if is_loading { 0.0 } else { 0.31 },
+            handoff_fraction: 0.60,
+            context_popover_open: false,
+            context_popover: crate::deck_popovers::ContextPopover::default(),
+            menu: None,
+            model_menu: None,
+            send: crate::deck::SendState::Ready,
+            drop_target: false,
+            disabled: true,
+            is_launchpad: false,
+            workspace_git: false,
+            workspace_worktree: false,
+            border_pulse: 0.0,
+            queue_editing: false,
+            queue_only: false,
+            input_extra_h: 0.0,
+        };
+        let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
+        y += deck_h + 9.0;
+    }
+}
+
+#[cfg(test)]
+mod workbench_tests {
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    use crate::app::{UiEvent, VfWebApp};
+
+    #[test]
+    fn renders_all_seven_2026_golden_demo_states_cleanly() {
+        for (name, mode, vw, vh) in [
+            ("empty", ThemeMode::Light, 1440.0, 900.0),
+            ("active", ThemeMode::Light, 1440.0, 900.0),
+            ("active", ThemeMode::Dark, 1440.0, 900.0),
+            ("cmdk-error", ThemeMode::Light, 1440.0, 900.0),
+            ("team", ThemeMode::Light, 1440.0, 900.0),
+            ("narrow", ThemeMode::Light, 390.0, 844.0),
+            ("deck-states", ThemeMode::Light, 1440.0, 900.0),
+        ] {
+            let mut app = VfWebApp::new(mode, false);
+            app.load_demo_state(name);
+            let frame = app.render_frame(vw, vh, 2.0);
+            assert!(
+                !frame.scene.commands.is_empty(),
+                "demo state {name} produced empty scene"
+            );
+            let texts: Vec<&str> = frame
+                .scene
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match name {
+                "empty" => assert!(texts.contains(&"vesperforge")),
+                "active" => assert!(texts.contains(&"Decoding")),
+                "cmdk-error" => assert!(texts.contains(&"Remove image and retry")),
+                "team" => assert!(texts.contains(&"tester") && texts.contains(&"Coordinate the release")),
+                "narrow" => assert!(!texts.contains(&"New session")),
+                "deck-states" => assert!(texts.contains(&"Loading weights")),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_k_fuzzy_filters_and_cmd_b_toggles_rail() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state("active");
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        // Toggle rail off with topbar:sidebar
+        app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "b".to_owned(),
+            repeat: false,
+        });
+        assert_eq!(app.rail_open_override, Some(false));
+    }
+
+    #[test]
+    fn queue_and_deck_fixtures_keep_to_their_words() {
+        let queued = ["Also cap the retry delay at 5 s", "Then run the whole net test suite", "Rename MAX_RETRIES to RETRY_LIMIT",
+            "Add a doc comment on fetch about timeouts", "Log each retry at debug level", "Check the CLI still builds",
+            "Bench fetch with a cold server", "Write the changelog line", "Prefer jitter over a fixed delay"];
+        for (name, vw, vh) in [("tray-queue-3", 1440.0, 900.0), ("tray-queue-paused", 1440.0, 900.0), ("tray-queue-editing", 1440.0, 900.0),
+            ("tray-queue-6-fold", 390.0, 844.0), ("tray-queue-6-open", 1440.0, 900.0), ("tray-queue-and-attach", 1440.0, 900.0)] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state(name);
+            let _ = app.render_frame(vw, vh, 1.0);
+            let frame = app.render_frame(vw, vh, 1.0);
+            let Some(tray) = app.queue_tray.rect else { panic!("{name}: tray drawn") };
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(tray), &queued, &[]);
+        }
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state("deck-running-typing");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let Some(deck) = frame.scene.hit_regions.iter().rev().find(|h| h.action == "deck:bg").map(|h| h.rect) else { panic!("deck") };
+        let ctl = vf_gpui::layout::Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
+
+    }
+
+    /// Every scene of the engine, cache and image slice renders in both themes and at phone
+    /// width, keeps its standing copy within the budget and stops asking for frames once still.
+    #[test]
+    fn engine_cache_and_image_scenes_keep_the_copy_budget_and_settle() {
+        use crate::ui::assert_chrome_copy_whitelist;
+        use vf_gpui::layout::Rect;
+        // (scene, hit region whose rect bounds the checked copy, allowed labels, settles)
+        let scenes: [(&str, &str, &[&str], bool); 18] = [
+            ("tray-attach-1", "tray:attachments", &[], true),
+            ("tray-attach-5-scroll", "tray:attachments", &[], true),
+            ("tray-attach-uploading", "tray:attachments", &[], false),
+            ("tray-attach-failed", "tray:attachments", &[], true),
+            ("tray-attach-unsupported", "tray:attachments", &[], true),
+            ("stream-thumbs", "viewer:open", &[], true),
+            ("viewer-fit", "viewer:scrim", &[], true),
+            ("viewer-100", "viewer:scrim", &[], true),
+            ("model-menu-3-states", "composer:menu_bg", &[], true),
+            ("model-menu-no-state", "composer:menu_bg", &[], true),
+            ("model-menu-evict-busy", "composer:menu_bg", &[], false),
+            ("launchpad-resident", "composer:select_model", &["Warm"], true),
+            ("ctx-popover-full", "composer:usage_popover", &["Context", "Cached"], true),
+            ("ctx-popover-no-kv", "composer:usage_popover", &["Context"], true),
+            ("ctx-popover-zero", "composer:usage_popover", &["Context", "Cached"], true),
+            ("ctx-popover-off", "composer:usage_popover", &["Context", "Cached"], true),
+            ("ctx-popover-no-window", "composer:usage_popover", &["Context"], true),
+            ("ctx-popover-pending", "composer:usage_popover", &["Context", "Cached"], false),
+        ];
+        let long = "DeepSeek-V4.1-Terminus-Long-Context-Preview";
+        // A long model name is data in any of its shortened forms.
+        let shortened: Vec<String> = (1..long.len()).map(|n| format!("{}…", &long[..n])).collect();
+        let mut data = vec![
+            "Qwen3.8-27B", "Qwen3.8-VL-32B", "Qwen4-35B-A3B", "gpt-6.2", "claude-opus", long,
+            "Compare the light session against these captures and list what is still off.",
+        ];
+        data.extend(shortened.iter().map(String::as_str));
+        let texts_of = |frame: &vf_gpui::scene::SceneFrame| -> Vec<String> {
+            frame.commands.iter().chain(frame.overlay.iter()).filter_map(|c| match c {
+                DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => Some(text.trim().to_owned()),
+                _ => None,
+            }).collect()
+        };
+        for (name, anchor, allowed, settles) in scenes {
+            for (mode, vw, vh) in [(ThemeMode::Light, 1440.0, 900.0), (ThemeMode::Dark, 1440.0, 900.0), (ThemeMode::Light, 390.0, 844.0)] {
+                // What the page draws under a popover is the scene's content, not its chrome.
+                let mut under = Vec::new();
+                for base in ["active", "empty"] {
+                    let mut b = VfWebApp::new(mode, false);
+                    b.load_demo_state(base);
+                    under.extend(texts_of(&b.render_frame(vw, vh, 2.0).scene));
+                }
+                let mut data = data.clone();
+                data.extend(under.iter().map(String::as_str));
+                let mut app = VfWebApp::new(mode, false);
+                app.set_now_ms(1_000);
+                app.load_demo_state(name);
+                let _ = app.render_frame(vw, vh, 2.0);
+                app.set_now_ms(5_000);
+                let frame = app.render_frame(vw, vh, 2.0);
+                let region = frame
+                    .scene
+                    .hit_regions
+                    .iter()
+                    .filter(|r| r.action == anchor)
+                    .map(|r| r.rect)
+                    .reduce(|a, b| {
+                        let x = a.x.min(b.x);
+                        let y = a.y.min(b.y);
+                        Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+                    });
+                let Some(region) = region else {
+                    panic!("{name} at {vw}: no {anchor} region");
+                };
+                // A viewer's copy is its own overlay.
+                let mut checked = frame.scene.clone();
+                if anchor == "viewer:scrim" {
+                    checked.commands.clear();
+                }
+                assert_chrome_copy_whitelist(&checked, Some(region), &data, allowed);
+                // The copy this slice removed stays gone anywhere on the page.
+                let all = texts_of(&frame.scene);
+                for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
+                    "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write", "KV"] {
+                    assert!(!all.iter().any(|t| t == cut), "{name} at {vw} draws removed copy {cut:?}");
+                }
+                if settles {
+                    app.set_now_ms(9_000);
+                    let _ = app.render_frame(vw, vh, 2.0);
+                    assert_eq!(app.compute_next_timer_ms(), None, "{name} at {vw} keeps animating");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tray_attach_failed_at_390x844_draws_two_visible_thumbnails_and_retry_badge() {
+        use crate::tokens::RectExt;
+        use vf_gpui::scene::IconId;
+        let expected_hashes = [crate::demo::DEMO_IMAGES[0].0, crate::demo::DEMO_IMAGES[2].0];
+        for (mode, vw, vh) in [
+            (ThemeMode::Dark, 390.0, 844.0),
+            (ThemeMode::Light, 390.0, 844.0),
+            (ThemeMode::Dark, 1440.0, 900.0),
+        ] {
+            let mut app = VfWebApp::new(mode, false);
+            app.set_now_ms(1_000);
+            app.load_demo_state("tray-attach-failed");
+            let _ = app.render_frame(vw, vh, 2.0);
+            app.set_now_ms(5_000);
+            let frame = app.render_frame(vw, vh, 2.0);
+            assert!(
+                !app.deck_tray.is_animating(app.now_ms)
+                    && !app.tray_attachments.borrow().is_animating(app.now_ms),
+                "tray-attach-failed at {vw}x{vh} should settle tray and thumbnails in one entrance cycle"
+            );
+            let Some(tray_rect) = frame
+                .scene
+                .hit_regions
+                .iter()
+                .find(|r| r.action == "tray:attachments")
+                .map(|r| r.rect)
+            else {
+                panic!("missing tray:attachments hit region at {vw}x{vh}");
+            };
+            assert!(tray_rect.w > 100.0 && tray_rect.h >= 48.0, "bad tray rect {tray_rect:?}");
+
+            let mut alpha_stack = vec![1.0_f32];
+            let mut thumbs = Vec::new();
+            let mut retry_icons = Vec::new();
+            for cmd in &frame.scene.commands {
+                match cmd {
+                    DrawCommand::PushLayer { alpha, .. } => {
+                        let cur = *alpha_stack.last().unwrap_or(&1.0);
+                        alpha_stack.push(cur * alpha);
+                    }
+                    DrawCommand::PopLayer => {
+                        if alpha_stack.len() > 1 {
+                            alpha_stack.pop();
+                        }
+                    }
+                    DrawCommand::Image { hash, rect, .. } => {
+                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
+                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
+                            thumbs.push((hash.clone(), *rect, cur_alpha));
+                        }
+                    }
+                    DrawCommand::Icon { id: IconId::Retry, rect, .. } => {
+                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
+                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
+                            retry_icons.push((*rect, cur_alpha));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                thumbs.len(),
+                2,
+                "expected 2 attachment thumbnail images at {vw}x{vh}, got {thumbs:?}"
+            );
+            for (idx, (hash, rect, alpha)) in thumbs.iter().enumerate() {
+                assert_eq!(Some(hash.as_str()), expected_hashes.get(idx).copied(), "thumb {idx} hash mismatch");
+                assert_eq!(rect.w, crate::tray_attachments::THUMB);
+                assert_eq!(rect.h, crate::tray_attachments::THUMB);
+                assert!(
+                    rect.x >= 0.0 && rect.right() <= vw && rect.y >= 0.0 && rect.bottom() <= vh,
+                    "thumb {idx} outside viewport {vw}x{vh}: {rect:?}"
+                );
+                assert!(
+                    *alpha >= 0.99,
+                    "thumb {idx} at {vw}x{vh} rendered with alpha={alpha}"
+                );
+            }
+            let Some((_, failed_rect, _)) = thumbs.get(1) else {
+                panic!("missing second thumb at {vw}x{vh}");
+            };
+            assert!(
+                retry_icons.iter().any(|(r, alpha)| {
+                    *alpha >= 0.99
+                        && r.x >= failed_rect.x
+                        && r.right() <= failed_rect.right()
+                        && r.y >= failed_rect.y
+                        && r.bottom() <= failed_rect.bottom()
+                }),
+                "missing visible Retry icon inside failed thumb {failed_rect:?} at {vw}x{vh}: {retry_icons:?}"
+            );
+        }
     }
 }

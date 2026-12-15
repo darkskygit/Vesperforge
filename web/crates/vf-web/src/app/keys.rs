@@ -260,10 +260,6 @@ impl VfWebApp {
             match key.as_str() {
                 "Escape" => {
                     self.command_palette_open = false;
-                    #[cfg(feature = "visual-fixture")]
-                    {
-                        self.demo.palette_open = false;
-                    }
                     self.palette_query.clear();
                     return (true, intents);
                 }
@@ -288,10 +284,6 @@ impl VfWebApp {
                         let act = row.action().to_owned();
                         let pay = row.payload();
                         self.command_palette_open = false;
-                        #[cfg(feature = "visual-fixture")]
-                        {
-                            self.demo.palette_open = false;
-                        }
                         self.palette_query.clear();
                         self.handle_hit_action(&act, &pay, &mut intents);
                     }
@@ -851,8 +843,6 @@ impl VfWebApp {
             } else {
                 self.save_plugin_scroll();
                 self.right_stage = crate::inspector::RightStageMode::Closed;
-                #[cfg(feature = "visual-fixture")]
-                if self.demo.active { self.demo.right_stage = self.right_stage.clone(); }
             }
             self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
         } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {

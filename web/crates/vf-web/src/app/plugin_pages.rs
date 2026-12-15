@@ -58,7 +58,7 @@ struct ReceiptPage {
 #[derive(Default)]
 pub(crate) struct PluginViewStore {
     loading: BTreeMap<String, (String, PluginViewPatch)>,
-    refreshed: Option<String>,
+    pub(super) refreshed: Option<String>,
     ready: BTreeMap<String, (Value, PluginViewPatch)>,
     buffered: BTreeMap<String, PluginViewPatch>,
     pages: BTreeMap<String, ReceiptPage>,
@@ -122,7 +122,7 @@ impl VfWebApp {
         }
     }
 
-    fn active_plugin(&self) -> Option<&str> {
+    pub(super) fn active_plugin(&self) -> Option<&str> {
         match &self.right_stage {
             RightStageMode::PluginPanel { plugin_id, .. } => Some(plugin_id),
             _ => None,

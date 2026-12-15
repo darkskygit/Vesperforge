@@ -705,6 +705,9 @@ pub struct VfWebApp {
     /// outlives the toast that announced it and clears when the view moves elsewhere.
     pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
+    native_text_input: bool,
+    #[cfg(feature = "visual-fixture")]
+    fixture_wall_ms: Option<u64>,
     pub(crate) plugin_offline_since_ms: Option<u64>,
     pub(crate) draft_store: crate::draft_store::DraftStore,
     /// The prompt history item the composer shows, as `(session, branch, index)`.
@@ -1023,6 +1026,9 @@ impl VfWebApp {
             archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
+            native_text_input: true,
+            #[cfg(feature = "visual-fixture")]
+            fixture_wall_ms: None,
             plugin_offline_since_ms: None,
             draft_store: Default::default(),
             recall: None,
@@ -1148,6 +1154,8 @@ impl VfWebApp {
     #[cfg(feature = "visual-fixture")]
     pub fn load_demo_state(&mut self, name: &str) {
         self.snap_motion();
+        self.interaction = Default::default();
+        self.interaction.set_reduced_motion(self.reduced_motion);
         self.page_interaction = PageInteraction::default();
         self.plugin_offline_since_ms = None;
         self.plugin_views = Default::default();
@@ -1156,11 +1164,19 @@ impl VfWebApp {
         self.launchpad_team = None;
         if name.is_empty() || name == "none" {
             self.demo = crate::demo::DemoOverride::default();
+            self.native_text_input = true;
+            self.fixture_wall_ms = None;
             self.command_palette_open = false;
             self.palette_query.clear();
             return;
         }
         let demo = crate::demo::load_demo(name, self.mode);
+        self.now_ms = crate::demo::NOW_MS;
+        self.local_clock_ms = if demo.team_snapshot.is_some() { crate::demo::TEAM_WALL_MS }
+            else { crate::demo::SEARCH_WALL_MS };
+        self.fixture_wall_ms = Some(self.local_clock_ms);
+        self.state.clock_offset_ms = 0;
+        self.native_text_input = demo.team_snapshot.is_some();
         if let Some(snap) = demo.team_snapshot.clone() {
             self.demo = crate::demo::DemoOverride::default();
             self.load_team_snapshot(snap);
@@ -1226,10 +1242,25 @@ impl VfWebApp {
         }
         self.sessions.reduced_motion = self.reduced_motion;
         let rail_fixture = crate::demo::configure_rail_fixture(name, &mut self.sessions);
-        if let Some(session) = rail_fixture.as_ref().and_then(|fixture| fixture.session.clone()) {
-            self.state.session = Some(session);
+        let rail_session = rail_fixture.as_ref().and_then(|fixture| fixture.session.as_ref());
+        let uid = rail_session.map_or_else(|| crate::demo::session_uid(name), |session| &session.uid);
+        let mut snapshot = demo.path_snapshot(uid);
+        if let Some(session) = rail_session {
+            snapshot.archived = session.archived;
+            snapshot.workspace = Some(session.workspace_root.clone());
         }
+        self.state.load_path_snapshot(snapshot);
+        self.state.workspace_diff = Some(demo.workspace_diff());
+        demo.restore_run(&mut self.state, &mut self.telemetry);
+        self.launchpad_worktree = demo.workspace_worktree;
+        self.transcript_scroll = VirtualListState { follow_tail: false, ..Default::default() };
         self.demo = demo;
+        for id in &self.demo.hovered {
+            self.interaction.pin_control_motion(id, vf_gpui::input::ControlMotion { hover: 1.0, press: 0.0 });
+        }
+        if name == "deck-button-pressed" {
+            self.interaction.pin_control_motion("composer:attach", vf_gpui::input::ControlMotion { hover: 1.0, press: 1.0 });
+        }
         if matches!(name, "team-launchpad" | "team-launchpad-permissions" | "team-launchpad-full" | "team-launchpad-no-model") {
             let preset = if name == "team-launchpad-full" { team::TeamPresetOption::Full }
                 else { team::TeamPresetOption::WorkspaceWrite };
@@ -1251,25 +1282,14 @@ impl VfWebApp {
         }
         self.composer.usage_popover_open = self.demo.context_popover_open;
         self.composer.model_menu_open = self.demo.model_menu_open;
-        if let Some((models, wired, selected)) = self.demo.catalog.clone() {
-            self.state.models = models;
-            self.state.wired_limit_bytes = wired;
-            self.state.models_reachable = true;
-            self.state.models_checked = false;
-            self.state.model_selection = Some(crate::state::PathModelSelection {
-                model: selected,
-                effort: vf_harness_proto::models::Effort::Auto,
-            });
-        }
+        self.state.models_reachable = true;
+        self.state.models_checked = false;
+        self.composer.project_commands = crate::demo::launchpad_commands(&self.demo);
         if let Some(page) = self.demo.empty_catalog_page.clone() {
             self.state.apply_model_catalog(page);
             self.state.model_selection = None;
         }
         self.workspace_editor = self.demo.workspace_editor.clone();
-        if let Some((context, usage)) = self.demo.context.clone() {
-            self.state.context = Some(context);
-            self.state.usage_detail = usage;
-        }
         self.state.context_probe = self.demo.cache_probe.map(|status| {
             let sid = self.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
             let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
@@ -1299,7 +1319,10 @@ impl VfWebApp {
         } else if self.is_offline() {
             self.state.connection = crate::state::ConnectionStatus::Connected;
         }
-        if name.starts_with("plugin-view-") { crate::demo::plugin_view_demo(self, name); }
+        if name.starts_with("plugin-view-") {
+            crate::demo::plugin_view_demo(self, name);
+            self.plugin_views.refreshed = self.active_plugin().map(str::to_owned);
+        }
         let demo_plugins = self
             .state
             .boundary
@@ -1322,14 +1345,6 @@ impl VfWebApp {
         self.tree_nav = Default::default();
         if name == "tree-reply-heading" {
             let view = crate::demo::tree_reply_view();
-            self.state.session = Some(vf_harness_proto::tree::SessionMeta {
-                uid: view.session_uid.clone(),
-                workspace_root: "/workspace".to_owned(),
-                title: "Check the retry behavior".to_owned(),
-                active_branch: view.active_branch.clone(),
-                created_ms: 0,
-                archived: false,
-            });
             self.tree_nav.cache = Some(view);
             self.tree_nav.open = Some(crate::bridge::tree::TreePanel {
                 filter: 1,
@@ -1348,8 +1363,10 @@ impl VfWebApp {
         let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
         let sid = self.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
         self.composer.drafts.clear();
-        if let Some(draft) = self.demo.draft.clone() {
-            self.composer.drafts.insert((sid, branch), draft);
+        if self.demo.draft.is_some() || self.demo.draft_attachments.is_some() {
+            let mut draft = self.demo.draft.clone().unwrap_or_default();
+            if let Some(attachments) = self.demo.draft_attachments.clone() { draft.attachments = attachments; }
+            self.composer.drafts.insert((sid.clone(), branch), draft);
         }
         self.queue_tray = crate::tray_queue::QueueTrayState::default();
         self.queue_tray.expanded = self.demo.queue_expanded;
@@ -1370,6 +1387,9 @@ impl VfWebApp {
                 0,
                 None,
             );
+            if let Some(key) = dialog.wanted_diff() {
+                dialog.diffs.insert(key, crate::rollback::DiffLoad::Loading);
+            }
             if self.demo.state_name == "rollback-button-focused" {
                 dialog.handle_key("Tab", false, false, false, self.now_ms, self.last_viewport.0);
             }
@@ -1406,7 +1426,18 @@ impl VfWebApp {
         };
         self.inspector_w = self.demo.inspector_w.unwrap_or(crate::tokens::INSPECTOR_DEFAULT_W);
         self.file_action_menu = None;
-        self.pending_diff_revert = None;
+        self.pending_diff_revert = self.demo.pending_revert.clone().map(|(path, hunk_idx, started_ms)| {
+            use vf_harness_proto::workspace::RevertDiffRequest;
+            let hunk = hunk_idx.and_then(|index| {
+                self.state.workspace_diff.as_ref()?.files.iter().find(|file| file.path == path)?
+                    .hunks.get(index).cloned()
+            });
+            let request = hunk.map_or_else(
+                || RevertDiffRequest::File { path: path.clone(), confirm_irreversible: false },
+                |hunk| RevertDiffRequest::Hunk { path: path.clone(), hunk, confirm_irreversible: false },
+            );
+            PendingDiffRevert { session_uid: sid.clone(), path, hunk_idx, request, started_ms }
+        });
         self.last_diff_undo = None;
         if let Some((text, tone)) = self.demo.toast.clone() {
             self.state.toast = Some(ToastMessage { text, tone });
@@ -1486,9 +1517,13 @@ impl VfWebApp {
         } else {
             None
         };
-        self.fold.split_menu_for =
-            matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
-                .then(|| "appr-1".to_owned());
+        self.fold.split_menu_for = matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
+            .then(|| self.state.active_approval().and_then(|(_, exec)| exec.pending_approval.as_ref())
+                .map(|approval| format!("{}:{}", approval.call_node_id, approval.fingerprint)))
+            .flatten();
+        self.transcript_scroll.follow_tail = name == "approval-split-menu-bottom"
+            || self.demo.draft_attachments.is_some()
+            || self.demo.draft.as_ref().is_some_and(|draft| !draft.queued.is_empty());
         self.permission_menu_open = matches!(name, "perm-menu-rules" | "perm-menu-plan" | "team-launchpad-permissions");
         if matches!(
             name,
@@ -1512,6 +1547,16 @@ impl VfWebApp {
                 sandbox_available: true,
             });
         }
+        self.plan_seen_at = self.state.plan.as_ref().map(|plan| (plan.updated_node_id, 0));
+        self.ask_seen_at = self.state.active_question().map(|ask| (ask.call_node_id, 0));
+        for card in self.demo.turns.iter().flat_map(crate::stream::StreamTurn::cards) {
+            if let crate::stream::StreamCard::AskCard(card) = card {
+                let id = card.call_node_id;
+                self.fold.ask_cursor.insert(id, card.cursor);
+                self.fold.ask_selected.insert(id, card.selected.clone());
+                if card.focused { self.fold.pause_focus = Some(crate::stream::PauseFocus::Ask(id)); }
+            }
+        }
         self.ask_other_active = name == "ask-card-other";
         if name == "plan-row-open" {
             self.fold.plan_open.insert(25);
@@ -1533,14 +1578,6 @@ impl VfWebApp {
                 | "at-team-members"
                 | "slash-with-skills"
         ) {
-            self.state.session = Some(vf_harness_proto::tree::SessionMeta {
-                uid: "s-demo".to_owned(),
-                workspace_root: "~/Source/Vesperforge".to_owned(),
-                title: "Demo".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 0,
-                archived: false,
-            });
             self.state.permissions = Some(crate::state::PermissionsView {
                 mode: crate::state::PermissionMode::Ask,
                 sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
@@ -1762,6 +1799,10 @@ impl VfWebApp {
             .to_owned();
         let short_path = abbreviate_home(&raw_path, None);
         (name, short_path)
+    }
+
+    pub(crate) fn native_text_input(&self) -> bool {
+        self.native_text_input
     }
 
     pub(crate) fn current_title_string(&self) -> String {
@@ -3238,6 +3279,15 @@ impl VfWebApp {
         self.reconcile_loaded_draft();
         self.prepare_plugin_frame();
         if self.team.is_none() { self.sync_pause_cards_before_render(); }
+        #[cfg(feature = "visual-fixture")]
+        {
+            if self.demo.deck_states_showcase {
+                return crate::demo::render_deck_showcase_frame(self, viewport_w, viewport_h, dpr);
+            }
+            if self.demo.state_name == "active" && self.last_frame.is_none() && viewport_w < crate::tokens::NARROW_BREAKPOINT {
+                self.transcript_scroll.scroll_y = 146.5;
+            }
+        }
         let mut frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
         self.finish_plugin_frame();
         frame.intents.append(&mut self.frame_intents);
@@ -3246,16 +3296,6 @@ impl VfWebApp {
     }
 
     fn sync_pause_cards_before_render(&mut self) {
-        let in_demo = {
-            #[cfg(feature = "visual-fixture")]
-            {
-                self.demo.active
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                false
-            }
-        };
         if let Some(perms) = self.state.permissions.as_ref()
             && perms.mode == crate::state::PermissionMode::Plan
         {
@@ -3263,12 +3303,6 @@ impl VfWebApp {
             self.fold.plan_implement_tooltip = Some(format!("Switches to {}", crate::state::permission_label(target)));
         } else {
             self.fold.plan_implement_tooltip = None;
-        }
-
-        if in_demo {
-            self.fold.plan_armed = true;
-            self.fold.ask_armed = true;
-            return;
         }
 
         let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
@@ -5247,16 +5281,7 @@ impl VfWebApp {
             f.hit_regions.iter().rev().find(|r| r.id == id).map(|r| r.rect)
         });
         let (items, index) = if action == "viewer:open_draft" {
-            let draft = {
-                #[cfg(feature = "visual-fixture")]
-                if let Some(items) = &self.demo.draft_attachments {
-                    items.clone()
-                } else {
-                    self.active_draft_attachments()
-                }
-                #[cfg(not(feature = "visual-fixture"))]
-                self.active_draft_attachments()
-            };
+            let draft = self.active_draft_attachments();
             let all = crate::tray_attachments::viewer_items(&draft);
             let index = all.iter().position(|(id, _)| id == payload);
             (all.into_iter().map(|(_, item)| item).collect::<Vec<_>>(), index)
@@ -5267,16 +5292,7 @@ impl VfWebApp {
             else {
                 return;
             };
-            let turns = {
-                #[cfg(feature = "visual-fixture")]
-                if self.demo.active {
-                    self.demo.turns.clone()
-                } else {
-                    crate::bridge::build_stream_turns(&self.state, self.now_ms)
-                }
-                #[cfg(not(feature = "visual-fixture"))]
-                crate::bridge::build_stream_turns(&self.state, self.now_ms)
-            };
+            let turns = self.stream_turns();
             let Some(turn) = turns.iter().find(|t| t.node_id == node) else {
                 return;
             };
@@ -5578,6 +5594,10 @@ impl VfWebApp {
 
     /// Local wall clock (UTC plus the browser offset) used for failure times.
     pub fn set_local_clock_ms(&mut self, local_ms: u64) {
+        #[cfg(feature = "visual-fixture")]
+        let local_ms = self.fixture_wall_ms.map_or(local_ms, |base| {
+            base.saturating_add(if self.team.is_some() { self.now_ms } else { 0 })
+        });
         self.local_clock_ms = local_ms;
     }
 
@@ -5594,11 +5614,7 @@ impl VfWebApp {
 
     /// The turns the stream shows, as the copy and export actions read them.
     fn stream_turns(&self) -> Vec<crate::stream::StreamTurn> {
-        #[cfg(feature = "visual-fixture")]
-        if self.demo.active {
-            return self.demo.turns.clone();
-        }
-        crate::bridge::build_stream_turns(&self.state, self.now_ms)
+        crate::bridge::build_stream_turns(&self.state, self.job_wall_ms())
     }
 
     /// Whether a run of the active branch is running or parked.

@@ -136,28 +136,9 @@ pub(crate) fn render_topbar(
             8.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0
         };
         let d_rect = Rect::new(rx - dw, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
-        scene.fill_rect(d_rect, pal.amber_bg, R_CHIP);
-        scene.stroke_rect(d_rect, pal.amber_line, 1.0, R_CHIP, false);
-        let icon_x = if narrow { d_rect.x + 6.0 } else { d_rect.x + 9.0 };
-        scene.icon(
-            danger_icon,
-            Rect::new(icon_x, cy - 8.0, ICON_BOX_16, ICON_BOX_16),
-            pal.amber,
-            ICON_STROKE,
-        );
+        chip::chip(scene, pal, d_rect, if narrow { "" } else { danger_label },
+            Some(danger_icon), chip::ChipTone::Warning);
         if !narrow {
-            scene.text(
-                d_rect.x + 9.0 + ICON_BOX_16 + CHIP_GAP,
-                cy - ui_tm.line_height * 0.5,
-                danger_label,
-                pal.amber,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                None,
-            );
             hit(scene, d_rect, "topbar:danger_badge", "");
         } else {
             hit_with_tooltip(scene, d_rect, "topbar:danger_badge", "", danger_label, None);

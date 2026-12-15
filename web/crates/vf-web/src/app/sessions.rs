@@ -670,7 +670,6 @@ impl super::VfWebApp {
         self.locate = None;
         let Some(fixture) = crate::demo::btw_search_fixture(name) else { return };
         self.load_demo_state(fixture.base);
-        self.demo.state_name = name.to_owned();
         let sid = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         let bid = self.state.active_branch_id().unwrap_or("main").to_owned();
         if let Some(card) = fixture.btw {
@@ -696,8 +695,6 @@ impl super::VfWebApp {
         }
         if let Some((query, response)) = fixture.search {
             self.command_palette_open = true;
-            self.demo.palette_open = true;
-            self.demo.palette_query = query.clone();
             self.palette_query = query.clone();
             self.message_search.show(&query, Some(response), crate::demo::SEARCH_WALL_MS);
             if fixture.select_message {

@@ -102,10 +102,6 @@ impl VfWebApp {
                 self.panels.drawer_left_open = !self.panels.drawer_left_open;
                 if self.panels.drawer_left_open && self.right_stage.is_drawer() {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
-                    #[cfg(feature = "visual-fixture")]
-                    if self.demo.active {
-                        self.demo.right_stage = crate::inspector::RightStageMode::Closed;
-                    }
                 }
             } else {
                 let current = self.rail_open_override.unwrap_or_else(|| {
@@ -137,10 +133,6 @@ impl VfWebApp {
                 }
                 self.expanded_diffs.insert(payload.to_owned());
                 self.collapsed_diffs.remove(payload);
-                #[cfg(feature = "visual-fixture")]
-                if self.demo.active {
-                    self.demo.right_stage = crate::inspector::RightStageMode::Changes;
-                }
                 // Scroll drawer to the selected file card
                 let (_, files) = crate::bridge::build_changes(&self.state);
                 let default_open = files.len() <= 3;
@@ -171,19 +163,11 @@ impl VfWebApp {
             if opening && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
             }
-            #[cfg(feature = "visual-fixture")]
-            if self.demo.active {
-                self.demo.right_stage = next;
-            }
             // Switching tabs inside an open drawer does not slide it again.
             return true;
         }
         if action == "palette:close" {
             self.command_palette_open = false;
-            #[cfg(feature = "visual-fixture")]
-            {
-                self.demo.palette_open = false;
-            }
             self.palette_query.clear();
             return true;
         }
@@ -202,10 +186,6 @@ impl VfWebApp {
             self.save_plugin_scroll();
             self.right_stage = crate::inspector::RightStageMode::Closed;
             self.file_action_menu = None;
-            #[cfg(feature = "visual-fixture")]
-            if self.demo.active {
-                self.demo.right_stage = crate::inspector::RightStageMode::Closed;
-            }
             return true;
         }
         if action == "inspector:maximize" {
@@ -228,10 +208,6 @@ impl VfWebApp {
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
             }
-            #[cfg(feature = "visual-fixture")]
-            if self.demo.active {
-                self.demo.right_stage = next;
-            }
             return true;
         }
         if action == "team:peek" {
@@ -245,11 +221,6 @@ impl VfWebApp {
             self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
-            }
-            #[cfg(feature = "visual-fixture")]
-            if self.demo.active {
-                self.demo.right_stage = next;
-                return true;
             }
             if !payload.is_empty() {
                 intents.push(ClientIntent::LoadMemberPeek {
@@ -2153,8 +2124,6 @@ impl VfWebApp {
         self.plugin_views.refresh();
         self.restore_plugin_scroll();
         self.panels.drawer_left_open = false;
-        #[cfg(feature = "visual-fixture")]
-        if self.demo.active { self.demo.right_stage = self.right_stage.clone(); }
     }
 
     pub(super) fn commit_page_edit(&mut self, enter: bool, intents: &mut Vec<ClientIntent>) {

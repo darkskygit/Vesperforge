@@ -50,7 +50,7 @@ pub fn render_run_rail(
     state: &ClientState,
     rect: Rect,
     in_empty_state: bool,
-    selected_uid_override: Option<&str>,
+    active_uid: Option<&str>,
     now_ms: u64,
     as_drawer: bool,
     keys: Keycaps,
@@ -122,7 +122,7 @@ pub fn render_run_rail(
     scene.push_clip(list_rect);
 
     let active_uid =
-        selected_uid_override.or_else(|| state.session.as_ref().map(|s| s.uid.as_str()));
+        active_uid.or_else(|| state.session.as_ref().map(|s| s.uid.as_str()));
     let wall_ms = sessions.wall_now(now_ms);
     let mut active_rows = Vec::new();
     let mut workspace_groups = BTreeMap::<&str, Vec<_>>::new();

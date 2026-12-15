@@ -158,11 +158,12 @@ pub(crate) fn render(
         let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - scroll, width - 16.0, row_h);
         let cy = r.y + row_h / 2.0;
         let selected = selection == Some(i);
-        if selected { scene.fill_rect(r, pal.sel, crate::tokens::R_CHIP); }
         let hittable = !narrow || (r.y >= body.y && r.bottom() <= body.bottom());
-        if hittable {
-            hit_styled(scene, r, "nav:row", row.id.to_string(), HitHoverStyle::Neutral { radius: 6.0 });
-        }
+        let payload = row.id.to_string();
+        let hit_id = format!("nav:row:{payload}");
+        let hover = if hittable { scene.motion(&hit_id).hover } else { 0.0 };
+        crate::ui::menu::menu_row(scene, pal, r, &hit_id, selected, hover);
+        if hittable { hit(scene, r, "nav:row", payload); }
         let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
         let nx = spine(if flat { 0 } else { row.depth });
         let color = if row.current { pal.accent } else if row.active { pal.fg1 } else { pal.fg3 };
@@ -227,7 +228,7 @@ pub(crate) fn render(
                 if max_w < 20.0 { continue; }
                 let (value, w) = chip_text(&measurer, value, max_w);
                 right -= w;
-                crate::ui::chip::chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, None, false, accent);
+                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, accent);
                 right -= 5.0;
             }
         }

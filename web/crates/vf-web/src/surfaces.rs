@@ -155,13 +155,7 @@ impl SurfaceId {
             Self::TreeNavigator => app.tree_nav.is_visible(),
             Self::Viewer => app.viewer.is_open(),
             Self::WorkspaceEditor => app.workspace_editor.is_some(),
-            Self::CommandPalette => {
-                #[cfg(feature = "visual-fixture")]
-                if app.demo.active && app.demo.palette_open {
-                    return true;
-                }
-                app.command_palette_open
-            }
+            Self::CommandPalette => app.command_palette_open,
             Self::Shortcuts => app.shortcuts_open,
             Self::Processes => app.processes.open,
             Self::SplitMenu => app.fold.split_menu_for.is_some(),
@@ -198,13 +192,7 @@ impl SurfaceId {
             Self::TreeNavigator => app.close_tree(),
             Self::Viewer => app.viewer.close(app.now_ms),
             Self::WorkspaceEditor => app.workspace_editor = None,
-            Self::CommandPalette => {
-                app.command_palette_open = false;
-                #[cfg(feature = "visual-fixture")]
-                {
-                    app.demo.palette_open = false;
-                }
-            }
+            Self::CommandPalette => app.command_palette_open = false,
             Self::Shortcuts => app.shortcuts_open = false,
             Self::Processes => app.processes.open = false,
             Self::SplitMenu => app.fold.split_menu_for = None,
