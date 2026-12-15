@@ -160,6 +160,13 @@ keeps the original score and key order. Layers that produce candidate block
 masks still use the full score array. Set `VESPERFORGE_DSV41_STOCK_INDEXER=1`
 to measure the full selector in an A/B run.
 
+On NAX GPUs the DeepSeek Indexer scores the FP4 key cache in one kernel. It
+unpacks each 32-key tile in threadgroup memory, follows the MLX matmul
+accumulation order and reduces the heads in place, so it writes no BF16 key copy
+and no dots buffer. Scores and keys match the stock dequantize, matmul and
+reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_NAX=0` to run that stock
+graph in an A/B run.
+
 Set `VESPERFORGE_DSV41_PROFILE=1` before creating sessions to print
 `[dsv41-profile]` JSON to stderr at the end of prefill and generation.
 Sessions that share a dispatch report together. Prefill counts evaluated

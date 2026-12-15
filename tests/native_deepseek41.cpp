@@ -3818,6 +3818,13 @@ void test_compact_candidate_cone() {
 }
 
 void test_shared_indexer_scores() {
+    constexpr const char* control = "VESPERFORGE_DSV41_INDEXER_NAX";
+    const char* initial = std::getenv(control);
+    const std::optional<std::string> original = initial ? std::optional<std::string>{initial} : std::nullopt;
+    const auto restore_control = [&] {
+        if (original) setenv(control, original->c_str(), 1);
+        else unsetenv(control);
+    };
     constexpr int heads = 32;
     constexpr int dim = 128;
     constexpr int gs = 32;
@@ -3854,7 +3861,10 @@ void test_shared_indexer_scores() {
                 q = mx::ones({rows, heads, dim}, mx::bfloat16);
                 iw = mx::broadcast_to(mx::astype(mx::arange(heads) == 0, mx::bfloat16), {rows, heads});
             }
-            auto [scores, keys] = indexer_shared_scores_gpu(q, iw, pre_k, start, ratio);
+            auto [scores, keys] = mx::metal::is_nax_available()
+                ? indexer_shared_nax_scores_gpu(q, iw, packed, start, ratio, gs)
+                : indexer_shared_simd_scores_gpu(q, iw, pre_k, start, ratio);
+            setenv(control, "0", 1);
             for (int r = 0; r < rows; ++r) {
                 const int vis = (start + r + 1) / ratio;
                 auto qr = mx::slice(q, {r, 0, 0}, {r + 1, heads, dim});
@@ -3883,6 +3893,7 @@ void test_shared_indexer_scores() {
                     }
                 }
             }
+            restore_control();
         }
     }
     std::puts("[shared indexer] scores, keys and top-512 exact for 1 to 6 rows");
