@@ -13,12 +13,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use vf_harness_proto::ext::{NetworkSpec, PluginCapabilities, PluginToolClass, RpcError, RpcId, RpcRequest, RpcResponse, ServiceSpec};
 use vf_harness_proto::jobs::BackendTaskSpec;
+
+use crate::jsonrpc_stdio::{FrameReadError, InboundFrame, OversizePolicy, encode_jsonl, read_jsonl_frame};
 
 use super::proc::{MAX_FRAME, Process, ProcessGroup};
 use super::{BoxFuture, Tool, ToolCtx, ToolExtras, ToolOutput, ToolSpec, state::StatePatch};
@@ -423,29 +425,26 @@ impl Service {
     async fn read(
         &self, stdout: &mut BufReader<tokio::process::ChildStdout>, peer: &Peer, network: Option<&dyn NetworkSession>,
     ) -> Result<(), String> {
-        let mut bytes = Vec::new();
+        let mut buffer = Vec::new();
         let mut calls = futures_util::stream::FuturesUnordered::new();
         loop {
-            let mut bounded = (&mut *stdout).take((MAX_FRAME + 1 - bytes.len()) as u64);
-            tokio::select! {
+            let frame = tokio::select! {
+                biased;
                 Some(result) = calls.next(), if !calls.is_empty() => {
                     let reply: RpcResponse = result;
                     peer.reply(reply).await?;
                     continue;
                 }
-                result = bounded.read_until(b'\n', &mut bytes) => {
-                    result.map_err(|error| error.to_string())?;
-                }
-            }
-            if bytes.is_empty() {
+                result = read_jsonl_frame(stdout, &mut buffer, MAX_FRAME, OversizePolicy::Disconnect) => result,
+            };
+            let bytes = match frame {
+                Ok(InboundFrame::Line(bytes)) if bytes.ends_with(b"\n") => bytes,
                 // The process can close stdout before its actual exit status is available.
-                return std::future::pending().await;
-            }
-            if bytes.len() > MAX_FRAME || !bytes.ends_with(b"\n") {
-                return Err("service frame exceeds its limit or is incomplete".into());
-            }
+                Err(FrameReadError::Eof) => return std::future::pending().await,
+                Err(FrameReadError::Io(err)) => return Err(err.to_string()),
+                _ => return Err("service frame exceeds its limit or is incomplete".into()),
+            };
             let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            bytes.clear();
             if value["jsonrpc"] != "2.0" {
                 return Err("service frame has an invalid JSON RPC version".into());
             }
@@ -639,9 +638,8 @@ impl Peer {
 }
 
 fn frame(value: &impl Serialize) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
-    if bytes.len() >= MAX_FRAME { return Err("service frame exceeds its limit".into()); }
-    bytes.push(b'\n');
+    let bytes = encode_jsonl(value).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_FRAME { return Err("service frame exceeds its limit".into()); }
     Ok(bytes)
 }
 

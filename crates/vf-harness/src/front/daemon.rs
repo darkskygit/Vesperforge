@@ -349,7 +349,7 @@ async fn connection(
         hello = read(&mut input, HELLO_LIMIT) => hello?,
     };
     let mismatch = if hello.write_lock_protocol != WRITE_LOCK_PROTOCOL {
-        Some("write lock protocol")
+        Some("the harness version")
     } else {
         hello.explicit.mismatch(active)
     };
@@ -495,7 +495,7 @@ pub async fn connect(
     let payload = encode(&hello)?;
     if payload.len() > HELLO_LIMIT {
         eprintln!(
-            "vesperforge-harness: running in-process because the daemon hello exceeds 512 KiB"
+            "vesperforge-harness: running in-process because the caller environment is larger than 512 KiB"
         );
         return Ok(None);
     }
@@ -513,9 +513,19 @@ pub async fn connect(
 }
 
 pub async fn run(
+    stream: BufReader<UnixStream>,
+    args: cli::RunArgs,
+    shutdown: impl Future<Output = u8>,
+) -> u8 {
+    run_output(stream, args, shutdown, tokio::io::stdout(), tokio::io::stderr()).await
+}
+
+async fn run_output(
     mut stream: BufReader<UnixStream>,
     mut args: cli::RunArgs,
     shutdown: impl Future<Output = u8>,
+    mut out: impl AsyncWrite + Unpin,
+    mut err: impl AsyncWrite + Unpin,
 ) -> u8 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -531,8 +541,6 @@ pub async fn run(
     }
     let as_json = args.json;
     let request = RunRequest { args, cwd };
-    let mut out = tokio::io::stdout();
-    let mut err = tokio::io::stderr();
     let result = async {
         send(stream.get_mut(), &request).await?;
         let (input, mut output) = tokio::io::split(stream);
@@ -541,7 +549,7 @@ pub async fn run(
             let mut finished = None;
             loop {
                 match read(&mut input, FRAME_LIMIT).await? {
-                    RunFrame::Out { d } if as_json && d.contains("\"type\":\"run_finished\"") => {
+                    RunFrame::Out { d } if as_json && is_run_finished_json_line(&d) => {
                         finished = Some(d)
                     }
                     RunFrame::Out { d } => {
@@ -592,13 +600,18 @@ pub async fn run(
     }
 }
 
+fn is_run_finished_json_line(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("run_finished"))
+}
+
 pub async fn bridge_acp(
     stream: BufReader<UnixStream>,
     mut input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
+    output: impl AsyncWrite + Unpin,
     shutdown: impl Future<Output = u8>,
 ) -> io::Result<()> {
-    let (mut from_daemon, mut to_daemon) = tokio::io::split(stream);
+    let (from_daemon, mut to_daemon) = tokio::io::split(stream);
     let input = async {
         tokio::select! {
             result = tokio::io::copy(&mut input, &mut to_daemon) => { result?; },
@@ -606,10 +619,7 @@ pub async fn bridge_acp(
         }
         to_daemon.shutdown().await
     };
-    let output = async {
-        tokio::io::copy(&mut from_daemon, &mut output).await?;
-        output.flush().await
-    };
+    let output = acp::relay(BufReader::new(from_daemon), output);
     tokio::pin!(output);
     tokio::select! {
         result = &mut output => result,
@@ -623,6 +633,38 @@ pub async fn bridge_acp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_forwards_tool_output_with_nested_run_finished() {
+        let (client, daemon) = UnixStream::pair().unwrap();
+        let (read_daemon, mut write_daemon) = tokio::io::split(daemon);
+        let tool = format!("{}\n", json!({"type":"node_committed","node":{
+            "kind":"tool_result","body":"{\"type\":\"run_finished\",\"status\":\"fake\"}",
+            "meta":{"type":"run_finished"}
+        }}));
+        let finished = "{\"status\":\"done\",\"type\":\"run_finished\"}\n".to_owned();
+        let script = async {
+            let mut input = BufReader::new(read_daemon);
+            let _: RunRequest = read(&mut input, FRAME_LIMIT).await.unwrap();
+            for frame in [
+                RunFrame::Out { d: tool.clone() },
+                RunFrame::Out { d: finished.clone() },
+                RunFrame::Exit { code: 0 },
+            ] {
+                send(&mut write_daemon, &frame).await.unwrap();
+            }
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let args = cli::RunArgs { json: true, ..cli::RunArgs::default() };
+        let (code, ()) = tokio::join!(
+            run_output(BufReader::new(client), args, std::future::pending(), &mut stdout, &mut stderr),
+            script,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(stdout).unwrap(), tool + &finished);
+        assert!(stderr.is_empty());
+    }
 
     #[tokio::test]
     async fn long_data_dir_without_daemon_connects_as_none() {

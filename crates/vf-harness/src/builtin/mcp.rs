@@ -25,10 +25,11 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const SESSION_HEADER: &str = "mcp-session-id";
 const MAX_TOOL_PAGES: usize = 128;
+use crate::jsonrpc_stdio::MAX_STDIO_RPC_FRAME_BYTES as MAX_FRAME_BYTES;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_ERROR_CHARS: usize = 256;
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Header {

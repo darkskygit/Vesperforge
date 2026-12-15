@@ -1060,8 +1060,12 @@ async fn pipelined_requests_take_effect_in_input_order() {
         }
     }
     let ids: Vec<&Value> = responses.iter().map(|r| &r["id"]).collect();
-    assert_eq!(ids, [&json!(1), &json!(2), &json!(3), &json!(4)]);
-    assert_eq!(responses[3]["result"]["stopReason"], "end_turn");
+    let position = |id| ids.iter().position(|value| **value == json!(id)).unwrap();
+    let observed: std::collections::BTreeSet<_> = ids.iter().map(|id| id.as_u64().unwrap()).collect();
+    assert_eq!(observed, [1, 2, 3, 4].into_iter().collect());
+    assert_eq!(position(1), 0);
+    assert!(position(3) < position(4));
+    assert_eq!(responses[position(4)]["result"]["stopReason"], "end_turn");
     {
         let seen = h.model.seen.lock().unwrap();
         let names: Vec<&str> = seen

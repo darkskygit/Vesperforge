@@ -4,13 +4,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vf_harness_proto::events::{ApprovalDecision, ContentPart, RunPhase, ServerEvent};
+use vf_harness_proto::events::{ApprovalDecision, ContentPart, ServerEvent};
 use vf_harness_proto::ext::RpcError;
+use vf_harness_proto::fold::{RunFold, RunUpdate};
 use vf_harness_proto::tree::{ExecStatus, Node, NodeKind, SessionAddr};
 
 use super::transport::{INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, SERVER_ERROR, rpc_error};
 use crate::kernel::KernelError;
-use crate::kernel::model::{Effort, ModelCatalog, ModelSelection, Usage};
+use crate::kernel::model::{Effort, ModelCatalog, ModelSelection};
 
 pub(super) fn config_options(
     catalog: Option<&ModelCatalog>,
@@ -366,15 +367,8 @@ fn exec_status(status: ExecStatus) -> Option<&'static str> {
     }
 }
 
-/// Text left to send once a node commits: the part of `body` its deltas did not carry.
-fn rest_of(streamed: &mut String, body: &str) -> Option<String> {
-    let rest = body.strip_prefix(streamed.as_str()).map(str::to_owned);
-    streamed.clear();
-    rest.filter(|r| !r.is_empty())
-}
-
-fn retry_chunks(session: &str, kind: &str, text: &str, split: &mut bool) -> Vec<Value> {
-    if !text.is_empty() && std::mem::take(split) {
+fn chunks(session: &str, kind: &str, text: &str, retry: bool) -> Vec<Value> {
+    if retry {
         return vec![chunk(session, kind, "\n\n"), chunk(session, kind, text)];
     }
     vec![chunk(session, kind, text)]
@@ -384,17 +378,10 @@ fn retry_chunks(session: &str, kind: &str, text: &str, split: &mut bool) -> Vec<
 #[derive(Default)]
 pub struct Turn {
     session: String,
-    epoch: u64, // The opening Running event supplies the epoch.
-    text: String,
-    reasoning: String,
-    split_text: bool,
-    split_reasoning: bool,
+    pub(super) fold: RunFold,
     outputs: HashMap<i64, String>,
     /// Calls the client saw start but not end.
     open: BTreeSet<i64>,
-    used: Option<u64>,
-    usage: Option<[u64; 4]>,
-    error: Option<(String, String)>,
 }
 
 impl Turn {
@@ -406,37 +393,19 @@ impl Turn {
     ///
     /// Deltas stream as chunks. A committed message sends only what its deltas missed, so a
     /// dropped delta or a model that does not stream still reaches the client once.
-    pub fn updates(&mut self, ev: &ServerEvent) -> Vec<Value> {
+    pub fn updates(&mut self, run: i64, seq: Option<u64>, ev: &ServerEvent) -> Vec<Value> {
         let s = self.session.as_str();
+        match self.fold.observe(run, seq, ev) {
+            RunUpdate::Text(text, retry) => return chunks(s, "agent_message_chunk", text, retry),
+            RunUpdate::Reasoning(text, retry) => return chunks(s, "agent_thought_chunk", text, retry),
+            RunUpdate::Usage { used, size: Some(size) } => {
+                return vec![update(s, json!({ "sessionUpdate": "usage_update", "used": used, "size": size }))];
+            }
+            _ => {}
+        }
         match ev {
-            ServerEvent::RunState { phase: RunPhase::Running, epoch, .. } if *epoch > self.epoch => {
-                self.epoch = *epoch;
-                self.split_text |= !self.text.is_empty();
-                self.split_reasoning |= !self.reasoning.is_empty();
-                self.text.clear();
-                self.reasoning.clear();
-                Vec::new()
-            }
-            ServerEvent::TokenDelta { epoch, delta, .. } if *epoch >= self.epoch => {
-                self.text.push_str(delta);
-                retry_chunks(s, "agent_message_chunk", delta, &mut self.split_text)
-            }
-            ServerEvent::ReasoningDelta { epoch, delta, .. } if *epoch >= self.epoch => {
-                self.reasoning.push_str(delta);
-                retry_chunks(s, "agent_thought_chunk", delta, &mut self.split_reasoning)
-            }
             ServerEvent::NodeCommitted { node, .. } => match node.kind {
-                NodeKind::Assistant => rest_of(&mut self.text, &node.body)
-                    .map(|rest| retry_chunks(s, "agent_message_chunk", &rest, &mut self.split_text))
-                    .unwrap_or_default(),
-                NodeKind::Reasoning => rest_of(&mut self.reasoning, &node.body)
-                    .map(|rest| retry_chunks(s, "agent_thought_chunk", &rest, &mut self.split_reasoning))
-                    .unwrap_or_default(),
-                NodeKind::ToolCall => {
-                    self.text.clear();
-                    self.reasoning.clear();
-                    self.start_call(node.id, meta_text(node, "tool"), &call_args(node))
-                }
+                NodeKind::ToolCall => self.start_call(node.id, meta_text(node, "tool"), &call_args(node)),
                 NodeKind::ToolResult | NodeKind::SkippedToolResult => {
                     if let Some(call) = node.call_node_id {
                         self.outputs.insert(call, node.body.clone());
@@ -469,36 +438,6 @@ impl Turn {
                 }
                 None => Vec::new(),
             },
-            ServerEvent::UsageUpdated {
-                used,
-                size,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                ..
-            } => {
-                self.add_usage(Usage {
-                    input: *input_tokens,
-                    output: *output_tokens,
-                    cache_read: *cache_read_tokens,
-                    cache_write: *cache_write_tokens,
-                    reasoning: None,
-                    ..Usage::default()
-                });
-                self.used = Some(*used);
-                match size {
-                    Some(size) => vec![update(
-                        &self.session,
-                        json!({ "sessionUpdate": "usage_update", "used": used, "size": size }),
-                    )],
-                    None => Vec::new(),
-                }
-            }
-            ServerEvent::Error { code, message, .. } => {
-                self.error = Some((code.clone(), message.clone()));
-                Vec::new()
-            }
             _ => Vec::new(),
         }
     }
@@ -510,22 +449,6 @@ impl Turn {
         let mut call = tool_call(call_node_id, tool, args);
         call["sessionUpdate"] = json!("tool_call");
         vec![update(&self.session, call)]
-    }
-
-    /// Add generation counts without changing the branch's context usage.
-    pub(super) fn add_usage(&mut self, usage: Usage) {
-        let counts = [
-            usage.input,
-            usage.output,
-            usage.cache_read,
-            usage.cache_write,
-        ];
-        if counts.iter().any(Option::is_some) {
-            let total = self.usage.get_or_insert([0; 4]);
-            for (sum, count) in total.iter_mut().zip(counts) {
-                *sum = sum.saturating_add(count.unwrap_or(0));
-            }
-        }
     }
 
     /// `failed` updates for calls a stopped run left open, so no client shows them running.
@@ -540,10 +463,10 @@ impl Turn {
     /// The `session/prompt` result for a turn that ended with `stop`.
     pub fn result(&self, stop: &str) -> Value {
         let mut out = json!({ "stopReason": stop });
-        if let Some(used) = self.used {
+        if let Some(used) = self.fold.context_used() {
             out["_meta"] = json!({ "vesperforge.dev/usage": { "used": used } });
         }
-        if let Some([input, output, cache_read, cache_write]) = self.usage {
+        if let Some([input, output, cache_read, cache_write]) = self.fold.usage() {
             out["usage"] = json!({
                 "inputTokens": input,
                 "outputTokens": output,
@@ -557,10 +480,7 @@ impl Turn {
 
     /// The error of a failed turn. A model failure keeps its stable kind, such as `rate_limit`.
     pub fn failure(&self) -> RpcError {
-        let (code, message) = self
-            .error
-            .clone()
-            .unwrap_or_else(|| ("failed".to_owned(), "the turn failed".to_owned()));
+        let (code, message) = self.fold.failure();
         let kind = if code == "model" {
             message
                 .strip_prefix("model ")
@@ -568,12 +488,12 @@ impl Turn {
                 .map_or("model", |(kind, _)| kind)
                 .to_owned()
         } else {
-            code
+            code.to_owned()
         };
         rpc_error(
             SERVER_ERROR,
             message,
-            Some(json!({ "kind": kind, "usage": self.used })),
+            Some(json!({ "kind": kind, "usage": self.fold.context_used() })),
         )
     }
 }
@@ -588,51 +508,36 @@ fn truncate(text: &str, limit: usize) -> &str {
 /// `session/update` params that replay the committed path for `session/load`. Tools are not run
 /// again and each tool output is cut to `REPLAY_OUTPUT_CHARS`. A call without a result on the
 /// path, left by a cancel or a crash, is shown as failed and interrupted.
-pub fn history(session: &str, nodes: &[Node]) -> Vec<Value> {
+pub fn history<'a>(session: &'a str, nodes: &'a [Node]) -> impl Iterator<Item = Value> + 'a {
     let answered: HashSet<i64> = nodes
         .iter()
         .filter(|n| matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult))
         .filter_map(|n| n.call_node_id)
         .collect();
-    let mut out = Vec::new();
-    for node in nodes {
-        match node.kind {
-            NodeKind::User => out.push(chunk(session, "user_message_chunk", &node.body)),
-            NodeKind::Assistant => out.push(chunk(session, "agent_message_chunk", &node.body)),
-            NodeKind::Reasoning => out.push(chunk(session, "agent_thought_chunk", &node.body)),
+    nodes.iter().flat_map(move |node| {
+        let (first, second) = match node.kind {
+            NodeKind::User => (Some(chunk(session, "user_message_chunk", &node.body)), None),
+            NodeKind::Assistant => (Some(chunk(session, "agent_message_chunk", &node.body)), None),
+            NodeKind::Reasoning => (Some(chunk(session, "agent_thought_chunk", &node.body)), None),
             NodeKind::ToolCall => {
                 let mut call = tool_call(node.id, meta_text(node, "tool"), &call_args(node));
                 call["sessionUpdate"] = json!("tool_call");
-                out.push(update(session, call));
-                if !answered.contains(&node.id) {
-                    out.push(tool_call_update(
-                        session,
-                        node.id,
-                        "failed",
-                        Some("interrupted"),
-                    ));
-                }
+                let failed = (!answered.contains(&node.id)).then(|| {
+                    tool_call_update(session, node.id, "failed", Some("interrupted"))
+                });
+                (Some(update(session, call)), failed)
             }
             NodeKind::ToolResult | NodeKind::SkippedToolResult => {
-                let Some(call) = node.call_node_id else {
-                    continue;
-                };
-                let status = if is_error(node) {
-                    "failed"
-                } else {
-                    "completed"
-                };
-                out.push(tool_call_update(
-                    session,
-                    call,
-                    status,
-                    Some(truncate(&node.body, REPLAY_OUTPUT_CHARS)),
-                ));
+                let status = if is_error(node) { "failed" } else { "completed" };
+                let result = node.call_node_id.map(|call| {
+                    tool_call_update(session, call, status, Some(truncate(&node.body, REPLAY_OUTPUT_CHARS)))
+                });
+                (result, None)
             }
-            _ => {}
-        }
-    }
-    out
+            _ => (None, None),
+        };
+        [first, second].into_iter().flatten()
+    })
 }
 
 /// Decision of a `session/request_permission` result. Anything but `allow_once` denies.
@@ -658,6 +563,7 @@ pub fn permission_options() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vf_harness_proto::events::RunPhase;
 
     #[test]
     fn session_ids_roundtrip_and_reject_foreign_shapes() {
@@ -679,13 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_text_sends_only_what_deltas_missed() {
-        let mut streamed = "hel".to_owned();
-        assert_eq!(rest_of(&mut streamed, "hello"), Some("lo".to_owned()));
-        assert!(streamed.is_empty());
-        assert_eq!(rest_of(&mut streamed, "hello"), Some("hello".to_owned()));
-        let mut full = "hello".to_owned();
-        assert_eq!(rest_of(&mut full, "hello"), None);
+    fn replay_output_truncates_at_character_boundaries() {
         assert_eq!(truncate("añb", 2), "añ");
         assert_eq!(truncate("ab", 5), "ab");
     }
@@ -725,22 +625,22 @@ mod tests {
         for (old_text, old_thought) in [(true, true), (true, false), (false, true), (false, false)]
         {
             let mut turn = Turn::new("s".to_owned());
-            assert!(turn.updates(&running(1)).is_empty());
+            assert!(turn.updates(0, None, &running(1)).is_empty());
             if old_text {
                 assert_eq!(
-                    turn.updates(&token(1, "Half a reply")),
+                    turn.updates(0, None, &token(1, "Half a reply")),
                     [chunk("s", message, "Half a reply")]
                 );
             }
             if old_thought {
                 assert_eq!(
-                    turn.updates(&thought(1, "Half a thought")),
+                    turn.updates(0, None, &thought(1, "Half a thought")),
                     [chunk("s", reasoning, "Half a thought")]
                 );
             }
-            assert!(turn.updates(&running(2)).is_empty());
-            assert!(turn.updates(&token(1, "late reply")).is_empty());
-            assert!(turn.updates(&thought(1, "late thought")).is_empty());
+            assert!(turn.updates(0, None, &running(2)).is_empty());
+            assert!(turn.updates(0, None, &token(1, "late reply")).is_empty());
+            assert!(turn.updates(0, None, &thought(1, "late thought")).is_empty());
             for (split, update, node, text) in [
                 (old_thought, reasoning, NodeKind::Reasoning, "New thought"),
                 (old_text, message, NodeKind::Assistant, "New reply"),
@@ -750,14 +650,14 @@ mod tests {
                     expected.push(chunk("s", update, "\n\n"));
                 }
                 expected.push(chunk("s", update, text));
-                assert_eq!(turn.updates(&commit(node, text)), expected);
+                assert_eq!(turn.updates(0, None, &commit(node, text)), expected);
             }
             assert_eq!(
-                turn.updates(&token(2, "More")),
+                turn.updates(0, None, &token(2, "More")),
                 [chunk("s", message, "More")]
             );
             assert!(
-                turn.updates(&commit(NodeKind::Assistant, "More"))
+                turn.updates(0, None, &commit(NodeKind::Assistant, "More"))
                     .is_empty()
             );
         }
@@ -766,7 +666,7 @@ mod tests {
     #[test]
     fn model_failure_keeps_its_kind() {
         let mut turn = Turn::new("s".to_owned());
-        turn.updates(&ServerEvent::Error {
+        turn.updates(0, None, &ServerEvent::Error {
             code: "model".to_owned(),
             message: "model rate_limit: slow down".to_owned(),
             pointer: None,

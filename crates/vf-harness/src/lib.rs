@@ -10,3 +10,5 @@ pub mod front;
 pub mod js_worker;
 pub mod kernel;
 pub mod sandbox;
+
+mod jsonrpc_stdio;

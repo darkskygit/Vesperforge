@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use uuid::Uuid;
 use vf_harness_proto::ext::{
@@ -47,7 +47,8 @@ use super::{
     Verdict,
 };
 
-pub(crate) const MAX_FRAME: usize = 256 * 1024;
+pub(crate) use crate::jsonrpc_stdio::MAX_PLUGIN_RPC_FRAME_BYTES as MAX_FRAME;
+use crate::jsonrpc_stdio::{FrameReadError, InboundFrame, OversizePolicy, encode_jsonl, read_jsonl_frame};
 
 pub(crate) enum Launcher<'a> {
     Command(&'a [String]),
@@ -372,14 +373,13 @@ impl Process {
         policy: &SandboxPolicy,
     ) -> Result<Value, RpcFailure> {
         let id = RpcId::Num(1.into());
-        let mut request = serde_json::to_vec(&RpcRequest::new(id.clone(), method, params))
+        let request = encode_jsonl(&RpcRequest::new(id.clone(), method, params))
             .map_err(|err| err.to_string())?;
-        if request.len() >= MAX_FRAME {
+        if request.len() > MAX_FRAME {
             return Err(RpcFailure::Unavailable(
                 "plugin request exceeds its frame limit".into(),
             ));
         }
-        request.push(b'\n');
         let kind = self.backend.kind();
         let processes = &self.gate.processes;
         let tracked = processes.track()?;
@@ -391,16 +391,20 @@ impl Process {
             .stdin
             .take()
             .ok_or_else(|| "plugin stdin is unavailable".to_owned())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "plugin stdout is unavailable".to_owned())?
-            .take((MAX_FRAME + 1) as u64);
+        let mut stdout = BufReader::new(child.stdout.take()
+            .ok_or_else(|| "plugin stdout is unavailable".to_owned())?);
 
         let exchange = tokio::time::timeout(self.timeout, async {
             let read = async {
-                let mut frame = Vec::new();
-                stdout.read_to_end(&mut frame).await?;
+                let mut frame = match read_jsonl_frame(&mut stdout, &mut Vec::new(), MAX_FRAME, OversizePolicy::Disconnect).await {
+                    Ok(InboundFrame::Line(frame)) => frame,
+                    Err(FrameReadError::Eof) => Vec::new(),
+                    Err(FrameReadError::Io(err)) => return Err(err),
+                    _ => return Err(io::Error::other("plugin response exceeds its frame limit")),
+                };
+                // A one-shot plugin must produce exactly one reply and then exit.
+                let remaining = MAX_FRAME + 1 - frame.len();
+                stdout.take(remaining as u64).read_to_end(&mut frame).await?;
                 Ok::<_, io::Error>(frame)
             };
             let write = async {

@@ -12,24 +12,49 @@ mod tools;
 mod transport;
 
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, KernelCommand, RunPhase, ServerEvent,
+    ApprovalDecision, ApprovalId, KernelCommand, ServerEvent,
 };
 use vf_harness_proto::ext::{RpcError, RpcResponse};
-use vf_harness_proto::tree::{NodeKind, OpId};
+use vf_harness_proto::tree::OpId;
 
+use crate::jsonrpc_stdio::{
+    FrameReadError, InboundFrame, MAX_STDIO_RPC_FRAME_BYTES, OversizePolicy, read_jsonl_frame,
+};
 use crate::kernel::model::{Effort, ModelChoice, ModelSelection};
 use crate::kernel::{Cursor, EventStream, HostInjection, HostOverlay, KernelError, SessionKernel};
 use protocol::{ClientCaps, SystemPrompt, Turn, invalid, kernel_error, params};
-use transport::{Frame, Inbound, METHOD_NOT_FOUND, PARSE_ERROR, Peer, SERVER_ERROR, rpc_error};
+use transport::{Inbound, METHOD_NOT_FOUND, PARSE_ERROR, Peer, SERVER_ERROR, rpc_error};
+
+#[derive(Debug)]
+struct OutboxStalled;
+
+impl std::fmt::Display for OutboxStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client stopped reading, closing the connection")
+    }
+}
+
+impl std::error::Error for OutboxStalled {}
+
+pub(super) fn outbox_stalled() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, OutboxStalled)
+}
+
+pub fn is_outbox_stalled(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|cause| cause.is::<OutboxStalled>())
+}
+
+pub(super) use transport::relay;
 
 /// Serves one client until its input ends.
 ///
@@ -83,7 +108,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (peer, frames) = transport::channel();
-    let (output_open, mut output_closed) = watch::channel(());
+    let (output_open, output_closed) = watch::channel(());
+    let mut writer_closed = output_closed.clone();
     let output = tokio::spawn(async move {
         let result = transport::write_frames(frames, writer).await;
         drop(output_open);
@@ -100,7 +126,7 @@ where
                 Ok(())
             },
             _ = token.cancelled() => Ok(()),
-            _ = output_closed.changed() => Ok(()),
+            _ = writer_closed.changed() => Ok(()),
             result = read_frames(reader, incoming) => result,
         };
         drop(input_open);
@@ -114,7 +140,7 @@ where
         input_closed,
         caller_env,
     });
-    let (read, ()) = tokio::join!(read, conn.serve_frames(frames, owned));
+    let (read, ()) = tokio::join!(read, conn.serve_frames(frames, output_closed, owned));
     if let Err(err) = &read {
         eprintln!("vesperforge-harness acp: input failed: {err}");
     }
@@ -132,15 +158,27 @@ where
 /// Watches for disconnect during session setup while requests still take effect in input order.
 async fn read_frames<R: AsyncBufRead + Unpin>(
     mut reader: R,
-    incoming: mpsc::Sender<Frame>,
-) -> std::io::Result<()> {
-    let mut buf = Vec::new();
-    while let Some(frame) = transport::read_frame(&mut reader, &mut buf).await? {
+    incoming: mpsc::Sender<InboundFrame>,
+) -> io::Result<()> {
+    let mut buffer = Vec::new();
+    loop {
+        let frame = match read_jsonl_frame(
+            &mut reader,
+            &mut buffer,
+            MAX_STDIO_RPC_FRAME_BYTES + 1,
+            OversizePolicy::SkipAndReport,
+        ).await {
+            Ok(InboundFrame::Line(line)) if line.len() > MAX_STDIO_RPC_FRAME_BYTES && !line.ends_with(b"\n") => InboundFrame::Oversize,
+            Ok(InboundFrame::Line(line)) if line.trim_ascii().is_empty() => continue,
+            Ok(frame) => frame,
+            Err(FrameReadError::Eof) => return Ok(()),
+            Err(FrameReadError::Io(err)) => return Err(err),
+            Err(FrameReadError::Oversize) => unreachable!("skipping frame reader"),
+        };
         if incoming.send(frame).await.is_err() {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -241,64 +279,118 @@ fn new_op() -> OpId {
     OpId(format!("acp:{}", uuid::Uuid::new_v4().simple()))
 }
 
+async fn send_reply(peer: &Peer, id: Option<vf_harness_proto::ext::RpcId>, reply: Result<Value, RpcError>) {
+    if let Some(id) = id {
+        let response = match reply {
+            Ok(result) => RpcResponse::ok(Some(id), result),
+            Err(err) => RpcResponse::err(Some(id), err),
+        };
+        peer.respond(response).await;
+    }
+}
+
 impl Conn {
-    async fn serve_frames(self: &Arc<Self>, mut frames: mpsc::Receiver<Frame>, owned: bool) {
-        // Apply requests in order so a pipelined prompt sees its session and a cancel sees its run.
+    async fn serve_frames(
+        self: &Arc<Self>,
+        mut frames: mpsc::Receiver<InboundFrame>,
+        mut output_closed: watch::Receiver<()>,
+        owned: bool,
+    ) {
         let mut handlers = JoinSet::new();
+        // Install queue entries in wire order, before spawning the corresponding handlers.
+        let mut tails = HashMap::<String, oneshot::Receiver<()>>::new();
         while let Some(frame) = frames.recv().await {
-            while handlers.try_join_next().is_some() {}
-            let line = match frame {
-                Frame::Line(line) => line,
-                Frame::Oversize => {
-                    let limit = transport::MAX_FRAME_BYTES;
-                    let err = rpc_error(PARSE_ERROR, format!("frame exceeds {limit} bytes"), None);
-                    self.peer.respond(RpcResponse::err(None, err));
+            if handlers.try_join_next().is_some() {
+                while handlers.try_join_next().is_some() {}
+                tails.retain(|_, tail| matches!(tail.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            }
+            let (id, method, raw) = match frame {
+                InboundFrame::Line(line) => match transport::parse(&line) {
+                    Inbound::Request { id, method, params } => (Some(id), method, params),
+                    Inbound::Notification { method, params } if method == "session/cancel" => (None, method, params),
+                    Inbound::Notification { .. } => continue,
+                    Inbound::Response(response) => {
+                        self.peer.settle(response);
+                        continue;
+                    }
+                    Inbound::Invalid(response) => {
+                        let peer = self.peer.clone();
+                        handlers.spawn(async move { peer.respond(response).await });
+                        continue;
+                    }
+                },
+                InboundFrame::Oversize => {
+                    let err = rpc_error(PARSE_ERROR, "frame is larger than 16 MiB", None);
+                    let peer = self.peer.clone();
+                    handlers.spawn(async move { peer.respond(RpcResponse::err(None, err)).await });
                     continue;
                 }
             };
-            match transport::parse(&line) {
-                Inbound::Request { id, method, params } if method == "session/prompt" => {
-                    match self.start_prompt(params) {
-                        Ok(started) => {
-                            let conn = self.clone();
-                            handlers.spawn(async move {
-                                let response = match conn.finish_prompt(started).await {
-                                    Ok(result) => RpcResponse::ok(Some(id), result),
-                                    Err(err) => RpcResponse::err(Some(id), err),
-                                };
-                                conn.peer.respond(response);
-                            });
-                        }
-                        Err(err) => self.peer.respond(RpcResponse::err(Some(id), err)),
-                    }
+            if method == "initialize" {
+                let reply = match params(raw).and_then(|p| self.initialize(p)) {
+                    Ok(result) => RpcResponse::ok(id, result),
+                    Err(err) => RpcResponse::err(id, err),
+                };
+                if let Some(waiting) = self.peer.initialize_reply(reply) {
+                    handlers.spawn(waiting);
                 }
-                Inbound::Request { id, method, params } => {
-                    let response = match self.request(&method, params).await {
-                        Ok(result) => RpcResponse::ok(Some(id), result),
-                        Err(err) => RpcResponse::err(Some(id), err),
-                    };
-                    self.peer.respond(response);
-                }
-                Inbound::Notification { method, params } => self.notification(&method, params),
-                Inbound::Response(response) => self.peer.settle(response),
-                Inbound::Invalid(response) => self.peer.respond(response),
+                continue;
             }
+            let session = raw.get("sessionId").and_then(Value::as_str);
+            let serialized = matches!(method.as_str(),
+                "session/load" | "session/resume" | "session/prompt" | "session/cancel"
+                    | "session/set_mode" | "session/set_config_option");
+            let (after, complete) = if let Some(session) = session.filter(|_| serialized) {
+                let (complete, tail) = oneshot::channel();
+                (tails.insert(session.to_owned(), tail), Some(complete))
+            } else {
+                (None, None)
+            };
+            let conn = self.clone();
+            handlers.spawn(async move {
+                if let Some(after) = after {
+                    let _ = after.await;
+                }
+                let result = match method.as_str() {
+                    "session/prompt" => {
+                        let started = conn.start_prompt(raw);
+                        drop(complete);
+                        match started {
+                            Ok(Some(started)) => conn.finish_prompt(started).await,
+                            Ok(None) => Ok(json!({"stopReason": "cancelled"})),
+                            Err(err) => Err(err),
+                        }
+                    }
+                    "session/cancel" => {
+                        conn.cancel(raw);
+                        Ok(json!({}))
+                    }
+                    _ => conn.request(&method, raw).await,
+                };
+                send_reply(&conn.peer, id, result).await;
+            });
         }
         self.peer.fail_pending();
+        self.cancel_all();
         if owned {
             self.kernel.shutdown().await;
         }
-        self.cancel_all();
-        while let Some(joined) = handlers.join_next().await {
-            if let Err(err) = joined {
-                eprintln!("vesperforge-harness acp: request task failed: {err}");
+        loop {
+            tokio::select! {
+                biased;
+                _ = output_closed.changed() => { handlers.shutdown().await; break; },
+                joined = handlers.join_next() => match joined {
+                    Some(Err(err)) => eprintln!("vesperforge-harness acp: request task failed: {err}"),
+                    Some(Ok(())) => (),
+                    None => break,
+                },
             }
         }
+        self.cancel_all();
     }
 
     async fn request(&self, method: &str, raw: Value) -> Result<Value, RpcError> {
         match method {
-            "initialize" => self.initialize(params(raw)?),
             "session/new" => self.new_session(params(raw)?).await,
             "session/load" => self.attach(params(raw)?, true).await,
             "session/resume" => self.attach(params(raw)?, false).await,
@@ -320,19 +412,11 @@ impl Conn {
         }
     }
 
-    fn notification(&self, method: &str, raw: Value) {
-        // Notifications get no response, so a malformed or unknown one is dropped.
-        if method != "session/cancel" {
-            return;
+    fn cancel(&self, raw: Value) {
+        let Ok(p) = serde_json::from_value::<SessionParams>(raw) else { return };
+        if let Ok(slot) = self.slot(&p.session_id) {
+            self.cancel_run(&slot);
         }
-        let Ok(p) = serde_json::from_value::<SessionParams>(raw) else {
-            return;
-        };
-        let slot = lock(&self.sessions).get(&p.session_id).cloned();
-        let Some(slot) = slot else {
-            return;
-        };
-        self.cancel_run(&slot);
     }
 
     fn initialize(&self, p: InitParams) -> Result<Value, RpcError> {
@@ -440,7 +524,7 @@ impl Conn {
             .await
             .map_err(|e| kernel_error(&e))?;
         for update in protocol::history(&p.session_id, &attached.history) {
-            self.peer.notify("session/update", update);
+            self.peer.notify("session/update", update).await;
         }
         self.insert(
             p.session_id,
@@ -517,7 +601,7 @@ impl Conn {
     }
 
     /// Claims the session and starts the run of one prompt.
-    fn start_prompt(&self, raw: Value) -> Result<Started, RpcError> {
+    fn start_prompt(&self, raw: Value) -> Result<Option<Started>, RpcError> {
         let p: PromptParams = params(raw)?;
         let slot = self.slot(&p.session_id)?;
         let blobs = self.kernel.blobs();
@@ -535,6 +619,11 @@ impl Conn {
             .kernel
             .subscribe(slot.overlay.addr(), Cursor::Live)
             .map_err(|e| kernel_error(&e))?;
+        // Coordinate with disconnect cleanup so it cannot miss a newly started run.
+        let sessions = lock(&self.sessions);
+        if !sessions.get(&p.session_id).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+            return Ok(None);
+        }
         let ack = self
             .kernel
             .prompt_host(&slot.overlay, new_op(), content)
@@ -543,11 +632,11 @@ impl Conn {
             .run
             .ok_or_else(|| rpc_error(SERVER_ERROR, "the prompt started no run", None))?;
         slot.run.send_replace(Some(run));
-        Ok(Started {
+        Ok(Some(Started {
             owner: Owner(slot),
             events,
             run,
-        })
+        }))
     }
 
     /// Streams the turn's updates until its run ends. Then the response is `end_turn` when it is
@@ -561,7 +650,6 @@ impl Conn {
         } = started;
         let slot = &owner.0;
         let mut turn = Turn::new(slot.id.clone());
-        let mut spawned_subtask = false;
         // Dropping the set when the turn ends forgets permission requests still open.
         let mut asks = JoinSet::new();
         loop {
@@ -570,7 +658,11 @@ impl Conn {
                 Some(_) = asks.join_next(), if !asks.is_empty() => continue,
             };
             let Some(mut env) = env else {
-                return Err(rpc_error(SERVER_ERROR, "the event stream closed", None));
+                return Err(if turn.fold.exit(None).error.is_some_and(|(code, _)| code != "closed") {
+                    turn.failure()
+                } else {
+                    rpc_error(SERVER_ERROR, "the event stream closed", None)
+                });
             };
             if env.run != Some(run) {
                 continue;
@@ -584,18 +676,10 @@ impl Conn {
                 node.body = full_body;
                 node.body_truncated = false;
             }
-            for update in turn.updates(&env.ev) {
-                self.peer.notify("session/update", update);
+            for update in turn.updates(run, env.seq, &env.ev) {
+                self.peer.notify("session/update", update).await;
             }
             match env.ev {
-                ServerEvent::NodeCommitted { node, .. }
-                    if node.kind == NodeKind::Config
-                        && node.meta.as_ref().is_some_and(|meta| {
-                            meta.get("subtask_branch").is_some_and(Value::is_string)
-                        }) =>
-                {
-                    spawned_subtask = true;
-                }
                 ServerEvent::ApprovalRequested {
                     approval,
                     tool,
@@ -611,37 +695,21 @@ impl Conn {
                         args,
                     ));
                 }
-                ServerEvent::RunState {
-                    phase: phase @ (RunPhase::Done | RunPhase::Aborted | RunPhase::Interrupted),
-                    ..
-                } => {
-                    let stop = if phase == RunPhase::Done {
-                        "end_turn"
-                    } else {
-                        for update in turn.close_open() {
-                            self.peer.notify("session/update", update);
-                        }
-                        "cancelled"
-                    };
-                    if spawned_subtask {
-                        let usage = self
-                            .kernel
-                            .subtask_usage(slot.overlay.addr(), run)
-                            .map_err(|e| kernel_error(&e))?;
-                        turn.add_usage(usage);
-                    }
-                    return Ok(turn.result(stop));
-                }
-                ServerEvent::RunState {
-                    phase: RunPhase::Failed,
-                    ..
-                } => {
-                    for update in turn.close_open() {
-                        self.peer.notify("session/update", update);
-                    }
-                    return Err(turn.failure());
-                }
                 _ => {}
+            }
+            if turn.fold.phase().is_some() {
+                if turn.fold.spawned_subtask() {
+                    let usage = self.kernel.subtask_usage(slot.overlay.addr(), run)
+                        .map_err(|err| kernel_error(&err))?;
+                    turn.fold.add_subtask_usage([usage.input, usage.output, usage.cache_read, usage.cache_write]);
+                }
+                let stop = turn.fold.stop_reason().expect("the run ended").map_err(|_| turn.failure());
+                if !matches!(stop, Ok("end_turn")) {
+                    for update in turn.close_open() {
+                        self.peer.notify("session/update", update).await;
+                    }
+                }
+                return stop.map(|stop| turn.result(stop));
             }
         }
     }

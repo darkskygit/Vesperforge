@@ -14,7 +14,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
-use vf_harness_proto::events::{ContentPart, RunPhase, ServerEvent};
+use vf_harness_proto::events::{ContentPart, ServerEvent};
+use vf_harness_proto::fold::{RunFold, RunUpdate};
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
 
 use crate::builtin::guard::PermissionMode;
@@ -142,8 +143,6 @@ impl<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin> RunOutput for (O, E) {
 struct Output<T> {
     target: T,
     json: bool,
-    /// The streamed text of the answer segment that has not committed yet.
-    streamed: String,
     /// A segment committed, so the next text starts on its own line.
     split: bool,
     line_start: bool,
@@ -206,8 +205,8 @@ pub(super) async fn run_to(
     caller_env: Option<Arc<BTreeMap<String, String>>>,
 ) -> u8 {
     let kernel = kernel.headless();
-    let (streamed, split, line_start) = (String::new(), false, true);
-    let mut io = Output { target, json: args.json, streamed, split, line_start };
+    let (split, line_start) = (false, true);
+    let mut io = Output { target, json: args.json, split, line_start };
     let forwarded = caller_env.is_some();
     tokio::pin!(shutdown);
     let opened = tokio::select! {
@@ -317,8 +316,7 @@ async fn drive(
         }
         io.write(false, &format!("{line}\n")).await;
     }
-    let (mut stop, mut phase, mut end) = (None::<u8>, None, End::default());
-    let mut active_epoch = 0u64; // The opening Running event supplies the epoch.
+    let (mut stop, mut fold, mut end) = (None::<u8>, RunFold::default(), End::default());
     let timer = tokio::time::sleep(args.timeout.unwrap_or(DRAIN));
     tokio::pin!(timer, shutdown);
     // The first stop cancels the run and leaves it `DRAIN` to close.
@@ -327,7 +325,7 @@ async fn drive(
         let _ = kernel.cancel_run(run);
         Instant::now() + DRAIN
     };
-    while phase.is_none() {
+    while fold.phase().is_none() {
         let env = tokio::select! {
             env = events.next() => env,
             () = &mut timer, if args.timeout.is_some() || stop.is_some() => match stop {
@@ -346,7 +344,6 @@ async fn drive(
             }
         };
         let Some(mut env) = env else {
-            end.error = Some(Failure(1, "closed".into(), "the event stream closed".into()));
             break;
         };
         if env.run != Some(run) { continue; }
@@ -356,61 +353,41 @@ async fn drive(
         {
             (node.body, node.body_truncated) = (body, false);
         }
-        if io.json {
+        let update = fold.observe(run, env.seq, &env.ev);
+        let stale_delta = matches!(env.ev, ServerEvent::TokenDelta { .. } | ServerEvent::ReasoningDelta { .. })
+            && matches!(update, RunUpdate::None);
+        if io.json && !stale_delta {
             io.write(false, &format!("{}\n", serde_json::to_string(&env.ev).unwrap_or_default())).await;
         }
+        if let RunUpdate::Text(text, retry) = update && !io.json {
+            io.split |= retry;
+            io.answer(text).await;
+        }
         match env.ev {
-            ServerEvent::RunState { run_id, epoch, phase: RunPhase::Running, .. } if !io.json && run_id == run && epoch > active_epoch => {
-                active_epoch = epoch;
-                io.streamed.clear();
-                io.split |= !io.line_start;
-            }
-            ServerEvent::TokenDelta { epoch, delta, .. } if !io.json && epoch >= active_epoch => {
-                io.streamed.push_str(&delta);
-                io.answer(&delta).await;
-            }
             ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Assistant => {
-                let streamed = std::mem::take(&mut io.streamed);
-                if !io.json {
-                    io.answer(node.body.strip_prefix(streamed.as_str()).unwrap_or("")).await;
-                    io.split = true;
-                }
+                io.split = true;
                 end.text = node.body;
             }
             ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::ToolCall && !io.json => {
                 let tool = node.meta.as_ref().and_then(|m| m.get("tool")).and_then(Value::as_str);
                 io.write(true, &format!("[tool] {}\n", tool.unwrap_or_default())).await;
             }
-            ServerEvent::UsageUpdated { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, .. } => {
-                let counts = [input_tokens, output_tokens, cache_read_tokens, cache_write_tokens];
-                for (sum, count) in end.usage.get_or_insert([0; 4]).iter_mut().zip(counts) {
-                    *sum = sum.saturating_add(count.unwrap_or(0));
-                }
-            }
-            ServerEvent::Error { code, message, .. } => end.error = Some(Failure(1, code, message)),
             // The driver records the denial in the same transaction as the request.
             ServerEvent::ApprovalRequested { .. } | ServerEvent::UserQuestionRequested { .. }
                 if stop.is_none() => timer.as_mut().reset(cancel(3, &mut stop)),
-            ServerEvent::RunState { phase: p, .. } if !matches!(p, RunPhase::Running | RunPhase::Parked) => phase = Some(p),
             _ => {}
         }
     }
-    let budget = end.error.as_ref().is_some_and(|fail| fail.1 == "driver_budget");
-    let (code, status, reason) = match (stop, phase) {
-        (Some(3), _) => (3, "approval_required", "a tool call needs approval and nobody can give it"),
-        (Some(124), _) => (124, "timed_out", "the run took longer than --timeout"),
-        (Some(code), _) => (code, "aborted", "a signal stopped the run"),
-        (None, _) if budget => (4, "max_turns", ""),
-        (None, Some(RunPhase::Done)) => (0, "done", ""),
-        (None, Some(RunPhase::Aborted)) => (5, "aborted", "another client stopped the run"),
-        _ => (1, "failed", ""),
-    };
-    end.error = match (code, end.error.take()) {
-        (0, _) => None,
-        (_, Some(Failure(_, kind, message))) if reason.is_empty() => Some(Failure(code, kind, message)),
-        _ if reason.is_empty() => Some(Failure(code, status.into(), format!("the run ended as {phase:?}"))),
-        _ => Some(Failure(code, status.into(), reason.into())),
-    };
+    if fold.phase().is_some() && fold.spawned_subtask() {
+        match kernel.subtask_usage(&addr, run) {
+            Ok(usage) => fold.add_subtask_usage([usage.input, usage.output, usage.cache_read, usage.cache_write]),
+            Err(err) => eprintln!("vesperforge-harness run: cannot read subtask usage: {err}"),
+        }
+    }
+    let exit = fold.exit(stop);
+    end.usage = fold.usage();
+    end.error = exit.error.map(|(kind, message)| Failure(exit.code, kind.into(), message.into()));
+    let status = exit.status;
     io.finish(Some((&addr, run)), status, end).await
 }
 
@@ -421,7 +398,7 @@ mod tests {
     use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
     use crate::kernel::{KernelConfig, db};
     use std::sync::Arc;
-    use vf_harness_proto::events::Envelope;
+    use vf_harness_proto::events::{Envelope, RunPhase};
 
     struct UnusedModel;
 
@@ -524,7 +501,6 @@ mod tests {
             let mut io = Output {
                 target: (Vec::new(), Vec::new()),
                 json: false,
-                streamed: String::new(),
                 split: false,
                 line_start: true,
             };

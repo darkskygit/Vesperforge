@@ -483,12 +483,12 @@ fn acp(args: Args) -> ExitCode {
             }
         }
     });
-    let code = runtime.block_on(async move {
+    let (code, stalled) = runtime.block_on(async move {
         let shutdown = match cli::shutdown_signal() {
             Ok(shutdown) => shutdown,
             Err(err) => {
                 eprintln!("vesperforge-harness acp: signals: {err}");
-                return ExitCode::FAILURE;
+                return (ExitCode::FAILURE, false);
             }
         };
         // Explicit process budgets and ACP permissions belong to the local kernel.
@@ -505,13 +505,7 @@ fn acp(args: Args) -> ExitCode {
         };
         match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Acp).await {
             Ok(Some(stream)) if local_flag.is_none() => {
-                return match daemon::bridge_acp(stream, input, output, shutdown).await {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(err) => {
-                        eprintln!("vesperforge-harness acp: daemon: {err}");
-                        ExitCode::FAILURE
-                    }
-                };
+                return acp_exit(daemon::bridge_acp(stream, input, output, shutdown).await, true, |msg| eprintln!("{msg}"));
             }
             Ok(Some(_)) => eprintln!(
                 "vesperforge-harness: running in-process because {} sets local ACP options",
@@ -520,33 +514,35 @@ fn acp(args: Args) -> ExitCode {
             Ok(None) => (),
             Err(err) => {
                 eprintln!("vesperforge-harness acp: daemon: {err}");
-                return ExitCode::FAILURE;
+                return (ExitCode::FAILURE, false);
             }
         }
         let kernel = match args.kernel().await {
             Ok((kernel, ..)) => kernel,
             Err(msg) => {
                 eprintln!("vesperforge-harness acp: {msg}");
-                return ExitCode::FAILURE;
+                return (ExitCode::FAILURE, false);
             }
         };
         let reader = tokio::io::BufReader::new(input);
         let result = vf_harness::front::acp::serve_with_shutdown(kernel.clone(), reader, output, shutdown).await;
         kernel.shutdown().await;
-        match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("vesperforge-harness acp: {err}");
-                ExitCode::FAILURE
-            }
-        }
+        acp_exit(result, false, |msg| eprintln!("{msg}"))
     });
-    // The front end dropped its output, so the writer thread drains what is left and ends.
-    if writer.join().is_err() {
+    // The writer normally drains its pipe. A stalled writer can still be blocked in stdout.
+    if !stalled && writer.join().is_err() {
         eprintln!("vesperforge-harness acp: stdout thread panicked");
     }
     runtime.shutdown_background();
     code
+}
+
+fn acp_exit(result: std::io::Result<()>, forwarded: bool, report: impl FnOnce(String)) -> (ExitCode, bool) {
+    let Err(err) = result else { return (ExitCode::SUCCESS, false) };
+    let stalled = vf_harness::front::acp::is_outbox_stalled(&err);
+    let context = if forwarded && !stalled { "daemon: " } else { "" };
+    report(format!("vesperforge-harness acp: {context}{err}"));
+    (ExitCode::FAILURE, stalled)
 }
 
 /// Runs one prompt without a person.
@@ -730,6 +726,23 @@ fn serve(args: Args) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn acp_stall_reports_the_same_error_and_skips_the_writer_join_in_both_modes() {
+        for forwarded in [false, true] {
+            let (client, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+            let (_client_input, input) = tokio::io::duplex(32);
+            let (output, _client_output) = tokio::io::duplex(32);
+            daemon.write_all(b"x\n".repeat(600).as_slice()).await.unwrap();
+            let err = daemon::bridge_acp(tokio::io::BufReader::new(client), input, output, std::future::pending())
+                .await.unwrap_err();
+            let mut stderr = String::new();
+            let (code, skip_join) = acp_exit(Err(err), forwarded, |message| stderr = message);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(skip_join);
+            assert_eq!(stderr, "vesperforge-harness acp: the client stopped reading, closing the connection");
+        }
+    }
 
     #[test]
     fn zero_arg_serve_uses_home_defaults_and_dynamic_catalog() {

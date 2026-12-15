@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+
+use crate::jsonrpc_stdio::{FrameReadError, InboundFrame, OversizePolicy, encode_jsonl, read_jsonl_frame};
 
 use super::*;
 use crate::builtin::tools::{CREDENTIAL_ENV, PROCESS_GROUP_GRACE, ProcessGroup};
@@ -155,8 +157,7 @@ impl Pipe {
             let (mut exited, requested_close) = {
                 let write = async move {
                     while let Some(message) = outgoing.recv().await {
-                        let mut bytes = serde_json::to_vec(&message)?;
-                        bytes.push(b'\n');
+                        let bytes = encode_jsonl(&message)?;
                         stdin.write_all(&bytes).await?;
                     }
                     Ok::<_, io::Error>(())
@@ -266,21 +267,20 @@ impl Drop for Pending<'_> {
 
 async fn read(stdout: ChildStdout, replies: &mpsc::WeakSender<Value>, waiters: &Waiters) -> io::Result<()> {
     let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
+    let mut buffer = Vec::new();
     loop {
-        if (&mut reader)
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .await?
-            == 0
-        {
-            return Ok(());
-        }
+        let InboundFrame::Line(line) = (match read_jsonl_frame(
+            &mut reader, &mut buffer, MAX_FRAME_BYTES + 1, OversizePolicy::Disconnect,
+        ).await {
+            Ok(frame) => frame,
+            Err(FrameReadError::Eof) => return Ok(()),
+            Err(FrameReadError::Io(err)) => return Err(err),
+            Err(FrameReadError::Oversize) => return Err(io::ErrorKind::InvalidData.into()),
+        }) else { unreachable!("strict frame reader") };
         if line.last() != Some(&b'\n') {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let message: Value = serde_json::from_slice(&line)?;
-        line.clear();
         if let Some(id) = message.get("id") {
             if message.get("method").is_some() {
                 if let Some(output) = replies.upgrade() {
