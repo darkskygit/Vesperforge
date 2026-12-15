@@ -264,7 +264,6 @@ version = "1"
 run = ["./worker"]
 
 [capabilities]
-levels = ["L0", "L1"]
 points = ["tool_guard"]
 tools = ["repo.check"]
 "#;

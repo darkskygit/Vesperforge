@@ -100,7 +100,8 @@ async fn snapshot_reports_wider_project_guards() {
         r#"
 id = "project.guard.wide"
 version = "1.0"
-capabilities = ["L0"]
+[capabilities]
+points = ["tool_guard"]
 
 [[rule]]
 id = "allow-read"

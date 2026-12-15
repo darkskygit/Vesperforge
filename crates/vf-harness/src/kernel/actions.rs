@@ -6,15 +6,12 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use vf_harness_proto::events::{Envelope, HostAction, ServerEvent};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
-use vf_harness_proto::theme::{
-    ThemeDiagnosticSummary, ThemeOverrideRequest, project_theme_diagnostics,
-};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::{Ack, KernelError, SessionKernel, lock, op_fingerprint, tree};
 use crate::ext::breaker::Health;
 use crate::ext::decl::CliTemplateArg;
-use crate::ext::manifest::{CapabilityLevel, Manifest};
+use crate::ext::manifest::Manifest;
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
 use crate::ext::trust::{PluginContent, surface_mime};
 
@@ -71,14 +68,20 @@ fn permission_text(item: &Value) -> String {
     format!("{verb} {detail}")
 }
 
-fn theme_diagnostics(manifest: &Manifest) -> Vec<ThemeDiagnosticSummary> {
-    manifest.theme.as_ref().map_or_else(Vec::new, |theme| {
-        project_theme_diagnostics(&ThemeOverrideRequest {
-            plugin_id: manifest.id.clone(),
-            colors: theme.colors.clone(),
-            geometry: theme.geometry.clone(),
-        })
-    })
+fn capability_labels(manifest: &Manifest) -> Vec<String> {
+    let capabilities = &manifest.capabilities;
+    [
+        (!capabilities.commands.is_empty(), "commands"),
+        (!capabilities.tools.is_empty(), "tools"),
+        (!capabilities.points.is_empty(), "hooks"),
+        (!capabilities.slots.is_empty(), "views"),
+        (capabilities.state, "state"),
+        (!capabilities.uses_services.is_empty(), "services"),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .map(|(_, label)| label.to_owned())
+    .collect()
 }
 
 pub(super) fn disabled_plugins(
@@ -119,7 +122,7 @@ pub(super) fn plugin_registrations(
     branch: &str,
 ) -> Result<Vec<Value>, KernelError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT json_extract(payload_json, '$.ev.value') FROM (
+        "SELECT json_remove(json_extract(payload_json, '$.ev.value'), '$.theme') FROM (
              SELECT payload_json,
                     ROW_NUMBER() OVER (
                         PARTITION BY json_extract(payload_json, '$.ev.plugin_id') ORDER BY seq DESC
@@ -163,7 +166,6 @@ fn disabled_events(
         if let Some(mut value) = registration {
             value["disabled"] = json!(true);
             value["commands"] = json!([]);
-            value["theme"] = Value::Null;
             value["keybindings"] = json!([]);
             envs.push(tree::log(
                 tx,
@@ -705,8 +707,13 @@ impl SessionKernel {
             };
             permission(verb, point.clone(), risk);
         }
-        for tool in &manifest.capabilities.tools {
-            permission("Adds", tool.clone(), "plain");
+        for command in &manifest.capabilities.commands {
+            permission("Adds", format!("/{command}"), "plain");
+        }
+        if !matches!(manifest.runner, PluginRunner::Declarative) {
+            for tool in &manifest.capabilities.tools {
+                permission("Adds", tool.clone(), "plain");
+            }
         }
         for tool in &manifest.cli_tools {
             let argv: Vec<_> = tool
@@ -719,7 +726,7 @@ impl SessionKernel {
                 .collect();
             permission("Runs", format!("{}: {}", tool.name, argv.join(" ")), "high");
         }
-        if manifest.levels.contains(&CapabilityLevel::L3) {
+        if manifest.capabilities.state {
             permission("Stores", "branch and session state".to_owned(), "plain");
         }
         for slot in &manifest.capabilities.slots {
@@ -809,12 +816,11 @@ impl SessionKernel {
                 "origin": Origin::Project,
                 "views": manifest.views,
                 "commands": declarations.map_or(&[][..], |manifest| &manifest.commands),
-                "theme": declarations.and_then(|manifest| manifest.theme.as_ref()),
                 "keybindings": declarations.map_or(&[][..], |manifest| &manifest.keybindings),
                 "tier": tier,
                 "manifest_path": path.join("plugin.toml"),
                 "plugin_path": path,
-                "capabilities": manifest.levels,
+                "capabilities": capability_labels(manifest),
                 "permissions": permissions,
                 "sandbox_summary": summary,
                 "needs_trust": !trusted,
@@ -839,51 +845,9 @@ impl SessionKernel {
             Ok(preview) => Ok(json!({
                 "plugin_id": preview.manifest.id, "disabled": disabled.contains(&preview.manifest.id),
                 "needs_trust": needs_grant(&preview) && !self.inner.plugin_host.trusted(&workspace, &preview.manifest.id, &preview.content_hash)?,
-                "theme_diagnostics": theme_diagnostics(&preview.manifest),
             })),
-            Err(diagnostic) => Ok(json!({ "plugin_id": path, "diagnostic": diagnostic, "theme_diagnostics": [] })),
+            Err(diagnostic) => Ok(json!({ "plugin_id": path, "diagnostic": diagnostic })),
         }).collect()
-    }
-
-    /// Returns the newest theme self-check diagnostics from successful reloads in this session.
-    pub fn recovery_theme_log(&self, addr: &SessionAddr) -> Result<Vec<Value>, KernelError> {
-        self.with_db(|conn| {
-            let session = tree::session(conn, &addr.session)?;
-            tree::branch(conn, session.id, addr)?;
-            let mut stmt = conn.prepare_cached(
-                "WITH checks AS (
-                    SELECT seq,
-                           strftime('%H:%M:%S', json_extract(payload_json, '$.ev.value.checked_ms') / 1000, 'unixepoch') AS time,
-                           json_extract(payload_json, '$.ev.plugin_id') AS plugin_id,
-                           json_extract(payload_json, '$.ev.value.content_hash') AS content_hash,
-                           json_extract(payload_json, '$.ev.value.theme_diagnostics') AS diagnostics
-                    FROM change_log
-                    WHERE session_id = ?1
-                      AND json_extract(payload_json, '$.ev.scope') = 'plugin_reload'
-                      AND json_extract(payload_json, '$.ev.value.status') = 'succeeded'
-                      AND json_type(payload_json, '$.ev.value.checked_ms') = 'integer'
-                      AND json_array_length(payload_json, '$.ev.value.theme_diagnostics') > 0
-                    ORDER BY seq DESC LIMIT 50
-                )
-                SELECT checks.time, checks.plugin_id, checks.content_hash,
-                       json_extract(diag.value, '$.code'),
-                       json_extract(diag.value, '$.token'),
-                       json_extract(diag.value, '$.theme')
-                FROM checks, json_each(checks.diagnostics) AS diag
-                ORDER BY checks.seq DESC, diag.key LIMIT 50",
-            )?;
-            let rows = stmt.query_map([session.id], |row| {
-                Ok(json!({
-                    "time": row.get::<_, String>(0)?,
-                    "plugin_id": row.get::<_, String>(1)?,
-                    "content_hash": row.get::<_, String>(2)?,
-                    "code": row.get::<_, String>(3)?,
-                    "token": row.get::<_, String>(4)?,
-                    "theme": row.get::<_, String>(5)?,
-                }))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
     }
 
     pub fn disable_project_plugins(&self, addr: &SessionAddr) -> Result<(), KernelError> {
@@ -1122,7 +1086,7 @@ impl SessionKernel {
             if !source_matches {
                 return Err(stale());
             }
-            self.report_reload_success(addr, id, &current.content_hash, Some(&current.manifest))?;
+            self.report_reload_success(addr, id, &current.content_hash)?;
             return Ok(Ack::default());
         }
         let trust = action == TrustPlugin;
@@ -1227,16 +1191,7 @@ impl SessionKernel {
         };
         match result {
             Ok(reloaded) => {
-                let current = registry
-                    .plugin_doc(&workspace, id)
-                    .filter(|doc| doc.content_hash == reloaded.content_hash);
-                let manifest = current.as_ref().map(|doc| &doc.manifest).or_else(|| {
-                    candidate
-                        .as_ref()
-                        .filter(|(_, preview)| preview.content_hash == reloaded.content_hash)
-                        .map(|(_, preview)| &preview.manifest)
-                });
-                self.report_reload_success(addr, id, &reloaded.content_hash, manifest)?;
+                self.report_reload_success(addr, id, &reloaded.content_hash)?;
                 if let Some((path, preview)) = candidate
                     && preview.content_hash == reloaded.content_hash
                 {
@@ -1271,17 +1226,14 @@ impl SessionKernel {
         addr: &SessionAddr,
         id: &str,
         hash: &str,
-        manifest: Option<&Manifest>,
     ) -> Result<(), KernelError> {
-        let diagnostics = manifest.map_or_else(Vec::new, theme_diagnostics);
         self.doc_patch(
             addr,
             "plugin_reload",
             id,
             None,
             json!({
-                "status": "succeeded", "content_hash": hash, "theme_diagnostics": diagnostics,
-                "checked_ms": super::db::now_ms(),
+                "status": "succeeded", "content_hash": hash,
             }),
         )
     }
@@ -1372,6 +1324,10 @@ mod tests {
         let source = r#"
 id = "repo.declarations"
 version = "1"
+
+[capabilities]
+commands = ["audit"]
+
 [[command]]
 name = "audit"
 description = "Review version one"
@@ -1444,7 +1400,6 @@ template = "Review these changes"
         assert_eq!(value["disabled"], true);
         assert_eq!(value["content_hash"], preview.content_hash);
         assert_eq!(value["commands"], json!([]));
-        assert_eq!(value["theme"], Value::Null);
         assert_eq!(value["keybindings"], json!([]));
         assert_eq!(kernel.snapshot(&addr).unwrap().plugins, [value]);
     }

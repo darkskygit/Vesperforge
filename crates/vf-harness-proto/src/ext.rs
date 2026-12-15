@@ -33,7 +33,7 @@ pub enum OnFail {
     Fallback,
 }
 
-/// Guard decision emitted by L0 rules and two-stage tool gates.
+/// Guard decision emitted by declarative rules and two-stage tool gates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolDecision {
@@ -224,7 +224,7 @@ fn tighten_workspace_root(
     }
 }
 
-/// Declarative L0 guard rule evaluated in-kernel with the bounded expression engine.
+/// Declarative guard rule evaluated in-kernel with the bounded expression engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L0Rule {
     pub id: String,
@@ -242,16 +242,14 @@ pub struct L0Rule {
 
 /// Capabilities explicitly requested by a plugin manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PluginCapabilities {
-    #[serde(default)]
-    pub points: Vec<String>,
-    #[serde(default)]
+    pub commands: Vec<String>,
     pub tools: Vec<String>,
-    #[serde(default)]
+    pub points: Vec<String>,
     pub slots: Vec<String>,
-    #[serde(default)]
+    pub state: bool,
     pub uses_services: Vec<String>,
-    #[serde(default)]
     pub sandbox: Option<SandboxMode>,
 }
 
@@ -265,7 +263,7 @@ pub enum PluginRunner {
     ServiceRef { uses: String },
 }
 
-/// Parsed plugin manifest describing capabilities, carrier, L0 rules, and views.
+/// Parsed plugin manifest describing capabilities, carrier, guard rules, and views.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
@@ -491,9 +489,11 @@ mod tests {
                 argv: vec!["python3".to_owned(), "check.py".to_owned()],
             }),
             capabilities: PluginCapabilities {
-                points: vec!["tool:repo.check".to_owned()],
+                commands: vec!["check".to_owned()],
+                points: vec!["tool_guard".to_owned()],
                 tools: vec!["repo.check".to_owned()],
                 slots: vec!["render.tool:repo.check".to_owned()],
+                state: true,
                 uses_services: Vec::new(),
                 sandbox: Some(SandboxMode::ReadOnly),
             },

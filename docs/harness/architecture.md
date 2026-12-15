@@ -205,17 +205,18 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
 
 The harness discovers `plugin.toml` in `.vf/` and in immediate subdirectories of `.vf/` or
 `.vf/plugins/`. Every manifest supplies `id` and `version`. The `[capabilities]` table declares
-`levels`, executable `points` and `tools`, and an optional `sandbox` mode. A manifest with no
-capability declaration defaults to L0. A mixed manifest declares every level its contributions
-require. A capability declaration describes an interface. The host grants execution separately.
+the interfaces the plugin uses. Lists default to empty, `state` defaults to false, and the
+sandbox is optional. The host grants execution separately.
 
-| Level | Surface |
+| Field | Declaration |
 | --- | --- |
-| L0 | `[[rule]]`, `[[command]]`, `[[cli_tool]]`, `[[section]]`, `[[view]]`, `[theme.colors]`, `[theme.geometry]`, and `[[keybinding]]`. Only invoking a CLI template launches a program. |
-| L1 | Named process tools and the `pre_tool`, `tool_guard`, `on_input`, `pre_request`, `prepare_tool_args`, `post_tool` and `compact` executable points. |
-| L2 | `on_yield`, `after_tools`, `after_run` and `park` lifecycle hooks, and the exclusive `driver` point. |
-| L3 | Private `branch` and `session` storage for eligible tool and hook calls. See [plugin state](#7-plugin-state). |
-| L4 | Host-rendered cards and layout slots, and separately trusted iframe surfaces. See the [design system](design-system.md) for slot and token rules. |
+| `commands` | Names in `[[command]]`, without the leading slash. |
+| `tools` | Names in `[[cli_tool]]` or advertised by a process or JavaScript worker. |
+| `points` | Guard points in `[[rule]]`, executable hooks or the exclusive `driver` point. |
+| `slots` | Slot targets in `[[view]]`, such as `sidebar.right` and `render.tool:check`. |
+| `state` | Private branch and session storage for eligible worker calls. See [plugin state](#7-plugin-state). |
+| `uses_services` | A single user-installed service reference. |
+| `sandbox` | The requested worker sandbox mode, subject to host policy. |
 
 A declarative guard rule uses `point = "pre_tool"` or `point = "tool_guard"`, a bounded
 `when` expression and `decision = "allow"`, `"ask_human"` or `"deny"`. An optional `tool`
@@ -243,12 +244,15 @@ See the [design system](design-system.md) for the specification requirements for
 ### Declarative commands and CLI tools
 
 Save this example as `.vf/plugin.toml` to declare the browser command `/audit` and the
-model tool `print_text`. The manifest uses the default L0 capability level. Write command
-names and shortcut targets without the leading slash.
+model tool `print_text`. Write command names and shortcut targets without the leading slash.
 
 ```toml
 id = "example.audit"
 version = "1"
+
+[capabilities]
+commands = ["audit"]
+tools = ["print_text"]
 
 [[command]]
 name = "audit"
@@ -331,7 +335,6 @@ version = "1"
 entry = "plugin.js"
 
 [capabilities]
-levels = ["L1"]
 points = ["pre_request"]
 ```
 
@@ -363,12 +366,8 @@ consecutive plugin execution failures quarantine that content hash. A successful
 prior strikes before quarantine. Revocation, cancellation, an oversized host request and runner
 setup failure do not count as ordinary plugin execution failures.
 
-Browser commands, key bindings and theme values follow the published hash in the session snapshot
-and `DocPatch` events. Disabled or revoked registrations and Safe Mode suppress their contributions.
-The host enforces the design system's locked tokens and override limits. Check each plugin's
-theme overrides independently against the default light and dark themes, and report the
-static diagnostics in `/recovery`. The browser resolves combined overrides and geometry for
-the actual viewport.
+Browser commands and key bindings follow the published hash in the session snapshot and
+`DocPatch` events. Disabled or revoked registrations and Safe Mode suppress their contributions.
 
 The browser renders `ViewSpec` with the shared bounded expression evaluator. Local values such
 as a collapsed card or typed filter stay in browser memory.
@@ -482,7 +481,7 @@ the checkpoint while the original nodes and attachments stay in the tree, and ar
 
 ## 7. Plugin State
 
-An L3 tool or eligible lifecycle hook receives the plugin's own state in
+With `state = true`, a worker tool or eligible lifecycle hook receives plugin state in
 `state: {branch: {...}, session: {...}}` alongside its method parameters. The eligible hooks are
 `on_input`, `pre_request`, `prepare_tool_args`, `post_tool`, `on_yield` and `after_tools`.
 Initialize, previews, self-tests, guards, driver decisions, compaction, park and terminal
@@ -519,13 +518,11 @@ a fresh causal node. A rejected hook patch also discards the effects from that r
 reply is part of an argument rewrite chain, its failure prevents launch. Already completed
 tool receipts remain available.
 
-## 8. User Services and the Read-Only Data Proxy
+## 8. User Services
 
-A project references a service by `uses = "metrics@1"` or by
-`[capabilities] uses_services = ["metrics@1"]`. Use a single reference. A bare name resolves
-to its exact directory and never selects a version automatically. If both forms appear they must
-agree. Service manifests cannot declare a project executable, CLI tools, process tools, points or
-a writable sandbox.
+Declare a project service under `[capabilities]` as `uses_services = ["metrics@1"]`. A bare
+name resolves to its exact directory. An optional top-level `uses` field must match the declared
+service. Service manifests cannot declare a project executable, CLI tools or a writable sandbox.
 
 The user installs `daemon` and `service.toml` under `<data-dir>/services/metrics@1/`. The default
 data directory is `~/.vf`. The service installation and project workspace must be disjoint.
@@ -545,27 +542,6 @@ Use the canonical workspace path and the preview hash for the exact project plug
 installation grant authorizes a service-only registration without a second project execution
 prompt. An independent surface grant is still required for a plugin iframe.
 
-| Authenticated HTTP request | Result |
-| --- | --- |
-| `POST /v1/sessions/{session}/branches/{branch}/plugins/{id}/data-token` with JSON `{}` | `{"token":"..."}` for this plugin and session branch. |
-| `GET /plugin-data/{token}/{path}` | The daemon's JSON result for that path. |
-| `DELETE /plugin-data/{token}` | Revokes the ticket and waits for its peer to exit, then returns HTTP 204. |
-
-The proxy accepts only GET reads with a path of at most 1024 bytes. Each nonempty segment uses ASCII
-letters, digits, `.`, `_`, `-` or `~`. It rejects dot segments, query strings and percent
-encoding. The host binds the ticket to the live session, branch, plugin hash and grant generation.
-Disable and re-enable cannot revive the ticket. The host revalidates before launch and before
-returning data. Changes to installation files are checked at access time. There are at most 32
-active tickets per server instance, each with a queue of eight requests and a five-minute lifetime.
-
-On the first read the host lazily launches a dedicated persistent peer for the ticket. It starts
-from the pinned daemon bytes with a cleared environment and system `PATH`, applies read-only and
-network-disabled policy, and denies reads of the workspace and host data directory. The only RPC
-is `data.get` with `{"path":"series/latest"}`. The daemon answers a numbered JSON-RPC 2.0 request
-with a matching ID and `result` in one newline-delimited frame of at most 256 KiB. Each exchange
-uses the host deadline, two seconds by default. The peer has no
-initialization handshake. A failed exchange closes the ticket and process without replay. The data
-proxy requires normal host authentication. The browser shell has no automatic service ticket mount.
 
 ## 9. Sandbox Backends
 
@@ -832,7 +808,7 @@ stay independent of HTTP and ACP.
 - **Switching the approval mode**. The launch flag `--permission-mode` (`plan`, `ask`, `sandbox-auto` or `full-access`, default `sandbox-auto`) sets the mode of every session that has not chosen one. A host without an OS sandbox refuses a switch to `sandbox-auto`. `POST /v1/sessions/{session}/permissions` with `{mode}` switches one session and returns `{mode}`. The `session` table keeps the choice, so a reload and a restart show it. The kernel reads the mode at each guard vote, so the switch governs every later tool call, including later calls of an active run. A call that already waits for a person keeps waiting. Entering plan mode stores the mode it leaves in `session.pre_plan_mode`, and leaving it clears that column. A database from before `sandbox-auto` moves its `session` table to the new checks with every column, and a session that kept the launch mode stores `ask`, the launch mode of those builds. A team member keeps none. The switch records and broadcasts a `session_meta` `DocPatch` with key `permissions` and value `{mode}`, plus `pre_plan_mode` when the session enters plan mode. A model or tool payload cannot change the mode, and the sandbox boundary stays the workspace policy. A host without the built-in guard refuses the switch.
 - **Plan mode**. A fine-grained session in plan mode only reads and plans. The Core guard allows read tools and the core `bash`, and denies file writes, plugin and server tools and team tools. A tool that is not a core tool is denied even when it takes a core name. Session approvals never answer a call in plan mode, and `allow_session` fails with `invalid` while the session is in it. Each step and call runs with a read-only boundary without network: the hooks, driver and tools of a plugin published under a wider boundary stay out of the run, while the request still lists the same tools and sections, so switching the mode keeps the request prefix. A call to such a plugin tool is denied by policy. The shell runs under the read-only OS sandbox with `GIT_OPTIONAL_LOCKS=0`, so Git reads status without the index lock, and a denial offers no sandbox exception. When the OS sandbox is unavailable the shell refuses to start and points the model to `read`. A call that waited for approval while the session entered plan mode goes on only as a core read or the core shell, and the shell then runs read-only. The receipt of a call that plan mode denied, that the read-only sandbox refused or that found no sandbox records `meta.policy_blocked = "plan"` and still reads as an error to the model. A team run follows its preset and never plan mode.
 - **Plan and questions**. The core `update_plan` tool replaces the branch plan with at most 24 items, each with a title of at most 240 characters and at most one `in_progress`. An item without an id takes its position. A plan can also hold only a title and a summary, and a call with no items, title or summary clears it. The call ends like any tool call and never parks the run. The kernel commits the plan with the receipt in `meta.plan` (`{title?, summary?, items, branch_id, updated_node_id, ready_to_implement}`, where `branch_id` names the branch whose run committed it) and logs `PlanUpdated`. The path snapshot reads `plan` from the latest successful receipt on its path, none after a clear, so a fork, a moved head or a rewind shows the plan of its own path. `Prompt` with `plan_implement: true` records `plan_action: "implement"` in the meta of its user node. The core `ask_user` tool asks one question with two to four options (`{question, options: [{id, label, detail?, recommended?}], multiple, allow_custom, placeholder?}`). A team run, a member, a subtask and a run without an interactive host get an error result at once and never wait. An interactive run writes an `awaiting` exec row, logs `UserQuestionRequested`, parks with no `resume_turn_key` and waits for `AnswerUser {addr, op, call_node_id, fingerprint, selected, custom_text?, skipped}`. The kernel checks the fingerprint and the answer against the frozen question, commits `{selected, custom_text?, skipped}` as the result and resumes the run. A retry of the same op returns the first receipt, and `Resolve` never settles a question. The path snapshot lists the waiting questions in `questions`. A cancel ends the wait without a result, and the next turn settles the call as skipped, as after a restart.
-- **Session approvals**. `Resolve` with decision `allow_session` allows the call and remembers it for the rest of the session, in memory only and bound to the session uid, the canonical workspace and the host sandbox policy. Another session, a restart, a moved workspace or a changed policy asks again, and approvals across sessions come only from L0 `[[rule]]` entries in `.vf/plugin.toml`. A `bash` call is remembered by program and subcommand only when its command is one program named without a path, with literal arguments and no shell syntax (`;`, `|`, `&`, `$`, backquotes, parentheses, redirection, globs, `~`, quotes, escapes, `#`, `=` and variable assignments), when no argument names a configuration, manifest, build file, helper program or other directory (`--config`, `--manifest-path`, `--upload-pack`, `-f`, `-u`, `-C` and the like), and when the program is not a shell, interpreter, wrapper, package runner or target-first tool such as `rm` (`parse_safe_simple_argv` in `builtin/guard.rs` lists them with their reasons). An `edit` or `write` below the root is remembered by the real directory of its file and covers files under it, also in a new subdirectory. A file directly in the root is remembered as that one file, so it never covers the workspace. A file blocked by the control path check is never remembered. User-global and session MCP tools (`ExecClass::Mcp`) issue session grants scoped to exact `mcp__<server>__<tool>` (`id` is `mcp:<name>`), while `memory_write` and workspace project plugins never issue session grants. A call that cannot be remembered fails `allow_session` with `invalid` and stays pending, so the person can allow it once. A remembered approval only answers the question again: every guard still votes, a deny still stands and the sandbox still confines the call. The receipt of a call it let through records the rule label in `meta.approved_by_rule`. A pending approval in the path snapshot carries `session_rule` (`{id, kind, label}`, `kind` is `command`, `dir` or `file`) when it can be remembered, and `session_rules` lists the approvals in force. `DELETE /v1/sessions/{session}/approvals/{id}` revokes one and `POST /v1/sessions/{session}/approvals/{id}/restore` puts a revoked one back. Both return `{session_rules}`, and `id` is percent-encoded in the path.
+- **Session approvals**. `Resolve` with decision `allow_session` allows the call and remembers it for the rest of the session, in memory only and bound to the session uid, the canonical workspace and the host sandbox policy. Another session, a restart, a moved workspace or a changed policy asks again, and approvals across sessions come only from declarative `[[rule]]` entries in `.vf/plugin.toml`. A `bash` call is remembered by program and subcommand only when its command is one program named without a path, with literal arguments and no shell syntax (`;`, `|`, `&`, `$`, backquotes, parentheses, redirection, globs, `~`, quotes, escapes, `#`, `=` and variable assignments), when no argument names a configuration, manifest, build file, helper program or other directory (`--config`, `--manifest-path`, `--upload-pack`, `-f`, `-u`, `-C` and the like), and when the program is not a shell, interpreter, wrapper, package runner or target-first tool such as `rm` (`parse_safe_simple_argv` in `builtin/guard.rs` lists them with their reasons). An `edit` or `write` below the root is remembered by the real directory of its file and covers files under it, also in a new subdirectory. A file directly in the root is remembered as that one file, so it never covers the workspace. A file blocked by the control path check is never remembered. User-global and session MCP tools (`ExecClass::Mcp`) issue session grants scoped to exact `mcp__<server>__<tool>` (`id` is `mcp:<name>`), while `memory_write` and workspace project plugins never issue session grants. A call that cannot be remembered fails `allow_session` with `invalid` and stays pending, so the person can allow it once. A remembered approval only answers the question again: every guard still votes, a deny still stands and the sandbox still confines the call. The receipt of a call it let through records the rule label in `meta.approved_by_rule`. A pending approval in the path snapshot carries `session_rule` (`{id, kind, label}`, `kind` is `command`, `dir` or `file`) when it can be remembered, and `session_rules` lists the approvals in force. `DELETE /v1/sessions/{session}/approvals/{id}` revokes one and `POST /v1/sessions/{session}/approvals/{id}/restore` puts a revoked one back. Both return `{session_rules}`, and `id` is percent-encoded in the path.
 - **Workspace rules**. Each model request carries the workspace root's `AGENTS.md`, or `CLAUDE.md` when it has none, as a system message after the prompt sections. When a `read`, `edit` or `write` call names a path inside the workspace, the rule file of each directory from below the root down to that path's directory joins the request once, at the end of that call's result inside `<system-reminder>` tags. Backends merge system messages into the first one, so a rule reached mid-path never changes the tokens before that result and the prompt cache keeps its prefix. A rule file over 32 KiB is cut with a line that says so, and a path or rule file that leaves the workspace, also through a link, adds nothing. Rules come from the whole branch path, so a rule whose call a compaction left behind becomes a system message next to the root rules and no handoff drops it.
 - **Skills and file completion**. `GET /v1/sessions/{session}/skills` returns `{skills}` with `name`, `description` and `path` for each `*/SKILL.md` under `.agents/skills`, `.claude/skills` and `.vf/skills` whose front matter has a `name`. A file that cannot be read or parsed is skipped. `GET /v1/sessions/{session}/files?q=&limit=` returns `{files}` with at most `limit` (1 to 100, default 100) workspace paths, a directory ending in `/`. An empty `q` or one that ends in `/` lists the direct entries of that directory, directories first, so a client can drill down. Any other `q` ranks every file and directory by exact name or stem, prefix and substring match of the name, then substring and in-order match of the path. In a Git work tree the list comes from `git ls-files --cached --others --exclude-standard` without optional locks or a file system monitor, so `.gitignore` holds. Elsewhere a bounded walk skips `.git`, `target` and `node_modules` and never follows a link. A link whose real path leaves the workspace is left out.
 - **Web client drawing**. The browser draws `commands` to `#vf-layer-content` and `overlay` to `#vf-layer-overlay`. The frame tells the host which layers can reuse their pixels. The browser places `#vf-scrim-plate` and the pooled `.vf-glass-plate` elements between the plugin surfaces and the overlay canvas, with the scrim below all plates. `SceneBuilder::set_layer` picks the layer, and open clips and layers move with it so each canvas stays balanced. Besides rectangles, lines, text, the spinner and clips, the host draws these commands. `shadow` paints one blurred layer only outside a rounded rectangle, so a translucent shape keeps its own interior. Its `blur` follows the CSS `box-shadow` blur radius. `gradient_stroke` paints a 1 px edge inside a rounded rectangle, shaded from `top` to `bottom`. `path` takes SVG path data in CSS pixels and strokes it with round caps and joins, or fills it when `stroke` is null. `icon` names an entry of the host path table in `web/boot.js`. Each icon is drawn on a 16 px grid, scaled to the largest centered square of its rectangle, with a line width in grid units (1.5 by default). `IconId` in `vf-gpui` lists the same ids, and a unit test keeps the two in step. `linear_gradient` fills a rounded rectangle along any line with color stops, for fade masks and progress tracks. `arc` strokes a circular arc and `polyline` an open line such as a sparkline. `dot` draws a status ring filled from the left by `fill`, 0 hollow and 1 solid. A `text` command may carry `align` (`center` or `right`) to anchor its `x`. Scenes carry no image or font URLs.

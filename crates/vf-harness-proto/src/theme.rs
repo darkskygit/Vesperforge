@@ -222,42 +222,6 @@ pub struct ThemeOverrideRequest {
     pub geometry: BTreeMap<String, f32>,
 }
 
-/// A diagnostic safe to publish without including the requested or applied value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ThemeDiagnosticSummary {
-    pub code: String,
-    pub token: String,
-    pub theme: ThemeMode,
-}
-
-/// Checks one project theme against the built-in light and dark themes at a 900 px reference height.
-pub fn project_theme_diagnostics(request: &ThemeOverrideRequest) -> Vec<ThemeDiagnosticSummary> {
-    const REFERENCE_HEIGHT_PX: f32 = 900.0;
-    const MAX_PER_MODE: usize = 32;
-    const MAX_TOKEN_CHARS: usize = 128;
-
-    let defaults = ThemeTokenStore::from_embedded();
-    let mut summaries = Vec::new();
-    for theme in [ThemeMode::Light, ThemeMode::Dark] {
-        let mut store = defaults.clone();
-        store.apply_overrides_inner(Origin::Project, theme, REFERENCE_HEIGHT_PX, request);
-        let mut seen = BTreeSet::new();
-        summaries.extend(
-            store
-                .diagnostics
-                .iter()
-                .filter(|diag| seen.insert((diag.code.as_str(), diag.token.as_str())))
-                .take(MAX_PER_MODE)
-                .map(|diag| ThemeDiagnosticSummary {
-                    code: diag.code.clone(),
-                    token: diag.token.chars().take(MAX_TOKEN_CHARS).collect(),
-                    theme,
-                }),
-        );
-    }
-    summaries
-}
-
 /// Semantic color and geometry token store initialized from embedded `theme-tokens.json`.
 #[derive(Clone, Debug)]
 pub struct ThemeTokenStore {

@@ -3,7 +3,6 @@
 //! loopback connections.
 
 mod assets;
-mod plugin_data;
 mod recovery;
 mod session;
 mod surface;
@@ -64,7 +63,6 @@ struct AppState {
     web_assets: assets::Source,
     default_workspace: Option<PathBuf>,
     service_mode: bool,
-    data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
     probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
     btw_slots: std::sync::Arc<tokio::sync::Semaphore>,
@@ -384,7 +382,6 @@ fn router_with_assets(
         default_workspace,
         service_mode,
         recovery_nonces: Default::default(),
-        data_tickets: Default::default(),
         probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES)),
         btw_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BTW)),
     };
@@ -402,7 +399,6 @@ fn router_with_assets(
             post(recovery::revoke_sessions),
         )
         .merge(surface::routes())
-        .merge(plugin_data::routes())
         .route(
             "/v1/sessions/{session}/branches/{branch}/rollback/preflight",
             get(rollback_preflight),

@@ -21,9 +21,7 @@ use vf_harness_proto::tree::{
     Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
     TurnSummary,
 };
-use vf_harness_proto::view::{PluginView, Tone, ViewSlot, validate_view_spec, validate_view_title};
-
-use crate::builtins::{BuiltinCardRegistry, RegisteredViewSpec};
+use vf_harness_proto::view::{PluginView, Tone, ViewSlot, ViewSpec, validate_view_spec, validate_view_title};
 
 /// Browser input capabilities. The host updates them when media or viewport state changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -693,6 +691,17 @@ pub struct PathApprovalView {
 pub struct AttachmentBlobRef {
     pub hash: String,
     pub mime: String,
+}
+
+/// Declarative view registration owned by a plugin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegisteredViewSpec {
+    pub plugin_id: String,
+    pub content_hash: String,
+    pub origin: Origin,
+    pub view_id: String,
+    pub title: String,
+    pub spec: ViewSpec,
 }
 
 /// Plugin metadata and declared views loaded from the harness registry.
@@ -1835,7 +1844,6 @@ pub struct ClientState {
     pub streaming_caret_alpha: Option<f32>,
     pub safe_mode: bool,
     pub boundary: SlotBoundaryRegistry,
-    pub builtins: BuiltinCardRegistry,
     pub plugin_registrations: BTreeMap<String, PluginRegistration>,
     pub pending_trust_requests: BTreeMap<String, TrustRequest>,
     pub trusted_hashes: BTreeSet<(String, String)>,
@@ -1962,7 +1970,6 @@ impl ClientState {
             streaming_caret_alpha: None,
             safe_mode,
             boundary: SlotBoundaryRegistry::new(),
-            builtins: BuiltinCardRegistry::new(),
             plugin_registrations: BTreeMap::new(),
             pending_trust_requests: BTreeMap::new(),
             trusted_hashes: BTreeSet::new(),
@@ -3689,7 +3696,7 @@ impl ClientState {
                 return Some(plugin_entry);
             }
         }
-        self.builtins.tool_card(tool_name)
+        None
     }
 
     /// Resolves the active `ViewSpec` for `tool.card.actions:<name>`, honoring Safe Mode and breaker state.
@@ -3705,7 +3712,7 @@ impl ClientState {
                 return Some(plugin_entry);
             }
         }
-        self.builtins.tool_actions(tool_name)
+        None
     }
 
     /// Notes one failed instance in the open render pass (section 8.3.1 counting).

@@ -128,7 +128,7 @@ mod rpc {
     }
 
     #[tokio::test]
-    async fn l3_worker_round_trips_state_on_a_fork_after_kernel_restart() {
+    async fn stateful_worker_round_trips_state_on_a_fork_after_kernel_restart() {
         #[cfg(target_os = "linux")]
         if !vf_harness::sandbox::linux::probe_landlock_abi().is_ok_and(|abi| abi >= 3) {
             assert!(std::env::var_os("VF_REQUIRE_OS_SANDBOX").is_none());
@@ -148,7 +148,7 @@ version = "1"
 entry = "plugin.js"
 
 [capabilities]
-levels = ["L1", "L3"]
+state = true
 tools = ["test.bump"]
 "#,
         )
@@ -156,7 +156,7 @@ tools = ["test.bump"]
         fs::write(
             fixture.join("plugin.js"),
             r#"
-exports.capabilities = { tools: ["test.bump"] };
+exports.capabilities = { tools: ["test.bump"], state: true };
 exports.tools = [{ name: "test.bump", description: "Read and increment", parameters: {type:"object"} }];
 exports.invoke = (name, input, state) => {
     const branch = state.branch.count ?? 0;

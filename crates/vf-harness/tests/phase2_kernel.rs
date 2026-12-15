@@ -2071,7 +2071,8 @@ async fn stage_layout_is_shared_and_recovery_validates_origin_and_nonce() {
     fs::write(plugin.join("plugin.toml"), r#"
 id = "repo.layouts"
 version = "1.0"
-capabilities = ["L0"]
+[capabilities]
+slots = ["stage.main"]
 
 [[view]]
 id = "review"

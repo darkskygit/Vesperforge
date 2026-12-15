@@ -469,30 +469,6 @@ const ROUTES: &[ExpectedRoute] = routes![
         Always
     ),
     (
-        "plugin_data",
-        "POST",
-        "/v1/sessions/{session}/branches/{branch}/plugins/{id}/data-token",
-        "issue",
-        "/v1/sessions/s/branches/b/plugins/p/data-token",
-        Always
-    ),
-    (
-        "plugin_data",
-        "GET",
-        "/plugin-data/{token}/{*path}",
-        "read",
-        "/plugin-data/t/path.json",
-        Always
-    ),
-    (
-        "plugin_data",
-        "DELETE",
-        "/plugin-data/{token}",
-        "revoke",
-        "/plugin-data/t",
-        Always
-    ),
-    (
         "surface",
         "GET",
         "/plugins/{id}/surfaces/{*path}",
@@ -754,7 +730,6 @@ fn web_router_declarations_match_the_contract_in_both_directions() {
         [
             "/auth/token",
             "assets::routes",
-            "plugin_data::routes",
             "surface::routes"
         ]
     );

@@ -22,11 +22,8 @@ const PLUGIN: &str = r##"
 id = "repo.declarations"
 version = "1"
 
-[theme.colors]
-card = "#276089"
-
-[theme.geometry]
-radius-card = 12
+[capabilities]
+commands = ["audit"]
 
 [[command]]
 name = "audit"
@@ -127,13 +124,11 @@ impl Fixture {
 
 fn assert_declarations(value: &Value) {
     assert_eq!(value["commands"][0]["name"], "audit");
-    assert_eq!(value["theme"]["colors"]["card"], "#276089");
     assert_eq!(value["keybindings"][0]["command"], "audit");
 }
 
 fn assert_no_declarations(value: &Value) {
     assert!(value["commands"].as_array().is_none_or(Vec::is_empty));
-    assert!(value["theme"].is_null());
     assert!(value["keybindings"].as_array().is_none_or(Vec::is_empty));
 }
 
@@ -169,7 +164,7 @@ async fn next_successful_reload(events: &mut EventStream) -> Value {
 }
 
 #[tokio::test]
-async fn retry_reports_only_the_requested_active_theme_version() {
+async fn retry_reports_only_the_requested_active_version() {
     #[derive(Clone, Copy, Debug)]
     enum Source {
         Same,
@@ -186,11 +181,6 @@ async fn retry_reports_only_the_requested_active_theme_version() {
     ] {
         let fixture = Fixture::open(false).await;
         let manifest = fixture.workspace.path().join(".vf/plugin.toml");
-        let original = PLUGIN.replace(
-            "[theme.colors]\n",
-            "[theme.colors]\nfixture-token = \"#010203\"\n",
-        );
-        fs::write(&manifest, &original).unwrap();
         fixture
             .kernel
             .refresh_workspace_plugins(&fixture.addr)
@@ -198,13 +188,6 @@ async fn retry_reports_only_the_requested_active_theme_version() {
             .unwrap();
         let initial = fixture.kernel.snapshot(&fixture.addr).unwrap();
         let hash = initial.plugins[0]["content_hash"].clone();
-        let diagnostics =
-            fixture.kernel.recovery_plugins(&fixture.addr).unwrap()[0]["theme_diagnostics"].clone();
-        assert!(
-            diagnostics
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        );
         let mut events = fixture
             .kernel
             .subscribe(&fixture.addr, Cursor::Live)
@@ -213,14 +196,14 @@ async fn retry_reports_only_the_requested_active_theme_version() {
             Source::Same => {}
             Source::Updated => fs::write(
                 &manifest,
-                original.replace("fixture-token", "updated-token"),
+                PLUGIN.replace("Review the current changes", "Review updated changes"),
             )
             .unwrap(),
             Source::Removed => fs::remove_file(&manifest).unwrap(),
             Source::FailingSelfTest => fs::write(
                 &manifest,
                 format!(
-                    r#"{original}
+                    r#"{PLUGIN}
 [[self_test]]
 kind = "rule"
 point = "pre_tool"
@@ -235,7 +218,7 @@ decision = "deny"
             .kernel
             .dispatch(KernelCommand::Action {
                 addr: fixture.addr.clone(),
-                op: OpId("retry-theme".into()),
+                op: OpId("retry-plugin".into()),
                 instance: "host".into(),
                 view_revision: initial.view_revision,
                 action_id: "retry_plugin".into(),
@@ -246,7 +229,6 @@ decision = "deny"
             result.unwrap();
             let receipt = next_successful_reload(&mut events).await;
             assert_eq!(receipt["content_hash"], hash);
-            assert_eq!(receipt["theme_diagnostics"], diagnostics);
             continue;
         }
 
@@ -279,193 +261,7 @@ decision = "deny"
         .await
         .expect("missing durable events after retry");
         assert_eq!(rollback, matches!(source, Source::FailingSelfTest));
-        assert!(
-            fixture
-                .kernel
-                .recovery_theme_log(&fixture.addr)
-                .unwrap()
-                .is_empty()
-        );
     }
-}
-
-#[tokio::test]
-async fn theme_self_checks_are_bounded_and_recoverable_after_removal() {
-    let fixture = Fixture::open(false).await;
-    let manifest = fixture.workspace.path().join(".vf/plugin.toml");
-    let mut events = fixture
-        .kernel
-        .subscribe(&fixture.addr, Cursor::Live)
-        .unwrap();
-    assert!(
-        fixture
-            .kernel
-            .recovery_theme_log(&fixture.addr)
-            .unwrap()
-            .is_empty()
-    );
-
-    let unknown_tokens = (0..40)
-        .map(|idx| format!("unknown-{idx:02} = \"#112233\"\n"))
-        .collect::<String>();
-    fs::write(
-        &manifest,
-        PLUGIN.replace(
-            "[theme.colors]\n",
-            &format!("[theme.colors]\n{unknown_tokens}"),
-        ),
-    )
-    .unwrap();
-    fixture.action(
-        "reload-many-theme-tokens", "reload_plugin",
-        json!({"plugin_id": "repo.declarations", "content_hash": fixture.registration()["content_hash"]}),
-    ).await;
-    let first = next_successful_reload(&mut events).await;
-    let first_hash = first["content_hash"].clone();
-    let first_diagnostics = first["theme_diagnostics"].as_array().unwrap();
-    assert_eq!(first_diagnostics.len(), 64);
-    for mode in ["light", "dark"] {
-        assert_eq!(
-            first_diagnostics
-                .iter()
-                .filter(|diag| diag["theme"] == mode)
-                .count(),
-            32
-        );
-    }
-
-    let private_override = "fixture-value-never-logged";
-    let updated = PLUGIN
-        .replace(
-            "[theme.colors]\n",
-            &format!("[theme.colors]\npaper = \"{private_override}\"\n"),
-        )
-        .replace(
-            "radius-card = 12",
-            "radius-card = 12\npanel-bottom-height = 600\nhost-island-height = 64",
-        );
-    fs::write(&manifest, updated).unwrap();
-    let recovery = fixture
-        .kernel
-        .recovery_plugins(&fixture.addr)
-        .unwrap()
-        .remove(0);
-    fixture
-        .action(
-            "reload-updated-theme",
-            "reload_plugin",
-            json!({"plugin_id": "repo.declarations", "content_hash": first_hash}),
-        )
-        .await;
-    let second = next_successful_reload(&mut events).await;
-    let second_hash = second["content_hash"].clone();
-    assert_ne!(first_hash, second_hash);
-    assert_eq!(fixture.registration()["content_hash"], second_hash);
-    assert_declarations(&fixture.registration());
-    let diagnostics = second["theme_diagnostics"].as_array().unwrap();
-    assert_eq!(second["theme_diagnostics"], recovery["theme_diagnostics"]);
-    for mode in ["light", "dark"] {
-        for (code, token) in [
-            ("invalid_color", "paper"),
-            ("token_locked", "host-island-height"),
-            ("geometry_clamped", "panel-bottom-height"),
-        ] {
-            assert!(diagnostics.contains(&json!({"code": code, "token": token, "theme": mode})));
-        }
-    }
-    assert!(
-        diagnostics
-            .iter()
-            .all(|diag| diag.as_object().is_some_and(|fields| {
-                fields.len() == 3
-                    && ["code", "token", "theme"]
-                        .iter()
-                        .all(|key| diag.get(*key).is_some_and(Value::is_string))
-            }))
-    );
-    assert!(!second.to_string().contains(private_override));
-    assert!(!recovery.to_string().contains(private_override));
-
-    let history = fixture.kernel.recovery_theme_log(&fixture.addr).unwrap();
-    assert_eq!(history.len(), 50);
-    assert!(
-        history
-            .iter()
-            .take(diagnostics.len())
-            .all(|entry| entry["content_hash"] == second_hash)
-    );
-    assert!(
-        history
-            .iter()
-            .skip(diagnostics.len())
-            .all(|entry| entry["content_hash"] == first_hash)
-    );
-    for entry in &history {
-        assert_eq!(entry["plugin_id"], "repo.declarations");
-        let time = entry["time"].as_str().unwrap();
-        assert_eq!(time.len(), 8);
-        assert_eq!(
-            time.split(':').zip([24, 60, 60])
-                .filter(|(part, max)| part.len() == 2 && part.parse::<u32>().is_ok_and(|n| n < *max))
-                .count(),
-            3
-        );
-    }
-    let branch = fixture
-        .kernel
-        .dispatch(KernelCommand::Fork {
-            addr: fixture.addr.clone(),
-            op: OpId("fork-for-theme-history".into()),
-            at: fixture
-                .kernel
-                .snapshot(&fixture.addr)
-                .unwrap()
-                .head
-                .unwrap(),
-            name: "alternate".into(),
-        })
-        .await
-        .unwrap()
-        .branch
-        .unwrap();
-    let alternate = SessionAddr {
-        session: fixture.addr.session.clone(),
-        branch,
-    };
-    assert_eq!(
-        fixture.kernel.recovery_theme_log(&alternate).unwrap(),
-        history
-    );
-    let other_workspace = tempfile::tempdir().unwrap();
-    let other = fixture
-        .kernel
-        .open(other_workspace.path().to_owned(), HostInjection::default())
-        .await
-        .unwrap();
-    assert!(
-        fixture
-            .kernel
-            .recovery_theme_log(&other)
-            .unwrap()
-            .is_empty()
-    );
-    fs::remove_file(&manifest).unwrap();
-    fixture
-        .kernel
-        .refresh_workspace_plugins(&fixture.addr)
-        .await
-        .unwrap();
-    assert!(
-        fixture
-            .kernel
-            .recovery_plugins(&fixture.addr)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        fixture.kernel.recovery_theme_log(&fixture.addr).unwrap(),
-        history
-    );
 }
 
 #[test]
@@ -513,7 +309,6 @@ version = "1"
 run = ["./worker"]
 
 [capabilities]
-levels = ["L1"]
 tools = ["repo.tool"]
 sandbox = "workspace-write"
 "#,
@@ -537,6 +332,10 @@ sandbox = "workspace-write"
             .unwrap();
         let registration = kernel.snapshot(&addr).unwrap().plugins.remove(0);
         assert_eq!(registration["needs_trust"], true);
+        assert_eq!(registration["capabilities"], json!(["tools"]));
+        assert!(registration["permissions"].as_array().unwrap().contains(
+            &json!({"verb": "Adds", "detail": "repo.tool", "risk": "plain"})
+        ));
         assert_eq!(
             registration["sandbox_summary"],
             format!("Runs inside the OS sandbox. {mode}. Network off.")

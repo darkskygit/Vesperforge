@@ -26,7 +26,6 @@ version = "1"
 entry = "plugin.js"
 
 [capabilities]
-levels = ["L1"]
 tools = ["test.echo"]
 "#;
 const SCRIPT: &str = r#"
@@ -317,28 +316,21 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
 }
 
 #[test]
-fn manifest_requires_l1_for_worker_tools_and_guards() {
+fn worker_tools_and_guards_require_a_worker() {
     let root = tempfile::tempdir().unwrap();
     for (capability, pointer) in [
-        ("tools = [\"test.echo\"]", "/capabilities"),
-        ("points = [\"tool_guard\"]", "/capabilities"),
+        ("tools = [\"test.echo\"]", "/capabilities/tools/0"),
+        ("points = [\"tool_guard\"]", "/capabilities/points/0"),
     ] {
         let manifest = format!(
-            "id = \"test.worker\"\nversion = \"1\"\nentry = \"plugin.js\"\n\
-             [capabilities]\nlevels = [\"L0\"]\n{capability}\n",
+            "id = \"test.worker\"\nversion = \"1\"\n[capabilities]\n{capability}\n",
         );
         let dir = write_plugin(root.path(), "fixture", &manifest, SCRIPT);
         let Err(err) = PluginPreview::read(root.path(), &dir) else {
-            panic!("worker accepted an L1 capability without L1");
+            panic!("accepted a process capability without a worker");
         };
         assert_eq!(err.pointer, pointer);
     }
-    let manifest = MANIFEST.replace("entry = \"plugin.js\"\n", "");
-    let dir = write_plugin(root.path(), "fixture", &manifest, SCRIPT);
-    let Err(err) = PluginPreview::read(root.path(), &dir) else {
-        panic!("declarative plugin accepted a process tool");
-    };
-    assert_eq!(err.pointer, "/capabilities/tools");
 }
 
 #[test]

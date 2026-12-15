@@ -35,7 +35,8 @@ const TEXT: &str = "one two\n'\"; $(printf expanded) *";
 const MANIFEST: &str = r#"
 id = "fixture"
 version = "1"
-capabilities = ["L0"]
+[capabilities]
+tools = ["fixture_print"]
 
 [[cli_tool]]
 name = "fixture_print"

@@ -391,7 +391,8 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
 const SURFACE_MANIFEST: &str = r#"
 id = "demo-surface"
 version = "1.0"
-capabilities = ["L0", "L4"]
+[capabilities]
+slots = ["sidebar.right"]
 
 [[section]]
 key = "demo.instructions"
@@ -441,169 +442,6 @@ async fn web_snapshot(client: &reqwest::Client, base: &str, addr: &Value) -> Val
             .unwrap(),
     )
     .await
-}
-
-#[tokio::test]
-async fn recovery_preserves_theme_diagnostics_after_the_plugin_changes() {
-    use std::fs;
-    use vf_harness::kernel::Cursor;
-    use vf_harness_proto::events::ServerEvent;
-
-    fn breaker_log(html: &str) -> &str {
-        let (_, after_title) = html.split_once(">Breaker log</h2>").unwrap();
-        let (section, _) = after_title.split_once("</section>").unwrap();
-        let (_, body) = section.split_once("<code>").unwrap();
-        body.split_once("</code>").unwrap().0
-    }
-
-    let data = tempfile::tempdir().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let manifest = workspace.path().join(".vf/plugin.toml");
-    let malformed = workspace
-        .path()
-        .join(".vf/plugins/malformed-theme/plugin.toml");
-    fs::create_dir_all(malformed.parent().unwrap()).unwrap();
-    fs::write(
-        &manifest,
-        r##"id = "demo-theme"
-version = "1"
-[theme.colors]
-fixture-token = "#123456"
-"##,
-    )
-    .unwrap();
-
-    let client = reqwest::Client::new();
-    let kernel = web_kernel(data.path(), Arc::new(Echo));
-    let base = serve_router(router(kernel.clone())).await;
-    let addr = json_response(
-        post_json(
-            &client,
-            format!("{base}/v1/sessions"),
-            json!({"cwd": workspace.path()}),
-        )
-        .await,
-    )
-    .await;
-    let session_addr = serde_json::from_value(addr.clone()).unwrap();
-    let initial = web_snapshot(&client, &base, &addr).await;
-    let plugin = &initial["plugins"][0];
-    assert_eq!(plugin["plugin_id"], "demo-theme");
-    assert!(plugin["diagnostic"].is_null());
-    let old_hash = plugin["content_hash"].as_str().unwrap();
-    let initial_seq = initial["last_seq"].as_u64().unwrap();
-    let action = json_response(
-        post_json(
-            &client,
-            format!("{base}/v1/commands"),
-            json!({
-                "type": "action", "addr": addr, "instance": "host", "op": "reload-demo-theme",
-                "view_revision": initial["view_revision"], "action_id": "reload_plugin",
-                "input": {"plugin_id": "demo-theme", "content_hash": old_hash},
-            }),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(action["status"], "accepted");
-
-    let mut events = kernel
-        .subscribe(&session_addr, Cursor::After(initial_seq))
-        .unwrap();
-    let reloaded = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = events.next().await {
-            if let ServerEvent::DocPatch {
-                scope,
-                plugin_id,
-                value,
-                ..
-            } = event.ev
-                && scope == "plugin_reload"
-                && plugin_id == "demo-theme"
-                && value["status"] == "succeeded"
-            {
-                return value;
-            }
-        }
-        panic!("event stream ended before the theme reloaded");
-    })
-    .await
-    .unwrap();
-    assert_eq!(reloaded["content_hash"], old_hash);
-    assert_eq!(
-        reloaded["theme_diagnostics"],
-        json!([
-            {"code": "unknown_token", "token": "fixture-token", "theme": "light"},
-            {"code": "unknown_token", "token": "fixture-token", "theme": "dark"},
-        ])
-    );
-
-    fs::write(
-        &malformed,
-        r##"id = "malformed-theme"
-version = "1"
-[theme.colors]
-"<fixture&>" = "#123456"
-"##,
-    )
-    .unwrap();
-    let recovery = format!(
-        "{base}/recovery?session={}&branch={}",
-        addr["session"].as_str().unwrap(),
-        addr["branch"].as_str().unwrap()
-    );
-    let get_recovery = || async {
-        let before = kernel.snapshot(&session_addr).unwrap().last_seq;
-        let response = client.get(&recovery).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        assert!(
-            response.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/html")
-        );
-        let html = response.text().await.unwrap();
-        assert!(html.contains("/theme/colors/&lt;fixture&amp;&gt;"));
-        assert!(
-            !html.contains("<fixture&>") && !html.contains("<script") && !html.contains(".wasm")
-        );
-        assert_eq!(kernel.snapshot(&session_addr).unwrap().last_seq, before);
-        html
-    };
-
-    let original_html = get_recovery().await;
-    let history = breaker_log(&original_html);
-    let short_hash = old_hash.get(..8).unwrap();
-    assert_eq!(history.lines().count(), 2, "{history}");
-    for theme in ["light", "dark"] {
-        let expected = format!(
-            "  demo-theme  {short_hash}  theme self check (informational)  unknown_token  fixture-token  {theme}\n"
-        );
-        assert_eq!(history.matches(&expected).count(), 1, "{history}");
-    }
-    assert_eq!(breaker_log(&get_recovery().await), history);
-
-    fs::write(&manifest, "id = \"demo-theme\"\nversion = \"2\"\n").unwrap();
-    let current = web_snapshot(&client, &base, &addr).await;
-    let active = current["plugins"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|plugin| plugin["plugin_id"] == "demo-theme")
-        .unwrap();
-    assert_ne!(active["content_hash"].as_str().unwrap(), old_hash);
-    assert_eq!(breaker_log(&get_recovery().await), history);
-
-    fs::remove_file(manifest).unwrap();
-    let removed = web_snapshot(&client, &base, &addr).await;
-    assert!(
-        removed["plugins"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|plugin| plugin["plugin_id"] != "demo-theme")
-    );
-    assert_eq!(breaker_log(&get_recovery().await), history);
 }
 
 #[cfg(unix)]
@@ -897,6 +735,10 @@ async fn corrected_manifest_reloads_by_its_diagnostic_directory() {
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     let good = r#"id = "real-id"
 version = "1"
+
+[capabilities]
+slots = ["sidebar.right"]
+
 [[view]]
 id = "panel"
 title = "Panel"

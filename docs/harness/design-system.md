@@ -168,7 +168,7 @@ Type scale at the default `text-base` of 13 px. Every step scales by `text-base 
 | `xl` | 20 / 28 | Empty state workspace name |
 | `code` | 12 / 20, monospaced | Code, paths, commands, numbers |
 
-The web client can set a font scale from 1.0 to 1.5. It multiplies `text-base` after the override clamp, so layout, wrapping and hit regions follow it while a theme override still cannot pass 16 px.
+The web client can set a font scale from 1.0 to 1.5. It multiplies `text-base` after resolving theme tokens, so layout, wrapping and hit regions follow that scale.
 
 Weights: 400 body, 500 names, the current item and prompt blocks, 600 the empty state workspace name. Code never uses bold except syntax emphasis.
 
@@ -182,7 +182,7 @@ Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The 
 
 ## 5. Theme override safety clamp
 
-Plugins and user themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
+User themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
 
 `host-island-height` is locked for every origin. `ok`, `warn`, `warn-dot`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than glass, a separator, `hover` or `selected` is rejected with `invalid_color`. `glass-thick` keeps an alpha of at least 0.80. A lower request is raised to 0.80 and emits `alpha_clamped`.
 
@@ -215,8 +215,6 @@ The search always ends: black or white reaches at least 4.58 against any opaque 
 | `image.max_width` | 16 px to the slot width |
 | `image.max_height` | 16 to 1600 px |
 | `surface.height` | 120 to 1600 px, default 320 |
-
-Diagnostics go to the plugin health of the host menu (section 8.2), to `plugin_reload` self check output and to the breaker log on `/recovery`. Reload and recovery check each plugin separately against the built-in light and dark themes at a 900 px reference height. Each check reports up to 32 distinct diagnostics per theme with only the code, token name and theme. Recovery shows the 50 newest diagnostic entries from successful reloads in the session, including entries for removed plugins. Theme diagnostics are advisory and leave publication and plugin failure counts unchanged.
 
 ## 6. Shell layout and slots
 
@@ -949,9 +947,9 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 |---|---|
 | A `.vf/` plugin declares Tier B (`entry = "plugin.js"`) or Tier C1 (`run = [...]` or `[[cli_tool]]`) and `(workspace, plugin_id, content_hash)` is not in the trust table | Plugin loads in read-only preview. Modal variant "New plugin". |
 | The plugin id is trusted for this workspace but its `content_hash` changed | Plugin loads in read-only preview. The old hash is not used either. Modal variant "Changed plugin". |
-| Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) or Tier C2 (`uses = "name@version"`, trusted through the user global install) | No modal. |
+| Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) or Tier C2 (a service in `capabilities.uses_services`, trusted through the user global install) | No modal. |
 
-Read-only preview shows static `ViewSpec` contributions. Registered project themes, keybindings and slash commands use the active content hash. The host clears them when their registration loses trust, is disabled or is removed. The host also clears them in Safe mode. No process or MCP server starts in preview.
+Read-only preview shows static `ViewSpec` contributions. Registered project key bindings and slash commands use the active content hash. The host clears them when their registration loses trust, is disabled or is removed. The host also clears them in Safe mode. No process or MCP server starts in preview.
 
 Opening policy: the modal opens on its own once, at session load, for each pending `(plugin_id, content_hash)`. It never opens while a text input has focus and a non empty draft. In that case, and after `Keep read-only preview`, the request stays in the host menu (section 8.2, group "Needs trust") and opens from there. A hash change during a running session (for example the agent edits `.vf/plugins/*`) does not open the modal mid run. It updates the host menu and its dot only.
 
@@ -963,15 +961,15 @@ Opening policy: the modal opens on its own once, at session load, for each pendi
    |                                                                            |
    |  repo.check                                                                |
    |  .vf/plugins/repo-check/plugin.toml                                        |
-   |  [Tier C1  Project command]  [L0] [L1] [L2a] [L4]                          |
+   |  [Tier C1  Project command]  [tools] [hooks] [views]                       |
    |                                                                            |
    |  Fingerprint  sha256 3f9a 1c2b 7e40 d1aa                         [Copy]    |
    |                                                                            |
    |  Permissions                                                               |
    |  [!] Runs      ./tools/check.sh --json                        high          |
-   |  [!] Rewrites  arguments of bash, edit before the guard       elevated      |
-   |  [.] Adds      tool repo_check                                              |
-   |  [.] Renders   render.tool:edit, sidebar.right panel                        |
+   |  [!] Rewrites  prepare_tool_args                              elevated     |
+   |  [.] Adds      repo_check                                                  |
+   |  [.] Renders   render.tool:edit                                            |
    |  Runs inside the OS sandbox. Workspace write. Network off.                 |
    |                                                                            |
    |  Trust applies to this workspace and this exact content.                   |
@@ -1003,7 +1001,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Plugin id | Mono `base` (13/20) weight 500 `ink`. Never truncated. Wraps if longer than the dialog. |
 | Manifest path | `sm` `ink-3`, relative to the workspace root. |
 | Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `sep` outline, `ink` text. Tier C1 "Tier C1  Project command": 1 px `warn` outline and `warn` text (4.98 Light, 7.84 Dark on `card-raised`). |
-| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Badges are neutral on purpose because levels classify surface area, not privilege ([architecture section 5](architecture.md#5-plugin-declarations-and-publication)). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
+| Capability badges | Show one pill per enabled category in kernel order `commands`, `tools`, `hooks`, `views`, `state`, `services`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Permission rows show risk. The sandbox line shows the effective policy. Gap 1u, wraps. |
 | Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
 | Changed callout | `well` fill, `radius-block`, 2 px left rule `warn`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `warn` (4.34 Light, 9.78 Dark on `well`, below 4.5 in Light, see 3.5). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `ink` with the risk tag, `Removes` values in `ink-3`. With no permission change the callout says "Same permissions. Only the content changed." |
 | Permissions | Section label "Permissions" `sm` weight 500 `ink`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `ink-3`), detail in mono `sm` `ink`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `accent`). |
@@ -1012,21 +1010,20 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Scope note | `sm` `ink-3`. Fixed copy as in the layout. Trust applies to one workspace, plugin ID and content hash (`workspace`, `plugin_id`, `content_hash`). |
 | Buttons | Safe: "Keep read-only preview", `well` fill, `ink`. Approving: "Trust this hash", `accent-fill` fill, `on-accent` (5.99 Light, 8.31 Dark), with the keycap "⌘↵" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
 
-Risk mapping (computed by the kernel from the manifest, the client only renders it):
+The kernel maps each contribution to a permission row.
 
 | Manifest entry | Verb | Risk |
 |---|---|---|
-| Tier C1 `run` argv | Runs | high |
-| Network on in the plugin sandbox | Network | high |
-| Write roots outside the workspace | Writes | high |
-| L2b `driver` | Drives | high |
-| L1 `prepare_tool_args` or `pre_request` | Rewrites | elevated |
-| L1 `tool_guard` | Votes on | elevated |
-| L3 `global` scope state | Stores | elevated |
-| L1 custom tool | Adds | plain |
-| L2a hooks | Hooks | plain |
-| L3 `branch`, `session`, `run` state | Stores | plain |
-| L4 slots | Renders | plain |
+| Command carrier or CLI tool | Runs | high |
+| `driver` | Drives | high |
+| JavaScript worker or isolated browser surface | Runs | elevated |
+| `prepare_tool_args` or `pre_request` | Rewrites | elevated |
+| `tool_guard` or `pre_tool` | Votes on | elevated |
+| Slash command or worker tool | Adds | plain |
+| Other hooks | Hooks | plain |
+| Branch and session state | Stores | plain |
+| View slot | Renders | plain |
+| User service | Uses | plain |
 
 #### Outcomes
 

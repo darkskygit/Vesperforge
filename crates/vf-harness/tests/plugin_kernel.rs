@@ -24,7 +24,10 @@ use vf_harness_proto::tree::SessionAddr;
 const DECLARATIVE: &str = r#"
 id = "repo.example"
 version = "1.0"
-capabilities = ["L0", "L4"]
+[capabilities]
+commands = ["audit"]
+points = ["tool_guard", "pre_tool"]
+slots = ["sidebar.right"]
 
 [[command]]
 name = "audit"
@@ -105,6 +108,26 @@ fn core(text: &str) -> Contribution {
 #[test]
 fn static_diagnostics_identify_the_exact_declaration() {
     for (manifest, pointer) in [
+        (
+            "id = \"sample\"\nversion = \"1\"\ncapabilities = [\"L0\"]".to_owned(),
+            "/capabilities",
+        ),
+        (
+            "id = \"sample\"\nversion = \"1\"\nlevels = [\"L0\"]".to_owned(),
+            "/levels",
+        ),
+        (
+            "id = \"sample\"\nversion = \"1\"\n[capabilities]\nlevels = [\"L0\"]".to_owned(),
+            "/capabilities/levels",
+        ),
+        (format!("{DECLARATIVE}\n[theme]\n"), "/theme"),
+        (DECLARATIVE.replace("commands = [\"audit\"]", ""), "/command/0/name"),
+        (DECLARATIVE.replace("points = [\"tool_guard\", \"pre_tool\"]", ""), "/rule/0/point"),
+        (DECLARATIVE.replace("slots = [\"sidebar.right\"]", ""), "/view/0/spec/slot"),
+        (
+            "id = \"sample\"\nversion = \"1\"\nuses = \"metrics\"".to_owned(),
+            "/capabilities/uses_services",
+        ),
         (
             DECLARATIVE.replace("when = \"true\"", "when = \"(\""),
             "/rule/0/when",
@@ -457,7 +480,6 @@ version = "1"
 run = ["./worker"]
 
 [capabilities]
-levels = ["L0", "L1"]
 tools = ["repo.check"]
 sandbox = "workspace-write"
 

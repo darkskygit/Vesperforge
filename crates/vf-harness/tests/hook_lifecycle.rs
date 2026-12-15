@@ -703,7 +703,7 @@ fn native_available() -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn install_hook(f: &Fixture, op: &str, level: &str, point: &str, body: &str) {
+async fn install_hook(f: &Fixture, op: &str, point: &str, body: &str) {
     use vf_harness::ext::reload::PluginPreview;
     let root = f.dir.path().canonicalize().unwrap();
     let dir = root.join(".vf/plugins/fixture");
@@ -715,7 +715,6 @@ async fn install_hook(f: &Fixture, op: &str, level: &str, point: &str, body: &st
 version = "1"
 entry = "plugin.js"
 [capabilities]
-levels = ["{level}"]
 points = ["{point}"]
 "#
         ),
@@ -785,7 +784,6 @@ async fn malformed_worker_replies_count_once_and_quarantine_only_that_hash() {
         install_hook(
             &f,
             &format!("trust-{index}"),
-            "L1",
             "pre_request",
             &format!("return {reply}"),
         )
@@ -992,7 +990,6 @@ async fn disabling_a_project_while_the_model_runs_prevents_its_pinned_yield_hook
     install_hook(
         &f,
         "trust",
-        "L2",
         "on_yield",
         "throw Error('unexpected call')",
     )
@@ -1029,7 +1026,6 @@ async fn oversized_prepare_input_refuses_the_call_without_a_provider_strike() {
     install_hook(
         &f,
         "trust",
-        "L1",
         "prepare_tool_args",
         "return {args:{key:'fast'}}",
     )
@@ -1439,7 +1435,7 @@ async fn host_driver_conflicts_only_with_the_project_in_its_workspace_on_open_an
         .open(other.path().to_owned(), host())
         .await
         .unwrap();
-    install_hook(&f, "trust", "L2", "driver", "return {kind:'finish'};").await;
+    install_hook(&f, "trust", "driver", "return {kind:'finish'};").await;
     let driver = |addr: &SessionAddr| {
         f.kernel
             .pin_workspace(addr)

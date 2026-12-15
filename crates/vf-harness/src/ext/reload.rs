@@ -19,7 +19,7 @@ use crate::sandbox::{
 use super::breaker::{CircuitBreaker, Health};
 use super::decl::{CliTemplateTool, Rules, TryReport};
 use super::hooks::HookPoint;
-use super::manifest::{CapabilityLevel, Diagnostic, Manifest, SelfTest, is_guard_point};
+use super::manifest::{Diagnostic, Manifest, SelfTest, is_guard_point};
 use super::proc::{
     Launcher, PluginGuard, Process, ProcessDriver, ProcessHook, ProcessTool, RpcFailure,
     process_points, process_tool_policy,
@@ -360,6 +360,7 @@ pub(crate) struct PublishedPlugin {
     pub manifest: Manifest,
     pub items: Vec<Contribution>,
     pub rules: Arc<Rules>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "The harness does not expose the service peer to clients"))]
     pub(crate) service: Option<Service>,
     has_surfaces: bool,
 }
@@ -642,21 +643,10 @@ async fn prepare(
         _ => None,
     };
     if let Some((pointer, launcher)) = process_entry {
-        for (index, point) in manifest.capabilities.points.iter().enumerate() {
-            if !is_guard_point(point) && HookPoint::parse(point).is_none() && point != "driver" {
-                return Err(Diagnostic::new(
-                    format!("/capabilities/points/{index}"),
-                    "unsupported process point",
-                ));
-            }
-        }
-        if !manifest.capabilities.uses_services.is_empty()
-            || !manifest.capabilities.slots.is_empty()
-            || manifest.capabilities.sandbox == Some(SandboxMode::DangerFullAccess)
-        {
+        if manifest.capabilities.sandbox == Some(SandboxMode::DangerFullAccess) {
             return Err(Diagnostic::new(
-                "/capabilities",
-                "unsupported process capability",
+                "/capabilities/sandbox",
+                "unsupported process sandbox",
             ));
         }
         let entry = content
@@ -683,7 +673,9 @@ async fn prepare(
         let mut advertised = handshake.capabilities;
         let mut declared = manifest.capabilities.clone();
         for capabilities in [&mut advertised, &mut declared] {
+            capabilities.commands.sort();
             capabilities.points.sort();
+            capabilities.slots.sort();
             capabilities.tools.sort();
         }
         if advertised != declared {
@@ -693,7 +685,7 @@ async fn prepare(
                 "process capabilities differ from the manifest",
             ));
         }
-        let supports_state = manifest.levels.contains(&CapabilityLevel::L3);
+        let supports_state = manifest.capabilities.state;
         let mut tools = BTreeSet::new();
         for tool in handshake.tools {
             let spec = tool.spec();
@@ -875,5 +867,110 @@ mod tests {
             .unwrap(),
             Path::new("/tmp/target/release/vesperforge-harness")
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod service_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use vf_harness_proto::tree::SessionAddr;
+
+    const DAEMON: &str = r#"#!/bin/sh
+set -eu
+[ -z "${HOME-}${VF_HARNESS_TOKEN-}" ] || exit 1
+count=0
+while IFS= read -r frame; do
+    case "$frame" in
+        *fictional-host-only*|*fictional-cookie*) exit 1 ;;
+    esac
+    id=$(printf '%s\n' "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
+    case "$frame" in
+        *'"method":"data.get"'*'"params":{"path":"series/latest"}'*)
+            count=$((count+1))
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"count":%s}}\n' "$id" "$count" ;;
+        *'"path":"invalid"'*) printf 'malformed\n' ;;
+        *'"path":"wrong-id"'*) printf '{"jsonrpc":"2.0","id":0,"result":{}}\n' ;;
+        *'"path":"unexpected"'*) printf '{"jsonrpc":"2.0","id":%s,"method":"other","result":{}}\n' "$id" ;;
+        *) exit 2 ;;
+    esac
+done
+"#;
+
+    #[tokio::test]
+    async fn installed_service_pins_grants_and_gives_each_lease_a_fresh_peer() {
+        #[cfg(target_os = "linux")]
+        if !crate::sandbox::linux::probe_landlock_abi().is_ok_and(|abi| abi >= 3) {
+            assert!(std::env::var_os("VF_REQUIRE_OS_SANDBOX").is_none());
+            return;
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let workspace = project.path().canonicalize().unwrap();
+        let directory = Path::new(".vf");
+        let project_dir = workspace.join(directory);
+        std::fs::create_dir(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("plugin.toml"),
+            r#"id = "charts"
+version = "1"
+[capabilities]
+uses_services = ["metrics"]
+"#,
+        ).unwrap();
+        let preview = PluginPreview::read(&workspace, directory).unwrap();
+        let installation = data.path().join("services/metrics");
+        std::fs::create_dir_all(&installation).unwrap();
+        let daemon_path = installation.join("daemon");
+        std::fs::write(&daemon_path, DAEMON).unwrap();
+        let config = installation.join("service.toml");
+        let grant = format!(
+            r#"sha256 = "{:x}"
+[[grant]]
+workspace = {:?}
+plugin_id = "charts"
+content_hash = "{}"
+"#,
+            Sha256::digest(DAEMON),
+            workspace.to_str().unwrap(),
+            preview.content_hash,
+        );
+        std::fs::write(&config, &grant).unwrap();
+
+        let trust = Arc::new(TrustStore::json_file(data.path().join("plugin-trust.json")).unwrap());
+        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
+        let registry = Registry::new(Vec::new());
+        registry.plugin_reload(&host, &workspace, directory).await.unwrap();
+
+        let addr = SessionAddr { session: "service".into(), branch: "main".into() };
+        let snapshot = registry.pin_for_workspace(&addr, &workspace, &BTreeSet::new());
+        let authorized = snapshot.service_grant("charts").unwrap();
+        assert!(authorized.matches(&snapshot.service_grant("charts").unwrap()));
+        let blocked = registry.pin_for_workspace(&addr, &workspace, &BTreeSet::from(["charts".into()]));
+        assert!(blocked.service_grant("charts").is_none());
+
+        let mut first = authorized.prepare().unwrap().spawn().unwrap();
+        let mut second = authorized.prepare().unwrap().spawn().unwrap();
+        assert_eq!(
+            first.get("series/latest").await.unwrap(),
+            serde_json::json!({"count": 1})
+        );
+        assert_eq!(
+            second.get("series/latest").await.unwrap(),
+            serde_json::json!({"count": 1})
+        );
+        assert_eq!(
+            first.get("series/latest").await.unwrap(),
+            serde_json::json!({"count": 2})
+        );
+        assert!(second.get("wrong-id").await.is_err());
+        second.stop().await.unwrap();
+
+        trust.grant(&workspace, "charts", &preview.content_hash).unwrap();
+        assert!(!authorized.matches(&snapshot.service_grant("charts").unwrap()));
+        std::fs::write(&daemon_path, "changed worker").unwrap();
+        assert!(snapshot.service_grant("charts").is_none());
+        first.stop().await.unwrap();
     }
 }

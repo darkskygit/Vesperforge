@@ -79,15 +79,15 @@ impl Fixture {
         directory: &str,
         id: &str,
         runner: &str,
-        levels: &[&str],
         points: &[&str],
+        state: bool,
     ) -> PathBuf {
         let directory = self.workspace().join(directory);
         fs::create_dir_all(&directory).unwrap();
         fs::write(
             directory.join("plugin.toml"),
             format!(
-                "id = {id:?}\nversion = \"1\"\n{runner}\n\n[capabilities]\nlevels = {levels:?}\npoints = {points:?}\n"
+                "id = {id:?}\nversion = \"1\"\n{runner}\n\n[capabilities]\npoints = {points:?}\nstate = {state}\n"
             ),
         )
         .unwrap();
@@ -98,13 +98,13 @@ impl Fixture {
         &self,
         directory: &str,
         id: &str,
-        levels: &[&str],
         points: &[&str],
+        state: bool,
         sandbox: Option<SandboxMode>,
         body: &str,
     ) -> PathBuf {
-        let directory = self.plugin(directory, id, "run = [\"./worker\"]", levels, points);
-        let mut capabilities = json!({ "points": points });
+        let directory = self.plugin(directory, id, "run = [\"./worker\"]", points, state);
+        let mut capabilities = json!({ "points": points, "state": state });
         if let Some(sandbox) = sandbox {
             let mode = json!(sandbox);
             capabilities["sandbox"] = mode.clone();
@@ -142,15 +142,15 @@ esac
         &self,
         directory: &str,
         id: &str,
-        levels: &[&str],
         points: &[&str],
+        state: bool,
         body: &str,
     ) -> PathBuf {
-        let directory = self.plugin(directory, id, "entry = \"plugin.js\"", levels, points);
+        let directory = self.plugin(directory, id, "entry = \"plugin.js\"", points, state);
         fs::write(
             directory.join("plugin.js"),
             format!(
-                "exports.capabilities = {{ points: {} }};\nexports.tools = [];\n{body}",
+                "exports.capabilities = {{ points: {}, state: {state} }};\nexports.tools = [];\n{body}",
                 json!(points),
             ),
         )
@@ -206,14 +206,13 @@ async fn command_and_js_publish_only_declared_hooks_in_order() {
         "after_run",
         "park",
     ];
-    let levels = ["L1", "L2"];
     let noop = reply(json!({}));
     let acknowledged = reply(json!({"text": "command"}));
     let command = fixture.command(
         "command",
         "test.a",
-        &levels,
         &points,
+        false,
         None,
         &format!(
             r#"*'"method":"hook.invoke"'*'"marker":"fixture"'*) printf '%s\n' '{acknowledged}' ;;
@@ -223,8 +222,8 @@ async fn command_and_js_publish_only_declared_hooks_in_order() {
     let javascript = fixture.javascript(
         "javascript",
         "test.z",
-        &levels,
         &points,
+        false,
         r#"exports.hook = (point, input) => {
             if (input.marker === "fixture") return { text: point };
             return {};
@@ -273,8 +272,8 @@ async fn bad_hook_replies_quarantine_only_their_exact_provider() {
     let failing = fixture.javascript(
         "failing",
         "test.failing",
-        &["L1"],
         &["on_input"],
+        false,
         r#"exports.hook = (point, input) => {
             if (input.mode === "throw") throw Error("fixture");
             if (input.mode === "invalid") return { text: 42 };
@@ -284,8 +283,8 @@ async fn bad_hook_replies_quarantine_only_their_exact_provider() {
     let healthy = fixture.javascript(
         "healthy",
         "test.healthy",
-        &["L1"],
         &["on_input"],
+        false,
         r#"exports.hook = () => ({ text: "healthy" });"#,
     );
     let bad = fixture.grant(&failing);
@@ -369,8 +368,8 @@ async fn bad_hook_replies_quarantine_only_their_exact_provider() {
     let revised = fixture.javascript(
         "replacement",
         "test.failing",
-        &["L1"],
         &["on_input"],
+        false,
         r#"exports.hook = () => ({ text: "recovered" });"#,
     );
     let recovered = fixture.grant(&revised);
@@ -403,8 +402,8 @@ async fn an_older_step_keeps_its_provider_but_obeys_live_trust() {
         fixture.javascript(
             directory,
             "test.versioned",
-            &["L1"],
             &["on_input"],
+            false,
             &format!(r#"exports.hook = () => ({{ text: {value:?} }});"#),
         )
     };
@@ -467,8 +466,8 @@ async fn command_hooks_use_read_only_policy_even_with_tool_write_capability() {
     let directory = fixture.command(
         "writer",
         "test.writer",
-        &["L1"],
         &["on_input"],
+        false,
         Some(SandboxMode::WorkspaceWrite),
         &format!(
             r#"*'"method":"hook.invoke"'*)
@@ -498,8 +497,8 @@ async fn only_an_authorized_lifecycle_boundary_gets_state_and_effects() {
     let path = fixture.javascript(
         "stateful",
         "test.state",
-        &["L1", "L2", "L3"],
         &["on_input", "after_run"],
+        true,
         r#"exports.hook = (point, input, state) => {
             const patch = [{scope: "branch", key: "example", op: "set", value: null}];
             if (point === "after_run") {
@@ -544,8 +543,8 @@ async fn drivers_require_an_export_and_allow_only_one_external_provider() {
     let driver = fixture.javascript(
         "driver",
         "test.driver",
-        &["L2"],
         &["driver"],
+        false,
         r#"exports.driver = input => ({
             kind: input.phase === "ready" ? "call_model" : "run_tools"
         });"#,
@@ -575,7 +574,7 @@ async fn drivers_require_an_export_and_allow_only_one_external_provider() {
             ReloadStage::Publication,
         ),
     ] {
-        let path = fixture.javascript(directory, "test.other", &["L2"], &["driver"], script);
+        let path = fixture.javascript(directory, "test.other", &["driver"], false, script);
         fixture.grant(&path);
         let reload = fixture
             .registry
@@ -609,8 +608,8 @@ async fn external_driver_conflicts_preserve_the_first_publication_in_every_order
                 let path = fixture.javascript(
                     id,
                     id,
-                    &["L2"],
                     &["driver"],
+                    false,
                     r#"exports.driver = () => ({kind: "finish"});"#,
                 );
                 fixture.grant(&path);
@@ -774,8 +773,8 @@ async fn provider_start_and_reserved_exit_failures_do_not_strike_the_plugin() {
     let plugin = fixture.command(
         "early-exit",
         "fixture.early",
-        &["L1"],
         &["on_input"],
+        false,
         None,
         &format!(r#"*'"method":"hook.invoke"'*) printf '%s\n' '{response}' ;;"#),
     );
@@ -860,8 +859,8 @@ async fn illegal_js_driver_directives_quarantine_once_per_run_and_fall_back_to_c
     let path = fixture.javascript(
         ".vf/plugins/illegal",
         "fixture.illegal",
-        &["L2"],
         &["driver"],
+        false,
         r#"exports.driver = input => ({kind: input.phase === "ready" ? "run_tools" : "finish"});"#,
     );
     let preview = fixture.grant(&path);

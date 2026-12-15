@@ -1681,7 +1681,8 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       await mkdir(plugin, { recursive: true });
       await writeFile(join(plugin, "plugin.toml"), `id = "demo-dock"
 version = "1.0"
-capabilities = ["L0"]
+[capabilities]
+slots = ["composer.dock"]
 [[view]]
 id = "hint"
 title = "Hint"

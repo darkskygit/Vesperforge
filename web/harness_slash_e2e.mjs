@@ -15,7 +15,6 @@ import {
 const { harnessBin, webDir, screenshotsDir, replay } = await fixtureOptions("web/harness_slash_e2e.mjs", {
   slash: "1200x757", stream: "1200x757",
 });
-const projectBackground = replay?.theme === "dark" ? "#21202C" : "#FFF8FD";
 
 function launch(bin, args, announcement, env) {
   const child = spawn(bin, args, { env, stdio: ["ignore", "ignore", "pipe"] });
@@ -149,6 +148,9 @@ async function runSlash() {
 id = "repo.slash"
 version = "1"
 
+[capabilities]
+commands = ["audit", "tree"]
+
 [[command]]
 name = "audit"
 description = "Review the current changes"
@@ -162,9 +164,6 @@ template = 'This fixture must not send'
 [[keybinding]]
 chord = "Mod+Alt+J"
 command = "audit"
-
-[theme.colors]
-paper = "${projectBackground}"
 `);
 
   mock.listen(0, "127.0.0.1");
@@ -283,7 +282,6 @@ paper = "${projectBackground}"
       item.rect.w === width && item.rect.h === height)?.color;
   })()`;
   const defaultBackground = (await api("/assets/theme-tokens.json")).themes[replay?.theme ?? "light"].paper.hex;
-  assert.notEqual(projectBackground, defaultBackground);
   const addr = await api("/v1/sessions", { cwd: workspace });
   const other = await api("/v1/sessions", { cwd: otherWorkspace });
 
@@ -395,7 +393,7 @@ paper = "${projectBackground}"
     console.log(`PASS scene ${replay.scene}`);
     return;
   }
-  await assertBackground(projectBackground);
+  await assertBackground(defaultBackground);
   await type("/aud");
   await visible("project command and description", `(${hit("/audit")}) &&
     [...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item => item.op === "text" && item.text.includes("Review the current changes"))`);
@@ -480,12 +478,12 @@ paper = "${projectBackground}"
   await visible("enabled project command restored by SSE", `
     slashFixture.events.some(event => event.type === "doc_patch" && event.value?.disabled === false &&
       event.plugin_id === "repo.slash") && (${hit("/audit")})`);
-  await assertBackground(projectBackground);
+  await assertBackground(defaultBackground);
   await toggleSafeMode(addr, true);
   await assertBuiltinsOnly();
   await assertBackground(defaultBackground);
   await toggleSafeMode(addr, false);
-  await assertBackground(projectBackground);
+  await assertBackground(defaultBackground);
   await typeFresh("/");
   await visible("re-enabled project command", hit("/audit"));
   await rm(manifestPath);
@@ -587,7 +585,7 @@ paper = "${projectBackground}"
   assert.equal(cdp.prompts.length, 4);
   await cdp.send("Fetch.disable");
   assert.deepEqual(cdp.errors, []);
-  console.log("PASS Wasm slash actions, rendered theme transitions, and delayed fork navigation");
+  console.log("PASS Wasm slash actions, default theme, and delayed fork navigation");
 }
 
 try {

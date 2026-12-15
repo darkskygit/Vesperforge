@@ -900,8 +900,8 @@ fn render_trust_body(
     );
     bx += tier_w + 2.0 * u;
 
-    for cap in ordered_capabilities(&t.req.capabilities) {
-        let cw = measurer.measure_width(&cap, xs.size, false) + 3.0 * u;
+    for cap in &t.req.capabilities {
+        let cw = measurer.measure_width(cap, xs.size, false) + 3.0 * u;
         if bx + cw > x + w {
             bx = x;
             y += 24.0;
@@ -911,7 +911,7 @@ fn render_trust_body(
         scene.text(
             crect.x + 1.5 * u,
             crect.y + 2.0,
-            cap,
+            cap.clone(),
             theme.color(mode, "ink"),
             xs.size,
             xs.line_height,
@@ -1842,22 +1842,6 @@ fn draw_risk_tag(
         false,
         Some(ww + 4.0),
     );
-}
-
-fn ordered_capabilities(caps: &[String]) -> Vec<String> {
-    let order = ["L0", "L1", "L2a", "L2b", "L3", "L4"];
-    let mut out = Vec::new();
-    for &lvl in &order {
-        if caps.iter().any(|c| c == lvl) {
-            out.push(lvl.to_owned());
-        }
-    }
-    for cap in caps {
-        if !order.contains(&cap.as_str()) && !out.contains(cap) {
-            out.push(cap.clone());
-        }
-    }
-    out
 }
 
 fn format_keeps_summary(policy: &SandboxPolicy) -> String {

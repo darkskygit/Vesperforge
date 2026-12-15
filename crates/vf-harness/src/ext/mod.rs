@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod loop_driver;
 pub mod manifest;
 pub mod reload;
+#[cfg_attr(not(test), expect(dead_code, reason = "The harness does not expose the service peer to clients"))]
 pub mod services;
 pub mod state;
 pub mod trust;
@@ -1353,6 +1354,9 @@ mod tests {
 id = "example"
 version = "1"
 
+[capabilities]
+points = ["tool_guard", "pre_tool"]
+
 [[rule]]
 point = "tool_guard"
 when = "true"
@@ -1432,6 +1436,9 @@ reason = "project restriction"
 id = "example"
 version = "1"
 
+[capabilities]
+points = ["tool_guard"]
+
 [[rule]]
 point = "tool_guard"
 when = "true"
@@ -1479,6 +1486,9 @@ decision = "allow"
             r#"
 id = "example"
 version = "1"
+
+[capabilities]
+points = ["tool_guard"]
 
 [[rule]]
 point = "tool_guard"
@@ -1558,7 +1568,6 @@ version = "1"
 run = ["worker"]
 
 [capabilities]
-levels = ["L0", "L1"]
 points = ["tool_guard"]
 
 [[rule]]

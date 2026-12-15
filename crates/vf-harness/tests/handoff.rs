@@ -714,7 +714,7 @@ async fn handoff_preserves_prefix_below_hard_line_including_plan_mode() {
             std::fs::create_dir_all(&plugin_dir).unwrap();
             std::fs::write(
                 plugin_dir.join("plugin.toml"),
-                "id = \"fixture.tool\"\nversion = \"1\"\ncapabilities = [\"L0\"]\n\n\
+                "id = \"fixture.tool\"\nversion = \"1\"\n[capabilities]\ntools = [\"fixture_print\"]\n\n\
                  [[cli_tool]]\nname = \"fixture_print\"\ndescription = \"Print one argument\"\n\
                  argv = [\"/usr/bin/printf\", \"<%s>\", { param = \"text\" }]\n",
             )

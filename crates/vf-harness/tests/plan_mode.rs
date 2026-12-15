@@ -1200,7 +1200,7 @@ async fn plan_mode_keeps_plugins_with_a_wider_boundary_out_of_the_run() {
     let hook = project_plugin(
         &workspace,
         "hook",
-        "id = \"fixture.hook\"\nversion = \"1\"\nrun = [\"./worker\"]\n\n[capabilities]\nlevels = [\"L1\"]\npoints = [\"pre_request\"]\nsandbox = \"workspace-write\"\n",
+        "id = \"fixture.hook\"\nversion = \"1\"\nrun = [\"./worker\"]\n\n[capabilities]\npoints = [\"pre_request\"]\nsandbox = \"workspace-write\"\n",
     );
     let handshake = json!({"jsonrpc": "2.0", "id": 1, "result": {
         "capabilities": {"points": ["pre_request"], "sandbox": "workspace-write"},
@@ -1218,7 +1218,7 @@ async fn plan_mode_keeps_plugins_with_a_wider_boundary_out_of_the_run() {
     let tool = project_plugin(
         &workspace,
         "tool",
-        "id = \"fixture.tool\"\nversion = \"1\"\ncapabilities = [\"L0\"]\n\n[[cli_tool]]\nname = \"fixture_print\"\ndescription = \"Print one argument\"\nargv = [\"/usr/bin/printf\", \"<%s>\", { param = \"text\" }]\n",
+        "id = \"fixture.tool\"\nversion = \"1\"\n[capabilities]\ntools = [\"fixture_print\"]\n\n[[cli_tool]]\nname = \"fixture_print\"\ndescription = \"Print one argument\"\nargv = [\"/usr/bin/printf\", \"<%s>\", { param = \"text\" }]\n",
     );
     let kernel = builtin::start_kernel(
         dir.path().join("data"),

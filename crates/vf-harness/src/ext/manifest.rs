@@ -1,6 +1,6 @@
 //! Parse and validate declarative plugin manifests before any provider can run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Component, Path};
 
@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr, validate_template};
 use vf_harness_proto::ext::{L0Rule, PluginCapabilities, PluginRunner, SandboxMode, ToolDecision};
-use vf_harness_proto::view::{PluginView, validate_view_spec, validate_view_title};
+use vf_harness_proto::view::{PluginView, ViewSlot, ViewSpec, validate_view_spec, validate_view_title};
 
 use super::decl::{CliTemplateArg, CliTemplateSpec};
+use super::hooks::HookPoint;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Diagnostic {
@@ -35,15 +36,6 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub enum CapabilityLevel {
-    L0,
-    L1,
-    L2,
-    L3,
-    L4,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
@@ -52,15 +44,6 @@ pub struct CommandSpec {
     pub description: String,
     #[serde(default)]
     pub template: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ThemeSpec {
-    #[serde(default)]
-    pub colors: BTreeMap<String, String>,
-    #[serde(default)]
-    pub geometry: BTreeMap<String, f32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,13 +90,11 @@ pub struct Manifest {
     pub id: String,
     pub version: String,
     pub description: String,
-    pub levels: BTreeSet<CapabilityLevel>,
     pub capabilities: PluginCapabilities,
     pub runner: PluginRunner,
     pub rules: Vec<L0Rule>,
     pub commands: Vec<CommandSpec>,
     pub cli_tools: Vec<CliTemplateSpec>,
-    pub theme: Option<ThemeSpec>,
     pub keybindings: Vec<KeybindingSpec>,
     pub sections: Vec<SectionSpec>,
     pub views: Vec<PluginView>,
@@ -157,49 +138,52 @@ impl ValidatedManifest {
         if version.trim().is_empty() {
             return Err(Diagnostic::new("/version", "version must be nonempty"));
         }
-        let (levels, mut capabilities): (BTreeSet<CapabilityLevel>, PluginCapabilities) =
-            match root.fields.remove("capabilities") {
-                None => ([CapabilityLevel::L0].into(), PluginCapabilities::default()),
-                Some(toml::Value::Array(values)) => (
-                    read_list(values, "/capabilities")?.into_iter().collect(),
-                    PluginCapabilities::default(),
-                ),
-                Some(toml::Value::Table(fields)) => {
-                    let mut table = Table::new(fields, "/capabilities".into());
-                    let levels = table
-                        .list("levels", |value, pointer| {
-                            decode::<CapabilityLevel>(value, &pointer)
-                        })?
-                        .into_iter()
-                        .collect();
-                    let capabilities = PluginCapabilities {
-                        points: table.list("points", decode_name)?,
-                        tools: table.list("tools", decode_name)?,
-                        slots: table.optional("slots")?.unwrap_or_default(),
-                        uses_services: table.optional("uses_services")?.unwrap_or_default(),
-                        sandbox: table.optional("sandbox")?,
-                    };
-                    table.finish()?;
-                    (levels, capabilities)
-                }
-                Some(_) => {
+        if root.fields.contains_key("levels") {
+            return Err(Diagnostic::new("/levels", "use a [capabilities] table"));
+        }
+        let capabilities = match root.fields.remove("capabilities") {
+            None => PluginCapabilities::default(),
+            Some(toml::Value::Table(fields)) => {
+                let mut table = Table::new(fields, "/capabilities".into());
+                if table.fields.contains_key("levels") {
                     return Err(Diagnostic::new(
-                        "/capabilities",
-                        "expected an array or table",
+                        "/capabilities/levels",
+                        "declare each capability directly under [capabilities]",
                     ));
                 }
-            };
+                let capabilities = PluginCapabilities {
+                    commands: table.list("commands", decode_name)?,
+                    tools: table.list("tools", decode_name)?,
+                    points: table.list("points", decode_name)?,
+                    slots: table.list("slots", |value, pointer| decode(value, &pointer))?,
+                    state: table.optional("state")?.unwrap_or_default(),
+                    uses_services: table.list("uses_services", |value, pointer| decode(value, &pointer))?,
+                    sandbox: table.optional("sandbox")?,
+                };
+                table.finish()?;
+                capabilities
+            }
+            Some(_) => {
+                return Err(Diagnostic::new(
+                    "/capabilities",
+                    "expected a [capabilities] table",
+                ));
+            }
+        };
 
         let argv: Option<Vec<String>> = root.optional("run")?;
         let entry: Option<String> = root.optional("entry")?;
         let uses: Option<String> = root.optional("uses")?;
         let service = match capabilities.uses_services.as_slice() {
-            [] => uses,
-            [service] if uses.as_ref().is_none_or(|uses| uses == service) => Some(service.clone()),
+            [] if uses.is_none() => None,
+            [service] if uses.as_ref().is_none_or(|uses| uses == service) => {
+                validate_service_ref(service)?;
+                Some(service.clone())
+            }
             _ => {
                 return Err(Diagnostic::new(
                     "/capabilities/uses_services",
-                    "expected one service reference matching uses",
+                    "expected one declared service matching uses",
                 ));
             }
         };
@@ -230,11 +214,7 @@ impl ValidatedManifest {
                 PluginRunner::JsWorker { entry }
             }
             (None, None) => match service {
-                Some(uses) => {
-                    validate_service_ref(&uses)?;
-                    capabilities.uses_services = vec![uses.clone()];
-                    PluginRunner::ServiceRef { uses }
-                }
+                Some(uses) => PluginRunner::ServiceRef { uses },
                 None => PluginRunner::Declarative,
             },
         };
@@ -247,6 +227,12 @@ impl ValidatedManifest {
                 return Err(Diagnostic::new(
                     format!("{pointer}/point"),
                     "unknown guard point",
+                ));
+            }
+            if !capabilities.points.contains(&point) {
+                return Err(Diagnostic::new(
+                    format!("{pointer}/point"),
+                    "guard point is missing from capabilities.points",
                 ));
             }
             let when: String = rule.required("when")?;
@@ -270,6 +256,12 @@ impl ValidatedManifest {
             let mut command = Table::new(decode(value, &pointer)?, pointer.clone());
             let name: String = command.required("name")?;
             check_name(&format!("{pointer}/name"), &name)?;
+            if !capabilities.commands.contains(&name) {
+                return Err(Diagnostic::new(
+                    format!("{pointer}/name"),
+                    "command is missing from capabilities.commands",
+                ));
+            }
             let spec = CommandSpec {
                 name,
                 description: command.optional("description")?.unwrap_or_default(),
@@ -286,6 +278,12 @@ impl ValidatedManifest {
             let mut tool = Table::new(decode(value, &pointer)?, pointer.clone());
             let name: String = tool.required("name")?;
             check_name(&format!("{pointer}/name"), &name)?;
+            if !capabilities.tools.contains(&name) {
+                return Err(Diagnostic::new(
+                    format!("{pointer}/name"),
+                    "tool is missing from capabilities.tools",
+                ));
+            }
             let description = tool.required("description")?;
             let argv: Vec<toml::Value> = tool.required("argv")?;
             let argv = argv
@@ -302,10 +300,6 @@ impl ValidatedManifest {
             spec.validate(&pointer)?;
             Ok(spec)
         })?;
-        let theme: Option<ThemeSpec> = root.optional("theme")?;
-        if let Some(theme) = &theme {
-            validate_theme(theme)?;
-        }
         let mut chords = BTreeSet::new();
         let keybindings = root.list("keybinding", |value, pointer| {
             let mut binding = Table::new(decode(value, &pointer)?, pointer.clone());
@@ -346,7 +340,13 @@ impl ValidatedManifest {
             let title: String = view.required("title")?;
             validate_view_title(&title)
                 .map_err(|code| Diagnostic::new(format!("{pointer}/title"), code))?;
-            let spec = view.required("spec")?;
+            let spec: ViewSpec = view.required("spec")?;
+            if !capabilities.slots.contains(&view_slot_name(&spec.slot)) {
+                return Err(Diagnostic::new(
+                    format!("{pointer}/spec/slot"),
+                    "view slot is missing from capabilities.slots",
+                ));
+            }
             validate_view_spec(&spec)
                 .map_err(|err| Diagnostic::new(format!("{pointer}/spec"), err))?;
             view.finish()?;
@@ -372,31 +372,31 @@ impl ValidatedManifest {
             sections.iter().map(|spec| spec.key.as_str()),
         )?;
         check_unique("view", "id", views.iter().map(|spec| spec.id.as_str()))?;
-        check_unique(
-            "capabilities",
-            "tools",
-            capabilities.tools.iter().map(String::as_str),
-        )?;
-        check_unique(
-            "capabilities",
-            "points",
-            capabilities.points.iter().map(String::as_str),
-        )?;
-        if (!rules.is_empty()
-            || !commands.is_empty()
-            || !cli_tools.is_empty()
-            || theme.is_some()
-            || !keybindings.is_empty()
-            || !sections.is_empty()
-            || !views.is_empty())
-            && !levels.contains(&CapabilityLevel::L0)
-        {
-            return Err(Diagnostic::new(
-                "/capabilities",
-                "declarative contributions require L0",
-            ));
+        for (field, names) in [
+            ("commands", &capabilities.commands),
+            ("tools", &capabilities.tools),
+            ("points", &capabilities.points),
+            ("slots", &capabilities.slots),
+        ] {
+            check_unique("capabilities", field, names.iter().map(String::as_str))?;
         }
-        validate_carrier(&runner, &capabilities, &levels, &cli_tools)?;
+        for (index, name) in capabilities.commands.iter().enumerate() {
+            if !commands.iter().any(|spec| &spec.name == name) {
+                return Err(Diagnostic::new(
+                    format!("/capabilities/commands/{index}"),
+                    "missing command declaration",
+                ));
+            }
+        }
+        for (index, slot) in capabilities.slots.iter().enumerate() {
+            if !views.iter().any(|view| view_slot_name(&view.spec.slot) == *slot) {
+                return Err(Diagnostic::new(
+                    format!("/capabilities/slots/{index}"),
+                    "missing view for this slot",
+                ));
+            }
+        }
+        validate_carrier(&runner, &capabilities, &cli_tools, &rules)?;
         if matches!(&runner, PluginRunner::JsWorker { .. })
             && capabilities
                 .sandbox
@@ -412,13 +412,11 @@ impl ValidatedManifest {
                 id,
                 version,
                 description,
-                levels,
                 capabilities,
                 runner,
                 rules,
                 commands,
                 cli_tools,
-                theme,
                 keybindings,
                 sections,
                 views,
@@ -434,14 +432,14 @@ fn validate_service_ref(reference: &str) -> Result<(), Diagnostic> {
         .split_once('@')
         .map_or((reference, None), |(name, version)| (name, Some(version)));
     let valid_component = |component: &str| {
-        !matches!(component, "." | "..") && check_name("/uses", component).is_ok()
+        !matches!(component, "." | "..") && check_name("/capabilities/uses_services/0", component).is_ok()
     };
     if reference.len() > 128
         || !valid_component(name)
         || version.is_some_and(|v| !valid_component(v))
     {
         return Err(Diagnostic::new(
-            "/uses",
+            "/capabilities/uses_services/0",
             "expected a service name with an optional version",
         ));
     }
@@ -451,8 +449,8 @@ fn validate_service_ref(reference: &str) -> Result<(), Diagnostic> {
 fn validate_carrier(
     runner: &PluginRunner,
     capabilities: &PluginCapabilities,
-    levels: &BTreeSet<CapabilityLevel>,
     cli_tools: &[CliTemplateSpec],
+    rules: &[L0Rule],
 ) -> Result<(), Diagnostic> {
     if !cli_tools.is_empty() && !matches!(runner, PluginRunner::Declarative) {
         return Err(Diagnostic::new(
@@ -474,65 +472,48 @@ fn validate_carrier(
         runner,
         PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
     );
-    if !capabilities.tools.is_empty() {
-        if !process {
-            return Err(Diagnostic::new(
-                "/capabilities/tools",
-                "process tools require run or entry",
-            ));
-        }
-        if !levels.contains(&CapabilityLevel::L1) {
-            return Err(Diagnostic::new("/capabilities", "process tools require L1"));
-        }
-    }
-    if !capabilities.points.is_empty() && !process {
-        return Err(Diagnostic::new(
-            "/capabilities/points",
-            "extension points require run or entry",
-        ));
-    }
-    for (index, point) in capabilities.points.iter().enumerate() {
-        let level = match point.as_str() {
-            "pre_tool" | "tool_guard" | "on_input" | "pre_request" | "prepare_tool_args"
-            | "post_tool" | "compact" => CapabilityLevel::L1,
-            "on_yield" | "after_tools" | "after_run" | "park" | "driver" => CapabilityLevel::L2,
-            _ => {
+    if !process {
+        for (index, tool) in capabilities.tools.iter().enumerate() {
+            if !cli_tools.iter().any(|spec| &spec.name == tool) {
                 return Err(Diagnostic::new(
-                    format!("/capabilities/points/{index}"),
-                    "unknown extension point",
+                    format!("/capabilities/tools/{index}"),
+                    "tool requires a CLI declaration, run or entry",
                 ));
             }
-        };
-        if !levels.contains(&level) {
+        }
+        if capabilities.state {
             return Err(Diagnostic::new(
-                "/capabilities",
-                format!("{point} requires {level:?}"),
+                "/capabilities/state",
+                "plugin state requires run or entry",
             ));
+        }
+    }
+    for (index, point) in capabilities.points.iter().enumerate() {
+        let pointer = format!("/capabilities/points/{index}");
+        if !is_guard_point(point) && HookPoint::parse(point).is_none() && point != "driver" {
+            return Err(Diagnostic::new(pointer, "unknown extension point"));
+        }
+        if !process && !rules.iter().any(|rule| &rule.point == point) {
+            return Err(Diagnostic::new(pointer, "point requires a rule, run or entry"));
         }
     }
     Ok(())
 }
 
-fn validate_theme(theme: &ThemeSpec) -> Result<(), Diagnostic> {
-    for (kind, len) in [
-        ("colors", theme.colors.len()),
-        ("geometry", theme.geometry.len()),
-    ] {
-        if len > MAX_RECORDS {
-            return Err(Diagnostic::new(format!("/theme/{kind}"), "too many tokens"));
-        }
+fn view_slot_name(slot: &ViewSlot) -> String {
+    match slot {
+        ViewSlot::SidebarLeft => "sidebar.left".to_owned(),
+        ViewSlot::SidebarRight => "sidebar.right".to_owned(),
+        ViewSlot::PanelBottom => "panel.bottom".to_owned(),
+        ViewSlot::ComposerDock => "composer.dock".to_owned(),
+        ViewSlot::StatusbarItems => "statusbar.items".to_owned(),
+        ViewSlot::TopbarItems => "topbar.items".to_owned(),
+        ViewSlot::StageMain => "stage.main".to_owned(),
+        ViewSlot::RenderNode { kind } => format!("render.node:{kind}"),
+        ViewSlot::RenderTool { name } => format!("render.tool:{name}"),
+        ViewSlot::ToolCardActions { name } => format!("tool.card.actions:{name}"),
+        ViewSlot::RenderBlob { ext } => format!("render.blob:{ext}"),
     }
-    for key in theme.colors.keys() {
-        check_name(&format!("/theme/colors/{key}"), key)?;
-    }
-    for (key, value) in &theme.geometry {
-        let pointer = format!("/theme/geometry/{key}");
-        check_name(&pointer, key)?;
-        if !value.is_finite() {
-            return Err(Diagnostic::new(pointer, "expected a finite number"));
-        }
-    }
-    Ok(())
 }
 
 fn parse_chord(pointer: &str, value: &str) -> Result<KeyChordSpec, Diagnostic> {
@@ -622,17 +603,6 @@ fn check_unique<'a>(
         }
     }
     Ok(())
-}
-
-fn read_list<T: DeserializeOwned>(
-    values: Vec<toml::Value>,
-    path: &str,
-) -> Result<Vec<T>, Diagnostic> {
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(i, value)| decode(value, &format!("{path}/{i}")))
-        .collect()
 }
 
 fn decode<T: DeserializeOwned>(value: toml::Value, path: &str) -> Result<T, Diagnostic> {
