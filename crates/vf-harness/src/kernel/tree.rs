@@ -1284,7 +1284,7 @@ pub(crate) fn session_tree(
 
     let mut stmt = conn.prepare_cached(
         "SELECT id, parent_id, gen_id, kind,
-                CASE WHEN kind IN ('user', 'assistant', 'summary') THEN substr(body, 1, 512) ELSE '' END,
+                CASE WHEN kind IN ('user', 'assistant', 'summary', 'compaction') THEN substr(body, 1, 512) ELSE '' END,
                 meta_json, created_ms
          FROM node WHERE session_id = ?1 ORDER BY id ASC",
     )?;
@@ -1314,6 +1314,7 @@ pub(crate) fn session_tree(
         .collect::<rusqlite::Result<_>>()?;
 
     struct GroupBuilder {
+        kind: NodeKind,
         turn_node_id: i64,
         tip_node_id: i64,
         parent_node_id: Option<i64>,
@@ -1338,9 +1339,18 @@ pub(crate) fn session_tree(
 
     let mut groups: Vec<GroupBuilder> = Vec::new();
     let mut node_to_group: HashMap<i64, usize> = HashMap::new();
+    let mut metadata_tips = HashMap::new();
 
+    let mut mid_turn_compaction = HashSet::new();
+    for n in light_nodes.iter().rev() {
+        let step = matches!(n.kind, NodeKind::Assistant | NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::ToolResult | NodeKind::SkippedToolResult);
+        let continued = matches!(n.kind, NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch) && mid_turn_compaction.contains(&n.id);
+        if step || continued { mid_turn_compaction.extend(n.parent_id); }
+    }
     for n in &light_nodes {
+        let standalone = n.kind == NodeKind::Summary || (n.kind == NodeKind::Compaction && !mid_turn_compaction.contains(&n.id));
         let parent_group = n.parent_id.and_then(|pid| node_to_group.get(&pid).copied());
+        let parent_tip = n.parent_id.map(|id| metadata_tips.get(&id).copied().unwrap_or(id));
         let starts_new_turn = is_turn_start(n.kind, n.meta.as_ref());
         let is_meta_node = matches!(
             n.kind,
@@ -1350,9 +1360,9 @@ pub(crate) fn session_tree(
         // parent turn so model switches or rollbacks never create empty detached tips.
         let can_extend_parent = !starts_new_turn
             && parent_group.is_some_and(|g_idx| {
-                is_meta_node || groups[g_idx].tip_node_id == n.parent_id.unwrap_or(-1)
+                is_meta_node || Some(groups[g_idx].tip_node_id) == parent_tip
             })
-            && n.kind != NodeKind::Summary;
+            && !standalone;
 
         let g_idx = if can_extend_parent {
             let idx = parent_group.unwrap();
@@ -1362,23 +1372,18 @@ pub(crate) fn session_tree(
             }
             g.member_ids.push(n.id);
             idx
-        } else if starts_new_turn || n.kind == NodeKind::Summary || parent_group.is_some() {
+        } else if starts_new_turn || standalone || parent_group.is_some() {
             let (user_parent_node_id, depth) = match parent_group {
                 Some(p_idx) => (Some(groups[p_idx].turn_node_id), groups[p_idx].depth + 1),
                 None => (None, 0),
             };
-            let prompt_preview = if n.kind == NodeKind::Summary {
-                let p = preview_line(&n.body_head, PROMPT_PREVIEW_CHARS);
-                if p.is_empty() {
-                    "[Branch summary]".to_owned()
-                } else {
-                    p
-                }
-            } else {
-                preview_line(&n.body_head, PROMPT_PREVIEW_CHARS)
-            };
+            let mut prompt_preview = preview_line(&n.body_head, PROMPT_PREVIEW_CHARS);
+            if standalone && prompt_preview.is_empty() {
+                prompt_preview = if n.kind == NodeKind::Summary { "[Branch summary]" } else { "[Handoff summary]" }.to_owned();
+            }
             let idx = groups.len();
             groups.push(GroupBuilder {
+                kind: n.kind,
                 turn_node_id: n.id,
                 tip_node_id: n.id,
                 parent_node_id: n.parent_id,
@@ -1406,6 +1411,7 @@ pub(crate) fn session_tree(
             continue;
         };
 
+        if is_meta_node { metadata_tips.extend(parent_tip.map(|tip| (n.id, tip))); }
         node_to_group.insert(n.id, g_idx);
         let g = &mut groups[g_idx];
         if n.kind == NodeKind::Assistant && !n.body_head.trim().is_empty() {
@@ -1523,6 +1529,7 @@ pub(crate) fn session_tree(
                 .or_else(|| g.member_ids.iter().rev().find_map(|id| labels.get(id)))
                 .cloned();
             TreeTurnNode {
+                kind: g.kind,
                 turn_node_id: g.turn_node_id,
                 tip_node_id: g.tip_node_id,
                 parent_node_id: g.parent_node_id,

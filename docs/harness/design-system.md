@@ -627,7 +627,7 @@ Opening a team reads the roster and published conversation from `TeamSnapshot` a
 events. Member cards stay in join order with the Lead first. Their second line shows the current tool, the
 wait target, the first line of the member's newest message once it stops running, or else its brief.
 They also show the context bar and the nonzero sides of the patch counts. While members run, the
-Pulse Bar reads `2 of 3 running` and shows only the time since the earliest running member run
+Pulse Bar reads `2 of 3 running` and shows only the time since the current wave of team work
 started, as `48s` or `1m 24s`. A member strip stays at the top once the cards
 scroll away. Human posts, published replies and stopped, failed and retired records share one
 selectable conversation. An unanswered question offers a reply or options. Answered questions

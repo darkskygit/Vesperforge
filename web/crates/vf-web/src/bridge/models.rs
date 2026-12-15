@@ -28,7 +28,7 @@ pub fn build_pulse_state(
             return PulseState::TeamRunning {
                 running_count: running,
                 member_count: t.snapshot.members.iter().filter(|member| member.status != "exited").count().max(1),
-                elapsed_s: t.earliest_run_start().map_or(0, |start| wall_ms.saturating_sub(start.max(0) as u64) / 1000) as u32,
+                elapsed_s: t.wave_start_ms().map_or(0, |start| wall_ms.saturating_sub(start.max(0) as u64) / 1000) as u32,
             };
         }
         return PulseState::Idle;

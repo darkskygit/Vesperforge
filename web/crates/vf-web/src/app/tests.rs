@@ -261,6 +261,70 @@ fn tree_places_two_forks_next_to_their_parents_with_ancestor_rails() {
 }
 
 #[test]
+fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
+    use crate::bridge::tree::{RequestKind, rows};
+    use vf_harness_proto::tree::{NodeKind, TreeNavigatePlacement::After};
+
+    let mut app = summary_session(9, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "first prompt", "created_ms": 1},
+        {"id": 7, "session_uid": "sum", "parent_id": 1, "kind": "user", "body": "next prompt", "created_ms": 2},
+        {"id": 8, "session_uid": "sum", "parent_id": 7, "kind": "assistant", "body": "reply", "created_ms": 3},
+        {"id": 9, "session_uid": "sum", "parent_id": 8, "kind": "compaction", "body": "handoff", "created_ms": 4}
+    ]), Value::Null, json!([]));
+    let mut intents = Vec::new();
+    app.open_tree(None, false, &mut intents);
+    for loaded in [false, true] {
+        if loaded {
+            let node = |id: i64, tip: i64, parent: Option<i64>, kind: &str, active: bool, items: Value| json!({
+                "turn_node_id": id, "tip_node_id": tip, "user_parent_node_id": parent, "kind": kind,
+                "depth": u32::from(parent.is_some()), "is_detached_tip": !active, "on_active_path": active,
+                "prompt_preview": kind, "reply_preview": "", "steps": 0, "tokens_out": 0, "duration_ms": 0,
+                "has_compaction": false, "has_file_checkpoint": false, "created_ms": id, "items": items
+            });
+            let load = app.tree_nav.loading.as_ref().unwrap().generation;
+            let wire = json!({"session_uid": "sum", "active_branch": "main", "active_head_node_id": 9,
+                "tree_rev": 1, "total_nodes": 5, "truncated": false, "branches": [], "nodes": [
+                    node(1, 1, None, "user", true, json!([])),
+                    node(7, 8, Some(1), "user", true, json!([{"node_id": 8, "kind": "assistant", "summary": "reply"}])),
+                    node(9, 9, Some(7), "compaction", true, json!([])),
+                    node(10, 10, Some(1), "summary", false, json!([])),
+                    node(11, 11, Some(1), "compaction", false, json!([]))
+            ]});
+            app.finish_tree_request(load, true, &wire.to_string());
+            assert!(app.tree_nav.cache.is_some());
+            for (id, kind) in [(10, NodeKind::Summary), (11, NodeKind::Compaction)] {
+                let off_path = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.id == id).unwrap();
+                assert_eq!((off_path.kind, off_path.placement()), (kind, After));
+                app.tree_action("nav:row", &id.to_string(), &mut intents);
+                intents.clear();
+                assert!(app.tree_key(" ", false, false, &mut intents));
+                assert!(intents.is_empty());
+                assert!(app.tree_nav.is_visible());
+            }
+            app.tree_action("nav:row", "9", &mut intents);
+        }
+        assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(9));
+        let row = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.current).unwrap();
+        assert_eq!((row.id, row.kind), (9, NodeKind::Compaction));
+        intents.clear();
+        assert!(app.tree_key(" ", false, false, &mut intents));
+        assert!(intents.is_empty());
+        assert!(app.tree_nav.is_visible());
+        assert!(app.tree_key("ArrowUp", false, false, &mut intents));
+        assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(8));
+        assert!(matches!(&intents[..], [ClientIntent::SessionTree { request }] if
+            request.kind == RequestKind::Preview { target: 8, placement: After }));
+    }
+}
+
+#[test]
+fn the_tree_slash_command_names_the_session_tree() {
+    let tree = crate::composer::BUILTIN_SLASH_COMMANDS.iter()
+        .find(|item| item.command == "/tree").unwrap();
+    assert_eq!(tree.description, "Open the session tree");
+}
+
+#[test]
 fn rewind_uses_branch_revision_and_returns_prompt_with_ready_images() {
     use crate::bridge::tree::RequestKind;
     use vf_harness_proto::tree::TreeNavigatePlacement;
@@ -3661,6 +3725,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
         }
     };
     app.load_team_snapshot(team::TeamSnapshot {
+        wave_started_ms: None,
         team: 1,
         preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
         allow_full_preset: false,
@@ -3854,6 +3919,7 @@ fn selecting_a_skill_keeps_the_draft_and_uses_the_team_draft() {
 
     // Team Deck routes both mention:select_skill and composer:insert_mention to team draft key.
     app.load_team_snapshot(team::TeamSnapshot {
+        wave_started_ms: None,
         team: 1,
         preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
         allow_full_preset: false,
@@ -3966,7 +4032,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Ready",
         "Send",
         "New",
-        "Focus the branch tree panel",
+        "Open the session tree",
         "Fork a new branch at the active head",
         "Toggle Safe mode",
         "Open the zero-Wasm recovery page",
@@ -8424,7 +8490,7 @@ fn pulse_of(app: &VfWebApp) -> crate::pulse::PulseState {
 #[test]
 fn a_summary_alone_draws_one_row_that_opens_to_its_whole_text() {
     use crate::stream::TurnBlock;
-    let body = "Kept the parser fix.\n\nThe tests now cover empty input and long lines.";
+    let body = "**Kept the parser fix.**\n\nThe tests now cover empty input and long lines.";
     let mut app = summary_session(1, json!([
         {"id": 1, "session_uid": "sum", "kind": "summary", "body": body, "created_ms": 1}
     ]), json!(null), json!([]));
@@ -8626,32 +8692,74 @@ fn a_finished_work_row_leaves_the_time_to_the_receipt() {
 }
 
 #[test]
-fn a_waiting_lead_keeps_the_team_timer_from_its_run_start() {
-    use crate::pulse::PulseState;
-    let snap: team::TeamSnapshot = serde_json::from_value(json!({
-        "team": 1, "lead": "lead",
-        "members": [
-            {"session": "lead", "name": "lead", "lead": true, "status": "active",
-                "run": {"id": 1, "epoch": 1, "status": "parked"},
-                "activity": {"kind": "waiting", "summary": "", "started_ms": 1_000}},
-            {"session": "w1", "name": "w1", "status": "active",
-                "run": {"id": 2, "epoch": 1, "status": "running"},
-                "activity": {"kind": "tool", "summary": "cargo test", "started_ms": 30_000}}
-        ],
-        "wait_for": [{"member": "lead", "kind": "inbox", "target": "w1"}],
-    })).unwrap_or_else(|err| panic!("team: {err}"));
-    let mut team = team::TeamState::new(snap);
-    let pulse = |team: &team::TeamState| crate::bridge::build_pulse_state(
-        &ClientState::new(false), Some(team), &crate::pulse::TelemetryTracker::default(), 0, 61_000);
-    assert_eq!(pulse(&team), PulseState::TeamRunning { running_count: 1, member_count: 2, elapsed_s: 60 });
-    // A run that ends leaves the timer, and its start is forgotten.
-    team.snapshot.members[0].run = None;
-    team.note_run_starts();
-    assert_eq!(pulse(&team), PulseState::TeamRunning { running_count: 1, member_count: 2, elapsed_s: 31 });
-    team.snapshot.members[0].run = Some(serde_json::from_value(json!({"id": 1, "epoch": 1, "status": "running"})).unwrap_or_else(|err| panic!("{err}")));
-    team.snapshot.members[0].activity = None;
-    team.note_run_starts();
-    assert_eq!(team.earliest_run_start(), Some(30_000));
+fn the_team_timer_follows_the_wave_through_wait_reload_and_idle() {
+    use crate::pulse::{PulseState, render_pulse_bar};
+    use vf_harness_proto::team::TeamEvent;
+
+    let t0 = 1_000;
+    let lead = json!({"session": "lead", "name": "Lead", "lead": true, "status": "active",
+        "run": {"id": 1, "epoch": 1, "status": "running"},
+        "activity": {"kind": "thinking", "summary": "", "started_ms": t0}});
+    let worker = json!({"session": "worker", "name": "Worker", "status": "active",
+        "run": {"id": 2, "epoch": 1, "status": "running"},
+        "activity": {"kind": "tool", "summary": "cargo test", "started_ms": 30_000}});
+    let mut wire = json!({"team": 1, "lead": "lead", "wave_started_ms": t0,
+        "last_seq": 1, "members": [lead, worker]});
+    let mut team = team::TeamState::new(serde_json::from_value(wire.clone()).unwrap());
+    let close = |seq: u64, member: &str, run: i64| serde_json::from_value::<TeamEvent>(json!({
+        "seq": seq, "kind": "run_closed", "subject": {"member": member, "run": run}
+    })).unwrap();
+    let pulse = |team: &team::TeamState, now| crate::bridge::build_pulse_state(
+        &ClientState::new(false), Some(team), &crate::pulse::TelemetryTracker::default(), 0, now);
+    let running = |running_count, elapsed_s| PulseState::TeamRunning {
+        running_count, member_count: 2, elapsed_s,
+    };
+    assert_eq!(pulse(&team, 60_000), running(2, 59));
+    team.apply_event(close(2, "lead", 1));
+    assert!(team.snapshot.members[0].run.is_none());
+    assert_eq!(pulse(&team, 61_000), running(1, 60));
+
+    wire["last_seq"] = json!(3);
+    wire["members"][0]["run"] = Value::Null;
+    wire["members"][0]["activity"] = json!({"kind": "waiting", "summary": "", "started_ms": 61_000});
+    wire["wait_for"] = json!([{"member": "lead", "kind": "inbox", "target": "worker"}]);
+    let mut reloaded = VfWebApp::new(ThemeMode::Light, false);
+    reloaded.load_team_snapshot(serde_json::from_value(wire.clone()).unwrap());
+    let team = reloaded.team.as_mut().unwrap();
+    assert_eq!(pulse(team, 66_000), running(1, 65));
+
+    struct Widths;
+    impl vf_gpui::text::TextMeasurer for Widths {
+        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+    }
+    let mut scene = vf_gpui::scene::SceneBuilder::new(760.0, 40.0, 1.0);
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    render_pulse_bar(&mut scene, &pal, &Widths, &pulse(team, 66_000),
+        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, false, crate::ui::Keycaps::default());
+    assert!(scene.finish().all_commands().any(|c| matches!(c,
+        vf_gpui::scene::DrawCommand::Text { text, .. } if text == "1m 05s")));
+
+    wire["last_seq"] = json!(4);
+    wire["wait_for"] = json!([]);
+    wire["members"][0]["run"] = json!({"id": 3, "epoch": 2, "status": "running"});
+    reloaded.load_team_snapshot(serde_json::from_value(wire.clone()).unwrap());
+    let team = reloaded.team.as_mut().unwrap();
+    team.apply_event(close(5, "worker", 2));
+    assert_eq!(pulse(team, 67_000), running(1, 66));
+    team.apply_event(close(6, "lead", 3));
+    assert_eq!(pulse(team, 68_000), PulseState::Idle);
+    assert!(serde_json::to_value(&team.snapshot).unwrap()["wave_started_ms"].is_null());
+
+    wire["last_seq"] = json!(7);
+    wire["wave_started_ms"] = json!(100_000);
+    wire["members"][0]["run"] = json!({"id": 4, "epoch": 3, "status": "running"});
+    wire["members"][0]["activity"] = json!({"kind": "thinking", "summary": "", "started_ms": 100_000});
+    wire["members"][1]["run"] = Value::Null;
+    wire["members"][1]["activity"] = Value::Null;
+    reloaded.load_team_snapshot(serde_json::from_value(wire).unwrap());
+    assert_eq!(pulse(reloaded.team.as_ref().unwrap(), 100_000), running(1, 0));
 }
 
 #[test]

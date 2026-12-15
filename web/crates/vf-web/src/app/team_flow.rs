@@ -104,6 +104,7 @@ impl VfWebApp {
             preset: preset.to_proto(),
             allow_full_preset: self.team_full_allowed(),
             archived: false,
+            wave_started_ms: None,
             last_seq: 0,
             receive_external: false,
             members: Vec::new(),

@@ -127,8 +127,12 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
     let mut turn = None;
     let mut rows: Vec<Row> = Vec::new();
     let head = state.active_branch().and_then(|b| b.head_node_id);
-    for node in state.active_branch_path() {
-        if super::turn_detail::is_turn_start(node) {
+    let mut path = state.active_branch_path().into_iter().filter(|n|
+        !matches!(n.kind, NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch)).peekable();
+    while let Some(node) = path.next() {
+        let standalone = node.kind == NodeKind::Summary || node.kind == NodeKind::Compaction
+            && path.peek().is_none_or(|next| matches!(next.kind, NodeKind::User | NodeKind::Summary | NodeKind::Compaction));
+        if standalone || super::turn_detail::is_turn_start(node) {
             if siblings(state, node.id).is_some() && let Some(parent) = turn
                 && let Some(row) = rows.iter_mut().rev().find(|row| row.id == parent)
             {
@@ -137,7 +141,7 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
             turn = Some(node.id);
         }
         if let Some(turn) = turn
-            && matches!(node.kind, NodeKind::User | NodeKind::Assistant | NodeKind::ToolCall | NodeKind::Summary)
+            && (standalone || matches!(node.kind, NodeKind::User | NodeKind::Assistant | NodeKind::ToolCall))
         {
             rows.push(Row {
                 id: node.id, turn, tip: node.id, kind: node.kind,
@@ -158,7 +162,9 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
     let Some(view) = &tree.cache else {
         let mut rows = path_rows(state);
         if panel.filter == 0 && panel.query.trim().is_empty() {
-            rows.retain(|r| r.kind == NodeKind::User || r.current);
+            let replies: BTreeSet<_> = rows.windows(2).filter_map(|pair| (pair[1].kind == NodeKind::Compaction).then_some(pair[0].id)).collect();
+            rows.retain(|r| matches!(r.kind, NodeKind::User | NodeKind::Summary | NodeKind::Compaction)
+                || r.current || r.kind == NodeKind::Assistant && replies.contains(&r.id));
         }
         rows.retain(|r| matches_filter(r, panel));
         return rows;
@@ -202,9 +208,7 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
             let current = view.active_head_node_id == Some(tip);
             let base = Row {
                 id: node.turn_node_id, turn: node.turn_node_id, tip,
-                kind: if state.nodes.get(&node.turn_node_id).is_some_and(|n| n.kind == NodeKind::Summary) {
-                    NodeKind::Summary
-                } else { NodeKind::User },
+                kind: node.kind,
                 text: node.prompt_preview.clone(), label: node.bookmark_label.clone(),
                 branch: leaf.then(|| branch.map(|b| (b.name.clone(), b.id == view.active_branch))).flatten(),
                 active: node.on_active_path, current: current && node.items.is_empty(),
@@ -216,7 +220,7 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
             if !collapsed {
                 let last = node.last_reply_node_id.or_else(|| node.items.last().map(|item| item.node_id));
                 for item in &node.items {
-                    let end = leaf && last == Some(item.node_id);
+                    let end = last == Some(item.node_id) && (leaf || children[&Some(node.turn_node_id)].iter().any(|n| n.kind == NodeKind::Compaction));
                     if flat || panel.filter == 1 || end {
                         group.push(Row {
                             id: item.node_id, kind: item.kind, text: item.summary.clone(),

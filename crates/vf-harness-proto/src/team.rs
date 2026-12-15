@@ -16,6 +16,8 @@ pub struct TeamSnapshot {
     pub allow_full_preset: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_started_ms: Option<i64>,
     #[serde(default)]
     pub last_seq: u64,
     #[serde(default)]

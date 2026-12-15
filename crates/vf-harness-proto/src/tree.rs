@@ -299,9 +299,13 @@ pub struct TreeItemSkeleton {
     pub bookmark_label: Option<String>,
 }
 
+fn default_turn_kind() -> NodeKind { NodeKind::User }
+
 /// Lightweight turn skeleton node in a full session causal tree view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeTurnNode {
+    #[serde(default = "default_turn_kind")]
+    pub kind: NodeKind,
     pub turn_node_id: i64,
     pub tip_node_id: i64,
     #[serde(default)]

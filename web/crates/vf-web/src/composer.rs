@@ -119,7 +119,7 @@ pub struct SlashCommandItem<'a> {
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
     SlashCommandItem {
         command: "/tree",
-        description: "Focus the branch tree panel",
+        description: "Open the session tree",
         action: "/tree",
     },
     SlashCommandItem {

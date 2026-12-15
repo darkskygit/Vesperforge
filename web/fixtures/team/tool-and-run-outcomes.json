@@ -206,5 +206,6 @@
   "preset": "workspace_write",
   "receive_external": true,
   "team": 1,
-  "wait_for": []
+  "wait_for": [],
+  "wave_started_ms": 1781532000000
 }

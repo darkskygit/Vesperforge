@@ -136,7 +136,8 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
                 else { scene.stroke_rect(dot, color, 1.0, 3.5, false); }
             }
         } else {
-            scene.icon(if row.kind == NodeKind::ToolCall { IconId::Terminal } else { IconId::Chat },
+            scene.icon(if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { IconId::Handoff }
+                else if row.kind == NodeKind::ToolCall { IconId::Terminal } else { IconId::Chat },
                 Rect::new(nx - 6.0, cy - 6.0, 12.0, 12.0), color, ICON_STROKE);
         }
         if hittable && row.line == Some(row.id) && !flat {

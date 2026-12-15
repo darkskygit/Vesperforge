@@ -1937,7 +1937,7 @@ fn render_summary_row(
     let avail = axis_x + axis_w - lx;
     // Opened, the whole text shows below, so the row does not repeat its first line.
     if avail > 24.0 && !expanded {
-        let shown = truncate_end(measurer, first, ui_tm.size, false, avail);
+        let shown = truncate_end(measurer, &first.replace("**", ""), ui_tm.size, false, avail);
         scene.text(lx, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
     }
     hit(scene, row, "turn:toggle_step", node_id.to_string());

@@ -151,9 +151,11 @@ impl TeamState {
         }
     }
 
-    /// When the longest active member run started, in server wall ms. A Lead that waits for its
-    /// members still runs, so the timer keeps counting through the wait.
-    pub fn earliest_run_start(&self) -> Option<i64> {
+    pub fn wave_start_ms(&self) -> Option<i64> {
+        self.snapshot.wave_started_ms.or_else(|| self.earliest_run_start())
+    }
+
+    fn earliest_run_start(&self) -> Option<i64> {
         self.active_runs().filter_map(|run| self.run_starts.get(&run.id).copied()).min()
     }
 
@@ -558,6 +560,10 @@ impl TeamState {
             event.kind.as_str(),
             "picked_up" | "run_closed" | "wait" | "member_retired" | "archived" | "unarchived"
         );
+        if self.snapshot.archived || (self.active_runs().next().is_none() && self.snapshot.wait_for.is_empty()) {
+            self.snapshot.wave_started_ms = None;
+            self.run_starts.clear();
+        }
         needs_refresh
     }
 

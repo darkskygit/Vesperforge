@@ -1225,7 +1225,9 @@ fn check_team_fixture(mut snapshot: Value, members: &[(&str, &str)], fixture: &s
             Value::Array(items) => items.iter_mut().for_each(|item| normalize(item, members)),
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    if key == "last_seq" || (key == "context_used" && value.is_number()) {
+                    if key == "wave_started_ms" {
+                        *value = json!(FIXTURE_EPOCH_MS);
+                    } else if key == "last_seq" || (key == "context_used" && value.is_number()) {
                         *value = json!(0);
                     } else {
                         normalize(value, members);
@@ -1790,4 +1792,115 @@ async fn team_fixture_records_recipients_delivery_and_applied_retirement() {
     model.hold.add_permits(12);
     check_release_fixture(view, "recipients-and-applied-retirement.json",
         include_str!("../../../web/fixtures/team/recipients-and-applied-retirement.json"));
+}
+
+struct WaveModel {
+    start: Semaphore,
+    reply: Semaphore,
+    finish: Semaphore,
+    request: std::sync::atomic::AtomicI64,
+}
+
+impl Model for WaveModel {
+    fn family(&self) -> &str {
+        "wave"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        Box::pin(async move {
+            Ok(match request.messages.last().unwrap() {
+                Message::User { text: input, .. } if input == "Coordinate the work" => {
+                    self.start.acquire().await.unwrap().forget();
+                    call("spawn", "start_member",
+                        json!({"name": "Worker", "role": "Check the work", "brief": "Check the parser"}), "")
+                }
+                Message::ToolResult { call_id, content, is_error } if call_id == "spawn" => {
+                    assert!(!is_error, "{content}");
+                    let receipt: Value = serde_json::from_str(content).unwrap();
+                    let message = receipt["message"].as_i64().unwrap();
+                    self.request.store(message, Relaxed);
+                    call("wait", "wait_for", json!({"message": message}), "")
+                }
+                Message::User { text: input, .. } if input.ends_with("Check the parser") => {
+                    self.reply.acquire().await.unwrap().forget();
+                    call("reply", "send", json!({"to": "lead", "body": "Parser checked",
+                        "reply_to": self.request.load(Relaxed)}), "")
+                }
+                Message::ToolResult { call_id, content, is_error } if call_id == "reply" => {
+                    assert!(!is_error, "{content}");
+                    text("Worker finished")
+                }
+                Message::User { text: input, .. }
+                    if input.contains("Parser checked") || input.contains("Begin another task") =>
+                {
+                    self.finish.acquire().await.unwrap().forget();
+                    text("Lead finished")
+                }
+                other => panic!("unexpected wave input {other:?}"),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_wave_survives_member_wait_and_reply_then_restarts_after_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(WaveModel {
+        start: Semaphore::new(0), reply: Semaphore::new(0), finish: Semaphore::new(0),
+        request: std::sync::atomic::AtomicI64::new(0),
+    });
+    let (kernel, workspace) = kernel(dir.path(), model.clone());
+    let ack = create(&kernel, "start", &workspace, "Coordinate the work").await;
+    let (team, lead) = team_of(&ack);
+    let addr = main_branch(&lead);
+    let mut lead_events = kernel.subscribe(&addr, Cursor::After(0)).unwrap();
+    let lead_run = kernel.snapshot(&addr).unwrap().run.unwrap();
+    let lead_started = lead_run.started_ms;
+    assert_eq!(snapshot(&kernel, team)["wave_started_ms"], lead_started);
+
+    model.start.add_permits(1);
+    assert_eq!(ended(&mut lead_events, lead_run.id).await, RunPhase::Done);
+    let working = snapshot_when(&kernel, team, |view| {
+        view["members"].as_array().unwrap().iter()
+            .any(|member| member["name"] == "worker" && !member["run"].is_null())
+    }).await;
+    assert!(member_view(&working, &lead)["run"].is_null());
+    assert_eq!(working["wait_for"][0]["member"], lead);
+    assert_eq!(working["wave_started_ms"], lead_started);
+
+    let worker = working["members"][1]["session"].as_str().unwrap();
+    let mut worker_events = kernel.subscribe(&main_branch(worker), Cursor::After(0)).unwrap();
+    model.reply.add_permits(1);
+    said_then_ended(&mut worker_events, "Worker finished").await;
+    let resumed = snapshot_when(&kernel, team, |view| run_of(view, &lead).is_some()).await;
+    assert_eq!(resumed["wave_started_ms"], lead_started);
+    model.finish.add_permits(1);
+    said_then_ended(&mut lead_events, "Lead finished").await;
+    assert!(snapshot(&kernel, team)["wave_started_ms"].is_null());
+
+    kernel.dispatch(KernelCommand::Post {
+        op: op("next-task"), team, targets: vec![lead.clone()], body: "Begin another task".into(),
+        reply_to: None, needs_reply: false, selected_ids: vec![],
+    }).await.unwrap();
+    let next = snapshot_when(&kernel, team, |view| run_of(view, &lead).is_some()).await;
+    let next_run = run_of(&next, &lead).unwrap().0;
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    // Fix the idle gap even when the two waves share a clock tick.
+    let next_started: i64 = db::write_tx(&mut conn, |tx| {
+        Ok(tx.query_row(
+            "UPDATE run SET started_ms = (SELECT MAX(updated_ms) + 1000 FROM run WHERE id <> ?1)
+             WHERE id = ?1 RETURNING started_ms", [next_run], |row| row.get(0),
+        )?)
+    }).unwrap();
+    assert!(next_started > lead_started);
+    assert_eq!(snapshot(&kernel, team)["wave_started_ms"], next_started);
+    model.finish.add_permits(1);
+    assert_eq!(ended(&mut lead_events, next_run).await, RunPhase::Done);
+    assert!(snapshot(&kernel, team)["wave_started_ms"].is_null());
 }

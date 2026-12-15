@@ -1917,3 +1917,83 @@ async fn concurrent_results_commit_by_completion_and_replay_by_call() {
         .collect();
     assert_eq!(results, [("call_1", "first"), ("call_2", "second")]);
 }
+
+#[tokio::test]
+async fn tree_keeps_a_handoff_checkpoint_separate_between_turns() {
+    let store = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let reply = |text: String| ModelTurn { text, ..ModelTurn::default() };
+    let note = vf_harness::kernel::handoff::SECTIONS
+        .map(|title| format!("## {title}\nKeep the parser fix.\n"))
+        .join("\n");
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model: Arc::new(ScriptedModel::new(vec![
+            reply("First reply".into()), reply("Second reply".into()), reply(note),
+        ])),
+        registry: core_registry(),
+        streams: None,
+        log_poll: None,
+    }).unwrap();
+    let addr = kernel.open(workspace.path().to_owned(), HostInjection::default()).await.unwrap();
+    for prompt in ["First prompt", "Second prompt"] {
+        let ack = kernel.dispatch(KernelCommand::Prompt {
+            addr: addr.clone(), op: OpId(prompt.into()),
+            content: vec![ContentPart::Text { text: prompt.into() }],
+            expected_head: kernel.snapshot(&addr).unwrap().head,
+            turn_key: None, plan_implement: false,
+        }).await.unwrap();
+        wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
+    }
+    let assistant = kernel.snapshot(&addr).unwrap().head.unwrap();
+    kernel.dispatch(KernelCommand::Compact {
+        addr: addr.clone(), op: OpId("handoff".into()),
+    }).await.unwrap();
+    let snap = kernel.snapshot(&addr).unwrap();
+    let checkpoint = snap.nodes.last().unwrap();
+    assert_eq!(checkpoint.kind, NodeKind::Compaction);
+    assert_eq!(snap.head, Some(checkpoint.id));
+
+    let tree = kernel.session_tree(&addr.session, None, 500).unwrap();
+    assert_eq!(tree.nodes.len(), 3);
+    let rows = serde_json::to_value(&tree.nodes).unwrap();
+    assert_eq!(rows[1]["kind"], "user");
+    assert_eq!(tree.nodes[1].tip_node_id, assistant);
+    assert_eq!(rows[2]["kind"], "compaction");
+    assert_eq!(tree.nodes[2].tip_node_id, checkpoint.id);
+    assert!(tree.nodes[2].prompt_preview.contains("Goal and acceptance"));
+    let rewind = kernel.tree_preview(&addr.session, None, assistant, TreeNavigatePlacement::After).unwrap();
+    assert_eq!(rewind.effective_head_node_id, Some(assistant));
+    assert_eq!((rewind.leaves_turns, rewind.leaves_has_reply), (0, false));
+}
+
+#[tokio::test]
+async fn tree_folds_a_handoff_followed_by_more_steps_into_the_turn() {
+    let store = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model: Arc::new(ScriptedModel::default()),
+        registry: core_registry(),
+        streams: None,
+        log_poll: None,
+    }).unwrap();
+    let addr = kernel.open(workspace.path().to_owned(), HostInjection::default()).await.unwrap();
+    let conn = db::open(&store.path().join("harness.sqlite")).unwrap();
+    // Seed the durable chain an in-run handoff leaves, including metadata before the reply.
+    let mut parent = None;
+    for kind in ["user", "compaction", "config", "assistant"] {
+        parent = Some(conn.query_row(
+            "INSERT INTO node (session_id, parent_id, kind, body, created_ms)
+             VALUES ((SELECT id FROM session WHERE uid = ?1), ?2, ?3, 'fixture', 1)
+             RETURNING id",
+            rusqlite::params![addr.session, parent, kind], |row| row.get::<_, i64>(0),
+        ).unwrap());
+    }
+    conn.execute("UPDATE branch SET head_node_id = ?1", [parent]).unwrap();
+    let tree = kernel.session_tree(&addr.session, None, 500).unwrap();
+    assert_eq!(tree.nodes.len(), 1);
+    assert!(tree.nodes[0].has_compaction);
+    assert_eq!(Some(tree.nodes[0].tip_node_id), parent);
+    assert_eq!(serde_json::to_value(&tree.nodes[0]).unwrap()["kind"], "user");
+}

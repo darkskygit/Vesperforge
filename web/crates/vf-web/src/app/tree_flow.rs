@@ -221,6 +221,7 @@ impl VfWebApp {
     }
 
     fn show_tree_details(&mut self, row: &tree::Row, intents: &mut Vec<ClientIntent>) {
+        if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { return; }
         self.close_tree();
         if self.state.nodes.contains_key(&row.turn) {
             self.open_turn_detail(row.turn, (row.kind == NodeKind::ToolCall).then_some(row.id), intents);

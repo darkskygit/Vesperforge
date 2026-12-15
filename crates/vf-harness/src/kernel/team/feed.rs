@@ -98,6 +98,51 @@ struct SnapshotData {
     db_changes: BTreeMap<String, Vec<(String, String)>>,
 }
 
+fn wave_started_ms(conn: &Connection, team: i64, archived: bool) -> Result<Option<i64>, KernelError> {
+    if archived { return Ok(None); }
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(r.started_ms, r.updated_ms) AS start_ms,
+                MAX(COALESCE(r.started_ms, r.updated_ms), CASE WHEN m.status = 'active'
+                    AND r.status IN ('running', 'parked') THEN ?2 ELSE r.updated_ms END) AS end_ms,
+                m.status = 'active' AND r.status IN ('running', 'parked') AS live
+         FROM member m JOIN run r ON r.session_id = m.session_id
+         WHERE m.team_id = ?1 AND r.branch_id = 'main' AND r.status <> 'fenced'
+         UNION ALL
+         SELECT j.started_ms, MAX(j.started_ms, CASE WHEN m.status = 'active' AND j.status = 'running'
+                    THEN ?2 ELSE COALESCE(j.ended_ms, j.started_ms) END),
+                m.status = 'active' AND j.status = 'running'
+         FROM member m JOIN background_job j ON j.session_id = m.session_id WHERE m.team_id = ?1
+         UNION ALL
+         SELECT msg.created_ms, MAX(msg.created_ms, an.created_ms, COALESCE((
+                    SELECT MIN(COALESCE(r.started_ms, r.updated_ms)) FROM run r
+                    WHERE r.session_id = d.recipient AND r.branch_id = 'main' AND r.tail_node_id >= d.adopted_node
+                ), an.created_ms)), 0
+         FROM delivery d JOIN message msg ON msg.id = d.message_id JOIN node sn ON sn.id = msg.source_node
+         JOIN member sm ON sm.session_id = sn.session_id JOIN member rm ON rm.session_id = d.recipient
+         JOIN node an ON an.id = d.adopted_node
+         WHERE sm.team_id = ?1 AND rm.team_id = ?1 AND d.status IN ('picked_up', 'answered')
+           AND NOT EXISTS (SELECT 1 FROM delivery d2 JOIN message m2 ON m2.id = d2.message_id
+               JOIN member m2r ON m2r.session_id = d2.recipient WHERE m2r.team_id = ?1
+               AND m2.source_node IS NULL AND m2.created_ms > msg.created_ms AND m2.created_ms <= an.created_ms)
+         ORDER BY start_ms",
+    )?;
+    let intervals = stmt.query_map(params![team, crate::kernel::db::now_ms()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?))
+    })?;
+    let (mut component_start, mut component_end, mut wave_start) = (i64::MIN, i64::MIN, None);
+    for interval in intervals {
+        let (start, end, live) = interval?;
+        if start > component_end {
+            component_start = start;
+        }
+        component_end = component_end.max(end);
+        if live {
+            wave_start = Some(component_start);
+        }
+    }
+    Ok(wave_start)
+}
+
 fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let lead = lead_of(conn, team)?;
     let (last_seq, receive_external, lead_title, preset, archived, workspace): (
@@ -378,6 +423,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             preset,
             allow_full_preset: false,
             archived,
+            wave_started_ms: wave_started_ms(conn, team, archived)?,
             last_seq: last_seq.max(0) as u64,
             receive_external,
             members,
