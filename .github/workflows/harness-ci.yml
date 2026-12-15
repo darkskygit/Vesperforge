@@ -66,7 +66,7 @@ jobs:
           changed=$(git -c core.quotepath=false diff --name-only "$base" HEAD)
           matches() { printf '%s\n' "$changed" | grep -qE "$1"; }
           workspace='|Cargo\.toml$|Cargo\.lock$|web/assets/theme-tokens\.json$|\.github/workflows/harness-ci\.yml$'
-          if matches "^(crates/${workspace})"; then
+          if matches "^(crates/vf-harness/|crates/vf-harness-proto/${workspace})"; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
           else
             echo "harness=false" >> "$GITHUB_OUTPUT"
