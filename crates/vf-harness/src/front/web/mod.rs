@@ -1894,9 +1894,23 @@ async fn put_blob(State(state): State<AppState>, headers: HeaderMap, body: Bytes
     }
 }
 
-async fn get_blob(State(state): State<AppState>, Path(hash): Path<String>) -> Response {
-    match state.kernel.blobs().get(&hash) {
-        Ok(Some((bytes, mime))) => {
+#[derive(Deserialize)]
+struct BlobQuery {
+    max_edge: Option<u32>,
+}
+
+async fn get_blob(State(state): State<AppState>, Path(hash): Path<String>, Query(query): Query<BlobQuery>) -> Response {
+    let blobs = state.kernel.blobs();
+    let result = match query.max_edge {
+        Some(edge) => match blobs.variant(&hash, edge) {
+            Ok(Some(image)) => Ok(Some((image, "stored"))),
+            Ok(None) => blobs.get(&hash).map(|image| image.map(|data| (data, "original"))),
+            Err(err) => Err(err),
+        },
+        None => blobs.get(&hash).map(|image| image.map(|data| (data, "original"))),
+    };
+    match result {
+        Ok(Some(((bytes, mime), variant))) => {
             let inline = INLINE_TYPES.contains(&mime.as_str());
             let content_type = if inline {
                 mime
@@ -1915,8 +1929,9 @@ async fn get_blob(State(state): State<AppState>, Path(hash): Path<String>) -> Re
                     ),
                     (
                         header::CACHE_CONTROL,
-                        "private, max-age=31536000, immutable".to_owned(),
+                        if query.max_edge.is_none() { "private, max-age=31536000, immutable" } else { "private, no-cache" }.to_owned(),
                     ),
+                    (header::HeaderName::from_static("x-vf-blob-variant"), variant.to_owned()),
                 ],
                 bytes,
             )

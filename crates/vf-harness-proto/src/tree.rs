@@ -117,6 +117,8 @@ pub struct BlobRef {
     pub content_hash: String,
     pub mime: String,
     pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<AttachmentAudience>,
     /// Width and height in pixels as a browser shows the image, after its EXIF orientation.
     /// `None` when the content is not a readable image or was stored before sizes were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,6 +604,7 @@ mod tests {
                 content_hash: "bb".repeat(32),
                 mime: "image/png".to_owned(),
                 byte_len: 1024,
+                audience: None,
                 image_size: Some([640, 480]),
             }],
             created_ms: 1_700_000_002_000,
@@ -677,4 +680,65 @@ mod tests {
             assert_eq!(must(serde_json::to_string(&kind)), wire);
         }
     }
+}
+
+/// Who receives a tool's attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentAudience {
+    #[default]
+    UserOnly,
+    ModelOnly,
+    Both,
+}
+
+impl AttachmentAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserOnly => "user_only",
+            Self::ModelOnly => "model_only",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolAttachment {
+    pub blob_hash: String,
+    pub mime: String,
+    #[serde(default)]
+    pub audience: AttachmentAudience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptQuery {
+    pub before_ms: Option<i64>,
+    pub before_node_id: Option<i64>,
+    pub tool_name: Option<String>,
+    pub status: Option<String>,
+    #[serde(default)]
+    pub pinned_only: bool,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginReceipt {
+    pub call_node_id: i64,
+    pub session_uid: String,
+    pub branch_id: String,
+    pub tool_name: String,
+    pub status: String,
+    pub created_ms: i64,
+    pub summary: Value,
+    pub attachments: Vec<ReceiptAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptAttachment {
+    pub blob_hash: String,
+    pub mime: String,
+    pub pinned: bool,
+    pub meta: Option<Value>,
 }

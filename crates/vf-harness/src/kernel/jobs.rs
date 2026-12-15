@@ -426,6 +426,9 @@ impl SessionKernel {
                  FROM background_job
                  WHERE session_id = ?1 AND status = 'running'
                  UNION ALL
+                 SELECT 'image-' || b.call_node_id,r.branch_id,b.call_node_id,json_extract(n.meta_json,'$.tool'),'running',NULL,b.started_ms,NULL,'[]'
+                 FROM backend_task b JOIN run r ON r.id=b.run_id JOIN node n ON n.id=b.call_node_id WHERE r.session_id=?1
+                 UNION ALL
                  SELECT * FROM (
                      SELECT job_id, branch_id, call_node_id, command, status, exit_code, started_ms, ended_ms, tail_json
                      FROM background_job
@@ -1030,6 +1033,14 @@ impl SessionKernel {
     /// Stops one background job of session `uid` (idempotent).
     pub async fn stop_job(&self, uid: &str, job_id: &str) -> Result<JobView, KernelError> {
         let session = self.with_db(|conn| tree::session(conn, uid))?;
+        if let Some(call) = job_id.strip_prefix("image-").and_then(|id| id.parse::<i64>().ok()) {
+            return self.write(|tx| {
+                let job = self.session_jobs(tx, session.id)?.into_iter().find(|job| job.job_id == job_id)
+                    .ok_or_else(|| KernelError::NotFound(format!("image task {job_id}")))?;
+                tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [call])?;
+                Ok(job)
+            });
+        }
         let live = lock(&self.inner.jobs.entries)
             .get(job_id)
             .filter(|entry| entry.session_id == session.id)
@@ -1073,8 +1084,10 @@ impl SessionKernel {
                 .map(|entry| entry.job_id.clone())
                 .collect()
         };
+        let task_ids = self.with_db(|conn| Ok(self.session_jobs(conn, session.id)?.into_iter()
+            .filter(|job| job.job_id.starts_with("image-")).map(|job| job.job_id).collect::<Vec<_>>()))?;
         let futures = job_ids
-            .into_iter()
+            .into_iter().chain(task_ids)
             .map(|job_id| async move { self.stop_job(uid, &job_id).await.ok() });
         let results = futures_util::future::join_all(futures).await;
         Ok(results.into_iter().flatten().collect())
@@ -1496,5 +1509,327 @@ mod tests {
         let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Exited { exit_code: Some(0) });
         assert_eq!(jobs[0].tail_lines, vec!["ready".to_owned()]);
+    }
+}
+
+/// Transport-neutral interface for the host's configured image worker.
+pub trait ImageBackend: Send + Sync {
+    fn endpoint(&self) -> &str;
+    fn job<'a>(&'a self, action: ImageAction<'a>) -> crate::ext::BoxFuture<'a, Result<BackendJob, BackendError>>;
+    fn asset<'a>(&'a self, id: &'a str) -> crate::ext::BoxFuture<'a, Result<BackendImage, BackendError>>;
+}
+
+pub enum ImageAction<'a> {
+    Submit(&'a Value),
+    Check(&'a str),
+    Cancel(&'a str),
+}
+
+pub enum BackendError {
+    Retry,
+    Failed(String),
+}
+
+#[derive(serde::Deserialize)]
+pub struct BackendJob {
+    pub id: String,
+    pub status: String,
+    pub progress: Option<vf_harness_proto::jobs::BackendProgress>,
+    pub asset_id: Option<String>,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+pub struct BackendImage {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+use vf_harness_proto::jobs::BackendTaskSpec;
+use vf_harness_proto::tree::{ToolAttachment, ExecStatus};
+
+struct BackendTask {
+    call: i64,
+    run: i64,
+    epoch: i64,
+    session: i64,
+    addr: SessionAddr,
+    plugin: String,
+    tool: String,
+    endpoint: String,
+    request: Value,
+    job_id: Option<String>,
+    started: i64,
+}
+
+const IMAGE_RETRY_LIMIT: u32 = 12;
+const IMAGE_UNREACHABLE: &str = "image service unreachable";
+const IMAGE_CANCELLED: &str = "image task cancelled";
+
+fn image_receipt(result: &Value, asset: &str, hash: &str) -> String {
+    let mut parts = Vec::new();
+    if let (Some(width), Some(height)) = (result["width"].as_u64(), result["height"].as_u64()) {
+        parts.push(format!("{width}x{height}"));
+    }
+    for (value, before, after) in [
+        (&result["seed"], "seed ", ""),
+        (&result["effective"]["steps"], "", " steps"),
+        (&result["elapsed_ms"], "", " ms"),
+    ] {
+        if let Some(number) = value.as_u64() {
+            parts.push(format!("{before}{number}{after}"));
+        }
+    }
+    parts.push(format!("asset {asset} (blob {})", &hash[..12]));
+    if let Some(warnings) = result["warnings"].as_array() {
+        parts.extend(warnings.iter().filter_map(|item| item["message"].as_str().or_else(|| item.as_str()))
+            .map(|message| message.lines().collect::<Vec<_>>().join(" ")));
+    }
+    format!("Image generated. {}", parts.join(", "))
+}
+
+fn valid_job_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl SessionKernel {
+    pub(super) fn cancel_backend_branch(&self, addr: &SessionAddr) -> Result<bool, KernelError> {
+        self.write(|tx| Ok(tx.execute(
+            "UPDATE backend_task SET cancel=1 WHERE run_id IN (
+                SELECT r.id FROM run r JOIN session s ON s.id=r.session_id WHERE s.uid=?1 AND r.branch_id=?2
+            )",
+            params![addr.session, addr.branch],
+        )? != 0))
+    }
+
+    pub(super) async fn run_backend_task(
+        &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
+        spec: BackendTaskSpec, cancel: watch::Receiver<bool>,
+    ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+        let Some(backend) = self.inner.model.image_backend() else {
+            return Ok((ToolOutput::error("local image service is unavailable"), Vec::new()));
+        };
+        if !spec.valid() {
+            return Ok((ToolOutput::error("invalid image task"), Vec::new()));
+        }
+        let BackendTaskSpec::VfImage { idempotency_key, mut request, .. } = spec;
+        request["idempotency_key"] = Value::String(super::op_fingerprint("image_task", json!([
+            plugin, start.workspace, idempotency_key
+        ])));
+        let task = BackendTask {
+            call, run: start.run_id, epoch: start.epoch, session: start.session_id, addr: addr.clone(),
+            plugin: plugin.into(), tool: tool.into(), endpoint: backend.endpoint().to_owned(), request,
+            job_id: None, started: db::now_ms(),
+        };
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO backend_task(call_node_id,run_id,owner,plugin_id,endpoint,request_json,cancel,started_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![call, task.run, self.owner(), plugin, task.endpoint, task.request.to_string(), *cancel.borrow(), task.started],
+            )?;
+            Ok(())
+        })?;
+        self.drive_backend_task(backend.as_ref(), task, cancel).await
+    }
+
+    async fn drive_backend_task(
+        &self, backend: &dyn ImageBackend, mut task: BackendTask, mut cancel: watch::Receiver<bool>,
+    ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+        let poll = Duration::from_millis(250);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut view = JobView {
+            job_id: format!("image-{}", task.call), branch_id: task.addr.branch.clone(), call_node_id: task.call,
+            command: task.tool.clone(), status: JobStatus::Running, started_ms: task.started, ended_ms: None,
+            tail_lines: Vec::new(),
+        };
+        let publish = |job: &JobView| self.emit_volatile(&task.addr, Some(task.run), ServerEvent::JobUpdated {
+            session_uid: task.addr.session.clone(), branch_id: task.addr.branch.clone(), job: job.clone(),
+        });
+        publish(&view);
+        let mut retries = 0;
+        let mut asset_retries = 0;
+        let mut harvest_after_cancel = false;
+        let result = loop {
+            let stopping = self.with_db(|conn| Ok(conn.query_row(
+                "SELECT cancel FROM backend_task WHERE call_node_id=?1", [task.call], |row| row.get::<_, bool>(0),
+            ).optional()?))?;
+            let Some(mut stopping) = stopping else { break Err("image task was removed".into()); };
+            if !stopping && *cancel.borrow() {
+                self.write(|tx| {
+                    tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [task.call])?;
+                    Ok(())
+                })?;
+                stopping = true;
+            }
+            if stopping && !harvest_after_cancel {
+                let Some(id) = task.job_id.as_deref() else { break Err(IMAGE_CANCELLED.into()); };
+                if !matches!(backend.job(ImageAction::Cancel(id)).await, Ok(job) if job.id == id && job.status == "completed") {
+                    break Err(IMAGE_CANCELLED.into());
+                }
+                harvest_after_cancel = true;
+            }
+            let action = match task.job_id.as_deref() {
+                Some(id) => ImageAction::Check(id),
+                None => ImageAction::Submit(&task.request),
+            };
+            let job = tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel), if !stopping => continue,
+                result = backend.job(action) => result,
+            };
+            match job {
+                Ok(job) => {
+                    retries = 0;
+                    if !valid_job_id(&job.id) || task.job_id.as_ref().is_some_and(|id| id != &job.id) {
+                        break Err("invalid image job identity".into());
+                    }
+                    if task.job_id.is_none() {
+                        self.write(|tx| {
+                            tx.execute("UPDATE backend_task SET job_id=?2 WHERE call_node_id=?1", params![task.call, job.id])?;
+                            Ok(())
+                        })?;
+                        task.job_id = Some(job.id);
+                        continue;
+                    }
+                    match job.status.as_str() {
+                        "completed" => {
+                            let Some(asset) = job.asset_id.as_deref().filter(|id| valid_job_id(id)) else {
+                                break Err("image job is missing its asset".into());
+                            };
+                            if job.result.as_ref().is_some_and(|value| value.to_string().len() > 16 * 1024) {
+                                break Err("image result metadata exceeds 16 KiB".into());
+                            }
+                            match backend.asset(asset).await {
+                                Ok(image) => {
+                                    let hash = self.blobs().put(&image.bytes, &image.mime)?;
+                                    let receipt = image_receipt(job.result.as_ref().unwrap_or(&Value::Null), asset, &hash);
+                                    break Ok((receipt, ToolAttachment { blob_hash: hash, mime: image.mime, audience: Default::default(), meta: job.result }));
+                                }
+                                Err(BackendError::Failed(error)) => break Err(error),
+                                Err(BackendError::Retry) => {
+                                    asset_retries += 1;
+                                    if asset_retries == IMAGE_RETRY_LIMIT { break Err(IMAGE_UNREACHABLE.into()); }
+                                }
+                            }
+                        }
+                        "queued" | "running" => {
+                            if stopping { break Err(IMAGE_CANCELLED.into()); }
+                            if let Some(progress) = job.progress {
+                                self.emit_volatile(&task.addr, Some(task.run), super::driver::progress_event(
+                                    &task.addr, task.run, task.epoch, Progress {
+                                        stage: RunProgressStage::WaitingJob { job_id: view.job_id.clone(), pattern: None },
+                                        completed: progress.step, total: progress.total_steps, percent: None,
+                                        detail: serde_json::to_string(&progress).ok(),
+                                    },
+                                ));
+                            }
+                        }
+                        "cancelled" => break Err(IMAGE_CANCELLED.into()),
+                        "failed" => break Err(match job.error.as_deref() {
+                            Some("server_restarted") => "Image generation stopped because the image service restarted.".into(),
+                            Some(error) => format!("Image generation failed ({error})."),
+                            None => "Image generation failed.".into(),
+                        }),
+                        _ => break Err("invalid image job status".into()),
+                    }
+                }
+                Err(BackendError::Failed(error)) => break Err(error),
+                Err(BackendError::Retry) => {
+                    retries += 1;
+                    if retries == IMAGE_RETRY_LIMIT { break Err(IMAGE_UNREACHABLE.into()); }
+                }
+            }
+            tokio::select! {
+                () = wait_cancelled(&mut cancel), if !stopping => {}
+                _ = interval.tick() => {}
+            }
+        };
+        view.status = match &result {
+            Ok(_) => JobStatus::Exited { exit_code: Some(0) },
+            Err(error) if error == IMAGE_CANCELLED => JobStatus::Stopped,
+            Err(_) => JobStatus::Exited { exit_code: Some(1) },
+        };
+        view.ended_ms = Some(db::now_ms());
+        publish(&view);
+        Ok(match result {
+            Ok((receipt, attachment)) => (ToolOutput::ok(receipt), vec![attachment]),
+            Err(error) => (ToolOutput::error(error), Vec::new()),
+        })
+    }
+
+    /// Claims tasks whose harness owner died. An interrupted run stays closed.
+    pub(super) fn recover_backend_tasks(&self) -> Result<(), KernelError> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return Ok(()); };
+        let Some(backend) = self.inner.model.image_backend() else { return Ok(()); };
+        let tasks = self.with_db(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT b.call_node_id,b.run_id,r.epoch,r.session_id,s.uid,r.branch_id,b.plugin_id,
+                 json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms,b.owner
+                 FROM backend_task b JOIN run r ON r.id=b.run_id JOIN session s ON s.id=r.session_id
+                 JOIN node n ON n.id=b.call_node_id WHERE b.endpoint=?1",
+            )?;
+            Ok(stmt.query_map([backend.endpoint()], |r| {
+                Ok((BackendTask {
+                    call: r.get(0)?, run: r.get(1)?, epoch: r.get(2)?, session: r.get(3)?,
+                    addr: SessionAddr { session: r.get(4)?, branch: r.get(5)? },
+                    plugin: r.get(6)?, tool: r.get(7)?, endpoint: r.get(8)?,
+                    request: serde_json::from_str(&r.get::<_, String>(9)?).map_err(|err|
+                        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err)))?,
+                    job_id: r.get(10)?, started: r.get(11)?,
+                }, r.get::<_, String>(12)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (task, owner) in tasks {
+            let Some(_dead) = super::ProcLock::claim_dead(&self.inner.locks_dir, &owner)? else { continue; };
+            if !self.write(|tx| Ok(tx.execute(
+                "UPDATE backend_task SET owner=?3 WHERE call_node_id=?1 AND owner=?2",
+                params![task.call, owner, self.owner()],
+            )? != 0))? { continue; }
+            let kernel = self.clone();
+            runtime.spawn(async move {
+                if let Err(error) = kernel.finish_recovered_task(task).await {
+                    eprintln!("image task recovery failed: {error}");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn finish_recovered_task(&self, task: BackendTask) -> Result<(), KernelError> {
+        let backend = self.inner.model.image_backend().ok_or_else(|| KernelError::HostActionFailed("image service unavailable".into()))?;
+        let (call, run, session, addr, plugin, tool) = (task.call, task.run, task.session, task.addr.clone(), task.plugin.clone(), task.tool.clone());
+        let (_, cancel) = watch::channel(false);
+        let (out, attachments) = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
+        let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
+        let envs = self.write(|tx| {
+            if tx.execute("DELETE FROM backend_task WHERE call_node_id=?1 AND owner=?2", params![call, self.owner()])? == 0 {
+                return Ok(Vec::new());
+            }
+            let branch = tree::branch(tx, session, &addr)?;
+            if super::active_run(tx, session, &addr.branch)?.is_some()
+                || !tree::dangling_calls(tx, &tree::path(tx, &addr.session, branch.head)?)?
+                    .iter().any(|(id, _, _)| *id == call)
+            {
+                return Ok(Vec::new());
+            }
+            let original = tree::node(tx, &addr.session, call)?;
+            let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str()});
+            let result = tree::insert_node(tx, session, tree::NewNode {
+                parent: branch.head, gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),
+                call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),
+            })?;
+            super::blob::bind_tools(tx, result, &attachments)?;
+            super::plugin_receipts::index(tx, call, &plugin, &tool, session, &addr.branch, status.as_str(), result)?;
+            tx.execute("UPDATE exec SET state=?2 WHERE call_node_id=?1", params![call, status.as_str()])?;
+            let mut envs = vec![tree::log(tx, session, None, &addr, Some(run), tree::node_event(&addr, tree::node(tx, &addr.session, result)?))?];
+            if tree::cas_head(tx, session, &addr.branch, branch.head, result)? {
+                let branch = tree::branch(tx, session, &addr)?;
+                envs.push(tree::log(tx, session, None, &addr, Some(run), super::branch_moved(&addr, Some(result), branch.rev))?);
+            }
+            Ok(envs)
+        })?;
+        self.emit(envs);
+        Ok(())
     }
 }

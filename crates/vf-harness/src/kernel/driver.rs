@@ -94,6 +94,7 @@ enum Denial<'a> {
 enum Outcome<'a> {
     /// A tool output and how long the tool ran, when it ran.
     Ran(&'a ToolOutput, Option<u64>),
+    Plugin(&'a ToolOutput, u64, &'a str, &'a [vf_harness_proto::tree::ToolAttachment]),
     Commit(
         &'a KernelCall,
         ExecClass,
@@ -1872,7 +1873,8 @@ async fn run_tool(
         Err(err) => return Err(err),
     };
     let started = Instant::now();
-    let (out, patch) = if retires {
+    let mut extra = crate::ext::ToolExtras::default();
+    let (mut out, patch) = if retires {
         let args = parse_retire(&args).map_err(KernelError::Invalid)?;
         let out = if args.apply_first
             && team.as_ref().is_some_and(|team| team.boundary.mode == SandboxMode::ReadOnly)
@@ -1972,12 +1974,19 @@ async fn run_tool(
         coalesced.flush();
         result
     } else {
-        tokio::select! {
+        let (out, patch, supplied) = tokio::select! {
             biased;
-            result = tool.call_with_state(args.clone(), &ctx, state.as_ref()) => result,
+            result = tool.call_with_extras(args.clone(), &ctx, state.as_ref()) => result,
             () = cancelled(&mut cancel) => return Ok(false),
-        }
+        };
+        extra = supplied;
+        (out, patch)
     };
+    if class == ExecClass::Plugin && let Some(spec) = extra.backend_task.take() {
+        let (result, attachments) = kernel.run_backend_task(&addr, &start, call_node, tool_id, &call.name, spec, cancel.clone()).await?;
+        out = result;
+        extra.attachments.extend(attachments);
+    }
     let ran_ms = Some(elapsed_ms(started));
     let mut effects = Effects::default();
     if !out.is_error
@@ -2002,6 +2011,13 @@ async fn run_tool(
     }
     if !current()? {
         effects = Effects::default();
+    }
+    if class == ExecClass::Plugin && origin != Origin::Core {
+        return kernel.commit_tool_output(
+            &addr, &start, call_node, &call,
+            Outcome::Plugin(&out, elapsed_ms(started), tool_id, &extra.attachments),
+            None, json!({}), false, effects,
+        );
     }
     let sandbox = out.sandbox.as_deref();
     if plan
@@ -2459,6 +2475,14 @@ pub(super) fn append_chain(
     attachments: &[Vec<ContentPart>],
     envs: &mut Vec<Envelope>,
 ) -> Result<(Vec<i64>, bool), KernelError> {
+    append_attached_chain(tx, addr, start, nodes, attachments, &[], envs)
+}
+
+fn append_attached_chain(
+    tx: &Transaction<'_>, addr: &SessionAddr, start: &RunStart, nodes: Vec<ChainNode>,
+    attachments: &[Vec<ContentPart>], tool_attachments: &[vf_harness_proto::tree::ToolAttachment],
+    envs: &mut Vec<Envelope>,
+) -> Result<(Vec<i64>, bool), KernelError> {
     let (tail, active) = run_tail(tx, start.run_id)?;
     if !active {
         return Ok((Vec::new(), true));
@@ -2482,6 +2506,9 @@ pub(super) fn append_chain(
         parent = Some(id);
         if let Some(content) = attachments.get(ids.len()) {
             super::bind_blobs(tx, id, content)?;
+        }
+        if kind == NodeKind::ToolResult && !tool_attachments.is_empty() {
+            super::blob::bind_tools(tx, id, tool_attachments)?;
         }
         ids.push(id);
         let node = tree::node(tx, &addr.session, id)?;
@@ -3494,6 +3521,10 @@ impl SessionKernel {
             let committed;
             let mut ran_ms = None;
             let out = match outcome {
+                Outcome::Plugin(out, ms, _, _) => {
+                    ran_ms = Some(ms);
+                    out
+                }
                 Outcome::Ran(out, ms) => {
                     ran_ms = ms;
                     out
@@ -3527,6 +3558,14 @@ impl SessionKernel {
                     &committed
                 }
             };
+            let (plugin, attachments) = match outcome {
+                Outcome::Plugin(_, _, plugin, attachments) => (Some(plugin), attachments),
+                _ => (None, &[][..]),
+            };
+            let attachment_error = super::blob::check_tools(tx, attachments).err();
+            let failure = attachment_error.as_ref().map(|err| ToolOutput::error(err.to_string()));
+            let out = failure.as_ref().unwrap_or(out);
+            let attachments = if out.is_error { &[] } else { attachments };
             let state = if denial.is_some() {
                 ExecStatus::Denied
             } else if out.is_error {
@@ -3534,7 +3573,7 @@ impl SessionKernel {
             } else {
                 ExecStatus::Done
             };
-            if active {
+            if active && attachment_error.is_none() {
                 let effects=effects.apply(self,tx,addr,start,HookPoint::PostTool,&mut envs)?;
                 if !effects.details.is_empty() {
                     details["plugins"] = Value::Object(effects.details);
@@ -3604,7 +3643,7 @@ impl SessionKernel {
                 out.content.clone(),
                 Some(meta),
             );
-            let (ids, fenced) = append_chain(tx, addr, start, vec![node], &[], &mut envs)?;
+            let (ids, fenced) = append_attached_chain(tx, addr, start, vec![node], &[], attachments, &mut envs)?;
             if ids.is_empty() {
                 // Another owner already closed this run. No receipt means no completion event.
                 return Ok((true, envs, false));
@@ -3638,6 +3677,10 @@ impl SessionKernel {
                      WHERE call_node_id = ?3 AND run_id = ?4",
                     params![state.as_str(),out.file_path,call_node,start.run_id],
                 )?;
+            }
+            if let Some(plugin) = plugin {
+                super::plugin_receipts::index(tx, call_node, plugin, &call.name, start.session_id, &addr.branch, state.as_str(), ids[0])?;
+                tx.execute("DELETE FROM backend_task WHERE call_node_id=?1", [call_node])?;
             }
             envs.extend(subtask::approval(tx,start,addr,tool_event(addr,start,call_node,&call.name,state))?);
             if awaiting_grant && !fenced {

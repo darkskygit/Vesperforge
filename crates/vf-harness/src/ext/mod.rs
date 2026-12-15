@@ -80,6 +80,12 @@ impl ToolOutput {
     }
 }
 
+#[derive(Default)]
+pub struct ToolExtras {
+    pub attachments: Vec<vf_harness_proto::tree::ToolAttachment>,
+    pub backend_task: Option<vf_harness_proto::jobs::BackendTaskSpec>,
+}
+
 /// What a tool may see of its call site.
 #[derive(Clone, Debug)]
 pub struct ToolCtx {
@@ -127,6 +133,15 @@ pub trait Tool: Send + Sync {
         _state: Option<&'a StateSnapshot>,
     ) -> BoxFuture<'a, (ToolOutput, StatePatch)> {
         Box::pin(async move { (self.call(args, ctx).await, StatePatch::default()) })
+    }
+
+    fn call_with_extras<'a>(
+        &'a self, args: Value, ctx: &'a ToolCtx, state: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
+        Box::pin(async move {
+            let (out, patch) = self.call_with_state(args, ctx, state).await;
+            (out, patch, ToolExtras::default())
+        })
     }
 }
 

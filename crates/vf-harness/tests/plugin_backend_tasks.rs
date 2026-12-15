@@ -1,0 +1,706 @@
+use std::{
+    convert::Infallible,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router, ServiceExt,
+    body::{Body, to_bytes},
+    extract::{Path as RoutePath, State},
+    http::{Request, StatusCode},
+    response::Response,
+    routing::{get, post},
+};
+use rusqlite::params;
+use serde_json::{Value, json};
+use vf_harness::{
+    builtin::{self, guard::PermissionMode},
+    ext::{
+        BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolExtras, ToolOutput,
+        ToolSpec,
+        state::{StatePatch, StateSnapshot},
+    },
+    kernel::{
+        Cursor, EventStream, HostInjection, KernelConfig, SessionKernel, db,
+        jobs::{BackendError, BackendImage, BackendJob, ImageAction, ImageBackend},
+        model::{Delta, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq},
+    },
+};
+use vf_harness_proto::{
+    events::{ContentPart, KernelCommand, RunPhase, RunProgressStage, ServerEvent},
+    jobs::{BackendTaskSpec, IMAGE_JOBS_PATH},
+    tree::{ExecClass, NodeKind, OpId, ReceiptQuery, SessionAddr},
+};
+
+async fn route<S>(mut service: S, request: Request<Body>) -> Response
+where
+    S: ServiceExt<Request<Body>, Response = Response, Error = Infallible>,
+{
+    service.call(request).await.unwrap()
+}
+
+#[derive(Default)]
+struct StubState {
+    requests: Mutex<Vec<(String, String)>>,
+    check_arrived: tokio::sync::Notify,
+    release_check: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct Stub(Router);
+
+fn stub() -> (Stub, Arc<StubState>) {
+    let state = Arc::new(StubState::default());
+    let router = Router::new()
+        .route(IMAGE_JOBS_PATH, post(|State(state): State<Arc<StubState>>, Json(body): Json<Value>| async move {
+            let key = body["idempotency_key"].as_str().unwrap();
+            let prompt = body["prompt"].as_str().unwrap();
+            state.requests.lock().unwrap().push(("submit".into(), key.into()));
+            let body = match prompt {
+                "completed" => json!({"id": prompt, "status": "completed"}),
+                "restarted" => json!({"id": prompt, "status": "failed", "error": "server_restarted"}),
+                _ => json!({"id": prompt, "status": "queued"}),
+            };
+            (StatusCode::ACCEPTED, Json(body))
+        }))
+        .route("/vf/v1/image-jobs/{id}", get(|State(state): State<Arc<StubState>>, RoutePath(id): RoutePath<String>| async move {
+            if id == "race" {
+                state.check_arrived.notify_one();
+                state.release_check.notified().await;
+            }
+            let mut events = state.requests.lock().unwrap();
+            let checked = events.iter().any(|(method, value)| method == "check" && value == &id);
+            events.push(("check".into(), id.clone()));
+            let body = match id.as_str() {
+                "offline" => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
+                "restarted" => json!({"id": id, "status": "failed", "error": "server_restarted"}),
+                "cancel" => json!({"id": id, "status": "running", "progress": {"stage": "denoising", "step": 1, "total_steps": 3}}),
+                "race" | "completed" => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {
+                    "width": 1024, "height": 768, "seed": 7, "effective": {"steps": 21},
+                    "elapsed_ms": 320, "warnings": [{"message": "The prompt was trimmed."}]
+                }}),
+                _ if checked => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {"seed": 7}}),
+                _ => json!({"id": id, "status": "running", "progress": {"stage": "denoising", "step": 1, "total_steps": 3, "queue_position": 0}}),
+            };
+            (StatusCode::OK, Json(body))
+        }).delete(|State(state): State<Arc<StubState>>, RoutePath(id): RoutePath<String>| async move {
+            state.requests.lock().unwrap().push(("cancel".into(), id.clone()));
+            if id == "completed" {
+                (StatusCode::OK, Json(json!({"id": id, "status": "completed"})))
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"id": id})))
+            }
+        }))
+        .route("/vf/v1/assets/{id}", get(|| async { ([("content-type", "image/png")], "image bytes") }))
+        .with_state(state.clone());
+    (Stub(router), state)
+}
+
+impl ImageBackend for Stub {
+    fn endpoint(&self) -> &str {
+        "loopback-fixture"
+    }
+
+    fn job<'a>(
+        &'a self,
+        action: ImageAction<'a>,
+    ) -> BoxFuture<'a, Result<BackendJob, BackendError>> {
+        Box::pin(async move {
+            let (method, uri, body) = match action {
+                ImageAction::Submit(body) => {
+                    ("POST", IMAGE_JOBS_PATH.into(), Body::from(body.to_string()))
+                }
+                ImageAction::Check(id) => ("GET", format!("{IMAGE_JOBS_PATH}/{id}"), Body::empty()),
+                ImageAction::Cancel(id) => {
+                    ("DELETE", format!("{IMAGE_JOBS_PATH}/{id}"), Body::empty())
+                }
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let response = route(self.0.clone(), request).await;
+            if response.status().is_server_error() {
+                return Err(BackendError::Retry);
+            }
+            let bytes = to_bytes(response.into_body(), 16_384).await.unwrap();
+            Ok(serde_json::from_slice(&bytes).unwrap())
+        })
+    }
+
+    fn asset<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BackendImage, BackendError>> {
+        Box::pin(async move {
+            let request = Request::builder()
+                .uri(format!("/vf/v1/assets/{id}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = route(self.0.clone(), request).await;
+            Ok(BackendImage {
+                mime: response.headers()["content-type"].to_str().unwrap().into(),
+                bytes: to_bytes(response.into_body(), 16_384)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            })
+        })
+    }
+}
+
+impl Model for Stub {
+    fn family(&self) -> &str {
+        "fixture"
+    }
+    fn image_backend(&self) -> Option<Box<dyn ImageBackend + '_>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            if request.messages.iter().any(|message| {
+                matches!(
+                    message,
+                    vf_harness::kernel::model::Message::ToolResult { .. }
+                )
+            }) {
+                return Ok(ModelTurn {
+                    text: "done".into(),
+                    ..Default::default()
+                });
+            }
+            let text = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    vf_harness::kernel::model::Message::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            Ok(ModelTurn {
+                tool_calls: vec![ToolCallReq {
+                    call_id: "image-call".into(),
+                    name: "generate_image".into(),
+                    args: json!({"prompt": text}),
+                    thought: None,
+                }],
+                ..Default::default()
+            })
+        })
+    }
+}
+
+struct ImageTool(ToolSpec);
+
+impl Tool for ImageTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::ok("image requested") })
+    }
+
+    fn call_with_extras<'a>(
+        &'a self,
+        args: Value,
+        _: &'a ToolCtx,
+        _: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
+        Box::pin(async move {
+            (
+                ToolOutput::ok("image requested"),
+                StatePatch::default(),
+                ToolExtras {
+                    attachments: Vec::new(),
+                    backend_task: Some(BackendTaskSpec::VfImage {
+                        idempotency_key: "image-request".into(),
+                        endpoint_path: IMAGE_JOBS_PATH.into(),
+                        request: args,
+                    }),
+                },
+            )
+        })
+    }
+}
+
+fn start(path: &Path, stub: Stub) -> SessionKernel {
+    let mut items = builtin::core_contributions_with_memory(PermissionMode::FullAccess, false);
+    items.push(Contribution { origin: Origin::UserGlobal, plugin_id: "image".into(), order: 0,
+        item: Item::Tool(Arc::new(ImageTool(ToolSpec { name: "generate_image".into(),
+            description: "Generate an image".into(),
+            parameters: json!({"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}),
+            class: ExecClass::Plugin,
+        }))),
+    });
+    SessionKernel::start(KernelConfig {
+        data_dir: path.join("data"),
+        model: Arc::new(stub),
+        registry: Arc::new(Registry::new(items)),
+        streams: None,
+        log_poll: None,
+    })
+    .unwrap()
+}
+
+async fn new_session(kernel: &SessionKernel, dir: &Path) -> SessionAddr {
+    std::fs::create_dir_all(dir).unwrap();
+    kernel
+        .open(dir.to_path_buf(), HostInjection::default())
+        .await
+        .unwrap()
+}
+
+async fn begin(kernel: &SessionKernel, addr: &SessionAddr, prompt: &str) -> EventStream {
+    let stream = kernel.subscribe(addr, Cursor::Live).unwrap();
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: addr.clone(),
+            op: OpId("image-test".into()),
+            content: vec![ContentPart::Text {
+                text: prompt.into(),
+            }],
+            expected_head: None,
+            turn_key: None,
+            plan_implement: false,
+        })
+        .await
+        .unwrap();
+    stream
+}
+
+async fn wait_for(events: &mut EventStream, condition: impl Fn(&ServerEvent) -> bool) {
+    loop {
+        let event = events
+            .next()
+            .await
+            .expect("image task event stream closed")
+            .ev;
+        if condition(&event) {
+            return;
+        }
+    }
+}
+
+fn query() -> ReceiptQuery {
+    ReceiptQuery {
+        before_ms: None,
+        before_node_id: None,
+        tool_name: Some("generate_image".into()),
+        status: None,
+        pinned_only: false,
+        limit: 100,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn image_jobs_emit_progress_store_assets_and_forward_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    let addr = new_session(&kernel, &dir.path().join("one")).await;
+    let mut events = begin(&kernel, &addr, "success").await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunProgress {
+                stage: RunProgressStage::WaitingJob { .. },
+                completed: Some(1),
+                total: Some(3),
+                ..
+            }
+        )
+    })
+    .await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunState {
+                phase: RunPhase::Done,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let receipt = kernel
+        .plugin_receipts("image", &query())
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(receipt.status, "done");
+    let image = &receipt.attachments[0];
+    assert_eq!(image.meta, Some(json!({"seed": 7})));
+    assert_eq!(
+        kernel.blobs().get(&image.blob_hash).unwrap().unwrap().0,
+        b"image bytes"
+    );
+    assert!(
+        kernel
+            .plugin_receipts("other", &query())
+            .unwrap()
+            .is_empty()
+    );
+
+    let second = new_session(&kernel, &dir.path().join("two")).await;
+    let mut events = begin(&kernel, &second, "cancel").await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunProgress {
+                stage: RunProgressStage::WaitingJob { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    kernel
+        .dispatch(KernelCommand::Cancel { addr: second })
+        .await
+        .unwrap();
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunState {
+                phase: RunPhase::Aborted,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, id)| method == "cancel" && id == "cancel")
+            .count(),
+        1
+    );
+    let newest = kernel
+        .plugin_receipts(
+            "image",
+            &ReceiptQuery {
+                limit: 1,
+                ..query()
+            },
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(newest.status, "failed");
+    let older = kernel
+        .plugin_receipts(
+            "image",
+            &ReceiptQuery {
+                before_ms: Some(newest.created_ms),
+                before_node_id: Some(newest.call_node_id),
+                limit: 1,
+                ..query()
+            },
+        )
+        .unwrap();
+    assert_eq!(older, [receipt]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_submit_ack_loads_result_and_asset_by_job_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+    let mut events = begin(&kernel, &addr, "completed").await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunState {
+                phase: RunPhase::Done,
+                ..
+            }
+        )
+    })
+    .await;
+    let receipts = kernel.plugin_receipts("image", &query()).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, "done");
+    let image = &receipts[0].attachments[0];
+    assert_eq!(image.meta.as_ref().unwrap()["seed"], 7);
+    let snapshot = kernel.snapshot(&addr).unwrap();
+    let result = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::ToolResult)
+        .unwrap();
+    assert_eq!(
+        result.body,
+        format!(
+            "Image generated. 1024x768, seed 7, 21 steps, 320 ms, asset asset (blob {}), The prompt was trimmed.",
+            &image.blob_hash[..12],
+        )
+    );
+    assert_eq!(
+        kernel.blobs().get(&image.blob_hash).unwrap().unwrap().0,
+        b"image bytes"
+    );
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "submit");
+    assert_eq!(requests[1], ("check".into(), "completed".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_submit_ack_records_the_restarted_service_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+    let mut events = begin(&kernel, &addr, "restarted").await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunState {
+                phase: RunPhase::Done,
+                ..
+            }
+        )
+    })
+    .await;
+    let receipts = kernel.plugin_receipts("image", &query()).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, "failed");
+    assert!(receipts[0].attachments.is_empty());
+    let snapshot = kernel.snapshot(&addr).unwrap();
+    let result = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::ToolResult)
+        .unwrap();
+    assert_eq!(
+        result.body,
+        "Image generation stopped because the image service restarted."
+    );
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "submit");
+    assert_eq!(requests[1], ("check".into(), "restarted".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_service_stops_after_twelve_consecutive_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+    let mut events = begin(&kernel, &addr, "offline").await;
+    wait_for(&mut events, |event| {
+        matches!(
+            event,
+            ServerEvent::RunState {
+                phase: RunPhase::Done,
+                ..
+            }
+        )
+    })
+    .await;
+    let receipts = kernel.plugin_receipts("image", &query()).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, "failed");
+    let snapshot = kernel.snapshot(&addr).unwrap();
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::ToolResult
+                && node.body == "image service unreachable")
+    );
+    assert_eq!(
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "check")
+            .count(),
+        12
+    );
+}
+
+fn seed_interrupted_task(
+    dir: &Path,
+    addr: &SessionAddr,
+    remote_id: Option<&str>,
+    cancelled: bool,
+) -> i64 {
+    let mut conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let session: i64 = tx.query_row("SELECT id FROM session WHERE uid=?1", [&addr.session], |row| row.get(0))?;
+        tx.execute("INSERT INTO node(session_id,kind,call_id,meta_json,created_ms)
+            VALUES (?1,'tool_call','prior','{\"tool\":\"other\"}',1)", [session])?;
+        let prior = tx.last_insert_rowid();
+        tx.execute("INSERT INTO node(session_id,parent_id,kind,call_id,meta_json,created_ms)
+            VALUES (?1,?2,'tool_call','recovered','{\"tool\":\"generate_image\"}',1)", params![session, prior])?;
+        let call = tx.last_insert_rowid();
+        tx.execute("INSERT INTO node(session_id,parent_id,kind,call_node_id,call_id,body,created_ms)
+            VALUES (?1,?2,'tool_result',?3,'prior','prior result',1)", params![session, call, prior])?;
+        let head = tx.last_insert_rowid();
+        tx.execute("UPDATE branch SET head_node_id=?3 WHERE session_id=?1 AND id=?2", params![session, addr.branch, head])?;
+        tx.execute("INSERT INTO run(session_id,branch_id,owner,epoch,tail_node_id,status,updated_ms,lock_protocol)
+            VALUES (?1,?2,'former-host',1,?3,'running',1,?4)", params![session, addr.branch, head, db::WRITE_LOCK_PROTOCOL])?;
+        let run = tx.last_insert_rowid();
+        tx.execute("INSERT INTO exec(call_node_id,run_id,class,state,lock_protocol) VALUES (?1,?2,'plugin','intent',?3)",
+            params![call, run, db::WRITE_LOCK_PROTOCOL])?;
+        tx.execute("INSERT INTO backend_task VALUES (?1,?2,'former-host','image','loopback-fixture',?3,?4,?5,1)",
+            params![call, run, json!({"idempotency_key": "persisted-key", "prompt": "completed"}).to_string(), remote_id, cancelled])?;
+        Ok(head)
+    }).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_a_multi_tool_turn_appends_after_the_prior_result() {
+    for (remote_id, cancelled, expected) in [
+        (
+            Some("restarted"),
+            false,
+            "Image generation stopped because the image service restarted.",
+        ),
+        (None, false, "Image generated."),
+        (Some("completed"), true, "Image generated."),
+        (None, true, "image task cancelled"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, state) = stub();
+        let kernel = start(dir.path(), server.clone());
+        let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+        let after = kernel.snapshot(&addr).unwrap().last_seq;
+        drop(kernel);
+        let former_head = seed_interrupted_task(dir.path(), &addr, remote_id, cancelled);
+
+        let kernel = start(dir.path(), server);
+        let mut events = kernel.subscribe(&addr, Cursor::After(after)).unwrap();
+        wait_for(&mut events, |event| {
+            matches!(event, ServerEvent::NodeCommitted { node, .. }
+            if node.kind == NodeKind::ToolResult && node.body.starts_with(expected))
+        })
+        .await;
+        let rows = kernel.plugin_receipts("image", &query()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let snapshot = kernel.snapshot(&addr).unwrap();
+        let results = snapshot
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::ToolResult)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].body, "prior result");
+        assert_eq!(results[1].parent_id, Some(former_head));
+        assert_eq!(snapshot.head, Some(results[1].id));
+        assert!(snapshot.run.is_none());
+
+        let requests = state.requests.lock().unwrap();
+        match remote_id {
+            Some(id) if cancelled => {
+                assert_eq!(
+                    requests.as_slice(),
+                    &[("cancel".into(), id.into()), ("check".into(), id.into())]
+                );
+                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["seed"], 7);
+            }
+            Some(id) => assert_eq!(requests.as_slice(), &[("check".into(), id.into())]),
+            None if cancelled => assert!(requests.is_empty()),
+            None => {
+                assert_eq!(
+                    requests.as_slice(),
+                    &[
+                        ("submit".into(), "persisted-key".into()),
+                        ("check".into(), "completed".into())
+                    ]
+                );
+                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["seed"], 7);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resuming_a_conversation_skips_the_pending_recovery_without_a_second_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server.clone());
+    let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+    let after = kernel.snapshot(&addr).unwrap().last_seq;
+    drop(kernel);
+    seed_interrupted_task(dir.path(), &addr, Some("race"), false);
+
+    let kernel = start(dir.path(), server);
+    let mut events = kernel.subscribe(&addr, Cursor::After(after)).unwrap();
+    state.check_arrived.notified().await;
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: addr.clone(),
+            op: OpId("resume-image".into()),
+            content: vec![ContentPart::Text {
+                text: "Continue".into(),
+            }],
+            expected_head: kernel.snapshot(&addr).unwrap().head,
+            turn_key: None,
+            plan_implement: false,
+        })
+        .await
+        .unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let cancelled: bool = conn
+        .query_row("SELECT cancel FROM backend_task", [], |row| row.get(0))
+        .unwrap();
+    assert!(cancelled);
+
+    state.release_check.notify_one();
+    let (mut recovered_job_ended, mut new_run_ended) = (false, false);
+    while !recovered_job_ended || !new_run_ended {
+        match events
+            .next()
+            .await
+            .expect("image task event stream closed")
+            .ev
+        {
+            ServerEvent::JobUpdated { job, .. } if job.ended_ms.is_some() => {
+                recovered_job_ended = true
+            }
+            ServerEvent::RunState {
+                phase: RunPhase::Done,
+                ..
+            } => new_run_ended = true,
+            _ => {}
+        }
+    }
+    let snapshot = kernel.snapshot(&addr).unwrap();
+    let recovered = snapshot
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.call_id.as_deref() == Some("recovered")
+                && matches!(
+                    node.kind,
+                    NodeKind::ToolResult | NodeKind::SkippedToolResult
+                )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].kind, NodeKind::SkippedToolResult);
+    assert!(
+        kernel
+            .plugin_receipts("image", &query())
+            .unwrap()
+            .is_empty()
+    );
+    let pending: u32 = conn
+        .query_row("SELECT count(*) FROM backend_task", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+}

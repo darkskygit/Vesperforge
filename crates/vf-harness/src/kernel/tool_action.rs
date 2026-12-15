@@ -267,8 +267,8 @@ impl SessionKernel {
             )?;
             if let Some(source) = source_id {
                 tx.execute(
-                    "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len)
-                     SELECT ?1, slot, recipe_hash, content_hash, mime, byte_len FROM node_blob WHERE node_id = ?2",
+                    "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len, audience)
+                     SELECT ?1, slot, recipe_hash, content_hash, mime, byte_len, audience FROM node_blob WHERE node_id = ?2",
                     params![id, source],
                 )?;
             }

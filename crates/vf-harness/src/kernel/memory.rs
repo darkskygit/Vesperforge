@@ -143,7 +143,7 @@ fn render_snapshot(dir: &Path) -> Result<String, String> {
     Ok(format!("{MEMORY_HEADER}\n<project-memory>\n{body}\n</project-memory>"))
 }
 
-fn check_content_safety(text: &str) -> Result<(), String> {
+pub(super) fn check_content_safety(text: &str) -> Result<(), String> {
     let env_vals: Vec<(&str, String)> = CREDENTIAL_ENV.iter()
         .filter_map(|var| std::env::var(var).ok().map(|v| (*var, v)))
         .collect();
@@ -187,20 +187,49 @@ fn check_content_safety_with_env(text: &str, env_vals: &[(&str, String)]) -> Res
         off = start;
     }
     let lower = text.to_ascii_lowercase();
+    if lower.match_indices("bearer ").any(|(index, _)| {
+        (index == 0 || !b[index - 1].is_ascii_alphanumeric())
+            && lower[index + 7..].trim_start().as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+    }) {
+        return Err("refusing to store a bearer credential".into());
+    }
     if let Some(tag) = RESERVED_TAGS.iter().find(|tag| lower.contains(**tag)) {
         return Err(format!("refusing to store reserved boundary tag {tag} in project memory"));
     }
     Ok(())
 }
 
+pub(super) fn open_at(dir: &File, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn atomic_write_private_at(dir: &File, target: &std::ffi::CStr, content: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let tmp = std::ffi::CString::new(format!(".tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed))).unwrap();
+    let mut file = open_at(dir, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    let result = (|| {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        let fd = dir.as_raw_fd();
+        if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, target.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+    }
+    result
+}
+
 fn atomic_write_private(dir: &Path, target: &Path, content: &str) -> io::Result<()> {
-    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-    let res = opts.open(&tmp).and_then(|mut f| { f.write_all(content.as_bytes())?; f.flush()?; fs::rename(&tmp, target) });
-    if res.is_err() { let _ = fs::remove_file(&tmp); }
-    res
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir)?;
+    let name = std::ffi::CString::new(target.file_name().unwrap().as_encoded_bytes())?;
+    atomic_write_private_at(&file, &name, content)
 }
 
 fn read_memory(dir: &Path, args: &Value) -> Result<String, String> {

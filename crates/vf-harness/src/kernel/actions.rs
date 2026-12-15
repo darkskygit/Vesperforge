@@ -77,6 +77,7 @@ fn capability_labels(manifest: &Manifest) -> Vec<String> {
         (!capabilities.slots.is_empty(), "views"),
         (capabilities.state, "state"),
         (!capabilities.uses_services.is_empty(), "services"),
+        (!capabilities.tasks.is_empty(), "backend tasks"),
     ]
     .into_iter()
     .filter(|(enabled, _)| *enabled)
@@ -728,6 +729,9 @@ impl SessionKernel {
         }
         if manifest.capabilities.state {
             permission("Stores", "branch and session state".to_owned(), "plain");
+        }
+        if !manifest.capabilities.tasks.is_empty() {
+            permission("Uses", "the local image service".into(), "high");
         }
         for slot in &manifest.capabilities.slots {
             permission("Renders", slot.clone(), "plain");

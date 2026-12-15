@@ -4,6 +4,7 @@
 pub(crate) mod fs_write;
 pub mod guard;
 pub(crate) mod history;
+mod image_backend;
 pub(crate) mod job_tools;
 pub(crate) mod memory;
 pub(crate) mod plan_tools;

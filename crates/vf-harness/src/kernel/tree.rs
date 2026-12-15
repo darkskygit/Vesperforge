@@ -233,14 +233,14 @@ fn node_from_row(row: &rusqlite::Row<'_>, session_uid: &str) -> rusqlite::Result
     })
 }
 
-fn attach_blobs(conn: &Connection, node: &mut Node) -> Result<(), KernelError> {
+fn attach_blobs(conn: &Connection, node: &mut Node, include_model_only: bool) -> Result<(), KernelError> {
     // Content stored before sizes were kept has none.
     let mut stmt = conn.prepare_cached(
-        "SELECT b.slot, b.recipe_hash, b.content_hash, b.mime, b.byte_len, s.width, s.height
+        "SELECT b.slot, b.recipe_hash, b.content_hash, b.mime, b.byte_len, s.width, s.height, b.audience
          FROM node_blob b LEFT JOIN blob_image_size s ON s.content_hash = b.content_hash
-         WHERE b.node_id = ?1 ORDER BY b.slot",
+         WHERE b.node_id = ?1 AND (?2 OR b.audience != 'model_only') ORDER BY b.slot",
     )?;
-    let rows = stmt.query_map([node.id], |row| {
+    let rows = stmt.query_map(params![node.id, include_model_only], |row| {
         let size = |index| -> rusqlite::Result<Option<u32>> {
             Ok(row
                 .get::<_, Option<i64>>(index)?
@@ -252,6 +252,11 @@ fn attach_blobs(conn: &Connection, node: &mut Node) -> Result<(), KernelError> {
             content_hash: hex(&row.get::<_, Vec<u8>>(2)?),
             mime: row.get(3)?,
             byte_len: row.get::<_, i64>(4)?.max(0) as u64,
+            audience: match row.get::<_, String>(7)?.as_str() {
+                "user_only" => Some(vf_harness_proto::tree::AttachmentAudience::UserOnly),
+                "model_only" => Some(vf_harness_proto::tree::AttachmentAudience::ModelOnly),
+                _ => None,
+            },
             image_size: size(5)?
                 .zip(size(6)?)
                 .map(|(width, height)| [width, height]),
@@ -268,6 +273,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn node(conn: &Connection, session_uid: &str, id: i64) -> Result<Node, KernelError> {
+    node_with_audiences(conn, session_uid, id, false)
+}
+
+pub(super) fn node_with_audiences(conn: &Connection, session_uid: &str, id: i64, include_model_only: bool) -> Result<Node, KernelError> {
     let sql = format!(
         "SELECT {NODE_COLUMNS} FROM node n JOIN session s ON s.id = n.session_id WHERE n.id = ?1 AND s.uid = ?2"
     );
@@ -277,7 +286,7 @@ pub(crate) fn node(conn: &Connection, session_uid: &str, id: i64) -> Result<Node
         })
         .optional()?
         .ok_or_else(|| KernelError::NotFound(format!("node {id} in session {session_uid}")))?;
-    attach_blobs(conn, &mut node)?;
+    attach_blobs(conn, &mut node, include_model_only)?;
     Ok(node)
 }
 
@@ -302,7 +311,7 @@ pub(crate) fn path(
         .query_map([head], |row| node_from_row(row, session_uid))?
         .collect::<rusqlite::Result<Vec<Node>>>()?;
     for node in &mut nodes {
-        attach_blobs(conn, node)?;
+        attach_blobs(conn, node, false)?;
     }
     Ok(nodes)
 }
@@ -1990,7 +1999,7 @@ fn load_turn_slice(
         .collect::<rusqlite::Result<Vec<Node>>>()?;
     nodes.truncate(turn_end(&nodes, 0));
     for n in &mut nodes {
-        attach_blobs(conn, n)?;
+        attach_blobs(conn, n, false)?;
     }
     Ok((nodes, effort, None))
 }

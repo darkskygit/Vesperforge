@@ -999,7 +999,8 @@ fn migrates_old_node_table_without_cascading_dependents() {
     ))
     .unwrap();
     conn.execute_batch(
-        "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 'old', '/workspace', 1);
+        "ALTER TABLE node_blob DROP COLUMN audience;
+         INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 'old', '/workspace', 1);
          INSERT INTO generation (id, session_id, registry_rev, provider, protocol, model) VALUES (1, 1, 0, 'p', 'p', 'm');
          INSERT INTO node (id, session_id, gen_id, kind, call_id, body, meta_json, created_ms)
             VALUES (4, 1, 1, 'tool_call', 'call', 'args', '{}', 2);
@@ -1034,6 +1035,8 @@ fn migrates_old_node_table_without_cascading_dependents() {
         )
         .unwrap();
     assert_eq!(result, (7, 4, 4, 4, 4));
+    let audience: String = conn.query_row("SELECT audience FROM node_blob", [], |row| row.get(0)).unwrap();
+    assert_eq!(audience, "both");
     let violations: i64 = conn
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
             row.get(0)

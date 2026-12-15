@@ -59,6 +59,7 @@ fn attach(
         recipe_hash: facts.recipe_hash.to_hex(),
         byte_len: facts.byte_len,
         mime: "application/octet-stream".into(),
+        audience: None,
         image_size: None,
     });
     Ok(())

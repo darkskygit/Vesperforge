@@ -14,6 +14,8 @@ use assetpack::{
     build_recipe, parse_recipe,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use vf_harness_proto::tree::ToolAttachment;
 
 use super::{KernelError, db};
 
@@ -175,25 +177,76 @@ pub(crate) fn get(conn: &Connection, hex: &str) -> Result<Option<(Vec<u8>, Strin
     else {
         return Ok(None);
     };
-    let decoders = TransformDecoderRegistry::default();
-    let bytes = FileReader::new(&store, &decoders, FileReadLimits::default())
-        .read_file(recipe_hash)
-        .map_err(blob_err)?;
-    let mime: Option<String> = conn
-        .query_row(
-            "SELECT mime FROM node_blob WHERE content_hash = ?1
-             UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2 LIMIT 1",
-            params![
-                content_hash.as_bytes().as_slice(),
-                recipe_hash.as_bytes().as_slice()
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(Some((
-        bytes,
-        mime.unwrap_or_else(|| "application/octet-stream".to_owned()),
-    )))
+    let bytes = read_recipe(&store, recipe_hash)?;
+    Ok(Some((bytes, mime(conn, &content_hash, &recipe_hash)?)))
+}
+
+pub(super) fn mime(conn: &Connection, content_hash: &Hash32, recipe_hash: &Hash32) -> Result<String, KernelError> {
+    let mime: Option<String> = conn.query_row(
+        "SELECT mime FROM node_blob WHERE content_hash = ?1
+         UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2
+         UNION ALL SELECT mime FROM blob_pin WHERE content_hash = ?1 LIMIT 1",
+        params![content_hash.as_bytes().as_slice(), recipe_hash.as_bytes().as_slice()],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(mime.unwrap_or_else(|| "application/octet-stream".to_owned()))
+}
+
+fn read_recipe(store: &RusqliteStore<'_>, hash: Hash32) -> Result<Vec<u8>, KernelError> {
+    FileReader::new(store, &TransformDecoderRegistry::default(), FileReadLimits::default())
+        .read_file(hash).map_err(blob_err)
+}
+
+pub(super) fn set_meta(conn: &Connection, hash: &Hash32, meta: &Value) -> Result<(), KernelError> {
+    let body = meta.to_string();
+    if body.len() > 16 * 1024 {
+        return Err(KernelError::Invalid("blob metadata exceeds 16 KiB".into()));
+    }
+    conn.execute("INSERT INTO blob_meta VALUES (?1,?2) ON CONFLICT DO UPDATE SET meta_json=excluded.meta_json",
+        params![hash.as_bytes().as_slice(), body])?;
+    Ok(())
+}
+
+pub(super) fn require(conn: &Connection, hash: &Hash32) -> Result<BlobFacts, KernelError> {
+    facts(conn, hash)?.ok_or_else(|| KernelError::NotFound("attachment blob".into()))
+}
+
+pub(super) fn check_tools(conn: &Connection, attachments: &[ToolAttachment]) -> Result<(), KernelError> {
+    for attachment in attachments {
+        require(conn, &parse_hash(&attachment.blob_hash)?)?;
+        if attachment.meta.as_ref().is_some_and(|meta| meta.to_string().len() > 16 * 1024) {
+            return Err(KernelError::Invalid("blob metadata exceeds 16 KiB".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bind_tools(conn: &Connection, node: i64, attachments: &[ToolAttachment]) -> Result<(), KernelError> {
+    for (slot, attachment) in attachments.iter().enumerate() {
+        let hash = parse_hash(&attachment.blob_hash)?;
+        let facts = require(conn, &hash)?;
+        conn.execute(
+            "INSERT INTO node_blob(node_id,slot,recipe_hash,content_hash,mime,byte_len,audience)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![node, format!("attachment:{slot:03}"), facts.recipe_hash.as_bytes().as_slice(), hash.as_bytes().as_slice(),
+                attachment.mime, i64::try_from(facts.byte_len).unwrap_or(i64::MAX), attachment.audience.as_str()],
+        )?;
+        if let Some(meta) = &attachment.meta {
+            set_meta(conn, &hash, meta)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn variant(conn: &Connection, source: &str, max_edge: u32) -> Result<Option<(Vec<u8>, String)>, KernelError> {
+    let hash = parse_hash(source)?;
+    let row: Option<(Vec<u8>, String)> = conn.query_row(
+        "SELECT variant_recipe_hash, mime FROM blob_variant WHERE source_hash=?1 AND max_edge=?2",
+        params![hash.as_bytes().as_slice(), max_edge], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((recipe, mime)) = row else { return Ok(None); };
+    let bytes = read_recipe(&store(conn)?, Hash32::from_bytes(&recipe).map_err(blob_err)?)?;
+    Ok(Some((bytes, mime)))
 }
 
 /// Collects expired, unreferenced objects while holding the same writer lock as blob binding.
@@ -236,6 +289,25 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
                 live.push(recipe);
             }
         }
+        let pins = tx.prepare("SELECT DISTINCT content_hash FROM blob_pin")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for hash in pins {
+            let hash = Hash32::from_bytes(&hash).map_err(blob_err)?;
+            live.push(require(tx, &hash)?.recipe_hash);
+        }
+        let variants = tx.prepare("SELECT source_hash, max_edge, variant_recipe_hash FROM blob_variant")?
+            .query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u32>(1)?, row.get::<_, Vec<u8>>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let roots = live.iter().copied().collect::<std::collections::HashSet<_>>();
+        for (source, edge, recipe) in variants {
+            let hash = Hash32::from_bytes(&source).map_err(blob_err)?;
+            if store.recipe_for_file_hash(&hash).map_err(blob_err)?.is_some_and(|recipe| roots.contains(&recipe)) {
+                live.push(Hash32::from_bytes(&recipe).map_err(blob_err)?);
+            } else {
+                tx.execute("DELETE FROM blob_variant WHERE source_hash=?1 AND max_edge=?2", params![source, edge])?;
+            }
+        }
         tx.execute("DELETE FROM upload_pin WHERE expires_ms <= ?1", [now])?;
         let report = store.collect_garbage(&live).map_err(blob_err)?;
         // A size goes with the content it describes.
@@ -254,6 +326,15 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
                     "DELETE FROM blob_image_size WHERE content_hash = ?1",
                     [hash],
                 )?;
+            }
+        }
+        let metadata = tx.prepare("SELECT content_hash FROM blob_meta")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for hash in metadata {
+            let content = Hash32::from_bytes(&hash).map_err(blob_err)?;
+            if store.recipe_for_file_hash(&content).map_err(blob_err)?.is_none() {
+                tx.execute("DELETE FROM blob_meta WHERE content_hash=?1", [hash])?;
             }
         }
         Ok(report)

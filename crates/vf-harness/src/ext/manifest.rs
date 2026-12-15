@@ -158,6 +158,13 @@ impl ValidatedManifest {
                     slots: table.list("slots", |value, pointer| decode(value, &pointer))?,
                     state: table.optional("state")?.unwrap_or_default(),
                     uses_services: table.list("uses_services", |value, pointer| decode(value, &pointer))?,
+                    tasks: table.list("tasks", |value, pointer| {
+                        let name: String = decode(value, &pointer)?;
+                        if name != "vf.image" {
+                            return Err(Diagnostic::new(pointer, "unknown backend task"));
+                        }
+                        Ok(name)
+                    })?,
                     sandbox: table.optional("sandbox")?,
                 };
                 table.finish()?;
@@ -174,6 +181,9 @@ impl ValidatedManifest {
         let argv: Option<Vec<String>> = root.optional("run")?;
         let entry: Option<String> = root.optional("entry")?;
         let uses: Option<String> = root.optional("uses")?;
+        if !capabilities.tasks.is_empty() && (argv.is_none() && entry.is_none() || capabilities.tools.is_empty()) {
+            return Err(Diagnostic::new("/capabilities/tasks", "backend tasks require a process tool"));
+        }
         let service = match capabilities.uses_services.as_slice() {
             [] if uses.is_none() => None,
             [service] if uses.as_ref().is_none_or(|uses| uses == service) => {
@@ -377,6 +387,7 @@ impl ValidatedManifest {
             ("tools", &capabilities.tools),
             ("points", &capabilities.points),
             ("slots", &capabilities.slots),
+            ("tasks", &capabilities.tasks),
         ] {
             check_unique("capabilities", field, names.iter().map(String::as_str))?;
         }

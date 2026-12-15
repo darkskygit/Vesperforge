@@ -1265,6 +1265,12 @@ impl Model for AdapterModel {
         Box::pin(self.run(req, sink))
     }
 
+    fn image_backend(&self) -> Option<Box<dyn crate::kernel::jobs::ImageBackend + '_>> {
+        if !self.is_loopback_endpoint() { return None; }
+        super::image_backend::LocalImageBackend::new(&self.base_url, &self.api_key)
+            .map(|backend| Box::new(backend) as Box<dyn crate::kernel::jobs::ImageBackend>)
+    }
+
     fn titles(&self) -> Option<&dyn TitleGenerator> {
         Some(self)
     }

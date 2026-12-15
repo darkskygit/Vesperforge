@@ -114,3 +114,34 @@ mod tests {
         Ok(())
     }
 }
+
+/// Work a plugin delegates to a configured host service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "service", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackendTaskSpec {
+    #[serde(rename = "vf.image")]
+    VfImage {
+        idempotency_key: String,
+        endpoint_path: String,
+        request: serde_json::Value,
+    },
+}
+
+pub const IMAGE_JOBS_PATH: &str = "/vf/v1/image-jobs";
+
+impl BackendTaskSpec {
+    pub fn valid(&self) -> bool {
+        let Self::VfImage { idempotency_key, endpoint_path, request } = self;
+        endpoint_path == IMAGE_JOBS_PATH && request.is_object() &&
+            (1..=128).contains(&idempotency_key.len()) &&
+            idempotency_key.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendProgress {
+    pub stage: String,
+    pub step: Option<u64>,
+    pub total_steps: Option<u64>,
+    pub queue_position: Option<u64>,
+}

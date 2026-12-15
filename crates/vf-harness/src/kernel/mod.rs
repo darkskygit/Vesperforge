@@ -15,7 +15,10 @@ pub mod handoff;
 pub(crate) mod history;
 pub mod home;
 mod hooks;
-mod jobs;
+pub mod jobs;
+pub mod plugin_docs;
+mod plugin_receipts;
+pub mod plugin_store;
 mod plugin_state;
 mod review;
 pub use driver::loop_driver;
@@ -527,6 +530,8 @@ fn ends_draft(event: &ServerEvent) -> bool {
 }
 
 struct Inner {
+    plugin_dir: PathBuf,
+    plugin_store: plugin_store::PluginStore,
     db: Mutex<Connection>,
     locks_dir: PathBuf,
     file_locks_dir: PathBuf,
@@ -939,6 +944,13 @@ impl SessionKernel {
                 return Err(err);
             }
         };
+        let plugin_dir = vesperforge_home.as_ref()
+            .filter(|home| cfg.data_dir == home.join("state/harness"))
+            .unwrap_or(&cfg.data_dir).clone();
+        let plugin_store = match plugin_store::PluginStore::open(&plugin_dir.join("plugin_store.sqlite")) {
+            Ok(store) => store,
+            Err(err) => { let _ = lock.retire(); return Err(err); }
+        };
         let (bus, _) = broadcast::channel(1024);
         let search = match search::SearchStore::open(&cfg.data_dir) {
             Ok(search) => Arc::new(search),
@@ -953,6 +965,8 @@ impl SessionKernel {
             model_windows: Arc::default(),
             inner: Arc::new(Inner {
                 db: Mutex::new(conn),
+                plugin_dir,
+                plugin_store,
                 locks_dir,
                 file_locks_dir: cfg.data_dir.join("file-locks"),
                 vesperforge_home,
@@ -1003,6 +1017,7 @@ impl SessionKernel {
         }
         kernel.recover_dead_runs()?;
         kernel.recover_lost_jobs()?;
+        kernel.recover_backend_tasks()?;
         drop(kernel.cached_model_windows());
         Ok(kernel)
     }
@@ -1059,6 +1074,10 @@ impl SessionKernel {
     }
 
     /// Content addressed blob storage shared with the tree.
+    pub fn plugin_store(&self) -> &plugin_store::PluginStore {
+        &self.inner.plugin_store
+    }
+
     pub fn blobs(&self) -> Blobs {
         Blobs {
             kernel: self.clone(),
@@ -1868,6 +1887,7 @@ impl SessionKernel {
         }
         let mut parent = b.head;
         for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
+            tx.execute("UPDATE backend_task SET cancel = 1 WHERE call_node_id = ?1", [call_node])?;
             let (body, meta) = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
             let id = tree::insert_node(
                 tx,
@@ -2088,9 +2108,12 @@ impl SessionKernel {
                 })
                 .optional()?)
         })?;
-        let (run_id, owner) = run.ok_or_else(|| {
-            KernelError::NotFound(format!("no running turn on branch {}", addr.branch))
-        })?;
+        let Some((run_id, owner)) = run else {
+            if self.cancel_backend_branch(addr)? {
+                return Ok(Ack { branch: Some(addr.branch.clone()), status: Some("cancelling".into()), ..Ack::default() });
+            }
+            return Err(KernelError::NotFound(format!("no running turn on branch {}", addr.branch)));
+        };
         if owner != self.inner.owner {
             return Err(KernelError::Conflict(
                 "the running turn belongs to another process".to_owned(),
@@ -2102,17 +2125,14 @@ impl SessionKernel {
     }
 
     pub(crate) fn cancel_run(&self, run_id: i64) -> Result<Ack, KernelError> {
-        match lock(&self.inner.live).get(&run_id) {
-            Some(cancel) => {
-                // The driver may finish on its own first. Then there is nothing left to stop.
-                let _ = cancel.send(true);
-            }
-            None => {
-                return Err(KernelError::NotFound(format!(
-                    "run {run_id} is not driven by this process"
-                )));
-            }
-        }
+        let cancel = lock(&self.inner.live).get(&run_id).cloned().ok_or_else(|| {
+            KernelError::NotFound(format!("run {run_id} is not driven by this process"))
+        })?;
+        self.write(|tx| {
+            tx.execute("UPDATE backend_task SET cancel=1 WHERE run_id=?1", [run_id])?;
+            Ok(())
+        })?;
+        let _ = cancel.send(true);
         Ok(Ack {
             run: Some(run_id),
             status: Some("cancelling".to_owned()),
@@ -4309,6 +4329,60 @@ impl Blobs {
             let tx = conn.transaction()?;
             blob::get(&tx, hash)
         })
+    }
+
+    pub fn variant(&self, hash: &str, max_edge: u32) -> Result<Option<(Vec<u8>, String)>, KernelError> {
+        self.kernel.with_db(|conn| {
+            let tx = conn.transaction()?;
+            blob::variant(&tx, hash, max_edge)
+        })
+    }
+
+    pub fn put_variant(&self, hash: &str, max_edge: u32, variant_hash: &str, mime: &str) -> Result<(), KernelError> {
+        if max_edge == 0 {
+            return Err(KernelError::Invalid("max_edge must be positive".into()));
+        }
+        let source = blob::parse_hash(hash)?;
+        let variant = blob::parse_hash(variant_hash)?;
+        self.kernel.write(|tx| {
+            blob::require(tx, &source)?;
+            let recipe = blob::require(tx, &variant)?.recipe_hash;
+            tx.execute(
+                "INSERT INTO blob_variant VALUES (?1,?2,?3,?4)
+                 ON CONFLICT DO UPDATE SET variant_recipe_hash=excluded.variant_recipe_hash,mime=excluded.mime",
+                params![source.as_bytes().as_slice(), max_edge, recipe.as_bytes().as_slice(), mime],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn pin(&self, plugin: &str, hash: &str, label: Option<&str>) -> Result<(), KernelError> {
+        plugin_docs::validate_name(plugin)?;
+        let hash = blob::parse_hash(hash)?;
+        self.kernel.write(|tx| {
+            if let Some(label) = label {
+                let facts = blob::require(tx, &hash)?;
+                let mime = blob::mime(tx, &hash, &facts.recipe_hash)?;
+                tx.execute(
+                    "INSERT INTO blob_pin(content_hash,plugin_id,label,created_ms,mime) VALUES (?1,?2,?3,?4,?5)
+                     ON CONFLICT DO UPDATE SET label=excluded.label,mime=excluded.mime",
+                    params![hash.as_bytes().as_slice(), plugin, label, db::now_ms(), mime],
+                )?;
+            } else {
+                tx.execute("DELETE FROM blob_pin WHERE content_hash=?1 AND plugin_id=?2",
+                    params![hash.as_bytes().as_slice(), plugin])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn meta(&self, hash: &str) -> Result<Option<Value>, KernelError> {
+        let hash = blob::parse_hash(hash)?;
+        let raw: Option<String> = self.kernel.with_db(|conn| Ok(conn.query_row(
+            "SELECT meta_json FROM blob_meta WHERE content_hash=?1",
+            [hash.as_bytes().as_slice()], |row| row.get(0),
+        ).optional()?))?;
+        raw.map(|json| serde_json::from_str(&json).map_err(|err| KernelError::Blob(err.to_string()))).transpose()
     }
 
     /// Drops expired uploads and blobs outside the durable reference set.

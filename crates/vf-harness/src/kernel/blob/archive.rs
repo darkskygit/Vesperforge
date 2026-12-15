@@ -390,10 +390,11 @@ impl Manifest {
                     node.call_node_id, node.call_id, node.body, node.meta.as_ref().map(ToString::to_string), node.created_ms,id])?;
             ids.insert(node.id, id);
             for b in &node.blobs {
-                tx.execute("INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len)
-                            VALUES (?1,?2,?3,?4,?5,?6)",
+                tx.execute("INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len, audience)
+                            VALUES (?1,?2,?3,?4,?5,?6,?7)",
                     params![id,b.slot,super::parse_hash(&b.recipe_hash)?.as_bytes().as_slice(),
-                        super::parse_hash(&b.content_hash)?.as_bytes().as_slice(),b.mime,i64::try_from(b.byte_len).map_err(|_| invalid("invalid blob length"))?])?;
+                        super::parse_hash(&b.content_hash)?.as_bytes().as_slice(),b.mime,i64::try_from(b.byte_len).map_err(|_| invalid("invalid blob length"))?,
+                        b.audience.unwrap_or(vf_harness_proto::tree::AttachmentAudience::Both).as_str()])?;
             }
         }
         for s in self.state {
@@ -444,7 +445,7 @@ fn nodes(
         if valid == Some(false) {
             return Err(invalid("malformed node metadata"));
         }
-        let mut node = tree::node(conn, uid, id)?;
+        let mut node = tree::node_with_audiences(conn, uid, id, true)?;
         if valid.is_some() && node.meta.is_none() {
             return Err(invalid("unreadable node metadata"));
         }

@@ -250,6 +250,8 @@ pub struct PluginCapabilities {
     pub slots: Vec<String>,
     pub state: bool,
     pub uses_services: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
     pub sandbox: Option<SandboxMode>,
 }
 
@@ -495,6 +497,7 @@ mod tests {
                 slots: vec!["render.tool:repo.check".to_owned()],
                 state: true,
                 uses_services: Vec::new(),
+                tasks: Vec::new(),
                 sandbox: Some(SandboxMode::ReadOnly),
             },
             rules: vec![L0Rule {
@@ -578,4 +581,38 @@ mod tests {
             assert_eq!(on_fail, back);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocScope {
+    Workspace,
+    User,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDocument {
+    pub rev: u64,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    pub stream: String,
+    #[serde(default)]
+    pub entity_id: String,
+    pub ts_ms: i64,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordQuery {
+    pub stream: String,
+    pub entity_id: Option<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub before_id: Option<i64>,
+    pub limit: u32,
 }

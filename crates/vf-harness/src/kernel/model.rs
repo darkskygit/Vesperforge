@@ -478,6 +478,10 @@ pub trait Model: Send + Sync {
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>>;
 
+    fn image_backend(&self) -> Option<Box<dyn super::jobs::ImageBackend + '_>> {
+        None
+    }
+
     /// The backend that names sessions, or `None` when it cannot.
     fn titles(&self) -> Option<&dyn TitleGenerator> {
         None
@@ -817,6 +821,12 @@ impl SessionKernel {
         super::rollback::project_records(conn, &mut path)?;
         let mut opaque = HashMap::new();
         let mut replayable = HashSet::new();
+        let selected = identity.as_ref().map(|target| target.model.clone())
+            .or_else(|| self.model_selection(&path).ok().flatten().map(|selection| selection.model));
+        let image_model = selected.is_some_and(|model| self.model_options().iter().any(|option| {
+            option.id == model && option.status.reads_images() == Some(true)
+        }));
+        let tool_images = if image_model { tool_images(conn, &path)? } else { HashMap::new() };
         if let Some(target) = identity.filter(|target| {
             !target.provider.is_empty() && !target.protocol.is_empty() && !target.model.is_empty()
         }) {
@@ -895,6 +905,7 @@ impl SessionKernel {
             replayable: &replayable,
             sections,
             images: &images,
+            tool_images: &tool_images,
             rules: &rules,
             user_prefix: role_notes.member_identity.as_deref(),
         }))
@@ -1102,6 +1113,8 @@ pub struct ProjectionInput<'a> {
     pub sections: &'a [(String, String)],
     /// Image bytes by content hash. A user image is sent only when its bytes are here.
     pub images: &'a HashMap<String, Arc<[u8]>>,
+    /// Selected model-visible tool images, already limited to the active image budget.
+    pub tool_images: &'a HashMap<i64, Vec<ImagePart>>,
     /// Workspace rule files, in the order they were reached.
     pub rules: &'a [RuleNote],
     /// Optional reminder prefixed to the first user message so system prefixes stay shared.
@@ -1128,6 +1141,35 @@ pub fn live_images(path: &[Node]) -> impl Iterator<Item = &BlobRef> {
         .filter(|n| n.kind == NodeKind::User)
         .flat_map(|n| &n.blobs)
         .filter(|b| is_image(b))
+}
+
+pub const MAX_TOOL_RESULT_IMAGES: usize = 4;
+
+fn tool_images(conn: &rusqlite::Connection, path: &[Node]) -> Result<HashMap<i64, Vec<ImagePart>>, KernelError> {
+    let mut images = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut remaining = MAX_TOOL_RESULT_IMAGES;
+    let mut select = conn.prepare_cached(
+        "SELECT lower(hex(content_hash)), mime FROM node_blob WHERE node_id=?1
+         AND audience IN ('model_only','both') AND lower(mime) LIKE 'image/%' ORDER BY slot LIMIT ?2",
+    )?;
+    for node in path[compaction_start(path)..].iter().rev() {
+        if !matches!(node.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+            || !seen.insert(node.call_node_id.unwrap_or(node.id))
+        {
+            continue;
+        }
+        for row in select.query_map(rusqlite::params![node.id, remaining as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (hash, mime) = row?;
+            let (bytes, _) = super::blob::get(conn, &hash)?.ok_or_else(|| KernelError::Blob("tool image missing".into()))?;
+            images.entry(node.id).or_insert_with(Vec::new).push(ImagePart { mime, data: bytes.into() });
+            remaining -= 1;
+        }
+        if remaining == 0 { break; }
+    }
+    Ok(images)
 }
 
 /// Builds model messages from a root to head path. Pure: same input, same output.
@@ -1171,13 +1213,20 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
     let live_start = compaction_start(input.path);
     let mut open_gen: Option<i64> = None;
     let mut call_order = Vec::new();
-    let mut pending_results: Vec<(Option<i64>, Message)> = Vec::new();
-    let flush = |out: &mut Vec<Message>, pending: &mut Vec<(Option<i64>, Message)>, order: &[i64]| {
-        pending.sort_by_key(|(call, _)| {
+    let mut pending_results: Vec<(Option<i64>, Message, i64)> = Vec::new();
+    let flush = |out: &mut Vec<Message>, pending: &mut Vec<(Option<i64>, Message, i64)>, order: &[i64]| {
+        pending.sort_by_key(|(call, _, _)| {
             call.and_then(|id| order.iter().position(|&c| c == id))
                 .unwrap_or(usize::MAX)
         });
-        out.extend(pending.drain(..).map(|(_, message)| message));
+        let mut images = Vec::new();
+        for (_, message, id) in pending.drain(..) {
+            out.push(message);
+            if let Some(parts) = input.tool_images.get(&id) { images.extend_from_slice(parts); }
+        }
+        if !images.is_empty() {
+            out.push(Message::User { text: "Images returned by the tool results above.".into(), steered: false, images });
+        }
     };
     for (index, node) in input.path.iter().enumerate() {
         let same_gen = node.gen_id == open_gen;
@@ -1262,7 +1311,7 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 };
-                pending_results.push((node.call_node_id, message));
+                pending_results.push((node.call_node_id, message, node.id));
             }
             NodeKind::User
             | NodeKind::Inject
@@ -1397,6 +1446,7 @@ mod tests {
             replayable: &HashSet::from([1]),
             sections: &sections,
             images: &HashMap::new(),
+            tool_images: &HashMap::new(),
             rules: &[],
             user_prefix: None,
         });
@@ -1435,6 +1485,7 @@ mod tests {
             replayable: &HashSet::new(),
             sections: &[],
             images: &HashMap::new(),
+            tool_images: &HashMap::new(),
             rules: &[],
             user_prefix: None,
         });
@@ -1478,6 +1529,7 @@ mod tests {
                 replayable: &HashSet::new(),
                 sections: &[],
                 images: &HashMap::new(),
+                tool_images: &HashMap::new(),
                 rules: &rules,
                 user_prefix: None,
             })
@@ -1531,6 +1583,7 @@ mod tests {
             content_hash: hash.to_owned(),
             mime: mime.to_owned(),
             byte_len: 1,
+            audience: None,
             image_size: None,
         }
     }
@@ -1566,6 +1619,7 @@ mod tests {
             replayable: &HashSet::new(),
             sections: &[],
             images: &images,
+            tool_images: &HashMap::new(),
             rules: &[],
             user_prefix: None,
         });
@@ -1631,6 +1685,7 @@ mod tests {
                 replayable: &HashSet::new(),
                 sections: &[("core".to_owned(), "core".to_owned())],
                 images: &HashMap::new(),
+                tool_images: &HashMap::new(),
                 rules,
                 user_prefix: None,
             })

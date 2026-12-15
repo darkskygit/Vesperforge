@@ -32,7 +32,7 @@ use super::manifest::{Manifest, is_guard_point};
 use super::reload::{PluginGate, SpawnFailure};
 use super::state::{StatePatch, StateSnapshot};
 use super::{
-    BoxFuture, GuardInput, Principal, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec,
+    BoxFuture, GuardInput, Principal, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec, ToolExtras,
     Verdict,
 };
 
@@ -91,6 +91,9 @@ struct ToolReply {
     is_error: bool,
     #[serde(default)]
     state_patch: StatePatch,
+    #[serde(default)]
+    attachments: Vec<vf_harness_proto::tree::ToolAttachment>,
+    backend_task: Option<vf_harness_proto::jobs::BackendTaskSpec>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +185,11 @@ impl Process {
         })
     }
 
+    pub(crate) fn cap_timeout(mut self, limit: Duration) -> Self {
+        self.timeout = self.timeout.min(limit);
+        self
+    }
+
     pub(crate) async fn initialize(&self) -> Result<Handshake, String> {
         let outcome = self
             .rpc("initialize", json!({}), &self.probe_policy)
@@ -200,6 +208,13 @@ impl Process {
         probe: bool,
         state: Option<&StateSnapshot>,
     ) -> Result<(String, StatePatch), String> {
+        let reply = self.invoke_reply(tool, input, probe, state).await?;
+        Ok((reply.content, reply.state_patch))
+    }
+
+    async fn invoke_reply(
+        &self, tool: &str, input: Value, probe: bool, state: Option<&StateSnapshot>,
+    ) -> Result<ToolReply, String> {
         let policy = if probe {
             &self.probe_policy
         } else {
@@ -225,7 +240,7 @@ impl Process {
                 if reply.is_error {
                     Err(RpcFailure::Execution(reply.content))
                 } else {
-                    Ok((reply.content, reply.state_patch))
+                    Ok(reply)
                 }
             });
         if probe {
@@ -497,6 +512,7 @@ pub(crate) struct ProcessTool {
     pub runner: Arc<Process>,
     pub spec: ToolSpec,
     pub supports_state: bool,
+    pub image_tasks: bool,
 }
 
 impl Tool for ProcessTool {
@@ -514,30 +530,30 @@ impl Tool for ProcessTool {
     }
 
     fn call_with_state<'a>(
-        &'a self,
-        args: Value,
-        ctx: &'a ToolCtx,
-        state: Option<&'a StateSnapshot>,
+        &'a self, args: Value, ctx: &'a ToolCtx, state: Option<&'a StateSnapshot>,
     ) -> BoxFuture<'a, (ToolOutput, StatePatch)> {
         Box::pin(async move {
-            if !ctx
-                .workspace
-                .canonicalize()
-                .is_ok_and(|path| path == self.runner.gate.workspace)
-            {
-                return (
-                    ToolOutput::error("plugin tool belongs to another workspace"),
-                    StatePatch::default(),
-                );
+            let (out, patch, _) = self.call_with_extras(args, ctx, state).await;
+            (out, patch)
+        })
+    }
+
+    fn call_with_extras<'a>(
+        &'a self, args: Value, ctx: &'a ToolCtx, state: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
+        Box::pin(async move {
+            let error = |message| (ToolOutput::error(message), StatePatch::default(), ToolExtras::default());
+            if !ctx.workspace.canonicalize().is_ok_and(|path| path == self.runner.gate.workspace) {
+                return error("plugin tool belongs to another workspace".into());
             }
             let state = state.filter(|_| self.supports_state);
-            match self
-                .runner
-                .invoke(&self.spec.name, args, false, state)
-                .await
-            {
-                Ok((content, patch)) => (ToolOutput::ok(content), patch),
-                Err(message) => (ToolOutput::error(message), StatePatch::default()),
+            match self.runner.invoke_reply(&self.spec.name, args, false, state).await {
+                Ok(reply) if reply.backend_task.as_ref().is_some_and(|task| !self.image_tasks || !task.valid()) => {
+                    error("plugin returned an undeclared or invalid backend task".into())
+                }
+                Ok(reply) => (ToolOutput::ok(reply.content), reply.state_patch,
+                    ToolExtras { attachments: reply.attachments, backend_task: reply.backend_task }),
+                Err(message) => error(message),
             }
         })
     }

@@ -284,9 +284,44 @@ CREATE TABLE IF NOT EXISTS node_blob (
     content_hash    BLOB NOT NULL,
     mime            TEXT NOT NULL,
     byte_len        INTEGER NOT NULL,
+    audience        TEXT NOT NULL DEFAULT 'both',
     PRIMARY KEY (node_id, slot)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_blob_content ON node_blob(content_hash);
+CREATE INDEX IF NOT EXISTS idx_node_call ON node(call_node_id, id) WHERE call_node_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS plugin_receipt_index (
+    call_node_id INTEGER PRIMARY KEY REFERENCES node(id) ON DELETE CASCADE,
+    plugin_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    branch_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    summary_json TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_plugin_receipt_cursor
+    ON plugin_receipt_index(plugin_id, created_ms DESC, call_node_id DESC);
+
+CREATE TABLE IF NOT EXISTS backend_task (
+    call_node_id INTEGER PRIMARY KEY REFERENCES node(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL, plugin_id TEXT NOT NULL, endpoint TEXT NOT NULL,
+    request_json TEXT NOT NULL, job_id TEXT, cancel INTEGER NOT NULL DEFAULT 0,
+    started_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS blob_meta (
+    content_hash BLOB PRIMARY KEY, meta_json TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blob_pin (
+    content_hash BLOB NOT NULL, plugin_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+    created_ms INTEGER NOT NULL, mime TEXT NOT NULL, PRIMARY KEY (content_hash, plugin_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS blob_variant (
+    source_hash BLOB NOT NULL, max_edge INTEGER NOT NULL, variant_recipe_hash BLOB NOT NULL,
+    mime TEXT NOT NULL, PRIMARY KEY (source_hash, max_edge)
+) STRICT, WITHOUT ROWID;
 
 -- Display size of a stored image, read from its header when the content is stored. Garbage
 -- collection drops it with the content.
@@ -592,6 +627,12 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                 tx.execute_batch("DROP INDEX idx_node_session_id")?;
             }
             tx.execute_batch(SCHEMA)?;
+            if !has_column(tx, "node_blob", "audience")? {
+                tx.execute_batch("ALTER TABLE node_blob ADD COLUMN audience TEXT NOT NULL DEFAULT 'both'")?;
+            }
+            if !has_column(tx, "blob_pin", "mime")? {
+                tx.execute_batch("ALTER TABLE blob_pin ADD COLUMN mime TEXT NOT NULL DEFAULT 'application/octet-stream'")?;
+            }
             if !has_column(tx, "exec", "write_target")? {
                 tx.execute_batch(
                     "ALTER TABLE exec ADD COLUMN write_target TEXT;

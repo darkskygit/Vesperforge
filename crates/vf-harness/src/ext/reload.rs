@@ -653,19 +653,15 @@ async fn prepare(
             .entry
             .as_deref()
             .ok_or_else(|| Diagnostic::new(pointer, "missing pinned plugin entry"))?;
-        let tool_policy = process_tool_policy(&policy, &gate.workspace, &manifest)
+        let mut tool_policy = process_tool_policy(&policy, &gate.workspace, &manifest)
             .map_err(|err| Diagnostic::new("/capabilities/sandbox", err))?;
-        let runner = Arc::new(
-            Process::new(
-                entry,
-                launcher,
-                gate.clone(),
-                tool_policy,
-                host.timeout,
-                host.backend.clone(),
-            )
-            .map_err(|err| Diagnostic::new(pointer, err))?,
-        );
+        let image_tasks = !manifest.capabilities.tasks.is_empty();
+        if image_tasks {
+            tool_policy.allow_network = false;
+        }
+        let created = Process::new(entry, launcher, gate.clone(), tool_policy, host.timeout, host.backend.clone())
+            .map_err(|err| Diagnostic::new(pointer, err))?;
+        let runner = Arc::new(if image_tasks { created.cap_timeout(Duration::from_secs(2)) } else { created });
         let handshake = runner
             .initialize()
             .await
@@ -677,6 +673,7 @@ async fn prepare(
             capabilities.points.sort();
             capabilities.slots.sort();
             capabilities.tools.sort();
+            capabilities.tasks.sort();
         }
         if advertised != declared {
             gate.record(false);
@@ -703,6 +700,7 @@ async fn prepare(
                 runner: runner.clone(),
                 spec,
                 supports_state,
+                image_tasks,
             }))));
         }
         if tools.len() != declared.tools.len() {
