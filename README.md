@@ -501,31 +501,31 @@ defaults are the qualified configuration and each switch exists to select
 the stock control in an A/B run. They are documented next to the code that
 reads them and in [`docs/`](docs).
 
-### Images (`vesperforge-image`)
+### Images (`vesperforge image`)
 
 ```sh
-./target/release/vesperforge-image --model /path/to/models/MOSS-Image \
+./target/release/vesperforge image --model /path/to/models/MOSS-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 \
   --output sphere.png
 
-./target/release/vesperforge-image --model /path/to/models/MiniMax-H3-Image \
+./target/release/vesperforge image --model /path/to/models/MiniMax-H3-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --seed 42 --output h3_sphere.png
 
-./target/release/vesperforge-image --model /path/to/models/Anima-Base-v1.0-Diffusers \
+./target/release/vesperforge image --model /path/to/models/Anima-Base-v1.0-Diffusers \
   --prompt 'A serene sunlit anime courtyard with cherry blossoms.' \
   --width 1024 --height 1024 --steps 30 --cfg 4 --shift 3 --sampler er_sde \
   --seed 42 --output anima_courtyard.png
 
-./target/release/vesperforge-image --model /path/to/models/Krea-2 \
+./target/release/vesperforge image --model /path/to/models/Krea-2 \
   --variant turbo --prompt 'A stone lighthouse overlooking calm turquoise cliffs at sunrise.' \
   --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 --output krea2_lighthouse.png
 ```
 
-`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
+`vesperforge image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
 automatically from `-m` / `--model` or explicit component paths,
-accepts `--flag=value` syntax, `-p` / `--prompt-file`, `-o` / `--output`, piped stdin prompts,
+prints a JSON result to stdout, accepts `--flag=value` syntax, `-p` / `--prompt-file`, `-o` / `--output`, piped stdin prompts,
 `--seed random` (defaulting to `42` when omitted), `-q` / `--quiet`, and
 writes a UTF-8 `vesperforge` JSON metadata `iTXt` chunk into each PNG before `IEND`
 unless `--no-metadata` is set. Prompt truncation (above `512` tokens on Anima or
@@ -571,12 +571,12 @@ and `Krea 2`, and `--dry-run` prints token IDs and the sigma schedule.
 conditioning reuse), `Anima`, `Krea 2` and `MiniMax-H3-Image` (staged streaming
 residency), with optional upscaler chaining.
 
-### Super-resolution (`vesperforge-upscale`)
+### Super-resolution (`vesperforge upscale`)
 
 ```sh
-./target/release/vesperforge-upscale --weights /path/to/RealESRGAN_x4plus.safetensors \
+./target/release/vesperforge upscale --weights /path/to/RealESRGAN_x4plus.safetensors \
   --input input.png --output output_4x.png --tile 512
-./target/release/vesperforge-upscale --self-test
+./target/release/vesperforge upscale --self-test
 ```
 
 Accepts `--flag=value` options and exits cleanly on downstream `BrokenPipe`. Loads `.safetensors`, PyTorch ZIP `.pth` and legacy `.pth` (Real-CUGAN only)
@@ -733,7 +733,8 @@ longer read the corpus.
 | Path | Contents |
 | --- | --- |
 | `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline, `quantize` checkpoint conversion |
-| `src/bin/` | `vesperforge-image`, `vesperforge-upscale` and `vesperforge-lossy-gate` |
+| `src/image_cli.rs`, `src/upscale/cli.rs` | Image generation and upscaling subcommands |
+| `src/bin/` | `vesperforge-lossy-gate` |
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |

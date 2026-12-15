@@ -16,8 +16,6 @@ TARGET=aarch64-apple-darwin
 ENGINE_BINARIES=(
   vesperforge
   vesperforge-serve
-  vesperforge-image
-  vesperforge-upscale
 )
 # Reject stale development binaries from older build directories as well.
 DEVELOPMENT_BINARIES=(
@@ -26,6 +24,8 @@ DEVELOPMENT_BINARIES=(
   vesperforge-quality
   vesperforge-glm-teacher
   vesperforge-lossy-gate
+  vesperforge-image
+  vesperforge-upscale
 )
 RUNTIME_METAL_HEADERS=(
   include/mlx/backend/metal/kernels/steel/gemm/nax.h
@@ -152,7 +152,7 @@ check_harness() {
 }
 
 smoke() {
-  local root=$1 file binary
+  local root=$1 file binary subcommand
   for file in "${RUNTIME_METAL_HEADERS[@]}"; do
     [[ -f $root/$file ]] || die "missing bundled runtime Metal header $file"
   done
@@ -162,6 +162,10 @@ smoke() {
   done
   for binary in "${DEVELOPMENT_BINARIES[@]}"; do
     [[ ! -e $root/bin/$binary && ! -L $root/bin/$binary ]] || die "unexpected development binary $binary"
+  done
+  for subcommand in image upscale; do
+    "$root/bin/vesperforge" "$subcommand" --help >/dev/null || die "vesperforge $subcommand --help failed"
+    "$root/bin/vesperforge" "$subcommand" --version >/dev/null || die "vesperforge $subcommand --version failed"
   done
   "$root/bin/vesperforge" probe --list >/dev/null || die "vesperforge probe --list failed"
   # One small case runs a worker through the check and the report.

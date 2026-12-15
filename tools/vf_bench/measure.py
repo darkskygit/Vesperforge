@@ -421,6 +421,8 @@ def measure_image(binary, model, profile, cell, prompt, scratch, lock_fd, cap, *
             str(binary), "--model", str(model), "--prompt-file", str(prompt_file),
             *output_flags, "--width", width, "--height", height, *profile.flags, *seed_flags,
         ]
+        if binary.name == "vesperforge":
+            command.insert(1, "image")
         if not profile.use_cli_schedule:
             command.extend(("--steps", str(profile.steps), *IMAGE_SCHEDULE_FLAGS))
 

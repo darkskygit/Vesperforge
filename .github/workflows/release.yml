@@ -100,7 +100,7 @@ jobs:
       - name: Build the engine binaries
         run: |
           cargo build --release --locked -p vesperforge -p vf-serve \
-            --bin vesperforge --bin vesperforge-serve --bin vesperforge-image --bin vesperforge-upscale
+            --bin vesperforge --bin vesperforge-serve
 
       - name: Test the workspace and Web client
         run: |
@@ -198,8 +198,6 @@ jobs:
               %w[
                 vesperforge
                 vesperforge-serve
-                vesperforge-image
-                vesperforge-upscale
                 vesperforge-harness
               ].each { |b| bin.install_symlink libexec/"bin"/b }
               doc.install "LICENSE", "README.md", "THIRD_PARTY.md"
@@ -233,15 +231,20 @@ jobs:
               %w[
                 vesperforge
                 vesperforge-serve
-                vesperforge-image
-                vesperforge-upscale
                 vesperforge-harness
               ].each do |binary|
                 assert_match version.to_s, shell_output("#{bin}/#{binary} --version")
                 assert_match binary, shell_output("#{bin}/#{binary} --help")
               end
 
+              %w[image upscale].each do |subcommand|
+                assert_match version.to_s, shell_output("#{bin}/vesperforge #{subcommand} --version")
+                assert_match "vesperforge #{subcommand}", shell_output("#{bin}/vesperforge #{subcommand} --help")
+              end
+
               %w[
+                vesperforge-image
+                vesperforge-upscale
                 vesperforge-bench
                 vesperforge-check
                 vesperforge-quality

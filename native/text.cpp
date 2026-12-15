@@ -78,8 +78,6 @@ constexpr auto mixer_name = "language_model.model.hyper_connection_mixer";
 constexpr auto head_name = "language_model.lm_head";
 
 thread_local uint64_t flash_prefill_layer_evals = 0;
-thread_local uint64_t flash_decode_async_submissions = 0;
-thread_local uint64_t qwen27_decode_async_submissions = 0;
 thread_local uint64_t qwen27_prefill_async_submissions = 0;
 using PrefillClock = std::chrono::steady_clock;
 // Singleton calls, trunk time, readout time, cohorts, terminal cohorts, cohort trunk and readout.
@@ -1801,9 +1799,10 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             }
             if (qwen_eval) {
                 qwen_eval->keep(state.dense);
-                auto& submissions = qwen_decode ? qwen27_decode_async_submissions
-                                                : qwen27_prefill_async_submissions;
-                submissions += qwen_eval->submit(i + 1, x);
+                const auto submitted = qwen_eval->submit(i + 1, x);
+                if (!qwen_decode) {
+                    qwen27_prefill_async_submissions += submitted;
+                }
                 continue;
             }
         } else {
@@ -1929,7 +1928,6 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                 } else {
                     vf::async_eval(x);
                 }
-                ++flash_decode_async_submissions;
             }
             continue;
         }
@@ -7531,29 +7529,6 @@ extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf:
     });
 }
 
-extern "C" uint64_t vf_qwen27_decode_async_count() noexcept {
-    return vf::qwen27_decode_async_submissions;
-}
-
-#ifdef VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL
-extern "C" void vf_flash_decode_eval_snapshot(uint64_t* out, bool reset_peak) noexcept {
-    const auto& counts = vf::flash_decode_eval::counts;
-    out[0] = counts.steps;
-    out[1] = counts.layer_barriers;
-    out[2] = counts.readout_barriers;
-    out[3] = counts.verified_cache_arrays;
-    try {
-        out[4] = vf::mx::get_active_memory();
-        out[5] = vf::mx::get_peak_memory();
-        if (reset_peak) {
-            vf::mx::reset_peak_memory();
-        }
-    } catch (...) {
-        out[4] = out[5] = 0;
-    }
-}
-#endif
-
 extern "C" int vf_flash_decode_batch_p(const vf::DecodeLane* lanes, size_t count, uint32_t* next,
                                        float* margins, uint32_t plan, vf::precision::Health* health,
                                        char* error, size_t capacity) noexcept {
@@ -8549,39 +8524,6 @@ extern "C" uint64_t vf_glm_hc_mix_count() noexcept {
     return vf::glm_hc_mix::calls;
 }
 
-extern "C" void vf_glm_g6_counts(uint64_t* out) noexcept {
-    for (const auto count : vf::glm_g6::counts) {
-        *out++ = count;
-    }
-}
-
-extern "C" void vf_glm_root_audit(uint64_t* out) noexcept {
-    const auto& audit = vf::glm_schedule::root_audit;
-    for (const auto count : audit.submitted) {
-        *out++ = count;
-    }
-    for (const auto count : audit.verified) {
-        *out++ = count;
-    }
-    *out++ = audit.final_layers;
-    *out++ = audit.final_roots;
-    *out++ = audit.final_verified;
-    *out++ = audit.dense_pools;
-    *out = audit.dense_pools_verified;
-}
-
-extern "C" void vf_glm_schedule_counts(uint64_t* out) noexcept {
-    const auto& counts = vf::glm_schedule::counts;
-    out[0] = counts.decode_steps;
-    out[1] = counts.sparse_sync;
-    out[2] = counts.sparse_deferred;
-    out[3] = counts.layer_sync;
-    out[4] = counts.layer_async;
-    out[5] = counts.readout_sync;
-    out[6] = counts.cache_roots;
-    out[7] = counts.cache_verified;
-}
-
 extern "C" void vf_flash_hc_bulk_counts(uint64_t* out) noexcept {
     out[0] = vf::flash_hc_bulk::norm_calls;
     out[1] = vf::flash_hc_bulk::write_norm_calls;
@@ -8619,11 +8561,6 @@ extern "C" void vf_flash_prefill_pipeline_counts(uint64_t* out) noexcept {
     out[2] = counts.roots;
 }
 
-extern "C" void vf_flash_qsa_score_usage(uint64_t* usage) noexcept {
-    usage[0] = vf::qsa_native::counts.native_peak_score_bytes;
-    usage[1] = vf::qsa_native::counts.native_score_flushes;
-}
-
 extern "C" void vf_flash_qsa_counts(uint64_t* rows) noexcept {
     const auto& counts = vf::qsa_native::counts;
     rows[0] = counts.dense_rows;
@@ -8652,10 +8589,6 @@ extern "C" uint64_t vf_flash_ple_packed_count() noexcept {
     return vf::ple_detail::packed_decode_calls;
 }
 
-extern "C" uint64_t vf_flash_ple_mapped_count() noexcept {
-    return vf::ple_detail::mapped_calls;
-}
-
 extern "C" void vf_flash_hc_v2_counts(uint64_t* out) noexcept {
     out[0] = vf::flash_hc_v2::calls;
     out[1] = vf::flash_hc_v2::write_calls;
@@ -8674,10 +8607,6 @@ extern "C" void vf_flash_decode_moe_counts(uint64_t* out) noexcept {
     out[0] = counts.layers;
     out[1] = counts.alias_layers;
     out[2] = counts.verified_layers;
-}
-
-extern "C" uint64_t vf_flash_decode_async_count() noexcept {
-    return vf::flash_decode_async_submissions;
 }
 
 // Load the checkpoint's native MTP head (`language_model.mtp.*`, `mtp.*`, or GLM `layers.45.*`).

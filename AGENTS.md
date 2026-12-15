@@ -9,8 +9,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   templates and dialects, grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`,
   `src/batch.rs`, `src/text_engine.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
   (`src/load_policy.rs`), the `F_NOCACHE` context store (`src/context_store/`), `vesperforge probe`
-  (`src/probe.rs`, `native/probe.cpp`, `docs/probe.md`) and `vesperforge quantize` (`src/quantize/`). `src/bin/` holds
-  `vesperforge-image`, `vesperforge-upscale` and `vesperforge-lossy-gate`.
+  (`src/probe.rs`, `native/probe.cpp`, `docs/probe.md`) and `vesperforge quantize` (`src/quantize/`). It also owns
+  `vesperforge image` (`src/image_cli.rs`) and `vesperforge upscale` (`src/upscale/cli.rs`).
+  `src/bin/` holds `vesperforge-lossy-gate`.
 - `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,
   Chat Completions and image-job daemon. Its wire contract is `docs/text-api.md`, `docs/runtime.md` and
   `docs/operations.md`.

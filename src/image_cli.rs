@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsString;
@@ -15,6 +16,7 @@ use vesperforge::anima::{
     ANIMA_DEFAULT_SHIFT, ANIMA_MAX_TEXT_TOKENS, AnimaLoraSpec, AnimaRequest,
     encode_anima_prompt_with_stats, generate_anima_image, load_anima_tokenizer,
 };
+use vesperforge::cli_args::split_long_flag;
 use vesperforge::h3_cond::tokenize_h3_prompt_from_path;
 use vesperforge::h3_image::{
     H3_PDD_SIGMAS, H3ImageRequest, generate_h3_image, h3_pdd_schedule, resolve_h3_paths,
@@ -40,7 +42,7 @@ use vesperforge::moss_lora::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const HELP: &str =
-    "Usage: vesperforge-image (-p TEXT | --prompt-file PATH) (-o IMAGE.png | --queue FILE) [OPTIONS]
+    "Usage: vesperforge image (-p TEXT | --prompt-file PATH) (-o IMAGE.png | --queue FILE) [OPTIONS]
 
 Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
 --model or component paths. Reads non-empty stdin when piped without --prompt.
@@ -309,6 +311,24 @@ fn random_u64() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+fn receipt_path(path: &Path) -> Cow<'_, str> {
+    if let Some(text) = path.to_str() {
+        return Cow::Borrowed(text);
+    }
+    // File paths cannot contain NUL. The prefix marks an escaped byte string
+    // without changing UTF-8 paths that already contain escape sequences.
+    let mut escaped = String::from("\0");
+    escaped.extend(
+        path.as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .copied()
+            .flat_map(std::ascii::escape_default)
+            .map(char::from),
+    );
+    Cow::Owned(escaped)
+}
+
 fn write_stdout_line(text: &str) -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{text}")?;
@@ -451,16 +471,6 @@ fn parse_sigmas_arg(raw: &str) -> Result<Vec<f32>> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     validate_sigmas(&values)?;
     Ok(values)
-}
-
-fn split_long_flag(raw: OsString) -> Result<(String, Option<OsString>)> {
-    let text = raw.to_str().ok_or("Expected a UTF-8 option name")?;
-    if text.starts_with("--")
-        && let Some((flag, val)) = text.split_once('=')
-    {
-        return Ok((flag.to_owned(), Some(OsString::from(val))));
-    }
-    Ok((text.to_owned(), None))
 }
 
 fn parse_command(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
@@ -663,7 +673,7 @@ fn should_warn_ignored_negative(options: &Options, cfg: f32) -> bool {
 fn warn_ignored_negative(options: &Options, cfg: f32) {
     if should_warn_ignored_negative(options, cfg) {
         eprintln!(
-            "vesperforge-image: warning: --negative prompt is ignored when effective --cfg is 1.0 (cfg={cfg})"
+            "vesperforge image: warning: --negative prompt is ignored when effective --cfg is 1.0 (cfg={cfg})"
         );
     }
 }
@@ -1002,7 +1012,7 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let prompt_truncated = pos_enc.truncated();
     if prompt_truncated && !options.quiet {
         eprintln!(
-            "vesperforge-image: warning: Krea 2 prompt truncated from {} to {} user tokens",
+            "vesperforge image: warning: Krea 2 prompt truncated from {} to {} user tokens",
             pos_enc.original_user_tokens, KREA2_MAX_USER_TOKENS
         );
     }
@@ -1073,7 +1083,7 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "variant": receipt.variant,
         "layout": receipt.layout,
         "lifecycle": "staged",
-        "output": output,
+        "output": receipt_path(&output),
         "width": receipt.width,
         "height": receipt.height,
         "steps": receipt.steps,
@@ -1090,8 +1100,8 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "encode_seconds": receipt.encode_seconds,
         "denoise_seconds": receipt.denoise_seconds,
         "decode_seconds": receipt.decode_seconds,
-        "noise": options.noise,
-        "dump_stages": options.dump_stages,
+        "noise": options.noise.as_deref().map(receipt_path),
+        "dump_stages": options.dump_stages.as_deref().map(receipt_path),
         "loras": lora_json,
     });
     if prompt_truncated {
@@ -1176,7 +1186,7 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let prompt_truncated = pos_enc.truncated();
     if prompt_truncated && !options.quiet {
         eprintln!(
-            "vesperforge-image: warning: Anima prompt truncated to {limit} tokens (qwen={}, t5={})",
+            "vesperforge image: warning: Anima prompt truncated to {limit} tokens (qwen={}, t5={})",
             pos_enc.qwen_original_tokens,
             pos_enc.t5_original_tokens,
             limit = ANIMA_MAX_TEXT_TOKENS
@@ -1263,7 +1273,7 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "model": ImageModelKind::Anima.as_str(),
         "layout": layout,
         "lifecycle": "staged",
-        "output": output,
+        "output": receipt_path(&output),
         "width": width,
         "height": height,
         "steps": receipt.steps,
@@ -1278,8 +1288,8 @@ fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "encode_seconds": receipt.encode_seconds,
         "denoise_seconds": receipt.denoise_seconds,
         "decode_seconds": receipt.decode_seconds,
-        "noise": options.noise,
-        "dump_stages": options.dump_stages,
+        "noise": options.noise.as_deref().map(receipt_path),
+        "dump_stages": options.dump_stages.as_deref().map(receipt_path),
         "loras": lora_json,
     });
     if prompt_truncated {
@@ -1384,7 +1394,7 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let result = json!({
         "model": ImageModelKind::MinimaxH3Image.as_str(),
         "lifecycle": "staged",
-        "output": output,
+        "output": receipt_path(&output),
         "width": width,
         "height": height,
         "steps": receipt.steps,
@@ -1393,8 +1403,8 @@ fn run_h3_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "encode_seconds": receipt.encode_seconds,
         "denoise_seconds": receipt.denoise_seconds,
         "decode_seconds": receipt.decode_seconds,
-        "noise": options.noise,
-        "dump_stages": options.dump_stages,
+        "noise": options.noise.as_deref().map(receipt_path),
+        "dump_stages": options.dump_stages.as_deref().map(receipt_path),
     });
     write_stdout_line(&result.to_string())?;
     Ok(())
@@ -1665,9 +1675,9 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let metrics = denoise_receipt(&receipts[0], denoise.precision);
     let mut result = json!({
         "model": ImageModelKind::MossImage.as_str(),
-        "output": output, "seconds": started.elapsed().as_secs_f64(), "seed": seed,
+        "output": receipt_path(&output), "seconds": started.elapsed().as_secs_f64(), "seed": seed,
         "width": width, "height": height, "steps": effective_steps, "cfg": guidance,
-        "shift": shift, "noise": options.noise, "dump": options.dump,
+        "shift": shift, "noise": options.noise.as_deref().map(receipt_path), "dump": options.dump.as_deref().map(receipt_path),
         "sampler": denoise.sampler.as_str(),
         "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
     });
@@ -1741,12 +1751,12 @@ fn run(options: Options) -> Result<()> {
     }
 }
 
-fn main() -> ExitCode {
+pub(super) fn main(args: Vec<OsString>) -> ExitCode {
     vesperforge::signal::install();
-    match parse_command(env::args_os().skip(1)).and_then(|command| match command {
+    match parse_command(args).and_then(|command| match command {
         Command::Run(options) => run(options),
         Command::Help => write_stdout_str(HELP),
-        Command::Version => write_stdout_line(&format!("vesperforge-image {}", env!("CARGO_PKG_VERSION"))),
+        Command::Version => write_stdout_line(&format!("vesperforge image {}", env!("CARGO_PKG_VERSION"))),
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -1762,7 +1772,7 @@ fn main() -> ExitCode {
             {
                 return ExitCode::from(130);
             }
-            eprintln!("vesperforge-image: {e}");
+            eprintln!("vesperforge image: {e}");
             ExitCode::FAILURE
         }
     }
@@ -2363,6 +2373,55 @@ mod tests {
         );
         let mut tty_pipe = io::Cursor::new(b"ignored".to_vec());
         assert!(resolve_prompt_with_tty(&bare, true, &mut tty_pipe).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_non_utf8_output_bytes_and_escapes_receipt_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw_output = b"images/art-\\-\xff.png";
+        let output = OsStr::from_bytes(raw_output);
+        let noise = OsStr::from_bytes(b"noise-\xfe.raw");
+        for mut args in [
+            vec![OsStr::new("--output"), output],
+            vec![OsStr::from_bytes(b"--output=images/art-\\-\xff.png")],
+        ] {
+            args.extend([OsStr::new("--noise"), noise, OsStr::new("--dump-stages=stages")]);
+            let options = parse(args.into_iter().map(OsStr::to_os_string)).unwrap().unwrap();
+            let output = options.output.as_deref().unwrap();
+            assert_eq!(output.as_os_str().as_bytes(), raw_output);
+            assert_eq!(options.noise.as_deref().unwrap().as_os_str(), noise);
+
+            let receipt = json!({
+                "output": receipt_path(output),
+                "noise": options.noise.as_deref().map(receipt_path),
+                "dump": options.dump.as_deref().map(receipt_path),
+                "dump_stages": options.dump_stages.as_deref().map(receipt_path),
+            });
+            let receipt: Value = serde_json::from_str(&receipt.to_string()).unwrap();
+            assert_eq!(receipt["output"], concat!("\0", r"images/art-\\-\xff.png"));
+            assert_eq!(receipt["noise"], concat!("\0", r"noise-\xfe.raw"));
+            assert!(receipt["dump"].is_null());
+            assert_eq!(receipt["dump_stages"], "stages");
+        }
+        let literal = r"images/art-\\-\xff.png";
+        assert_eq!(receipt_path(Path::new(literal)), literal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_option_names_and_prompt_text() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for (arg, expected) in [
+            (b"--\xff".as_slice(), "Expected a UTF-8 option name"),
+            (b"--prompt=\xff".as_slice(), "--prompt requires UTF-8 text"),
+        ] {
+            let error = parse([OsString::from_vec(arg.to_vec())]).err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

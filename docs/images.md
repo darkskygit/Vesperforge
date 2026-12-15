@@ -87,7 +87,7 @@ variant is immutable while its generation has readers. Switching variants
 requires the previous readers to reach their completion fences.
 
 The implementation is AGPL-3.0-only. Checkpoint and adapter weights retain
-their own distribution terms. The standalone `vesperforge-image` CLI accepts
+their own distribution terms. The `vesperforge image` subcommand accepts
 `-m` / `--model`, `-p` / `--prompt-file` / piped stdin, `-o`,
 `--flag=value`, `--seed N|random` (default `42`), `--no-metadata` (disabling the
 embedded PNG `iTXt` chunk under keyword `vesperforge`), `-q` / `--quiet`, warns
@@ -99,3 +99,7 @@ backends directly from `vesperforge.toml`. In `vesperforge-serve`, `MOSS-Image`
 accepts up to `8` LoRA adapters and dimensions from `256` to `2048` pixels
 (multiples of `16`), while staged families follow the per-family limits in
 `docs/operations.md`.
+
+Image receipts preserve UTF-8 paths as JSON strings. A path with non-UTF-8
+bytes starts with a JSON `\u0000` escape followed by the path bytes as ASCII
+escapes such as `\xff`. Omitted optional paths appear as `null`.

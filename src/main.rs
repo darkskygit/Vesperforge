@@ -1,4 +1,5 @@
 mod batch;
+mod image_cli;
 mod private_pipe;
 mod probe;
 
@@ -14,6 +15,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use vesperforge::chat::{Chat, CliResult};
+use vesperforge::cli_args::split_long_flag;
 use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind};
 use vesperforge::glm_wired;
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
@@ -33,7 +35,9 @@ const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
 const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
-       vesperforge probe [--help]   Measure this Mac's kernels or a local model
+       vesperforge image [--help]    Generate an image from a prompt
+       vesperforge upscale [--help]  Enlarge an image
+       vesperforge probe [--help]    Measure this Mac's kernels or a local model
        vesperforge quantize [--help]
                                     Convert a checkpoint, local or from Hugging Face
 
@@ -468,30 +472,6 @@ enum Command {
     Batch(batch::Options),
     Help,
     Version,
-}
-
-fn split_long_flag(raw: OsString) -> CliResult<(String, Option<OsString>)> {
-    if let Some(s) = raw.to_str() {
-        if s.starts_with("--")
-            && let Some((name, val)) = s.split_once('=')
-        {
-            return Ok((name.to_owned(), Some(OsString::from(val))));
-        }
-        return Ok((s.to_owned(), None));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = raw.as_bytes();
-        if bytes.starts_with(b"--")
-            && let Some(eq) = bytes.iter().position(|&b| b == b'=')
-            && let Ok(name) = std::str::from_utf8(&bytes[..eq])
-        {
-            let val = std::ffi::OsStr::from_bytes(&bytes[eq + 1..]).to_os_string();
-            return Ok((name.to_owned(), Some(val)));
-        }
-    }
-    Err("Expected a UTF-8 option name".into())
 }
 
 fn resolve_quant_cache(explicit: Option<PathBuf>, env_dir: Option<OsString>) -> Option<PathBuf> {
@@ -2056,11 +2036,12 @@ fn cached_prefill(
 
 fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "probe") {
-        return probe::main(args.split_off(1));
-    }
-    if args.first().is_some_and(|arg| arg == "quantize") {
-        return vesperforge::quantize::main(args.split_off(1));
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("image") => return image_cli::main(args.split_off(1)),
+        Some("upscale") => return vesperforge::upscale::cli::main(args.split_off(1)),
+        Some("probe") => return probe::main(args.split_off(1)),
+        Some("quantize") => return vesperforge::quantize::main(args.split_off(1)),
+        _ => {}
     }
     vesperforge::signal::install();
     let result = parse_args(args).and_then(|command| {

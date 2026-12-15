@@ -1,18 +1,20 @@
-//! `vesperforge-upscale`: standalone super-resolution of image files.
+//! `vesperforge upscale`: standalone super-resolution of image files.
 //!
 //! ```text
-//! vesperforge-upscale -w RealESRGAN_x4plus.pth -i in.jpg -o out.png
-//! vesperforge-upscale --inspect up2x-latest-no-denoise.pth
-//! vesperforge-upscale --convert pro-conservative-up3x.pth pro3x.safetensors
-//! vesperforge-upscale --self-test
+//! vesperforge upscale -w RealESRGAN_x4plus.pth -i in.jpg -o out.png
+//! vesperforge upscale --inspect up2x-latest-no-denoise.pth
+//! vesperforge upscale --convert pro-conservative-up3x.pth pro3x.safetensors
+//! vesperforge upscale --self-test
 //! ```
 
 use std::{
     collections::BTreeMap,
     error::Error,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
     path::PathBuf,
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
@@ -22,17 +24,18 @@ use super::{
     Arch, Precision, RunOptions, Tiling, Upscaler, arch_of, gpu_memory, parse_kind, prepare, pth, reset_peak_memory,
     synthetic_checkpoint,
 };
+use crate::cli_args::split_long_flag;
 use crate::image_job::{EncodeFormat, ImageFrame};
 use crate::protocol::UpscaleModelKind;
 
 pub const USAGE: &str = "\
-vesperforge-upscale: native Apple MLX Real-ESRGAN / Real-CUGAN super-resolution
+vesperforge upscale: native Apple MLX Real-ESRGAN / Real-CUGAN super-resolution
 
 USAGE:
-  vesperforge-upscale -w <weights> -i <input> -o <output> [options]
-  vesperforge-upscale --inspect <weights>
-  vesperforge-upscale --convert <weights> <out.safetensors>
-  vesperforge-upscale --self-test [--size N] [--tile N]
+  vesperforge upscale -w <weights> -i <input> -o <output> [options]
+  vesperforge upscale --inspect <weights>
+  vesperforge upscale --convert <weights> <out.safetensors>
+  vesperforge upscale --self-test [--size N] [--tile N]
 
 WEIGHTS:
   .safetensors, PyTorch ZIP .pth (params_ema/params wrappers) or legacy .pth
@@ -81,33 +84,30 @@ struct Args {
     version: bool,
 }
 
-fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
-    if arg.starts_with("--")
-        && let Some((flag, val)) = arg.split_once('=')
-    {
-        return (flag, Some(val));
-    }
-    (arg, None)
-}
-
-fn parse(argv: &[String]) -> Result<Args, String> {
+fn parse(argv: &[impl AsRef<OsStr>]) -> CliResult<Args> {
     let mut a = Args { tile: 512, quality: 0.92, size: 96, ..Args::default() };
-    let mut it = argv.iter();
+    let mut it = argv.iter().map(|arg| arg.as_ref().to_os_string());
     while let Some(arg) = it.next() {
-        let (flag, eq_val) = split_long_flag(arg.as_str());
-        let no_value = || -> Result<(), String> {
-            if eq_val.is_some() {
-                return Err(format!("{flag} does not take a value"));
+        let (flag, mut inline) = split_long_flag(arg)?;
+        let has_inline = inline.is_some();
+        let no_value = || -> CliResult<()> {
+            if has_inline {
+                return Err(format!("{flag} does not take a value").into());
             }
             Ok(())
         };
-        let mut value = |flag_name: &str| -> Result<String, String> {
-            if let Some(val) = eq_val {
-                return Ok(val.to_owned());
-            }
-            it.next().cloned().ok_or_else(|| format!("{flag_name} needs a value"))
+        let mut value = || -> CliResult<OsString> {
+            inline
+                .take()
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("{flag} needs a value").into())
         };
-        match flag {
+        let mut text = || -> CliResult<String> {
+            value()?
+                .into_string()
+                .map_err(|_| format!("{flag} requires UTF-8 text").into())
+        };
+        match flag.as_str() {
             "-h" | "--help" => {
                 no_value()?;
                 a.help = true;
@@ -116,16 +116,16 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 no_value()?;
                 a.version = true;
             }
-            "-w" | "--weights" => a.weights = Some(value(flag)?.into()),
-            "-i" | "--input" => a.input = Some(value(flag)?.into()),
-            "-o" | "--output" => a.output = Some(value(flag)?.into()),
+            "-w" | "--weights" => a.weights = Some(value()?.into()),
+            "-i" | "--input" => a.input = Some(value()?.into()),
+            "-o" | "--output" => a.output = Some(value()?.into()),
             "-m" | "--model" => {
-                let v = value(flag)?;
+                let v = text()?;
                 a.model = Some(parse_kind(&v).ok_or_else(|| format!("unknown model {v}"))?);
             }
-            "--tile" => a.tile = number(&value(flag)?, flag)?,
-            "--size" => a.size = number(&value(flag)?, flag)?,
-            "--halo" => a.halo = Some(number(&value(flag)?, flag)?),
+            "--tile" => a.tile = number(&text()?, &flag)?,
+            "--size" => a.size = number(&text()?, &flag)?,
+            "--halo" => a.halo = Some(number(&text()?, &flag)?),
             "--whole" => {
                 no_value()?;
                 a.whole = true;
@@ -143,30 +143,30 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 a.json = true;
             }
             "--format" => {
-                let v = value(flag)?;
+                let v = text()?;
                 a.format = Some(
                     EncodeFormat::from_extension(std::path::Path::new(&format!("x.{v}")))
                         .ok_or_else(|| format!("unknown format {v}"))?,
                 );
             }
             "--quality" => {
-                let v = value(flag)?;
+                let v = text()?;
                 a.quality = v.parse().map_err(|_| format!("invalid --quality {v}"))?;
             }
-            "--inspect" => a.inspect = Some(value(flag)?.into()),
+            "--inspect" => a.inspect = Some(value()?.into()),
             "--convert" => {
-                if eq_val.is_some() {
+                if has_inline {
                     return Err("--convert requires two paths: --convert <src> <dst>".into());
                 }
-                let src = value(flag)?;
-                let dst = it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))?;
+                let src = value()?;
+                let dst = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
                 a.convert = Some((src.into(), dst.into()));
             }
             "--self-test" => {
                 no_value()?;
                 a.self_test = true;
             }
-            other => return Err(format!("unknown argument {other} (see --help)")),
+            other => return Err(format!("unknown argument {other} (see --help)").into()),
         }
     }
     if a.tile == 0 {
@@ -207,28 +207,32 @@ fn options(a: &Args) -> RunOptions {
     RunOptions { tiling, tile: a.tile, clamp: !a.no_clamp }
 }
 
-/// Runs the CLI with arguments after the program name, writing to stdout.
-pub fn run(argv: &[String]) -> Result<(), String> {
+pub fn main(args: Vec<OsString>) -> ExitCode {
+    crate::signal::install();
     let mut stdout = io::stdout().lock();
-    match run_to(argv, &mut stdout) {
-        Ok(()) => Ok(()),
+    match run_to(&args, &mut stdout) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
             {
-                return Ok(());
+                return ExitCode::SUCCESS;
             }
-            Err(error.to_string())
+            if crate::signal::interrupted() {
+                return ExitCode::from(130);
+            }
+            eprintln!("vesperforge upscale: {error}");
+            ExitCode::FAILURE
         }
     }
 }
 
 /// Runs the CLI with arguments after the program name, writing output to `output`.
-pub fn run_to(argv: &[String], output_sink: &mut dyn Write) -> CliResult<()> {
+pub fn run_to(argv: &[impl AsRef<OsStr>], output_sink: &mut dyn Write) -> CliResult<()> {
     let a = parse(argv)?;
     if a.version {
-        writeln!(output_sink, "vesperforge-upscale {}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(output_sink, "vesperforge upscale {}", env!("CARGO_PKG_VERSION"))?;
         output_sink.flush()?;
         return Ok(());
     }
@@ -453,19 +457,41 @@ mod tests {
 
     #[test]
     fn parses_version_flags() {
-        assert!(parse(&["-V".into()]).unwrap().version);
-        assert!(parse(&["--version".into()]).unwrap().version);
+        assert!(parse(&["-V"]).unwrap().version);
+        assert!(parse(&["--version"]).unwrap().version);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_flags_and_text_but_accepts_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        for (arg, message) in [
+            (b"--\xff".as_slice(), "Expected a UTF-8 option name"),
+            (b"--tile=\xff".as_slice(), "--tile requires UTF-8 text"),
+        ] {
+            let error = parse(&[OsStr::from_bytes(arg)]).unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+
+        let path = OsStr::from_bytes(b"weights=\xff");
+        for argv in [
+            vec![OsStr::new("--weights"), path],
+            vec![OsStr::from_bytes(b"--weights=weights=\xff")],
+        ] {
+            assert_eq!(parse(&argv).unwrap().weights.unwrap().as_os_str(), path);
+        }
     }
 
     #[test]
     fn parses_equals_flags_and_handles_broken_pipe() {
         let parsed = parse(&[
-            "--weights=/tmp/w.safetensors".into(),
-            "--input=/tmp/in.png".into(),
-            "--output=/tmp/out.png".into(),
-            "--tile=256".into(),
-            "--quality=0.85".into(),
-            "--json".into(),
+            "--weights=/tmp/w.safetensors",
+            "--input=/tmp/in.png",
+            "--output=/tmp/out.png",
+            "--tile=256",
+            "--quality=0.85",
+            "--json",
         ])
         .unwrap();
         assert_eq!(parsed.weights.as_deref(), Some(std::path::Path::new("/tmp/w.safetensors")));
@@ -473,8 +499,8 @@ mod tests {
         assert!((parsed.quality - 0.85).abs() < 1e-6);
         assert!(parsed.json);
 
-        assert!(parse(&["--json=true".into()]).is_err());
-        assert!(parse(&["--convert=a.pth".into()]).is_err());
+        assert!(parse(&["--json=true"]).is_err());
+        assert!(parse(&["--convert=a.pth"]).is_err());
 
         struct BrokenPipeWriter;
         impl Write for BrokenPipeWriter {
@@ -485,7 +511,7 @@ mod tests {
                 Ok(())
             }
         }
-        let err = run_to(&["--version".into()], &mut BrokenPipeWriter).unwrap_err();
+        let err = run_to(&["--version"], &mut BrokenPipeWriter).unwrap_err();
         assert!(
             err.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)

@@ -18,7 +18,7 @@ export function QuickstartSection() {
             <div className="step-text">
               <span className="step-num">01</span>
               <h3 className="title">Install</h3>
-              <p className="body">Puts <code className="inline">vesperforge</code>, <code className="inline">vesperforge-image</code>, <code className="inline">vesperforge-upscale</code> and <code className="inline">vesperforge-serve</code> on your PATH.</p>
+              <p className="body">Puts <code className="inline">vesperforge</code> and <code className="inline">vesperforge-serve</code> on your PATH.</p>
             </div>
             <CodeBlock id="cmd-install" label="Copy the install commands" gutter={"$\n$"} command={quickstartCommands["cmd-install"]} />
           </li>

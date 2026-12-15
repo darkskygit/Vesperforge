@@ -3,7 +3,7 @@
 //! Upscaling is a first-class operation: [`Upscaler`] loads any supported
 //! checkpoint (`.safetensors`, PyTorch ZIP `.pth` or legacy `.pth`, read by
 //! [`pth`] without Python) and runs on an [`ImageFrame`] that stays on the GPU.
-//! The same object backs the `vesperforge-upscale` CLI, the standalone API and
+//! The same object backs the `vesperforge upscale` CLI, the standalone API and
 //! the `UpscaleProcessor` post-processor of the image pipeline
 //! ([`crate::image_job`]).
 //!

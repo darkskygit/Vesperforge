@@ -5,7 +5,6 @@
 #include <mlx/device.h>
 #include <mlx/memory.h>
 #include <mlx/stream.h>
-#include <os/signpost.h>
 
 #include <algorithm>
 #include <atomic>
@@ -182,25 +181,6 @@ extern "C" void vf_mlx_synchronize_and_clear_cache() noexcept {
         vf::sync_current_thread_streams();
         mlx::core::clear_cache();
     } catch (...) {
-    }
-}
-
-extern "C" void vf_bench_flash_phase(bool decode, bool begin) noexcept {
-    static const os_log_t log = os_log_create("org.vesperforge.signpost", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
-    static thread_local os_signpost_id_t phase_id = OS_SIGNPOST_ID_INVALID;
-    if (begin) {
-        phase_id = os_signpost_id_generate(log);
-    }
-    if (decode) {
-        if (begin) {
-            os_signpost_interval_begin(log, phase_id, "Decode");
-        } else {
-            os_signpost_interval_end(log, phase_id, "Decode");
-        }
-    } else if (begin) {
-        os_signpost_interval_begin(log, phase_id, "Prefill");
-    } else {
-        os_signpost_interval_end(log, phase_id, "Prefill");
     }
 }
 

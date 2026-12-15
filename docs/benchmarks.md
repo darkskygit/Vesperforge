@@ -542,7 +542,7 @@ The competitor versions and flags below describe the historical imported baselin
 
 | Runtime | Version / build | Key flags and configuration |
 | --- | --- | --- |
-| Vesperforge | Release binary | Default `--precision auto`, zero `VESPERFORGE_*` overrides, `--requests <file> --streams W` for text (`--quant-cache <dir>` for GGUF), `vesperforge-image --steps 50 --cfg 3 --shift 5 --seed 42` for MOSS-Image |
+| Vesperforge | Release binary | Default `--precision auto`, zero `VESPERFORGE_*` overrides, `--requests <file> --streams W` for text (`--quant-cache <dir>` for GGUF), `vesperforge-image --steps 50 --cfg 3 --shift 5 --seed 42` for MOSS-Image on `v0.0.55` |
 | oMLX | `0.8.6rc1` (M5 Ultra `1M`, M5 Pro `Qwen4`), `0.8.5` (M5 Max, M5 Pro `Qwen27`, M5 Ultra `Qwen27` `8K` to `128K` and `GLM` `8K/32K/64K W=1` and `128K W=4`), `0.8.4` (M5 Ultra `200K` `GLM`/`Qwen27` and `GLM` `8K/32K/64K W=4` and `128K W=1`) | Default continuous-batching server engine (`mtp_enabled=False`, `--max-num-seqs 4`, `--paged-ssd-cache-dir` disabled / fresh server per cell) |
 | oMLX Lightning | `0.8.6rc1` (M5 Ultra, M5 Pro), `0.8.5` (M5 Max) | Same oMLX server with `mtp_enabled=True` |
 | inferd exact | `0.7.3` (M5 Ultra), `0.7.0` (M5 Max) | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off`, fresh server per cell (256 GB host) |
@@ -813,7 +813,7 @@ strict interval union).
 Single image (`1024x1024`, 50 steps):
 
 ```sh
-./target/release/vesperforge-image \
+./target/release/vesperforge image \
   --model /path/to/MOSS-Image \
   --prompt "A detailed studio photograph of two ceramic vases on warm oak." \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 \
@@ -823,7 +823,7 @@ Single image (`1024x1024`, 50 steps):
 Four-image hot-weight queue (`--queue jobs.json`):
 
 ```sh
-./target/release/vesperforge-image \
+./target/release/vesperforge image \
   --model /path/to/MOSS-Image \
   --prompt "A detailed studio photograph of two ceramic vases on warm oak." \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 \

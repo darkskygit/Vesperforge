@@ -24,7 +24,7 @@ loading until the first request. Use `--kind` to override detection and
 
 ```text
 vesperforge.toml   server configuration
-models/            default checkpoint directory of vesperforge and vesperforge-image
+models/            default checkpoint directory for text and image generation
 workspace/         harness working directory
 cache/             weight digests and other rebuildable data
 state/             serve.sqlite, mode 0700
@@ -266,7 +266,7 @@ Evicting the Clock cache releases the host reservation.
 
 ## Image generation
 
-`vesperforge-image` and `vesperforge-serve` support MOSS-Image, Anima, Krea 2
+`vesperforge image` and `vesperforge-serve` support MOSS-Image, Anima, Krea 2
 and MiniMax-H3-Image. Configure the latter three with `kind = "anima"`,
 `"krea2"` or `"h3-image"` under `[models.<id>]`. Set `path` to the
 checkpoint root or use `transformer`, `text_encoder`, `vae` and `tokenizer`

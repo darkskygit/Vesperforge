@@ -5,7 +5,7 @@
 //!   frames over on the device without PNG round trips.
 //! * [`ImageProcessor`] is the composable pre/post-processing stage
 //!   ([`ResizeFit`], [`PadMultiple`], [`AlphaComposite`], [`UpscaleProcessor`]).
-//!   Upscaling therefore runs standalone (API / `vesperforge-upscale`) or as a
+//!   Upscaling therefore runs standalone (API / `vesperforge upscale`) or as a
 //!   `post_processors` entry after synthesis, with the same code.
 //! * [`ImageJobSpec`] is the single canonical synthesis stage with orthogonal
 //!   conditioning slots (`base`, `mask`, `references`, `controls`, `strength`);

@@ -133,6 +133,12 @@ def extract(archive, destination, root_name):
                 target.chmod(0o755 if item.mode & 0o111 else 0o644)
 
 
+def release_binary(root, image):
+    # Remove the v0.0.55 layout when updating the v0.0.56 release.
+    legacy = root / "bin/vesperforge-image"
+    return legacy if image and legacy.is_file() else root / "bin/vesperforge"
+
+
 @dataclass(frozen=True)
 class Release:
     root: Path
@@ -141,7 +147,7 @@ class Release:
     version: str
 
     def binary(self, image):
-        return self.root / "bin" / ("vesperforge-image" if image else "vesperforge")
+        return release_binary(self.root, image)
 
 
 def fetch_release(tag, expected, destination, *, image=False, cache=None):
@@ -174,9 +180,8 @@ def fetch_release(tag, expected, destination, *, image=False, cache=None):
     extract(archive, destination, root_name)
     root = destination / root_name
     required = ["bin/vesperforge", "lib/libmlx.dylib", "lib/libjaccl.dylib", "lib/mlx.metallib"]
-    if image:
-        required.append("bin/vesperforge-image")
-    if not all((root / name).is_file() and (root / name).stat().st_size for name in required):
+    measured = release_binary(root, image)
+    if not all(path.is_file() and path.stat().st_size for path in (measured, *(root / name for name in required))):
         raise ValueError("Release archive is missing required runtime files")
     binary = root / "bin/vesperforge"
     result = subprocess.run(
@@ -186,5 +191,4 @@ def fetch_release(tag, expected, destination, *, image=False, cache=None):
     version = result.stdout.strip()
     if version != f"vesperforge {tag[1:]}":
         raise ValueError("Release binary version does not match the tag")
-    measured = root / "bin/vesperforge-image" if image else binary
     return Release(root, tar_sha, sha256_file(measured), version)

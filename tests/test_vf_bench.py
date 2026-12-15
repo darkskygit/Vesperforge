@@ -162,6 +162,10 @@ class RunnerTests(unittest.TestCase):
                                                            side_effect=self.text_engine))
 
     def package(self, tag, _expected, staging, *, image=False, cache=None):
+        if image and tag == "v0.0.55":
+            legacy = staging / "bin/vesperforge-image"
+            legacy.parent.mkdir()
+            legacy.touch()
         return release.Release(staging, "c" * 64, ("e" if image else "d") * 64, f"vesperforge {tag[1:]}")
 
     def text_engine(self, command, **options):
@@ -789,16 +793,19 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(paths[0].exists())
 
     def test_image_profiles_pass_only_supported_flags_and_record_cli_seconds(self):
-        for name, steps, cfg, model_kind in (
-            ("moss", "50", "3.0", "moss-image"),
-            ("anima-turbo", "10", "1.0", "anima"),
-            ("anima-base", "30", "4.0", "anima"),
-            ("krea2", "8", "1.0", "krea2"),
-            ("minimax-h3-image", "6", None, "minimax-h3-image"),
+        for tag, name, steps, cfg, model_kind in (
+            ("v0.0.55", "moss", "50", "3.0", "moss-image"),
+            ("v0.0.56", "moss", "50", "3.0", "moss-image"),
+            ("v0.0.56", "anima-turbo", "10", "1.0", "anima"),
+            ("v0.0.56", "anima-base", "30", "4.0", "anima"),
+            ("v0.0.56", "krea2", "8", "1.0", "krea2"),
+            ("v0.0.56", "minimax-h3-image", "6", None, "minimax-h3-image"),
         ):
-            with self.subTest(model=name):
+            with self.subTest(tag=tag, model=name):
                 def engine(command, **kwargs):
-                    self.assertEqual(Path(command[0]).name, "vesperforge-image")
+                    prefix = ("vesperforge-image",) if tag == "v0.0.55" else ("vesperforge", "image")
+                    self.assertEqual((Path(command[0]).name, *command[1:len(prefix)]), prefix)
+                    self.assertEqual(command[len(prefix)], "--model")
                     if cfg is None:
                         for flag in ("--steps", "--sampler", "--cfg"):
                             self.assertNotIn(flag, command)
@@ -828,7 +835,7 @@ class RunnerTests(unittest.TestCase):
                         "id": name, "modality": "image", "stops": ["512×512"], "streamTargets": {"1": "512×512"},
                     })
                     catalog_path.write_text(json.dumps(catalog))
-                code, _, error = self.command(model=name, cells="1:512x512", extra=("--overwrite",))
+                code, _, error = self.command(model=name, cells="1:512x512", extra=("--release", tag, "--overwrite"))
                 self.assertEqual(code, 0, error)
                 payload = self.read_receipt()
                 self.assertEqual(payload["binarySha256"], "e" * 64)
@@ -848,7 +855,7 @@ class RunnerTests(unittest.TestCase):
         ).__getitem__
 
     def moss_queue_output(self, command):
-        self.assertEqual(Path(command[0]).name, "vesperforge-image")
+        self.assertEqual((Path(command[0]).name, command[1]), ("vesperforge", "image"))
         self.assertNotIn("--output", command)
         self.assertNotIn("--seed", command)
         for flag, value in (("--width", "1024"), ("--height", "1024"), ("--steps", "50"),
@@ -1547,49 +1554,57 @@ class HostAndArchiveTests(unittest.TestCase):
                              ["print", "print", "print", "bootout", "bootstrap"])
 
     def test_release_checks_sha_version_and_layout(self):
-        root_name = "vesperforge-0.0.35-aarch64-apple-darwin"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive = root / "fixture.tar.gz"
-            files = ("bin/vesperforge", "bin/vesperforge-image", "lib/libmlx.dylib",
-                     "lib/libjaccl.dylib", "lib/mlx.metallib", "include/mlx/runtime.h")
-            with tarfile.open(archive, "w:gz") as tar:
-                for filename in files:
-                    member = tarfile.TarInfo(f"{root_name}/{filename}")
-                    contents = b"#!/bin/sh\nprintf 'vesperforge 0.0.35\\n'\n" if filename.startswith("bin/") else b"fixture"
-                    member.size = len(contents)
-                    member.mode = 0o755 if filename.startswith("bin/") else 0o644
-                    tar.addfile(member, io.BytesIO(contents))
-            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+        for version, image_binary in (("0.0.55", "vesperforge-image"), ("0.0.56", "vesperforge")):
+            root_name = f"vesperforge-{version}-aarch64-apple-darwin"
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                archive = root / "fixture.tar.gz"
+                files = ("bin/vesperforge", "lib/libmlx.dylib", "lib/libjaccl.dylib",
+                         "lib/mlx.metallib", "include/mlx/runtime.h")
+                if image_binary == "vesperforge-image":
+                    files += ("bin/vesperforge-image",)
+                with tarfile.open(archive, "w:gz") as tar:
+                    for filename in files:
+                        member = tarfile.TarInfo(f"{root_name}/{filename}")
+                        if filename.startswith("bin/"):
+                            version_line = f"{Path(filename).name} {version}"
+                            contents = f"#!/bin/sh\nprintf '%s\\n' '{version_line}'\n".encode("ascii")
+                        else:
+                            contents = b"fixture"
+                        member.size = len(contents)
+                        member.mode = 0o755 if filename.startswith("bin/") else 0o644
+                        tar.addfile(member, io.BytesIO(contents))
+                sha = hashlib.sha256(archive.read_bytes()).hexdigest()
 
-            def download(url, path):
-                self.assertIn("/v0.0.35/", url)
-                if path.suffix == ".sha256":
-                    path.write_text(f"{sha}  {root_name}.tar.gz\n", encoding="ascii")
-                else:
-                    shutil.copyfile(archive, path)
+                def download(url, path):
+                    self.assertIn(f"/v{version}/", url)
+                    if path.suffix == ".sha256":
+                        path.write_text(f"{sha}  {root_name}.tar.gz\n", encoding="ascii")
+                    else:
+                        shutil.copyfile(archive, path)
 
-            with mock.patch.object(release, "download", side_effect=download) as fetch:
-                with release.owned_directory(root, "asset-") as stage:
-                    with self.assertRaisesRegex(ValueError, "does not match"):
-                        release.fetch_release("v0.0.35", "f" * 64, stage)
-                    asset = release.fetch_release("v0.0.35", sha, stage, image=True)
-                    self.assertEqual(asset.tarball_sha256, sha)
-                    self.assertEqual(asset.binary_sha256, release.sha256_file(asset.binary(True)))
-                    self.assertEqual(asset.version, "vesperforge 0.0.35")
-                    self.assertTrue((asset.root / "include/mlx/runtime.h").is_file())
-                    asset.binary(True).write_bytes(b"modified extraction")
-                    fetch.reset_mock()
-                    with release.owned_directory(root, "cached-") as reused:
-                        cached = release.fetch_release("v0.0.35", sha, reused, image=True, cache=stage)
-                        self.assertEqual(cached.binary_sha256, asset.binary_sha256)
-                    fetch.assert_not_called()
-                    self.assertEqual(asset.binary(True).read_bytes(), b"modified extraction")
-                    (stage / (root_name + ".tar.gz")).write_bytes(b"modified archive")
-                    with release.owned_directory(root, "cached-") as reused:
+                with mock.patch.object(release, "download", side_effect=download) as fetch:
+                    with release.owned_directory(root, "asset-") as stage:
                         with self.assertRaisesRegex(ValueError, "does not match"):
-                            release.fetch_release("v0.0.35", sha, reused, cache=stage)
-
+                            release.fetch_release(f"v{version}", "f" * 64, stage)
+                        asset = release.fetch_release(f"v{version}", sha, stage, image=True)
+                        self.assertEqual(asset.tarball_sha256, sha)
+                        self.assertEqual(asset.binary(True).name, image_binary)
+                        self.assertEqual(asset.binary_sha256, release.sha256_file(asset.root / "bin" / image_binary))
+                        self.assertEqual(asset.binary(False).name, "vesperforge")
+                        self.assertEqual(asset.version, f"vesperforge {version}")
+                        self.assertTrue((asset.root / "include/mlx/runtime.h").is_file())
+                        asset.binary(True).write_bytes(b"modified extraction")
+                        fetch.reset_mock()
+                        with release.owned_directory(root, "cached-") as reused:
+                            cached = release.fetch_release(f"v{version}", sha, reused, image=True, cache=stage)
+                            self.assertEqual(cached.binary_sha256, asset.binary_sha256)
+                        fetch.assert_not_called()
+                        self.assertEqual(asset.binary(True).read_bytes(), b"modified extraction")
+                        (stage / (root_name + ".tar.gz")).write_bytes(b"modified archive")
+                        with release.owned_directory(root, "cached-") as reused:
+                            with self.assertRaisesRegex(ValueError, "does not match"):
+                                release.fetch_release(f"v{version}", sha, reused, cache=stage)
 
     def test_tar_rejects_traversal_and_links(self):
         cases = [("/absolute", tarfile.REGTYPE), ("package/../escaped", tarfile.REGTYPE),
