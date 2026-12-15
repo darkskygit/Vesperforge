@@ -2,12 +2,16 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Component, Path};
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr, validate_template};
-use vf_harness_proto::ext::{L0Rule, PluginCapabilities, PluginRunner, SandboxMode, ToolDecision};
+use vf_harness_proto::ext::{
+    L0Rule, PluginCapabilities, PluginRunner, PluginTool, PluginToolClass, SandboxMode, ToolDecision,
+};
 use vf_harness_proto::view::{PluginView, ViewSlot, ViewSpec, validate_view_spec, validate_view_title};
 
 use super::decl::{CliTemplateArg, CliTemplateSpec};
@@ -141,7 +145,7 @@ impl ValidatedManifest {
         if root.fields.contains_key("levels") {
             return Err(Diagnostic::new("/levels", "use a [capabilities] table"));
         }
-        let capabilities = match root.fields.remove("capabilities") {
+        let mut capabilities = match root.fields.remove("capabilities") {
             None => PluginCapabilities::default(),
             Some(toml::Value::Table(fields)) => {
                 let mut table = Table::new(fields, "/capabilities".into());
@@ -153,11 +157,14 @@ impl ValidatedManifest {
                 }
                 let capabilities = PluginCapabilities {
                     commands: table.list("commands", decode_name)?,
-                    tools: table.list("tools", decode_name)?,
+                    tools: table.list("tools", decode_tool)?,
                     points: table.list("points", decode_name)?,
                     slots: table.list("slots", |value, pointer| decode(value, &pointer))?,
                     state: table.optional("state")?.unwrap_or_default(),
-                    uses_services: table.list("uses_services", |value, pointer| decode(value, &pointer))?,
+                    service: table.optional("service")?,
+                    network: table.optional("network")?,
+                    docs: table.optional("docs")?,
+                    records: table.optional("records")?,
                     tasks: table.list("tasks", |value, pointer| {
                         let name: String = decode(value, &pointer)?;
                         if name != "vf.image" {
@@ -180,25 +187,13 @@ impl ValidatedManifest {
 
         let argv: Option<Vec<String>> = root.optional("run")?;
         let entry: Option<String> = root.optional("entry")?;
-        let uses: Option<String> = root.optional("uses")?;
+        if let Some(service) = root.optional("service")? {
+            if capabilities.service.replace(service).is_some() {
+                return Err(Diagnostic::new("/service", "declare the service once"));
+            }
+        }
         if !capabilities.tasks.is_empty() && (argv.is_none() && entry.is_none() || capabilities.tools.is_empty()) {
             return Err(Diagnostic::new("/capabilities/tasks", "backend tasks require a process tool"));
-        }
-        let service = match capabilities.uses_services.as_slice() {
-            [] if uses.is_none() => None,
-            [service] if uses.as_ref().is_none_or(|uses| uses == service) => {
-                validate_service_ref(service)?;
-                Some(service.clone())
-            }
-            _ => {
-                return Err(Diagnostic::new(
-                    "/capabilities/uses_services",
-                    "expected one declared service matching uses",
-                ));
-            }
-        };
-        if service.is_some() && (argv.is_some() || entry.is_some()) {
-            return Err(Diagnostic::new("/uses", "services cannot use run or entry"));
         }
         let runner = match (argv, entry) {
             (Some(_), Some(_)) => {
@@ -223,10 +218,7 @@ impl ValidatedManifest {
                 check_entry("/entry", &entry)?;
                 PluginRunner::JsWorker { entry }
             }
-            (None, None) => match service {
-                Some(uses) => PluginRunner::ServiceRef { uses },
-                None => PluginRunner::Declarative,
-            },
+            (None, None) => PluginRunner::Declarative,
         };
 
         let mut predicates = Vec::new();
@@ -288,7 +280,7 @@ impl ValidatedManifest {
             let mut tool = Table::new(decode(value, &pointer)?, pointer.clone());
             let name: String = tool.required("name")?;
             check_name(&format!("{pointer}/name"), &name)?;
-            if !capabilities.tools.contains(&name) {
+            if !capabilities.tools.iter().any(|tool| tool.name() == name) {
                 return Err(Diagnostic::new(
                     format!("{pointer}/name"),
                     "tool is missing from capabilities.tools",
@@ -384,13 +376,13 @@ impl ValidatedManifest {
         check_unique("view", "id", views.iter().map(|spec| spec.id.as_str()))?;
         for (field, names) in [
             ("commands", &capabilities.commands),
-            ("tools", &capabilities.tools),
             ("points", &capabilities.points),
             ("slots", &capabilities.slots),
             ("tasks", &capabilities.tasks),
         ] {
             check_unique("capabilities", field, names.iter().map(String::as_str))?;
         }
+        check_unique("capabilities", "tools", capabilities.tools.iter().map(PluginTool::name))?;
         for (index, name) in capabilities.commands.iter().enumerate() {
             if !commands.iter().any(|spec| &spec.name == name) {
                 return Err(Diagnostic::new(
@@ -438,21 +430,112 @@ impl ValidatedManifest {
     }
 }
 
-fn validate_service_ref(reference: &str) -> Result<(), Diagnostic> {
-    let (name, version) = reference
-        .split_once('@')
-        .map_or((reference, None), |(name, version)| (name, Some(version)));
-    let valid_component = |component: &str| {
-        !matches!(component, "." | "..") && check_name("/capabilities/uses_services/0", component).is_ok()
-    };
-    if reference.len() > 128
-        || !valid_component(name)
-        || version.is_some_and(|v| !valid_component(v))
+fn decode_tool(value: toml::Value, pointer: String) -> Result<PluginTool, Diagnostic> {
+    let tool: PluginTool = decode(value, &pointer)?;
+    check_name(&pointer, tool.name())?;
+    let domains = tool.confirm_domains();
+    if !domains.is_empty() && tool.class() != PluginToolClass::Actuate {
+        return Err(Diagnostic::new(&pointer, "only actuate tools can declare confirmation domains"));
+    }
+    for domain in domains {
+        check_name(&format!("{pointer}/confirm_domains"), domain)?;
+    }
+    if tool.presentation().1.is_some_and(|schema| schema["type"] != "object") {
+        return Err(Diagnostic::new(format!("{pointer}/parameters"), "expected an object schema"));
+    }
+    Ok(tool)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum EndpointHost {
+    Ip(IpNet),
+    Domain(String),
+    Wildcard(String),
+}
+
+pub(crate) fn endpoint(value: &str) -> Option<(EndpointHost, u16)> {
+    let (host, port) = value.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    let ip = host.parse::<IpAddr>().ok().map(|ip| IpNet::from(ip.to_canonical()));
+    if let Some(net) = ip.or_else(|| host.parse::<IpNet>().ok()) {
+        if blocked_ip(net.network()) || blocked_ip(net.addr()) || net.prefix_len() == 0 {
+            return None;
+        }
+        if net.prefix_len() < net.max_prefix_len()
+            && ["0.0.0.0", "127.0.0.0", "169.254.0.0", "224.0.0.0", "255.255.255.255",
+                "::1", "fe80::", "ff00::", "fd00:ec2::254"]
+                .into_iter().any(|ip| {
+                    let ip = ip.parse::<IpAddr>().expect("reserved address");
+                    net.contains(&ip) || matches!(ip, IpAddr::V4(v4) if net.contains(&IpAddr::V6(v4.to_ipv6_mapped())))
+                })
+        {
+            return None;
+        }
+        return Some((EndpointHost::Ip(net), port));
+    }
+    let (domain, wildcard) = host.strip_prefix("*.").map_or((host, false), |domain| (domain, true));
+    if domain.len() > 253 || (wildcard && !domain.contains('.')) || !domain.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    }) {
+        return None;
+    }
+    if !matches!(url::Host::parse(domain), Ok(url::Host::Domain(_))) {
+        return None;
+    }
+    let domain = domain.to_ascii_lowercase();
+    Some((if wildcard { EndpointHost::Wildcard(domain) } else { EndpointHost::Domain(domain) }, port))
+}
+
+pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.octets()[0] == 0 || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast(),
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_unicast_link_local() || ip.is_multicast()
+            || ip == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().expect("metadata address"),
+    }
+}
+
+fn validate_service(runner: &PluginRunner, caps: &PluginCapabilities) -> Result<(), Diagnostic> {
+    if let Some(service) = caps.service
+        && (matches!(runner, PluginRunner::Declarative)
+            || !(1_000..=300_000).contains(&service.health_interval_ms)
+            || !(100..=5_000).contains(&service.graceful_stop_ms))
     {
-        return Err(Diagnostic::new(
-            "/capabilities/uses_services/0",
-            "expected a service name with an optional version",
-        ));
+        return Err(Diagnostic::new("/service", "expected an executable and valid service intervals"));
+    }
+    if let Some(network) = &caps.network {
+        if network.raw_sockets && !matches!(runner, PluginRunner::Command { .. }) {
+            return Err(Diagnostic::new("/capabilities/network/raw_sockets", "raw sockets require a native command"));
+        }
+        if network.endpoints.len() > 32 || (network.endpoints.is_empty() && !network.raw_sockets) {
+            return Err(Diagnostic::new("/capabilities/network/endpoints", "expected 1 to 32 endpoints for brokered network access"));
+        }
+        for (index, target) in network.endpoints.iter().enumerate() {
+            if endpoint(target).is_none() {
+                return Err(Diagnostic::new(format!("/capabilities/network/endpoints/{index}"), "invalid network endpoint"));
+            }
+        }
+    }
+    if let Some(docs) = &caps.docs {
+        for (scope, collections) in [("user", &docs.user), ("workspace", &docs.workspace)] {
+            for collection in collections {
+                check_name(&format!("/capabilities/docs/{scope}"), collection)?;
+            }
+        }
+    }
+    if let Some(records) = &caps.records {
+        if records.streams.is_empty() || !(1..=64).contains(&records.max_mb)
+            || !(1..=90).contains(&records.retention_days)
+        {
+            return Err(Diagnostic::new("/capabilities/records", "expected streams and valid record quotas"));
+        }
+        for stream in &records.streams {
+            if stream.starts_with("_host.") {
+                return Err(Diagnostic::new("/capabilities/records/streams", "reserved stream prefix"));
+            }
+            check_name("/capabilities/records/streams", stream)?;
+        }
     }
     Ok(())
 }
@@ -469,23 +552,23 @@ fn validate_carrier(
             "CLI tools cannot use run, entry or a service",
         ));
     }
-    if matches!(runner, PluginRunner::ServiceRef { .. })
-        && capabilities
-            .sandbox
-            .is_some_and(|mode| mode != SandboxMode::ReadOnly)
-    {
-        return Err(Diagnostic::new(
-            "/capabilities/sandbox",
-            "services require a read-only sandbox",
-        ));
-    }
+    validate_service(runner, capabilities)?;
     let process = matches!(
         runner,
         PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
     );
     if !process {
+        for (declared, name) in [
+            (capabilities.network.is_some(), "network"),
+            (capabilities.docs.is_some(), "docs"),
+            (capabilities.records.is_some(), "records"),
+        ] {
+            if declared {
+                return Err(Diagnostic::new(format!("/capabilities/{name}"), "capability requires run or entry"));
+            }
+        }
         for (index, tool) in capabilities.tools.iter().enumerate() {
-            if !cli_tools.iter().any(|spec| &spec.name == tool) {
+            if !cli_tools.iter().any(|spec| spec.name == tool.name()) {
                 return Err(Diagnostic::new(
                     format!("/capabilities/tools/{index}"),
                     "tool requires a CLI declaration, run or entry",

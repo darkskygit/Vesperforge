@@ -962,7 +962,7 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 |---|---|
 | A `.vf/` plugin declares Tier B (`entry = "plugin.js"`) or Tier C1 (`run = [...]` or `[[cli_tool]]`) and `(workspace, plugin_id, content_hash)` is not in the trust table | Plugin loads in read-only preview. Modal variant "New plugin". |
 | The plugin id is trusted for this workspace but its `content_hash` changed | Plugin loads in read-only preview. The old hash is not used either. Modal variant "Changed plugin". |
-| Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) or Tier C2 (a service in `capabilities.uses_services`, trusted through the user global install) | No modal. |
+| Tier A only (`[[rule]]`, `[[command]]`, `[[view]]`) | No modal. |
 
 Read-only preview shows static `ViewSpec` contributions. Registered project key bindings and slash commands use the active content hash. The host clears them when their registration loses trust, is disabled or is removed. The host also clears them in Safe mode. No process or MCP server starts in preview.
 
@@ -1016,7 +1016,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Plugin id | Mono `base` (13/20) weight 500 `ink`. Never truncated. Wraps if longer than the dialog. |
 | Manifest path | `sm` `ink-3`, relative to the workspace root. |
 | Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `sep` outline, `ink` text. Tier C1 "Tier C1  Project command": 1 px `warn` outline and `warn` text (4.98 Light, 7.84 Dark on `card-raised`). |
-| Capability badges | Show one pill per enabled category in kernel order `commands`, `tools`, `hooks`, `views`, `state`, `services`, `backend tasks`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Permission rows show risk. The sandbox line shows the effective policy. Gap 1u, wraps. |
+| Capability badges | Show one pill per enabled category in kernel order `commands`, `tools`, `hooks`, `views`, `state`, `services`, `network`, `documents`, `records`, `backend tasks`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Permission rows show risk. The sandbox line shows the effective policy. Gap 1u, wraps. |
 | Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
 | Changed callout | `well` fill, `radius-block`, 2 px left rule `warn`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `warn` (4.34 Light, 9.78 Dark on `well`, below 4.5 in Light, see 3.5). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `ink` with the risk tag, `Removes` values in `ink-3`. With no permission change the callout says "Same permissions. Only the content changed." |
 | Permissions | Section label "Permissions" `sm` weight 500 `ink`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `ink-3`), detail in mono `sm` `ink`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `accent`). |
@@ -1038,8 +1038,16 @@ The kernel maps each contribution to a permission row.
 | Other hooks | Hooks | plain |
 | Branch and session state | Stores | plain |
 | View slot | Renders | plain |
-| User service | Uses | plain |
+| Service | Runs | elevated for JavaScript, high for a native command |
+| Declared network endpoints | Connects to | elevated |
+| Raw sockets | Connects to | high |
+| Device control tool | Controls | high |
+| Record streams | Records | plain |
 | Local image task | Uses the local image service | high |
+
+The service row replaces its carrier row and names its entry or command. Use "in the background while this workspace is open", "in the background while the harness is running" for a global plugin, or "in the background after its first use".
+
+List every endpoint. For raw sockets, say "any address on the network and the internet". The sandbox line uses "Network off.", "Network only to the addresses above." or "Network unrestricted.". Device rows say "devices with <tool>" and append ", asks every time for <domains>" for declared confirmation domains. A record row says "<streams> for <N> days, up to <M> MB".
 
 #### Outcomes
 

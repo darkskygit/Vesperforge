@@ -386,6 +386,7 @@ impl Args {
         let protocol = AdapterModel::protocol(&self.protocol)
             .ok_or_else(|| format!("unknown protocol {}", self.protocol))?;
         let api_key = Secret::new(std::env::var("VF_HARNESS_API_KEY").unwrap_or_default());
+        let model_endpoint = url::Url::parse(&self.base_url).ok();
         let model = AdapterModel::new(
             protocol,
             self.base_url,
@@ -411,12 +412,13 @@ impl Args {
             Some(self.permission),
         );
         match kernel {
-            Ok(kernel) => Ok((
-                kernel.with_mcp(mcp),
-                self.listen,
-                self.default_workspace,
-                self.service,
-            )),
+            Ok(kernel) => {
+                if let Some(endpoint) = model_endpoint {
+                    kernel.protect_plugin_model_endpoint(&endpoint).await;
+                }
+                Ok((kernel.with_mcp(mcp), self.listen, self.default_workspace, self.service))
+            }
+
             Err(err) => {
                 mcp.shutdown().await;
                 Err(err.to_string())
@@ -658,6 +660,7 @@ fn serve(args: Args) -> ExitCode {
                 .local_addr()
                 .map_err(|err| format!("bind {listen}: {err}"))
                 .and_then(|addr| {
+                    kernel.protect_plugin_listener(addr);
                     let app = vf_harness::front::web::serve_router(
                         kernel.clone(),
                         web_dir,

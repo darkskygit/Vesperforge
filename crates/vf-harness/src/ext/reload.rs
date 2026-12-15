@@ -10,8 +10,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::process::{Child, Command};
-use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
+use vf_harness_proto::ext::{Origin, PluginRunner, PluginToolClass, SandboxMode};
+use vf_harness_proto::tree::ExecClass;
 
+use crate::builtin::net_broker::ReqwestWsNetworkConnector;
 use crate::sandbox::{
     RunPolicy, SandboxBackend, SandboxKind, SandboxPolicy, default_backend, effective_run_policy,
 };
@@ -24,9 +26,9 @@ use super::proc::{
     Launcher, PluginGuard, Process, ProcessDriver, ProcessHook, ProcessTool, RpcFailure,
     process_points, process_tool_policy,
 };
-use super::services::Service;
+use super::services::{NetworkConnector, Service, ServiceHostCallbacks, ServiceSupervisor, ServiceTool};
 use super::trust::{PluginContent, TrustStore};
-use super::{Contribution, Item, Registry, RegistrySnapshot};
+use super::{Contribution, Item, Registry, RegistrySnapshot, ToolSpec};
 
 /// Host-owned trust, health and sandbox policy for plugins.
 #[derive(Clone)]
@@ -34,6 +36,8 @@ pub struct PluginHost {
     trust: Arc<TrustStore>,
     breakers: Arc<Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>>,
     pub(crate) processes: Arc<super::proc::ProcessScope>,
+    services: Arc<ServiceSupervisor>,
+    pub(crate) network: Arc<ReqwestWsNetworkConnector>,
     policy: Option<SandboxPolicy>,
     timeout: Duration,
     handshake_timeout: Option<Duration>,
@@ -44,7 +48,10 @@ pub struct PluginHost {
 
 impl PluginHost {
     pub fn new(trust: Arc<TrustStore>, policy: SandboxPolicy) -> Self {
+        let network = Arc::new(ReqwestWsNetworkConnector::default());
         Self {
+            services: Arc::new(ServiceSupervisor::new(network.clone(), None)),
+            network,
             trust,
             breakers: Arc::default(),
             processes: Arc::default(),
@@ -66,7 +73,11 @@ impl PluginHost {
     }
 
     pub(crate) fn for_kernel(&self) -> Self {
-        Self { processes: Arc::default(), ..self.clone() }
+        Self {
+            processes: Arc::default(),
+            services: Arc::new(self.services.empty()),
+            ..self.clone()
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -94,6 +105,15 @@ impl PluginHost {
     pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
         self.backend = backend;
         self
+    }
+
+    pub fn with_services(mut self, network: Arc<dyn NetworkConnector>, callbacks: Option<Arc<dyn ServiceHostCallbacks>>) -> Self {
+        self.services = Arc::new(ServiceSupervisor::new(network, callbacks));
+        self
+    }
+
+    pub fn services(&self) -> &ServiceSupervisor {
+        &self.services
     }
 
     fn js_worker_exe(&self) -> io::Result<PathBuf> {
@@ -162,6 +182,7 @@ impl PluginHost {
 pub(crate) enum ReloadAuthorization<'a> {
     Stored,
     Workspace,
+    Reload,
     Confirmed {
         id: &'a str,
         hash: &'a str,
@@ -290,6 +311,14 @@ impl PluginGate {
         self.breaker.health(&self.plugin_id, &self.hash)
     }
 
+    pub(crate) fn quarantine(&self) {
+        self.breaker.quarantine(&self.plugin_id, &self.hash);
+    }
+
+    pub(crate) fn revoked(&self) -> tokio::sync::watch::Receiver<()> {
+        self.trust.revoked()
+    }
+
     pub(crate) fn record(&self, success: bool) {
         if success {
             self.breaker.record_success(&self.plugin_id, &self.hash);
@@ -368,8 +397,7 @@ pub(crate) struct PublishedPlugin {
     pub manifest: Manifest,
     pub items: Vec<Contribution>,
     pub rules: Arc<Rules>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "The harness does not expose the service peer to clients"))]
-    pub(crate) service: Option<Service>,
+    pub(crate) service: Option<Arc<Service>>,
     has_surfaces: bool,
 }
 
@@ -437,13 +465,20 @@ impl Registry {
                 Diagnostic::new("", "plugin contents changed before approval"),
             ));
         }
+        if content.validated.manifest.capabilities.service.is_some()
+            && matches!(authorization, ReloadAuthorization::Stored | ReloadAuthorization::Reload)
+        {
+            host.breaker_for(&content.workspace)
+                .map_err(|err| rollback(ReloadStage::StaticValidation, Diagnostic::new("", err)))?
+                .reset(&content.validated.manifest.id, &content.hash);
+        }
         let (candidate, process) = tokio::time::timeout(
             host.handshake_timeout.unwrap_or(host.timeout * 3),
             prepare(
                 host,
                 content,
                 confirmed,
-                matches!(authorization, ReloadAuthorization::Workspace),
+                matches!(authorization, ReloadAuthorization::Workspace | ReloadAuthorization::Reload),
             ),
         )
         .await
@@ -464,6 +499,7 @@ impl Registry {
             })?
             .map_err(|diagnostic| rollback(ReloadStage::SelfTest, diagnostic))?;
         let gate = candidate.gate.clone();
+        let service = candidate.service.clone();
         gate.check_source()
             .map_err(|err| rollback(ReloadStage::Publication, Diagnostic::new("", err)))?;
         gate.staging_trust.store(false, Ordering::Release);
@@ -503,10 +539,28 @@ impl Registry {
                 result.map_err(|err| Diagnostic::new("/capabilities", err))
             })
             .map_err(|diagnostic| rollback(ReloadStage::Publication, diagnostic))?;
+        let previous = base.plugins.get(&gate.workspace).and_then(|plugins| plugins.get(&gate.plugin_id))
+            .and_then(|plugin| plugin.service.clone());
+        if let Some(service) = service {
+            service.publish(previous, matches!(authorization, ReloadAuthorization::Reload));
+        } else if let Some(previous) = previous {
+            previous.retire();
+            previous.stop().await;
+        }
         Ok(Reloaded {
             revision,
             content_hash: gate.hash.clone(),
         })
+    }
+
+    pub fn service_health(&self, workspace: &Path, plugin_id: &str)
+        -> Option<tokio::sync::watch::Receiver<super::services::ServiceHealth>>
+    {
+        Some(self.workspace_service(&workspace.canonicalize().ok()?, plugin_id)?.health.subscribe())
+    }
+
+    pub(crate) fn workspace_service(&self, workspace: &Path, plugin_id: &str) -> Option<Arc<Service>> {
+        self.global_layer().plugins.get(workspace)?.get(plugin_id)?.service.clone()
     }
 
     pub(crate) fn plugin_directory(&self, workspace: &Path, plugin_id: &str) -> Option<PathBuf> {
@@ -569,7 +623,7 @@ async fn prepare(
     allow_declarative: bool,
 ) -> Result<(PublishedPlugin, Option<Arc<Process>>), Diagnostic> {
     let manifest = content.validated.manifest;
-    let policy = host
+    let mut policy = host
         .policy_for(&content.workspace)
         .map_err(|err| Diagnostic::new("/capabilities/sandbox", err))?;
     let breaker = host
@@ -577,8 +631,11 @@ async fn prepare(
         .map_err(|err| Diagnostic::new("", err))?;
     let has_surfaces = !content.surfaces.is_empty();
     let executable = manifest.requires_execution_trust();
-    let is_service = matches!(&manifest.runner, PluginRunner::ServiceRef { .. });
-    let reads_source_at_runtime = has_surfaces || executable || is_service;
+    let raw = manifest.capabilities.network.as_ref().is_some_and(|net| net.raw_sockets);
+    if raw && host.policy.is_none() {
+        policy.allow_network = true;
+    }
+    let reads_source_at_runtime = has_surfaces || executable;
     let gate = Arc::new(PluginGate {
         processes: host.processes.clone(),
         workspace: content.workspace,
@@ -587,7 +644,7 @@ async fn prepare(
         boundary: policy.clone(),
         directory: content.directory,
         staging_trust: AtomicBool::new(staging_trust),
-        requires_trust: has_surfaces || executable || (!allow_declarative && !is_service),
+        requires_trust: has_surfaces || executable || !allow_declarative,
         reads_source_at_runtime,
         trust: host.trust.clone(),
         breaker,
@@ -619,6 +676,9 @@ async fn prepare(
         }));
     }
     for (index, spec) in manifest.cli_tools.iter().enumerate() {
+        if manifest.capabilities.tools.iter().any(|tool| tool.name() == spec.name && tool.class() == PluginToolClass::Actuate) {
+            continue;
+        }
         let tool = CliTemplateTool::new(
             spec.clone(),
             gate.clone(),
@@ -629,14 +689,7 @@ async fn prepare(
         .map_err(|err| Diagnostic::new(format!("/cli_tool/{index}/argv/0"), err))?;
         items.push(make(Item::Tool(Arc::new(tool))));
     }
-    let service = Service::resolve(
-        &manifest,
-        &host.trust,
-        &policy,
-        host.timeout,
-        host.backend.clone(),
-        &gate,
-    )?;
+    let mut service = None;
 
     let process_entry = match &manifest.runner {
         PluginRunner::Command { argv } => Some(("/run/0", Launcher::Command(&argv[1..]))),
@@ -671,77 +724,105 @@ async fn prepare(
         let created = Process::new(entry, launcher, gate.clone(), tool_policy, host.timeout, host.backend.clone())
             .map_err(|err| Diagnostic::new(pointer, err))?;
         let runner = Arc::new(if image_tasks { created.cap_timeout(Duration::from_secs(2)) } else { created });
-        let handshake = runner
-            .initialize()
-            .await
-            .map_err(|err| Diagnostic::new(pointer, err))?;
-        let mut advertised = handshake.capabilities;
-        let mut declared = manifest.capabilities.clone();
-        for capabilities in [&mut advertised, &mut declared] {
-            capabilities.commands.sort();
-            capabilities.points.sort();
-            capabilities.slots.sort();
-            capabilities.tools.sort();
-            capabilities.tasks.sort();
-        }
-        if advertised != declared {
-            gate.record(false);
-            return Err(Diagnostic::new(
-                "/capabilities",
-                "process capabilities differ from the manifest",
-            ));
-        }
-        let supports_state = manifest.capabilities.state;
-        let mut tools = BTreeSet::new();
-        for tool in handshake.tools {
-            let spec = tool.spec();
-            if !declared.tools.contains(&spec.name)
-                || !tools.insert(spec.name.clone())
-                || spec.parameters.get("type").and_then(Value::as_str) != Some("object")
-            {
+        if manifest.capabilities.service.is_some() {
+            let entry = host.services.service(runner, manifest.capabilities.clone());
+            for tool in &manifest.capabilities.tools {
+                if tool.class() != PluginToolClass::Actuate {
+                    let (description, parameters) = tool.presentation();
+                    items.push(make(Item::Tool(Arc::new(ServiceTool(entry.clone(), ToolSpec {
+                        name: tool.name().into(),
+                        description: description.unwrap_or_else(|| tool.name()).into(),
+                        parameters: parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                        class: ExecClass::Plugin,
+                    })))));
+                }
+            }
+            service = Some(entry);
+        } else {
+            let handshake = runner
+                .initialize()
+                .await
+                .map_err(|err| Diagnostic::new(pointer, err))?;
+            let mut advertised = handshake.capabilities;
+            let mut declared = manifest.capabilities.clone();
+            for capabilities in [&mut advertised, &mut declared] {
+                capabilities.commands.sort();
+                capabilities.points.sort();
+                capabilities.slots.sort();
+                capabilities.tasks.sort();
+            }
+            let mut advertised_names: Vec<_> = advertised.tools.iter().map(|tool| tool.name()).collect();
+            let mut declared_names: Vec<_> = declared.tools.iter().map(|tool| tool.name()).collect();
+            advertised_names.sort_unstable();
+            declared_names.sort_unstable();
+            let names_match = advertised_names == declared_names;
+            advertised.tools.clear();
+            declared.tools.clear();
+            advertised.network = declared.network.clone();
+            if !names_match || advertised != declared {
+                gate.record(false);
+                return Err(Diagnostic::new(
+                    "/capabilities",
+                    "process capabilities differ from the manifest",
+                ));
+            }
+            let declared = &manifest.capabilities;
+            let supports_state = declared.state;
+            let mut tools = BTreeSet::new();
+            for tool in handshake.tools {
+                let spec = tool.spec();
+                let declaration = declared.tools.iter().find(|tool| tool.name() == spec.name);
+                if declaration.is_none()
+                    || !tools.insert(spec.name.clone())
+                    || spec.parameters.get("type").and_then(Value::as_str) != Some("object")
+                {
+                    gate.record(false);
+                    return Err(Diagnostic::new(
+                        "/capabilities/tools",
+                        "invalid advertised tool",
+                    ));
+                }
+                if declaration.is_some_and(|tool| tool.class() == PluginToolClass::Actuate) {
+                    continue;
+                }
+                items.push(make(Item::Tool(Arc::new(ProcessTool {
+                    runner: runner.clone(),
+                    spec,
+                    supports_state,
+                    image_tasks,
+                }))));
+            }
+            if tools.len() != declared.tools.len() {
                 gate.record(false);
                 return Err(Diagnostic::new(
                     "/capabilities/tools",
-                    "invalid advertised tool",
+                    "process omitted a declared tool",
                 ));
             }
-            items.push(make(Item::Tool(Arc::new(ProcessTool {
-                runner: runner.clone(),
-                spec,
-                supports_state,
-                image_tasks,
-            }))));
+            for point in manifest
+                .capabilities
+                .points
+                .iter()
+                .filter_map(|point| HookPoint::parse(point))
+            {
+                items.push(make(Item::Hook(Arc::new(ProcessHook {
+                    runner: runner.clone(),
+                    point,
+                    supports_state,
+                }))));
+            }
+            if manifest
+                .capabilities
+                .points
+                .iter()
+                .any(|point| point == "driver")
+            {
+                items.push(make(Item::Driver(Arc::new(ProcessDriver {
+                    runner: runner.clone(),
+                }))));
+            }
+            process = Some(runner);
         }
-        if tools.len() != declared.tools.len() {
-            gate.record(false);
-            return Err(Diagnostic::new(
-                "/capabilities/tools",
-                "process omitted a declared tool",
-            ));
-        }
-        for point in manifest
-            .capabilities
-            .points
-            .iter()
-            .filter_map(|point| HookPoint::parse(point))
-        {
-            items.push(make(Item::Hook(Arc::new(ProcessHook {
-                runner: runner.clone(),
-                point,
-                supports_state,
-            }))));
-        }
-        if manifest
-            .capabilities
-            .points
-            .iter()
-            .any(|point| point == "driver")
-        {
-            items.push(make(Item::Driver(Arc::new(ProcessDriver {
-                runner: runner.clone(),
-            }))));
-        }
-        process = Some(runner);
     }
     let guard_points = process_points(&manifest.capabilities);
     if !manifest.rules.is_empty() || !guard_points.is_empty() {
@@ -803,7 +884,8 @@ async fn self_test(plugin: &PublishedPlugin, process: Option<&Process>) -> Resul
                 content,
             } => {
                 let process = process
-                    .filter(|_| plugin.manifest.capabilities.tools.contains(tool))
+                    .filter(|_| plugin.manifest.capabilities.tools.iter().any(|entry| entry.name() == tool
+                        && entry.class() != PluginToolClass::Actuate))
                     .ok_or_else(|| {
                         Diagnostic::new(format!("{pointer}/tool"), "unknown process tool")
                     })?;
@@ -874,110 +956,5 @@ mod tests {
             .unwrap(),
             Path::new("/tmp/target/release/vesperforge-harness")
         );
-    }
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod service_tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-    use vf_harness_proto::tree::SessionAddr;
-
-    const DAEMON: &str = r#"#!/bin/sh
-set -eu
-[ -z "${HOME-}${VF_HARNESS_TOKEN-}" ] || exit 1
-count=0
-while IFS= read -r frame; do
-    case "$frame" in
-        *fictional-host-only*|*fictional-cookie*) exit 1 ;;
-    esac
-    id=$(printf '%s\n' "$frame" | sed -n 's/.*"id":\([0-9]*\),.*/\1/p')
-    case "$frame" in
-        *'"method":"data.get"'*'"params":{"path":"series/latest"}'*)
-            count=$((count+1))
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"count":%s}}\n' "$id" "$count" ;;
-        *'"path":"invalid"'*) printf 'malformed\n' ;;
-        *'"path":"wrong-id"'*) printf '{"jsonrpc":"2.0","id":0,"result":{}}\n' ;;
-        *'"path":"unexpected"'*) printf '{"jsonrpc":"2.0","id":%s,"method":"other","result":{}}\n' "$id" ;;
-        *) exit 2 ;;
-    esac
-done
-"#;
-
-    #[tokio::test]
-    async fn installed_service_pins_grants_and_gives_each_lease_a_fresh_peer() {
-        #[cfg(target_os = "linux")]
-        if !crate::sandbox::linux::probe_landlock_abi().is_ok_and(|abi| abi >= 3) {
-            assert!(std::env::var_os("VF_REQUIRE_OS_SANDBOX").is_none());
-            return;
-        }
-
-        let data = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let workspace = project.path().canonicalize().unwrap();
-        let directory = Path::new(".vf");
-        let project_dir = workspace.join(directory);
-        std::fs::create_dir(&project_dir).unwrap();
-        std::fs::write(
-            project_dir.join("plugin.toml"),
-            r#"id = "charts"
-version = "1"
-[capabilities]
-uses_services = ["metrics"]
-"#,
-        ).unwrap();
-        let preview = PluginPreview::read(&workspace, directory).unwrap();
-        let installation = data.path().join("services/metrics");
-        std::fs::create_dir_all(&installation).unwrap();
-        let daemon_path = installation.join("daemon");
-        std::fs::write(&daemon_path, DAEMON).unwrap();
-        let config = installation.join("service.toml");
-        let grant = format!(
-            r#"sha256 = "{:x}"
-[[grant]]
-workspace = {:?}
-plugin_id = "charts"
-content_hash = "{}"
-"#,
-            Sha256::digest(DAEMON),
-            workspace.to_str().unwrap(),
-            preview.content_hash,
-        );
-        std::fs::write(&config, &grant).unwrap();
-
-        let trust = Arc::new(TrustStore::json_file(data.path().join("plugin-trust.json")).unwrap());
-        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only());
-        let registry = Registry::new(Vec::new());
-        registry.plugin_reload(&host, &workspace, directory).await.unwrap();
-
-        let addr = SessionAddr { session: "service".into(), branch: "main".into() };
-        let snapshot = registry.pin_for_workspace(&addr, &workspace, &BTreeSet::new());
-        let authorized = snapshot.service_grant("charts").unwrap();
-        assert!(authorized.matches(&snapshot.service_grant("charts").unwrap()));
-        let blocked = registry.pin_for_workspace(&addr, &workspace, &BTreeSet::from(["charts".into()]));
-        assert!(blocked.service_grant("charts").is_none());
-
-        let mut first = authorized.prepare().unwrap().spawn().unwrap();
-        let mut second = authorized.prepare().unwrap().spawn().unwrap();
-        assert_eq!(
-            first.get("series/latest").await.unwrap(),
-            serde_json::json!({"count": 1})
-        );
-        assert_eq!(
-            second.get("series/latest").await.unwrap(),
-            serde_json::json!({"count": 1})
-        );
-        assert_eq!(
-            first.get("series/latest").await.unwrap(),
-            serde_json::json!({"count": 2})
-        );
-        assert!(second.get("wrong-id").await.is_err());
-        second.stop().await.unwrap();
-
-        trust.grant(&workspace, "charts", &preview.content_hash).unwrap();
-        assert!(!authorized.matches(&snapshot.service_grant("charts").unwrap()));
-        std::fs::write(&daemon_path, "changed worker").unwrap();
-        assert!(snapshot.service_grant("charts").is_none());
-        first.stop().await.unwrap();
     }
 }

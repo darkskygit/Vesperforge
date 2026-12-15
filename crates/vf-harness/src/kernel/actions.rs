@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use vf_harness_proto::events::{Envelope, HostAction, ServerEvent};
-use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
+use vf_harness_proto::ext::{Origin, PluginRunner, PluginToolClass, SandboxMode};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::{Ack, KernelError, SessionKernel, lock, op_fingerprint, tree};
@@ -76,7 +76,10 @@ fn capability_labels(manifest: &Manifest) -> Vec<String> {
         (!capabilities.points.is_empty(), "hooks"),
         (!capabilities.slots.is_empty(), "views"),
         (capabilities.state, "state"),
-        (!capabilities.uses_services.is_empty(), "services"),
+        (capabilities.service.is_some(), "services"),
+        (capabilities.network.is_some(), "network"),
+        (capabilities.docs.is_some(), "documents"),
+        (capabilities.records.is_some(), "records"),
         (!capabilities.tasks.is_empty(), "backend tasks"),
     ]
     .into_iter()
@@ -518,6 +521,15 @@ impl SessionKernel {
         Some((ReloadSlot { kernel: self, key }, cancelled))
     }
 
+    /// Protect listeners owned by the harness or its configured model endpoint.
+    pub fn protect_plugin_listener(&self, addr: std::net::SocketAddr) {
+        self.inner.plugin_host.network.protect_listener(addr);
+    }
+
+    pub async fn protect_plugin_model_endpoint(&self, url: &url::Url) {
+        self.inner.plugin_host.network.protect_model(url).await;
+    }
+
     /// Refresh workspace plugin registrations before a host loads a branch.
     pub async fn refresh_workspace_plugins(&self, addr: &SessionAddr) -> Result<(), KernelError> {
         self.refresh_plugins(addr, &self.workspace(addr)?).await
@@ -610,6 +622,15 @@ impl SessionKernel {
             let hash = &preview.content_hash;
             let trusted = !needs_grant(preview) || host.trusted(&workspace, &id, hash)?;
             let published = registry.plugin_doc(&workspace, &id);
+            if !trusted || published.as_ref().is_some_and(|doc| doc.content_hash != *hash) {
+                if let Some(service) = registry.workspace_service(&workspace, &id) {
+                    service.stop().await;
+                }
+            } else if !disabled.contains(&id)
+                && let Some(service) = registry.workspace_service(&workspace, &id)
+            {
+                service.autostart(false);
+            }
             let _reload = if trusted
                 && !disabled.contains(&id)
                 && published
@@ -645,10 +666,23 @@ impl SessionKernel {
         workspace: &Path,
         manifest: &Manifest,
         has_surfaces: bool,
+        origin: Origin,
     ) -> (&'static str, Option<String>, Vec<Value>) {
         let mut permissions = Vec::new();
         let mut permission = |verb: &str, detail: String, risk: &str| {
             permissions.push(json!({"verb": verb, "detail": detail, "risk": risk}));
+        };
+        let network = manifest.capabilities.network.as_ref();
+        let network_summary = match network {
+            Some(spec) if spec.raw_sockets => "Network unrestricted.",
+            Some(_) => "Network only to the addresses above.",
+            None => "Network off.",
+        };
+        let run_detail = |entry: String| match manifest.capabilities.service {
+            Some(service) if !service.autostart => format!("{entry} in the background after its first use"),
+            Some(_) if origin == Origin::UserGlobal => format!("{entry} in the background while the harness is running"),
+            Some(_) => format!("{entry} in the background while this workspace is open"),
+            None => entry,
         };
         let (tier, summary) = match &manifest.runner {
             PluginRunner::Declarative if !manifest.cli_tools.is_empty() => (
@@ -657,16 +691,17 @@ impl SessionKernel {
             ),
             PluginRunner::Declarative => ("A", None),
             PluginRunner::JsWorker { entry } => {
-                permission("Runs", entry.clone(), "elevated");
+                permission("Runs", run_detail(entry.clone()), "elevated");
                 (
                     "B",
                     Some(crate::js_worker::sandbox_summary(
                         self.inner.plugin_host.timeout(),
+                        network_summary,
                     )),
                 )
             }
             PluginRunner::Command { argv } => {
-                permission("Runs", argv.join(" "), "high");
+                permission("Runs", run_detail(argv.join(" ")), "high");
                 let writes = !manifest.capabilities.tools.is_empty()
                     && self
                         .inner
@@ -680,18 +715,17 @@ impl SessionKernel {
                                 && (policy.workspace_root.is_some()
                                     || !policy.additional_writable_roots.is_empty())
                         });
-                let summary = if writes {
-                    "Runs inside the OS sandbox. Workspace write. Network off."
-                } else {
-                    "Runs inside the OS sandbox. Read only. Network off."
-                };
-                ("C1", Some(summary.to_owned()))
-            }
-            PluginRunner::ServiceRef { uses } => {
-                permission("Uses", uses.clone(), "plain");
-                ("C2", None)
+                let access = if writes { "Workspace write." } else { "Read only." };
+                ("C1", Some(format!("Runs inside the OS sandbox. {access} {network_summary}")))
             }
         };
+        if let Some(network) = network {
+            if network.raw_sockets {
+                permission("Connects to", "any address on the network and the internet".into(), "high");
+            } else {
+                permission("Connects to", network.endpoints.join(", "), "elevated");
+            }
+        }
         if has_surfaces {
             permission(
                 "Runs",
@@ -711,9 +745,15 @@ impl SessionKernel {
         for command in &manifest.capabilities.commands {
             permission("Adds", format!("/{command}"), "plain");
         }
-        if !matches!(manifest.runner, PluginRunner::Declarative) {
-            for tool in &manifest.capabilities.tools {
-                permission("Adds", tool.clone(), "plain");
+        for tool in &manifest.capabilities.tools {
+            if tool.class() == PluginToolClass::Actuate {
+                let mut detail = format!("devices with {}", tool.name());
+                if !tool.confirm_domains().is_empty() {
+                    detail.push_str(&format!(", asks every time for {}", tool.confirm_domains().join(", ")));
+                }
+                permission("Controls", detail, "high");
+            } else if !matches!(manifest.runner, PluginRunner::Declarative) {
+                permission("Adds", tool.name().to_owned(), "plain");
             }
         }
         for tool in &manifest.cli_tools {
@@ -729,6 +769,10 @@ impl SessionKernel {
         }
         if manifest.capabilities.state {
             permission("Stores", "branch and session state".to_owned(), "plain");
+        }
+        if let Some(records) = &manifest.capabilities.records {
+            permission("Records", format!("{} for {} days, up to {} MB",
+                records.streams.join(", "), records.retention_days, records.max_mb), "plain");
         }
         if !manifest.capabilities.tasks.is_empty() {
             permission("Uses", "the local image service".into(), "high");
@@ -750,7 +794,7 @@ impl SessionKernel {
         let id = &manifest.id;
         let workspace = self.workspace(addr)?;
         let (tier, summary, permissions) =
-            self.plugin_permissions(&workspace, manifest, preview.has_surfaces);
+            self.plugin_permissions(&workspace, manifest, preview.has_surfaces, Origin::Project);
         let mut previous_trust = None;
         if !trusted
             && let Some((hash, trusted_at)) =
@@ -764,7 +808,7 @@ impl SessionKernel {
                 .plugin_doc(&workspace, id)
                 .filter(|doc| doc.content_hash == hash)
                 .map(|doc| {
-                    self.plugin_permissions(&workspace, &doc.manifest, doc.has_surfaces)
+                    self.plugin_permissions(&workspace, &doc.manifest, doc.has_surfaces, Origin::Project)
                         .2
                 });
             let (adds, removes) =
@@ -944,6 +988,13 @@ impl SessionKernel {
             self.start_tool_retry(addr.clone(), retry);
         }
         if let Some(ack) = ack {
+            if !ack.duplicate && parsed == Some(HostAction::TogglePluginDisabled)
+                && input["disabled"] == true
+                && let (Ok(workspace), Some(id)) = (self.workspace(addr).and_then(|path| Ok(path.canonicalize()?)), input["plugin_id"].as_str())
+                && let Some(service) = self.inner.registry.workspace_service(&workspace, id)
+            {
+                service.stop().await;
+            }
             if parsed == Some(HostAction::TogglePluginDisabled)
                 && input["disabled"] == false
                 && let Err(err) = self.refresh_workspace_plugins(addr).await
@@ -1077,6 +1128,9 @@ impl SessionKernel {
             {
                 return Err(stale());
             }
+            if let Some(service) = registry.workspace_service(&workspace, id) {
+                service.stop().await;
+            }
             host.breaker_for(&workspace)?.reset(id, hash);
             self.refresh_workspace_plugins(addr).await?;
             let current = registry
@@ -1089,6 +1143,9 @@ impl SessionKernel {
                 .is_some_and(|source| source.hash == current.content_hash);
             if !source_matches {
                 return Err(stale());
+            }
+            if let Some(service) = registry.workspace_service(&workspace, id) {
+                service.autostart(true);
             }
             self.report_reload_success(addr, id, &current.content_hash)?;
             return Ok(Ack::default());
@@ -1183,7 +1240,7 @@ impl SessionKernel {
                 cancelled: cancelled.clone(),
             }
         } else {
-            ReloadAuthorization::Workspace
+            ReloadAuthorization::Reload
         };
         let result = tokio::select! {
             biased;
@@ -1312,6 +1369,63 @@ mod tests {
         ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
             Box::pin(std::future::pending())
         }
+    }
+
+    #[test]
+    fn permission_rows_describe_services_network_records_and_devices() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let kernel = SessionKernel::start(KernelConfig {
+            data_dir: data.path().into(),
+            model: Arc::new(IdleModel),
+            registry: Arc::new(Registry::new(Vec::new())),
+            streams: None,
+            log_poll: None,
+        }).unwrap();
+        let endpoints: Vec<_> = (1..=32).map(|port| format!("sensor.local:{port}")).collect();
+        let source = format!(r#"
+id = "example.devices"
+version = "1"
+entry = "service.js"
+[service]
+autostart = true
+[capabilities.network]
+endpoints = {endpoints:?}
+[capabilities.records]
+streams = ["power", "voltage"]
+retention_days = 14
+max_mb = 32
+[[capabilities.tools]]
+name = "device_set"
+class = "actuate"
+confirm_domains = ["lock", "alarm"]
+[[capabilities.tools]]
+name = "light_set"
+class = "actuate"
+"#);
+        let manifest = Manifest::parse(&source).unwrap();
+        let (_, summary, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, false, Origin::Project);
+        assert_eq!(permissions, vec![
+            json!({"verb":"Runs","detail":"service.js in the background while this workspace is open","risk":"elevated"}),
+            json!({"verb":"Connects to","detail":endpoints.join(", "),"risk":"elevated"}),
+            json!({"verb":"Controls","detail":"devices with device_set, asks every time for lock, alarm","risk":"high"}),
+            json!({"verb":"Controls","detail":"devices with light_set","risk":"high"}),
+            json!({"verb":"Records","detail":"power, voltage for 14 days, up to 32 MB","risk":"plain"}),
+        ]);
+        assert_eq!(summary.as_deref(), Some("Runs in a JS worker inside the OS sandbox. Read only. Network only to the addresses above. 64 MiB memory, 1 MiB stack, 2 s per call."));
+        assert_eq!(capability_labels(&manifest), ["tools", "services", "network", "records"]);
+        let (_, _, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, true, Origin::UserGlobal);
+        assert_eq!(permissions[0]["detail"], "service.js in the background while the harness is running");
+        assert_eq!(permissions[2], json!({"verb":"Runs","detail":"scripts in an isolated browser frame","risk":"elevated"}));
+
+        let native = source.replace("entry = \"service.js\"", "run = [\"./bridge\", \"serve\"]")
+            .replace("autostart = true", "autostart = false")
+            .replace(&format!("endpoints = {endpoints:?}"), "raw_sockets = true");
+        let manifest = Manifest::parse(&native).unwrap();
+        let (_, summary, permissions) = kernel.plugin_permissions(workspace.path(), &manifest, false, Origin::Project);
+        assert_eq!(permissions[0], json!({"verb":"Runs","detail":"./bridge serve in the background after its first use","risk":"high"}));
+        assert_eq!(permissions[1], json!({"verb":"Connects to","detail":"any address on the network and the internet","risk":"high"}));
+        assert_eq!(summary.as_deref(), Some("Runs inside the OS sandbox. Read only. Network unrestricted."));
     }
 
     #[tokio::test]

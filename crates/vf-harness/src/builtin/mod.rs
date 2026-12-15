@@ -10,6 +10,7 @@ pub(crate) mod memory;
 pub(crate) mod plan_tools;
 pub mod llm;
 pub mod mcp;
+pub mod net_broker;
 pub mod rules_skills;
 mod search;
 pub(crate) mod session;

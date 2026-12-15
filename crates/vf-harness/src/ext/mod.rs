@@ -9,7 +9,6 @@ pub mod hooks;
 pub mod loop_driver;
 pub mod manifest;
 pub mod reload;
-#[cfg_attr(not(test), expect(dead_code, reason = "The harness does not expose the service peer to clients"))]
 pub mod services;
 pub mod state;
 pub mod trust;
@@ -771,7 +770,11 @@ impl Registry {
         }
         let mut plugins = global.plugins.clone();
         if let Some(layers) = plugins.get_mut(workspace) {
-            layers.remove(plugin_id);
+            if let Some(plugin) = layers.remove(plugin_id)
+                && let Some(service) = &plugin.service
+            {
+                service.retire();
+            }
         }
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         *global = Arc::new(Layer {

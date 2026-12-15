@@ -2140,7 +2140,10 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -2281,6 +2284,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror",
 ]
@@ -2422,8 +2427,10 @@ version = "0.0.55"
 dependencies = [
  "assetpack-core",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "getrandom 0.4.3",
+ "ipnet",
  "libc",
  "llm_adapter",
  "memory-indexer",
@@ -2431,16 +2438,21 @@ dependencies = [
  "reqwest",
  "rquickjs",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "toml",
+ "url",
  "uuid",
  "vf-harness-proto",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use rquickjs::context::intrinsic::{
 };
 use rquickjs::function::{Func, Rest, This};
 use rquickjs::{
-    Array, Coerced, Context, Ctx, Error, Function, Object, Runtime, Value as JsValue, qjs,
+    Array, Coerced, Context, Ctx, Error, Function, Object, Persistent, Runtime, Value as JsValue, qjs,
 };
 use serde_json::Value;
 use vf_harness_proto::ext::{RpcError, RpcId, RpcRequest, RpcResponse};
@@ -38,9 +38,9 @@ pub(crate) fn host_rpc_timeout(inner: Duration) -> Duration {
     inner + (inner / 2).max(Duration::from_millis(1000))
 }
 
-pub(crate) fn sandbox_summary(timeout: Duration) -> String {
+pub(crate) fn sandbox_summary(timeout: Duration, network: &str) -> String {
     format!(
-        "Runs in a JS worker inside the OS sandbox. Read only. Network off. {} MiB memory, {} MiB stack, {} s per call.",
+        "Runs in a JS worker inside the OS sandbox. Read only. {network} {} MiB memory, {} MiB stack, {} s per call.",
         JS_MEMORY_LIMIT_BYTES / (1024 * 1024),
         JS_STACK_LIMIT_BYTES / (1024 * 1024),
         timeout.as_secs_f64(),
@@ -67,6 +67,7 @@ pub fn run(
         Ok(bytes)
     });
     let mut frame = Vec::new();
+    let mut service = None;
     loop {
         frame.clear();
         if (&mut reader)
@@ -78,6 +79,18 @@ pub fn run(
         }
         let oversized = frame.len() > MAX_FRAME;
         let logs = Rc::new(RefCell::new(Vec::new()));
+        if !oversized && frame.ends_with(b"\n") {
+            let request = serde_json::from_slice::<Value>(&frame).ok();
+            if service.is_none() && request.as_ref().is_some_and(|value| value["method"] == "service.init") {
+                let source = source.as_ref().map_err(|err| io::Error::other(err.to_string()))?;
+                service = Some(ServiceVm::new(source, timeout, max_interrupt_polls).map_err(io::Error::other)?);
+            }
+            if let Some(service) = &service {
+                let request = request.ok_or_else(|| io::Error::other("invalid service frame"))?;
+                service.frame(request, &mut writer, &mut stderr, timeout, max_interrupt_polls)?;
+                continue;
+            }
+        }
         let response = if oversized {
             error(None, -32600, "JavaScript request exceeds its frame limit")
         } else if !frame.ends_with(b"\n") {
@@ -213,36 +226,9 @@ fn execute(
     max_interrupt_polls: u64,
     logs: &Rc<RefCell<Vec<u8>>>,
 ) -> Result<Value, String> {
-    let deadline = Instant::now() + timeout;
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let runtime = Runtime::new().map_err(|err| err.to_string())?;
-    runtime.set_memory_limit(JS_MEMORY_LIMIT_BYTES);
-    runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES);
-    // QuickJS calls the handler at its own VM polling interval. Stop on either a deterministic
-    // poll budget or the wall-clock deadline (for slow native RegExp or JSON work).
-    let handler_interrupted = interrupted.clone();
-    let polls = AtomicU64::new(0);
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        let count = polls.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let hit = count >= max_interrupt_polls || Instant::now() >= deadline;
-        if hit {
-            handler_interrupted.store(true, Ordering::Relaxed);
-        }
-        hit
-    })));
-    let context = Context::custom::<(
-        Date,
-        RegExpCompiler,
-        RegExp,
-        Json,
-        MapSet,
-        TypedArrays,
-        Promise,
-    )>(&runtime)
-    .map_err(|err| err.to_string())?;
-    // QuickJS requires its parser even for host compilation. This context only compiles.
-    let compiler =
-        Context::custom::<(Eval, RegExpCompiler)>(&runtime).map_err(|err| err.to_string())?;
+    let (runtime, context) = vm()?;
+    let (deadline, interrupted) = interrupt(&runtime, timeout, max_interrupt_polls);
+    let compiler = Context::custom::<(Eval, RegExpCompiler)>(&runtime).map_err(|err| err.to_string())?;
     let result = context.with(|ctx| {
         install_globals(&ctx, logs).map_err(|err| js_error(&ctx, err, deadline, &interrupted))?;
         let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline, &interrupted)?
@@ -262,6 +248,94 @@ fn execute(
         return Err("JavaScript response exceeds its frame limit".into());
     }
     serde_json::from_str(&json).map_err(|err| err.to_string())
+}
+
+fn vm() -> Result<(Runtime, Context), String> {
+    let runtime = Runtime::new().map_err(|err| err.to_string())?;
+    runtime.set_memory_limit(JS_MEMORY_LIMIT_BYTES);
+    runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES);
+    let context = Context::custom::<(
+        Date, RegExpCompiler, RegExp, Json, MapSet, TypedArrays, Promise,
+    )>(&runtime).map_err(|err| err.to_string())?;
+    Ok((runtime, context))
+}
+
+fn interrupt(runtime: &Runtime, timeout: Duration, max_interrupt_polls: u64) -> (Instant, Arc<AtomicBool>) {
+    let deadline = Instant::now() + timeout;
+    let interrupted = Arc::new(AtomicBool::new(false));
+    // QuickJS calls the handler at its own VM polling interval. Stop on either a deterministic
+    // poll budget or the wall-clock deadline (for slow native RegExp or JSON work).
+    let handler_interrupted = interrupted.clone();
+    let polls = AtomicU64::new(0);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let count = polls.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let hit = count >= max_interrupt_polls || Instant::now() >= deadline;
+        if hit {
+            handler_interrupted.store(true, Ordering::Relaxed);
+        }
+        hit
+    })));
+    (deadline, interrupted)
+}
+
+struct ServiceVm {
+    handler: Persistent<Function<'static>>,
+    context: Context,
+    runtime: Runtime,
+    output: Rc<RefCell<String>>,
+    logs: Rc<RefCell<Vec<u8>>>,
+}
+
+impl ServiceVm {
+    fn new(source: &[u8], timeout: Duration, polls: u64) -> Result<Self, String> {
+        let (runtime, context) = vm()?;
+        let (deadline, interrupted) = interrupt(&runtime, timeout, polls);
+        let compiler = Context::custom::<(Eval, RegExpCompiler)>(&runtime).map_err(|err| err.to_string())?;
+        let output = Rc::new(RefCell::new(String::new()));
+        let logs = Rc::new(RefCell::new(Vec::new()));
+        let handler = context.with(|ctx| {
+            let convert = |err| js_error(&ctx, err, deadline, &interrupted);
+            install_globals(&ctx, &logs).map_err(convert)?;
+            let host = Object::new(ctx.clone()).map_err(convert)?;
+            let out = output.clone();
+            host.set("send", Func::from(move |frame: String| {
+                let mut out = out.borrow_mut();
+                if out.len() + frame.len() + 1 > MAX_FRAME || frame.contains('\n') {
+                    return Err(Error::new_from_js("service output", "bounded JSON line"));
+                }
+                out.push_str(&frame);
+                out.push('\n');
+                Ok(())
+            })).map_err(convert)?;
+            ctx.globals().set("host", host).map_err(convert)?;
+            let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline, &interrupted)?
+                .into_object().ok_or("cannot initialize the service module")?;
+            run_script(&compiler, &ctx, source, deadline, &interrupted)?;
+            let exports: Object = module.get("exports").map_err(convert)?;
+            let handler: Function = exports.get("service").map_err(convert)?;
+            Ok::<_, String>(Persistent::save(&ctx, handler))
+        })?;
+        Ok(Self { handler, context, runtime, output, logs })
+    }
+
+    fn frame(
+        &self, input: Value, output: &mut impl Write, stderr: &mut impl Write, timeout: Duration, polls: u64,
+    ) -> io::Result<()> {
+        let (deadline, interrupted) = interrupt(&self.runtime, timeout, polls);
+        let result = self.context.with(|ctx| {
+            let call = || {
+                let handler = self.handler.clone().restore(&ctx)?;
+                handler.call::<_, ()>((ctx.json_parse(input.to_string())?,))
+            };
+            call().map_err(|err| js_error(&ctx, err, deadline, &interrupted))
+        });
+        let frames = self.output.take();
+        let logs = self.logs.take();
+        let _ = stderr.write_all(&logs);
+        result.map_err(io::Error::other)?;
+        output.write_all(frames.as_bytes())?;
+        output.flush()
+    }
 }
 
 fn install_globals(ctx: &Ctx<'_>, logs: &Rc<RefCell<Vec<u8>>>) -> rquickjs::Result<()> {

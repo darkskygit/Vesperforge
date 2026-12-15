@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Child;
 use uuid::Uuid;
 use vf_harness_proto::ext::{
     PluginCapabilities, PluginRunner, RpcId, RpcRequest, RpcResponse, SandboxMode,
@@ -24,6 +25,13 @@ use vf_harness_proto::tree::ExecClass;
 #[cfg(unix)]
 use crate::builtin::tools::signal_process_group;
 use crate::builtin::tools::{PROCESS_GROUP_GRACE, kill_process_group, terminate_process_group};
+#[cfg(unix)]
+pub(crate) use crate::builtin::tools::wait_for_group_leader as wait_for_service_exit;
+
+#[cfg(not(unix))]
+pub(crate) async fn wait_for_service_exit(_pgid: u32) -> io::Result<()> {
+    std::future::pending().await
+}
 use crate::sandbox::{
     PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend, SandboxKind, SandboxPolicy, prepare_command,
 };
@@ -119,12 +127,13 @@ pub(crate) fn process_tool_policy(
             .into_string()
             .map_err(|_| io::Error::other("sandbox workspace path must be UTF-8"))
     };
-    let ceiling = match (&manifest.runner, manifest.capabilities.sandbox) {
+    let mut ceiling = match (&manifest.runner, manifest.capabilities.sandbox) {
         (PluginRunner::Command { .. }, Some(SandboxMode::WorkspaceWrite)) => {
             SandboxPolicy::workspace_write(absolute_path(workspace)?)
         }
         _ => SandboxPolicy::read_only(),
     };
+    ceiling.allow_network = manifest.capabilities.network.as_ref().is_some_and(|net| net.raw_sockets);
     let mut core_policy = core_policy.clone();
     if core_policy.mode == SandboxMode::WorkspaceWrite
         && let Some(root) = &core_policy.workspace_root
@@ -310,24 +319,14 @@ impl Process {
         outcome.map(|_| ()).map_err(|err| err.to_string())
     }
 
-    async fn rpc(
-        &self,
-        method: &str,
-        params: Value,
-        policy: &SandboxPolicy,
-    ) -> Result<Value, RpcFailure> {
-        // Re-read workspace content before each spawn. Execute the already pinned copy so a
-        // concurrent rename of the workspace entry cannot change the loaded executable.
+    pub(crate) fn gate(&self) -> &super::reload::PluginGate {
+        &self.gate
+    }
+
+    pub(crate) async fn spawn(&self, one_shot: Option<&SandboxPolicy>) -> Result<Child, RpcFailure> {
         self.gate.check_source()?;
-        let id = RpcId::Num(1.into());
-        let mut request = serde_json::to_vec(&RpcRequest::new(id.clone(), method, params))
-            .map_err(|err| err.to_string())?;
-        if request.len() >= MAX_FRAME {
-            return Err(RpcFailure::Unavailable(
-                "plugin request exceeds its frame limit".into(),
-            ));
-        }
-        request.push(b'\n');
+        let policy = one_shot.unwrap_or(&self.policy);
+        let stderr = if one_shot.is_some() { Stdio::null() } else { Stdio::piped() };
         let kind = self.backend.kind();
         if kind == SandboxKind::Unavailable {
             return Err(RpcFailure::Unavailable(
@@ -351,7 +350,7 @@ impl Process {
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         if let Some(root) = policy.workspace_root.as_deref()
             && policy.mode == SandboxMode::WorkspaceWrite
             && !kind.is_provider()
@@ -359,13 +358,32 @@ impl Process {
             command.env("TMPDIR", root);
         }
         let processes = &self.gate.processes;
-        let tracked = processes.track()?;
-        let child = tokio::select! {
+        tokio::select! {
             biased;
-            _ = processes.closed.cancelled() => return Err(RpcFailure::Inactive),
-            child = self.gate.spawn(&mut command, kind) => child?,
-        };
-        drop(command);
+            _ = processes.closed.cancelled() => Err(RpcFailure::Inactive),
+            child = self.gate.spawn(&mut command, kind) => child.map_err(Into::into),
+        }
+    }
+
+    async fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        policy: &SandboxPolicy,
+    ) -> Result<Value, RpcFailure> {
+        let id = RpcId::Num(1.into());
+        let mut request = serde_json::to_vec(&RpcRequest::new(id.clone(), method, params))
+            .map_err(|err| err.to_string())?;
+        if request.len() >= MAX_FRAME {
+            return Err(RpcFailure::Unavailable(
+                "plugin request exceeds its frame limit".into(),
+            ));
+        }
+        request.push(b'\n');
+        let kind = self.backend.kind();
+        let processes = &self.gate.processes;
+        let tracked = processes.track()?;
+        let child = self.spawn(Some(policy)).await?;
         let mut group = ProcessGroup::new(child);
         group.tracked = Some(tracked);
         let child = group.child();
@@ -841,7 +859,7 @@ impl Drop for Escalate {
 
 #[derive(Default)]
 pub(crate) struct ProcessScope {
-    closed: tokio_util::sync::CancellationToken,
+    pub(crate) closed: tokio_util::sync::CancellationToken,
     tasks: tokio_util::task::TaskTracker,
 }
 
@@ -879,6 +897,15 @@ impl ProcessGroup {
 
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    pub(crate) async fn reap_service(mut self) -> io::Result<ExitStatus> {
+        if let Some(pgid) = self.child().id() {
+            kill_process_group(pgid);
+        }
+        let status = self.child().wait().await?;
+        self.disarm();
+        Ok(status)
     }
 
     pub(crate) async fn stop(mut self) -> io::Result<()> {

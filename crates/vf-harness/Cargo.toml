@@ -14,8 +14,10 @@ embed-web = []
 vf-harness-proto = { path = "../vf-harness-proto" }
 assetpack = { package = "assetpack-core", git = "https://github.com/darkskygit/assetpack.git", branch = "master", default-features = false, features = ["rusqlite-store"] }
 axum = "0.8"
-futures-util = "0.3"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
+ipnet = "2"
 libc = "0.2"
 llm_adapter = { git = "https://github.com/darkskygit/llm_adapter.git", branch = "vf-harness", default-features = false }
 memory-indexer = { git = "https://github.com/darkskygit/memory-indexer.git", branch = "perf/batch-highlighter" }
@@ -23,13 +25,18 @@ regex = "1.13.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rquickjs = { version = "0.15.0", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
+url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }

@@ -354,7 +354,7 @@ struct Finished {
 }
 
 #[cfg(unix)]
-async fn wait_for_group_leader(pgid: u32) -> std::io::Result<()> {
+pub(crate) async fn wait_for_group_leader(pgid: u32) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
         loop {

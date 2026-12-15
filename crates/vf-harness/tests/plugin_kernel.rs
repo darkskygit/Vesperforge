@@ -126,7 +126,7 @@ fn static_diagnostics_identify_the_exact_declaration() {
         (DECLARATIVE.replace("slots = [\"sidebar.right\"]", ""), "/view/0/spec/slot"),
         (
             "id = \"sample\"\nversion = \"1\"\nuses = \"metrics\"".to_owned(),
-            "/capabilities/uses_services",
+            "/uses",
         ),
         (
             DECLARATIVE.replace("when = \"true\"", "when = \"(\""),

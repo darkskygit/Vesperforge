@@ -1,292 +1,668 @@
-//! User-installed, read-only data services. Each lease owns a separate stdio peer.
+//! Maintain one supervised stdio peer for each approved service.
 
-use std::io;
+use std::collections::{HashMap, VecDeque};
+use std::{fmt, io};
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Deserialize;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::time::{Instant, timeout_at};
-use vf_harness_proto::ext::{PluginRunner, RpcId, RpcRequest};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+use vf_harness_proto::ext::{NetworkSpec, PluginCapabilities, PluginToolClass, RpcError, RpcId, RpcRequest, RpcResponse, ServiceSpec};
+use vf_harness_proto::jobs::BackendTaskSpec;
 
-use super::RegistrySnapshot;
-use super::manifest::{Diagnostic, Manifest};
-use super::proc::{MAX_FRAME, ProcessGroup, StagedEntry};
-use super::reload::{PluginGate, PublishedPlugin};
-use super::trust::TrustStore;
-use crate::sandbox::{
-    PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend, SandboxPolicy, prepare_command,
-};
+use super::proc::{MAX_FRAME, Process, ProcessGroup};
+use super::{BoxFuture, Tool, ToolCtx, ToolExtras, ToolOutput, ToolSpec, state::StatePatch};
 
-#[derive(Deserialize)]
+const RETRY: [u64; 5] = [1, 2, 5, 15, 60];
+const WINDOW: Duration = Duration::from_secs(60);
+const PROBE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Installation {
-    sha256: String,
-    grant: Vec<Grant>,
+pub struct NetHttpRequest {
+    pub url: String,
+    pub method: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body_base64: String,
+    #[serde(default)]
+    pub response_to_blob: bool,
 }
 
-#[derive(Deserialize)]
+pub struct NetHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, NetError>> + Send>>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
-    workspace: PathBuf,
-    plugin_id: String,
-    content_hash: String,
+pub struct WsOpenRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum WsFrame {
+    Text { text: String },
+    Binary { binary_base64: String },
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NetError {
+    #[error("network_endpoint_denied")]
+    EndpointDenied,
+    #[error("dns_rebinding_blocked")]
+    DnsRebindingBlocked,
+    #[error("host_endpoint_protected")]
+    HostEndpointProtected,
+    #[error("network_concurrency_limit")]
+    Busy,
+    #[error("network_size_limit")]
+    SizeLimit,
+    #[error("{0}")]
+    Transport(String),
+}
+
+impl NetError {
+    pub(crate) fn transport(error: impl fmt::Display) -> Self {
+        Self::Transport(error.to_string())
+    }
+}
+
+pub trait NetworkConnector: Send + Sync {
+    fn session(&self, spec: &NetworkSpec, events: mpsc::Sender<RpcRequest>) -> Box<dyn NetworkSession>;
+}
+
+pub trait NetworkSession: Send + Sync {
+    fn http(&self, request: NetHttpRequest) -> BoxFuture<'_, Result<NetHttpResponse, NetError>>;
+    fn ws_open(&self, request: WsOpenRequest) -> BoxFuture<'_, Result<String, NetError>>;
+    fn ws_send(&self, id: &str, frame: WsFrame) -> Result<(), NetError>;
+    fn ws_close(&self, id: &str) -> Result<(), NetError>;
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+pub struct ServiceKey {
+    pub scope_root: Option<PathBuf>,
+    pub plugin_id: String,
+    pub content_hash: String,
+}
+
+pub trait ServiceHostCallbacks: Send + Sync {
+    fn call<'a>(&'a self, key: &'a ServiceKey, method: &'a str, params: Value) -> BoxFuture<'a, Result<Value, RpcError>>;
+
+    fn http_blob<'a>(&'a self, _key: &'a ServiceKey, _response: NetHttpResponse) -> BoxFuture<'a, Result<Value, RpcError>> {
+        Box::pin(async { Err(rpc_error(-32601, "service blob storage is unavailable")) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Caller {
+    Agent,
+    Ui,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceHealth {
+    Starting,
+    Running { pgid: u32 },
+    Backoff { until: Instant, reason: ServiceExitReason, stderr: String },
+    Quarantined { crash_count: usize, reason: ServiceExitReason, stderr: String },
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceExitReason {
+    Exited { code: i32 },
+    Signaled { signal: i32 },
+    HandshakeFailed,
+    HealthCheckTimeout,
+}
+
+impl From<ExitStatus> for ServiceExitReason {
+    fn from(status: ExitStatus) -> Self {
+        #[cfg(unix)]
+        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+            return Self::Signaled { signal };
+        }
+        Self::Exited { code: status.code().unwrap_or(1) }
+    }
+}
+
+pub struct ServiceSupervisor {
+    network: Arc<dyn NetworkConnector>,
+    callbacks: Option<Arc<dyn ServiceHostCallbacks>>,
+    closed: CancellationToken,
+}
+
+impl ServiceSupervisor {
+    pub fn new(network: Arc<dyn NetworkConnector>, callbacks: Option<Arc<dyn ServiceHostCallbacks>>) -> Self {
+        Self { network, callbacks, closed: CancellationToken::new() }
+    }
+
+    pub(crate) fn empty(&self) -> Self {
+        Self::new(self.network.clone(), self.callbacks.clone())
+    }
+
+    pub(crate) fn service(&self, process: Arc<Process>, capabilities: PluginCapabilities) -> Arc<Service> {
+        let gate = process.gate();
+        Arc::new(Service {
+            key: ServiceKey {
+                scope_root: Some(gate.workspace.clone()),
+                plugin_id: gate.plugin_id.clone(),
+                content_hash: gate.hash.clone(),
+            },
+            spec: capabilities.service.expect("service declaration"),
+            process,
+            capabilities,
+            network: self.network.clone(),
+            callbacks: self.callbacks.clone(),
+            current: Mutex::default(),
+            health: watch::channel(ServiceHealth::Stopped).0,
+            activated: CancellationToken::new(),
+            retired: self.closed.child_token(),
+        })
+    }
+}
+
+impl Drop for ServiceSupervisor {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
 }
 
 pub(crate) struct Service {
-    name: String,
-    trust: Arc<TrustStore>,
-    policy: SandboxPolicy,
-    timeout: Duration,
-    backend: Arc<dyn SandboxBackend>,
-    digest: [u8; 32],
-    staged: StagedEntry,
+    key: ServiceKey,
+    spec: ServiceSpec,
+    process: Arc<Process>,
+    capabilities: PluginCapabilities,
+    network: Arc<dyn NetworkConnector>,
+    callbacks: Option<Arc<dyn ServiceHostCallbacks>>,
+    current: Mutex<Option<Active>>,
+    pub(crate) health: watch::Sender<ServiceHealth>,
+    activated: CancellationToken,
+    retired: CancellationToken,
+}
+
+#[derive(Clone)]
+struct Active {
+    stop: CancellationToken,
+    ready: watch::Receiver<Option<Arc<Peer>>>,
 }
 
 impl Service {
-    pub(crate) fn resolve(
-        manifest: &Manifest,
-        trust: &Arc<TrustStore>,
-        policy: &SandboxPolicy,
-        timeout: Duration,
-        backend: Arc<dyn SandboxBackend>,
-        gate: &PluginGate,
-    ) -> Result<Option<Self>, Diagnostic> {
-        let PluginRunner::ServiceRef { uses } = &manifest.runner else {
-            return Ok(None);
+    pub(crate) fn publish(self: Arc<Self>, previous: Option<Arc<Self>>, eager: bool) {
+        let Ok(tracked) = self.process.gate().processes.track() else { return };
+        tokio::spawn(async move {
+            let _tracked = tracked;
+            if let Some(previous) = previous {
+                previous.retire();
+                previous.activated.cancelled().await;
+                previous.stop().await;
+            }
+            self.activated.cancel();
+            self.autostart(eager);
+        });
+    }
+
+    fn start(self: &Arc<Self>) -> Result<watch::Receiver<Option<Arc<Peer>>>, String> {
+        let mut current = self.current.lock().unwrap();
+        if self.retired.is_cancelled() || !self.activated.is_cancelled() {
+            return Err("service registration is inactive".into());
+        }
+        self.process.gate().check_enabled().map_err(|err| err.to_string())?;
+        if let Some(active) = current.as_ref().filter(|active| active.ready.has_changed().is_ok()) {
+            return Ok(active.ready.clone());
+        }
+        let scope = self.process.gate().processes.clone();
+        let tracked = scope.track().map_err(|err| err.to_string())?;
+        let (ready, receiver) = watch::channel(None);
+        let active = Active { stop: self.retired.child_token(), ready: receiver };
+        *current = Some(active.clone());
+        let service = self.clone();
+        let stop = active.stop.clone();
+        tokio::spawn(async move {
+            let _tracked = tracked;
+            service.supervise(&scope.closed, &stop, ready).await;
+        });
+        Ok(active.ready)
+    }
+
+    pub(crate) fn autostart(self: &Arc<Self>, eager: bool) {
+        if eager || self.spec.autostart {
+            let _ = self.start();
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.cancel();
+    }
+
+    pub(crate) async fn stop(&self) {
+        let active = self.current.lock().unwrap().clone();
+        if let Some(mut active) = active {
+            active.stop.cancel();
+            while active.ready.changed().await.is_ok() {}
+        }
+    }
+
+    async fn supervise(
+        &self, closed: &CancellationToken, stop: &CancellationToken, ready: watch::Sender<Option<Arc<Peer>>>,
+    ) {
+        let mut crashes = VecDeque::new();
+        let mut retry = 0;
+        loop {
+            self.health.send_replace(ServiceHealth::Starting);
+            let mut reset = false;
+            let result = self.run(closed, stop, &ready, &mut reset).await;
+            ready.send_replace(None);
+            if closed.is_cancelled() || stop.is_cancelled()
+                || self.process.gate().check_source().is_err()
+            {
+                break;
+            }
+            if reset {
+                crashes.clear();
+                retry = 0;
+            }
+            let now = Instant::now();
+            let Err((reason, stderr)) = result else { break };
+            crashes.retain(|time| now.duration_since(*time) < WINDOW);
+            crashes.push_back(now);
+            if crashes.len() == 5 {
+                self.process.gate().quarantine();
+                self.health.send_replace(ServiceHealth::Quarantined { crash_count: 5, reason, stderr });
+                return;
+            }
+            let until = now + Duration::from_secs(RETRY[retry]);
+            retry = (retry + 1).min(RETRY.len() - 1);
+            self.health.send_replace(ServiceHealth::Backoff { until, reason, stderr });
+            tokio::select! {
+                _ = closed.cancelled() => break,
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep_until(until) => {}
+            }
+        }
+        self.health.send_replace(ServiceHealth::Stopped);
+    }
+
+    async fn run(
+        &self, closed: &CancellationToken, stop: &CancellationToken,
+        ready: &watch::Sender<Option<Arc<Peer>>>, reset: &mut bool,
+    ) -> Result<(), (ServiceExitReason, String)> {
+        let handshake_failure = || (ServiceExitReason::HandshakeFailed, String::new());
+        let child = tokio::select! {
+            biased;
+            _ = closed.cancelled() => return Ok(()),
+            _ = stop.cancelled() => return Ok(()),
+            result = self.process.spawn(None) => result.map_err(|_| handshake_failure())?,
         };
-        let (digest, _, bytes) = installed(trust, uses, gate).map_err(|_| {
-            Diagnostic::new(
-                "/capabilities/uses_services",
-                "service installation or grant is missing or invalid",
-            )
-        })?;
-        let mut ceiling = SandboxPolicy::read_only();
-        for path in [
-            trust
-                .service_root()
-                .map_err(|err| Diagnostic::new("", err))?,
-            &gate.workspace,
-        ] {
-            let path = path
-                .to_str()
-                .ok_or_else(|| Diagnostic::new("", "service paths must be UTF-8"))?;
-            ceiling.denied_read_paths.push(path.to_owned());
+        let mut group = ProcessGroup::new(child);
+        let child = group.child();
+        let pgid = child.id().filter(|id| *id > 1).ok_or_else(handshake_failure)?;
+        let mut stdin = child.stdin.take().ok_or_else(handshake_failure)?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(handshake_failure)?);
+        let mut stderr = child.stderr.take().ok_or_else(handshake_failure)?;
+        let (writer, mut writes) = mpsc::channel(32);
+        let (events, mut notifications) = mpsc::channel(32);
+        let peer = Arc::new(Peer { writer, next: AtomicU64::new(1), pending: Mutex::default() });
+        let network = self.capabilities.network.as_ref().map(|spec| self.network.session(spec, events));
+        let mut tail: VecDeque<u8> = VecDeque::new();
+        let mut exit = std::pin::pin!(super::proc::wait_for_service_exit(pgid));
+        let result = {
+            let drain = async {
+                drain_tail(&mut stderr, &mut tail).await;
+                std::future::pending::<()>().await;
+            };
+            let reader = self.read(&mut stdout, &peer, network.as_deref());
+            let writer = async {
+                loop {
+                    let bytes = tokio::select! {
+                        Some(bytes) = writes.recv() => bytes,
+                        Some(event) = notifications.recv() => match frame(&event) {
+                            Ok(bytes) => bytes,
+                            Err(_) => continue,
+                        },
+                        else => return Ok::<_, io::Error>(()),
+                    };
+                    stdin.write_all(&bytes).await?;
+                }
+            };
+            let ticks = async {
+                timeout(PROBE, peer.request("service.init", json!({
+                    "plugin_id": self.key.plugin_id,
+                    "workspace_root": self.key.scope_root,
+                    "capabilities": self.capabilities
+                }))).await.ok().and_then(Result::ok).ok_or(Some(ServiceExitReason::HandshakeFailed))?;
+                ready.send_replace(Some(peer.clone()));
+                self.health.send_replace(ServiceHealth::Running { pgid });
+                let started = Instant::now();
+                let interval = Duration::from_millis(self.spec.health_interval_ms);
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if self.process.gate().check_source().is_err() {
+                        return Ok(());
+                    }
+                    let reply = timeout(PROBE, peer.request("service.ping", json!({}))).await
+                        .map_err(|_| Some(ServiceExitReason::HealthCheckTimeout))?.map_err(|_| None)?;
+                    if reply["ok"] != true {
+                        return Err(None);
+                    }
+                    *reset |= started.elapsed() >= WINDOW;
+                }
+            };
+            let revoke = async {
+                let mut changed = self.process.gate().revoked();
+                while changed.changed().await.is_ok() {
+                    if !self.process.gate().active() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = drain => unreachable!(),
+                _ = closed.cancelled() => Ok(()),
+                _ = stop.cancelled() => Ok(()),
+                _ = revoke => Ok(()),
+                _ = &mut exit => Err(None),
+                _ = reader => Err(None),
+                _ = writer => Err(None),
+                result = ticks => result,
+            }
+        };
+        ready.send_replace(None);
+        drop(network);
+        let Err(reason) = result else {
+            let limit = if closed.is_cancelled() { 500 } else { self.spec.graceful_stop_ms.min(3000) };
+            let request = frame(&RpcRequest::new(RpcId::Num(0.into()), "service.shutdown", json!({})))
+                .map_err(|_| handshake_failure())?;
+            let shutdown = async {
+                stdin.write_all(&request).await?;
+                drop(stdin);
+                exit.await
+            };
+            let drain = async {
+                tokio::join!(
+                    async { let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await; },
+                    drain_tail(&mut stderr, &mut tail),
+                );
+                std::future::pending::<()>().await;
+            };
+            let graceful = timeout(Duration::from_millis(limit), async {
+                tokio::select! {
+                    result = shutdown => result,
+                    _ = drain => unreachable!(),
+                }
+            }).await.is_ok_and(|result| result.is_ok());
+            if graceful {
+                let _ = group.reap_service().await;
+            } else {
+                let _ = group.stop().await;
+            }
+            return Ok(());
+        };
+        let status = group.reap_service().await.ok();
+        let _ = timeout(crate::builtin::tools::PROCESS_GROUP_GRACE, drain_tail(&mut stderr, &mut tail)).await;
+        let reason = reason.or_else(|| status.map(ServiceExitReason::from)).unwrap_or(ServiceExitReason::HandshakeFailed);
+        Err((reason, String::from_utf8_lossy(tail.make_contiguous()).trim().to_owned()))
+    }
+
+    async fn read(
+        &self, stdout: &mut BufReader<tokio::process::ChildStdout>, peer: &Peer, network: Option<&dyn NetworkSession>,
+    ) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        let mut calls = futures_util::stream::FuturesUnordered::new();
+        loop {
+            let mut bounded = (&mut *stdout).take((MAX_FRAME + 1 - bytes.len()) as u64);
+            tokio::select! {
+                Some(result) = calls.next(), if !calls.is_empty() => {
+                    let reply: RpcResponse = result;
+                    peer.reply(reply).await?;
+                    continue;
+                }
+                result = bounded.read_until(b'\n', &mut bytes) => {
+                    result.map_err(|error| error.to_string())?;
+                }
+            }
+            if bytes.is_empty() {
+                // The process can close stdout before its actual exit status is available.
+                return std::future::pending().await;
+            }
+            if bytes.len() > MAX_FRAME || !bytes.ends_with(b"\n") {
+                return Err("service frame exceeds its limit or is incomplete".into());
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            bytes.clear();
+            if value["jsonrpc"] != "2.0" {
+                return Err("service frame has an invalid JSON RPC version".into());
+            }
+            if value.get("method").is_some() {
+                let request: RpcRequest = serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if calls.len() < 16 {
+                    calls.push(async move {
+                        let reply = self.callback(network, &request.method, request.params).await;
+                        match reply {
+                            Ok(value) => RpcResponse::ok(request.id, value),
+                            Err(error) => RpcResponse::err(request.id, error),
+                        }
+                    });
+                } else if request.id.is_some() {
+                    peer.reply(RpcResponse::err(request.id, rpc_error(-32000, "service callback limit"))).await?;
+                }
+            } else {
+                let reply: RpcResponse = serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if let Some(id) = reply.id.as_ref()
+                    && let Some(send) = peer.pending.lock().unwrap().remove(id)
+                {
+                    let _ = send.send(reply);
+                }
+            }
         }
-        Ok(Some(Self {
-            name: uses.clone(),
-            trust: trust.clone(),
-            policy: policy.tighten(&ceiling),
-            timeout,
-            backend,
-            digest,
-            staged: StagedEntry::new(&bytes, "daemon", 0o500)
-                .map_err(|err| Diagnostic::new("/capabilities/uses_services", err))?,
-        }))
     }
-}
 
-fn installed(
-    trust: &TrustStore,
-    name: &str,
-    gate: &PluginGate,
-) -> io::Result<([u8; 32], [u8; 32], Vec<u8>)> {
-    let files = trust.service_files(name, &gate.workspace)?;
-    let config: Installation =
-        toml::from_str(std::str::from_utf8(&files.manifest).map_err(io::Error::other)?)
-            .map_err(io::Error::other)?;
-    let digest = Sha256::digest(&files.daemon);
-    if config.sha256 != format!("{digest:x}")
-        || !config.grant.iter().any(|grant| {
-            grant.workspace == gate.workspace
-                && grant.plugin_id == gate.plugin_id
-                && grant.content_hash == gate.hash
-        })
-    {
-        return Err(io::Error::other("no matching service grant"));
-    }
-    // Replacing a revoked grant with the same contents must not revive a ticket.
-    let mut generation = Sha256::new();
-    generation.update(files.manifest);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        generation.update(files.metadata.dev().to_be_bytes());
-        generation.update(files.metadata.ino().to_be_bytes());
-        generation.update(files.metadata.ctime().to_be_bytes());
-        generation.update(files.metadata.ctime_nsec().to_be_bytes());
-    }
-    Ok((digest.into(), generation.finalize().into(), files.daemon))
-}
+    async fn callback(&self, network: Option<&dyn NetworkSession>, method: &str, params: Value) -> Result<Value, RpcError> {
+        let denied = || rpc_error(-32600, "service capability denied");
+        self.process.gate().check_source().map_err(|_| denied())?;
+        match method {
+            "net.http" | "net.ws_open" | "net.ws_send" | "net.ws_close" => {
+                let network = network.ok_or_else(denied)?;
+                if method != "net.http" {
+                    return websocket_call(network, method, params).await;
+                }
+                let request: NetHttpRequest = serde_json::from_value(params).map_err(|error| rpc_error(-32602, error))?;
+                let blob = request.response_to_blob;
+                let mut reply = network.http(request).await.map_err(|error| rpc_error(-32000, error))?;
+                if blob {
+                    return self.callbacks.as_ref().ok_or_else(|| rpc_error(-32601, "service blob storage is unavailable"))?
+                        .http_blob(&self.key, reply).await;
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = reply.body.next().await {
+                    body.extend(chunk.map_err(|error| rpc_error(-32000, error))?);
+                }
+                return Ok(json!({"status":reply.status,"headers":reply.headers,"body_base64":STANDARD.encode(body)}));
 
-pub(crate) struct ServiceGrant {
-    plugin: Arc<PublishedPlugin>,
-    installation: [u8; 32],
-    project: Option<String>,
-}
-
-impl RegistrySnapshot {
-    /// The caller pins the current session policy again before and after each exchange.
-    pub(crate) fn service_grant(&self, id: &str) -> Option<ServiceGrant> {
-        let plugin = self.plugins.iter().find(|p| p.manifest.id == id)?;
-        let service = plugin.service.as_ref()?;
-        let gate = &plugin.gate;
-        let (digest, installation, _) = installed(&service.trust, &service.name, gate).ok()?;
-        let project = service
-            .trust
-            .grant_generation(&gate.workspace, id, &gate.hash)
-            .ok()?;
-        if digest != service.digest || !gate.active() {
-            return None;
+            }
+            "state.get" if self.capabilities.state => {},
+            "state.publish" if self.capabilities.state && params["state"].to_string().len() <= 64 * 1024 => {},
+            "records.append" | "records.query" => {
+                let records = self.capabilities.records.as_ref().ok_or_else(denied)?;
+                let declared = |value: &Value| value["stream"].as_str()
+                    .is_some_and(|stream| records.streams.iter().any(|name| name == stream));
+                let allowed = if method == "records.append" {
+                    params["records"].as_array().is_some_and(|batch| batch.len() <= 128 && batch.iter().all(declared))
+                } else { declared(&params) };
+                if !allowed { return Err(denied()); }
+            }
+            "docs.get" | "docs.put" => {
+                let docs = self.capabilities.docs.as_ref().ok_or_else(denied)?;
+                let names = match params["scope"].as_str() {
+                    Some("user") => &docs.user,
+                    Some("workspace") => &docs.workspace,
+                    _ => return Err(denied()),
+                };
+                if !params["collection"].as_str().is_some_and(|collection| names.iter().any(|name| name == collection)) {
+                    return Err(denied());
+                }
+            }
+            _ => return Err(denied()),
         }
-        Some(ServiceGrant {
-            plugin: plugin.clone(),
-            installation,
-            project,
-        })
-    }
-}
-
-impl ServiceGrant {
-    pub(crate) fn matches(&self, current: &Self) -> bool {
-        Arc::ptr_eq(&self.plugin, &current.plugin)
-            && self.installation == current.installation
-            && self.project == current.project
+        self.callbacks.as_ref().ok_or_else(|| rpc_error(-32601, "service data is unavailable"))?
+            .call(&self.key, method, params).await
     }
 
-    /// Preparing a sandbox can block. The caller must still authorize the actual launch.
-    pub(crate) fn prepare(&self) -> io::Result<Prepared> {
-        let service = self.plugin.service.as_ref().expect("service grant");
-        let staged = &service.staged;
-        let mut command = prepare_command(
-            service.backend.as_ref(),
-            &staged.path,
-            &[],
-            staged.path.parent().expect("staged directory"),
-            &[],
-            &service.policy,
-        )
-        .and_then(|prepared| prepared.into_command())
-        .map_err(io::Error::other)?;
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        Ok(Prepared {
-            command,
-            provider: service.backend.kind().is_provider(),
-            timeout: service.timeout,
-            gate: self.plugin.gate.clone(),
-        })
+    async fn call_tool(self: &Arc<Self>, name: &str, args: Value, caller: Caller) -> Result<ServiceToolReply, String> {
+        if !self.capabilities.tools.iter().any(|tool| tool.name() == name && tool.class() != PluginToolClass::Actuate) {
+            return Err("service tool is unavailable".into());
+        }
+        tokio::select! {
+            _ = self.retired.cancelled() => return Err("service registration is inactive".into()),
+            _ = self.process.gate().processes.closed.cancelled() => return Err("service stopped".into()),
+            _ = self.activated.cancelled() => {}
+        }
+        let mut ready = self.start()?;
+        let peer = timeout(PROBE, ready.wait_for(Option::is_some)).await
+            .map_err(|_| "service is not ready")?.map_err(|_| "service stopped")?
+            .clone().ok_or("service stopped")?;
+        let reply = timeout(PROBE, peer.request("tool.call", json!({"name":name,"args":args,"caller":caller})))
+            .await.map_err(|_| "tool.call timed out")??;
+        serde_json::from_value(reply).map_err(|error| error.to_string())
     }
-}
-
-pub(crate) struct Prepared {
-    command: Command,
-    provider: bool,
-    timeout: Duration,
-    gate: Arc<PluginGate>,
-}
-
-impl Prepared {
-    pub(crate) fn spawn(mut self) -> io::Result<Daemon> {
-        let mut child = self.command.spawn()?;
-        Ok(Daemon {
-            input: child.stdin.take().expect("piped stdin"),
-            output: BufReader::new(child.stdout.take().expect("piped stdout")),
-            group: ProcessGroup::new(child),
-            provider: self.provider,
-            timeout: self.timeout,
-            seq: 0,
-            gate: self.gate,
-        })
-    }
-}
-
-pub(crate) struct Daemon {
-    group: ProcessGroup,
-    provider: bool,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    timeout: Duration,
-    seq: u64,
-    gate: Arc<PluginGate>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    jsonrpc: String,
-    id: RpcId,
-    result: Value,
+struct ServiceToolReply {
+    content: String,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    attachments: Vec<vf_harness_proto::tree::ToolAttachment>,
+    #[serde(default, alias = "task")]
+    backend_task: Option<BackendTaskSpec>,
 }
 
-impl Daemon {
-    pub(crate) async fn stop(self) -> io::Result<()> {
-        self.group.stop().await
+pub(crate) struct ServiceTool(pub Arc<Service>, pub ToolSpec);
+
+impl Tool for ServiceTool {
+    fn spec(&self) -> &ToolSpec { &self.1 }
+
+    fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { self.call_with_extras(args, ctx, None).await.0 })
     }
 
-    /// Any failed exchange ends this stream. Never replay a request on another peer.
-    pub(crate) async fn get(&mut self, path: &str) -> io::Result<Value> {
-        let deadline = Instant::now() + self.timeout;
-        let result = timeout_at(deadline, self.exchange(path))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|value| value);
-        // Pipe closure can precede the runner's exit status. Share the original deadline
-        // and never wait for a live peer that returned a malformed frame.
-        if self.provider
-            && let Err(err) = &result
-            && matches!(
-                err.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
-            )
-            && let Ok(Ok(status)) = timeout_at(deadline, self.group.child().wait()).await
+    fn call_with_extras<'a>(&'a self, args: Value, ctx: &'a ToolCtx, _state: Option<&'a super::state::StateSnapshot>)
+        -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)>
+    {
+        Box::pin(async move {
+            let scope = ctx.workspace.canonicalize().ok();
+            let result = if self.0.key.scope_root.as_ref().is_none_or(|root| Some(root) == scope.as_ref()) {
+                self.0.call_tool(&self.1.name, args, Caller::Agent).await
+            } else {
+                Err("plugin tool belongs to another workspace".into())
+            };
+            let (output, extras) = match result {
+                Ok(reply) if reply.backend_task.as_ref().is_some_and(|task| self.0.capabilities.tasks.is_empty() || !task.valid()) => {
+                    (ToolOutput::error("plugin returned an undeclared or invalid backend task"), ToolExtras::default())
+                }
+                Ok(reply) => (ToolOutput { is_error: reply.is_error, ..ToolOutput::ok(reply.content) },
+                    ToolExtras { attachments: reply.attachments, backend_task: reply.backend_task }),
+                Err(error) => (ToolOutput::error(error), ToolExtras::default()),
+            };
+            (output, StatePatch::default(), extras)
+        })
+    }
+}
+
+async fn drain_tail(stderr: &mut tokio::process::ChildStderr, tail: &mut VecDeque<u8>) {
+    let mut bytes = [0; 4096];
+    while let Ok(count) = stderr.read(&mut bytes).await {
+        if count == 0 { break; }
+        tail.extend(&bytes[..count]);
+        tail.drain(..tail.len().saturating_sub(4096));
+    }
+}
+
+struct Peer {
+    writer: mpsc::Sender<Vec<u8>>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>>,
+}
+
+struct PendingRequest<'a>(&'a Peer, RpcId);
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl Peer {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = RpcId::Num(self.next.fetch_add(1, Ordering::Relaxed).into());
+        let bytes = frame(&RpcRequest::new(id.clone(), method, params))?;
+        let (send, response) = oneshot::channel();
         {
-            self.group.disarm();
-            if matches!(status.code(), Some(PROVIDER_RUNNER_FAILURE_CODE) | None) {
-                return result;
-            }
+            let mut pending = self.pending.lock().unwrap();
+            if pending.len() >= 32 { return Err("service request limit".into()); }
+            pending.insert(id.clone(), send);
         }
-        self.gate.record(result.is_ok());
-        result
+        let _request = PendingRequest(self, id);
+        self.writer.send(bytes).await.map_err(|_| "service stopped")?;
+        let reply = tokio::select! {
+            reply = response => reply.map_err(|_| "service stopped"),
+            _ = self.writer.closed() => Err("service stopped"),
+        }?;
+        match (reply.result, reply.error) {
+            (Some(result), None) => Ok(result),
+            (None, Some(error)) => Err(error.message),
+            _ => Err("invalid service reply".into()),
+        }
     }
 
-    async fn exchange(&mut self, path: &str) -> io::Result<Value> {
-        self.seq += 1;
-        let id = RpcId::Num(self.seq.into());
-        let mut frame = serde_json::to_vec(&RpcRequest::new(
-            id.clone(),
-            "data.get",
-            json!({"path":path}),
-        ))?;
-        frame.push(b'\n');
-        if frame.len() > MAX_FRAME {
-            return Err(io::Error::other("service request exceeds the frame limit"));
-        }
-        self.input.write_all(&frame).await?;
-        frame.clear();
-        (&mut self.output)
-            .take((MAX_FRAME + 1) as u64)
-            .read_until(b'\n', &mut frame)
-            .await?;
-        if frame.len() > MAX_FRAME || !self.output.buffer().is_empty() {
-            return Err(io::Error::other("expected one bounded service response"));
-        }
-        if frame.pop() != Some(b'\n') {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let reply: Reply = serde_json::from_slice(&frame)?;
-        if reply.jsonrpc != "2.0" || reply.id != id {
-            return Err(io::Error::other("unexpected service response"));
-        }
-        Ok(reply.result)
+    async fn reply(&self, reply: RpcResponse) -> Result<(), String> {
+        if reply.id.is_none() { return Ok(()); }
+        let bytes = frame(&reply).or_else(|error| frame(&RpcResponse::err(reply.id, rpc_error(-32000, error))))?;
+        self.writer.send(bytes).await.map_err(|_| "service stopped".into())
     }
+}
+
+fn frame(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if bytes.len() >= MAX_FRAME { return Err("service frame exceeds its limit".into()); }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn rpc_error(code: i64, error: impl fmt::Display) -> RpcError {
+    RpcError { code, message: error.to_string(), data: None }
+}
+
+async fn websocket_call(network: &dyn NetworkSession, method: &str, mut params: Value) -> Result<Value, RpcError> {
+    let invalid = |error: serde_json::Error| rpc_error(-32602, error);
+    let result = match method {
+        "net.ws_open" => network.ws_open(serde_json::from_value(params).map_err(invalid)?).await.map(|id| json!({"ws_id":id})),
+        _ => {
+            let id = params.as_object_mut().and_then(|params| params.remove("ws_id"))
+                .and_then(|id| id.as_str().map(str::to_owned))
+                .ok_or_else(|| rpc_error(-32602, "missing WebSocket id"))?;
+            if method == "net.ws_send" {
+                network.ws_send(&id, serde_json::from_value(params).map_err(invalid)?)
+            } else {
+                network.ws_close(&id)
+            }.map(|()| json!({}))
+        }
+    };
+    result.map_err(|error| rpc_error(-32000, error))
 }

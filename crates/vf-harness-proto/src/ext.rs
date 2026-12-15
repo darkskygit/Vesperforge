@@ -245,14 +245,108 @@ pub struct L0Rule {
 #[serde(default, deny_unknown_fields)]
 pub struct PluginCapabilities {
     pub commands: Vec<String>,
-    pub tools: Vec<String>,
+    pub tools: Vec<PluginTool>,
     pub points: Vec<String>,
     pub slots: Vec<String>,
     pub state: bool,
-    pub uses_services: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<DocsSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records: Option<RecordsSpec>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<String>,
     pub sandbox: Option<SandboxMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginToolClass {
+    Read,
+    Write,
+    Actuate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PluginTool {
+    Name(String),
+    Classified {
+        name: String,
+        class: PluginToolClass,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirm_domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters: Option<Value>,
+    },
+}
+
+impl PluginTool {
+    pub fn name(&self) -> &str { self.parts().0 }
+    pub fn class(&self) -> PluginToolClass { self.parts().1 }
+    pub fn confirm_domains(&self) -> &[String] { self.parts().2 }
+
+    pub fn presentation(&self) -> (Option<&str>, Option<&Value>) {
+        match self {
+            Self::Name(_) => (None, None),
+            Self::Classified { description, parameters, .. } => (description.as_deref(), parameters.as_ref()),
+        }
+    }
+
+    fn parts(&self) -> (&str, PluginToolClass, &[String]) {
+        match self {
+            Self::Name(name) => (name, PluginToolClass::Write, &[]),
+            Self::Classified { name, class, confirm_domains, .. } => (name, *class, confirm_domains),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceSpec {
+    pub autostart: bool,
+    pub health_interval_ms: u64,
+    pub graceful_stop_ms: u64,
+}
+
+impl Default for ServiceSpec {
+    fn default() -> Self {
+        Self { autostart: false, health_interval_ms: 15_000, graceful_stop_ms: 3_000 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSpec {
+    pub endpoints: Vec<String>,
+    pub tls: bool,
+    pub raw_sockets: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DocsSpec {
+    pub user: Vec<String>,
+    pub workspace: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordsSpec {
+    pub streams: Vec<String>,
+    pub max_mb: u64,
+    pub retention_days: u64,
+}
+
+impl Default for RecordsSpec {
+    fn default() -> Self {
+        Self { streams: Vec::new(), max_mb: 64, retention_days: 30 }
+    }
 }
 
 /// Execution carrier declaration for an external or declarative plugin.
@@ -262,7 +356,6 @@ pub enum PluginRunner {
     Declarative,
     JsWorker { entry: String },
     Command { argv: Vec<String> },
-    ServiceRef { uses: String },
 }
 
 /// Parsed plugin manifest describing capabilities, carrier, guard rules, and views.
@@ -493,12 +586,12 @@ mod tests {
             capabilities: PluginCapabilities {
                 commands: vec!["check".to_owned()],
                 points: vec!["tool_guard".to_owned()],
-                tools: vec!["repo.check".to_owned()],
+                tools: vec![PluginTool::Name("repo.check".to_owned())],
                 slots: vec!["render.tool:repo.check".to_owned()],
                 state: true,
-                uses_services: Vec::new(),
                 tasks: Vec::new(),
                 sandbox: Some(SandboxMode::ReadOnly),
+                ..PluginCapabilities::default()
             },
             rules: vec![L0Rule {
                 id: "deny-unverified-commit".to_owned(),

@@ -51,6 +51,11 @@ impl CircuitBreaker {
         }
     }
 
+    pub fn quarantine(&self, plugin_id: &str, content_hash: &str) {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+            .insert(Self::key(plugin_id, content_hash), STRIKES);
+    }
+
     pub fn reset(&self, plugin_id: &str, content_hash: &str) {
         self.failures
             .lock()

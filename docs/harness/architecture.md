@@ -236,11 +236,14 @@ sandbox is optional. The host grants execution separately.
 | Field | Declaration |
 | --- | --- |
 | `commands` | Names in `[[command]]`, without the leading slash. |
-| `tools` | Names in `[[cli_tool]]` or advertised by a process or JavaScript worker. |
+| `tools` | Tool names or `[[capabilities.tools]]` tables with `name`, `class` and optional `confirm_domains`. A bare name defaults to `write`. |
 | `points` | Guard points in `[[rule]]`, executable hooks or the exclusive `driver` point. |
 | `slots` | Slot targets in `[[view]]`, such as `sidebar.right` and `render.tool:check`. |
 | `state` | Private branch and session storage for eligible worker calls. See [plugin state](#7-plugin-state). |
-| `uses_services` | A single user-installed service reference. |
+| `service` | Optional background service settings. The top level `[service]` table has the same meaning. |
+| `network` | Explicit `endpoints` with ports and optional `tls`. A native command may request `raw_sockets`. |
+| `docs` | Declared document collections under `user` and `workspace`. |
+| `records` | Allowed `streams`, `retention_days` and `max_mb`. |
 | `sandbox` | The requested worker sandbox mode, subject to host policy. |
 
 A declarative guard rule uses `point = "pre_tool"` or `point = "tool_guard"`, a bounded
@@ -322,7 +325,7 @@ plugin content hash.
 
 The intent ledger and result metadata retain the final arguments. Execution uses the approved
 vector directly after checking source and trust at launch. CLI templates are exclusive with
-`run`, `entry` and user services in the same manifest.
+`run` and `entry` in the same manifest.
 
 ### Process and JavaScript carriers
 
@@ -379,8 +382,7 @@ exports.hook = (point, input) => {
 
 Command and JavaScript carriers, CLI templates and surfaces require workspace trust pinned to the
 workspace, plugin ID and content hash. The host can inspect declarations before granting execution.
-User services use a separate installation grant. A service plugin with a surface still needs
-workspace trust for that surface.
+A service uses the same content grant as its entry point.
 
 Reload validates the manifest with JSON Pointer diagnostics, prepares the carrier, checks its
 handshake and runs declared fixtures in isolation before publishing a new registry snapshot. A
@@ -577,30 +579,26 @@ a fresh causal node. A rejected hook patch also discards the effects from that r
 reply is part of an argument rewrite chain, its failure prevents launch. Already completed
 tool receipts remain available.
 
-## 8. User Services
+## 8. Plugin Services
 
-Declare a project service under `[capabilities]` as `uses_services = ["metrics@1"]`. A bare
-name resolves to its exact directory. An optional top-level `uses` field must match the declared
-service. Service manifests cannot declare a project executable, CLI tools or a writable sandbox.
+Add `[service]` to a manifest with `run` or `entry`. Each approved workspace, plugin ID and
+content hash shares one process. Set `autostart = true` to start on workspace open. The default
+starts on first tool use. Set `health_interval_ms` and `graceful_stop_ms` to override 15000 and
+3000. Five crashes within 60 seconds isolate the service. Reset and Reload check the grant and
+restart an isolated service.
 
-The user installs `daemon` and `service.toml` under `<data-dir>/services/metrics@1/`. The default
-data directory is `~/.vf`. The service installation and project workspace must be disjoint.
-The service files are opened without following links. Set `sha256` to the lowercase digest of
-the daemon bytes, and list explicit grants in `service.toml`.
+The service receives `service.init`, `service.ping`, `tool.call` and `service.shutdown` as JSON RPC
+2.0 messages on stdio. A healthy ping returns `{"ok": true}`. A JavaScript service exports
+`service(frame)`, keeps its globals and sends messages with `host.send(JSON.stringify(frame))`.
+A service tool can declare its `description` and object `parameters` schema. Device tools can declare
+`actuate` and `confirm_domains`. They become available when per call device confirmation is enabled.
 
-```toml
-sha256 = "<64 lowercase hex digits for daemon>"
+The host checks capabilities for `state.publish`, `state.get`, `records.append`, `records.query`,
+`docs.get` and `docs.put`, then passes them to the configured storage provider.
 
-[[grant]]
-workspace = "/home/example/review"
-plugin_id = "example.metrics"
-content_hash = "<plugin preview content hash>"
-```
-
-Use the canonical workspace path and the preview hash for the exact project plugin. The
-installation grant authorizes a service-only registration without a second project execution
-prompt. An independent surface grant is still required for a plugin iframe.
-
+The broker accepts `net.http`, `net.ws_open`, `net.ws_send` and `net.ws_close` and sends `net.ws_event`.
+It checks the declared endpoint and port, then pins the resolved address and disables redirects.
+The OS sandbox blocks direct sockets unless a native command has raw network access.
 
 ## 9. Sandbox Backends
 
