@@ -245,9 +245,9 @@ impl Model for Script {
                 ..ModelTurn::default()
             };
             let Some(Message::User { text, .. }) = request.messages.last() else {
-                let writer = request.messages.iter().any(
-                    |message| matches!(message, Message::User { text, .. } if text == "writer"),
-                );
+                let writer = request.messages.iter().any(|message| {
+                    matches!(message, Message::User { text, .. } if prompt_of(text) == "writer")
+                });
                 let results = request
                     .messages
                     .iter()
@@ -270,12 +270,21 @@ impl Model for Script {
                     ..ModelTurn::default()
                 });
             };
+            let text = prompt_of(text);
             self.started.send_modify(|started| *started += 1);
-            let mut gate = self.gates[text.as_str()].clone();
+            let mut gate = self.gates[text].clone();
             let _ = gate.wait_for(|open| *open).await;
             Ok(call(text, "read", json!({ "path": "notes.txt" })))
         })
     }
+}
+
+/// The prompt a person typed, without the identity reminder that the first prompt of a member
+/// carries once its member row exists.
+fn prompt_of(text: &str) -> &str {
+    text.strip_prefix("<system-reminder>\n")
+        .and_then(|rest| rest.split_once("\n</system-reminder>\n\n"))
+        .map_or(text, |(_, prompt)| prompt)
 }
 
 async fn next_event(events: &mut EventStream) -> ServerEvent {
@@ -892,8 +901,8 @@ impl Model for Relay {
                 });
             }
             let prompt = match request.messages.last() {
-                Some(Message::User { text, .. }) if self.gates.contains_key(text) => {
-                    Some(text.clone())
+                Some(Message::User { text, .. }) if self.gates.contains_key(prompt_of(text)) => {
+                    Some(prompt_of(text).to_owned())
                 }
                 _ => None,
             };
