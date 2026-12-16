@@ -425,8 +425,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                     cfg.global_kv_group_size);
     const bool single_rows = total_n == static_cast<int>(sessions.size()) &&
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; });
-    const bool cohort_split = verify_split && (single_rows ||
-        (exact_lanes && sessions.size() > 1 && ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS));
+    const bool ragged_split = verify_split && exact_lanes && !single_rows &&
+        ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS;
+    const bool cohort_split = (verify_split && single_rows) || (ragged_split && sessions.size() > 1);
     const bool batch_single_rows = batch_positions && exact_lanes && cohort_split &&
         single_rows && sessions.size() > 1 &&
         !skip_owner_compress && std::all_of(sessions.begin(), sessions.end(), [&](const Session* session) {
@@ -446,8 +447,10 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
         return sum == total_n;
     }();
-    const bool batch_ragged_cohort = exact_lanes && cohort_split && !single_rows &&
-        sessions.size() > 1 && !skip_owner_compress && batch_ragged_swa;
+    // Without the NAX Indexer, reuse the single-stream dequantized keys across rows.
+    const bool batch_ragged_cohort = ragged_split && !skip_owner_compress && batch_ragged_swa &&
+        (sessions.size() > 1 || (!stock_indexer_control() &&
+         indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)));
     const bool any_indexer_vis = [&] {
         for (size_t i = 0; i < sessions.size(); ++i) {
             if (start_positions[i] + lane_lengths[i] >= ratio) return true;
@@ -1718,8 +1721,11 @@ VerifyStepResult forward_verify_step(const Model& model,
             for (const auto& ring : session.dspark_rings) {
                 dspark_roots.push_back(ring.ring_array());
             }
-            ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
-            mx::eval(std::move(dspark_roots));
+            if (active_profile) {
+                profile_eval(ProfilePhase::sync_eval, dspark_roots);
+            } else {
+                vf::async_eval(std::move(dspark_roots));
+            }
         }
         session.commit_step(mark);
 
@@ -1980,9 +1986,10 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                     dspark_roots.push_back(ring.ring_array());
                 }
             }
-            {
-                ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
-                mx::eval(std::move(dspark_roots));
+            if (active_profile) {
+                profile_eval(ProfilePhase::sync_eval, dspark_roots);
+            } else {
+                vf::async_eval(std::move(dspark_roots));
             }
             for (auto& lane_marks : dspark_marks) lane_marks.clear();
         }

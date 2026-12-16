@@ -4163,6 +4163,138 @@ void test_decode_engram_prefetch_order_and_zero_ulp() {
     std::puts("[engram prefetch] decode, single-lane verify and cohort verify match at 0 ULP");
 }
 
+void test_single_stream_dspark_verify_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.num_heads = 16;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.index_n_heads = 32;
+    cfg.index_head_dim = 128;
+    cfg.index_topk = 32;
+    cfg.candidate_block_size = 8;
+    cfg.candidate_topk_blocks = 32;
+    cfg.engram_layers.clear();
+    cfg.dspark_num_stages = 1;
+    cfg.dspark_noise_token_id = cfg.vocab_size - 1;
+    cfg.dspark_target_layer_ids = {2, 3};
+    cfg.dspark_markov_rank = 16;
+    cfg.dspark_n_routed_experts = cfg.moe_experts;
+    cfg.dspark_num_experts_per_tok = cfg.moe_topk;
+    cfg.dspark_ring_size = 32;
+    auto model = build_mini_model(cfg, 7311u);
+
+    // Reuse the SWA-only target layer as the draft stage.
+    const auto source = model.layer_key(0) + ".";
+    const auto stage = model.key("mtp.0");
+    std::vector<std::pair<std::string, Array>> stage_weights;
+    for (const auto& [key, tensor] : model.weights.tensors) {
+        if (key.starts_with(source)) stage_weights.emplace_back(stage + "." + key.substr(source.size()), tensor);
+    }
+    for (auto& [key, tensor] : stage_weights) insert_tensor(model.weights, key, std::move(tensor));
+    insert_tensor(model.weights, stage + ".main_proj.weight",
+                  synth_array({cfg.hidden_size, 2 * cfg.hidden_size}, mx::bfloat16, 7312u, 0.08f));
+    insert_tensor(model.weights, stage + ".main_norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    insert_tensor(model.weights, stage + ".norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    insert_tensor(model.weights, stage + ".markov_head.embed.weight",
+                  synth_array({cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 7313u, 0.12f));
+    insert_tensor(model.weights, stage + ".markov_head.head.weight",
+                  synth_array({cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 7314u, 0.12f));
+    insert_tensor(model.weights, stage + ".confidence_head.proj.weight",
+                  synth_array({1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::bfloat16, 7315u, 0.2f));
+
+    // The first verify crosses the 256-key cohort threshold. Later steps cross
+    // the DSpark ring wrap and verify with every row eligible for the NAX Indexer.
+    std::vector<int32_t> prompt(254);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 7 + 3) % cfg.vocab_size;
+    Session reference(cfg), candidate(cfg);
+    reference.profiling = true;
+    candidate.profiling = false;
+    for (auto* session : {&reference, &candidate}) {
+        std::vector<Session*> sessions{session};
+        std::vector<Array> logits;
+        forward_prefill_cohort(model, sessions, {{prompt, {}, true, false, true}}, nullptr,
+                               vf::precision::exact, false, logits);
+        require_true(session->dspark_warm(), "DSpark verify fixture needs a warm ring");
+    }
+
+    struct IndexerControl {
+        const char* name;
+        std::optional<std::string> saved;
+        explicit IndexerControl(const char* env) : name(env) {
+            if (const auto* value = std::getenv(name)) saved = value;
+        }
+        ~IndexerControl() {
+            if (saved) setenv(name, saved->c_str(), 1);
+            else unsetenv(name);
+        }
+        void select(bool enabled) const {
+            require_true(setenv(name, enabled ? "1" : "0", 1) == 0, "could not select verify Indexer route");
+        }
+    } indexer("VESPERFORGE_DSV41_STOCK_INDEXER"), nax_indexer("VESPERFORGE_DSV41_INDEXER_NAX");
+
+    const auto compare_proposals = [&](uint32_t anchor, const std::string& tag) {
+        const auto got = forward_dspark_propose(model, candidate, anchor, 4, 0.0f, true, false, true);
+        const auto want = forward_dspark_propose(model, reference, anchor, 4, 0.0f, true, false, true);
+        require_true(got.draft_tokens == want.draft_tokens && got.draft_tokens.size() == 4,
+                     tag + " next draft tokens differ");
+        require_true(got.confidence_logits.size() == 4 && want.confidence_logits.size() == 4 &&
+                         compare_exact_f32(Array(want.confidence_logits.data(), {4}, mx::float32),
+                                           Array(got.confidence_logits.data(), {4}, mx::float32), tag).equal,
+                     tag + " next draft confidence differs");
+        return got.draft_tokens;
+    };
+    const SnapshotIdentity identity{7311u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const auto compare_state = [&](const std::string& tag) {
+        require_true(candidate.cursor == reference.cursor && !candidate.active_step && !candidate.active_turn,
+                     tag + " verify frontier differs");
+        require_true(export_anchor(candidate, identity) == export_anchor(reference, identity) &&
+                         export_blocks(candidate, identity) == export_blocks(reference, identity),
+                     tag + " trunk state differs");
+        const auto& got = candidate.dspark_rings[0];
+        const auto& want = reference.dspark_rings[0];
+        require_true(got.length() == candidate.cursor && got.length() == want.length() &&
+                         got.valid_start() == want.valid_start() &&
+                         compare_exact_f32(want.read_window_gpu(reference.cursor),
+                                           got.read_window_gpu(candidate.cursor), tag).equal,
+                     tag + " draft KV window differs");
+    };
+    uint32_t anchor = 17;
+    auto drafts = compare_proposals(anchor, "initial DSpark proposal");
+    const std::array<std::pair<int, bool>, 6> cases{{{2, true}, {1, true}, {3, true},
+                                                    {4, true}, {5, true}, {5, false}}};
+    for (const auto& [rows, nax] : cases) {
+        nax_indexer.select(nax);
+        const std::string tag = "DSpark W=1 R=" + std::to_string(rows) + (nax ? "" : " NAX Indexer disabled");
+        std::vector<int32_t> tokens{static_cast<int32_t>(anchor)};
+        tokens.insert(tokens.end(), drafts.begin(), drafts.begin() + (rows - 1));
+        Array want_logits(0.0f), got_logits(0.0f);
+        indexer.select(true);
+        const auto want = forward_verify_step(model, reference, tokens, nullptr, nullptr,
+                                               vf::precision::exact, 1, {}, &want_logits);
+        indexer.select(false);
+        const auto got = forward_verify_step(model, candidate, tokens, nullptr, nullptr,
+                                              vf::precision::exact, 1, {}, &got_logits);
+        require_true(got.kept_inputs == 1 && got.kept_inputs == want.kept_inputs &&
+                         got.emitted == want.emitted && got.argmax == want.argmax &&
+                         got.accepted_drafts == want.accepted_drafts,
+                     tag + " verify result differs");
+        anchor = got.emitted.front();
+        drafts = compare_proposals(anchor, tag);
+        require_true(compare_exact_f32(want_logits, got_logits, tag).equal, tag + " target logits differ");
+        compare_state(tag);
+        std::printf("[%s] logits, retained state and next proposal match at 0 ULP\n", tag.c_str());
+    }
+
+    nax_indexer.select(true);
+    const auto mark = vf::transaction::savepoint(candidate, model, false);
+    const std::vector<int32_t> tokens{static_cast<int32_t>(anchor), static_cast<int32_t>(drafts.front())};
+    (void)forward_verify_step(model, candidate, tokens, nullptr, nullptr, vf::precision::exact);
+    vf::transaction::rollback(candidate, mark);
+    vf::transaction::commit(candidate, mark);
+    compare_proposals(anchor, "DSpark transaction rollback");
+    compare_state("DSpark transaction rollback");
+}
+
 void test_speculative_verify_zero_ulp() {
     const auto cfg = Config::mini_4();
     Model model = build_mini_model(cfg, 7301u);
@@ -7252,6 +7384,7 @@ int main(int argc, char** argv) {
         test_copy_history_unanchored();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_speculative_verify_zero_ulp();
+        test_single_stream_dspark_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
         test_single_row_cohort_rollback_zero_ulp();
