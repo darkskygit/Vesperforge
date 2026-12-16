@@ -211,9 +211,8 @@ pub(crate) fn render_right_stage(
         });
     }
 
-    // Unified Right Stage Header (`40px` desktop, `44px` narrow)
-    let touch_drawer = diff_state.narrow
-        && diff_state.plugin_app.is_some_and(|app| app.modality.coarse_pointer);
+    // Unified Right Stage Header (`40px` desktop, `44px` narrow, `48px` coarse pointer)
+    let touch_drawer = diff_state.plugin_app.is_some_and(|app| app.modality.coarse_pointer);
     let head_h = if touch_drawer {
         crate::tokens::TOUCH_TARGET + 4.0
     } else if diff_state.narrow {
@@ -262,6 +261,36 @@ pub(crate) fn render_right_stage(
             let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
             draw_key(scene, key_r, key);
             rx = key_r.x - 4.0;
+        }
+    } else if touch_drawer {
+        let close_hit = Rect::new(head.right() - 44.0, head.y + (head.h - 44.0) * 0.5, 44.0, 44.0);
+        let close_vis = Rect::new(close_hit.x + 8.0, close_hit.y + 8.0, 28.0, 28.0);
+        icon_button(scene, pal, close_vis, ButtonKind::Ghost.style(), IconId::X,
+            ButtonHit { target: Some(close_hit), ..ButtonHit::new("inspector:close", "") }, ("Close inspector", None));
+        let max_hit = Rect::new(close_hit.x - 44.0, close_hit.y, 44.0, 44.0);
+        let max_vis = Rect::new(max_hit.x + 8.0, max_hit.y + 8.0, 28.0, 28.0);
+        let (icon, tip) = if maximized { (IconId::ChevRight, "Restore inspector") } else { (IconId::Maximize, "Maximize inspector") };
+        icon_button(scene, pal, max_vis, ButtonKind::Ghost.style(), icon,
+            ButtonHit { target: Some(max_hit), ..ButtonHit::new("inspector:maximize", "") }, (tip, None));
+        rx = max_hit.x - 4.0;
+
+        if let Some(key) = review_key {
+            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+            draw_key(scene, key_r, key);
+            rx = key_r.x - 8.0;
+        }
+
+        if changes_tab && diff_state.worktree_active && !changes_subbar {
+            rx = draw_apply_header_actions(
+                scene,
+                pal,
+                measurer,
+                rx,
+                cy,
+                "worktree:apply",
+                "worktree:copy_patch",
+                "",
+            );
         }
     } else {
         let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);

@@ -336,11 +336,13 @@ pub fn render_ask_card(
     y: f32,
     w: f32,
     narrow: bool,
+    coarse: bool,
     can_hover: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let base_row_h = if narrow { 44.0 } else { 32.0 };
-    let two_line_row_h = if narrow { 56.0 } else { 50.0 };
+    let touch = narrow || coarse;
+    let base_row_h = if touch { 44.0 } else { 32.0 };
+    let two_line_row_h = if touch { 56.0 } else { 50.0 };
     let show_keycap = can_hover && !narrow;
 
     let title_tm = TypeRole::Title.metrics();
@@ -356,12 +358,12 @@ pub fn render_ask_card(
     for opt in &data.options {
         let prefix_w = if data.multiple {
             24.0
-        } else if narrow {
+        } else if !show_keycap {
             8.0
         } else {
             26.0
         };
-        let suffix_w = if data.multiple && !narrow { 28.0 } else { 10.0 };
+        let suffix_w = if data.multiple && show_keycap { 28.0 } else { 10.0 };
         let text_avail = (inner_w - prefix_w - suffix_w).max(60.0);
         let label_w = measurer.measure_width(&opt.label, ui_tm.size, false);
         let wrap_detail = opt.detail.as_deref().is_some_and(|d| {
@@ -413,9 +415,10 @@ pub fn render_ask_card(
         );
     }
     let skip_r = Rect::new(card.right() - 11.0 - 22.0, hy + title_tm.line_height * 0.5 - 11.0, 22.0, 22.0);
+    let skip_hit = touch.then(|| Rect::new(card.right() - 44.0, card.y, 44.0, 44.0));
     let base_payload = format!("{}:{}", data.call_node_id, data.fingerprint);
     icon_button(scene, pal, skip_r, ButtonKind::Ghost.style().compact(), IconId::X,
-        ButtonHit::new("ask:skip", &base_payload), ("Skip", Some("esc")));
+        ButtonHit { target: skip_hit, ..ButtonHit::new("ask:skip", &base_payload) }, ("Skip", Some("esc")));
 
     // Options
     let mut oy = card.y + header_h + 2.0;
@@ -546,8 +549,9 @@ pub fn render_ask_card(
         let sub_w = 22.0 + measurer.measure_weighted(sub_lbl, ui_tm.size, false, FontWeight::Medium);
         let sub_r = Rect::new(inner_x, by, sub_w, 28.0);
         let can_submit = data.armed && (!data.selected.is_empty() || data.has_draft);
+        let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - 8.0, sub_r.w.max(44.0), 44.0));
         let (_, fg) = button_face(scene, pal, sub_r, ButtonKind::Primary.style().disabled(!can_submit),
-            Some(ButtonHit::new("ask:submit", base_payload)));
+            Some(ButtonHit { target: sub_hit, ..ButtonHit::new("ask:submit", base_payload) }));
         scene.text(
             sub_r.x + 11.0,
             by + (28.0 - ui_tm.line_height) * 0.5,

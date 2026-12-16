@@ -3110,7 +3110,9 @@ fn render_stream_card(
             }
             card_data.has_draft = card_data.has_draft || fold.has_draft;
             card_data.armed = card_data.armed && fold.ask_armed;
-            crate::pause_card::render_ask_card(scene, pal, measurer, &card_data, x, y, w, narrow, !keys.hide_shortcuts)
+            crate::pause_card::render_ask_card(
+                scene, pal, measurer, &card_data, x, y, w, narrow, fold.coarse_pointer, !keys.hide_shortcuts,
+            )
         }
         StreamCard::AskRow(data) => {
             let collapse_key = format!("ask:{}", data.call_node_id);

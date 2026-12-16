@@ -175,14 +175,15 @@ impl Page<'_> {
                     right -= 6.0;
                 }
                 ui::row::section_bar(draw.scene, pal, Rect::new(x, y, (right - x).max(0.0), 24.0),
-                    &title, collapsible.then_some((id.as_str(), closed)));
+                    &title, collapsible.then_some((id.as_str(), closed)), self.narrow || self.coarse);
                 y += 32.0;
             }
             if !closed {
+                let row_h = if self.narrow || self.coarse { 44.0 } else { 32.0 };
                 for (j, node) in children.iter().enumerate() {
                     let gap = if matches!(node, ViewNode::Field { .. } | ViewNode::Input { .. }) { 16.0 } else { 4.0 };
                     let width = if matches!(node, ViewNode::List { layout: ListLayout::Tiles, .. }) { full } else { w };
-                    y += draw.node(node, Rect::new(x, y, width, if self.narrow { 44.0 } else { 32.0 }), &format!("{id}/{j}")) + gap;
+                    y += draw.node(node, Rect::new(x, y, width, row_h), &format!("{id}/{j}")) + gap;
                 }
             }
             y += 12.0;
@@ -465,7 +466,15 @@ impl Draw<'_, '_> {
                 if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
                 let mut style = if *primary { ButtonKind::Primary } else { ButtonKind::Secondary }.style().disabled(!enabled);
                 if rect.h < 28.0 { style = style.compact(); }
-                let hit = ButtonHit { target: Some(rect), ..ButtonHit::new("view:button", id) };
+                let target = if (self.page.narrow || self.page.coarse) && (rect.w < 44.0 || rect.h < 44.0) {
+                    let w = rect.w.max(44.0);
+                    let h = rect.h.max(44.0);
+                    let ty = if rect.h == 24.0 { rect.y + 32.0 - h } else { rect.y + (rect.h - h) * 0.5 };
+                    Rect::new(rect.x + (rect.w - w) * 0.5, ty, w, h)
+                } else {
+                    rect
+                };
+                let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:button", id) };
                 ui::button::page_button(self.scene, pal, rect, style, &label, action.opens_url(), hit);
             }
             ViewNode::Toggle { value, on_change } => {
@@ -494,8 +503,16 @@ impl Draw<'_, '_> {
                     && labels.iter().all(|s| s.chars().count() <= 12)
                 {
                     let chosen = picked.unwrap_or_default();
+                    let first_hit = self.scene.hit_count();
                     ui::toggle::segmented(self.scene, pal, ControlSurface::Paper, self.measure, rect.right(), cy, &segments,
                         picked.unwrap_or(usize::MAX), chosen as f32, if enabled { "view:button" } else { "" });
+                    if self.page.narrow || self.page.coarse {
+                        self.scene.retain_hits_from(first_hit, |hit| {
+                            hit.rect.y = rect.y;
+                            hit.rect.h = rect.h.max(crate::tokens::TOUCH_TARGET);
+                            true
+                        });
+                    }
                 } else {
                     let label = if *multiple && picked.is_some() {
                         options.iter().filter(|o| selected(&o.value)).map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ")

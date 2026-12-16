@@ -185,11 +185,13 @@ pub(crate) fn section_header(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
 }
 
 
-pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, title: &str, fold: Option<(&str, bool)>) {
+pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, title: &str, fold: Option<(&str, bool)>, touch: bool) {
     if let Some((key, closed)) = fold {
         let face = Rect::new(rect.x - 4.0, rect.y, 22.0, rect.h);
         let icon = if closed { IconId::ChevRight } else { IconId::ChevDown };
-        icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon, ButtonHit::new("view:fold", key), (title, None));
+        let target = touch.then(|| Rect::new(face.x, rect.y + 32.0 - 44.0, 44.0, 44.0));
+        icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon,
+            ButtonHit { target, ..ButtonHit::new("view:fold", key) }, (title, None));
         section_header(scene, pal, Rect::new(face.right() + 4.0, rect.y, (rect.w - 26.0).max(0.0), rect.h), title);
     } else {
         section_header(scene, pal, rect, title);
