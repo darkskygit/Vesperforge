@@ -381,6 +381,15 @@ fn list_templates(node: &ViewNode) -> Option<impl Iterator<Item = &ViewNode> + C
     Some(templates.iter().chain(template.as_deref()))
 }
 
+/// A list of read-only captions, where notices may sit between the rows. Its captions join the label column
+/// of the section around it.
+fn caption_list(node: &ViewNode) -> bool {
+    list_templates(node).is_some_and(|rows| {
+        rows.clone().all(|row| matches!(row, ViewNode::Caption { .. } | ViewNode::Notice(_)))
+            && rows.into_iter().any(|row| matches!(row, ViewNode::Caption { .. }))
+    })
+}
+
 fn text_block(node: &ViewNode) -> bool {
     matches!(node, ViewNode::Text { .. })
         || list_templates(node).is_some_and(|mut rows| rows.all(|row| matches!(row, ViewNode::Text { .. })))
@@ -498,6 +507,7 @@ impl Draw<'_, '_> {
         let row = Rect::new(x, y, w, row_h);
         let metrics = self.row_metrics(row, false, nodes.iter().filter(|node| self.visible(node, None)).map(|node| (node, None)));
         let mut section_seen = false;
+        let shared_captions = if prefix == "side" { self.shared_caption_columns(nodes, row) } else { vec![None; nodes.len()] };
         self.scene.push_clip(rect);
         for (i, node) in nodes.iter().enumerate() {
             if !self.visible(node, None) { continue; }
@@ -517,7 +527,8 @@ impl Draw<'_, '_> {
                 let x = x + inset;
                 let w = (w - 2.0 * inset).max(1.0);
                 let row = Rect { x, w, ..row };
-                let metrics = self.section_metrics(row, &shown);
+                let mut metrics = self.section_metrics(row, &shown);
+                if let Some(caption) = shared_captions[i] { metrics.caption = caption; }
                 let start = y;
                 let divide = prefix == "side" && section_seen;
                 y += if divide { 1.0 } else { 0.0 };
@@ -720,6 +731,50 @@ impl Draw<'_, '_> {
         height
     }
 
+    /// Reads the count override and the right text of a group header. Each part shows only when every row
+    /// of the group gives the same nonempty value, so the header never states one row's value for the group.
+    fn group_meta(&self, expr: &str, rows: &[(String, &Value, &ViewNode)]) -> (String, String) {
+        let parts: Vec<_> = rows.iter().map(|(_, item, _)| match self.value(expr, Some(item)) {
+            Value::String(right) => (String::new(), right),
+            Value::Array(parts) => (
+                parts.first().and_then(Value::as_str).unwrap_or_default().to_owned(),
+                parts.get(1).and_then(Value::as_str).unwrap_or_default().to_owned(),
+            ),
+            _ => Default::default(),
+        }).collect();
+        let shared = |part: fn(&(String, String)) -> &String| {
+            let first = parts.first().map(part).cloned().unwrap_or_default();
+            if parts.iter().all(|row| *part(row) == first) { first } else { String::new() }
+        };
+        (shared(|row| &row.0), shared(|row| &row.1))
+    }
+
+    /// Gives consecutive sidebar sections that hold only read-only captions one label column, so their values
+    /// share one axis. A section with fields or without captions ends the run. Hidden and folded sections are
+    /// skipped.
+    fn shared_caption_columns(&self, nodes: &[ViewNode], row: Rect) -> Vec<Option<f32>> {
+        let mut shared = vec![None; nodes.len()];
+        let mut run: Vec<(usize, f32)> = Vec::new();
+        let mut close = |run: &mut Vec<(usize, f32)>| {
+            let width = run.iter().map(|(_, width)| *width).fold(0.0, f32::max);
+            for (i, _) in run.drain(..) { shared[i] = Some(width); }
+        };
+        for (i, node) in nodes.iter().enumerate() {
+            if !self.visible(node, None) { continue; }
+            let ViewNode::Section { children, collapsible, open, surface, .. } = node else { close(&mut run); continue };
+            if *collapsible && !self.local[&format!("side{i}")].as_bool().unwrap_or(*open) { continue; }
+            let inset = if *surface == SurfaceStyle::Card { 8.0 } else { 0.0 };
+            let row = Rect { x: row.x + inset, w: (row.w - 2.0 * inset).max(1.0), ..row };
+            let shown: Vec<_> = children.iter().enumerate().filter(|(_, child)| self.visible(child, None)).collect();
+            if shown.is_empty() { continue; }
+            let metrics = self.section_metrics(row, &shown);
+            if metrics.has_fields || metrics.caption <= 0.0 { close(&mut run); continue; }
+            run.push((i, metrics.caption));
+        }
+        close(&mut run);
+        shared
+    }
+
     fn row_metrics<'a>(&self, rect: Rect, list: bool, rows: impl Iterator<Item = (&'a ViewNode, Option<&'a Value>)> + Clone) -> RowMetrics {
         let phone = self.scene.viewport_width() < PHONE_BREAKPOINT;
         let touch = self.touch();
@@ -768,8 +823,7 @@ impl Draw<'_, '_> {
         let mut metrics = self.row_metrics(rect, false, rows.iter().map(|(_, row)| (*row, None)));
         for (_, node) in rows {
             let ViewNode::List { source, surface: SurfaceStyle::Plain, .. } = node else { continue };
-            let Some(templates) = list_templates(node) else { continue };
-            if !templates.clone().all(|row| matches!(row, ViewNode::Caption { .. })) { continue; }
+            let Some(templates) = list_templates(node).filter(|_| caption_list(node)) else { continue };
             let items = self.value(source, None);
             for item in items.as_array().into_iter().flatten() {
                 if let Some(row) = templates.clone().find(|node| self.visible(node, Some(item))) {
@@ -861,7 +915,7 @@ impl Draw<'_, '_> {
                 let rect = if card { Rect { x: rect.x + 8.0, w: (rect.w - 16.0).max(1.0), ..rect } } else { rect };
                 let mut list_metrics = self.row_metrics(rect, true, groups.iter().flat_map(|(_, rows)| rows.iter()
                     .map(|(_, item, node)| (*node, Some(*item)))));
-                if !card && list_templates(node).is_some_and(|mut rows| rows.all(|node| matches!(node, ViewNode::Caption { .. }))) {
+                if !card && caption_list(node) {
                     list_metrics.caption = list_metrics.caption.max(metrics.caption);
                     list_metrics.has_fields |= metrics.has_fields;
                 }
@@ -877,7 +931,7 @@ impl Draw<'_, '_> {
                     if card && group_index > 0 { y += 8.0; }
                     let top = y;
                     if card { y += 8.0; }
-                    let meta = group_meta.as_deref().map(|expr| self.value(expr, Some(rows[0].1)));
+                    let meta = group_meta.as_deref().map(|expr| self.group_meta(expr, &rows));
                     if !group.is_empty() || meta.is_some() {
                         if tiles || meta.is_some() {
                             if group_index > 0 && !card {
@@ -887,12 +941,8 @@ impl Draw<'_, '_> {
                             }
                             let count = format!("{} {}", rows.len(), if rows.len() == 1 { "image" } else { "images" });
                             let (count, right) = match meta.as_ref() {
-                                Some(Value::String(right)) => (count.as_str(), right.as_str()),
-                                Some(Value::Array(parts)) => (
-                                    parts.first().and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or(&count),
-                                    parts.get(1).and_then(Value::as_str).unwrap_or_default(),
-                                ),
-                                _ => (if group_meta.is_some() { count.as_str() } else { "" }, ""),
+                                Some((left, right)) => (if left.is_empty() { count.as_str() } else { left.as_str() }, right.as_str()),
+                                None => ("", ""),
                             };
                             ui::row::tile_group(self.scene, self.pal, self.measure, Rect { y, h: 28.0, ..rect },
                                 &group, count, right);
@@ -998,6 +1048,14 @@ impl Draw<'_, '_> {
                     let preferred = self.control_width(control, item);
                     face.w = face.w.min(crate::tokens::pointer_size(preferred, touch));
                 }
+                if title.is_empty() && let ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, .. } = control.as_ref()
+                    && !action.opens_url()
+                {
+                    // A ghost text button in an unlabelled field starts its text on the label edge. The face keeps
+                    // its width, so the touch target does not shrink.
+                    let text_w = self.measure.measure_width(&self.text(label, item), TypeRole::Ui.metrics().size, false);
+                    face.x = label_rect.x - (face.w - text_w).max(0.0) * 0.5;
+                }
                 self.control_in(control, face, id, item, ControlPlacement::Field { options });
                 let mut h = face.bottom() - rect.y + if multiline_h.is_some() { 6.0 } else { 0.0 };
                 if let Some(notice) = notice {
@@ -1043,8 +1101,11 @@ impl Draw<'_, '_> {
                 let value_x = if metrics.has_fields { rect.x + metrics.label }
                     else if label.is_empty() { indented.x }
                     else { rect.x + metrics.caption };
-                ui::row::workbench_caption(self.scene, self.pal, self.measure, rect, indented.x, value_x,
-                    &label, &value, &badge, action.is_some());
+                // The caption chevron sits 6 px inside the row edge. Pull it in so its center matches the field
+                // options button center.
+                let chevron_inset = if action.is_some() { ui::row::options_width(touch) * 0.5 - 6.0 } else { 0.0 };
+                ui::row::workbench_caption(self.scene, self.pal, self.measure, Rect { w: rect.w - chevron_inset, ..rect },
+                    indented.x, value_x, &label, &value, &badge, action.is_some());
                 if hit { ui::hit(self.scene, rect, "view:button", id); }
                 h
             }
@@ -2444,5 +2505,103 @@ mod tests {
         }, false);
         assert!(scene.dom_anchors.iter().any(|a| a.visible && matches!(&a.kind,
             DomAnchorKind::SurfaceIframe { entrypoint, .. } if entrypoint == "/plugins/studio/surfaces/canvas.html")));
+    }
+
+    #[test]
+    fn unlabelled_ghost_text_starts_on_the_label_edge_and_caption_chevron_centers_on_field_options() {
+        let set = json!({"kind":"set_local","key":"value"});
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"edges","title":"Edges","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"field","label":"Pick","control":{"kind":"choice","value":"null",
+                    "options":[{"label":"X","value":"x","badge":"Hint"},{"label":"Y","value":"y"}],"on_change":set}},
+                {"kind":"caption","label":"Outfit","value":"Winter coat","action":set},
+                {"kind":"field","label":"","control":{"kind":"button","label":"+ New slot","variant":"ghost","action":set}}
+            ]}]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let measure = CachedTextMeasurer::new();
+        let size = TypeRole::Ui.metrics().size;
+        for (width, target_w) in [(960.0, 24.0), (390.0, 44.0)] {
+            let scene = draw_page(&mut app, view.clone(), false, width, 800.0, false);
+            let hit = |payload: &str, action: &str| scene.hit_regions.iter()
+                .find(|hit| hit.payload == payload && hit.action == action).unwrap().rect;
+            let text_x = |label: &str| scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Text { text, x, .. } if text == label => Some(*x),
+                _ => None,
+            }).unwrap();
+            assert_eq!(text_x("Pick"), 16.0);
+            let slot_left = text_x("+ New slot") - measure.measure_width("+ New slot", size, false) * 0.5;
+            assert!((slot_left - 16.0).abs() < 0.01, "{width}: {slot_left}");
+            assert!(hit("s0/2", "view:button").w >= target_w);
+            let options = hit("s0/0", "view:menu");
+            let chevron = scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Icon { id: IconId::ChevRight, rect, .. } => Some(*rect),
+                _ => None,
+            }).unwrap();
+            assert_eq!(chevron.x + chevron.w * 0.5, options.x + options.w * 0.5, "{width}");
+        }
+    }
+
+    #[test]
+    fn group_header_shows_only_meta_that_every_row_shares() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"rows":[
+            {"group":"Same","title":"a1","meta":"model-a"}, {"group":"Same","title":"a2","meta":"model-a"},
+            {"group":"Mixed","title":"b1","meta":"2×"}, {"group":"Mixed","title":"b2"},
+            {"group":"Seeds","title":"c1","meta":["2 values","seed 1"]}, {"group":"Seeds","title":"c2","meta":["2 values","seed 2"]}
+        ]}}));
+        let view = serde_json::from_value(json!({
+            "id":"groups","title":"Groups","data":{"rows":"state.rows"},"spec":{"sections":[
+                {"kind":"section","children":[{"kind":"list","source":"$doc.rows","group_by":"$item.group",
+                    "group_meta":"$item.meta","template":{"kind":"item","title":"{$item.title}"}}]}
+            ]}
+        })).unwrap();
+        let scene = draw_at_width(&mut app, view, false, 1440.0);
+        let count = |label: &str| scene.commands.iter()
+            .filter(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label)).count();
+        assert_eq!(count("model-a"), 1);
+        assert_eq!(count("2×"), 0);
+        assert_eq!(count("2 images"), 2);
+        assert_eq!(count("2 values"), 1);
+        assert_eq!((count("seed 1"), count("seed 2")), (0, 0));
+    }
+
+    #[test]
+    fn consecutive_sidebar_caption_sections_share_one_value_axis() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"picks":[
+            {"label":"Character","value":"Mira","depth":0}, {"label":"Hat","value":"Beret","depth":1},
+            {"label":"Outfit","value":"Winter coat","depth":0,"note":"Winter coat changed"}
+        ]}}));
+        let set = json!({"kind":"set_local","key":"value"});
+        let view = serde_json::from_value(json!({
+            "id":"image","title":"Image","data":{"picks":"state.picks"},"spec":{
+                "sections":[{"kind":"section","children":[{"kind":"caption","label":"Main","value":"Body"}]}],
+                "sidebar":[
+                    {"kind":"section","title":"Selections","children":[{"kind":"list","source":"$doc.picks","templates":[
+                        {"kind":"notice","text":"{$item.note}","tone":"warning","when":"$item.note != null"},
+                        {"kind":"caption","label":"{$item.label}","value":"{$item.value}","indent":"$item.depth"}]}]},
+                    {"kind":"section","title":"Frozen settings","children":[
+                        {"kind":"caption","label":"Model","value":"model-x"}, {"kind":"caption","label":"Seed","value":"8208"}]},
+                    {"kind":"section","title":"Edit","children":[
+                        {"kind":"field","label":"Name","control":{"kind":"input","value":"null","on_submit":set}},
+                        {"kind":"caption","label":"Note","value":"Kept"}]}
+                ]
+            }
+        })).unwrap();
+        let scene = draw_at_width(&mut app, view, false, 1440.0);
+        let text_x = |label: &str| scene.commands.iter().find_map(|cmd| match cmd {
+            DrawCommand::Text { text, x, .. } if text == label => Some(*x),
+            _ => None,
+        }).unwrap();
+        let measure = CachedTextMeasurer::new();
+        let size = TypeRole::Ui.metrics().size;
+        let widest = ["Character", "Model", "Seed"].map(|label| measure.measure_width(label, size, false))
+            .into_iter().chain([14.0 + measure.measure_width("Hat", size, false)]).fold(0.0, f32::max);
+        let axis = 16.0 + widest + 12.0;
+        for value in ["Mira", "Beret", "model-x", "8208"] {
+            assert_eq!(text_x(value), axis, "{value}");
+        }
+        assert_eq!(text_x("Kept"), 16.0 + 112.0);
     }
 }
