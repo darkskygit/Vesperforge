@@ -270,8 +270,7 @@ Array attention_single_row_cohort(const Model& model,
                                   const Array& inv_freqs,
                                   const std::vector<Session*>& sessions,
                                   std::vector<LaneSharedAttn>& shared_attns,
-                                  int swa_valid_start,
-                                  bool shard_prefill) {
+                                  int swa_valid_start, bool shard_prefill, bool use_nax_sparse_attn = false) {
     const auto& cfg = model.config;
     const auto& weights = model.weights;
     const int width = x.shape(0);
@@ -338,7 +337,7 @@ Array attention_single_row_cohort(const Model& model,
         split_lanes, weights.get(attn_prefix + ".attn_sink"),
         cfg.swa_main_group_size, cfg.global_kv_group_size,
         &q_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
-        &inv_freqs, cfg.rope_head_dim);
+        &inv_freqs, cfg.rope_head_dim, use_nax_sparse_attn);
 }
 
 std::pair<Array, Array> run_layer_cohort(const Model& model,
@@ -479,7 +478,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
                                                shared_attns, swa_valid_start,
-                                               shard_prefill);
+                                               shard_prefill, use_verify_nax);
         }
         std::optional<Array> q_all_rot;
         std::vector<Array> batched_swa_sources;
@@ -608,7 +607,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 split_lanes, model.weights.get(ap + ".attn_sink"),
                 cfg.swa_main_group_size, cfg.global_kv_group_size,
                 &*q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
-                &inv_freqs, cfg.rope_head_dim);
+                &inv_freqs, cfg.rope_head_dim, use_verify_nax);
         }
         const Array& q_src = q_all_rot ? *q_all_rot : q_all;
         std::vector<Array> o_parts;
@@ -654,7 +653,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         model.weights, lp, inv_freqs);
                     o_parts.push_back(attention_run_exact_rows(
                         rows, start_positions[i], cfg, model.weights.get(ap + ".attn_sink"),
-                        single_row_mqa8, verify_split));
+                        single_row_mqa8, verify_split, use_verify_nax));
                 } else if (verify_split && len == 1) {
                     const auto lane = attention_prepare_lane_after_swa(
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
@@ -664,7 +663,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     const auto o_lane = sparse_attn_split_gpu(
                         {&lane, 1}, model.weights.get(ap + ".attn_sink"),
                         cfg.swa_main_group_size, cfg.global_kv_group_size,
-                        nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
+                        nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim, use_verify_nax);
                     o_parts.push_back(o_lane);
                 } else {
                     const auto lane = attention_prepare_lane_after_swa(
@@ -695,7 +694,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                                    start_positions[i], layer, *sessions[i],
                                                                    shared_attns[i], model.weights, lp, inv_freqs,
-                                                                   single_row_mqa8, verify_split));
+                                                                   single_row_mqa8, verify_split, use_verify_nax));
                 } else if (verify_split && len == 1) {
                     const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                              start_positions[i], layer, *sessions[i],
@@ -703,8 +702,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              exact_lanes, skip_owner_compress, swa_valid_start,
                                                              shard_prefill);
                     const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
-                                                              cfg.swa_main_group_size, cfg.global_kv_group_size,
-                                                              nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
+                                                              cfg.swa_main_group_size, cfg.global_kv_group_size, nullptr,
+                                                              nullptr, &lane.inv_freqs, cfg.rope_head_dim, use_verify_nax);
                     o_parts.push_back(o_lane);
                 } else {
                     o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
@@ -721,8 +720,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          ? &*q_all_rot
                                          : nullptr;
             return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
-                                         cfg.swa_main_group_size, cfg.global_kv_group_size,
-                                         batched_q, nullptr, &split_lanes.front().inv_freqs, cfg.rope_head_dim);
+                                         cfg.swa_main_group_size, cfg.global_kv_group_size, batched_q, nullptr,
+                                         &split_lanes.front().inv_freqs, cfg.rope_head_dim, use_verify_nax);
         }
         return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     }();

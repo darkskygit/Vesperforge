@@ -33,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
@@ -6902,6 +6903,282 @@ void test_verify_nax_wide_decode_and_rollback() {
     std::printf("  [VerifyNAX] PASSED\n");
 }
 
+void test_sparse_split_nax_decode() {
+    const bool has_nax = mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    constexpr int num_heads = 64;
+    constexpr int head_dim = 512;
+    constexpr int swa_gs = 32;
+    constexpr int global_gs = 16;
+    constexpr int rope_dim = 64;
+    constexpr int ring_size = 256;
+    constexpr int bank_rows = 512;
+    const auto calls = [] { return nax_sparse_split_calls(); };
+    const Array inv_freqs = rope::inv_freqs_array(rope::compute_inv_freqs(rope_dim, 1000000.0f, 0, 1.0f, 32, 1));
+    mx::eval(inv_freqs);
+
+    // Poison recycled Metal buffers with NaN before NAX dispatches to catch any out-of-bounds 0*NaN read.
+    {
+        auto poison = mx::full({4, 64, 512}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        mx::eval(poison);
+        mx::synchronize();
+    }
+
+    auto verify_pair = [&](const std::vector<SparseAttnLane>& lanes, const Array& sink,
+                           const Array* q_batched, const Array* topk_batched,
+                           const Array* freqs_ptr, int rdim, const std::string& label,
+                           bool expect_nax, bool check_all_zero = false) {
+        const int h_cnt = q_batched ? q_batched->shape(1) : lanes[0].q.shape(1);
+        const int d_cnt = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
+        const auto before = calls();
+        auto exact_out = sparse_attn_split_gpu(lanes, sink, swa_gs, global_gs, q_batched, topk_batched,
+                                               freqs_ptr, rdim, false);
+        mx::eval(exact_out);
+        require_true(calls() == before, label + ": exact path must not invoke NAX");
+
+        auto nax_out = sparse_attn_split_gpu(lanes, sink, swa_gs, global_gs, q_batched, topk_batched,
+                                             freqs_ptr, rdim, true);
+        mx::eval(nax_out);
+        const uint64_t delta = calls() - before;
+        if (!expect_nax) {
+            require_true(delta == 0, label + ": fallback path must not increment NAX counter");
+            require_true(compare_exact_bf16(exact_out, nax_out, label + " fallback 0-ULP").equal,
+                         label + ": fallback path must be 0-ULP identical to exact");
+            return;
+        }
+        require_true(delta == 1, label + ": NAX path did not increment call counter");
+
+        // Compare exact_out against stock 0-ULP sparse_attn_gpu (+ inverse RoPE) on lane 0.
+        {
+            const auto& l0 = lanes[0];
+            Array q0 = q_batched ? mx::slice(*q_batched, {0, 0, 0}, {1, h_cnt, d_cnt}) : l0.q;
+            Array tk0 = topk_batched ? mx::slice(*topk_batched, {0, 0}, {1, topk_batched->shape(1)}) : l0.topk_idxs;
+            Array stock0 = sparse_attn_gpu(q0, l0.swa_src, l0.global_main, tk0, sink, l0.start_pos,
+                                           l0.window_size, l0.ring_size, l0.swa_valid_start, l0.swa_base,
+                                           l0.use_ring, l0.has_global, swa_gs, global_gs);
+            if (freqs_ptr != nullptr && rdim > 0) {
+                stock0 = rope::apply_partial_traditional_gpu(stock0, *freqs_ptr, l0.start_pos, 1, rdim, true);
+            }
+            Array exact0 = mx::slice(exact_out, {0, 0, 0}, {1, h_cnt, d_cnt});
+            mx::eval(stock0, exact0);
+            require_true(compare_exact_bf16(stock0, exact0, label + " exact vs stock").equal,
+                         label + ": exact split path drifted from stock 0-ULP");
+        }
+
+        const size_t n = exact_out.size();
+        const auto* rptr = exact_out.data<mx::bfloat16_t>();
+        const auto* nptr = nax_out.data<mx::bfloat16_t>();
+        double sq_err = 0.0, sq_ref = 0.0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const float rv = static_cast<float>(rptr[i]);
+            const float nv = static_cast<float>(nptr[i]);
+            require_true(std::isfinite(nv), label + ": non-finite output in NAX sparse split");
+            if (check_all_zero) {
+                require_true(nv == 0.0f, label + ": fully masked row must be exact zero");
+            }
+            const float d = std::fabs(nv - rv);
+            max_abs = std::max(max_abs, d);
+            sq_err += static_cast<double>(d) * d;
+            sq_ref += static_cast<double>(rv) * rv;
+        }
+        const double rel_l2 = (sq_ref > 0.0) ? std::sqrt(sq_err / sq_ref) : std::sqrt(sq_err);
+        require_true(max_abs <= 5e-3f, label + ": max_abs exceeded tolerance");
+        require_true(rel_l2 <= 5e-3, label + ": rel_L2 exceeded tolerance");
+    };
+
+    const Array empty_q(0.0f);
+    // 1. Full widths W=1, 4, 16, 32 (both independent and shared KV, exercising single-chunk and wide-PV).
+    for (int width : {1, 4, 16, 32}) {
+        for (bool shared_kv : {false, true}) {
+            const int kv_count = shared_kv ? 1 : width;
+            std::vector<Array> swas, globs;
+            swas.reserve(static_cast<size_t>(kv_count));
+            globs.reserve(static_cast<size_t>(kv_count));
+            for (int k = 0; k < kv_count; ++k) {
+                swas.push_back(quant::pack_fp8_ue8m0_gpu(
+                    synth_array({ring_size, head_dim}, mx::bfloat16, 9200u + width * 31u + k, 0.5f), swa_gs));
+                globs.push_back(quant::pack_fp4_e4m3_gpu(
+                    synth_array({bank_rows, head_dim}, mx::bfloat16, 9400u + width * 31u + k, 0.5f), global_gs));
+            }
+            auto q = synth_array({width, num_heads, head_dim}, mx::bfloat16, 9600u + width, 0.7f);
+            auto sink = synth_array({num_heads}, mx::float32, 9700u + width, 2.0f);
+            constexpr int topk_k = 137;  // non-multiple of 32 to stress tail zero-padding
+            std::vector<int32_t> tk_vals(static_cast<size_t>(width) * topk_k);
+            for (int w = 0; w < width; ++w) {
+                for (int i = 0; i < topk_k; ++i) {
+                    tk_vals[static_cast<size_t>(w) * topk_k + i] = ((i + w) % 19 == 0) ? -1 : ((i * 73 + w * 17) % bank_rows);
+                }
+            }
+            Array topk(tk_vals.data(), {width, topk_k}, mx::int32);
+            std::vector<SparseAttnLane> lanes;
+            lanes.reserve(static_cast<size_t>(width));
+            for (int w = 0; w < width; ++w) {
+                const int ki = shared_kv ? 0 : w;
+                const int pos = 4096 + w;
+                lanes.push_back({empty_q, swas[ki], globs[ki], mx::slice(topk, {w, 0}, {w + 1, topk_k}),
+                                 inv_freqs, pos, 128, ring_size, pos - 127, 0, true, true});
+            }
+            verify_pair(lanes, sink, &q, &topk, &inv_freqs, rope_dim,
+                        "nax-split W=" + std::to_string(width) + (shared_kv ? " shared" : " indep"), has_nax);
+        }
+    }
+
+    // 2. Geometry fallbacks on NAX: H != 64 (H=32, D=512) and D != 512 (H=64, D=256) stay 0-ULP.
+    for (const auto [fh, fd, name] : std::array<std::tuple<int, int, const char*>, 2>{
+             {{32, 512, "fallback-H32-D512"}, {64, 256, "fallback-H64-D256"}}}) {
+        auto swa = quant::pack_fp8_ue8m0_gpu(synth_array({ring_size, fd}, mx::bfloat16, 9750u + fh, 0.5f), swa_gs);
+        auto glob = quant::pack_fp4_e4m3_gpu(synth_array({64, fd}, mx::bfloat16, 9760u + fd, 0.5f), global_gs);
+        auto q = synth_array({2, fh, fd}, mx::bfloat16, 9770u + fh, 0.7f);
+        auto sink = synth_array({fh}, mx::float32, 9780u + fd, 2.0f);
+        Array tk = mx::reshape(mx::arange(64, mx::int32), {2, 32});
+        std::vector<SparseAttnLane> flanes{
+            {empty_q, swa, glob, mx::slice(tk, {0, 0}, {1, 32}), inv_freqs, 400, 128, ring_size, 273, 0, true, true},
+            {empty_q, swa, glob, mx::slice(tk, {1, 0}, {2, 32}), inv_freqs, 401, 128, ring_size, 274, 0, true, true},
+        };
+        verify_pair(flanes, sink, &q, &tk, &inv_freqs, rope_dim, name, false);
+    }
+
+    // 3. Boundary cases: fully masked row, negative swa_origin causal draft steps, and ragged mixed cohort.
+    {
+        auto swa = quant::pack_fp8_ue8m0_gpu(synth_array({ring_size, head_dim}, mx::bfloat16, 9801u, 0.5f), swa_gs);
+        auto glob = quant::pack_fp4_e4m3_gpu(synth_array({bank_rows, head_dim}, mx::bfloat16, 9802u, 0.5f), global_gs);
+        auto sink = synth_array({num_heads}, mx::float32, 9803u, 2.0f);
+
+        // 3a. Fully masked row (all SWA expired, all global topk == -1) -> exact 0.0f.
+        auto q1 = synth_array({1, num_heads, head_dim}, mx::bfloat16, 9804u, 0.7f);
+        Array tk_masked = mx::full({1, 37}, -1, mx::int32);
+        std::vector<SparseAttnLane> masked_lanes{
+            {q1, swa, glob, tk_masked, inv_freqs, 200, 128, ring_size, 250, 0, true, true}};
+        verify_pair(masked_lanes, sink, nullptr, nullptr, &inv_freqs, rope_dim,
+                    "nax-split fully-masked", has_nax, true);
+
+        // 3b. Shared-SWA causal draft steps with 0 < start_pos < window_size - 1 (negative swa_origin half-block mask).
+        auto q_draft = synth_array({4, num_heads, head_dim}, mx::bfloat16, 9806u, 0.7f);
+        Array tk_none = mx::full({1, 1}, -1, mx::int32);
+        std::vector<SparseAttnLane> draft_lanes;
+        for (int r = 0; r < 4; ++r) {
+            draft_lanes.push_back({empty_q, swa, glob, tk_none, inv_freqs,
+                                   17 + r, 128, ring_size, 0, 0, true, false});
+        }
+        verify_pair(draft_lanes, sink, &q_draft, nullptr, &inv_freqs, rope_dim,
+                    "nax-split neg-swa-origin", has_nax);
+
+        // 3c. Ragged mixed cohort: start_pos==0 SWA-only + tail-19 SWA+Global + fully-masked lane + no-RoPE check.
+        auto q_rag = synth_array({3, num_heads, head_dim}, mx::bfloat16, 9805u, 0.7f);
+        std::vector<int32_t> tk19(19);
+        for (int i = 0; i < 19; ++i) tk19[static_cast<size_t>(i)] = (i % 5 == 0) ? -1 : (i * 23 % bank_rows);
+        Array tk_small(tk19.data(), {1, 19}, mx::int32);
+        std::vector<SparseAttnLane> ragged_lanes{
+            {mx::slice(q_rag, {0, 0, 0}, {1, num_heads, head_dim}), swa, glob, tk_none, inv_freqs,
+             0, 128, ring_size, 0, 0, true, false},
+            {mx::slice(q_rag, {1, 0, 0}, {2, num_heads, head_dim}), swa, glob, tk_small, inv_freqs,
+             512, 19, ring_size, 494, 0, true, true},
+            {mx::slice(q_rag, {2, 0, 0}, {3, num_heads, head_dim}), swa, glob, tk_masked, inv_freqs,
+             300, 64, ring_size, 310, 0, true, true},
+        };
+        verify_pair(ragged_lanes, sink, nullptr, nullptr, &inv_freqs, rope_dim, "nax-split ragged-rope", has_nax);
+        verify_pair(ragged_lanes, sink, nullptr, nullptr, nullptr, 0, "nax-split ragged-norope", has_nax);
+    }
+
+    // 4. Minimal H=64, D=512 model gate: R=15 stays 0-ULP (0 NAX hits), R=16 hits NAX on every layer
+    //    and rolls back through SessionTransaction to exact at 0-ULP.
+    {
+        auto cfg = Config::mini_4();
+        cfg.num_heads = 64;
+        cfg.head_dim = 512;
+        cfg.rope_head_dim = 64;
+        cfg.o_groups = 4;
+        cfg.engram_layers.clear();
+        auto model = build_mini_model(cfg, 9881u);
+        const SnapshotIdentity identity{9883u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        Session seed_session(cfg);
+        std::vector<Session*> seed_lanes{&seed_session};
+        std::vector<Array> seed_logits;
+        std::vector<int32_t> prompt(static_cast<size_t>(cfg.window_size) + 4);
+        std::iota(prompt.begin(), prompt.end(), 11);
+        forward_prefill_cohort(model, seed_lanes, {{prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, seed_logits);
+        const auto blocks = export_blocks(seed_session, identity);
+        const auto anchor = export_anchor(seed_session, identity);
+
+        auto run_width = [&](int width, bool check_rollback) {
+            std::vector<Session> exact_s, cand_s;
+            exact_s.reserve(static_cast<size_t>(width));
+            cand_s.reserve(static_cast<size_t>(width));
+            std::vector<Session*> exact_p, cand_p;
+            std::vector<uint64_t> marks;
+            std::vector<int32_t> toks;
+            for (int i = 0; i < width; ++i) {
+                exact_s.emplace_back(cfg);
+                cand_s.emplace_back(cfg);
+                import_snapshot(exact_s.back(), blocks, anchor, identity);
+                import_snapshot(cand_s.back(), blocks, anchor, identity);
+                if (check_rollback) {
+                    marks.push_back(vf::transaction::savepoint(cand_s.back(), model, true));
+                }
+                exact_p.push_back(&exact_s.back());
+                cand_p.push_back(&cand_s.back());
+                toks.push_back((19 + i * 3) % cfg.vocab_size);
+            }
+            Array exact_lg(0.0f), cand_lg(0.0f);
+            forward_decode_batch(model, exact_p, toks, nullptr, nullptr, vf::precision::exact, exact_lg);
+            const auto before = calls();
+            forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::c_ds41_verify_nax, cand_lg);
+            const uint64_t delta = calls() - before;
+            if (width < kVerifyNaxMinRows) {
+                require_true(delta == 0, "H=64 D=512 R=15 must not invoke NAX sparse attention");
+                require_true(compare_exact_f32(exact_lg, cand_lg, "H=64 D=512 R=15 decode").equal,
+                             "H=64 D=512 R=15 must match exact at 0-ULP");
+            } else {
+                const uint64_t expected = has_nax ? static_cast<uint64_t>(cfg.num_layers) : 0u;
+                require_true(delta == expected, "H=64 D=512 R=16 NAX sparse attention hit count mismatch");
+                auto cand_f32 = mx::contiguous(mx::astype(cand_lg, mx::float32));
+                mx::eval(cand_f32);
+                const auto* cp = cand_f32.data<float>();
+                for (size_t i = 0; i < cand_f32.size(); ++i) {
+                    require_true(std::isfinite(cp[i]), "H=64 D=512 R=16 NAX decode produced non-finite logits");
+                }
+                if (!has_nax) {
+                    require_true(compare_exact_f32(exact_lg, cand_lg, "H=64 D=512 non-NAX R=16 decode").equal,
+                                 "H=64 D=512 non-NAX R=16 must match exact at 0-ULP");
+                }
+                if (check_rollback) {
+                    for (int i = 0; i < width; ++i) {
+                        vf::transaction::rollback(cand_s[i], marks[i]);
+                    }
+                    Array replay_lg(0.0f);
+                    const auto before_replay = calls();
+                    forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::exact, replay_lg);
+                    require_true(calls() == before_replay, "exact rollback replay must not invoke NAX");
+                    require_true(compare_exact_f32(exact_lg, replay_lg, "H=64 D=512 R=16 rollback").equal,
+                                 "H=64 D=512 R=16 rollback replay must match exact at 0-ULP");
+                }
+            }
+        };
+        run_width(15, false);
+        run_width(16, true);
+    }
+
+    // 5. Thread-local isolation: mutating or resetting nax_sparse_split_calls() on thread A
+    //    must not affect thread B.
+    {
+        const uint64_t saved = nax_sparse_split_calls();
+        nax_sparse_split_calls() = 42u;
+        uint64_t seen_on_worker = 999u;
+        std::thread worker([&] {
+            seen_on_worker = nax_sparse_split_calls();
+            nax_sparse_split_calls() = 7u;
+            nax_sparse_split_calls() = 0u;
+        });
+        worker.join();
+        require_true(seen_on_worker == 0u, "worker thread must start with zero thread_local counter");
+        require_true(nax_sparse_split_calls() == 42u, "worker thread reset must not affect caller thread");
+        nax_sparse_split_calls() = saved;
+    }
+
+    std::printf("[NAX Sparse Split Decode] PASS\n");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -6988,6 +7265,7 @@ int main(int argc, char** argv) {
         test_gate_e_dspark_contract_oracle();
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
+        test_sparse_split_nax_decode();
         test_verify_nax_affine_woa_row_boundary();
         test_verify_nax_readout_engram_indexer();
         test_verify_nax_wide_decode_and_rollback();
