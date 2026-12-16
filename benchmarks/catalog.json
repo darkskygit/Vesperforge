@@ -349,9 +349,10 @@
           "weights": "SafeTensors",
           "context": "200K",
           "contextNote": "8K to 200K engineering sessions",
-          "checkpoint": "iQ-MLX 3.0 bpw SafeTensors",
+          "checkpoint": "oQ2.5e-mtp SafeTensors",
           "publicCheckpoints": {
             "vf": [
+              "mlx-community/DeepSeek-V4.1-Flash-1214-oQ2.5e-mtp",
               "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw"
             ]
           },
