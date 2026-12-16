@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Collect one width of paired evidence for fast_gate.py evaluate.
+
+Use the same scope arguments as fast_gate.py plan-matrix. Keep workloads,
+reference answers, grading rules and sampling settings in the frozen suite.
+The collector sends a versioned request to vesperforge-lossy-gate. See
+--help for the probe contract and --dry-run for the four batch commands.
+"""
+
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+if __package__:
+    from . import fast_gate as gate
+else:
+    import fast_gate as gate
+
+PROBE_FLAG = "--fast-gate-v1"
+CANDIDATE_ENV = "VESPERFORGE_CANDIDATE_PLAN"
+KINDS = ("comparison", "replay")
+MAX_BATCH_WIDTH = 32
+
+PROBE_HELP = """
+The probe command receives one JSON object on stdin with suite_json (the
+original manifest text, including fixtures) and matrix (scope, cells and arm
+commands). It runs the paired cases and returns one schema v1 record per
+case on stdout as JSONL. The collector supplies the scope header. Each arm
+command is an argv array for the offline batch CLI. Apply its environment
+changes to a copy of the probe environment, removing keys with null values.
+The collector clears VESPERFORGE_, MLX_, METAL_ and MTL_ overrides before
+starting the probe. DYLD_ settings are available for pinned runtime libraries.
+Use the same frozen workloads across arms, including the victim schedule,
+neighbor lanes, target tokens, rubric and sampling seeds. Measure route and
+coverage from the engine. The probe must implement the 1-ULP logit control,
+full-prefix cross-checkpoint scoring and the closed-loop tool replay. The
+collector reports a missing probe when the binary lacks this command.
+
+Run fast_gate.py evaluate --suite MANIFEST --records RECEIPT on the output.
+See that command's help for the schema and certification requirements.
+"""
+
+
+def same_path(left, right):
+    return left.resolve() == right.resolve() or (
+        left.exists() and right.exists() and left.samefile(right)
+    )
+
+
+def validate_output(args):
+    if args.out is None or args.out == "-":
+        return
+    if args.out == "":
+        raise ValueError("--out must not be empty")
+    out = Path(args.out)
+    sources = (
+        ("--suite", args.suite),
+        ("--model", args.model),
+        ("--lower-model", args.lower_model),
+        ("--draft-model", args.draft_model),
+        ("--vf-bin", shutil.which(args.vf_bin) or args.vf_bin),
+        ("--gate-bin", shutil.which(args.gate_bin) or args.gate_bin),
+    )
+    for flag, source in sources:
+        if source is not None and same_path(out, Path(source)):
+            raise ValueError(f"--out must differ from {flag}")
+    if out.is_dir():
+        raise ValueError("--out must point to a file")
+    if not out.parent.is_dir():
+        raise ValueError("--out parent directory must exist")
+
+
+def command_matrix(args, suite_data):
+    for field in ("model", "lower_model", "draft_model", "vf_bin", "gate_bin"):
+        if getattr(args, field) == "":
+            raise ValueError(f"--{field.replace('_', '-')} must not be empty")
+    if args.draft_quant is not None and args.draft_model is None:
+        raise ValueError("--draft-quant requires --draft-model")
+    if (args.model is not None and args.lower_model is not None
+            and same_path(Path(args.model), Path(args.lower_model))):
+        raise ValueError("--lower-model must point to a different checkpoint from --model")
+    ladder, cells = gate.parse_suite(suite_data)
+    lower = ladder[ladder.index(args.quant) + 1] if args.quant in ladder[:-1] else None
+    scope = gate.validate_scope({
+        "schema_version": gate.SCHEMA_VERSION,
+        "model_id": args.model_id,
+        "quant": args.quant,
+        "quant_ladder": ladder,
+        "lower_quant": lower,
+        "candidate_plan": args.candidate_plan,
+        "exact_W": args.width,
+        "context_bucket": args.context_bucket,
+        "external_draft": args.draft_model is not None,
+        "commit": args.commit,
+        "suite_sha256": hashlib.sha256(suite_data).hexdigest(),
+        "sampling_seeds": args.seed if args.seed is not None else list(range(8)),
+    }, ladder)
+    if scope["exact_W"] > MAX_BATCH_WIDTH:
+        raise ValueError(f"--width must be at most {MAX_BATCH_WIDTH}")
+    matrix = gate.plan_matrix(scope, cells)
+    if not matrix["eligible"]:
+        raise ValueError("W = 1 uses exact precision and has no paired receipt")
+    for name, arm in matrix["arms"].items():
+        if name == "lower_quant":
+            model = args.lower_model if args.lower_model is not None else "<lower-model>"
+        else:
+            model = args.model if args.model is not None else "<model>"
+        arm["argv"] = [args.vf_bin, "--model", model, "--precision", arm["precision"],
+                       "--requests", "-", "--streams", str(scope["exact_W"])]
+        if args.draft_model is not None:
+            draft_quant = args.draft_quant if args.draft_quant is not None else "q4"
+            arm["argv"].extend(["--draft-model", args.draft_model, "--draft-quant", draft_quant])
+        arm.setdefault("environment", {CANDIDATE_ENV: None})
+    return matrix
+
+
+def planned_cases(matrix):
+    return {
+        (cell["neighbor"], kind, case)
+        for cell in matrix["cells"] for kind in KINDS for case in cell[f"{kind}_case_ids"]
+    }
+
+
+def run_probe(command, matrix, suite_data):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("VESPERFORGE_", "MLX_", "METAL_", "MTL_"))}
+    request = json.dumps({"matrix": matrix, "suite_json": suite_data.decode("utf-8")}, allow_nan=False)
+    result = subprocess.run(command, input=request + "\n", text=True, encoding="utf-8",
+                            capture_output=True, env=env)
+    if result.returncode:
+        detail = result.stderr.strip()
+        if f"unknown option {PROBE_FLAG}" in detail:
+            raise ValueError(f"{command[0]} lacks {PROBE_FLAG}: the 1-ULP, cross-quantization, "
+                             "route telemetry and tool replay probes are required")
+        raise ValueError(f"{command[0]} exited {result.returncode}: {detail}")
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, end="")
+    for line in result.stdout.split("\n"):
+        if line.strip():
+            yield gate.decode_json(line)
+
+
+def collect(matrix, rows):
+    """Validate probe evidence and retain observations for the evaluator."""
+    scope = matrix["scope"]
+    remaining = planned_cases(matrix)
+    lines = [json.dumps({"scope": scope}, allow_nan=False)]
+    for index, row in enumerate(rows, 1):
+        try:
+            row = gate.object_value(row, "probe row")
+            if "error" in row:
+                raise ValueError(f"probe failed: {row['error']}")
+            key, _ = gate.parse_record(row, scope)
+            if key not in remaining:
+                raise ValueError(f"unexpected or duplicate case {key!r}")
+            if "applied_plan" not in row["arms"]["candidate"]:
+                raise ValueError("candidate.applied_plan must be reported, using null for an unused plan")
+            lines.append(json.dumps(row, allow_nan=False))
+        except (OverflowError, ValueError) as error:
+            raise ValueError(f"probe row {index}: {error}") from error
+        remaining.remove(key)
+    if remaining:
+        raise ValueError(f"probe omitted {len(remaining)} cases, first {min(remaining)!r}")
+    return "\n".join(lines) + "\n"
+
+
+def write_receipt(path, receipt):
+    if path is None or path == "-":
+        sys.stdout.write(receipt)
+        return
+    dest = Path(path)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(receipt)
+        os.replace(tmp.name, dest)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def mock_rows(matrix, reject=False):
+    """Produce synthetic probe observations for the collector self-test."""
+    scope = matrix["scope"]
+    for neighbor, kind, case in sorted(planned_cases(matrix)):
+        row = {"neighbor": neighbor, "kind": kind, "case_id": case, "arms": {}}
+        if kind == "comparison":
+            row["reference_tokens"] = 64
+        for name, (kl, nll, speed) in zip(gate.ARMS, (
+            (0, 1.0, 100), (0.125, 1.25, 110), (0.00001, 1.00002, 100), (0.025, 1.05, 120),
+        )):
+            arm = {
+                "observed_W": scope["exact_W"],
+                "observed_quant": matrix["arms"][name]["quant"],
+                "observed_context_bucket": scope["context_bucket"],
+                "observed_external_draft": scope["external_draft"],
+                "applied_plan": "EXACT",
+            }
+            if name == "one_ulp":
+                arm.update(ulp_perturbations=1, max_perturbation_ulp=1)
+            if name == "candidate":
+                arm.update(applied_plan=scope["candidate_plan"], coverage_hits=1, stock_fallback=False)
+                if reject and kind == "comparison" and neighbor == "code":
+                    speed = 90
+            if kind == "comparison":
+                arm.update(kl=kl, nll=nll, speed=speed, task_correct=True, format_ok=True,
+                           sampled=["correct"] * len(scope["sampling_seeds"]))
+            else:
+                arm.update(tokens=100, terminated=True, turns=[
+                    {"parsed": True, "args_match": True} for _ in range(gate.REPLAY_ROUNDS)
+                ])
+            row["arms"][name] = arm
+        yield row
+
+
+def self_test():
+    suite_data = json.dumps({
+        "quant_ladder": ["q6", "q4"],
+        "cells": {neighbor: {
+            "comparison_case_ids": [f"answer-{n}" for n in range(gate.MIN_P99_N)],
+            "replay_case_ids": ["tools"],
+        } for neighbor in gate.NEIGHBORS},
+    }).encode("utf-8")
+    args = argparse.Namespace(model_id="test-model", quant="q6", candidate_plan="C_TEST", width=16,
+                              context_bucket=0, draft_model=None, commit="1" * 40, seed=[1, 2],
+                              draft_quant=None, model="test-q6", lower_model="test-q4",
+                              vf_bin="vesperforge", gate_bin="vesperforge-lossy-gate")
+    matrix = command_matrix(args, suite_data)
+    with tempfile.TemporaryDirectory() as tmp:
+        suite = Path(tmp) / "suite.json"
+        receipt = Path(tmp) / "receipt.jsonl"
+        suite.write_bytes(suite_data)
+        for expected in (True, False):
+            write_receipt(receipt, collect(matrix, mock_rows(matrix, reject=not expected)))
+            with redirect_stdout(io.StringIO()) as stdout:
+                status = gate.main(["evaluate", "--suite", str(suite), "--records", str(receipt)])
+            result = json.loads(stdout.getvalue())
+            passed = result["verdict"] == "CERTIFIED"
+            if passed != expected or status != int(not expected):
+                raise ValueError(f"expected gate_pass={expected}, got {result['verdict']}: {result['issues']}")
+            if not expected and not any("speed gain" in issue for issue in result["issues"]):
+                raise ValueError(f"expected speed refusal, got {result['issues']}")
+            print(f"gate_pass={passed} ({result['verdict']})")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, epilog=PROBE_HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="print the matrix without running either binary")
+    mode.add_argument("--self-test", action="store_true", help="collect and evaluate synthetic pass and fail receipts")
+    parser.add_argument("--suite", help="frozen suite manifest")
+    parser.add_argument("--model-id")
+    parser.add_argument("--quant")
+    parser.add_argument("--candidate-plan")
+    parser.add_argument("--width", type=int, help=f"paired batch width (2 to {MAX_BATCH_WIDTH})")
+    parser.add_argument("--context-bucket", type=int)
+    parser.add_argument("--commit", help="full Git object ID of the measured engine")
+    parser.add_argument("--seed", action="append", type=int, help="repeat for each sampling seed (default: 0 to 7)")
+    parser.add_argument("--model")
+    parser.add_argument("--lower-model", help="checkpoint at the next lower level in the suite quant_ladder")
+    parser.add_argument("--draft-model", help="use this external draft in every arm")
+    parser.add_argument("--draft-quant", choices=("q4", "q8", "bf16"), help="draft weight format (default: q4)")
+    parser.add_argument("--vf-bin", default="vesperforge")
+    parser.add_argument("--gate-bin", default="vesperforge-lossy-gate")
+    parser.add_argument("--out", help="write the paired JSONL receipt to this path (default: stdout)")
+    args = parser.parse_args(argv)
+    try:
+        if args.self_test:
+            return self_test()
+        required = ["suite", "model_id", "quant", "candidate_plan", "width", "context_bucket", "commit"]
+        if not args.dry_run:
+            required.extend(["model", "lower_model"])
+        missing = ["--" + field.replace("_", "-") for field in required if getattr(args, field) is None]
+        if missing:
+            parser.error("required arguments: " + ", ".join(missing))
+        if args.suite == "":
+            raise ValueError("--suite must not be empty")
+        suite_data = Path(args.suite).read_bytes()
+        matrix = command_matrix(args, suite_data)
+        validate_output(args)
+        command = [args.gate_bin, PROBE_FLAG]
+        if args.dry_run:
+            cases = planned_cases(matrix)
+            counts = {kind: sum(case[1] == kind for case in cases) for kind in KINDS}
+            print(json.dumps({"gate_command": command, "matrix": matrix, "case_counts": counts,
+                              "arm_runs": len(gate.ARMS) * len(cases)}, indent=2, allow_nan=False))
+            return 0
+        receipt = collect(matrix, run_probe(command, matrix, suite_data))
+        write_receipt(args.out, receipt)
+    except (ArithmeticError, OSError, ValueError) as error:
+        parser.error(str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
