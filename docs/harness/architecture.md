@@ -747,10 +747,15 @@ takes precedence. Remove that copy to return to the built-in version.
 Create combines the active recipe with the workbench draft, previews the image job,
 and runs it directly through the host. Library edits recipes, reusable slots and
 adapter word groups. It records changes for undo. Gallery shows images across
-sessions and can keep individual images or reload their settings into Create.
+sessions. It filters by recipe, model or Keep state and opens two to four selected
+images in the comparison viewer. The Image page links back to the source
+conversation and can load the frozen settings into Create. Create reads job
+stages directly from the host task source.
 
 Chat can call `studio.read`, `studio.save`, `studio.delete`, `studio.plan`,
 `studio.generate` and `studio.upscale`. The workbench uses a separate UI-only tool.
+`studio.delete_images` requires confirmation and deletes the selected attachment
+ordinals in one transaction. If any image is kept, the whole operation is refused.
 Recipes, slots, adapter profiles and workbench drafts use SQLite user documents.
 Related edits commit through a single document batch.
 

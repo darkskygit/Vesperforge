@@ -2634,7 +2634,7 @@ async function main() {
     await click("global:tab", "image-studio/gallery");
     await until("Gallery shows the completed image from SSE", () => hasText("#1"));
     await shot("studio-gallery");
-    const tile = await until("gallery exposes an image page action", () => hit("view:button", 's0/0/key:1'));
+    const tile = await until("gallery exposes an image page action", () => hit("view:button", "s2/0/key:1"));
     await click(tile.action, tile.payload);
     await until("single image page shows replay control", () => hasText("Replay exactly"));
     await until("image page requests the stored blob", () => evaluate(
@@ -2651,14 +2651,14 @@ async function main() {
       })()`));
       await click(row.action, row.payload);
     };
-    await clickStudioRow("Keep");
+    await click("view:button", "side0/a0");
     await until("Keep updates the image receipt", async () => (await api(imageReceipts))[0].attachments[0].pinned);
     await clickStudioRow("Use settings");
     await until("Use settings adopts the first image", async () =>
       (await api(`${studio}/view-state`)).user_docs.workbench["draft-portrait"].value.locked_from_image === "#1");
     state.referenceVariant = true;
     const requestsBeforeVary = state.requests.length;
-    await click("view:button", "s0/a0");
+    await click("view:button", "footer/secondary/0");
     await until("Vary commits four images from the frozen settings", async () =>
       (await api(imageReceipts))[0].attachments.length === 4);
     await waitIdle(pluginSession, "direct Vary ends");
@@ -2674,7 +2674,8 @@ async function main() {
       await until(`Library opens recipe details at the top at ${width}px`, () => hasText("Recipe prefix"));
       await shot(`studio-library-detail-${width}`);
       await click("global:back", "image-studio");
-      await until("Library returns to its recipe list", () => hasText("New recipe"));
+      await until("Library returns to its recipe list", async () =>
+        await hasText("Portrait") && !await hasText("Recipe prefix"));
     }
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await studioTool("workbench", { op: "delete_preview", target: "recipe", path: "portrait" });

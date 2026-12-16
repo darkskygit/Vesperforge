@@ -270,7 +270,7 @@ const {
           continue
         }
         row.active_sets.push(id)
-        const origin = { ...source, label: `${source.label} · ${row.label} / ${set.label}`, adapter: file }
+        const origin = { ...source, badge: set.label, adapter: file }
         addWords(set.positive ?? "", origin, "positive")
         addWords(set.negative ?? "", origin, "negative")
       }
@@ -289,7 +289,7 @@ const {
         const indent = path === null ? orphan.depth : depth
         const source = { path: orphan.path, depth: indent, label: orphan.label, orphan: true }
         const note = `Deleted since ${draft.locked_from_image}`
-        issues.push(issue(`${orphan.label} · ${note}`, "/slots"))
+        issues.push(issue(`${orphan.label}: ${note}`, "/slots"))
         rows.push({
           row_kind: "orphan_field", key: orphan.key, depth: indent, label: orphan.label, note,
           detail: orphan.entries.flatMap(entry => entry.items.flatMap(item =>
@@ -313,7 +313,7 @@ const {
       const full = [...names, label].join(" / ")
       const pinned = Boolean(mount.pinned)
       if (!slotMatchesModel(slot, model ?? (modelId && { id: modelId }))) {
-        issues.push(issue(`'${full}' does not apply to ${modelId}`, "/model"))
+        issues.push(issue(`${full} is not used with ${modelLabel(model) ?? modelId}`, "/model"))
         return false
       }
       visited.add(path)
@@ -344,15 +344,17 @@ const {
       const removed = takeOrphanRows(path, indent)
       const orphan = !pinned && !varied ? removed.shift() : null
       const changedNote = hasOldWords ? `Changed since ${draft.locked_from_image}` : null
-      if (changedNote) issues.push(issue(`${full} · ${changedNote}`, "/slots"))
+      if (changedNote) issues.push(issue(`${full}: ${changedNote}`, "/slots"))
       const row = {
         key: path, row_kind: mode, depth: indent, label, slot_id: slot.id, options, modified, allow_none: allowNone,
         varies: varied, value: mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
         edit: selected.length === 1 ? `${slot.id}=${selected[0].id}` : null,
-        note: [changedNote, orphan && `${orphan.note} · ${orphan.label}`].filter(Boolean).join(" · ") || null,
+        note: [changedNote, orphan && `${orphan.note}: ${orphan.label}`].filter(Boolean).join(" · ") || null,
         use_old_words: hasOldWords, orphan,
       }
-      if (!pinned) slotRows.push(row)
+      if (!pinned) slotRows.push(mode === "single" && options.length === 1 && !varied && !row.note
+        ? { ...row, row_kind: "caption", slot_label: label, value: options[0].label }
+        : row)
       slotRows.push(...removed)
       if ((pinned || varied) && changedNote) {
         slotRows.push({ ...row, key: `history:${path}`, path, row_kind: "history_field", note: changedNote })
@@ -712,7 +714,7 @@ const {
         return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
       })
       issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
-      summary = `${target.label} × ${cells.length}${shared == null ? "" : ` · seed ${shared}`}\n${summary}`
+      summary = `${target.label} × ${cells.length}${shared == null ? "" : ` (seed ${shared})`}\n${summary}`
     } else {
       const images = count(resolved.params.count)
       cells = Array.from({ length: images }, (_, index) => {
@@ -1488,45 +1490,143 @@ function* imageCount() {
   }
 }
 let olderGallery = null
-function* galleryPage(args) {
+let galleryFilters = { kept: false, recipe: "", model: "" }
+const gallerySelection = new Map()
+
+function* publishGallerySelection() {
+  const images = [...gallerySelection.values()]
+  yield rpc("state.publish", { entity_id: "gallery_selection", state: {
+    ordinals: images.map(image => image.ordinal),
+    ordinal_keys: `|${images.map(image => image.ordinal).join("|")}|`,
+    hashes: images.map(image => image.blob_hash),
+    labels: images.map(image => image.label),
+    protected: images.some(image => image.pinned),
+  } })
+}
+
+function galleryAttachment(image, row) {
+  return { ...image, receipt: {
+    call_node_id: row.call_node_id, session_uid: row.session_uid, branch_id: row.branch_id,
+  }, meta: {
+    ...image.meta, provenance: { ...image.meta?.provenance,
+      picks: (image.meta?.provenance?.picks ?? []).map(pick => ({ ...pick,
+        selection_label: pick.selection_label ?? (pick.items.map(item => item.label).join(", ") || "None"),
+      })),
+    },
+  } }
+}
+
+function compactGalleryAttachment({ meta, ...image }) {
+  return { ...image, meta: { ordinal: meta.ordinal,
+    result: meta.result,
+    provenance: { ...meta.provenance, picks: meta.provenance.picks.map(pick => ({
+        path: pick.path, slot_label: pick.slot_label, depth: pick.depth, pinned: pick.pinned,
+        selection_label: pick.selection_label,
+      })),
+    },
+  } }
+}
+
+function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   const limit = 16
-  const cursor = args.value
-  if (!cursor || !Number.isSafeInteger(cursor.before_ms) || !Number.isSafeInteger(cursor.before_node_id)) {
+  if (cursor && (!Number.isSafeInteger(cursor.before_ms) || !Number.isSafeInteger(cursor.before_node_id))) {
     fail("The gallery cursor is unavailable")
   }
-  const page = yield rpc("receipts.list", {
-    before_ms: cursor.before_ms, before_node_id: cursor.before_node_id,
-    with_attachments: true, limit,
-  })
-  const rows = page.receipts.map(row => ({ row, images: row.attachments
-    .filter(image => image.mime.startsWith("image/")).map(image => ({ ...image, meta: {
-      ...image.meta, provenance: { ...image.meta?.provenance,
-        picks: (image.meta?.provenance?.picks ?? []).map(pick => ({ ...pick,
-          selection_label: pick.selection_label ?? (pick.items.map(item => item.label).join(", ") || "None"),
-        })),
-      },
-    } })) }))
-  olderGallery = { images: [], next: null }
-  for (const { row, images } of rows) {
-    const next = { before_ms: row.created_ms, before_node_id: row.call_node_id }
-    let batch = [...olderGallery.images, ...images]
-    if (utf8Size(JSON.stringify({ images: batch, next })) > 64 * 1024) {
-      if (olderGallery.next) break
-      // Large receipts still carry the display fields. Actions look up the frozen receipt by hash.
-      batch = images.map(({ meta, ...image }) => ({ ...image, meta: { ordinal: meta.ordinal,
-        provenance: { cell_label: meta.provenance.cell_label, picks: meta.provenance.picks.map(pick => ({
-          path: pick.path, slot_label: pick.slot_label, depth: pick.depth, pinned: pick.pinned,
-          selection_label: pick.selection_label,
-        })) },
-      } }))
-      if (utf8Size(JSON.stringify({ images: batch, next })) > 64 * 1024) fail("Older receipt is too large to display")
+  const { kept, recipe, model } = filters
+  let state = { ...filters, images: [], next: null }
+  // Search a bounded window even when a filter matches no recent receipts.
+  scan: for (let page = 0; page < 16; page++) {
+    const { receipts } = yield rpc("receipts.list", {
+      ...cursor, with_attachments: true, pinned_only: kept, limit,
+    })
+    for (const [index, row] of receipts.entries()) {
+      const next = { before_ms: row.created_ms, before_node_id: row.call_node_id }
+      const matches = row.attachments.filter(image => image.mime.startsWith("image/") &&
+        (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
+        (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model))
+      const images = matches.map(image => galleryAttachment(image, row))
+      let batch = [...state.images, ...images]
+      if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) {
+        if (state.images.length) break scan
+        batch = images.map(compactGalleryAttachment)
+        if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) fail("Older receipt is too large to display")
+      }
+      cursor = next
+      state = { ...state, images: batch, next: receipts.length < limit && index === receipts.length - 1 ? null : next }
     }
-    olderGallery = { images: batch, next }
-    if (row === page.receipts.at(-1) && rows.length < limit) olderGallery.next = null
+    if (receipts.length < limit) {
+      state.next = null
+      break
+    }
+    if (state.images.length || !recipe && !model) break
   }
-  yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
-  const count = olderGallery.images.length
-  return { content: count ? `Loaded ${count} older images` : "No older images" }
+  if (liveCount != null) {
+    state.live_count = liveCount
+    state.total_count = liveCount + state.images.length
+  }
+  yield rpc("state.publish", { entity_id: "gallery", state })
+  olderGallery = state
+  const count = state.images.length
+  return { content: count ? `Loaded ${count} images` : "No images found" }
+}
+
+function* editGallery(args) {
+  if (args.op === "gallery_more") {
+    if (!args.value) fail("The gallery cursor is unavailable")
+    const count = args.count == null ? null : integer(args.count, 0, 1024, "Recent image count")
+    return yield* galleryPage(args.value, galleryFilters, count)
+  }
+  if (args.op === "gallery_filter") {
+    if (!(args.field === "kept" && typeof args.value === "boolean"
+      || ["recipe", "model"].includes(args.field) && typeof args.value === "string")) fail("Choose a gallery filter")
+    const filters = { ...galleryFilters, [args.field]: args.value }
+    let reply
+    if (filters.kept || filters.recipe || filters.model) reply = yield* galleryPage(null, filters)
+    else {
+      yield rpc("state.publish", { entity_id: "gallery", state: filters })
+      olderGallery = null
+      reply = { content: "Showing all images" }
+    }
+    galleryFilters = filters
+    gallerySelection.clear()
+    yield* publishGallerySelection()
+    return reply
+  }
+  if (args.op === "gallery_clear") {
+    gallerySelection.clear()
+  } else if (args.op === "gallery_select") {
+    const ordinal = integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Image number")
+    if (gallerySelection.has(ordinal)) gallerySelection.delete(ordinal)
+    else {
+      if (gallerySelection.size === 64) fail("Select up to 64 images")
+      const image = yield* lookupImage(`#${ordinal}`)
+      if (!image.mime.startsWith("image/")) fail("Select an image")
+      gallerySelection.set(ordinal, image)
+    }
+  } else fail("Choose a gallery action")
+  yield* publishGallerySelection()
+  return { content: `${gallerySelection.size} selected` }
+}
+
+function* deleteImages(args) {
+  if (!Array.isArray(args.ordinals) || !args.ordinals.length || args.ordinals.length > 64) fail("Select 1 to 64 images")
+  const ordinals = [...new Set(args.ordinals.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
+  const selectors = []
+  for (const ordinal of ordinals) {
+    const image = yield* lookupImage(`#${ordinal}`)
+    if (!image.mime.startsWith("image/")) fail("Select an image")
+    if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
+    selectors.push({ ordinal })
+  }
+  yield rpc("receipts.delete_attachments", { selectors })
+  for (const ordinal of ordinals) gallerySelection.delete(ordinal)
+  yield* publishGallerySelection()
+  if (olderGallery) {
+    olderGallery.images = olderGallery.images.filter(image => !ordinals.includes(image.meta.ordinal))
+    if (olderGallery.live_count != null) olderGallery.total_count = olderGallery.live_count + olderGallery.images.length
+    yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
+  }
+  return { content: `Deleted ${ordinals.length} ${ordinals.length === 1 ? "image" : "images"}` }
 }
 
 function* historicalItems(args, catalog, preview) {
@@ -1610,11 +1710,17 @@ function backendTask(items, summary) {
   const key = `studio-${Date.now()}-${nextSerial()}-${randomSeed()}`
   const title = summary.split("\n")[0]
   const { derivation } = items[0].provenance
-  const countLabel = `${items.length} ${items.length === 1 ? "image" : "images"}`
-  const seed = items[0].request.seed
-  const label = derivation === "compare" || derivation === "upscale" ? title
-    : [title, derivation === "replay" ? null : countLabel, seed == null ? null : `seed ${seed}`].filter(Boolean).join(" · ")
-  for (const item of items) item.provenance = { ...item.provenance, group: label }
+  const groupTitle = derivation === "compare"
+    ? title.replace(/ × \d+(?: \(seed \d+\))?$/, "")
+    : derivation === "upscale" ? title.replace(/ ×\d+$/, "") : title
+  const count = items.length
+  const sharedSeed = items[0].request.seed
+  const groupMeta = [
+    `${count} ${derivation === "compare" ? "values" : count === 1 ? "image" : "images"}`,
+    derivation === "upscale" ? (items[0].request.scale ? `${items[0].request.scale}×` : "")
+      : sharedSeed != null && (count === 1 || items.every(item => item.request.seed === sharedSeed)) ? `seed ${sharedSeed}` : "",
+  ]
+  for (const item of items) item.provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
   return { content: summary, backend_task: {
     service: "vf.image", endpoint_path: "/vf/v1/image-jobs",
     idempotency_key: key, items, summary_header: summary,
@@ -1648,19 +1754,29 @@ function adapterPage(entries, browser) {
   const page = Math.min(browser.page, Math.max(0, Math.ceil(filtered.length / ADAPTER_PAGE_SIZE) - 1))
   const start = page * ADAPTER_PAGE_SIZE
   return {
-    entries: filtered.slice(start, start + ADAPTER_PAGE_SIZE), query: browser.query,
+    entries: filtered.slice(start, start + ADAPTER_PAGE_SIZE), query: browser.query, searchable: entries.length > 8,
     previous: page > 0 ? page - 1 : null, next: start + ADAPTER_PAGE_SIZE < filtered.length ? page + 1 : null,
   }
 }
-function modelControls(catalog, resolved, draft) {
+function adapterRow(file, rowKind, fields) {
+  return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
+}
+
+function modelLabel(model) { return model?.display_name ?? model?.name ?? model?.id }
+function modelControls(catalog, resolved, draft, effective) {
   const caps = resolved.model?.image_capabilities ?? {}
   const params = resolved.params
   const choice = value => ({ value, label: value })
   const configured = models(catalog)
   return {
-    options: [{ value: "", label: "Default" }, ...configured.map(model => ({ value: model.id, label: model.id }))],
-    upscale_options: [{ value: "", label: "None" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: model.id }))],
-    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: (caps.aspect_presets ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(choice),
+    options: [{ value: "", label: "Default", badge: modelLabel(resolved.model) }, ...configured.map(model => ({ value: model.id, label: modelLabel(model) }))],
+    upscale_options: [{ value: "", label: "Off" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: modelLabel(model) }))],
+    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: [...(caps.aspect_presets ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(choice), choice("Custom")],
+    size: effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : "",
+    size_choice: (params.size_mode === "pixels" || (params.size_mode == null && (params.width != null || params.height != null))) ? "Custom" : params.aspect ?? "1:1",
+    seed_mode: params.seed_policy === "fixed" || params.seed_policy !== "random" && params.seed != null ? "fixed" : "random",
+    sampling_summary: [effective?.steps != null ? `${effective.steps} steps` : null,
+      effective?.cfg != null ? `CFG ${effective.cfg}` : null, effective?.sampler].filter(Boolean).join("    "),
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
     has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
@@ -1687,7 +1803,8 @@ function* workbenchProjection(data, catalog) {
   }
   let issues = report.issues.map(issueActions)
   if (catalog.error) issues = [issue(catalog.error, "", "error"), ...issues]
-  const controls = modelControls(catalog, resolved, draft)
+  const effective = report.reports[0]?.effective
+  const controls = modelControls(catalog, resolved, draft, effective)
   const choice = value => ({ value, label: value })
   const varyTargets = [
     ...resolved.active.filter(slot => !slot.pinned).map(slot => ({ value: slot.key, label: slot.path })),
@@ -1701,45 +1818,55 @@ function* workbenchProjection(data, catalog) {
       : selectedTarget === "sampler" ? controls.sampler_options : [])
   const blockers = issues.filter(note => note.severity === "error")
   const blocked = blockers.length
-  const notes = issues.length - blocked
   const showNotes = issues.length > 1 || issues.length === 1 && blockers[0]?.message !== EMPTY_PROMPT_MESSAGE
-  const effective = report.reports[0]?.effective
   const summary = blocked === 1 ? blockers[0].message : blocked > 1 ? `${blocked} problems`
-    : `${length} ${length === 1 ? "image" : "images"}${notes ? ` · ${notes} ${notes === 1 ? "note" : "notes"}` : ""}`
+    : `${length} ${length === 1 ? "image" : "images"}`
   const detail = [
     effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : null,
     report.peak_bytes ? `${(report.peak_bytes / 1e9).toFixed(1)} GB peak` : null,
     effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
-  ].filter(Boolean).join(" · ")
-  const adapters = resolved.adapters.map(row => ({
-    ...row,
-    source_summary: row.sources.map(source => `${source.label} (${source.scale ?? "—"})`).join(", "),
-    set_options: row.prompt_sets.map(set => ({ value: set.id, label: set.label })),
-    words_summary: row.active_sets.length ? row.active_sets.join(", ") : "Weights only",
-  }))
+  ].filter(Boolean)
+  const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
+  const adapterRows = resolved.adapters.flatMap(row => {
+    const { file, label, enabled, scale, modified, sources, prompt_sets, active_sets } = row
+    const rows = [adapterRow(file, "controls", { label, enabled, scale, modified })]
+    if (sources.length) rows.push(adapterRow(file, "sources", {
+      source_summary: sources.map(source => source.label).join(", "),
+    }))
+    if (prompt_sets.length) rows.push(adapterRow(file, "words", {
+      active_sets, set_options: prompt_sets.map(set => ({ value: set.id, label: set.label })),
+    }))
+    return rows
+  })
   const available = [...new Set(catalog.loras.filter(row => !resolved.request.model || !row.model || row.model === resolved.request.model)
     .map(row => row.name ?? row.file))].map(choice)
   const adapterPageInfo = adapterPage(available, adapterBrowser.create)
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
     modified: Object.keys(draft.picks ?? {}).length > 0 || Object.keys(draft.param_overrides ?? {}).length > 0
-      || Object.keys(draft.adapter_overrides ?? {}).length > 0,
+      || adaptersModified,
+    adapters_modified: adaptersModified,
     draft: {
       mode: draft.mode, locked_from_image: draft.locked_from_image,
       run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, vary: draft.vary,
     },
-    controls, adapters,
+    controls, adapter_rows: adapterRows,
+    gallery_recipes: [{ value: "", label: "All recipes" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
+    gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
     recipes: [{ value: "-untitled", label: "Untitled" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
-    adapter_options: adapterPageInfo.entries, adapter_browse: { query: adapterPageInfo.query, previous: adapterPageInfo.previous, next: adapterPageInfo.next },
+    adapter_options: adapterPageInfo.entries, adapter_browse: { query: adapterPageInfo.query, searchable: adapterPageInfo.searchable, previous: adapterPageInfo.previous, next: adapterPageInfo.next },
     slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
-      ...row, key: `word-${index}`, label: row.channel === "negative" ? `Avoid · ${row.label}` : row.label,
+      ...row, key: `word-${index}`, badge: row.badge ?? (row.deduped ? "duplicate" : row.pinned ? "pinned" : null),
     })),
     positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
     vary_text: draft.vary?.values?.join(", ") ?? "",
-    compare_summary: draft.vary?.values?.length
-      ? `${draft.vary.values.length} images${selectedTarget !== "seed" ? ` · seed ${resolved.request.seed ?? draft.compare_seed}` : ""}` : "",
+    compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
+    compare_seed: selectedTarget !== "seed" ? resolved.request.seed ?? draft.compare_seed : null,
+    build_summary: [effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
+      `${resolved.build.length} parts`].filter(Boolean).join("    "),
+    adapters_summary: resolved.adapters.filter(row => row.enabled).map(row => `${row.label}  ${row.scale}`).join(", "),
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
     summary, detail, issues, show_notes: showNotes, ready: report.valid && !catalog.error, length,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
@@ -1749,7 +1876,8 @@ function libraryProjection(data, catalog) {
   const countLabel = count => `${count} ${count === 1 ? "item" : "items"}`
   return {
     recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
-      key: id, route: `recipe:${id}`, label, model: value.model ?? "Default",
+      key: id, route: `recipe:${id}`, label, model: modelLabel(models(catalog).find(model => model.id === value.model)) ?? value.model ?? "Default",
+      count: countLabel(value.slots.length),
       positive: value.prefix.positive ?? "", negative: value.prefix.negative ?? "", suffix: value.suffix_positive ?? "",
       slots: value.slots.map(mount => mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id).join(", "),
     })),
@@ -1780,6 +1908,10 @@ function libraryProjection(data, catalog) {
     }),
   }
 }
+function changeText(payload) {
+  return (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).join("\n").replaceAll(" · ", ": ")
+}
+
 function* refreshViews() {
   const data = yield* assets()
   const catalog = yield* imageCatalog(true)
@@ -1788,13 +1920,13 @@ function* refreshViews() {
   const library = libraryProjection(data, catalog)
   const page = adapterPage(library.adapters, adapterBrowser.library)
   yield rpc("state.publish", { entity_id: "library", state: { ...library, adapters: page.entries,
-    adapter_browse: { query: page.query, previous: page.previous, next: page.next },
+    adapter_browse: { query: page.query, searchable: page.searchable, previous: page.previous, next: page.next },
   } })
   const records = yield* readRecords()
   const undone = new Set(records.filter(row => row.payload.type === "undone").map(row => row.payload.undone_of))
   const changes = records.filter(row => row.payload.type === "change").map(row => ({
     id: row.id, path: row.payload.path, caller: row.payload.caller === "ui" ? "You" : "Agent",
-    diff: row.payload.diff_lines.find(line => line.startsWith("+ ") && line.includes(" · "))?.slice(0, 120) ?? "",
+    diff: changeText(row.payload),
     undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
   }))
   yield rpc("state.publish", { entity_id: "changes", state: changes })
@@ -1811,12 +1943,16 @@ function* keepImages(args) {
   const images = []
   for (const reference of args.images) images.push(yield* lookupImage(reference))
   for (const image of images) yield rpc("blobs.pin", { blob_hash: image.blob_hash, pinned: args.keep })
-  const older = olderGallery?.images.filter(old => images.some(image => image.blob_hash === old.blob_hash)) ?? []
-  if (older.length) {
-    for (const image of older) image.pinned = args.keep
+  const hashes = new Set(images.map(image => image.blob_hash))
+  const selected = [...gallerySelection.values()].filter(image => hashes.has(image.blob_hash))
+  for (const image of selected) image.pinned = args.keep
+  if (selected.length) yield* publishGallerySelection()
+  if (galleryFilters.kept) yield* galleryPage()
+  else if (olderGallery?.images.some(image => hashes.has(image.blob_hash))) {
+    for (const image of olderGallery.images) if (hashes.has(image.blob_hash)) image.pinned = args.keep
     yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
   }
-  return { content: images.map(image => `${image.label} · ${args.keep ? "Kept" : "Unkept"}`).join("\n") }
+  return { content: images.map(image => `${image.label} ${args.keep ? "kept" : "unkept"}`).join("\n") }
 }
 
 function* saveTool(data, args, caller) {
@@ -1929,7 +2065,7 @@ function setDraftParam(draft, field, value) {
   if (!PARAMS.has(field)) fail(`Unknown setting '${field}'`)
   if (value == null || value === "") delete draft.param_overrides[field]
   else {
-    if (field === "seed") seed(value)
+    if (field === "seed") { seed(value); draft.param_overrides.seed_policy = "fixed" }
     if (field === "count") count(value)
     if (["width", "height", "max_side", "steps"].includes(field)) integer(value, 1, 0xffffffff, field)
     if (field === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
@@ -1954,7 +2090,7 @@ function imageRows(data, image) {
     }
     rows.push({
       key: entry.path, label: entry.slot_label, value: entry.selection_label ?? (entry.items.map(item => item.label).join(", ") || "None"),
-      depth: entry.depth, badge: entry.pinned ? "pinned" : null, note: warnings.join(" · "),
+      depth: entry.depth, badge: entry.pinned ? "pinned" : null, note: warnings.join(". "),
     })
   }
   return rows
@@ -1993,21 +2129,25 @@ function* detail(data, args, catalog) {
     const payload = target === "recipe" ? asset.prefix : asset
     const attached = payload?.loras ?? []
     if (attached.length) catalog ??= yield* imageCatalog(true)
-    const attached_adapters = attached.map(bind => {
-      const { entry } = profileFor(data, catalog, bind.file)
-      return {
-        file: bind.file, label: entry.label ?? bind.file, scale: bind.scale ?? null,
-        words_mode: bind.use_sets == null ? "default" : bind.use_sets.length ? "custom" : "weights",
-        active_sets: bind.use_sets ?? entry.default_sets ?? [],
-        set_options: entry.prompt_sets.map(set => ({ value: set.id, label: set.label })),
-      }
+    const adapterRows = attached.flatMap(({ file, scale, use_sets }) => {
+      const { entry } = profileFor(data, catalog, file)
+      const wordsMode = use_sets == null ? "default" : use_sets.length ? "custom" : "weights"
+      const rows = [
+        adapterRow(file, "controls", { label: entry.label ?? file, scale: scale ?? null }),
+        adapterRow(file, "mode", { words_mode: wordsMode }),
+      ]
+      if (wordsMode === "custom") rows.push(adapterRow(file, "words", {
+        active_sets: use_sets, set_options: entry.prompt_sets.map(set => ({ value: set.id, label: set.label })),
+      }))
+      return rows
     })
     const mounts = (asset.slots ?? []).map(mount => {
       const slot = data.slots[mount.slot_id]?.value
       const itemOptions = slot?.items.map(item => ({ label: item.label, value: item.id })) ?? []
       return {
         ...mount, label: mount.label ?? slot?.label ?? mount.slot_id, key: mountId(mount),
-        summary: `${slot?.shared ? "Shared · " : ""}${itemOptions.length} ${itemOptions.length === 1 ? "item" : "items"}`,
+        summary: `${itemOptions.length} ${itemOptions.length === 1 ? "item" : "items"}`,
+        item_labels: itemOptions.map(item => item.label).join(", "),
         path: `${row.key} / ${mountId(mount)}`,
         default: mount.default ?? slot?.default ?? [], none_label: mount.none_label ?? slot?.none_label ?? "None",
         allow_none: mount.allow_none ?? slot?.allow_none, options: itemOptions,
@@ -2017,14 +2157,15 @@ function* detail(data, args, catalog) {
       id: item.id, label: item.label, index, previous: index - 1, next: index + 1, path: `${asset.id}=${item.id}`,
       last: index === asset.items.length - 1,
       subtitle: [...(item.slots ?? []).map(mount => data.slots[mount.slot_id]?.value.label ?? mount.slot_id),
-        ...(item.loras ?? []).map(binding => binding.file)].join(" · "),
+        ...(item.loras ?? []).map(binding => binding.file)].join(", "),
     }))
     value = {
-      target, path, label: row.label, asset, mounts, items, attached_adapters,
-      key: row.key, used_in: target === "slot" ? mountedIn(data, row.id).join("\n") : "",
+      target, path, label: row.label, asset, mounts, items, adapter_rows: adapterRows,
+      key: row.key, used_in: target === "slot" ? mountedIn(data, row.id).join(", ") : "",
       shared_options: documents(data, "slots").filter(row => row.doc.value.shared)
         .map(row => ({ value: row.id, label: row.label })),
-      last_revision: row.doc.rev,
+      title: target === "item" ? row.path : row.label,
+      parent_slot: target === "item" ? row.doc.value.id : null,
       default_options: asset.items?.map(item => ({ label: item.label, value: item.id })) ?? [],
     }
   }
@@ -2042,7 +2183,7 @@ function* editWorkbench(data, args, caller) {
   if (caller !== "ui") fail("Workbench actions are available from Image Studio")
   if (args.op === "open_change") {
     const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
-    const content = (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).join("\n")
+    const content = changeText(payload)
     if (selectedDetail) {
       selectedDetail = null
       yield rpc("state.publish", { entity_id: "detail", state: {} })
@@ -2050,6 +2191,13 @@ function* editWorkbench(data, args, caller) {
     selectedChange = true
     yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
     return { content: payload.path }
+  }
+  if (args.op === "show_changes") {
+    selectedDetail = null
+    selectedChange = true
+    yield rpc("state.publish", { entity_id: "detail", state: {} })
+    yield rpc("state.publish", { entity_id: "change", state: { recent: true } })
+    return { content: "Recent changes" }
   }
   if (args.op === "open") return yield* detail(data, args.value)
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
@@ -2130,6 +2278,15 @@ function* editWorkbench(data, args, caller) {
     case "reset_pick":
       delete draft.picks[args.path]
       delete draft.frozen_word_overrides?.[args.path]
+      break
+    case "set_size":
+      setDraftParam(draft, "size_mode", args.value === "Custom" ? "pixels" : "aspect")
+      if (args.value !== "Custom") setDraftParam(draft, "aspect", args.value)
+      break
+    case "set_seed_mode":
+      if (!["random", "fixed"].includes(args.value)) fail("Choose Random or Fixed")
+      setDraftParam(draft, "seed_policy", args.value)
+      if (args.value === "random") draft.param_overrides.seed = null
       break
     case "set_param": setDraftParam(draft, args.field, args.value); break
     case "reset_param":
@@ -2308,7 +2465,8 @@ function* editLibrary(data, args, caller) {
 function* toolCall(name, args, caller) {
   if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
   if (name === "studio.upscale") return yield* upscaleImage(args)
-  if (name === "studio.workbench" && args.op === "gallery_more" && caller === "ui") return yield* galleryPage(args)
+  if (name === "studio.delete_images") return yield* deleteImages(args)
+  if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args)
   if (name === "studio.save" && args.target === "keep") return yield* keepImages(args)
   const data = yield* assets()
   switch (name) {
@@ -2352,7 +2510,7 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if (changedTools.has(task.name) && !result.is_error &&
-      !["open", "open_change", "refresh", "delete_preview", "gallery_more"].includes(task.args.op)) refreshQueued = true
+      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "refresh", "delete_preview", "keep_image"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }

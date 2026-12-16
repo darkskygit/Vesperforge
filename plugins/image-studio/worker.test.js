@@ -53,6 +53,8 @@ function reset() {
   selectedDetail = null
   selectedChange = false
   olderGallery = null
+  galleryFilters = { kept: false, recipe: "", model: "" }
+  gallerySelection.clear()
   Object.assign(adapterBrowser.create, { query: "", page: 0 })
   Object.assign(adapterBrowser.library, { query: "", page: 0 })
   fixture.catalog = { models: [
@@ -128,8 +130,23 @@ function mock(method, params) {
     return { found: Boolean(attachment), receipt, attachment, meta: attachment?.meta }
   }
   if (method === "receipts.list") return { receipts: fixture.media.filter(row =>
-    row.call_node_id < (params.before_node_id ?? Infinity)).slice(0, params.limit) }
-  if (method === "blobs.pin") { fixture.pins[params.blob_hash] = params.pinned; return null }
+    row.call_node_id < (params.before_node_id ?? Infinity)).map(row => ({ ...row,
+      attachments: row.attachments.filter(item => !params.pinned_only || item.pinned),
+    })).filter(row => row.attachments.length).slice(0, params.limit) }
+  if (method === "receipts.delete_attachments") {
+    const found = params.selectors.map(id => mock("receipts.lookup", id).attachment)
+    if (found.some(item => !item || item.pinned)) throw new Error("Kept images cannot be deleted")
+    const ordinals = new Set(params.selectors.map(id => id.ordinal))
+    for (const row of fixture.media) row.attachments = row.attachments.filter(item => !ordinals.has(item.meta.ordinal))
+    return { deleted: found.length }
+  }
+  if (method === "blobs.pin") {
+    fixture.pins[params.blob_hash] = params.pinned
+    for (const row of fixture.media) for (const item of row.attachments) {
+      if (item.blob_hash === params.blob_hash) item.pinned = params.pinned
+    }
+    return null
+  }
   if (method === "state.publish") {
     fixture.state[params.entity_id] = params.state
     return null
@@ -293,7 +310,7 @@ test("four layers, placement, top-level clauses and multi selection follow defin
   eq(result.request.prompt,
     'photo, silver hair, mira_v2, Wool coat, knit texture, beret, (gold, blue), "scene, long", silver star, velvet cape, rose pin, A long sentence stays intact, Rainy café, film grain')
   eq(result.picks.map(row => row.depth), [0,1,2,3,2,0])
-  eq(result.slot_rows.filter(row => row.row_kind === "caption").map(row => row.value), ["Winter coat","Cape"])
+  eq(result.slot_rows.filter(row => row.row_kind === "caption" && row.slot_label === "Outfit").map(row => row.value), ["Winter coat","Cape"])
   eq(result.build.filter(row => row.deduped).map(row => row.text), ["SILVER   HAIR","Silver hair"])
   assert(result.issues.some(row => row.message.includes("both positive and negative")))
   eq(splitClauses('one [a, b], two {c, d}\nthree "x\\", y", four'), ["one [a, b]","two {c, d}",'three "x\\", y"',"four"])
@@ -393,7 +410,8 @@ test("Compare sweeps 2–16 cells, replaces multi selections, shares one seed an
   eq(rows.map(row => row.label), ["Winter coat, Cape", "Shirt"])
   eq(rows[0].request.seed, rows[1].request.seed)
   assert(Number.isSafeInteger(rows[0].request.seed))
-  eq(rows[0].provenance.group, `Outfit × 2 · seed ${rows[0].request.seed}`)
+  eq(rows[0].provenance.group, "Outfit")
+  eq(rows[0].provenance.group_meta, ["2 values", `seed ${rows[0].request.seed}`])
   assert(rows[0].request.prompt.includes("rose pin") && !rows[1].request.prompt.includes("rose pin"))
   const sixteen = ok("generate", { recipe: "portraits", vary: { target: "seed", values: Array.from({ length: 16 }, (_, i) => i) } })
   eq(sixteen.backend_task.items.map(item => item.request.seed), Array.from({ length: 16 }, (_, i) => i))
@@ -435,7 +453,7 @@ test("History reports display paths, human field names and both original words",
   assert(!result.content.includes('scene=market') && !result.content.includes('"warm'))
   eq(fixture.state.changes[0].caller, "Agent")
   wb("open_change", {value:fixture.state.changes[0].id})
-  assert(fixture.state.change.content.split("\n").includes("- Positive words · night market"))
+  assert(fixture.state.change.content.split("\n").includes("- Positive words: night market"))
   wb("edit_prefix", {target:"recipe",id:"portraits",value:{negative:"glare"}})
   eq(fixture.state.changes[0].caller, "You")
   eq(fixture.collections.recipes.portraits.value.prefix, {positive:"photo",negative:"glare"})
@@ -651,30 +669,88 @@ test("queued writes serialize and workbench is never available to agents", () =>
 test("Gallery pages older image receipts without mutating the live first page", () => {
   reset()
   for (let id = 1; id <= 82; id++) receiptFrom({ request: { seed: id }, provenance: {} }, id)
-  wb("gallery_more", { value: { before_ms: 19, before_node_id: 19 } })
+  wb("gallery_more", { value: { before_ms: 19, before_node_id: 19 }, count: 64 })
   eq(fixture.state.gallery.images.map(image => image.meta.ordinal), Array.from({ length: 16 }, (_, index) => 18 - index))
+  eq(fixture.state.gallery.total_count, 80)
   eq(fixture.state.gallery.next, { before_ms: 3, before_node_id: 3 })
-  wb("gallery_more", { value: fixture.state.gallery.next })
+  wb("gallery_more", { value: fixture.state.gallery.next, count: 64 })
   eq(fixture.state.gallery.images.map(image => image.meta.ordinal), [2,1])
+  eq(fixture.state.gallery.total_count, 66)
   eq(fixture.state.gallery.next, null)
   eq(fixture.media[0].call_node_id, 82)
 })
+test("Gallery keeps attachment filters and protects the whole selection from deletion", () => {
+  reset()
+  const item = { request: { seed: 4 }, provenance: { recipe_id: "landscapes" } }
+  const kept = receiptFrom(item, 1)
+  const other = receiptFrom(item, 2)
+  const batch = fixture.media[0]
+  batch.attachments.unshift(...fixture.media.pop().attachments)
+  wb("keep_image", { image: "#1", value: true })
+  wb("gallery_filter", { field: "kept", value: true })
+  eq(fixture.state.gallery.images.map(image => image.blob_hash), [kept])
+  assert(fixture.calls.some(frame => frame.method === "receipts.list" && frame.params.pinned_only))
+  wb("gallery_filter", { field: "kept", value: false })
+  wb("gallery_filter", { field: "recipe", value: "landscapes" })
+  eq(fixture.state.gallery.images.map(image => image.blob_hash), [kept, other])
+  wb("gallery_select", { value: 1 })
+  wb("gallery_select", { value: 2 })
+  eq(fixture.state.gallery_selection.hashes, [kept, other])
+  eq(fixture.state.gallery_selection.labels, ["#1", "#2"])
+  eq(fixture.state.gallery_selection.protected, true)
+  bad("delete_images", { ordinals: [1, 2] }, /Kept images cannot be deleted/)
+  eq(batch.attachments.length, 2)
+  assert(!fixture.calls.some(frame => frame.method === "receipts.delete_attachments"))
+  wb("keep_image", { image: "#1", value: false })
+  eq(fixture.state.gallery_selection.protected, false)
+  ok("delete_images", { ordinals: [1, 2] })
+  const deletions = fixture.calls.filter(frame => frame.method === "receipts.delete_attachments")
+  eq(deletions.map(frame => frame.params.selectors), [[{ ordinal: 1 }, { ordinal: 2 }]])
+  eq(batch.attachments.length, 0)
+  eq(fixture.state.gallery.images, [])
+  eq(fixture.state.gallery_selection.ordinals, [])
+})
+test("Create projects distinct footer details and restores fixed seed and custom size controls", () => {
+  composition()
+  wb("switch", { value: "portraits" })
+  wb("prompt", { value: "A portrait" })
+  eq(fixture.state.workbench.detail, ["1024 × 1024", "1.2 GB peak", "3 tokens"])
+  wb("set_size", { value: "Custom" })
+  wb("set_param", { field: "width", value: 896 })
+  eq(fixture.state.workbench.controls.size_choice, "Custom")
+  wb("set_size", { value: "3:4" })
+  eq(fixture.state.workbench.controls.size_choice, "3:4")
+  wb("set_seed_mode", { value: "fixed" })
+  wb("set_param", { field: "seed", value: 8208 })
+  eq(fixture.state.workbench.controls.seed_mode, "fixed")
+  eq(ok("generate", { from_workbench: true }).backend_task.items[0].request.seed, 8208)
+  wb("set_seed_mode", { value: "random" })
+  eq(fixture.state.workbench.controls.seed_mode, "random")
+  assert(ok("generate", { from_workbench: true }).backend_task.items[0].request.seed !== 8208)
+  wb("mode", { value: "compare" })
+  wb("vary_target", { value: "steps" })
+  wb("vary_values", { value: [10, 20] })
+  const compared = ok("generate", { from_workbench: true }).backend_task.items
+  assert(Number.isSafeInteger(compared[0].request.seed))
+  eq(compared[1].request.seed, compared[0].request.seed)
+})
+
 test("Library edits and removes bindings on items and recipe prefixes", () => {
   composition()
   wb("open", {value:{target:"item",path:"character=mira"}})
   const file = "mix.safetensors"
-  eq(fixture.state.detail.attached_adapters[0].words_mode, "default")
+  eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "mode").words_mode, "default")
   wb("edit_attached_adapter", {file,field:"scale",value:null})
-  eq(fixture.state.detail.attached_adapters[0].scale, null)
+  eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "controls").scale, null)
   wb("attach_adapter", {value:file})
-  eq(fixture.state.detail.attached_adapters[0].scale, null)
+  eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "controls").scale, null)
   wb("edit_attached_adapter", {file,field:"words_mode",value:"weights"})
-  eq(fixture.state.detail.attached_adapters[0].words_mode, "weights")
+  eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "mode").words_mode, "weights")
   wb("edit_attached_adapter", {file,field:"words_mode",value:"custom"})
   wb("edit_attached_adapter", {file,field:"sets",value:["coat"]})
-  eq(fixture.state.detail.attached_adapters[0].active_sets, ["coat"])
+  eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "words").active_sets, ["coat"])
   wb("detach_adapter", {file})
-  eq(fixture.state.detail.attached_adapters, [])
+  eq(fixture.state.detail.adapter_rows, [])
   wb("open", {value:{target:"recipe",path:"portraits"}})
   wb("attach_adapter", {value:file})
   eq(fixture.collections.recipes.portraits.value.prefix.loras[0], {file,scale:null,use_sets:null})
