@@ -530,6 +530,43 @@ inline Array swiglu_clamped(const Array& gate_raw, const Array& up_raw, float li
     return mx::multiply(mx::multiply(gate, mx::sigmoid(gate)), up);
 }
 
+inline Array swiglu_clamped_bf16(const Array& gate, const Array& up, float limit, mx::Dtype dtype) {
+    const size_t size = gate.size();
+    if (mx::default_device() != mx::Device::gpu || dtype != mx::bfloat16 ||
+        gate.dtype() != mx::bfloat16 || up.dtype() != mx::bfloat16 || gate.shape() != up.shape() ||
+        size < 8 || size % 4 != 0 || size / 4 > std::numeric_limits<int>::max()) {
+        return mx::astype(swiglu_clamped(gate, up, limit), dtype);
+    }
+    // Match MLX's asymmetric clipping and FP32 Sigmoid before the BF16 cast.
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_swiglu_bf16", {"gate", "up", "limit"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint i = thread_position_in_grid.x;
+        const float4 g = float4(((const device packed_bfloat4*)gate)[i]);
+        const float4 u = float4(((const device packed_bfloat4*)up)[i]);
+        float4 act;
+        for (uint lane = 0; lane < 4; ++lane) {
+            float a = g[lane];
+            float b = u[lane];
+            if (limit > 0.0f) {
+                if (!metal::isnan(a)) a = a < limit ? a : limit;
+                if (!metal::isnan(b)) {
+                    b = b > -limit ? b : -limit;
+                    b = b < limit ? b : limit;
+                }
+            }
+            const float y = 1.0f / (1.0f + metal::precise::exp(fabs(a)));
+            const float sig = a < 0.0f ? y : 1.0f - y;
+            act[lane] = (a * sig) * b;
+        }
+        ((device bfloat4*)out)[i] = bfloat4(act);
+        )metal");
+    const int vectors = static_cast<int>(size / 4);
+    return kernel({gate, up, Array(limit, mx::float32)}, {gate.shape()}, {mx::bfloat16},
+                  {vectors, 1, 1}, {std::min(256, vectors), 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
 // GPU MoE gate selection (zero CPU sync, zero host copies).
 struct GateSelection {
     Array indices;  // [N, topk] uint32 on GPU
@@ -1209,7 +1246,7 @@ inline Array moe_forward_routed(const Array& x,
     const std::string sp = ffn_prefix + ".shared_experts";
     auto sh_g = shared_linear(x, sp + ".w1");
     auto sh_u = shared_linear(x, sp + ".w3");
-    auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
+    auto sh_act = swiglu_clamped_bf16(sh_g, sh_u, cfg.swiglu_limit, x.dtype());
     auto shared_out = shared_linear(sh_act, sp + ".w2");
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc && down_inverse) {

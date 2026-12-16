@@ -264,6 +264,8 @@ Array attention_single_row_cohort(const Model& model,
                                   const std::optional<Array>& iq,
                                   const std::optional<Array>& iw,
                                   const std::vector<int>& starts,
+                                  const Array& positions,
+                                  const Array& inv_freqs,
                                   const std::vector<Session*>& sessions,
                                   std::vector<LaneSharedAttn>& shared_attns,
                                   int swa_valid_start,
@@ -273,8 +275,6 @@ Array attention_single_row_cohort(const Model& model,
     const int width = x.shape(0);
     const int ratio = cfg.compress_ratio(layer);
     const int swa_stride = cfg.packed_swa_bytes_per_row();
-    const Array positions(starts.data(), {width}, mx::int32);
-    const Array inv_freqs = rope::layer_inv_freqs_gpu(cfg, layer);
     const auto rotate = [&](const Array& rows, bool inverse = false) {
         return rope::apply_partial_traditional_gpu(rows, inv_freqs, positions, cfg.rope_head_dim, inverse);
     };
@@ -327,7 +327,7 @@ Array attention_single_row_cohort(const Model& model,
                 return {std::move(row), std::move(score)};
             }();
             append_owner_projection(kv_row, score_row ? &*score_row : nullptr, starts[i], layer,
-                                    *sessions[i], weights, attn_prefix, true, &inv_freqs, profile_roots);
+                                    *sessions[i], weights, attn_prefix, true, inv_freqs, profile_roots);
         }
         if (profile_roots && !roots.empty()) {
             profile_eval(ProfilePhase::kv_append, roots);
@@ -368,6 +368,7 @@ Array attention_single_row_cohort(const Model& model,
 
 std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          int layer,
+                                         const Array& inv_freqs,
                                          const Array& h_in,
                                          const Array& pre_mix_in,
                                          std::vector<Session*>& sessions,
@@ -386,7 +387,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool nax_sparse_prefill = false,
                                          bool shard_prefill = false,
                                          HessianTap* hessian_tap = nullptr,
-                                         bool verify_nax = false) {
+                                         bool verify_nax = false,
+                                         const Array* batch_positions = nullptr) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -451,7 +453,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; });
     const bool cohort_split = verify_split && (single_rows ||
         (exact_lanes && sessions.size() > 1 && ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS));
-    const bool batch_single_rows = exact_lanes && cohort_split && single_rows && sessions.size() > 1 &&
+    const bool batch_single_rows = batch_positions && exact_lanes && cohort_split &&
+        single_rows && sessions.size() > 1 &&
         !skip_owner_compress && std::all_of(sessions.begin(), sessions.end(), [&](const Session* session) {
             const auto& ring = session->swa_rings[static_cast<size_t>(layer)];
             return !session->cone.active && ring.ring_size() > cfg.window_size;
@@ -475,7 +478,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const Array o_all = [&] {
         if (batch_single_rows) {
             return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
-                                               start_positions, sessions, shared_attns, swa_valid_start,
+                                               start_positions, *batch_positions, inv_freqs, sessions,
+                                               shared_attns, swa_valid_start,
                                                shard_prefill);
         }
         std::vector<Array> o_parts;
@@ -503,23 +507,23 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 if (exact_multi_row) {
                     auto rows = attention_prepare_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                              start_positions[i], layer, *sessions[i],
-                                                             shared_attns[i], model.weights, lp);
+                                                             shared_attns[i], model.weights, lp, inv_freqs);
                     for (auto& row : rows) split_lanes.push_back(std::move(row));
                 } else {
                     split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                                  start_positions[i], layer, *sessions[i],
-                                                                 shared_attns[i], model.weights, lp,
+                                                                 shared_attns[i], model.weights, lp, inv_freqs,
                                                                  exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill));
                 }
             } else if (exact_multi_row) {
                 o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                                 start_positions[i], layer, *sessions[i],
-                                                                shared_attns[i], model.weights, lp,
+                                                                shared_attns[i], model.weights, lp, inv_freqs,
                                                                 single_row_mqa8, verify_split));
             } else if (verify_split && len == 1) {
                 const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                           start_positions[i], layer, *sessions[i],
-                                                          shared_attns[i], model.weights, lp,
+                                                          shared_attns[i], model.weights, lp, inv_freqs,
                                                           exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill);
                 const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
                                                            cfg.swa_main_group_size, cfg.global_kv_group_size,
@@ -528,7 +532,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             } else {
                 o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                           start_positions[i], layer, *sessions[i],
-                                                          shared_attns[i], model.weights, lp,
+                                                          shared_attns[i], model.weights, lp, inv_freqs,
                                                           exact_lanes, skip_owner_compress, swa_valid_start,
                                                           single_row_mqa8, nax_sparse_prefill, shard_prefill));
             }
@@ -701,6 +705,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         if (need_dspark_taps) {
             chunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
+        const rope::LayerInvFreqs rope_freqs(cfg);
         for (int l = mid; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (need_dspark_taps) {
@@ -709,7 +714,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                     tap_ptr = &chunk_taps[static_cast<size_t>(tap_idx)];
                 }
             }
-            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
+            auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
+                                                       h, pre_mix, sessions, starts, lengths,
                                                        masks, shared, nullptr, false, l == mid,
                                                        0, false, {}, false, tap_ptr,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill);
@@ -809,7 +815,8 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
     std::vector<int> lengths{h.shape(0)};
     std::vector<const std::vector<uint8_t>*> masks{nullptr};
     std::vector<LaneSharedAttn> shared_attns{std::move(shared)};
-    auto out = run_layer_cohort(model, layer, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
+    const auto inv_freqs = rope::layer_inv_freqs_gpu(model.config, layer);
+    auto out = run_layer_cohort(model, layer, inv_freqs, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
                                 engram_inputs, false, false, 0, false, {}, false, nullptr,
                                 (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(), tap);
     shared = std::move(shared_attns[0]);
@@ -882,9 +889,10 @@ Array forward_prefill_multimodal(const Model& model,
         constexpr bool exact_lanes = false;
         const bool shard_prefill = !stock_indexer_control();
 
+        const rope::LayerInvFreqs rope_freqs(cfg);
         for (int l = 0; l < cfg.num_layers; ++l) {
             auto [h_next, pre_next] = run_layer_cohort(
-                model, l, h, pre_mix, sessions,
+                model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)), h, pre_mix, sessions,
                 start_positions, lane_lengths, lane_image_masks, shared_attns,
                 engram_inputs, exact_lanes, false, 0, false,
                 caller_by_lane, false, nullptr, false, shard_prefill);
@@ -1046,6 +1054,7 @@ void forward_prefill_cohort(const Model& model,
         flat_tokens.insert(flat_tokens.end(), segment.tokens.begin(), segment.tokens.end());
     }
 
+    const rope::LayerInvFreqs rope_freqs(cfg);
     const auto run_trunk = [&](int layers, std::vector<Array>* captured_taps) {
         auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
         std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
@@ -1064,7 +1073,8 @@ void forward_prefill_cohort(const Model& model,
                     tap_ptr = &(*captured_taps)[static_cast<size_t>(tap_idx)];
                 }
             }
-            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
+            auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
+                                                       h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0, false,
@@ -1186,7 +1196,8 @@ void forward_prefill_cohort(const Model& model,
             replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, image_mask);
             {
                 ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
-                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes);
+                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes,
+                                          rope_freqs.for_ratio(cfg.compress_ratio(mid)));
             }
             replay.decoder.global_pools[owner] = session.global_pools[owner];
 
@@ -1278,6 +1289,8 @@ void forward_decode_batch(const Model& model,
     if (track_dspark) {
         decode_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
     }
+    const rope::LayerInvFreqs rope_freqs(cfg);
+    const Array positions(start_positions.data(), {w}, mx::int32);
     for (int l = 0; l < cfg.num_layers; ++l) {
         Array* tap_ptr = nullptr;
         if (track_dspark) {
@@ -1286,12 +1299,13 @@ void forward_decode_batch(const Model& model,
                 tap_ptr = &decode_taps[static_cast<size_t>(tap_idx)];
             }
         }
-        auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
+        auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
+                                                   h, pre_mix, sessions,
                                                    start_positions, lane_lengths,
                                                    lane_image_masks, shared_attns,
                                                    engram_inputs, exact_lanes, false, 0, single_row_mqa8,
                                                    {}, split_attn, tap_ptr, false, false, nullptr,
-                                                   verify_nax);
+                                                   verify_nax, &positions);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
         if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -1409,6 +1423,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         if (track_dspark) {
             verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
+        const rope::LayerInvFreqs rope_freqs(cfg);
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (track_dspark) {
@@ -1417,7 +1432,8 @@ VerifyStepResult forward_verify_step(const Model& model,
                     tap_ptr = &verify_taps[static_cast<size_t>(tap_idx)];
                 }
             }
-            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
+            auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
+                                                       h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
@@ -1649,6 +1665,11 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
         if (track_dspark) {
             verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
+        const rope::LayerInvFreqs rope_freqs(cfg);
+        std::optional<Array> positions;
+        if (total_rows == static_cast<int>(starts.size())) {
+            positions.emplace(starts.data(), mx::Shape{total_rows}, mx::int32);
+        }
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (track_dspark) {
@@ -1657,10 +1678,12 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                     tap_ptr = &verify_taps[static_cast<size_t>(tap_idx)];
                 }
             }
-            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
+            auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
+                                                       h, pre_mix, sessions, starts, lengths,
                                                        masks, shared_attns, engram_inputs, true, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax);
+                                                       false, false, nullptr, verify_nax,
+                                                       positions ? &*positions : nullptr);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {

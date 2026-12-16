@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -286,8 +287,8 @@ void test_hc_pre_norm_zero_ulp() {
     };
     auto check = [&](const Array& h, const Array& pre, const Array& weight, float eps, const std::string& label) {
         const auto fused = hc_pre_norm(h, pre, weight, eps);
-        check_bits(fused, rms_norm(hc_pre(h, pre), weight, eps), label + " old path");
-        check_bits(fused, rms_norm(hc_pre_stock(h, pre), weight, eps), label + " stock");
+        check_bits(fused, rms_norm_stock(hc_pre(h, pre), weight, eps), label + " old path");
+        check_bits(fused, rms_norm_stock(hc_pre_stock(h, pre), weight, eps), label + " stock");
     };
     const auto gpu = mx::default_device();
     for (const int rows : {1, 2, 4, 15, 16, 31, 32, 64}) {
@@ -360,7 +361,7 @@ void test_hc_pre_norm_zero_ulp() {
     const auto cpu_stock = hc_pre_stock(cpu_h, cpu_pre);
     check_bits(hc_pre(cpu_h, cpu_pre), cpu_stock, "CPU pre-mix fallback");
     check_bits(hc_pre_norm(cpu_h, cpu_pre, cpu_weight, production_eps),
-               rms_norm(cpu_stock, cpu_weight, production_eps), "CPU pre-mix and RMSNorm fallback");
+               rms_norm_stock(cpu_stock, cpu_weight, production_eps), "CPU pre-mix and RMSNorm fallback");
     mx::set_default_device(gpu);
     std::puts("hc_pre_norm: all BF16 output bits match");
 }
@@ -388,7 +389,7 @@ void bench_hc_pre_norm() {
             const auto start = std::chrono::steady_clock::now();
             for (int i = 0; i < calls; ++i) {
                 outputs.push_back(fused ? hc_pre_norm(inputs[i], mixes[i], weights[i], eps)
-                                        : rms_norm(hc_pre(inputs[i], mixes[i]), weights[i], eps));
+                                        : rms_norm_stock(hc_pre(inputs[i], mixes[i]), weights[i], eps));
             }
             mx::eval(outputs);
             mx::synchronize();
@@ -416,6 +417,192 @@ void bench_hc_pre_norm() {
         const double stock = (stock_ms[pairs / 2 - 1] + stock_ms[pairs / 2]) * 0.5;
         const double fused = (fused_ms[pairs / 2 - 1] + fused_ms[pairs / 2]) * 0.5;
         std::printf("R=%d median stock=%.4f fused=%.4f ms/81 calls\n", rows, stock, fused);
+    }
+}
+
+void check_decode_fusion(const Array& actual, const Array& stock, bool fused, const std::string& label) {
+    require_true(actual.dtype() == stock.dtype() && actual.shape() == stock.shape(), label + " metadata");
+    const bool is_kernel = actual.has_primitive() &&
+        std::string_view(actual.primitive().name()) == "CustomKernel";
+    require_true(is_kernel == fused, label + " dispatch");
+    if (actual.size() != 0) {
+        const auto diff = actual.dtype() == mx::bfloat16
+            ? compare_exact_bf16(actual, stock, label) : compare_exact_f32(actual, stock, label);
+        require_true(diff.equal, label);
+    }
+}
+
+Array offset_bf16(const mx::Shape& shape, int offset, uint32_t seed, float scale, bool evaluate) {
+    const int size = std::accumulate(shape.begin(), shape.end(), 1, std::multiplies<int>{});
+    auto padded = synth_array({size + offset}, mx::bfloat16, seed, scale);
+    auto view = mx::reshape(mx::slice(padded, mx::Shape{offset}, {size + offset}), shape);
+    if (evaluate) {
+        mx::eval(view);
+        require_true(view.offset() == offset * static_cast<int>(sizeof(mx::bfloat16_t)),
+                     "BF16 view byte offset");
+    }
+    return view;
+}
+
+void test_rms_norm_zero_ulp() {
+    const auto check = [](const Array& x, const Array& weight, float eps, bool fused, const std::string& label) {
+        check_decode_fusion(rms_norm(x, weight, eps), rms_norm_stock(x, weight, eps), fused, label);
+    };
+    for (const int dim : {128, 512, 1280, 1536, 5120}) {
+        for (const int rows : {0, 1, 4, 16, 32}) {
+            for (const auto& shape : {mx::Shape{rows, dim}, mx::Shape{rows, 3, dim}}) {
+                for (const float eps : {1e-20f, 1e-6f}) {
+                    const std::string label = "RMSNorm D=" + std::to_string(dim) +
+                        " N=" + std::to_string(rows) + " rank=" + std::to_string(shape.size()) +
+                        (eps == 1e-20f ? " eps=1e-20" : " eps=1e-6");
+                    for (const auto dtype : {mx::bfloat16, mx::float32}) {
+                        const auto x = synth_array(shape, mx::bfloat16, 711u, std::sqrt(eps));
+                        const auto w = synth_array({dim}, dtype, 712u, 2.0f);
+                        check(x, w, eps, rows != 0, label);
+                    }
+                }
+            }
+        }
+        for (const int offset : {1, 2, 3}) {
+            for (const bool evaluate : {false, true}) {
+                const auto x = offset_bf16({4, 3, dim}, offset, 713u, 3.0f, evaluate);
+                const auto w = offset_bf16({dim}, offset, 714u, 2.0f, evaluate);
+                check(x, w, 1e-20f, true, "RMSNorm BF16 offset " + std::to_string(offset * 2));
+            }
+        }
+        for (const bool evaluate : {false, true}) {
+            auto x = mx::transpose(synth_array({dim, 4}, mx::bfloat16, 715u, 3.0f));
+            if (evaluate) mx::eval(x);
+            check(x, synth_array({dim}, mx::float32, 716u, 2.0f), 1e-6f, false, "RMSNorm transpose");
+        }
+    }
+    check(synth_array({2, 129}, mx::bfloat16, 717u, 1.0f),
+          mx::ones({129}, mx::bfloat16), 1e-20f, false, "RMSNorm width fallback");
+    check(synth_array({2, 128}, mx::float32, 718u, 1.0f),
+          mx::ones({1, 128}, mx::bfloat16), 1e-20f, false, "RMSNorm dtype and weight rank fallback");
+    const auto gpu = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    check(synth_array({2, 128}, mx::bfloat16, 719u, 1.0f),
+          mx::ones({128}, mx::bfloat16), 1e-20f, false, "RMSNorm CPU fallback");
+    mx::set_default_device(gpu);
+    std::puts("RMSNorm: all output bits match");
+}
+
+void test_swiglu_clamped_zero_ulp() {
+    const auto check = [](const Array& gate, const Array& up, float limit, mx::Dtype dtype, bool fused) {
+        check_decode_fusion(swiglu_clamped_bf16(gate, up, limit, dtype),
+                            mx::astype(swiglu_clamped(gate, up, limit), dtype), fused, "clamped SwiGLU");
+    };
+    // The values immediately on either side of +/-10 in BF16 exercise both clamp edges.
+    constexpr std::array values{-0x1.fep127f, -128.0f, -10.0625f, -10.0f, -9.9375f, -1.0f, -0.0f, 0.0f,
+                                0x1p-126f, 1.0f, 9.9375f, 10.0f, 10.0625f, 128.0f, 0x1.fep127f, 0.5f};
+    constexpr int dim = static_cast<int>(values.size());
+    std::array<float, dim * dim> gate_data, up_data;
+    for (int i = 0; i < dim; ++i) {
+        for (int j = 0; j < dim; ++j) {
+            gate_data[i * dim + j] = values[i];
+            up_data[i * dim + j] = values[j];
+        }
+    }
+    const Array gate(gate_data.data(), {dim, dim}, mx::bfloat16);
+    const Array up(up_data.data(), {dim, dim}, mx::bfloat16);
+    for (const auto limit : {0.0f, 2.125f, 10.0f}) check(gate, up, limit, mx::bfloat16, true);
+    for (const int offset : {1, 2, 3}) {
+        for (const bool evaluate : {false, true}) {
+            check(offset_bf16({4, 2304}, offset, 720u, 16.0f, evaluate),
+                  offset_bf16({4, 2304}, 4 - offset, 721u, 16.0f, evaluate), 10.0f, mx::bfloat16, true);
+        }
+    }
+    check(mx::transpose(gate), up, 10.0f, mx::bfloat16, true);
+    check(mx::zeros({0, dim}, mx::bfloat16), mx::zeros({0, dim}, mx::bfloat16), 10.0f, mx::bfloat16, false);
+    check(mx::astype(gate, mx::float32), up, 10.0f, mx::bfloat16, false);
+    check(gate, up, 10.0f, mx::float32, false);
+    const auto gpu = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    check(gate, up, 10.0f, mx::bfloat16, false);
+    mx::set_default_device(gpu);
+    std::puts("clamped SwiGLU: all output bits match");
+}
+
+void test_layer_rope_constants_zero_ulp() {
+    const auto cfg = Config::production_40();
+    const rope::LayerInvFreqs freqs(cfg);
+    const std::vector<int> starts{0, 127, 65536, cfg.max_position_embeddings - 1};
+    const Array positions(starts.data(), {4}, mx::int32);
+    const auto x = synth_array({4, 3, cfg.head_dim}, mx::bfloat16, 722u, 1.0f);
+    for (const int layer : {0, 2, 20, 39}) {
+        const auto baseline = rope::layer_inv_freqs_gpu(cfg, layer);
+        const auto& shared = freqs.for_ratio(cfg.compress_ratio(layer));
+        require_true(compare_exact_f32(baseline, shared, "RoPE frequencies").equal, "RoPE frequencies");
+        for (const bool inverse : {false, true}) {
+            const auto actual = rope::apply_partial_traditional_gpu(x, shared, positions, cfg.rope_head_dim, inverse);
+            const auto stock = rope::apply_partial_traditional_gpu(
+                x, baseline, Array(starts.data(), {4}, mx::int32), cfg.rope_head_dim, inverse);
+            require_true(compare_exact_bf16(actual, stock, "RoPE positions").equal, "RoPE positions");
+        }
+    }
+}
+
+void bench_decode_fusions() {
+    const auto cfg = Config::production_40();
+    for (const auto kind : {std::string_view("rms_norm"), std::string_view("swiglu")}) {
+        const bool norm = kind == "rms_norm";
+        const int calls = norm ? 80 : 40;
+        for (const int rows : {1, 4, 16, 32}) {
+            std::vector<Array> inputs, weights_or_up;
+            for (int i = 0; i < calls; ++i) {
+                const int dim = norm ? (i % 2 == 0 ? cfg.q_lora_rank : cfg.head_dim) : cfg.moe_inter_dim;
+                inputs.push_back(synth_array({rows, dim}, mx::bfloat16, 730u + i, 2.0f));
+                weights_or_up.push_back(synth_array(norm ? mx::Shape{dim} : mx::Shape{rows, dim},
+                                                    mx::bfloat16, 830u + i, 2.0f));
+            }
+            mx::eval(inputs);
+            mx::eval(weights_or_up);
+            const auto measure = [&](bool fused) {
+                std::vector<Array> outputs;
+                outputs.reserve(calls);
+                mx::synchronize();
+                const auto start = std::chrono::steady_clock::now();
+                for (int i = 0; i < calls; ++i) {
+                    const auto& x = inputs[i];
+                    const auto& w = weights_or_up[i];
+                    if (norm) {
+                        outputs.push_back(fused ? rms_norm(x, w, cfg.norm_eps) : rms_norm_stock(x, w, cfg.norm_eps));
+                    } else {
+                        outputs.push_back(fused ? swiglu_clamped_bf16(x, w, cfg.swiglu_limit, mx::bfloat16)
+                                                : mx::astype(swiglu_clamped(x, w, cfg.swiglu_limit), mx::bfloat16));
+                    }
+                }
+                mx::eval(outputs);
+                mx::synchronize();
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            };
+            for (int warmup = 0; warmup < 3; ++warmup) {
+                measure(false);
+                measure(true);
+            }
+            constexpr int pairs = 10;
+            std::array<double, pairs> stock_ms, fused_ms;
+            for (int i = 0; i < pairs; ++i) {
+                const bool ab = i % 2 == 0;
+                if (ab) {
+                    stock_ms[i] = measure(false);
+                    fused_ms[i] = measure(true);
+                } else {
+                    fused_ms[i] = measure(true);
+                    stock_ms[i] = measure(false);
+                }
+                std::printf("%s R=%d %s sample=%d stock=%.4f fused=%.4f ms/%d calls\n",
+                            kind.data(), rows, ab ? "AB" : "BA", i + 1, stock_ms[i], fused_ms[i], calls);
+            }
+            std::sort(stock_ms.begin(), stock_ms.end());
+            std::sort(fused_ms.begin(), fused_ms.end());
+            const double stock = (stock_ms[4] + stock_ms[5]) * 0.5;
+            const double fused = (fused_ms[4] + fused_ms[5]) * 0.5;
+            std::printf("%s R=%d median stock=%.4f fused=%.4f delta=%.4f (%.2f%%) ms/%d calls\n",
+                        kind.data(), rows, stock, fused, stock - fused, (stock - fused) / stock * 100.0, calls);
+        }
     }
 }
 
@@ -5725,6 +5912,10 @@ void test_verify_nax_wide_decode_and_rollback() {
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-decode-fusions") {
+            bench_decode_fusions();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-hc-pre-norm") {
             bench_hc_pre_norm();
             return 0;
@@ -5760,6 +5951,9 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
+        test_rms_norm_zero_ulp();
+        test_swiglu_clamped_zero_ulp();
+        test_layer_rope_constants_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
         test_sharded_indexer_cone_replay();
