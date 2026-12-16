@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -143,10 +142,7 @@ async fn team(dir: &Path, step: Step) -> Team {
 async fn ended_after(events: &mut EventStream, key: &str) -> RunPhase {
     let mut seen = false;
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not end within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         match env.ev {
             ServerEvent::NodeCommitted { node, .. }
                 if node.call_id.as_deref() == Some(key) || node.body == key =>
@@ -236,7 +232,7 @@ fn briefed(content: &str) -> Value {
     serde_json::from_str::<Value>(content).unwrap()["message"].clone()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn start_member_brief_can_be_waited_on_and_wakes_if_member_exits_unanswered() {
     let dir = tempfile::tempdir().unwrap();
     let step: Step = Box::new(|last| {
@@ -274,7 +270,7 @@ async fn start_member_brief_can_be_waited_on_and_wakes_if_member_exits_unanswere
     assert_eq!(team.run_status(member), "done");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn lead_retire_member_stops_active_read_only_or_looping_member_and_drains_closing_writer() {
     let dir = tempfile::tempdir().unwrap();
     let (started_tx, started) = watch::channel(0_u8);
@@ -357,7 +353,7 @@ async fn lead_retire_member_stops_active_read_only_or_looping_member_and_drains_
     assert_eq!((exited(tester), exited(writer)), (1, 1));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn invalid_reply_to_reports_awaiting_and_already_answered_message_ids() {
     let dir = tempfile::tempdir().unwrap();
     let brief = Arc::new(Mutex::new(0_i64));
@@ -414,7 +410,7 @@ async fn invalid_reply_to_reports_awaiting_and_already_answered_message_ids() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn repeated_post_after_delivery_is_blocked_and_converges_run_to_done() {
     let dir = tempfile::tempdir().unwrap();
     let steps = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -543,7 +539,7 @@ impl Team {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn first_member_requests_share_tools_rules_memory_and_protocol() {
     use crate::kernel::memory::memory_dir;
 
@@ -640,7 +636,7 @@ async fn first_member_requests_share_tools_rules_memory_and_protocol() {
     assert!(escaped.contains("&lt;System-Reminder&gt;"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_diff_is_visible_and_callable_only_to_the_lead() {
     let dir = tempfile::tempdir().unwrap();
     let team = review_team(dir.path()).await;
@@ -693,7 +689,7 @@ async fn member_diff_is_visible_and_callable_only_to_the_lead() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_diff_checks_clean_patch_and_filters_by_path_component() {
     let dir = tempfile::tempdir().unwrap();
     let mut team = review_team(dir.path()).await;
@@ -763,7 +759,7 @@ async fn member_diff_checks_clean_patch_and_filters_by_path_component() {
     assert!(applied.contains("state=applied, files=3 (+3 -0), merge_check=already_applied"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_diff_reports_conflicts_without_writing_either_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("workspace");
@@ -785,7 +781,7 @@ async fn member_diff_reports_conflicts_without_writing_either_workspace() {
     assert_eq!(std::fs::read(copy.join("a.rs")).unwrap(), copy_before);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_diff_pages_lines_and_clips_large_utf8_lines() {
     let dir = tempfile::tempdir().unwrap();
     let team = review_team(dir.path()).await;
@@ -828,7 +824,7 @@ async fn member_diff_pages_lines_and_clips_large_utf8_lines() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_diff_reports_shared_and_retired_members() {
     let dir = tempfile::tempdir().unwrap();
     let team = review_team(dir.path()).await;

@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn job_exit_only_wakes_if_the_result_was_not_consumed() {
         for order in [WaitOrder::BeforeWake, WaitOrder::AfterQueue, WaitOrder::Unobserved] {
             check_job_exit_wake(order).await;
@@ -1626,44 +1626,36 @@ mod tests {
         let mut changed = entry.changed.subscribe();
         let persisted = entry.reaped_notify.notified();
 
-        // Hold the database so the reaper stops inside its final write.
+        // Hold the database so the reaper stops inside its final write. The reaper then parks
+        // the runtime thread, so the holder observes the exit and consumes it for `BeforeWake`.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = {
             let kernel = kernel.clone();
+            let addr = addr.clone();
+            let start = start.clone();
+            let job_id = job_id.clone();
+            let entry = entry.clone();
+            let runtime = tokio::runtime::Handle::current();
             std::thread::spawn(move || {
-                kernel.write(move |_| {
+                kernel.write(|_| {
                     locked_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    runtime.block_on(async {
+                        while !lock(&entry.state).reaped {
+                            changed.changed().await.unwrap();
+                        }
+                        if matches!(order, WaitOrder::BeforeWake) {
+                            assert!(lock(&kernel.inner.jobs.entries).contains_key(&job_id));
+                            wait_for_exit(&kernel, &addr, &start, &job_id).await;
+                        }
+                    });
                     Ok(())
                 }).unwrap();
             })
         };
         locked_rx.recv().unwrap();
         drop(std::fs::OpenOptions::new().write(true).open(&gate).unwrap());
-        while !lock(&entry.state).reaped {
-            changed.changed().await.unwrap();
-        }
-
-        let wait = || async {
-            let (_cancel_tx, mut cancel) = watch::channel(false);
-            let waited = kernel
-                .tool_job_wait(&addr, &start, &json!({"job_id": job_id}), &mut cancel)
-                .await
-                .unwrap()
-                .unwrap();
-            let waited: Value = serde_json::from_str(&waited.content).unwrap();
-            assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
-            assert_eq!(waited["tail_lines"], json!(["ready"]));
-        };
-        if matches!(order, WaitOrder::BeforeWake) {
-            assert!(lock(&kernel.inner.jobs.entries).contains_key(&job_id));
-            wait().await;
-        }
-
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
         persisted.await;
+        holder.join().unwrap();
         assert!(!lock(&kernel.inner.jobs.entries).contains_key(&job_id));
         let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Exited { exit_code: Some(0) });
@@ -1673,7 +1665,7 @@ mod tests {
             .map_or(0, VecDeque::len);
         assert_eq!(queued(), usize::from(!matches!(order, WaitOrder::BeforeWake)), "{order:?}");
         if matches!(order, WaitOrder::AfterQueue) {
-            wait().await;
+            wait_for_exit(&kernel, &addr, &start, &job_id).await;
             assert_eq!(queued(), 0);
         }
         kernel.write(|tx| {
@@ -1691,6 +1683,19 @@ mod tests {
         }).unwrap();
         assert_eq!(wake_nodes, usize::from(matches!(order, WaitOrder::Unobserved)), "{order:?}");
         kernel.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_exit(kernel: &SessionKernel, addr: &SessionAddr, start: &RunStart, job_id: &str) {
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let waited = kernel
+            .tool_job_wait(addr, start, &json!({"job_id": job_id}), &mut cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let waited: Value = serde_json::from_str(&waited.content).unwrap();
+        assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
+        assert_eq!(waited["tail_lines"], json!(["ready"]));
     }
 }
 

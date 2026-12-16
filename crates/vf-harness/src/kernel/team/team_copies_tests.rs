@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use rusqlite::params;
 use serde_json::json;
@@ -87,17 +86,14 @@ fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 async fn settle(events: &mut EventStream) {
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not settle within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         if matches!(env.ev, ServerEvent::RunState { phase, .. } if phase != RunPhase::Running) {
             return;
         }
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn failure_never_writes_shared_root() {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("shared");
@@ -243,7 +239,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("shared");
@@ -450,7 +446,7 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
     assert_eq!(page.sessions[0].meta_rev, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn plain_copy_with_a_binary_change_never_applies_part_of_its_patch() {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("shared");

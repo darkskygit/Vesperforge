@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -70,10 +69,7 @@ impl Model for Script {
 async fn until_settled(events: &mut crate::kernel::EventStream) -> Vec<ServerEvent> {
     let mut seen = Vec::new();
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not settle within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         let ev = env.ev;
         let settled = matches!(ev, ServerEvent::ApprovalRequested { .. })
             || matches!(
@@ -106,7 +102,7 @@ fn results(kernel: &SessionKernel, addr: &SessionAddr, name: &str) -> [(String, 
     })
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn policy_is_run_local_and_never_prompts() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

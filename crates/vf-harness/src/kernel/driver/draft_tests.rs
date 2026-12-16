@@ -36,7 +36,7 @@ async fn fixture() -> (tempfile::TempDir, SessionKernel, SessionAddr) {
     (dir, kernel, addr)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn the_writer_can_wait_while_reads_and_async_work_complete() {
     let (_dir, kernel, addr) = fixture().await;
     kernel

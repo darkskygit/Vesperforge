@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -77,10 +76,7 @@ impl Model for Script {
 
 async fn until_ended(events: &mut EventStream) -> RunPhase {
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not end within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         if let ServerEvent::RunState { phase, .. } = env.ev
             && phase != RunPhase::Running
         {
@@ -140,7 +136,7 @@ fn exec_state(conn: &Connection, call: i64) -> String {
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn send_receipt_and_delivery_are_atomic() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

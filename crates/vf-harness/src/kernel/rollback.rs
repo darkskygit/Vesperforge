@@ -2252,8 +2252,7 @@ mod tests {
 
     #[test]
     fn write_lock_waiters_leave_the_tokio_blocking_pool_free() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
             .build()

@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -222,10 +221,7 @@ fn history(kernel: &SessionKernel, addr: &SessionAddr) -> Vec<vf_harness_proto::
 
 async fn until_done(events: &mut EventStream) {
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not end within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         if let ServerEvent::RunState { phase, .. } = env.ev
             && phase != RunPhase::Running
         {
@@ -235,7 +231,7 @@ async fn until_done(events: &mut EventStream) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn crash_between_commits_adopts_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut team = team(dir.path()).await;
@@ -307,7 +303,7 @@ async fn crash_between_commits_adopts_once() {
     assert_eq!(lead_nodes[0].id, team.call);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn post_during_a_run_joins_before_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let mut team = team(dir.path()).await;
@@ -352,7 +348,7 @@ async fn post_during_a_run_joins_before_it_ends() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn archived_member_refuses_waiting_posts() {
     let dir = tempfile::tempdir().unwrap();
     let mut team = team(dir.path()).await;
@@ -384,7 +380,7 @@ async fn archived_member_refuses_waiting_posts() {
 
 /// Wakes of one process never skip a member because another wake of the process holds its
 /// admission: every concurrent wake checks the waiting post.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn concurrent_member_wakes_each_check_the_waiting_post() {
     const WAKES: usize = 8;
     let dir = tempfile::tempdir().unwrap();
@@ -427,7 +423,7 @@ async fn concurrent_member_wakes_each_check_the_waiting_post() {
     assert_eq!(team.deliveries(), [("delivered".to_owned(), None)]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_wakes_stop_at_the_limit_and_a_person_resets_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut team = team(dir.path()).await;

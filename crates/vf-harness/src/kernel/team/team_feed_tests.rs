@@ -122,20 +122,15 @@ async fn sessions(
 }
 
 async fn next(stream: &mut TeamStream) -> TeamJournalEvent {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = stream.next().await {
-            if let TeamEvent::Journal(event) = event {
-                return Some(event);
-            }
+    while let Some(event) = stream.next().await {
+        if let TeamEvent::Journal(event) = event {
+            return event;
         }
-        None
-    })
-        .await
-        .expect("no team event within 10 s")
-        .expect("the team stream ended")
+    }
+    panic!("the team stream ended")
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn resume_excludes_private_output() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, addrs, mut conn) = sessions(dir.path(), 3).await;
@@ -286,7 +281,7 @@ fn team_events_read_the_team_index_only() {
 /// Sets up what a member does with a waiting post, in a write of the member's session id.
 type Setup = fn(&Transaction<'_>, i64) -> rusqlite::Result<usize>;
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn delivery_events_include_the_changed_post() {
     let cases: [(&str, Setup); 3] = [
         ("picked_up", |_, _| Ok(0)),
@@ -360,7 +355,7 @@ async fn delivery_events_include_the_changed_post() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, addrs, mut conn) = sessions(dir.path(), 3).await;

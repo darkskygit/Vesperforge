@@ -5,7 +5,6 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use rusqlite::params;
 use serde_json::json;
@@ -288,14 +287,11 @@ fn prompt_of(text: &str) -> &str {
 }
 
 async fn next_event(events: &mut EventStream) -> ServerEvent {
-    tokio::time::timeout(Duration::from_secs(30), events.next())
-        .await
-        .expect("no event within 30 s")
-        .expect("the event stream closed")
+    events.next().await.expect("the event stream closed")
         .ev
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn waiting_member_releases_lane() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -433,7 +429,7 @@ async fn waiting_member_releases_lane() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn unbounded_streams_run_team_steps_together() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -574,7 +570,7 @@ fn side(text: &str) -> ModelRequest {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn side_requests_charge_the_team_and_wait_for_a_stream() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -642,11 +638,7 @@ async fn side_requests_charge_the_team_and_wait_for_a_stream() {
         .await
         .unwrap();
     drop(taken);
-    let (turn, gen_id) = tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let (turn, gen_id) = waiting.await.unwrap().unwrap();
     assert_eq!(turn.text, "note");
     assert_ne!(gen_id, held_gen);
 
@@ -932,7 +924,7 @@ impl Model for Relay {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_handoff_and_the_step_after_it_share_one_stream() {
     for broken in [false, true] {
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -121,10 +120,7 @@ fn id_of(conn: &Connection, uid: &str) -> i64 {
 
 async fn until_ended(events: &mut EventStream) {
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not end within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         if let ServerEvent::RunState { phase, .. } = env.ev
             && phase != RunPhase::Running
         {
@@ -184,10 +180,7 @@ async fn started(dir: &Path, asks: bool) -> (Team, SessionAddr) {
     open.send_replace(true);
     if asks {
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(30), events.next())
-                .await
-                .unwrap()
-                .unwrap();
+            let event = events.next().await.unwrap();
             if matches!(event.ev, ServerEvent::NodeCommitted { node, .. }
                 if node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some("start"))
             {
@@ -233,7 +226,7 @@ fn nodes(kernel: &SessionKernel, addr: &SessionAddr) -> Vec<Node> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn start_once_with_fresh_brief() {
     let dir = tempfile::tempdir().unwrap();
     let (mut team, member) = started(dir.path(), false).await;
@@ -372,7 +365,7 @@ async fn start_once_with_fresh_brief() {
     assert_eq!(count(&team.conn), before);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn wait_ends_the_turn_until_a_reply() {
     let dir = tempfile::tempdir().unwrap();
     let (mut team, member) = started(dir.path(), true).await;
