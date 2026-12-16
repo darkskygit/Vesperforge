@@ -924,6 +924,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 The Deck menus and completion popovers take pointer input where they cover the composer. While completion is open, the composer keeps keyboard focus and accepts text and IME input.
 
+When the soft keyboard opens, the Topbar stays at the top of the visible area and the Deck rests 10 px above the keyboard. The Launchpad recenters, and menus, dialogs and drawers use the visible bounds. A stream following the end keeps its latest line above the Deck as the keyboard opens and closes. On iOS, focusing an input keeps the current zoom. A pinch zoom keeps the workspace layout fixed.
+
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
 
 ## 12. Surface index

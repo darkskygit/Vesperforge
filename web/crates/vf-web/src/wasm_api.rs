@@ -88,15 +88,8 @@ impl WasmClient {
         self.app.force_full_frame = true;
     }
 
-    pub fn set_input_modality(
-        &mut self, coarse_pointer: bool, can_hover: bool, keyboard_inset_bottom: f32, safe_area_bottom: f32,
-    ) -> bool {
-        self.app.set_input_modality(crate::state::InputModality {
-            coarse_pointer,
-            can_hover,
-            keyboard_inset_bottom,
-            safe_area_bottom,
-        })
+    pub fn set_input_modality(&mut self, coarse_pointer: bool, can_hover: bool) -> bool {
+        self.app.set_input_modality(crate::state::InputModality { coarse_pointer, can_hover })
     }
 
     pub fn pointer_changed(&self) -> bool {

@@ -12,7 +12,7 @@ const ephemeralTextarea = document.getElementById("vf-ephemeral-textarea");
 const surfacesRoot = document.getElementById("vf-surfaces");
 const scrimPlate = document.getElementById("vf-scrim-plate");
 const glassPlates = [...document.querySelectorAll(".vf-glass-plate")];
-const safeAreaProbe = document.getElementById("vf-safe-area");
+const stage = document.getElementById("vf-stage");
 const liveRegion = document.getElementById("vf-live-region");
 const bootRing0 = document.getElementById("vf-boot-ring0");
 const bootStatus = document.getElementById("vf-boot-status");
@@ -43,6 +43,7 @@ let tickOnFrame = false;
 let focusComposer = null;
 let draftTimer = null;
 let inputModality = "";
+let stageViewport = { width: 0, height: 0, left: 0, top: 0 };
 let lastDpr = window.devicePixelRatio || 1;
 let reconnectSeconds = 1;
 let imeComposing = false;
@@ -131,16 +132,26 @@ function refreshImageColors() {
 
 function updateInputModality() {
   if (!client) return;
-  const viewport = window.visualViewport;
-  const keyboardInset = viewport && viewport.scale === 1
-    ? Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop))
-    : 0;
-  const safeBottom = parseFloat(getComputedStyle(safeAreaProbe).paddingBottom) || 0;
-  const values = [coarseQuery.matches, hoverQuery.matches, keyboardInset, safeBottom];
+  const values = [coarseQuery.matches, hoverQuery.matches];
   const key = values.join("|");
   if (key === inputModality) return;
   inputModality = key;
   if (client.set_input_modality(...values)) scheduleRender();
+}
+
+function syncViewport() {
+  const viewport = window.visualViewport;
+  const { width, height, offsetLeft: left, offsetTop: top } = viewport?.scale === 1
+    ? viewport
+    : { width: window.innerWidth, height: window.innerHeight, offsetLeft: 0, offsetTop: 0 };
+  if (width !== stageViewport.width || height !== stageViewport.height ||
+      left !== stageViewport.left || top !== stageViewport.top) {
+    stageViewport = { width, height, left, top };
+    stage.style.width = `${width}px`;
+    stage.style.height = `${height}px`;
+    stage.style.transform = left || top ? `translate3d(${left}px, ${top}px, 0)` : "";
+  }
+  return stageViewport;
 }
 
 // Icon outlines on a 16 px grid as [stroke, fill] SVG path data. The ids match `IconId` in vf-gpui.
@@ -376,8 +387,7 @@ function readCollapsedGroups() {
 
 function renderFrame() {
   if (!client || !ctx) return;
-  const w = window.innerWidth;
-  const h = window.innerHeight;
+  const { width: w, height: h } = syncViewport();
   const dpr = window.devicePixelRatio || 1;
   if (dpr !== lastDpr) {
     lastDpr = dpr;
@@ -3097,18 +3107,18 @@ let touchPointer = null;
 
 // Click count of a press: 2 selects a word, 3 a line. Counted here because pointer events do
 // not carry it in every engine.
-function clickCount(ev) {
-  const near = Math.abs(ev.clientX - lastPress.x) <= CLICK_SLOP_PX &&
-    Math.abs(ev.clientY - lastPress.y) <= CLICK_SLOP_PX;
+function clickCount(ev, { x, y }) {
+  const near = Math.abs(x - lastPress.x) <= CLICK_SLOP_PX &&
+    Math.abs(y - lastPress.y) <= CLICK_SLOP_PX;
   const count = near && ev.timeStamp - lastPress.t <= CLICK_INTERVAL_MS ? Math.min(lastPress.count + 1, 3) : 1;
-  lastPress = { t: ev.timeStamp, x: ev.clientX, y: ev.clientY, count };
+  lastPress = { t: ev.timeStamp, x, y, count };
   return count;
 }
 
 function pointerFields(ev) {
   return {
-    x: ev.clientX,
-    y: ev.clientY,
+    x: ev.clientX - stageViewport.left,
+    y: ev.clientY - stageViewport.top,
     shift: ev.shiftKey,
     alt: ev.altKey,
     mod_primary: macKeyboard ? ev.metaKey : ev.ctrlKey,
@@ -3130,14 +3140,16 @@ function copyCanvasSelection() {
 }
 
 function wireDomListeners() {
-  window.addEventListener("resize", () => {
-    updateInputModality();
-    scheduleRender();
-  });
+  window.addEventListener("resize", scheduleRender);
   coarseQuery.addEventListener("change", updateInputModality);
   hoverQuery.addEventListener("change", updateInputModality);
-  window.visualViewport?.addEventListener("resize", updateInputModality);
-  window.visualViewport?.addEventListener("scroll", updateInputModality);
+  const viewport = window.visualViewport;
+  function viewportChanged() {
+    if (viewport.scale === 1) window.scrollTo(0, 0);
+    scheduleRender();
+  }
+  viewport?.addEventListener("resize", viewportChanged);
+  viewport?.addEventListener("scroll", viewportChanged);
   document.fonts.addEventListener("loadingdone", () => {
     invalidateMeasurements();
     scheduleRender();
@@ -3194,14 +3206,15 @@ function wireDomListeners() {
         ev.preventDefault();
       }
     }
+    const fields = pointerFields(ev);
     if (ev.pointerType === "touch" && ev.button === 0) {
       if (touchPointer !== null) return;
       touchPointer = ev.pointerId;
-      dispatchAndExecute({ type: "touch_start", ...pointerFields(ev), clicks: clickCount(ev) });
+      dispatchAndExecute({ type: "touch_start", ...fields, clicks: clickCount(ev, fields) });
       return;
     }
     dispatchAndExecute({
-      type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev),
+      type: "pointer_down", ...fields, button: ev.button, clicks: clickCount(ev, fields),
       touch: ev.pointerType === "touch",
     });
   });
@@ -3227,8 +3240,9 @@ function wireDomListeners() {
   });
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
+    const { x, y } = pointerFields(ev);
     dispatchAndExecute({
-      type: "wheel", x: ev.clientX, y: ev.clientY,
+      type: "wheel", x, y,
       delta_x: ev.deltaX, delta_y: ev.deltaY, delta_mode: ev.deltaMode,
     });
   }, { passive: false });
@@ -3586,6 +3600,11 @@ async function readModelCatalog(request, generation, failure = null) {
 
 async function boot() {
   try {
+    // iPad can request a desktop user agent. Desktop Macs have no multi-touch screen.
+    if (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+      document.querySelector('meta[name="viewport"]').content += ", maximum-scale=1";
+    }
     await Promise.all([init(), document.fonts.ready]);
     if (!ctx) throw new Error("Canvas 2D is unavailable");
     lastDpr = window.devicePixelRatio || 1;

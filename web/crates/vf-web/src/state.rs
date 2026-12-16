@@ -34,13 +34,11 @@ use vf_harness_proto::tree::{
 };
 use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, validate_view_spec, validate_view_title};
 
-/// Browser input capabilities. The host updates them when media or viewport state changes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Browser input capabilities from pointer and hover media queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputModality {
     pub coarse_pointer: bool,
     pub can_hover: bool,
-    pub keyboard_inset_bottom: f32,
-    pub safe_area_bottom: f32,
 }
 
 impl Default for InputModality {
@@ -48,8 +46,6 @@ impl Default for InputModality {
         Self {
             coarse_pointer: false,
             can_hover: true,
-            keyboard_inset_bottom: 0.0,
-            safe_area_bottom: 0.0,
         }
     }
 }

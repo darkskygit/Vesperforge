@@ -14,6 +14,103 @@ function source(start, end) {
   return boot.slice(first, last);
 }
 
+test("the stage and input share the visual viewport through keyboard and zoom changes", () => {
+  function target() {
+    const listeners = new Map();
+    return {
+      style: {},
+      addEventListener: (type, handler) => listeners.set(type, handler),
+      fire: (type, event) => listeners.get(type)(event),
+    };
+  }
+  const viewport = Object.assign(target(), { width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1 });
+  const resets = [];
+  const window = Object.assign(target(), {
+    visualViewport: viewport, innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
+    clearTimeout() {}, scrollTo: (...xy) => resets.push(xy),
+  });
+  const stage = target();
+  const canvas = Object.assign(target(), { setPointerCapture() {} });
+  const overlayCanvas = target();
+  const events = [];
+  const renders = [];
+  let pendingFrame = false;
+  const context = vm.createContext({
+    window, stage, canvas, overlayCanvas,
+    ctx: {}, octx: {}, overlayWarmed: true, overlayPainted: false, macKeyboard: false,
+    addressLoad: null, securityDialogOpen: false, liveRegion: null, frameTimer: null, tickOnFrame: false,
+    lastDpr: 2, imagesDirty: false, focusComposer: null, contentCommands: [], overlayCommands: [],
+    InputAnchorPool: { ephemeralPurpose: "" },
+    document: Object.assign(target(), { fonts: target(), documentElement: target() }),
+    coarseQuery: target(), hoverQuery: target(), darkQuery: target(), reducedMotionQuery: target(),
+    reducedTransparencyQuery: target(), textarea: target(), ephemeralInput: target(), ephemeralTextarea: target(),
+    updateInputModality() {}, leavePage() {}, flushDrafts() {},
+    performance: { now: () => 0 }, localClock: () => ({ localMs: 0, offsetMs: 0 }),
+    syncAwayIcon() {}, syncDomAnchors() {}, syncPlates() {}, paintLayer() {},
+    scheduleRender() { pendingFrame = true; },
+    dispatchAndExecute: (event) => events.push(event),
+    client: {
+      set_now_ms() {}, set_local_clock_ms() {}, take_turn_detail_request() {},
+      render_frame_json(...size) {
+        renders.push(size);
+        return JSON.stringify({ content_unchanged: true, overlay_unchanged: true, scene: {} });
+      },
+    },
+  });
+  vm.runInContext([
+    source("let stageViewport", "let lastDpr"),
+    source("function syncViewport(", "// Icon outlines"),
+    source("function renderFrame(", "function paintLayer("),
+    source("const CLICK_SLOP_PX", "function isCopyChord("),
+    source("function wireDomListeners(", "let attachmentInput"),
+    "wireDomListeners();",
+  ].join("\n"), context);
+
+  function check(native, change, expected) {
+    if (native) Object.assign(viewport, native);
+    if (change) {
+      pendingFrame = false;
+      (window.visualViewport ?? window).fire(change);
+      assert.equal(pendingFrame, true);
+    }
+    context.renderFrame();
+    const [width, height, left, top] = expected;
+    assert.deepEqual(renders.at(-1), [width, height, 2]);
+    assert.deepEqual(stage.style, {
+      width: `${width}px`, height: `${height}px`,
+      transform: left || top ? `translate3d(${left}px, ${top}px, 0)` : "",
+    });
+    for (const layer of [canvas, overlayCanvas]) {
+      assert.equal(layer.width, Math.round(width * 2));
+      assert.equal(layer.height, Math.round(height * 2));
+    }
+
+    const point = { clientX: left + 30, clientY: top + 40 };
+    const touch = { ...point, pointerType: "touch", pointerId: 1, button: 0, timeStamp: 0 };
+    canvas.fire("pointermove", point);
+    canvas.fire("pointerdown", touch);
+    canvas.fire("pointermove", touch);
+    window.fire("pointerup", touch);
+    canvas.fire("wheel", { ...point, preventDefault() {}, deltaY: 60 });
+    assert.deepEqual(events.splice(0).map(({ type, x, y }) => [type, x, y]), [
+      ["pointer_move", 30, 40], ["touch_start", 30, 40], ["touch_move", 30, 40],
+      ["touch_end", 30, 40], ["wheel", 30, 40],
+    ]);
+  }
+
+  check(null, null, [390, 844, 0, 0]);
+  check({ width: 385.5, height: 460.75, offsetLeft: 4.5, offsetTop: 112.25 }, "resize",
+    [385.5, 460.75, 4.5, 112.25]);
+  check({ offsetTop: 118.25 }, "scroll", [385.5, 460.75, 4.5, 118.25]);
+  check({ width: 260, height: 310, scale: 1.5 }, "resize", [390, 844, 0, 0]);
+  check({ width: 390, height: 460, offsetLeft: 0, offsetTop: 100, scale: 1 }, "resize", [390, 460, 0, 100]);
+  check({ height: 844, offsetTop: 0 }, "resize", [390, 844, 0, 0]);
+  delete window.visualViewport;
+  window.innerHeight = 900;
+  check(null, "resize", [390, 900, 0, 0]);
+  assert.deepEqual(resets, [[0, 0], [0, 0], [0, 0], [0, 0]]);
+});
+
 function browser(fetchResponse, onUiEvent = () => []) {
   const timers = new Map();
   const listeners = new Map();
