@@ -714,11 +714,16 @@ impl DeepSeek41Manifest {
                 .checked_add(tensor.bytes())
                 .ok_or("checkpoint byte count overflows")?;
             if let Some(layer) = woa8_layer(key) {
-                if layer >= config.num_hidden_layers
-                    || tensor.dtype != "BF16"
-                    || tensor.shape.len() != 2
-                    || tensor.shape[1] % MX_GROUP != 0
+                if layer >= config.num_hidden_layers || tensor.shape.len() != 2 {
+                    return Err(format!("invalid attention output weight {key}"));
+                }
+                if key.strip_suffix(".weight")
+                    .and_then(|name| quant.get(name))
+                    .is_some_and(|spec| spec.mode == Mode::Affine)
                 {
+                    continue;
+                }
+                if tensor.dtype != "BF16" || tensor.shape[1] % MX_GROUP != 0 {
                     return Err(format!("invalid BF16 attention output weight {key}"));
                 }
                 let elements = tensor.bytes() / 2;
@@ -826,6 +831,10 @@ impl DeepSeek41Manifest {
     /// Lower bound if every BF16 output projection can adopt the smaller layout.
     pub fn woa8_candidate_bytes(&self) -> u64 {
         self.base_bytes - self.woa8_savings.values().sum::<u64>()
+    }
+
+    pub(crate) fn woa8_candidate_layer(&self, key: &str) -> Option<usize> {
+        woa8_layer(key).filter(|layer| self.woa8_savings.contains_key(layer))
     }
 
     pub fn streamable_table_bytes(&self) -> StreamableTableBytes {
@@ -1225,10 +1234,9 @@ fn rotated_banks(value: &serde_json::Value, raw: &serde_json::Value) -> Result<O
     Ok(OqhConfig { tensors })
 }
 
-/// The layout of each packed projection. MX scales (`U8`) give `mxfp4` or `mxfp8` in groups
-/// of 32, and BF16 scales give MLX affine 2 or 3 bits in groups of 64. A rotated projection
-/// takes the layout of its `"omlx_oqh"` entry: BF16 or F16 scales, 2, 3, 4, 5, 6 or 8 bits in
-/// groups of 32, 64 or 128. Affine biases match their scales.
+/// MX scales (`U8`) give `mxfp4` or `mxfp8` in groups of 32. Affine projections use 2, 3, 4,
+/// 5, 6 or 8 bits with BF16 scales in groups of 64. A rotated projection takes its group size
+/// from `"omlx_oqh"` and also accepts F16 scales. Affine biases match their scales.
 fn packed_projections(
     tensors: &BTreeMap<String, DeepSeek41Tensor>,
     oqh: Option<&OqhConfig>,
@@ -1263,7 +1271,7 @@ fn packed_projections(
         let mode = match (scale.dtype.as_str(), bits) {
             ("U8", 8) => Mode::Mxfp8,
             ("U8", 4) => Mode::Mxfp4,
-            ("BF16" | "F16", 2 | 3 | 4 | 5 | 6 | 8) if rotated.is_some() || matches!(bits, 2 | 3) => {
+            ("BF16" | "F16", 2 | 3 | 4 | 5 | 6 | 8) => {
                 require_tensor(
                     tensors,
                     &format!("{projection}.biases"),
@@ -1731,20 +1739,82 @@ mod tests {
             "quantization": {"language_model.layers.2.ffn.experts": {"bits": 4, "group_size": 64}},
             "omlx_oqh": {"version": 1, "tensors": {format!("{l2}.w1"): spec(4, 256, 64)}}});
         assert!(DeepSeek41Manifest::inspect(&oqh_fixture(good.clone(), raw).0, false).is_ok());
-        // Unrotated affine projections keep MLX 2 or 3 bits in groups of 64, whatever group
-        // size the config names for its other layers.
-        let plain = |bits: usize| vec![
-            (format!("{l2}.w1.weight"), "U32", vec![2, 4, 256 * bits / 32], None),
-            (format!("{l2}.w1.scales"), "BF16", vec![2, 4, 4], None),
-            (format!("{l2}.w1.biases"), "BF16", vec![2, 4, 4], None),
+    }
+
+    #[test]
+    fn unrotated_routed_affine_experts_use_groups_of_64() {
+        let name = "layers.2.ffn.experts.w1";
+        for bits in [2, 4, 8] {
+            let tensors = vec![
+                (format!("{name}.weight"), "U32", vec![2, 4, 8 * bits], None),
+                (format!("{name}.scales"), "BF16", vec![2, 4, 4], None),
+                (format!("{name}.biases"), "BF16", vec![2, 4, 4], None),
+            ];
+            let config = serde_json::json!({"quantization": {"group_size": 32}});
+            let fixture = oqh_fixture(tensors, config);
+            let manifest = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
+            assert_eq!(manifest.quantization(name), Some(QuantSpec::affine(64, bits as i32)));
+            assert!(manifest.oqh().is_none() && manifest.oqh_masks().is_empty());
+        }
+    }
+
+    #[test]
+    fn bf16_woa_requires_a_matrix_with_group_aligned_columns() {
+        let name = "layers.0.attn.wo_a.weight";
+        let cases = [
+            (vec![64], "invalid attention output weight"),
+            (vec![1, 4, 64], "invalid attention output weight"),
+            (vec![4, 63], "invalid BF16 attention output weight"),
         ];
-        let config = serde_json::json!({"quantization": {"group_size": 32}});
-        let fixture = oqh_fixture(plain(2), config.clone());
+        for (shape, error) in cases {
+            let fixture = oqh_fixture(
+                vec![(name.into(), "BF16", shape, None)],
+                serde_json::json!({}),
+            );
+            let actual = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap_err();
+            assert_eq!(actual, format!("{error} {name}"));
+        }
+    }
+
+    #[test]
+    fn unrotated_dense_affine_requires_supported_bits_and_matching_bf16_biases() {
+        let packed = |projection: &str, bits: usize, dtype: &'static str| -> Vec<FixtureTensor> {
+            vec![
+                (format!("{projection}.weight"), "U32", vec![4, 4 * bits], None),
+                (format!("{projection}.scales"), dtype, vec![4, 2], None),
+                (format!("{projection}.biases"), dtype, vec![4, 2], None),
+            ]
+        };
+        let projections = ["wq_a", "wq_b", "wkv", "wo_b", "compressor.wkv", "wo_a"];
+        let valid = projections.map(|name| format!("layers.0.attn.{name}"));
+        let bits = [2, 3, 4, 5, 6, 8];
+        let tensors = valid.iter().zip(bits)
+            .flat_map(|(name, bits)| packed(name, bits, "BF16"))
+            .collect();
+        let fixture = oqh_fixture(tensors, serde_json::json!({}));
         let manifest = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
-        assert_eq!(manifest.quantization("layers.2.ffn.experts.w1"), Some(QuantSpec::affine(64, 2)));
-        assert!(manifest.oqh().is_none() && manifest.oqh_masks().is_empty());
-        for bits in [4, 8] {
-            assert!(DeepSeek41Manifest::inspect(&oqh_fixture(plain(bits), config.clone()).0, false).is_err(), "{bits}");
+        assert!(manifest.oqh().is_none());
+        for (name, bits) in valid.iter().zip(bits) {
+            assert_eq!(manifest.quantization(name), Some(QuantSpec::affine(64, bits as i32)), "{name}");
+        }
+        assert_eq!(manifest.woa8_candidate_bytes(), manifest.resident_bytes(false));
+
+        let projection = "layers.0.attn.wkv";
+        let bf16 = packed(projection, 8, "BF16");
+        let mut wrong_shape = bf16.clone();
+        wrong_shape[2].2 = vec![4, 1];
+        let mut wrong_dtype = bf16.clone();
+        wrong_dtype[2].1 = "F16";
+        for (tensors, error) in [
+            (packed(projection, 8, "F16"), "invalid MLX row-group layout"),
+            (packed(projection, 7, "BF16"), "invalid MLX row-group layout"),
+            (bf16[..2].to_vec(), "expected layers.0.attn.wkv.biases"),
+            (wrong_shape, "expected layers.0.attn.wkv.biases"),
+            (wrong_dtype, "expected layers.0.attn.wkv.biases"),
+        ] {
+            let fixture = oqh_fixture(tensors, serde_json::json!({}));
+            let actual = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap_err();
+            assert!(actual.contains(error), "{actual}");
         }
     }
 

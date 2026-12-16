@@ -64,6 +64,17 @@ impl Shard {
         );
     }
 
+    fn affine8(&mut self, name: &str, rows: usize, cols: usize) {
+        self.tensor(
+            &format!("{name}.weight"),
+            "U32",
+            &[rows, cols / 4],
+            (0..rows * cols).map(|i| 48 + ((i * 13 + i / cols) % 67) as u8),
+        );
+        self.bf16(&format!("{name}.scales"), &[rows, cols / 64], |_| 0x3a00);
+        self.bf16(&format!("{name}.biases"), &[rows, cols / 64], |_| 0xbd00);
+    }
+
     fn expert(&mut self, name: &str, bits: usize) {
         self.tensor(
             &format!("{name}.weight"),
@@ -160,6 +171,10 @@ impl Fixture {
     }
 
     pub fn add_dspark(&self, legacy: bool) {
+        self.add_dspark_with_shared_w1_rows(legacy, 64);
+    }
+
+    pub fn add_dspark_with_shared_w1_rows(&self, legacy: bool, shared_w1_rows: usize) {
         let cfg_path = self.0.join("config.json");
         let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         let text = cfg["text_config"].as_object_mut().unwrap();
@@ -218,7 +233,8 @@ impl Fixture {
         draft.bf16(&format!("{base}.ffn.gate.bias_vl"), &[8], |_| 0);
         for name in ["w1", "w3", "w2"] {
             draft.expert(&format!("{base}.ffn.experts.{name}"), 2);
-            draft.mxfp8(&format!("{base}.ffn.shared_experts.{name}"), 64, 64);
+            let rows = if name == "w1" { shared_w1_rows } else { 64 };
+            draft.mxfp8(&format!("{base}.ffn.shared_experts.{name}"), rows, 64);
         }
         if legacy {
             draft.header.get_mut(&format!("{base}.main_proj.weight")).unwrap()["dtype"] = json!("LEGACY");
@@ -233,6 +249,15 @@ impl Fixture {
     }
 
     pub fn new() -> (Self, u64) {
+        Self::build(false, 64)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_affine_dense(shared_w1_rows: usize) -> Self {
+        Self::build(true, shared_w1_rows).0
+    }
+
+    fn build(affine_dense: bool, shared_w1_rows: usize) -> (Self, u64) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let root =
@@ -293,12 +318,17 @@ impl Fixture {
         let mut trunk = Shard::default();
         let mut engram = Shard::default();
         let p = "language_model";
-        trunk.bf16(&format!("{p}.embed.weight"), &[256, 64], |i| {
-            0x3d00 + ((i * 13 + i / 64) % 31) as u16
-        });
-        trunk.bf16(&format!("{p}.head.weight"), &[256, 64], |i| {
-            0x3e00 + ((i * 7 + i / 64) % 61) as u16
-        });
+        if affine_dense {
+            trunk.affine8(&format!("{p}.embed"), 256, 64);
+            trunk.affine8(&format!("{p}.head"), 256, 64);
+        } else {
+            trunk.bf16(&format!("{p}.embed.weight"), &[256, 64], |i| {
+                0x3d00 + ((i * 13 + i / 64) % 31) as u16
+            });
+            trunk.bf16(&format!("{p}.head.weight"), &[256, 64], |i| {
+                0x3e00 + ((i * 7 + i / 64) % 61) as u16
+            });
+        }
         trunk.bf16(&format!("{p}.norm.weight"), &[64], |_| 0x3f80);
         for layer in 0..4 {
             let prefix = format!("{p}.layers.{layer}");
@@ -317,11 +347,20 @@ impl Fixture {
             trunk.bf16(&format!("{attn}.q_norm.weight"), &[64], |_| 0x3f80);
             trunk.bf16(&format!("{attn}.kv_norm.weight"), &[64], |_| 0x3f80);
             for (suffix, rows) in [("wq_a", 64), ("wq_b", 512), ("wkv", 64), ("wo_b", 64)] {
-                trunk.mxfp8(&format!("{attn}.{suffix}"), rows, 64);
+                let name = format!("{attn}.{suffix}");
+                if affine_dense {
+                    trunk.affine8(&name, rows, 64);
+                } else {
+                    trunk.mxfp8(&name, rows, 64);
+                }
             }
-            trunk.bf16(&format!("{attn}.wo_a.weight"), &[64, 256], |i| {
-                if i % 256 == i / 256 { 0x3e80 } else { 0 }
-            });
+            if affine_dense {
+                trunk.affine8(&format!("{attn}.wo_a"), 64, 256);
+            } else {
+                trunk.bf16(&format!("{attn}.wo_a.weight"), &[64, 256], |i| {
+                    if i % 256 == i / 256 { 0x3e80 } else { 0 }
+                });
+            }
             if (1..=2).contains(&layer) {
                 trunk.bf16(&format!("{attn}.compressor.norm.weight"), &[64], |_| 0x3f80);
                 trunk.mxfp8(&format!("{attn}.compressor.wkv"), 64, 64);
@@ -364,7 +403,13 @@ impl Fixture {
             trunk.bf16(&format!("{ffn}.gate.bias_vl"), &[8], |_| 0);
             for w in ["w1", "w3", "w2"] {
                 trunk.expert(&format!("{ffn}.experts.{w}"), 2 + layer % 2);
-                trunk.mxfp8(&format!("{ffn}.shared_experts.{w}"), 64, 64);
+                let name = format!("{ffn}.shared_experts.{w}");
+                if affine_dense {
+                    let rows = if layer == 0 && w == "w1" { shared_w1_rows } else { 64 };
+                    trunk.affine8(&name, rows, 64);
+                } else {
+                    trunk.mxfp8(&name, 64, 64);
+                }
             }
         }
         trunk.write(&root.join("model.safetensors"));

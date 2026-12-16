@@ -7061,6 +7061,15 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             const auto& deepseek = *model.deepseek;
             const auto& cfg = deepseek.config;
             const auto& weights = deepseek.weights;
+            const auto check_shared_experts = [&](const std::string& base) {
+                if (cfg.shared_experts > 0) {
+                    const int intermediate = cfg.moe_inter_dim * cfg.shared_experts;
+                    const auto shared = base + ".ffn.shared_experts";
+                    vf::check_projection(weights, shared + ".w1", cfg.hidden_size, intermediate);
+                    vf::check_projection(weights, shared + ".w3", cfg.hidden_size, intermediate);
+                    vf::check_projection(weights, shared + ".w2", intermediate, cfg.hidden_size);
+                }
+            };
             vf::check_projection(weights, deepseek.key("embed"), cfg.hidden_size, cfg.vocab_size);
             vf::check_projection(weights, deepseek.key("head"), cfg.hidden_size, cfg.vocab_size);
             vf::check_shape(weights, deepseek.key("norm.weight"), {cfg.hidden_size});
@@ -7076,6 +7085,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
                 vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
                 vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size, cfg.moe_experts);
+                check_shared_experts(base);
             }
             if (cfg.has_dspark()) {
                 const auto p0 = deepseek.key("mtp.0");
@@ -7097,6 +7107,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                                          cfg.dspark_n_routed_experts);
                     vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size,
                                          cfg.dspark_n_routed_experts);
+                    check_shared_experts(base);
                 }
                 const auto last_p = deepseek.key("mtp." + std::to_string(cfg.dspark_num_stages - 1));
                 vf::check_shape(weights, last_p + ".norm.weight", {cfg.hidden_size});

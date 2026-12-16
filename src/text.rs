@@ -1094,11 +1094,7 @@ impl DeepSeekLayerHost {
                 continue;
             }
             for (key, _) in &tensors {
-                let Some(layer) = key
-                    .strip_prefix("layers.")
-                    .and_then(|rest| rest.strip_suffix(".attn.wo_a.weight"))
-                    .and_then(|n| n.parse::<usize>().ok())
-                else {
+                let Some(layer) = self.manifest.woa8_candidate_layer(key) else {
                     continue;
                 };
                 let tensor = &self.manifest.tensors()[key];
@@ -2643,12 +2639,7 @@ impl TextModel {
             })?;
             if woa8_enabled {
                 for (key, _) in &tensors {
-                    let Some(layer) = key
-                        .strip_prefix("layers.")
-                        .and_then(|rest| rest.strip_suffix(".attn.wo_a.weight"))
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .filter(|&l| l < manifest.config.num_hidden_layers)
-                    else {
+                    let Some(layer) = manifest.woa8_candidate_layer(key) else {
                         continue;
                     };
                     let Some((len, start, rows, cols, path)) = manifest
@@ -9001,6 +8992,37 @@ mod tests {
             for (stage, (actual, expected)) in ["prefill", "decode"].into_iter().zip(output.iter().zip(&reference)) {
                 assert_eq!(actual, expected, "{bits}-bit affine Engram {stage} must match FP8 at 0 ULP");
             }
+        }
+    }
+
+    #[test]
+    fn deepseek_affine8_dense_prefills_and_decodes() {
+        let fixture = deepseek41_fixture::Fixture::with_affine_dense(64);
+        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let mut session = model.session(128).unwrap();
+        session.set_plan(Plan::EXACT).unwrap();
+        let prefill = session.prefill(&[9, 13, 27, 41]).unwrap();
+        let decode = session.decode(prefill.token_id).unwrap();
+        for output in [prefill, decode] {
+            assert_eq!(output.logits.len(), 256);
+            assert!(output.logits.iter().all(|value| value.is_finite()));
+            assert!(output.logits.iter().any(|&value| value != output.logits[0]));
+            assert!(output.token_id < 256);
+        }
+    }
+
+    #[test]
+    fn deepseek_affine8_dense_rejects_a_one_row_shared_expert_gate() {
+        for (want_dspark, base) in [(false, "layers.0"), (true, "mtp.0")] {
+            let fixture = deepseek41_fixture::Fixture::with_affine_dense(if want_dspark { 64 } else { 1 });
+            if want_dspark {
+                fixture.add_dspark_with_shared_w1_rows(false, 1);
+            }
+            let err = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(want_dspark))
+                .err()
+                .expect("a one-row shared expert gate must fail at load");
+            let message = err.to_string();
+            assert!(message.contains("shape") && message.ends_with(&format!("{base}.ffn.shared_experts.w1")), "{message}");
         }
     }
 

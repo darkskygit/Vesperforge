@@ -104,10 +104,10 @@ Each format loads every variant except these:
   Vision tower tensors stay unloaded. Any other text tensor stops the load.
   Official `FP8` snapshots convert during load, while headline benchmarks run
   the 4-bit quantized MLX SafeTensors checkpoint.
-- DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and
-  `mxfp4` (`g32`), and `BF16` SafeTensors only, plus the `"omlx_oqh"` rotated
-  routed experts above (without
-  `model.safetensors.index.json`, it reads `model.safetensors`). Every
+- DeepSeek-V4.1-Flash loads MLX `affine` at 2, 3, 4, 5, 6 or 8 bits (`g64`
+  with `BF16` scales and biases), `mxfp8` and `mxfp4` (`g32`), and `BF16`
+  SafeTensors, plus the `"omlx_oqh"` rotated routed experts above. Without
+  `model.safetensors.index.json`, it reads `model.safetensors`. Every
   checkpoint, including a `BF16` one, needs packed Engram tensors: main shards
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
   `engram.wkv.scales` (`U8`). Both tables can use sidecar shards under `engram/`
