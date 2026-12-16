@@ -1,0 +1,523 @@
+#pragma once
+
+// Row-exact multi-row affine quantized GEMV (4-bit and 8-bit, g32/g64/g128) for
+// DeepSeek-V4.1 batched decode.
+//
+// Preserves the exact M=1 stock MLX qmv_fast / qmv reduction order per row so
+// multi-row decode matches single-row quantized_matmul at 0 ULP:
+//   - 4-bit FAST=1 (K % 512 == 0): 16 values/lane, BLOCK_SIZE=512
+//   - 4-bit FAST=0 (K % 256 == 0):  8 values/lane, BLOCK_SIZE=256
+//   - 8-bit FAST=1 (K % 256 == 0):  8 values/lane, BLOCK_SIZE=256
+//   - 8-bit FAST=0 (K % 128 == 0):  4 values/lane, BLOCK_SIZE=128
+//
+// Uses 2-byte-aligned packed_bfloat4 activation loads, hoisted weight decoding
+// per K-block, and zero-barrier 2D/streaming row tiling.
+
+#include "metal_kernel.hpp"
+#include "text_weights.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+
+namespace vf::dsv41::affine_gemv {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+inline thread_local uint64_t calls = 0;
+
+// Set VESPERFORGE_DSV41_AFFINE_GEMV=0 to fall back to Weights::linear.
+inline bool enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_AFFINE_GEMV");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline int fast_flag_for(int k, int bits) {
+    if (bits == 4) {
+        return (k % 512 == 0) ? 1 : 0;
+    }
+    return (k % 256 == 0) ? 1 : 0;
+}
+
+inline bool supports(const Array& x, const Array& w, const Array& scales, const Array& biases,
+                     Quant params) {
+    if (!enabled() || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if ((params.bits != 4 && params.bits != 8) ||
+        (params.group_size != 32 && params.group_size != 64 && params.group_size != 128)) {
+        return false;
+    }
+    if (x.ndim() != 2 || w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
+        x.dtype() != mx::bfloat16 || w.dtype() != mx::uint32 ||
+        scales.dtype() != mx::bfloat16 || biases.dtype() != mx::bfloat16 ||
+        !w.flags().row_contiguous || !scales.flags().row_contiguous ||
+        !biases.flags().row_contiguous) {
+        return false;
+    }
+    const int lanes = x.shape(0);
+    const int k = x.shape(1);
+    const int n = w.shape(0);
+    const int min_k_block = (params.bits == 4) ? 256 : 128;
+    if (lanes < 2 || lanes > 64 || n <= 0 || k < 512 || (k % min_k_block) != 0 ||
+        (k % params.group_size) != 0) {
+        return false;
+    }
+    const int pack_factor = 32 / params.bits;
+    if (w.shape(1) != k / pack_factor ||
+        scales.shape(0) != n || scales.shape(1) != k / params.group_size ||
+        biases.shape(0) != n || biases.shape(1) != k / params.group_size) {
+        return false;
+    }
+    return true;
+}
+
+inline constexpr const char* kHelpers = R"metal(
+inline float4 prescale_q4(bfloat4 xb, thread float& sum) {
+    #pragma clang fp reassociate(off)
+    const float x0 = float(xb.x);
+    const float x1 = float(xb.y);
+    const float x2 = float(xb.z);
+    const float x3 = float(xb.w);
+    sum += x0 + x1 + x2 + x3;
+    return float4(x0, x1 / 16.0f, x2 / 256.0f, x3 / 4096.0f);
+}
+
+inline float4 prescale_q8(bfloat4 xb, thread float& sum) {
+    #pragma clang fp reassociate(off)
+    const float4 f = float4(xb);
+    sum += f.x;
+    sum += f.y;
+    sum += f.z;
+    sum += f.w;
+    return f;
+}
+
+inline void decode_q4_word(uint32_t word, thread float4& w_lo, thread float4& w_hi) {
+    const uint16_t lo = uint16_t(word & 0xffffu);
+    const uint16_t hi = uint16_t(word >> 16);
+    w_lo = float4(float(lo & 0x000fu), float(lo & 0x00f0u),
+                  float(lo & 0x0f00u), float(lo & 0xf000u));
+    w_hi = float4(float(hi & 0x000fu), float(hi & 0x00f0u),
+                  float(hi & 0x0f00u), float(hi & 0xf000u));
+}
+
+inline float4 decode_q8_word(uint32_t word) {
+    const uchar4 wb = as_type<uchar4>(word);
+    return float4(float(wb.x), float(wb.y), float(wb.z), float(wb.w));
+}
+
+inline float dot4_q4(float4 x, float4 w) {
+    return (x.x * w.x + x.y * w.y + x.z * w.z + x.w * w.w);
+}
+
+inline void accum4_q8(float4 x, float4 w, thread float& acc) {
+    acc += x.x * w.x;
+    acc += x.y * w.y;
+    acc += x.z * w.z;
+    acc += x.w * w.w;
+}
+)metal";
+
+// Zero-barrier streaming multi-row affine GEMV (RPS=1, TILE_R rows per tile).
+inline Array launch_stream(const Array& x, const Array& w, const Array& scales,
+                           const Array& biases, int bits, int gs, int fast, int sg, int tile_r) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_affine_gemv_stream",
+        {"x", "w", "scales", "biases"},
+        {"y"},
+        R"metal(
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int base_row = int(threadgroup_position_in_grid.y) * SG + sg;
+        if (base_row >= N_OUT) return;
+
+        const int tile_idx = int(threadgroup_position_in_grid.z);
+        const int first_l = tile_idx * TILE_R;
+        const int active_l = min(TILE_R, W_LANES - first_l);
+
+        constexpr int PACK_FACTOR = 32 / BITS;
+        constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr int SCALE_STEP = GS / VALUES_PER_THREAD;
+        constexpr int V4 = VALUES_PER_THREAD / 4;
+
+        const int k_w = K_IN / PACK_FACTOR;
+        const int k_g = K_IN / GS;
+        const int k4 = K_IN / 4;
+
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(first_l) * k4 + lid * V4;
+        const device uint32_t* w_ptr = w + size_t(base_row) * k_w + lid * PACKS_PER_THREAD;
+        auto s_ptr = scales + size_t(base_row) * k_g + (lid / SCALE_STEP);
+        auto b_ptr = biases + size_t(base_row) * k_g + (lid / SCALE_STEP);
+
+        float res[TILE_R];
+        #pragma unroll
+        for (int l = 0; l < TILE_R; ++l) {
+            res[l] = 0.0f;
+        }
+
+        if (active_l == TILE_R) {
+            for (int k = 0; k < K_IN; k += BLOCK_SIZE) {
+                float4 wq[V4];
+                if (BITS == 4) {
+                    decode_q4_word(w_ptr[0], wq[0], wq[1]);
+                    if (FAST) {
+                        decode_q4_word(w_ptr[1], wq[2], wq[3]);
+                    }
+                } else {
+                    wq[0] = decode_q8_word(w_ptr[0]);
+                    if (FAST) {
+                        wq[1] = decode_q8_word(w_ptr[1]);
+                    }
+                }
+                const float s = float(s_ptr[0]);
+                const float b = float(b_ptr[0]);
+                #pragma unroll
+                for (int l = 0; l < TILE_R; ++l) {
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    float sum = 0.0f;
+                    float acc = 0.0f;
+                    if (BITS == 4) {
+                        #pragma unroll
+                        for (int v = 0; v < V4; ++v) {
+                            const float4 xv = prescale_q4(bfloat4(xl[v]), sum);
+                            acc += dot4_q4(xv, wq[v]);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int v = 0; v < V4; ++v) {
+                            const float4 xv = prescale_q8(bfloat4(xl[v]), sum);
+                            accum4_q8(xv, wq[v], acc);
+                        }
+                    }
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        res[l] += metal::fma(s, acc, sum * b);
+                    }
+                }
+                w_ptr += 32 * PACKS_PER_THREAD;
+                s_ptr += BLOCK_SIZE / GS;
+                b_ptr += BLOCK_SIZE / GS;
+                x4 += 32 * V4;
+            }
+        } else {
+            for (int k = 0; k < K_IN; k += BLOCK_SIZE) {
+                float4 wq[V4];
+                if (BITS == 4) {
+                    decode_q4_word(w_ptr[0], wq[0], wq[1]);
+                    if (FAST) {
+                        decode_q4_word(w_ptr[1], wq[2], wq[3]);
+                    }
+                } else {
+                    wq[0] = decode_q8_word(w_ptr[0]);
+                    if (FAST) {
+                        wq[1] = decode_q8_word(w_ptr[1]);
+                    }
+                }
+                const float s = float(s_ptr[0]);
+                const float b = float(b_ptr[0]);
+                for (int l = 0; l < active_l; ++l) {
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    float sum = 0.0f;
+                    float acc = 0.0f;
+                    if (BITS == 4) {
+                        #pragma unroll
+                        for (int v = 0; v < V4; ++v) {
+                            const float4 xv = prescale_q4(bfloat4(xl[v]), sum);
+                            acc += dot4_q4(xv, wq[v]);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int v = 0; v < V4; ++v) {
+                            const float4 xv = prescale_q8(bfloat4(xl[v]), sum);
+                            accum4_q8(xv, wq[v], acc);
+                        }
+                    }
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        res[l] += metal::fma(s, acc, sum * b);
+                    }
+                }
+                w_ptr += 32 * PACKS_PER_THREAD;
+                s_ptr += BLOCK_SIZE / GS;
+                b_ptr += BLOCK_SIZE / GS;
+                x4 += 32 * V4;
+            }
+        }
+
+        #pragma unroll
+        for (int l = 0; l < TILE_R; ++l) {
+            if (l < active_l) {
+                const float v = simd_sum(res[l]);
+                if (lid == 0) {
+                    y[size_t(first_l + l) * N_OUT + base_row] = static_cast<bfloat16_t>(v);
+                }
+            }
+        }
+        )metal",
+        kHelpers,
+        true);
+
+    const Array x_contig = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const int lanes = x_contig.shape(0);
+    const int k = x_contig.shape(1);
+    const int n = w.shape(0);
+    const int tg_y = (n + sg - 1) / sg;
+    const int n_tiles = (lanes + tile_r - 1) / tile_r;
+    ++calls;
+    return kernel(
+        {x_contig, w, scales, biases},
+        {{lanes, n}},
+        {mx::bfloat16},
+        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(n_tiles)},
+        {32u, static_cast<uint32_t>(sg), 1u},
+        {{"BITS", bits}, {"GS", gs}, {"FAST", fast}, {"SG", sg}, {"TILE_R", tile_r},
+         {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+// 2D-blocked zero-barrier tiled kernel: amortizes x prescaling across RPS
+// output rows AND weight decode/loads across TILE_R input rows.
+inline Array launch_tiled_2d(const Array& x, const Array& w, const Array& scales,
+                             const Array& biases, int bits, int gs, int fast,
+                             int sg, int rps, int tile_r) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_affine_gemv_tiled2d",
+        {"x", "w", "scales", "biases"},
+        {"y"},
+        R"metal(
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int base_row = int(threadgroup_position_in_grid.y) * (SG * RPS) + sg * RPS;
+        if (base_row >= N_OUT) return;
+
+        const int tile_idx = int(threadgroup_position_in_grid.z);
+        const int first_l = tile_idx * TILE_R;
+        const int active_l = min(TILE_R, W_LANES - first_l);
+
+        constexpr int PACK_FACTOR = 32 / BITS;
+        constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr int SCALE_STEP = GS / VALUES_PER_THREAD;
+        constexpr int V4 = VALUES_PER_THREAD / 4;
+
+        const int k_w = K_IN / PACK_FACTOR;
+        const int k_g = K_IN / GS;
+        const int k4 = K_IN / 4;
+
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(first_l) * k4 + lid * V4;
+        const device uint32_t* w_ptr = w + size_t(base_row) * k_w + lid * PACKS_PER_THREAD;
+        auto s_ptr = scales + size_t(base_row) * k_g + (lid / SCALE_STEP);
+        auto b_ptr = biases + size_t(base_row) * k_g + (lid / SCALE_STEP);
+
+        float res[RPS][TILE_R];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < TILE_R; ++l) {
+                res[r][l] = 0.0f;
+            }
+        }
+
+        const int valid_rows = min(RPS, N_OUT - base_row);
+        if (valid_rows == RPS && active_l == TILE_R) {
+            for (int k = 0; k < K_IN; k += BLOCK_SIZE) {
+                float4 xv[TILE_R][V4];
+                float xsum[TILE_R];
+                #pragma unroll
+                for (int l = 0; l < TILE_R; ++l) {
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < V4; ++v) {
+                        xv[l][v] = (BITS == 4) ? prescale_q4(bfloat4(xl[v]), sum)
+                                               : prescale_q8(bfloat4(xl[v]), sum);
+                    }
+                    xsum[l] = sum;
+                }
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    const device uint32_t* wr = w_ptr + size_t(r) * k_w;
+                    float4 wq[V4];
+                    if (BITS == 4) {
+                        decode_q4_word(wr[0], wq[0], wq[1]);
+                        if (FAST) {
+                            decode_q4_word(wr[1], wq[2], wq[3]);
+                        }
+                    } else {
+                        wq[0] = decode_q8_word(wr[0]);
+                        if (FAST) {
+                            wq[1] = decode_q8_word(wr[1]);
+                        }
+                    }
+                    const float s = float(s_ptr[size_t(r) * k_g]);
+                    const float b = float(b_ptr[size_t(r) * k_g]);
+                    #pragma unroll
+                    for (int l = 0; l < TILE_R; ++l) {
+                        float acc = 0.0f;
+                        if (BITS == 4) {
+                            #pragma unroll
+                            for (int v = 0; v < V4; ++v) {
+                                acc += dot4_q4(xv[l][v], wq[v]);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int v = 0; v < V4; ++v) {
+                                accum4_q8(xv[l][v], wq[v], acc);
+                            }
+                        }
+                        {
+                            #pragma clang fp reassociate(off)
+                            #pragma clang fp contract(off)
+                            res[r][l] += metal::fma(s, acc, xsum[l] * b);
+                        }
+                    }
+                }
+                w_ptr += 32 * PACKS_PER_THREAD;
+                s_ptr += BLOCK_SIZE / GS;
+                b_ptr += BLOCK_SIZE / GS;
+                x4 += 32 * V4;
+            }
+        } else {
+            for (int k = 0; k < K_IN; k += BLOCK_SIZE) {
+                float4 xv[TILE_R][V4];
+                float xsum[TILE_R];
+                for (int l = 0; l < active_l; ++l) {
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < V4; ++v) {
+                        xv[l][v] = (BITS == 4) ? prescale_q4(bfloat4(xl[v]), sum)
+                                               : prescale_q8(bfloat4(xl[v]), sum);
+                    }
+                    xsum[l] = sum;
+                }
+                for (int r = 0; r < valid_rows; ++r) {
+                    const device uint32_t* wr = w_ptr + size_t(r) * k_w;
+                    float4 wq[V4];
+                    if (BITS == 4) {
+                        decode_q4_word(wr[0], wq[0], wq[1]);
+                        if (FAST) {
+                            decode_q4_word(wr[1], wq[2], wq[3]);
+                        }
+                    } else {
+                        wq[0] = decode_q8_word(wr[0]);
+                        if (FAST) {
+                            wq[1] = decode_q8_word(wr[1]);
+                        }
+                    }
+                    const float s = float(s_ptr[size_t(r) * k_g]);
+                    const float b = float(b_ptr[size_t(r) * k_g]);
+                    for (int l = 0; l < active_l; ++l) {
+                        float acc = 0.0f;
+                        if (BITS == 4) {
+                            #pragma unroll
+                            for (int v = 0; v < V4; ++v) {
+                                acc += dot4_q4(xv[l][v], wq[v]);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int v = 0; v < V4; ++v) {
+                                accum4_q8(xv[l][v], wq[v], acc);
+                            }
+                        }
+                        {
+                            #pragma clang fp reassociate(off)
+                            #pragma clang fp contract(off)
+                            res[r][l] += metal::fma(s, acc, xsum[l] * b);
+                        }
+                    }
+                }
+                w_ptr += 32 * PACKS_PER_THREAD;
+                s_ptr += BLOCK_SIZE / GS;
+                b_ptr += BLOCK_SIZE / GS;
+                x4 += 32 * V4;
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int l = 0; l < TILE_R; ++l) {
+                if (r < valid_rows && l < active_l) {
+                    const float v = simd_sum(res[r][l]);
+                    if (lid == 0) {
+                        y[size_t(first_l + l) * N_OUT + (base_row + r)] = static_cast<bfloat16_t>(v);
+                    }
+                }
+            }
+        }
+        )metal",
+        kHelpers,
+        true);
+
+    const Array x_contig = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const int lanes = x_contig.shape(0);
+    const int k = x_contig.shape(1);
+    const int n = w.shape(0);
+    const int rows_per_tg = sg * rps;
+    const int tg_y = (n + rows_per_tg - 1) / rows_per_tg;
+    const int n_tiles = (lanes + tile_r - 1) / tile_r;
+    ++calls;
+    return kernel(
+        {x_contig, w, scales, biases},
+        {{lanes, n}},
+        {mx::bfloat16},
+        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(n_tiles)},
+        {32u, static_cast<uint32_t>(sg), 1u},
+        {{"BITS", bits}, {"GS", gs}, {"FAST", fast}, {"SG", sg}, {"RPS", rps},
+         {"TILE_R", tile_r}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+inline int pick_stream_tile(int lanes) {
+    if (lanes <= 8) return lanes;
+    if (lanes % 8 == 0) return 8;
+    if (lanes % 6 == 0) return 6;
+    if (lanes % 4 == 0) return 4;
+    return 8;
+}
+
+inline std::optional<Array> project(const Array& x, const Array& w, const Array& scales,
+                                    const Array& biases, Quant params) {
+    if (!supports(x, w, scales, biases, params)) {
+        return std::nullopt;
+    }
+    const int lanes = x.shape(0);
+    const int k = x.shape(1);
+    const int n = w.shape(0);
+    const int fast = fast_flag_for(k, params.bits);
+    if (params.bits == 4 && fast == 1) {
+        // 4-bit FAST=1 (V4=4) is FP32 ALU-bound at high R: amortize x prescaling
+        // across RPS=4 output rows and weight decode across TILE_R=2 input rows.
+        const int rps = (n >= 256) ? 4 : 2;
+        const int sg = (n >= 256) ? 2 : 1;
+        return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                               sg, rps, 2);
+    }
+    if (lanes <= 4) {
+        const int rps = (n >= 1024) ? 2 : 1;
+        const int sg = (n >= 1024) ? 2 : 1;
+        return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                               sg, rps, lanes);
+    }
+    const int sg = (n >= 256) ? 4 : 2;
+    const int tile_r = pick_stream_tile(lanes);
+    return launch_stream(x, w, scales, biases, params.bits, params.group_size, fast, sg, tile_r);
+}
+
+}  // namespace vf::dsv41::affine_gemv
