@@ -674,7 +674,8 @@ function alive(processInfo, name) {
 
 export function launchChrome(chromeBin, profile, windowSize) {
   const chrome = launch(chromeBin, [
-    "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0",
+    "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-font-subpixel-positioning",
+    "--remote-debugging-port=0",
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
     `--window-size=${windowSize}`, `--user-data-dir=${profile}`, "about:blank",
   ], { detached: true });

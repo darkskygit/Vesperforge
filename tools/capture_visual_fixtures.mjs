@@ -233,7 +233,7 @@ async function main() {
   const images = await demoImages();
   const imagesJson = JSON.stringify(images);
 
-  // Order tasks by (width, height, theme) bucket so each worker tab keeps one viewport and theme.
+  // Partition tasks by (width, height, theme) so a worker context never switches viewport or theme.
   const orderMap = new Map();
   let idx = 0;
   for (const scene of scenes) {
@@ -243,17 +243,16 @@ async function main() {
       }
     }
   }
-  const tasks = [];
+  const buckets = [];
   for (const [width, height] of sizes) {
     for (const theme of themes) {
-      for (const scene of scenes) {
-        tasks.push({
-          scene, theme, width, height,
-          orderIndex: orderMap.get(`${scene}|${theme}|${width}x${height}`),
-        });
-      }
+      buckets.push(scenes.map(scene => ({
+        scene, theme, width, height,
+        orderIndex: orderMap.get(`${scene}|${theme}|${width}x${height}`),
+      })));
     }
   }
+  const totalTasks = buckets.reduce((sum, bucket) => sum + bucket.length, 0);
 
   const chromeBin = await findChrome();
   const missing = [];
@@ -261,7 +260,7 @@ async function main() {
   let profile = null;
   let chrome = null;
   let cdp = null;
-  const rows = new Array(tasks.length);
+  const rows = new Array(totalTasks);
   const sessionHandlers = new Map();
   try {
     server.listen(0, "127.0.0.1");
@@ -275,15 +274,18 @@ async function main() {
       sessionHandlers.get(sessionId)?.(method, params);
     });
 
-    const workerCount = Math.min(concurrency, tasks.length);
-    const slices = Array.from({ length: workerCount }, () => []);
-    const baseSize = Math.floor(tasks.length / workerCount);
-    const extra = tasks.length % workerCount;
-    let cursor = 0;
-    for (let w = 0; w < workerCount; w += 1) {
-      const count = baseSize + (w < extra ? 1 : 0);
-      slices[w] = tasks.slice(cursor, cursor + count);
-      cursor += count;
+    const slices = [];
+    const shardsPerBucket = Math.max(1, Math.ceil(Math.min(concurrency, totalTasks) / buckets.length));
+    for (const bucket of buckets) {
+      const shardCount = Math.min(shardsPerBucket, bucket.length);
+      const baseSize = Math.floor(bucket.length / shardCount);
+      const extra = bucket.length % shardCount;
+      let cursor = 0;
+      for (let s = 0; s < shardCount; s += 1) {
+        const count = baseSize + (s < extra ? 1 : 0);
+        slices.push(bucket.slice(cursor, cursor + count));
+        cursor += count;
+      }
     }
 
     const runWorker = async (workerTasks) => {
@@ -293,11 +295,11 @@ async function main() {
       let sessionId = null;
       let activeErrors = { console: [], page: [] };
       try {
-        // Isolate each worker in its own browser context and foreground window so concurrent tabs
-        // never share a renderer font-metrics state, hide each other, or stall requestAnimationFrame.
+        // Isolate each worker in its own browser context so concurrent tabs keep independent
+        // renderer font-metrics state and stay visible for requestAnimationFrame.
         ({ browserContextId } = await cdp.send("Target.createBrowserContext"));
         ({ targetId } = await cdp.send("Target.createTarget", {
-          url: "about:blank", browserContextId, newWindow: true,
+          url: "about:blank", browserContextId,
         }));
         ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true }));
         sessionHandlers.set(sessionId, (method, params) => {
@@ -321,23 +323,20 @@ async function main() {
         await send("Emulation.setUserAgentOverride", {
           userAgent: version["User-Agent"], acceptLanguage: "en-US",
         });
-        const first = workerTasks[0];
-        let curWidth = first.width;
-        let curHeight = first.height;
-        let curTheme = first.theme;
+        const { width, height, theme } = workerTasks[0];
         const session = { send: (method, params) => send(method, params) };
         await configureReplay(session, {
-          width: curWidth, height: curHeight, dpr, theme: curTheme, clockMs: 1000, spinnerPhase: 90,
+          width, height, dpr, theme, clockMs: 1000, spinnerPhase: 90,
         });
         await send("Page.addScriptToEvaluateOnNewDocument", {
-          source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(curWidth))});` +
+          source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(width))});` +
             `(${installCaptureStyles.toString()})();`,
         });
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
-        await send("Page.navigate", { url: `${origin}/?demo=active&theme=${first.theme}` });
+        await send("Page.navigate", { url: `${origin}/?demo=active&theme=${theme}` });
         await until(
-          `${first.scene}: fixture did not boot. Build the Web package with --features visual-fixture`,
+          `${workerTasks[0].scene}: fixture did not boot. Build the Web package with --features visual-fixture`,
           () => evaluate("typeof window.__vfRenderFixture === 'function'").catch(() => false),
           15_000,
         );
@@ -352,21 +351,7 @@ async function main() {
         ["en-US", "en-US", "none"], "page and hidden canvas use the browser language at startup");
 
         for (let taskIdx = 0; taskIdx < workerTasks.length; taskIdx += 1) {
-          const { scene, theme, width, height, orderIndex } = workerTasks[taskIdx];
-          if (width !== curWidth || height !== curHeight) {
-            await evaluate(`window.__vfInputMode = ${JSON.stringify(inputMode(width))}`);
-            await send("Emulation.setDeviceMetricsOverride", {
-              width, height, deviceScaleFactor: dpr, mobile: false,
-            });
-            curWidth = width;
-            curHeight = height;
-          }
-          if (theme !== curTheme) {
-            await send("Emulation.setEmulatedMedia", {
-              features: [{ name: "prefers-color-scheme", value: theme }],
-            });
-            curTheme = theme;
-          }
+          const { scene, orderIndex } = workerTasks[taskIdx];
           const errors = taskIdx === 0 ? bootErrors : { console: [], page: [] };
           activeErrors = errors;
           const missedBefore = taskIdx === 0 ? bootMissed : missing.length;
@@ -487,7 +472,11 @@ async function main() {
       }
     };
 
-    await Promise.all(slices.map(runWorker));
+    let nextSlice = 0;
+    const workerCount = Math.min(concurrency, slices.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextSlice < slices.length) await runWorker(slices[nextSlice++]);
+    }));
   } finally {
     await closeChrome(chrome, cdp);
     server.close();
