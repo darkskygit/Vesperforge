@@ -20,6 +20,7 @@ inline constexpr int kIndexerCohortMaxChunkLanes = 32;
 inline constexpr int kIndexerCohortMaxSlabs = 16;
 inline constexpr int kIndexerCohortBudgetElements = 16 * 65536;
 inline constexpr int kIndexerTopkMaxChunks = 4;
+inline constexpr int kIndexerCompactCohortMaxVisible = 131072;
 
 inline Array make_host_zero_uint32_1x1() {
     auto buf = mx::allocator::malloc(sizeof(uint32_t));
@@ -147,13 +148,14 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     int block_size,
     int mask_words,
     int idx_stride,
-    int gs) {
+    int gs,
+    const Array* compact_blocks = nullptr) {
     const int c_lanes = static_cast<int>(vis_lens.size());
     assert(c_lanes >= 1 && c_lanes <= kIndexerCohortMaxChunkLanes);
     assert(!unique_slabs.empty() && unique_slabs.size() <= kIndexerCohortMaxSlabs);
 
     static const auto kernel = [] {
-        std::vector<std::string> inputs{"iq", "iw", "cand_mask", "params"};
+        std::vector<std::string> inputs{"iq", "iw", "cand_mask", "params", "compact_blocks"};
         for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
             inputs.push_back("slab" + std::to_string(s));
         }
@@ -205,15 +207,24 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
         using DeviceTile = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
         using SharedTile = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
 
+        // Layer 20 supplies strictly increasing, unique block IDs in [0, num_blocks).
+        const auto global_row = [&](int col) {
+            if (!COMPACT) return col;
+            const int block = compact_blocks[size_t(l) * (max_kn / block_size) + col / block_size];
+            if (block < 0) return vis_len;
+            const long row = long(block) * long(block_size) + long(col % block_size);
+            return row < long(vis_len) ? int(row) : vis_len;
+        };
         for (int t = 0; t < TILES; ++t) {
             const int first = span_first + t * tile;
             if (first >= max_kn) break;
-            const int g = first + lane;
-            const bool in_vis = g < vis_len;
-            const bool in_out = g < max_kn;
-            if (first >= vis_len) {
+            const int col = first + lane;
+            const bool in_out = col < max_kn;
+            const int g = in_out ? global_row(col) : vis_len;
+            const bool in_vis = g >= 0 && g < vis_len;
+            if (!COMPACT && first >= vis_len) {
                 if (sg == 0 && in_out) {
-                    const size_t out_idx = size_t(l) * max_kn + g;
+                    const size_t out_idx = size_t(l) * max_kn + col;
                     DSV41_STORE_SCORE(out_idx, -INFINITY);
                     keys[out_idx] = ~0ul;
                 }
@@ -233,9 +244,9 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tg_any_keep == 0u) {
                 if (sg == 0 && in_out) {
-                    const size_t out_idx = size_t(l) * max_kn + g;
+                    const size_t out_idx = size_t(l) * max_kn + col;
                     DSV41_STORE_SCORE(out_idx, -INFINITY);
-                    keys[out_idx] = in_vis ? dsv41_score_to_sort_key(-INFINITY, uint(g)) : ~0ul;
+                    keys[out_idx] = (COMPACT || in_vis) ? dsv41_score_to_sort_key(-INFINITY, uint(g)) : ~0ul;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;
@@ -246,8 +257,9 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                 const int word = i % (dim / 8);
                 bfloat4 lo = bfloat4(0);
                 bfloat4 hi = bfloat4(0);
-                if (first + col < vis_len) {
-                    const device uchar* k_row = index_k + size_t(first + col) * IDX_STRIDE;
+                const int src = first + col < max_kn ? global_row(first + col) : vis_len;
+                if (src >= 0 && src < vis_len) {
+                    const device uchar* k_row = index_k + size_t(src) * IDX_STRIDE;
                     const uint packed = *reinterpret_cast<const device uint*>(k_row + word * 4);
                     const float sc = dsv41_ue8m0_to_f32(k_row[dim / 2 + (word * 8) / GS]);
                     for (int j = 0; j < 4; ++j) {
@@ -305,8 +317,8 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                     }
                 }
                 if (in_out) {
-                    const size_t out_idx = size_t(l) * max_kn + g;
-                    if (in_vis) {
+                    const size_t out_idx = size_t(l) * max_kn + col;
+                    if (COMPACT || in_vis) {
                         const float score = keep ? float(bfloat(sum)) : -INFINITY;
                         DSV41_STORE_SCORE(out_idx, score);
                         keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
@@ -347,11 +359,12 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
 
     std::vector<Array> inputs;
-    inputs.reserve(4 + kIndexerCohortMaxSlabs);
+    inputs.reserve(5 + kIndexerCohortMaxSlabs);
     inputs.push_back(mx::contiguous(iq));
     inputs.push_back(mx::contiguous(iw));
     inputs.push_back(mx::contiguous(cand_mask));
-    inputs.push_back(std::move(params));
+    inputs.push_back(params);
+    inputs.push_back(compact_blocks ? mx::contiguous(*compact_blocks) : std::move(params));
     for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
         const size_t idx = static_cast<size_t>(s) < unique_slabs.size() ? static_cast<size_t>(s) : 0u;
         inputs.push_back(mx::contiguous(unique_slabs[idx]));
@@ -364,7 +377,8 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                               : std::vector<mx::Dtype>{mx::uint64};
     return kernel(inputs, shapes, dtypes,
                   {spans * 128, c_lanes, 1}, {128, 1, 1},
-                  {{"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
+                  {{"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
+                   {"COMPACT", compact_blocks != nullptr}},
                   std::nullopt, false, {});
 }
 
@@ -881,13 +895,24 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
     const int width = static_cast<int>(sessions.size());
     const int ratio = cfg.compress_ratio(layer);
     const bool is_index_src = (ratio > 0 && cfg.is_index_source(layer));
+    const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
     const bool all_single = std::all_of(lengths.begin(), lengths.end(), [](int len) { return len == 1; });
+    const auto valid_block_row = [&cfg](const Array& blocks) {
+        return blocks.ndim() == 2 && blocks.shape(0) == 1 &&
+               blocks.shape(1) == cfg.candidate_topk_blocks && blocks.dtype() == mx::int32;
+    };
 
     int total_rows = 0;
     std::vector<int> lane_row_offsets(static_cast<size_t>(width), 0);
     for (int i = 0; i < width; ++i) {
-        lane_row_offsets[static_cast<size_t>(i)] = total_rows;
-        total_rows += lengths[static_cast<size_t>(i)];
+        const auto lane = static_cast<size_t>(i);
+        lane_row_offsets[lane] = total_rows;
+        total_rows += lengths[lane];
+        if (is_index_src && uses_cands && lengths[lane] == 1) {
+            auto& blocks = shared_attns[lane].cand_blocks;
+            // The single-row fallback also reads this optional directly.
+            if (blocks && !valid_block_row(*blocks)) blocks.reset();
+        }
     }
 
     if (all_single && (!is_index_src || !iq_rot || !iw || stock_indexer_control() ||
@@ -977,7 +1002,6 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
     }
 
     const bool is_cand_src = (layer == cfg.candidate_source_layer);
-    const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
     const int idx_stride = cfg.packed_index_k_bytes_per_row();
     const bool nax_ok = iq_rot && iw && !stock_indexer_control() &&
                         indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
@@ -992,6 +1016,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         int lane_len = 1;
         int vis_len = 0;
         const GlobalKvSlab* slab = nullptr;
+        const Array* compact_blocks = nullptr;
     };
     std::vector<EligibleRow> eligible;
     eligible.reserve(static_cast<size_t>(total_rows));
@@ -1036,15 +1061,22 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             if (uses_cands && vis_r > 0 && !has_cm) {
                 throw std::logic_error("dsv41 ragged cohort missing or short candidate bitmask");
             }
-            const bool has_cb = uses_cands && (len == 1 ? shared.cand_blocks.has_value()
-                                                        : r < static_cast<int>(shared.cand_blocks_by_row.size()));
-            const bool compact_cone = uses_cands && has_cm && has_cb && use_compact_cone(cfg, vis_r);
+            const Array* cb_ptr = nullptr;
+            if (uses_cands && has_cm && use_compact_cone(cfg, vis_r)) {
+                if (len == 1 && shared.cand_blocks) {
+                    cb_ptr = &*shared.cand_blocks;
+                } else if (len > 1 && r < static_cast<int>(shared.cand_blocks_by_row.size()) &&
+                           valid_block_row(shared.cand_blocks_by_row[static_cast<size_t>(r)])) {
+                    cb_ptr = &shared.cand_blocks_by_row[static_cast<size_t>(r)];
+                }
+            }
             const bool sharded = (len == 1) && !is_cand_src && shard_prefill &&
                                  use_sharded_indexer(1, vis_r, cfg.index_topk);
             const bool ok = nax_ok && cfg.index_topk > 0 && (!is_cand_src || cfg.candidate_topk_blocks > 0) &&
-                            vis_r >= 256 && slab != nullptr && !compact_cone && !sharded;
+                            vis_r >= 256 && slab != nullptr &&
+                            (cb_ptr ? vis_r <= kIndexerCompactCohortMaxVisible : !sharded);
             if (ok) {
-                eligible.push_back({row_idx, i, r, len, vis_r, slab});
+                eligible.push_back({row_idx, i, r, len, vis_r, slab, cb_ptr});
                 max_vis_eligible = std::max(max_vis_eligible, vis_r);
                 continue;
             }
@@ -1069,9 +1101,9 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                 auto iq_r = mx::slice(*iq_rot, {row_idx, 0, 0}, {row_idx + 1, cfg.index_n_heads, cfg.index_head_dim});
                 auto iw_r = mx::slice(*iw, {row_idx, 0}, {row_idx + 1, cfg.index_n_heads});
                 Array idx_k_r = pool.index_view(vis_r);
-                if (compact_cone) {
+                if (cb_ptr) {
                     shared.topk_by_row[static_cast<size_t>(r)] = select_cone_index_gpu(
-                        iq_r, iw_r, idx_k_r, shared.cand_blocks_by_row[static_cast<size_t>(r)],
+                        iq_r, iw_r, idx_k_r, *cb_ptr,
                         shared.cand_by_row[static_cast<size_t>(r)], pos_r, ratio,
                         cfg.index_k_group_size, cfg.index_topk);
                 } else {
@@ -1145,13 +1177,17 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             std::vector<int32_t> slab_ids;
             std::vector<int32_t> src_rows;
             std::vector<size_t> chunk_elig_indices;
+            std::vector<Array> block_rows;
+            const bool compact = eligible[pos].compact_blocks != nullptr;
             int chunk_max_kn = 0;
 
             size_t end = pos;
             while (end < eligible.size() &&
                    static_cast<int>(end - pos) < kIndexerCohortMaxChunkLanes) {
                 const auto& e = eligible[end];
-                const int next_max_kn = std::max(chunk_max_kn, e.vis_len);
+                if ((e.compact_blocks != nullptr) != compact) break;
+                const int next_max_kn = compact ? cfg.candidate_topk_blocks * cfg.candidate_block_size
+                                                : std::max(chunk_max_kn, e.vis_len);
                 const int next_count = static_cast<int>(end - pos) + 1;
                 if (next_count > 1 &&
                     static_cast<int64_t>(next_count) * static_cast<int64_t>(next_max_kn) >
@@ -1174,6 +1210,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                 slab_ids.push_back(sid);
                 src_rows.push_back(e.row_idx);
                 chunk_elig_indices.push_back(end);
+                if (compact) block_rows.push_back(*e.compact_blocks);
                 ++end;
             }
 
@@ -1206,6 +1243,13 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                 }
             }
 
+            // Layer 20 guarantees sorted, unique block IDs in [0, num_blocks) for each row.
+            // Keep every compact slot, including masked and causal padding.
+            // The histogram emits global IDs in slot order even when fewer than k survive.
+            std::optional<Array> blocks_chunk;
+            if (compact) {
+                blocks_chunk = block_rows.size() == 1 ? block_rows.front() : mx::concatenate(block_rows, 0);
+            }
             std::vector<Array> scored = is_cand_src
                 ? indexer_score_nax_cohort_chunk_gpu<true>(
                       iq_cont, iw_cont, cm_chunk, uniq_slabs, vis_lens, slab_ids, src_rows,
@@ -1214,7 +1258,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                 : indexer_score_nax_cohort_chunk_gpu<false>(
                       iq_cont, iw_cont, cm_chunk, uniq_slabs, vis_lens, slab_ids, src_rows,
                       chunk_max_kn, uses_cands, cfg.candidate_block_size, max_mask_words,
-                      idx_stride, cfg.index_k_group_size);
+                      idx_stride, cfg.index_k_group_size, blocks_chunk ? &*blocks_chunk : nullptr);
 
             if (is_cand_src) {
                 const Array& scores_chunk = scored[0];
@@ -1276,7 +1320,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             for (int l = 0; l < c_lanes; ++l) {
                 topk_chunk_ids.push_back(cid);
                 topk_local_rows.push_back(l);
-                topk_vis_lens.push_back(vis_lens[static_cast<size_t>(l)]);
+                topk_vis_lens.push_back(compact ? chunk_max_kn : vis_lens[static_cast<size_t>(l)]);
                 topk_max_kns.push_back(chunk_max_kn);
             }
             pos = end;
