@@ -337,7 +337,35 @@ void test_draft_seg_route_maps_parity() {
                          mx::slice(ref.tiles.tiles, {0}, {entries}), tag + " tile offsets");
         }
     }
-    std::puts("PASS: R=33/48/64 draft route maps and tile offsets are bit-exact");
+    // Dense E=6 split-tile coverage: R=33 (32+1) and R=64 (32+32) emit 12 tiles total.
+    for (const int rows : {33, 64}) {
+        constexpr int experts = topk;
+        std::vector<uint32_t> indices;
+        std::vector<float> weights;
+        for (int r = 0; r < rows; ++r) {
+            for (int k = 0; k < topk; ++k) {
+                indices.push_back(static_cast<uint32_t>((r + k * 5) % topk));
+                weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
+            }
+        }
+        const ds::GateSelection sel{array(indices.data(), {rows, topk}, mx::uint32),
+                                    array(weights.data(), {rows, topk}, mx::float32)};
+        const auto got = ds::seg_route_maps_single_tg(sel, experts);
+        const auto ref = ds::seg_route_maps_stock(sel, experts);
+        const auto tag = "dense_split rows=" + std::to_string(rows) + " experts=6";
+        require_bits(got.row_map, ref.row_map, tag + " row_map");
+        require_bits(got.inv, ref.inv, tag + " inv");
+        require_bits(got.w_sorted, ref.w_sorted, tag + " w_sorted");
+        require_bits(got.tiles.count, ref.tiles.count, tag + " tile count");
+        const int tile_count = static_cast<int>(ref.tiles.count.item<uint32_t>());
+        if (tile_count != 12) {
+            throw std::runtime_error(tag + ": expected 12 split tiles");
+        }
+        const int entries = 4 * tile_count;
+        require_bits(mx::slice(got.tiles.tiles, {0}, {entries}),
+                     mx::slice(ref.tiles.tiles, {0}, {entries}), tag + " tile offsets");
+    }
+    std::puts("PASS: R=33/48/64 draft route maps and dense E=6 split tiles are bit-exact");
 }
 
 void test_bf16_head_parity() {

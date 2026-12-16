@@ -804,6 +804,73 @@ void run_exhaustive_codes_and_guards() {
     std::printf("PASS [exhaustive_codes_and_guards]: all 2-bit/3-bit codes + bits 30..31 + V16 w2 + guards 0-ULP\n");
 }
 
+void test_seg_nax_compact_bm32_parity() {
+    if (!mx::metal::is_nax_available()) {
+        return;
+    }
+    namespace gp = vf::glm_prefill_moe;
+    namespace seg = vf::dsv41_prefill_seg;
+    constexpr int experts = 16;
+    constexpr int hidden = 512;
+    constexpr int inter = 256;
+    constexpr int gs = 64;
+    constexpr float lim = 7.0f;
+    const gp::Plan base_plan{0, 64, 64, 0, 0};
+    const gp::Plan compact_plan = seg::plan_for();
+    require_true(compact_plan.sched == 1 && compact_plan.bm == 32 && compact_plan.bk == 64 &&
+                 compact_plan.gx == 4 && compact_plan.pad == 0,
+                 "unexpected compact seg_nax plan");
+
+    for (const int w13_bits : {2, 3}) {
+        for (const int w2_bits : {2, 3}) {
+            const uint64_t seed = 79000u + static_cast<uint64_t>(w13_bits * 10 + w2_bits);
+            auto w1_w = make_full_u32({experts, inter, (hidden * w13_bits) / 32}, seed + 1u);
+            auto w1_s = make_sb_bf16({experts, inter, hidden / gs}, seed + 2u);
+            auto w1_b = make_sb_bf16({experts, inter, hidden / gs}, seed + 3u);
+            auto w3_w = make_full_u32({experts, inter, (hidden * w13_bits) / 32}, seed + 4u);
+            auto w3_s = make_sb_bf16({experts, inter, hidden / gs}, seed + 5u);
+            auto w3_b = make_sb_bf16({experts, inter, hidden / gs}, seed + 6u);
+            auto w2_w = make_full_u32({experts, hidden, (inter * w2_bits) / 32}, seed + 7u);
+            auto w2_s = make_sb_bf16({experts, hidden, inter / gs}, seed + 8u);
+            auto w2_b = make_sb_bf16({experts, hidden, inter / gs}, seed + 9u);
+            mx::eval(w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, w2_w, w2_s, w2_b);
+            const gp::Packed gate{w1_w, w1_s, w1_b}, up{w3_w, w3_s, w3_b}, down{w2_w, w2_s, w2_b};
+
+            // Exercise <=16 rows, 17..32 rows (both row simdgroups active), and >32 rows (split tiles).
+            constexpr std::array<int, 8> counts{1, 7, 16, 17, 29, 32, 33, 45};
+            constexpr int token_rows = 64;
+            const auto x = make_distinct_lanes_bf16(token_rows, hidden, seed + 20u);
+            std::vector<uint32_t> ids_v, rmap_v;
+            std::vector<float> rw_v;
+            for (size_t e = 0; e < counts.size(); ++e) {
+                for (int c = 0; c < counts[e]; ++c) {
+                    const uint32_t idx = static_cast<uint32_t>(ids_v.size());
+                    ids_v.push_back(static_cast<uint32_t>(e * 2));
+                    rmap_v.push_back((idx * 13u + 5u) % token_rows);
+                    rw_v.push_back(0.15f + 0.07f * static_cast<float>(idx % 9u));
+                }
+            }
+            const int routes = static_cast<int>(ids_v.size());
+            const array ids(ids_v.data(), {routes}, mx::uint32);
+            const array rmap(rmap_v.data(), {routes}, mx::uint32);
+            const array rw(rw_v.data(), {routes}, mx::float32);
+
+            const auto base_tiles = gp::scan_tiles(ids, experts, base_plan);
+            const auto compact_tiles = gp::scan_tiles(ids, experts, compact_plan);
+            const auto base_act = seg::gate_up(x, gate, up, rmap, rw, base_tiles, w13_bits, lim);
+            const auto compact_act = seg::gate_up(x, gate, up, rmap, rw, compact_tiles, w13_bits, lim);
+            const auto base_dn = gp::seg_down(base_act, down, base_tiles, gs, w2_bits);
+            const auto compact_dn = gp::seg_down(compact_act, down, compact_tiles, gs, w2_bits);
+            const std::string tag = "seg_nax_bm32_w13b" + std::to_string(w13_bits) + "_w2b" + std::to_string(w2_bits);
+            require_zero_diff(compare_bf16(base_act, compact_act), tag + "_gate_up");
+            require_zero_diff(compare_bf16(base_dn, compact_dn), tag + "_down");
+        }
+    }
+    mx::clear_cache();
+    mx::synchronize();
+    std::printf("PASS [seg_nax_compact_bm32_parity]: 2/3-bit gate_up + down (1..45 rows/expert) 0-ULP\n");
+}
+
 void run_cold_dram_bench() {
     constexpr int num_experts = 384;
     constexpr int hidden = 5120;
@@ -919,6 +986,7 @@ int main(int argc, char** argv) {
         }
         test_bf16_router_parity();
         run_exhaustive_codes_and_guards();
+        test_seg_nax_compact_bm32_parity();
         // Keep production matrix dimensions for each expert while bounding local memory.
         const int experts = full_experts ? 384 : 16 * 6;
         run_production_type_suite("prod_type22_lim7", 2, 2, 7.0f, experts);

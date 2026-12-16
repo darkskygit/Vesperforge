@@ -2,7 +2,7 @@
 // Adapted from installed oMLX 0.8.4, omlx/patches/m5_gather_qmm_nax.py.
 // Source SHA-256 a5ca8e9fdffd3a586554c648c4b6cb49e51a244c05e985ecbe112370f235b557.
 // The full segmented (seg) and double-buffered (db) sorted NAX gather schedules
-// with BM 64/96/128, BK 64/128, the tile-on-x layout and threadgroup padding:
+// with BM 16/32/64/96/128, BK 64/128, the tile-on-x layout and threadgroup padding:
 // the plain affine product (MoE down projection) and the row-mapped split
 // affine clamped SwiGLU (MoE gate/up). The FP4 operand is left out.
 // Extended locally with 2/3/5/6-bit TileLoader unpacking and weighted SwiGLU.
@@ -20,14 +20,12 @@ namespace omlx_gqmm {
 
 STEEL_CONST int kBN = 64;
 STEEL_CONST int kWN = 2;
-STEEL_CONST short kSM = 32;
 STEEL_CONST short kSN = kBN / kWN;
 STEEL_CONST short kSK = 32;
-STEEL_CONST short kTM = kSM / 16;
 STEEL_CONST short kTN = kSN / 16;
 STEEL_CONST short kTK = kSK / 16;
 
-// Tile geometry: BM rows in BM / 32 row simdgroups times kWN column
+// Tile geometry: BM rows in BM / kSM row simdgroups times kWN column
 // simdgroups, K steps BK deep. kLT loader threads dequantize the kBN x BK
 // weight tile, each kVPT consecutive values of one weight row: every
 // thread when they split the tile evenly, else the largest power of two
@@ -36,6 +34,8 @@ template <int BM, int BK>
 struct Geo {
   STEEL_CONST int kBM = BM;
   STEEL_CONST int kBK = BK;
+  STEEL_CONST short kSM = BM <= 32 ? short(16) : short(32);
+  STEEL_CONST short kTM = kSM / 16;
   STEEL_CONST int kWM = BM / kSM;
   STEEL_CONST int kThreads = kWM * kWN * 32;
   STEEL_CONST int kLT = (kThreads & (kThreads - 1)) == 0
@@ -43,8 +43,23 @@ struct Geo {
       : (kThreads > 256 ? 256 : (kThreads > 128 ? 128 : 64));
   STEEL_CONST int kVPT = kBN * BK / kLT;
   STEEL_CONST int kTPR = BK / kVPT;
-  static_assert(BM % kSM == 0 && BK % kSK == 0, "tile geometry");
+  static_assert((BM == 16 || BM % 32 == 0) && BK % kSK == 0, "tile geometry");
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
+};
+
+template <typename...>
+using void_t = void;
+
+template <typename G, typename = void>
+struct GeoRows {
+  STEEL_CONST short kSM = 32;
+  STEEL_CONST short kTM = 2;
+};
+
+template <typename G>
+struct GeoRows<G, void_t<decltype(G::kSM)>> {
+  STEEL_CONST short kSM = G::kSM;
+  STEEL_CONST short kTM = G::kTM;
 };
 
 // Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
@@ -272,19 +287,19 @@ struct TileLoader {
   }
 };
 
-// One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
+// One 32-deep sub-step of a simdgroup's kSM x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
 // (the tensor ops of the others are the ones tile_matmad_nax issues).
-template <typename T, typename WT, int BKP, bool FULL>
+template <typename T, typename WT, int BKP, bool FULL, short TM>
 METAL_FUNC void sub_step(
-    thread NAXTile<float, kTM, kTN>& Dtile,
+    thread NAXTile<float, TM, kTN>& Dtile,
     const device T* xn,
     const threadgroup WT* ws,
     const int K,
     const short sgp_sm) {
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
-    NAXTile<T, kTM, kTK> Atile;
+    NAXTile<T, TM, kTK> Atile;
 
     volatile int compiler_barrier;
 
@@ -302,7 +317,7 @@ METAL_FUNC void sub_step(
   } else {
     Btile.template load<WT, BKP, 1>(ws);
     STEEL_PRAGMA_UNROLL
-    for (short mm = 0; mm < kTM; mm++) {
+    for (short mm = 0; mm < TM; mm++) {
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
         Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
@@ -331,11 +346,11 @@ METAL_FUNC void sub_step(
 // its simdgroup block (rmap[row] * K + sc.x; rows past the block point at
 // its last row), so lane values are exactly those NAXTile::load reads from
 // the copy.
-template <typename T, short R>
+template <typename T, short R, short TM>
 METAL_FUNC void load_a_map(
     thread NAXTile<T, R, kTK>& A,
     const device T* xk,
-    const thread uint (&a_off)[kTM][2],
+    const thread uint (&a_off)[TM][2],
     const short i0) {
   STEEL_PRAGMA_UNROLL
   for (short r = 0; r < R; r++) {
@@ -358,20 +373,20 @@ METAL_FUNC void load_a_map(
 // sub-step's K offset): the same fragment values (rows past sgp_sm of a
 // partial block zero as load_safe makes them) and the same tensor ops in the
 // same order.
-template <typename T, typename WT, int BKP, bool FULL>
+template <typename T, typename WT, int BKP, bool FULL, short TM>
 METAL_FUNC void sub_step_map(
-    thread NAXTile<float, kTM, kTN>& Dtile,
+    thread NAXTile<float, TM, kTN>& Dtile,
     const device T* xk,
-    const thread uint (&a_off)[kTM][2],
+    const thread uint (&a_off)[TM][2],
     const threadgroup WT* ws,
     const short sgp_sm) {
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
-    NAXTile<T, kTM, kTK> Atile;
+    NAXTile<T, TM, kTK> Atile;
 
     volatile int compiler_barrier;
 
-    load_a_map<T, kTM>(Atile, xk, a_off, 0);
+    load_a_map<T, TM, TM>(Atile, xk, a_off, 0);
     Btile.template load<WT, BKP, 1>(ws);
 
     tile_matmad_nax(
@@ -386,10 +401,10 @@ METAL_FUNC void sub_step_map(
     const short2 sc = BaseNAXFrag::get_coord();
     Btile.template load<WT, BKP, 1>(ws);
     STEEL_PRAGMA_UNROLL
-    for (short mm = 0; mm < kTM; mm++) {
+    for (short mm = 0; mm < TM; mm++) {
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
-        load_a_map<T, 1>(Arow, xk, a_off, mm);
+        load_a_map<T, 1, TM>(Arow, xk, a_off, mm);
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; h++) {
           if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
@@ -424,8 +439,9 @@ METAL_FUNC void sub_step_map(
 // Element offsets of this lane's activation rows (see load_a_map) for the
 // simdgroup block starting at tile row m0 of a tile of tile_rows rows at
 // sorted row row_start.
+template <short TM>
 METAL_FUNC void map_rows(
-    thread uint (&a_off)[kTM][2],
+    thread uint (&a_off)[TM][2],
     const device uint32_t* rmap,
     const int row_start,
     const int tile_rows,
@@ -433,7 +449,7 @@ METAL_FUNC void map_rows(
     const int K) {
   const short2 sc = BaseNAXFrag::get_coord();
   STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < kTM; i++) {
+  for (short i = 0; i < TM; i++) {
     STEEL_PRAGMA_UNROLL
     for (short h = 0; h < 2; h++) {
       const int r = min(m0 + i * 16 + h * 8 + int(sc.y), tile_rows - 1);
@@ -508,6 +524,8 @@ METAL_FUNC void gather_seg(
   }
   y += size_t(row_start) * ldy + w_col;
 
+  constexpr short kSM = GeoRows<G>::kSM;
+  constexpr short kTM = GeoRows<G>::kTM;
   const short tm = kSM * short(sgid / kWN);
   const short tn = kSN * short(sgid % kWN);
   const short sgp_sm = short(min(int(kSM), max(0, rows - int(tm))));
@@ -516,7 +534,7 @@ METAL_FUNC void gather_seg(
   const bool sg_active = sgp_sm > 0;
   uint a_off[kTM][2];
   if constexpr (MAP) {
-    map_rows(a_off, rmap, row_start, rows, int(tm), K);
+    map_rows<kTM>(a_off, rmap, row_start, rows, int(tm), K);
   }
 
   NAXTile<float, kTM, kTN> Dtile;
@@ -542,10 +560,10 @@ METAL_FUNC void gather_seg(
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
           if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
+            sub_step_map<T, WT, BKP, kAlignedM.value, kTM>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
           } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
+            sub_step<T, WT, BKP, kAlignedM.value, kTM>(
                 Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
@@ -569,10 +587,10 @@ METAL_FUNC void gather_seg(
       for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
         if (sg_active) {
           if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
+            sub_step_map<T, WT, BKP, kAlignedM.value, kTM>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
           } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
+            sub_step<T, WT, BKP, kAlignedM.value, kTM>(
                 Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
@@ -642,6 +660,8 @@ METAL_FUNC void gather_db(
       w + w_row * K_w, K, q, sgid * 32 + lane, SPLIT ? 0 : half_n);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
 
+  constexpr short kSM = GeoRows<G>::kSM;
+  constexpr short kTM = GeoRows<G>::kTM;
   const int m0 = kSM * int(sgid / kWN);
   const int rows = min(int(kSM), tile_rows - m0);
   // MAP: x holds the token rows; offsets address them through rmap.

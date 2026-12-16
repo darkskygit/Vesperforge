@@ -85,7 +85,7 @@ inline bool stock_uses_sorted_qmm(int routes, int experts) {
 }
 
 inline constexpr Plan plan_for() {
-    return {0, 64, 64, 0, 0};
+    return {1, 32, 64, 4, 0};
 }
 
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
@@ -105,7 +105,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
          up.weight, up.scales, up.biases, tiles.tiles, tiles.count, Array({inner * 2, k}),
          mx::reshape(Array(limit, mx::float32), {1}, stream), row_map,
          mx::contiguous(row_w, false, stream)},
-        {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, plan.bm / 32},
+        {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, gp::seg_wm(plan.bm)},
         {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 4}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}}, std::nullopt, false, stream)[0];

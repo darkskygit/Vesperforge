@@ -1172,12 +1172,12 @@ inline thread_local uint64_t seg_route_maps_single_tg_calls = 0;
 // experts, so one bit per token row records all routes to an expert.
 inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int experts) {
     constexpr auto plan = dsv41_prefill_seg::plan_for();
-    static_assert(plan.bm >= kSegRouteMaxRows && kSegRouteMaxRows <= 64);
+    static_assert(plan.bm > 0 && (plan.bm % 32) == 0 && kSegRouteMaxRows <= 64);
     const int rows = sel.indices.shape(0);
     const int words = (rows <= 32) ? 1 : 2;
     const int threads = (words == 1) ? 256 : kSegRouteMaxRows * kSegRouteTopk;
     const int routes = rows * kSegRouteTopk;
-    const int max_tiles = std::min(experts, routes);
+    const int max_tiles = (routes + plan.bm - 1) / plan.bm + std::min(experts, routes);
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_seg_route_maps", {"ids", "weight_bits", "routes"},
         {"row_map", "inv", "sorted_bits", "tiles", "count"},
@@ -1220,7 +1220,8 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
                     size += popcount(atomic_load_explicit(&tokens[w][e], memory_order_relaxed));
                 }
             }
-            sizes[j] = size + ((size != 0u) ? 0x10000u : 0u);
+            const uint nt = (size + uint(BM) - 1u) / uint(BM);
+            sizes[j] = size + (nt << 16);
             total += sizes[j];
         }
         uint prefix = simd_prefix_exclusive_sum(total);
@@ -1235,8 +1236,14 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
             if (sizes[j] != 0u) {
                 const uint e = first + j;
                 const uint start = prefix & 0xffffu;
+                const uint cnt = sizes[j] & 0xffffu;
+                const uint nt = sizes[j] >> 16;
+                const uint tile_base = prefix >> 16;
                 route_start[e] = start;
-                *((device uint4*)tiles + (prefix >> 16)) = uint4(start, e, sizes[j] & 0xffffu, 0u);
+                for (uint t = 0u; t < nt; ++t) {
+                    *((device uint4*)tiles + tile_base + t) =
+                        uint4(start + t * uint(BM), e, min(uint(BM), cnt - t * uint(BM)), 0u);
+                }
                 prefix += sizes[j];
             }
         }
@@ -1265,7 +1272,7 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
         {{routes}, {routes}, {routes}, {max_tiles * 4}, {1}},
         {mx::uint32, mx::uint32, mx::uint32, mx::uint32, mx::uint32},
         {threads, 1, 1}, {threads, 1, 1},
-        {{"E", experts}, {"K", kSegRouteTopk}, {"THREADS", threads}, {"WORDS", words}},
+        {{"E", experts}, {"K", kSegRouteTopk}, {"THREADS", threads}, {"WORDS", words}, {"BM", plan.bm}},
         std::nullopt, false, {});
     ++seg_route_maps_single_tg_calls;
     return {std::move(out[0]), std::move(out[1]), mx::view(out[2], mx::float32),

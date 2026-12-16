@@ -371,7 +371,7 @@ void check_verify_nax_routed() {
                             "C_DS41_VERIFY_NAX did not record a seg_nax hit");
                     require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows <= dsv::kSegRouteMaxRows ? 1 : 0),
                             "C_DS41_VERIFY_NAX selected the wrong route map path");
-                    if (rows == 32) {
+                    if (rows == 32 || rows == 64) {
                         setenv(route_maps_env, "0", 1);
                         const auto stock_maps = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
                         unsetenv(route_maps_env);
@@ -379,8 +379,8 @@ void check_verify_nax_routed() {
                                 dsv::seg_route_maps_single_tg_calls == before_maps + 1,
                                 "route map control did not keep seg_nax with the argsort path");
                         require(same(cand, stock_maps), "single-group metadata changed routed MoE output bits");
-                        std::printf("single-group routed MoE W=32 w13=%d w2=%d oqh=%d: 0 ULP\n",
-                                    gu_bits, down_bits, rotated);
+                        std::printf("single-group routed MoE W=%d w13=%d w2=%d oqh=%d: 0 ULP\n",
+                                    rows, gu_bits, down_bits, rotated);
                     }
                     const auto [rel_l2, max_abs] = diff_stats(cand, exact);
                     std::printf("verify_nax_moe rows=%d w13=%d w2=%d oqh=%d rel_L2=%.6f max_abs=%.6f\n",

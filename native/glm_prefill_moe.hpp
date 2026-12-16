@@ -485,14 +485,19 @@ inline Tiles down_tiles_for(const Array& sorted_ids, int experts, const Tiles& g
     return scan_tiles(sorted_ids, experts, down_plan);
 }
 
+inline constexpr int seg_wm(int bm) {
+    return bm / (bm <= 32 ? 16 : 32);
+}
+
 inline std::tuple<int, int, int> seg_grid(const Tiles& tiles, int n) {
     const int n_cols = (n + 63) / 64;
     const auto& plan = tiles.plan;
+    const int wm = seg_wm(plan.bm);
     if (plan.gx) {
         const int groups = (tiles.max_tiles + plan.gx - 1) / plan.gx;
-        return {plan.gx * 32, groups * n_cols * 2, plan.bm / 32};
+        return {plan.gx * 32, groups * n_cols * 2, wm};
     }
-    return {n_cols * 32, tiles.max_tiles * 2, plan.bm / 32};
+    return {n_cols * 32, tiles.max_tiles * 2, wm};
 }
 
 // Clamped SwiGLU of the split gate/up projections, sorted rows read through
@@ -514,7 +519,7 @@ inline Array seg_gate_up(const Array& tokens, const Packed& gate, const Packed& 
         {tokens, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
          tiles.tiles, tiles.count, Array({n, k}), mx::reshape(Array(limit, tokens.dtype()), {1}, stream),
          row_map},
-        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
+        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm)},
         {{"T", tokens.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 2}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}},
@@ -536,7 +541,7 @@ inline Array seg_down(const Array& activated, const Packed& down, const Tiles& t
     return project(
         {mx::contiguous(activated, false, stream), down.weight, down.scales, down.biases,
          tiles.tiles, tiles.count, Array({n, k})},
-        {{routes, 1, n}}, {activated.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
+        {{routes, 1, n}}, {activated.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm)},
         {{"T", activated.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
          {"ALIGN_N", n % 64 == 0}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm},
          {"BK", plan.bk}, {"GX", plan.gx}, {"PAD", plan.pad}},
