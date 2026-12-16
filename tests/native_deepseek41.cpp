@@ -6236,6 +6236,130 @@ void test_verify_nax_affine_woa_row_boundary() {
     }
 }
 
+void test_verify_nax_readout_engram_indexer() {
+    auto cfg = Config::mini_4();
+    cfg.num_layers = 1;
+    cfg.hidden_size = 1024;
+    cfg.vocab_size = 1024;
+    cfg.q_lora_rank = 1280;
+    cfg.index_n_heads = 32;
+    cfg.engram_head_dim = 256;
+    cfg.compress_ratios = {1};
+    cfg.kv_sources = {0};
+    cfg.index_sources = {0};
+    cfg.engram_layers = {0};
+    cfg.candidate_source_layer = -1;
+    auto model = build_mini_model(cfg, 6079u);
+    const auto lp = model.layer_key(0);
+    const auto head = model.key("head");
+    const auto engram = lp + ".engram.wkv";
+    const auto query = lp + ".attn.indexer.wq_b";
+    const auto mix = lp + ".attn.indexer.weights_proj";
+    auto& weights = model.weights;
+    auto head_weight = mx::astype(weights.get(head + ".weight"), mx::bfloat16);
+    mx::eval(head_weight);
+    weights.tensors.insert_or_assign(head + ".weight", head_weight);
+    for (const auto& key : {engram, query}) {
+        auto packed = mx::quantize(weights.get(key + ".weight"), 32, 8, "mxfp8");
+        mx::eval(packed);
+        weights.tensors.insert_or_assign(key + ".weight", packed[0]);
+        weights.tensors.emplace(key + ".scales", packed[1]);
+        weights.overrides.emplace(key, vf::Quant{32, 8});
+        weights.modes.emplace(key, vf::QuantMode::mxfp8);
+    }
+
+    Session prefix(cfg);
+    std::vector<Session*> prefill_lanes{&prefix};
+    std::vector<int32_t> prompt(24);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    std::vector<Array> prefill_logits;
+    forward_prefill_cohort(model, prefill_lanes, {{prompt, {}, true, false, false}}, nullptr,
+                           vf::precision::exact, false, prefill_logits);
+    const SnapshotIdentity identity{7309u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const auto blocks = export_blocks(prefix, identity);
+    const auto anchor = export_anchor(prefix, identity);
+
+    const bool has_nax = mx::metal::is_nax_available();
+    for (int rows : {15, 16, 32}) {
+        const int engram_width = cfg.engram_head_dim * cfg.engram_n_cols;
+        EngramBatchInput input;
+        input.by_layer[0].embeddings_bf16 = synth_array({rows, engram_width}, mx::bfloat16, 6199u, 0.25f);
+        std::vector<int32_t> tokens(static_cast<size_t>(rows));
+        std::iota(tokens.begin(), tokens.end(), 41);
+        for (const auto plan : {vf::precision::exact, vf::precision::c_ds41_verify_nax}) {
+            // DeepSeek decode under auto uses the row-exact plan.
+            const bool batched = has_nax && rows >= 16 && plan == vf::precision::c_ds41_verify_nax;
+            std::vector<Session> sessions;
+            std::vector<Session*> lanes;
+            sessions.reserve(static_cast<size_t>(rows));
+            for (int row = 0; row < rows; ++row) {
+                auto& lane = sessions.emplace_back(cfg);
+                import_snapshot(lane, blocks, anchor, identity);
+                lanes.push_back(&lane);
+            }
+            Array logits(0.0f);
+            forward_decode_batch(model, lanes, tokens, nullptr, &input, plan, logits, false);
+
+            // Match graph nodes by their weight input, including transpose and broadcast views.
+            std::vector<Array> stack{logits};
+            std::unordered_set<decltype(logits.id())> visited;
+            std::array<std::optional<Array>, 4> outputs;
+            const std::array keys{head, engram, query, mix};
+            while (!stack.empty()) {
+                auto node = stack.back();
+                stack.pop_back();
+                if (!node.has_primitive() || !visited.insert(node.id()).second) continue;
+                const auto& args = node.inputs();
+                stack.insert(stack.end(), args.begin(), args.end());
+                const std::string_view op = node.primitive().name();
+                if ((op != "Matmul" && op != "QuantizedMatmul" && op != "CustomKernel") ||
+                    args.size() < 2) continue;
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const auto weight_id = weights.get(keys[i] + ".weight").id();
+                    const Array* weight = &args[1];
+                    while (weight->id() != weight_id &&
+                           weight->has_primitive() && weight->inputs().size() == 1) {
+                        weight = &weight->inputs()[0];
+                    }
+                    if (weight->id() == weight_id) outputs[i] = node;
+                }
+            }
+
+            std::vector<Array> actual, expected;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto label = keys[i] + " R=" + std::to_string(rows);
+                require_true(outputs[i].has_value(), "missing projection in decode graph: " + label);
+                const auto& node = *outputs[i];
+                const auto& x = node.inputs()[0];
+                const bool quantized = i == 1 || i == 2;
+                const std::string_view op = node.primitive().name();
+                const bool matrix = op == (quantized ? "QuantizedMatmul" : "Matmul") && x.ndim() == 2;
+                const bool expect_matrix = batched && keys[i] != mix;
+                require_true(matrix == expect_matrix, "unexpected verify NAX projection route: " + label);
+                const int cols = weights.get(keys[i] + ".weight").shape(0);
+                require_true(node.size() == static_cast<size_t>(rows) * cols,
+                             "unexpected projection extent: " + label);
+                actual.push_back(mx::reshape(node, {rows, cols}));
+                expected.push_back(decode_linear(weights, mx::reshape(x, {rows, x.shape(-1)}), keys[i], true));
+            }
+            mx::eval(actual);
+            mx::eval(expected);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto label = keys[i] + " R=" + std::to_string(rows);
+                require_true(mx::all(mx::isfinite(actual[i])).item<bool>(), "non-finite projection: " + label);
+                if (batched && keys[i] != mix) {
+                    require_true(mx::allclose(actual[i], expected[i], 0.015f, 0.001f).item<bool>(),
+                                 "projection exceeded BF16 tolerance: " + label);
+                } else {
+                    require_true(compare_exact_bf16(actual[i], expected[i], label).equal,
+                                 "row-exact projection changed: " + label);
+                }
+            }
+        }
+    }
+    std::puts("[VerifyNAX] head, Engram and indexer projection routes and precision passed");
+}
+
 void test_verify_nax_wide_decode_and_rollback() {
     std::printf("[VerifyNAX] Testing C_DS41_VERIFY_NAX (R=15/16/32/64/128, WOA8, oQh, rollback)...\n");
     const bool has_nax = mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
@@ -6551,6 +6675,10 @@ int main(int argc, char** argv) {
             bench_kv_append_cohort();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-nax-projections") {
+            test_verify_nax_readout_engram_indexer();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
@@ -6586,6 +6714,7 @@ int main(int argc, char** argv) {
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
         test_verify_nax_affine_woa_row_boundary();
+        test_verify_nax_readout_engram_indexer();
         test_verify_nax_wide_decode_and_rollback();
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
         const auto t1 = std::chrono::steady_clock::now();

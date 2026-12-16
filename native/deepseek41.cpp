@@ -246,11 +246,12 @@ void finish_prefill_profile(std::optional<ProfileScope>& scope, std::span<Sessio
 Array final_readout(const Model& model,
                     const Array& h,
                     const Array& final_pre_mix,
-                    bool exact_lanes) {
+                    bool exact_lanes,
+                    bool use_verify_nax = false) {
     const Config& cfg = model.config;
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
-    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes);
+    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !use_verify_nax);
     auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
     profile_eval(ProfilePhase::lm_head, result);
     return result;
@@ -374,6 +375,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }
     ProfileTimer layer_timer(layer_ms);
 
+    const bool use_verify_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
         const auto eng_in = [&] {
@@ -382,7 +385,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }();
         if (eng_in) {
             profile_materialize(h);
-            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes);
+            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, use_verify_nax);
             profile_eval(ProfilePhase::engram_merge, h);
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
@@ -403,8 +406,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
-    const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
         return use_verify_nax ? model.weights.linear(in, key, false)
                               : decode_linear(model.weights, in, key, exact_lanes);
@@ -441,7 +442,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
          std::any_of(start_positions.begin(), start_positions.end(),
                      [ratio](int start) { return start + 1 >= ratio; }))) {
         const std::string idx_p = ap + ".indexer";
-        iq_all = mx::reshape(decode_linear(model.weights, qr_all, idx_p + ".wq_b", exact_lanes),
+        iq_all = mx::reshape(project_attn_dense(qr_all, idx_p + ".wq_b"),
                              {total_n, cfg.index_n_heads, cfg.index_head_dim});
         const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim) *
                                                static_cast<float>(cfg.index_n_heads));
@@ -1419,7 +1420,7 @@ void forward_decode_batch(const Model& model,
         sessions[static_cast<size_t>(i)]->cursor += 1;
     }
 
-    out_logits = final_readout(model, h, pre_mix, exact_lanes);
+    out_logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax);
     if (profile) {
         ++profile->totals.steps;
         profile->totals.total_verify_rows += w;
@@ -1532,7 +1533,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         session.cursor += rows;
 
-        Array logits = final_readout(model, h, pre_mix, exact_lanes);
+        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax);
         // Copy proposes a point mass at the draft token. Take the ordinary target
         // draw at each position. Equality accepts with p(draft), and conditional
         // on inequality the draw already has the normalized residual law.
@@ -1774,7 +1775,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
         }
 
-        Array logits = final_readout(model, h, pre_mix, true);
+        Array logits = final_readout(model, h, pre_mix, true, verify_nax);
         Array readout = vf::verify_readout(logits);
         std::vector<Array> roots{readout};
         if (out_logits != nullptr) roots.push_back(logits);
