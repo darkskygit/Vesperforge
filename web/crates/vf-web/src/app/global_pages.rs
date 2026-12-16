@@ -64,6 +64,7 @@ impl VfWebApp {
         .then_some(origin)
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn clear_global_settings(&mut self) {
         let ids: Vec<_> = self
             .state
@@ -445,6 +446,7 @@ impl VfWebApp {
         intents.push(ClientIntent::FocusComposerAtEnd);
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn settle_compose_new_session(
         &mut self,
         text: String,
