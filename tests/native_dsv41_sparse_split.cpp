@@ -1140,7 +1140,313 @@ void test_swa_write_cohort_zero_ulp() {
         }
     }
 
-    std::printf("swa_write cohort 0-ULP parity passed (W=1,4,8,13,14,16,28,29,32 + COW + offset + mini + CPU + RoPE)\n");
+    // 7. Ragged multi-row cohort writes (31x1+1x2, 28x1+4x3, 4x4, wrap-around start=142 len=4),
+    // duplicate ring pointers with whole-graph eval, external handle/lazy consumer preservation,
+    // COW rollback, CPU fallback, and ragged invalid-argument bounds.
+    {
+        struct RaggedCase {
+            const char* name;
+            std::vector<int> lengths;
+            std::vector<int> starts;
+        };
+        std::vector<int> lens_31_1_2(32, 1);
+        lens_31_1_2[31] = 2;
+        std::vector<int> starts_31_1_2(32);
+        for (int i = 0; i < 32; ++i) starts_31_1_2[static_cast<size_t>(i)] = 100 + i * 5;
+        starts_31_1_2[31] = 143;  // Wraps across 143 -> 0.
+
+        std::vector<int> lens_28_1_4_3(32, 1);
+        for (int i = 28; i < 32; ++i) lens_28_1_4_3[static_cast<size_t>(i)] = 3;
+        std::vector<int> starts_28_1_4_3(32);
+        for (int i = 0; i < 32; ++i) starts_28_1_4_3[static_cast<size_t>(i)] = 200 + i * 7;
+        starts_28_1_4_3[29] = 142;  // Wraps across 142, 143, 0.
+
+        const std::vector<RaggedCase> cases{
+            {"31x1+1x2", std::move(lens_31_1_2), std::move(starts_31_1_2)},
+            {"28x1+4x3", std::move(lens_28_1_4_3), std::move(starts_28_1_4_3)},
+            {"4x4_wrap142", {4, 4, 4, 4}, {142, 0, 143, 286}},
+        };
+
+        for (size_t c = 0; c < cases.size(); ++c) {
+            const auto& tc = cases[c];
+            const int width = static_cast<int>(tc.lengths.size());
+            int total_rows = 0;
+            for (int l : tc.lengths) total_rows += l;
+
+            std::vector<PagedSwaRing> rings_stock, rings_fused;
+            rings_stock.reserve(static_cast<size_t>(width));
+            rings_fused.reserve(static_cast<size_t>(width));
+            std::vector<PagedSwaRing*> ptrs_stock(static_cast<size_t>(width));
+            std::vector<PagedSwaRing*> ptrs_fused(static_cast<size_t>(width));
+            std::vector<SwaRingMark> marks;
+            std::vector<Array> orig_bytes;
+            for (int i = 0; i < width; ++i) {
+                rings_stock.emplace_back(ring_size, window, swa_stride);
+                rings_fused.emplace_back(ring_size, window, swa_stride);
+                Array init_packed = quant::pack_fp8_ue8m0_gpu(
+                    synth_array({ring_size, head_dim}, mx::bfloat16,
+                                8700u + static_cast<uint32_t>(c) * 100u + static_cast<uint32_t>(i), 0.7f),
+                    swa_gs);
+                mx::eval(init_packed);
+                rings_stock.back().write_rows_gpu(0, init_packed);
+                rings_fused.back().write_rows_gpu(0, init_packed);
+                mx::eval(rings_stock.back().ring_array(), rings_fused.back().ring_array());
+                if ((i & 1) == 0) {
+                    marks.push_back(rings_fused.back().capture_cow());
+                    orig_bytes.push_back(mx::copy(rings_fused.back().ring_array()));
+                    mx::eval(orig_bytes.back());
+                }
+                ptrs_stock[static_cast<size_t>(i)] = &rings_stock[static_cast<size_t>(i)];
+                ptrs_fused[static_cast<size_t>(i)] = &rings_fused[static_cast<size_t>(i)];
+            }
+
+            const Array wkv = synth_array({total_rows, head_dim}, mx::bfloat16,
+                                          8800u + static_cast<uint32_t>(c), 1.15f);
+            mx::eval(wkv);
+
+            auto os = swa_write_cohort_stock(wkv, inv_freqs, tc.starts, tc.lengths, ptrs_stock, rope_dim, swa_gs);
+            auto of = swa_write_cohort_gpu(wkv, inv_freqs, tc.starts, tc.lengths, ptrs_fused, rope_dim, swa_gs);
+            mx::eval(os);
+            mx::eval(of);
+            for (int i = 0; i < width; ++i) {
+                require_true(rings_stock[static_cast<size_t>(i)].length() == rings_fused[static_cast<size_t>(i)].length(),
+                             std::string("ragged length mismatch ") + tc.name);
+                require_equal_u8(of[static_cast<size_t>(i)], os[static_cast<size_t>(i)],
+                                 std::string("ragged ") + tc.name + " lane=" + std::to_string(i));
+            }
+            size_t m = 0;
+            for (int i = 0; i < width; i += 2) {
+                rings_fused[static_cast<size_t>(i)].restore_cow(marks[m]);
+                require_equal_u8(rings_fused[static_cast<size_t>(i)].ring_array(), orig_bytes[m],
+                                 std::string("ragged COW restore ") + tc.name);
+                ++m;
+            }
+        }
+
+        // Duplicate ring pointers with ragged lengths and whole-graph eval.
+        {
+            const std::vector<int> lengths{2, 3, 2, 4};
+            const std::vector<int> starts{142, 134, 286, 0};  // Lanes 0 and 2 overwrite slots 142, 143 on ring 0.
+            const Array wkv = synth_array({11, head_dim}, mx::bfloat16, 8850u, 1.0f);
+            PagedSwaRing s0(144, 128, swa_stride), s1(136, 128, swa_stride), s2(144, 128, swa_stride);
+            PagedSwaRing f0(144, 128, swa_stride), f1(136, 128, swa_stride), f2(144, 128, swa_stride);
+            mx::eval(s0.ring_array(), s1.ring_array(), s2.ring_array(),
+                     f0.ring_array(), f1.ring_array(), f2.ring_array());
+            std::vector<PagedSwaRing*> ps{&s0, &s1, &s0, &s2};
+            std::vector<PagedSwaRing*> pf{&f0, &f1, &f0, &f2};
+            auto os = swa_write_cohort_stock(wkv, inv_freqs, starts, lengths, ps, rope_dim, swa_gs);
+            auto of = swa_write_cohort_gpu(wkv, inv_freqs, starts, lengths, pf, rope_dim, swa_gs);
+            mx::eval(os);
+            mx::eval(of);
+            for (size_t i = 0; i < lengths.size(); ++i) {
+                require_equal_u8(of[i], os[i], "ragged dup ring lane=" + std::to_string(i));
+            }
+        }
+
+        // External handle and lazy consumer preservation with ragged lengths.
+        {
+            const std::vector<int> lengths{2, 3, 1, 4};
+            const std::vector<int> starts{142, 5, 143, 141};
+            std::vector<PagedSwaRing> rings;
+            std::vector<PagedSwaRing*> ptrs;
+            std::vector<Array> saved_old;
+            std::vector<std::vector<uint8_t>> saved_host;
+            std::vector<Array> lazy_consumers;
+            std::vector<int32_t> expected_sums;
+            rings.reserve(4);
+            for (int i = 0; i < 4; ++i) {
+                rings.emplace_back(ring_size, window, swa_stride);
+                Array init_packed = quant::pack_fp8_ue8m0_gpu(
+                    synth_array({ring_size, head_dim}, mx::bfloat16, 8860u + static_cast<uint32_t>(i), 0.8f),
+                    swa_gs);
+                rings.back().write_rows_gpu(0, init_packed);
+                mx::eval(rings.back().ring_array());
+                {
+                    const Array snap = mx::contiguous(rings.back().ring_array());
+                    mx::eval(snap);
+                    const auto* p = snap.data<uint8_t>();
+                    saved_host.emplace_back(p, p + snap.size());
+                    int32_t s = 0;
+                    for (uint8_t b : saved_host.back()) s += static_cast<int32_t>(b);
+                    expected_sums.push_back(s);
+                }
+                mx::synchronize();
+                if ((i & 1) == 0) {
+                    saved_old.push_back(rings.back().ring_array());
+                } else {
+                    lazy_consumers.push_back(mx::sum(mx::astype(rings.back().ring_array(), mx::int32)));
+                }
+            }
+            for (int i = 0; i < 4; ++i) ptrs.push_back(&rings[static_cast<size_t>(i)]);
+            const Array wkv_new = synth_array({10, head_dim}, mx::bfloat16, 8870u, 2.0f);
+            auto out_new = swa_write_cohort_gpu(wkv_new, inv_freqs, starts, lengths, ptrs, rope_dim, swa_gs);
+            mx::eval(out_new);
+            mx::eval(saved_old);
+            mx::eval(lazy_consumers);
+            auto check_host = [](const Array& got, const std::vector<uint8_t>& exp, const std::string& label) {
+                auto c = mx::contiguous(got);
+                mx::eval(c);
+                require_true(c.size() == exp.size(), label + ": size mismatch");
+                const auto* p = c.data<uint8_t>();
+                for (size_t idx = 0; idx < exp.size(); ++idx) {
+                    if (p[idx] != exp[idx]) {
+                        throw std::runtime_error(label + " mutated at byte " + std::to_string(idx));
+                    }
+                }
+            };
+            check_host(saved_old[0], saved_host[0], "ragged external handle lane 0 preserved");
+            check_host(saved_old[1], saved_host[2], "ragged external handle lane 2 preserved");
+            for (size_t k = 0; k < 2; ++k) {
+                require_true(lazy_consumers[k].item<int32_t>() == expected_sums[k * 2 + 1],
+                             "ragged lazy consumer preserved");
+            }
+        }
+
+        // CPU fallback matches GPU 0-ULP on ragged multi-row wrap-around.
+        {
+            const std::vector<int> lengths{1, 2, 3, 4};
+            const std::vector<int> starts{0, 143, 142, 511};
+            const Array wkv = synth_array({10, head_dim}, mx::bfloat16, 8880u, 0.9f);
+            mx::eval(wkv);
+            std::vector<PagedSwaRing> rg, rc;
+            std::vector<PagedSwaRing*> pg, pc;
+            for (int i = 0; i < 4; ++i) {
+                rg.emplace_back(ring_size, window, swa_stride);
+                rc.emplace_back(ring_size, window, swa_stride);
+            }
+            for (int i = 0; i < 4; ++i) {
+                pg.push_back(&rg[static_cast<size_t>(i)]);
+                pc.push_back(&rc[static_cast<size_t>(i)]);
+            }
+            auto og = swa_write_cohort_gpu(wkv, inv_freqs, starts, lengths, pg, rope_dim, swa_gs);
+            mx::eval(og);
+            const auto saved_dev = mx::default_device();
+            mx::set_default_device(mx::Device::cpu);
+            std::vector<Array> oc;
+            try {
+                oc = swa_write_cohort_gpu(wkv, inv_freqs, starts, lengths, pc, rope_dim, swa_gs);
+                mx::eval(oc);
+            } catch (...) {
+                mx::set_default_device(saved_dev);
+                throw;
+            }
+            mx::set_default_device(saved_dev);
+            for (int i = 0; i < 4; ++i) {
+                require_equal_u8(oc[static_cast<size_t>(i)], og[static_cast<size_t>(i)],
+                                 "ragged CPU fallback lane=" + std::to_string(i));
+            }
+        }
+
+        // Ragged invalid-argument boundary checks on both GPU and CPU without mutating rings.
+        {
+            auto expect_invalid = [](auto&& fn, const std::string& label) {
+                bool threw = false;
+                try {
+                    fn();
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                require_true(threw, "expected std::invalid_argument for " + label);
+            };
+            const Array wkv4 = synth_array({4, head_dim}, mx::bfloat16, 8890u, 0.5f);
+            const Array wkv_big = synth_array({ring_size + 1, head_dim}, mx::bfloat16, 8891u, 0.5f);
+            PagedSwaRing r_ok(ring_size, window, swa_stride);
+            mx::eval(wkv4, wkv_big, r_ok.ring_array());
+            const Array saved = mx::copy(r_ok.ring_array());
+            mx::eval(saved);
+            const int saved_len = r_ok.length();
+
+            for (const auto dev : {mx::Device::gpu, mx::Device::cpu}) {
+                const auto saved_dev = mx::default_device();
+                mx::set_default_device(dev);
+                try {
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {0, 1}, {2}, {&r_ok, &r_ok}, rope_dim, swa_gs);
+                    }, "lengths/rings mismatch");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {0, 1}, {0, 4}, {&r_ok, &r_ok}, rope_dim, swa_gs);
+                    }, "zero lane length");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {0, 1}, {-1, 5}, {&r_ok, &r_ok}, rope_dim, swa_gs);
+                    }, "negative lane length");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv_big, inv_freqs, {0}, {ring_size + 1}, {&r_ok}, rope_dim, swa_gs);
+                    }, "len > ring_size");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {std::numeric_limits<int>::max() - 3}, {4}, {&r_ok},
+                                             rope_dim, swa_gs);
+                    }, "start > INT_MAX - len");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {0, 1}, {2, 3}, {&r_ok, &r_ok}, rope_dim, swa_gs);
+                    }, "wkv rows != sum(lengths)");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(wkv4, inv_freqs, {}, {}, {}, rope_dim, swa_gs);
+                    }, "empty cohort with non-empty wkv");
+                    expect_invalid([&] {
+                        swa_write_cohort_gpu(mx::zeros({0, head_dim}, mx::bfloat16), inv_freqs, {0}, {}, {},
+                                             rope_dim, swa_gs);
+                    }, "empty rings with non-empty starts");
+                } catch (...) {
+                    mx::set_default_device(saved_dev);
+                    throw;
+                }
+                mx::set_default_device(saved_dev);
+            }
+            require_true(r_ok.length() == saved_len, "ragged invalid inputs must not mutate ring length");
+            require_equal_u8(r_ok.ring_array(), saved, "ragged invalid inputs must not mutate ring");
+        }
+
+        // 256-row chunking boundary: exercises both single-lane 255+1 sub-chunking and multi-lane
+        // 8x32 = 256 -> (7x32=224) + (1x32=32) splitting under kSwaWriteMaxRowsPerChunk = 255.
+        {
+            const int big_ring = 264;
+            const int big_rows = 256;
+            const Array wkv256 = synth_array({big_rows, head_dim}, mx::bfloat16, 8895u, 0.85f);
+            mx::eval(wkv256);
+
+            // Single-lane 256 rows (255 + 1 sub-chunks) with wrap-around and COW mark.
+            PagedSwaRing rs1(big_ring, window, swa_stride), rf1(big_ring, window, swa_stride);
+            mx::eval(rs1.ring_array(), rf1.ring_array());
+            const auto mark1 = rf1.capture_cow();
+            const Array orig1 = mx::copy(rf1.ring_array());
+            mx::eval(orig1);
+            auto os1 = swa_write_cohort_stock(wkv256, inv_freqs, {260}, {big_rows}, {&rs1}, rope_dim, swa_gs);
+            auto of1 = swa_write_cohort_gpu(wkv256, inv_freqs, {260}, {big_rows}, {&rf1}, rope_dim, swa_gs);
+            mx::eval(os1);
+            mx::eval(of1);
+            require_true(rs1.length() == rf1.length(), "256-row single-lane length mismatch");
+            require_equal_u8(of1[0], os1[0], "256-row single-lane 255+1 sub-chunk parity");
+            rf1.restore_cow(mark1);
+            require_equal_u8(rf1.ring_array(), orig1, "256-row single-lane COW restore");
+
+            // Multi-lane 8x32 = 256 rows (splits across 255-row cap into 224 + 32).
+            std::vector<PagedSwaRing> rsm, rfm;
+            std::vector<PagedSwaRing*> psm, pfm;
+            std::vector<int> starts8(8), lens8(8, 32);
+            rsm.reserve(8);
+            rfm.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                rsm.emplace_back(ring_size, window, swa_stride);
+                rfm.emplace_back(ring_size, window, swa_stride);
+                mx::eval(rsm.back().ring_array(), rfm.back().ring_array());
+                starts8[static_cast<size_t>(i)] = 130 + i * 5;
+            }
+            for (int i = 0; i < 8; ++i) {
+                psm.push_back(&rsm[static_cast<size_t>(i)]);
+                pfm.push_back(&rfm[static_cast<size_t>(i)]);
+            }
+            auto osm = swa_write_cohort_stock(wkv256, inv_freqs, starts8, lens8, psm, rope_dim, swa_gs);
+            auto ofm = swa_write_cohort_gpu(wkv256, inv_freqs, starts8, lens8, pfm, rope_dim, swa_gs);
+            mx::eval(osm);
+            mx::eval(ofm);
+            for (int i = 0; i < 8; ++i) {
+                require_equal_u8(ofm[static_cast<size_t>(i)], osm[static_cast<size_t>(i)],
+                                 "256-row multi-lane 8x32 split lane=" + std::to_string(i));
+            }
+        }
+    }
+
+    std::printf("swa_write cohort 0-ULP parity passed (W=1..32 + ragged 31x1+1x2, 28x1+4x3, 4x4 + COW + offset + mini + CPU + RoPE)\n");
 }
 
 void bench_swa_write_cohort() {
@@ -1258,6 +1564,125 @@ void bench_swa_write_cohort() {
         std::printf("  full-phase stock(40L): median=%7.2f ms (p90=%7.2f ms)\n", p_old_med, p_old_p90);
         std::printf("  full-phase fused(40L): median=%7.2f ms (p90=%7.2f ms) | delta=%+.2f%% (%.3fx)\n",
                     p_new_med, p_new_p90, (p_new_med - p_old_med) / p_old_med * 100.0, p_old_med / p_new_med);
+    }
+
+    // 3. Ragged mixed verify cohort: 31x1 + 1x2 (W=32, 33 rows) across 40 layers, parent per-lane path
+    // (31x width=1 swa_write_cohort_gpu + 1x2 stock write) vs new ragged batched rotate(q_all) +
+    // swa_write_cohort_gpu (10 pairs AB/BA, rotated Q and all 40x32 rings 0-ULP verified outside timing).
+    {
+        constexpr int kWidth = 32;
+        constexpr int kTotalRows = 33;
+        std::vector<int> starts(kWidth);
+        std::vector<int> lengths(kWidth, 1);
+        lengths[31] = 2;
+        std::vector<int32_t> row_pos;
+        row_pos.reserve(kTotalRows);
+        for (int i = 0; i < kWidth; ++i) {
+            starts[static_cast<size_t>(i)] = 1024 + i * 7;
+            for (int r = 0; r < lengths[static_cast<size_t>(i)]; ++r) {
+                row_pos.push_back(starts[static_cast<size_t>(i)] + r);
+            }
+        }
+        const Array positions(row_pos.data(), {kTotalRows}, mx::int32);
+        const Array q = synth_array({kTotalRows, num_heads, head_dim}, mx::bfloat16, 9301u, 0.5f);
+        const Array wkv = synth_array({kTotalRows, head_dim}, mx::bfloat16, 9302u, 0.5f);
+        mx::eval(positions, q, wkv);
+
+        std::vector<std::vector<PagedSwaRing>> rings_serial(kLayers);
+        std::vector<std::vector<PagedSwaRing>> rings_ragged(kLayers);
+        std::vector<std::vector<PagedSwaRing*>> ptrs_ragged(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            rings_serial[static_cast<size_t>(l)].reserve(kWidth);
+            rings_ragged[static_cast<size_t>(l)].reserve(kWidth);
+            ptrs_ragged[static_cast<size_t>(l)].reserve(kWidth);
+            for (int i = 0; i < kWidth; ++i) {
+                rings_serial[static_cast<size_t>(l)].emplace_back(ring_size, window, swa_stride);
+                rings_ragged[static_cast<size_t>(l)].emplace_back(ring_size, window, swa_stride);
+                mx::eval(rings_serial[static_cast<size_t>(l)].back().ring_array(),
+                         rings_ragged[static_cast<size_t>(l)].back().ring_array());
+            }
+            for (int i = 0; i < kWidth; ++i) {
+                ptrs_ragged[static_cast<size_t>(l)].push_back(
+                    &rings_ragged[static_cast<size_t>(l)][static_cast<size_t>(i)]);
+            }
+        }
+
+        std::vector<Array> last_q_serial;
+        std::optional<Array> last_q_ragged;
+        std::array<std::vector<double>, 2> phase_ms;
+        for (int rep = -kWarmup; rep < kPairs; ++rep) {
+            const std::array<int, 2> order = (rep & 1) == 0 ? std::array{0, 1} : std::array{1, 0};
+            for (int mode : order) {
+                const bool ragged = (mode == 1);
+                mx::synchronize();
+                std::vector<Array> roots;
+                roots.reserve(static_cast<size_t>(kLayers * (ragged ? (kWidth + 1) : (kWidth * 2))));
+                if (rep == kPairs - 1 && !ragged) {
+                    last_q_serial.clear();
+                    last_q_serial.reserve(kWidth);
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int l = 0; l < kLayers; ++l) {
+                    if (ragged) {
+                        Array q_rot = rope::apply_partial_traditional_gpu(q, inv_freqs, positions, rope_dim, false);
+                        if (rep == kPairs - 1 && l == 0) last_q_ragged = q_rot;
+                        roots.push_back(std::move(q_rot));
+                        auto out = swa_write_cohort_gpu(wkv, inv_freqs, starts, lengths,
+                                                        ptrs_ragged[static_cast<size_t>(l)], rope_dim, swa_gs);
+                        roots.insert(roots.end(), out.begin(), out.end());
+                    } else {
+                        int off = 0;
+                        for (int i = 0; i < kWidth; ++i) {
+                            const int len = lengths[static_cast<size_t>(i)];
+                            const auto q_i = mx::slice(q, {off, 0, 0}, {off + len, num_heads, head_dim});
+                            const auto wkv_i = mx::slice(wkv, {off, 0}, {off + len, head_dim});
+                            Array q_rot_i = rope::apply_partial_traditional_gpu(
+                                q_i, inv_freqs, starts[static_cast<size_t>(i)], 1, rope_dim, false);
+                            if (rep == kPairs - 1 && l == 0) last_q_serial.push_back(q_rot_i);
+                            roots.push_back(std::move(q_rot_i));
+                            auto& ring = rings_serial[static_cast<size_t>(l)][static_cast<size_t>(i)];
+                            if (len == 1) {
+                                std::vector<int> starts_one{starts[static_cast<size_t>(i)]};
+                                std::vector<PagedSwaRing*> rings_one{&ring};
+                                roots.push_back(swa_write_cohort_gpu(
+                                    wkv_i, inv_freqs, starts_one, rings_one, rope_dim, swa_gs)[0]);
+                            } else {
+                                const auto wkv_rot = rope::apply_partial_traditional_gpu(
+                                    wkv_i, inv_freqs, starts[static_cast<size_t>(i)], 1, rope_dim, false);
+                                const auto packed = quant::pack_fp8_ue8m0_gpu(wkv_rot, swa_gs);
+                                ring.write_rows_gpu(starts[static_cast<size_t>(i)], packed);
+                                roots.push_back(ring.ring_array());
+                            }
+                            off += len;
+                        }
+                    }
+                }
+                mx::eval(roots);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (rep >= 0) phase_ms[static_cast<size_t>(mode)].push_back(ms);
+            }
+        }
+        // Verify rotated Q (all 33 rows) and all 40x32 rings at 0-ULP outside timing.
+        require_true(last_q_ragged.has_value() && last_q_serial.size() == static_cast<size_t>(kWidth),
+                     "bench_swa_write_ragged missing rotated Q capture");
+        require_equal_bits(*last_q_ragged, mx::concatenate(last_q_serial, 0),
+                           "bench_swa_write_ragged rotated Q 0-ULP");
+        for (int l = 0; l < kLayers; ++l) {
+            for (int i = 0; i < kWidth; ++i) {
+                require_equal_u8(rings_ragged[static_cast<size_t>(l)][static_cast<size_t>(i)].ring_array(),
+                                 rings_serial[static_cast<size_t>(l)][static_cast<size_t>(i)].ring_array(),
+                                 "bench_swa_write_ragged 31x1+1x2 L=" + std::to_string(l) +
+                                     " lane=" + std::to_string(i));
+            }
+        }
+
+        const auto [r_old_med, r_old_p90] = stats(phase_ms[0]);
+        const auto [r_new_med, r_new_p90] = stats(phase_ms[1]);
+        std::printf("[bench-swa-write-ragged] 31x1+1x2 (W=%d, rows=%d) layers=%d ring=%d stride=%d (10 pairs AB/BA, Q+40x32 rings 0-ULP verified)\n",
+                    kWidth, kTotalRows, kLayers, ring_size, swa_stride);
+        std::printf("  full-phase parent per-lane(40L): median=%7.2f ms (p90=%7.2f ms)\n", r_old_med, r_old_p90);
+        std::printf("  full-phase ragged batched (40L): median=%7.2f ms (p90=%7.2f ms) | delta=%+.2f%% (%.3fx)\n",
+                    r_new_med, r_new_p90, (r_new_med - r_old_med) / r_old_med * 100.0, r_old_med / r_new_med);
     }
 }
 

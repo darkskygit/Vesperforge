@@ -479,6 +479,54 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                shared_attns, swa_valid_start,
                                                shard_prefill);
         }
+        const bool batch_ragged_swa = !sessions.empty() && total_n > 0 && [&] {
+            int sum = 0;
+            for (size_t i = 0; i < sessions.size(); ++i) {
+                const int len = lane_lengths[i];
+                if (len <= 0) return false;
+                const auto& session = *sessions[i];
+                const auto& ring = session.swa_rings[static_cast<size_t>(layer)];
+                if (session.cone.active || len > ring.ring_size() - cfg.window_size) return false;
+                sum += len;
+            }
+            return sum == total_n;
+        }();
+        std::optional<Array> q_all_rot;
+        std::vector<Array> batched_swa_sources;
+        if (batch_ragged_swa) {
+            std::optional<Array> local_positions;
+            const Array* pos_ptr = (batch_positions && batch_positions->shape(0) == total_n)
+                                       ? batch_positions
+                                       : nullptr;
+            if (pos_ptr == nullptr) {
+                std::vector<int32_t> pos_vals;
+                pos_vals.reserve(static_cast<size_t>(total_n));
+                for (size_t i = 0; i < sessions.size(); ++i) {
+                    for (int r = 0; r < lane_lengths[i]; ++r) {
+                        pos_vals.push_back(start_positions[i] + r);
+                    }
+                }
+                local_positions.emplace(pos_vals.data(), mx::Shape{total_n}, mx::int32);
+                pos_ptr = &*local_positions;
+            }
+            q_all_rot = rope::apply_partial_traditional_gpu(q_all, inv_freqs, *pos_ptr, cfg.rope_head_dim, false);
+            std::vector<PagedSwaRing*> swa_rings;
+            swa_rings.reserve(sessions.size());
+            for (Session* session : sessions) {
+                swa_rings.push_back(&session->swa_rings[static_cast<size_t>(layer)]);
+            }
+            batched_swa_sources = swa_write_cohort_gpu(
+                wkv_all, inv_freqs, start_positions, lane_lengths, swa_rings,
+                cfg.rope_head_dim, cfg.swa_main_group_size);
+            if (active_profile) {
+                std::vector<Array> roots;
+                roots.reserve(sessions.size() + 1u);
+                roots.push_back(*q_all_rot);
+                roots.insert(roots.end(), batched_swa_sources.begin(), batched_swa_sources.end());
+                profile_eval(ProfilePhase::swa_write, roots);
+            }
+        }
+        const Array& q_src = q_all_rot ? *q_all_rot : q_all;
         std::vector<Array> o_parts;
         o_parts.reserve(sessions.size());
         std::vector<SparseAttnLane> split_lanes;
@@ -489,8 +537,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             if (len <= 0) continue;
             const bool single = (sessions.size() == 1 && offset == 0 && len == total_n);
             auto x_lane = single ? x_attn : mx::slice(x_attn, {offset, 0}, {offset + len, cfg.hidden_size});
-            auto q_lane = single ? q_all : mx::slice(q_all, {offset, 0, 0}, {offset + len, cfg.num_heads, cfg.head_dim});
-            auto wkv_lane = single ? wkv_all : mx::slice(wkv_all, {offset, 0}, {offset + len, cfg.head_dim});
+            auto q_lane = single ? q_src : mx::slice(q_src, {offset, 0, 0}, {offset + len, cfg.num_heads, cfg.head_dim});
             std::optional<Array> iq_lane;
             std::optional<Array> iw_lane;
             if (iq_all.has_value()) {
@@ -500,45 +547,98 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 iw_lane = single ? *iw_all : mx::slice(*iw_all, {offset, 0}, {offset + len, cfg.index_n_heads});
             }
             const bool exact_multi_row = exact_lanes && len > 1;
-            if (cohort_split) {
-                if (exact_multi_row) {
-                    auto rows = attention_prepare_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                             start_positions[i], layer, *sessions[i],
-                                                             shared_attns[i], model.weights, lp, inv_freqs);
-                    for (auto& row : rows) split_lanes.push_back(std::move(row));
+            if (batch_ragged_swa) {
+                const Array& swa_src = batched_swa_sources[i];
+                if (cohort_split) {
+                    if (exact_multi_row) {
+                        auto rows = attention_prepare_exact_rows_after_swa(
+                            x_lane, q_lane, swa_src, iq_lane, iw_lane,
+                            start_positions[i], layer, *sessions[i], shared_attns[i],
+                            model.weights, lp, inv_freqs);
+                        for (auto& row : rows) split_lanes.push_back(std::move(row));
+                    } else {
+                        split_lanes.push_back(attention_prepare_lane_after_swa(
+                            x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
+                            start_positions[i], layer, *sessions[i], shared_attns[i],
+                            model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                            swa_valid_start, shard_prefill));
+                    }
+                } else if (exact_multi_row) {
+                    const auto rows = attention_prepare_exact_rows_after_swa(
+                        x_lane, q_lane, swa_src, iq_lane, iw_lane,
+                        start_positions[i], layer, *sessions[i], shared_attns[i],
+                        model.weights, lp, inv_freqs);
+                    o_parts.push_back(attention_run_exact_rows(
+                        rows, start_positions[i], cfg, model.weights.get(ap + ".attn_sink"),
+                        single_row_mqa8, verify_split));
+                } else if (verify_split && len == 1) {
+                    const auto lane = attention_prepare_lane_after_swa(
+                        x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
+                        start_positions[i], layer, *sessions[i], shared_attns[i],
+                        model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                        swa_valid_start, shard_prefill);
+                    const auto o_lane = sparse_attn_split_gpu(
+                        {&lane, 1}, model.weights.get(ap + ".attn_sink"),
+                        cfg.swa_main_group_size, cfg.global_kv_group_size,
+                        nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
+                    o_parts.push_back(o_lane);
                 } else {
-                    split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                                 start_positions[i], layer, *sessions[i],
-                                                                 shared_attns[i], model.weights, lp, inv_freqs,
-                                                                 exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill));
+                    const auto lane = attention_prepare_lane_after_swa(
+                        x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
+                        start_positions[i], layer, *sessions[i], shared_attns[i],
+                        model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
+                        swa_valid_start, shard_prefill);
+                    o_parts.push_back(attention_run_lane(
+                        lane, cfg, model.weights.get(ap + ".attn_sink"),
+                        single_row_mqa8, nax_sparse_prefill));
                 }
-            } else if (exact_multi_row) {
-                o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                                start_positions[i], layer, *sessions[i],
-                                                                shared_attns[i], model.weights, lp, inv_freqs,
-                                                                single_row_mqa8, verify_split));
-            } else if (verify_split && len == 1) {
-                const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                          start_positions[i], layer, *sessions[i],
-                                                          shared_attns[i], model.weights, lp, inv_freqs,
-                                                          exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill);
-                const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
-                                                           cfg.swa_main_group_size, cfg.global_kv_group_size,
-                                                           nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
-                o_parts.push_back(o_lane);
             } else {
-                o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
-                                                          start_positions[i], layer, *sessions[i],
-                                                          shared_attns[i], model.weights, lp, inv_freqs,
-                                                          exact_lanes, skip_owner_compress, swa_valid_start,
-                                                          single_row_mqa8, nax_sparse_prefill, shard_prefill));
+                auto wkv_lane = single ? wkv_all : mx::slice(wkv_all, {offset, 0}, {offset + len, cfg.head_dim});
+                if (cohort_split) {
+                    if (exact_multi_row) {
+                        auto rows = attention_prepare_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                                 start_positions[i], layer, *sessions[i],
+                                                                 shared_attns[i], model.weights, lp, inv_freqs);
+                        for (auto& row : rows) split_lanes.push_back(std::move(row));
+                    } else {
+                        split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                                     start_positions[i], layer, *sessions[i],
+                                                                     shared_attns[i], model.weights, lp, inv_freqs,
+                                                                     exact_lanes, skip_owner_compress, swa_valid_start,
+                                                                     shard_prefill));
+                    }
+                } else if (exact_multi_row) {
+                    o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                                   start_positions[i], layer, *sessions[i],
+                                                                   shared_attns[i], model.weights, lp, inv_freqs,
+                                                                   single_row_mqa8, verify_split));
+                } else if (verify_split && len == 1) {
+                    const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                             start_positions[i], layer, *sessions[i],
+                                                             shared_attns[i], model.weights, lp, inv_freqs,
+                                                             exact_lanes, skip_owner_compress, swa_valid_start,
+                                                             shard_prefill);
+                    const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
+                                                              cfg.swa_main_group_size, cfg.global_kv_group_size,
+                                                              nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
+                    o_parts.push_back(o_lane);
+                } else {
+                    o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                             start_positions[i], layer, *sessions[i],
+                                                             shared_attns[i], model.weights, lp, inv_freqs,
+                                                             exact_lanes, skip_owner_compress, swa_valid_start,
+                                                             single_row_mqa8, nax_sparse_prefill, shard_prefill));
+                }
             }
             offset += len;
         }
         if (cohort_split) {
+            const Array* batched_q = (q_all_rot && static_cast<int>(split_lanes.size()) == total_n)
+                                         ? &*q_all_rot
+                                         : nullptr;
             return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
                                          cfg.swa_main_group_size, cfg.global_kv_group_size,
-                                         nullptr, nullptr, &split_lanes.front().inv_freqs, cfg.rope_head_dim);
+                                         batched_q, nullptr, &split_lanes.front().inv_freqs, cfg.rope_head_dim);
         }
         return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     }();
@@ -1663,10 +1763,14 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
         const rope::LayerInvFreqs rope_freqs(cfg);
-        std::optional<Array> positions;
-        if (total_rows == static_cast<int>(starts.size())) {
-            positions.emplace(starts.data(), mx::Shape{total_rows}, mx::int32);
+        std::vector<int32_t> row_positions;
+        row_positions.reserve(static_cast<size_t>(total_rows));
+        for (size_t i = 0; i < starts.size(); ++i) {
+            for (int r = 0; r < lengths[i]; ++r) {
+                row_positions.push_back(starts[i] + r);
+            }
         }
+        const Array positions(row_positions.data(), mx::Shape{total_rows}, mx::int32);
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (track_dspark) {
@@ -1680,7 +1784,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                                                        masks, shared_attns, engram_inputs, true, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
                                                        false, false, nullptr, verify_nax,
-                                                       positions ? &*positions : nullptr);
+                                                       &positions);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
