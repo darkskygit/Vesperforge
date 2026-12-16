@@ -91,12 +91,12 @@ fn pg1_idle_zero_timer_and_noop_hover() {
             assert_eq!(same.next_timer_ms, None);
         }
     }
-    let before = frame(&mut app, 3_000);
     app.set_input_modality(InputModality {
         coarse_pointer: true,
         can_hover: false,
         ..InputModality::default()
     });
+    let before = frame(&mut app, 3_000);
     click(&mut app, &before, "ring0:toggle_host_menu", true);
     let opened = frame(&mut app, 4_000);
     assert!(opened.content_unchanged);

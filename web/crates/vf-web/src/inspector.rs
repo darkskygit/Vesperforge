@@ -1531,16 +1531,18 @@ pub(crate) fn render_apply_preflight_dialog(
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
-    let kbd_w = measurer.measure_width(&apply_key, meta_tm.size, true) + 8.0;
+    let kbd_w = if !keys.hide_shortcuts { measurer.measure_width(&apply_key, meta_tm.size, true) + 8.0 } else { 0.0 };
     let apply_lbl_w = measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium);
-    let apply_w = 14.0 + apply_lbl_w + 8.0 + kbd_w + 10.0;
+    let apply_w = 14.0 + apply_lbl_w + if !keys.hide_shortcuts { 8.0 + kbd_w } else { 4.0 } + 10.0;
     let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
     let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().disabled(!can_apply),
         Some(ButtonHit::new("worktree:apply_confirm", "")));
     scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-    scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
-    scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    if !keys.hide_shortcuts {
+        let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
+        scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
+        scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    }
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
@@ -1667,9 +1669,9 @@ pub(crate) fn render_irreversible_revert_dialog(
     let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let confirm_key = keys.chord("Mod+Enter");
-    let kbd_w = measurer.measure_width(&confirm_key, meta_tm.size, true) + 8.0;
+    let kbd_w = if !keys.hide_shortcuts { measurer.measure_width(&confirm_key, meta_tm.size, true) + 8.0 } else { 0.0 };
     let rev_lbl_w = measurer.measure_weighted("Revert", ui_tm.size, false, FontWeight::Medium);
-    let rev_w = 14.0 + rev_lbl_w + 8.0 + kbd_w + 10.0;
+    let rev_w = 14.0 + rev_lbl_w + if !keys.hide_shortcuts { 8.0 + kbd_w } else { 4.0 } + 10.0;
     let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
     let (_, white) = button_face(scene, pal, rev_r, ButtonKind::Reversed.style().disabled(!armed),
         Some(ButtonHit::new("diff:revert_confirm_apply", "")));
@@ -1685,20 +1687,12 @@ pub(crate) fn render_irreversible_revert_dialog(
         false,
         None,
     );
-    let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-    scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
-    scene.text(
-        kr.x + 4.0,
-        by + 6.0,
-        &confirm_key,
-        white.faded(0.85),
-        meta_tm.size,
-        meta_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        None,
-    );
+    if !keys.hide_shortcuts {
+        let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
+        scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
+        scene.text(kr.x + 4.0, by + 6.0, &confirm_key, white.faded(0.85),
+            meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    }
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);

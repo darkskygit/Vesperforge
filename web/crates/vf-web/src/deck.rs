@@ -433,11 +433,12 @@ pub fn render_command_deck(
 
     // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
+    let show_keycap = !vm.keys.hide_shortcuts && !narrow;
     if vm.running && (!vm.is_team || vm.input_text.trim().is_empty()) {
         let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
         let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);
         let esc_w = 30.0;
-        let sw = 31.0 + stop_lbl_w + if narrow || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
+        let sw = 31.0 + stop_lbl_w + if !show_keycap || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
         let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
         let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(ButtonHit::new(stop_action, "")));
@@ -445,7 +446,7 @@ pub fn render_command_deck(
         scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, crate::tokens::R_CHIP * 0.25);
         let tx = sr.x + 31.0;
         scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        if !narrow && !vm.is_team {
+        if show_keycap && !vm.is_team {
             let kx = tx + stop_lbl_w + 6.0;
             let kr = Rect::new(kx, cy - 9.0, esc_w, 18.0);
             crate::ui::keycap(scene, pal, kr, "esc", crate::ui::KeycapStyle::Reversed);
@@ -460,7 +461,7 @@ pub fn render_command_deck(
         } else {
             vec![(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
-        if !narrow && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
+        if show_keycap && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
                 let kbd_w = 8.0 + measurer.measure_width(keys, meta_tm.size, true);
@@ -477,8 +478,9 @@ pub fn render_command_deck(
     } else {
         let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
         let team_icon_w = if vm.team_launchpad { 20.0 } else { 0.0 };
+        let show_trailing = show_keycap || (!narrow && vm.send == SendState::Uploading);
         let sw = 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
-            + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 };
+            + if show_trailing { 8.0 + 18.0 + 8.0 } else { 12.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
         if vm.is_team && vm.running {
             let stop = Rect::new(sr.x - 34.0, cy - 14.0, 28.0, 28.0);
@@ -492,7 +494,7 @@ pub fn render_command_deck(
             scene.icon(IconId::Team, Rect::new(sr.x + 10.0, cy - 7.0, 14.0, 14.0), white, ICON_STROKE);
         }
         scene.text(sr.x + 12.0 + team_icon_w, cy - ui_tm.line_height * 0.5, send_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        if !narrow {
+        if show_trailing {
             let kx = sr.x + 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium) + 8.0;
             let kr = Rect::new(kx, cy - 8.5, 18.0, 17.0);
             if vm.send == SendState::Uploading {

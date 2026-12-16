@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vf_gpui::boundary::PluginHealthState;
 use vf_gpui::input::{
     CursorKind, HostAction, InteractionState, KeyChord, KeyContext, KeyRouteResult,
-    KeyRouter, ReservedAction, hit_test,
+    KeyRouter, ReservedAction, hit_test, hit_test_touch,
 };
 use vf_gpui::layout::Rect;
 use vf_gpui::motion::{MotionCause, PresenceTable, SpringSpec, SpringValue};
@@ -4035,10 +4035,10 @@ impl VfWebApp {
         self.hovered_turn = None;
         self.sessions.set_hovering(false);
         self.sessions.hovered_row = None;
-        let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y));
+        let hit = self.last_frame.as_ref().and_then(|frame| hit_test_touch(&frame.hit_regions, x, y));
         self.touch_scroll = Some(TouchScroll {
             origin: (x, y), last: (x, y), clicks,
-            pressed: hit.filter(|h| h.cursor == CursorKind::Pointer && !h.action.is_empty()).map(|h| h.id.clone()),
+            pressed: hit.map(|h| h.id.clone()),
             axis: None, region: None,
             samples: [(self.now_ms, x, y)].into(),
             hold_at: hit.filter(|hit| hit.action == "nav:row").map(|_| self.now_ms + 500),
@@ -4109,8 +4109,8 @@ impl VfWebApp {
             }
             return None;
         }
-        let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y))?;
-        (touch.pressed.as_deref() == Some(hit.id.as_str())).then_some(UiEvent::PointerDown {
+        let hit = self.last_frame.as_ref().and_then(|frame| hit_test_touch(&frame.hit_regions, x, y));
+        (touch.pressed.as_deref() == hit.map(|h| h.id.as_str())).then_some(UiEvent::PointerDown {
             x, y, clicks: touch.clicks, shift: false, button: 0, touch: true,
         })
     }
@@ -4225,10 +4225,11 @@ impl VfWebApp {
                     self.sessions.hovered_row = None;
                 }
                 self.last_shift_down = shift;
+                let test_hit = if touch || !self.modality.can_hover { hit_test_touch } else { hit_test };
                 let hit = self
                     .last_frame
                     .as_ref()
-                    .and_then(|f| hit_test(&f.hit_regions, x, y))
+                    .and_then(|f| test_hit(&f.hit_regions, x, y))
                     .cloned();
                 if button == 0 && !touch && self.start_page_slide(x, y) { return intents; }
                 if self.page_interaction.menu.is_some()

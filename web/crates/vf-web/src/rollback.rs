@@ -1245,7 +1245,7 @@ fn footer_buttons(
     } else {
         dialog.approve_label()
     };
-    let show_hint = !process_blocked && !applying && !refused && dialog.restore_count() > 0;
+    let show_hint = !ctx.keys.hide_shortcuts && !process_blocked && !applying && !refused && dialog.restore_count() > 0;
     let hint = ctx.keys.chord("Mod+Enter");
     let hint_w = if show_hint {
         ctx.measurer.measure_width(&hint, ctx.xs.size, false) + 2.0 * u
@@ -1294,6 +1294,9 @@ fn footer_buttons(
         };
         scene.spinner(tx + 6.0, approve.y + approve.h * 0.5, 6.0, fg, phase);
         tx += spin_w;
+    } else if ctx.keys.hide_shortcuts {
+        let text_w = ctx.measurer.measure_weighted(&text, ctx.base.size, false, FontWeight::Medium);
+        tx = approve.x + (approve.w - text_w) * 0.5;
     }
     label(
         scene,

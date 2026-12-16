@@ -261,12 +261,13 @@ pub fn render_plan_card(
         let impl_lbl = "Implement";
         let impl_lbl_w = measurer.measure_weighted(impl_lbl, ui_tm.size, false, FontWeight::Medium);
         let impl_key = keys.chord("Mod+Enter");
-        let kbd_w = if narrow {
+        let show_keycap = !keys.hide_shortcuts && !narrow;
+        let kbd_w = if !show_keycap {
             0.0
         } else {
             measurer.measure_width(&impl_key, meta_tm.size, true) + 10.0
         };
-        let impl_w = 11.0 + impl_lbl_w + if narrow { 0.0 } else { 6.0 + kbd_w } + 11.0;
+        let impl_w = 11.0 + impl_lbl_w + if !show_keycap { 0.0 } else { 6.0 + kbd_w } + 11.0;
         let impl_r = Rect::new(bx, by, impl_w, 28.0);
         let mut action = ButtonHit::new("plan:implement", data.node_id.to_string());
         if let Some(tip) = &data.implement_tooltip {
@@ -286,7 +287,7 @@ pub fn render_plan_card(
             false,
             None,
         );
-        if !narrow {
+        if show_keycap {
             let kbd_r = Rect::new(impl_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
             crate::ui::keycap(scene, pal, kbd_r, &impl_key, crate::ui::KeycapStyle::OnAccent { enabled: data.armed });
         }
@@ -335,10 +336,12 @@ pub fn render_ask_card(
     y: f32,
     w: f32,
     narrow: bool,
+    can_hover: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
     let base_row_h = if narrow { 44.0 } else { 32.0 };
     let two_line_row_h = if narrow { 56.0 } else { 50.0 };
+    let show_keycap = can_hover && !narrow;
 
     let title_tm = TypeRole::Title.metrics();
     // Header wraps question up to 3 lines.
@@ -416,7 +419,7 @@ pub fn render_ask_card(
 
     // Options
     let mut oy = card.y + header_h + 2.0;
-    let badge_w = if data.multiple { 14.0 } else if !narrow { 18.0 } else { 0.0 };
+    let badge_w = if data.multiple { 14.0 } else if show_keycap { 18.0 } else { 0.0 };
     let badge_x = inner_x + 8.0;
     let tx = badge_x + if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
     for (idx, opt) in data.options.iter().enumerate() {
@@ -437,13 +440,13 @@ pub fn render_ask_card(
             let checked = data.selected.contains(&opt.id);
             let cb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
             crate::ui::toggle::option_checkbox(scene, pal, cb, checked);
-        } else if !narrow {
+        } else if show_keycap {
             let kb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
         }
 
         let mut right_limit = row_r.right() - 8.0;
-        if data.multiple && !narrow {
+        if data.multiple && show_keycap {
             let kb = Rect::new(row_r.right() - 8.0 - 18.0, rcy - 9.0, 18.0, 18.0);
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
             right_limit = kb.x - 8.0;

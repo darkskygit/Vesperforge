@@ -1538,7 +1538,7 @@ fn render_dialog_footer(
 
     let hint_text = keys.chord("Mod+Enter");
     let hint_text = hint_text.as_str();
-    let show_hint_in_btn = armed && !is_applying;
+    let show_hint_in_btn = !keys.hide_shortcuts && armed && !is_applying;
     let approve_text_w = measurer.measure_weighted(&approve_label, base.size, false, FontWeight::Medium);
     let hint_text_w = measurer.measure_weighted(hint_text, xs.size, false, FontWeight::Medium);
     let hint_w = if show_hint_in_btn {
@@ -1758,7 +1758,7 @@ pub(crate) fn render_plugin_confirmation(
         "Cancel", ButtonHit::new("view:cancel", ""));
     let tm = TypeRole::Ui.metrics();
     let label_w = measure.measure_weighted(&confirmation.call.label, tm.size, false, FontWeight::Medium);
-    let chord = (!narrow).then(|| keys.chord("Mod+Enter"));
+    let chord = (!keys.hide_shortcuts && !narrow).then(|| keys.chord("Mod+Enter"));
     let key_w = chord.as_ref().map_or(0.0, |key| measure.measure_width(key, TypeRole::mono_meta().size, true) + 10.0);
     let confirm_w = (label_w + key_w + 25.0).min(w - 84.0);
     let confirm = Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, 36.0);

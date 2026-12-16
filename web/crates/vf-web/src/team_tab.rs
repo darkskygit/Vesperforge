@@ -691,7 +691,7 @@ pub(crate) fn confirmation(
     let mut right = card.right() - 14.0;
     if let Some(retire) = retire {
         let cap = keys.chord("Mod+Enter");
-        let text = if width < 380.0 {
+        let text = if keys.hide_shortcuts || width < 380.0 {
             "Apply and retire".to_owned()
         } else {
             format!("Apply and retire  {cap}")

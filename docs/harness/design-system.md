@@ -192,6 +192,8 @@ Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The 
 
 Menus share 30 px rows on desktop and 44 px rows for touch. The approval menu opens above its button when the space below ends at the Deck or viewport edge. The session rail uses an 8 px blue spinner while a session runs. Its static status marks are 6 px. An amber dot marks a request for attention and a red cross marks failure. Background processes use a terminal icon and their count to the left of the right-aligned session age. An unread session keeps its filled text color dot. Chips for branches and labels use a 22 px face with a 6 px radius. Text fields keep the native input for editing and use a common focus and error frame. Thumbnails reserve space from the image aspect and open the viewer from the same bounds.
 
+Touch targets expand around their center to at least 44 by 44 CSS px. An expanded target stops at a covering surface or where a neighboring control is closer. Closely stacked rows can therefore offer less than 44 px of effective height. The `pg8_coarse_pointer_targets` gate samples the live hit resolver at phone and tablet sizes and caps the number of undersized visible targets per scene. It also checks that touch cannot reach targets behind a covering surface. The planned coarse-pointer row layout uses `coarse_pointer` to set stacked row heights before the first touch. Until then the field carries the host capability without changing row heights.
+
 ## 5. Theme override safety clamp
 
 User themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
@@ -866,6 +868,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 ## 11. Keyboard map
 
 `Mod` is `Cmd` on macOS and `Ctrl` elsewhere. A keycap drawn in the interface shows the platform form: `⌘` on macOS and `Ctrl+` on other platforms, so `Mod+Enter` draws as `⌘↵` or `Ctrl+↵`. This document draws the macOS form. Reserved keys are handled before any plugin keymap and cannot be rebound.
+
+Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard shortcuts still work.
 
 | Key | Action | Reserved |
 |---|---|---|

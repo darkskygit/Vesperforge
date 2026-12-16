@@ -185,7 +185,7 @@ fn disabled_buttons_dismiss_menus_according_to_the_hit_below() {
 }
 
 #[test]
-fn disabled_buttons_without_tooltips_block_selection_and_are_not_touch_press_targets() {
+fn disabled_buttons_without_tooltips_block_selection_and_only_dismiss_outside_menus() {
     use crate::ui::{ButtonHit, ButtonKind, button, hit};
     use vf_gpui::scene::SceneBuilder;
 
@@ -208,8 +208,11 @@ fn disabled_buttons_without_tooltips_block_selection_and_are_not_touch_press_tar
     assert!(intents.is_empty());
     assert!(app.selection.has_selection());
     assert!(app.selection_pointer.is_none());
-    app.touch_start(x, y, 1);
-    assert!(app.touch_scroll.as_ref().unwrap().pressed.is_none());
+    app.composer.model_menu_open = true;
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    assert!(app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: false }).is_empty());
+    assert!(!app.composer.model_menu_open);
+    assert!(app.selection.has_selection());
 }
 
 #[test]

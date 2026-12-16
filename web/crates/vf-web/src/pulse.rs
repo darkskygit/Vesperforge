@@ -402,15 +402,15 @@ pub fn render_pulse_bar(
             // Right buttons: `Allow once ⌘↵` (accent) + `Jump`
             let allow_label = "Allow once";
             let allow_key = keys.chord("Mod+Enter");
-            let allow_w =
-                7.0 + measurer.measure_weighted(allow_label, meta_tm.size, false, FontWeight::Medium)
-                    + 5.0
-                    + measurer.measure_width(&allow_key, meta_tm.size, true)
-                    + 7.0;
+            let label_w = measurer.measure_weighted(allow_label, meta_tm.size, false, FontWeight::Medium);
+            let head_w = 7.0 + label_w;
+            let allow_w = if !keys.hide_shortcuts {
+                head_w + 5.0 + measurer.measure_width(&allow_key, meta_tm.size, true) + 7.0
+            } else { head_w + 7.0 };
             let ax0 = row.alloc_right(allow_w, None);
             let allow_rect = Rect::new(ax0, cy - 10.0, allow_w, 20.0);
             scene.fill_rect(allow_rect, pal.accent_bg, R_CHIP);
-            let mut ax = allow_rect.x + 7.0;
+            let ax = allow_rect.x + 7.0;
             let white = vf_gpui::theme::Color::rgb(255, 255, 255);
             scene.text(
                 ax,
@@ -424,19 +424,10 @@ pub fn render_pulse_bar(
                 false,
                 None,
             );
-            ax += measurer.measure_weighted(allow_label, meta_tm.size, false, FontWeight::Medium) + 5.0;
-            scene.text(
-                ax,
-                cy - meta_tm.line_height * 0.5,
-                &allow_key,
-                white.faded(0.82),
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            if !keys.hide_shortcuts {
+                scene.text(ax + (label_w + 5.0), cy - meta_tm.line_height * 0.5, &allow_key, white.faded(0.82),
+                    meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            }
             hit_styled(scene, allow_rect, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
             let jump_w = 14.0 + measurer.measure_width("Jump", meta_tm.size, false);

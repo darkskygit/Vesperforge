@@ -2,11 +2,17 @@
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keycaps {
     control_is_mod: bool,
+    pub(crate) hide_shortcuts: bool,
 }
 
 impl Keycaps {
     pub fn new(control_is_mod: bool) -> Self {
-        Self { control_is_mod }
+        Self { control_is_mod, hide_shortcuts: false }
+    }
+
+    pub(crate) fn with_hover(mut self, can_hover: bool) -> Self {
+        self.hide_shortcuts = !can_hover;
+        self
     }
 
     /// Formats a chord written with the names `Mod`, `Shift`, `Alt`, `Ctrl` and `Enter`, such as

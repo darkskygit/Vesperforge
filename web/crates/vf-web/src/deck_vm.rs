@@ -94,7 +94,7 @@ pub(crate) fn build_deck_vm(
     } else { send_state(app) };
     DeckViewModel {
         pulse,
-        keys: crate::ui::Keycaps::new(app.key_router.control_is_mod()),
+        keys: crate::ui::Keycaps::new(app.key_router.control_is_mod()).with_hover(app.modality.can_hover),
         input_text,
         placeholder,
         running,

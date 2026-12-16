@@ -1,5 +1,6 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::anchor::DomAnchor;
+use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
@@ -93,8 +94,10 @@ pub(crate) fn render(
     let x = if narrow { 0.0 } else { stage.x + (stage.w - width) * 0.5 };
     let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
     let screen = Rect::new(0.0, 0.0, vw, vh);
-    block_hits(scene, screen, "nav:scrim");
-    hit_styled(scene, screen, "nav:close", "", HitHoverStyle::None);
+    scene.push_hit(HitRegion {
+        id: "nav:scrim".into(), rect: screen, cursor: CursorKind::Default,
+        action: "nav:close".into(), payload: String::new(),
+    });
     if narrow {
         scene.fill_rect(rect, pal.bg1, 0.0);
     } else {
@@ -105,7 +108,11 @@ pub(crate) fn render(
     crate::palette::draw_search_icon(scene, Rect::new(x + 16.0, top + 18.0, 12.0, 12.0), pal.fg3);
     let close = Rect::new(rect.right() - 52.0, top + 2.0, 44.0, 44.0);
     let cap = Rect::new(close.x + 8.0, top + 15.0, 28.0, 18.0);
-    crate::ui::keycap(scene, pal, cap, "esc", crate::ui::KeycapStyle::Default);
+    if !keys.hide_shortcuts {
+        crate::ui::keycap(scene, pal, cap, "esc", crate::ui::KeycapStyle::Default);
+    } else {
+        scene.icon(IconId::X, Rect::new(close.x + 14.0, close.y + 14.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    }
     hit(scene, close, "nav:close", "button");
     let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];

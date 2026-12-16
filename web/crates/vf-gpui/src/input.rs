@@ -32,6 +32,46 @@ pub fn hit_test(regions: &[HitRegion], x: f32, y: f32) -> Option<&HitRegion> {
     regions.iter().rev().find(|r| r.rect.contains(x, y))
 }
 
+/// Resolves a touch against 44 px minimum targets above the topmost surface at the point.
+pub fn hit_test_touch(regions: &[HitRegion], x: f32, y: f32) -> Option<&HitRegion> {
+    let actionable = |r: &HitRegion| r.cursor == CursorKind::Pointer && !r.action.is_empty();
+    let barrier = regions.iter().rposition(|r| !actionable(r) && r.rect.contains(x, y));
+    let (above, surface) = match barrier {
+        Some(i) if regions[i].id.ends_with(":scrim") || regions[i].action.is_empty() => {
+            return Some(&regions[i]);
+        }
+        Some(i) => (&regions[i + 1..], Some(&regions[i])),
+        None => (regions, None),
+    };
+    let candidates: Vec<_> = above.iter().filter(|r| {
+        if !actionable(r) {
+            return false;
+        }
+        let r = r.rect;
+        let w = r.w.max(44.0);
+        let h = r.h.max(44.0);
+        Rect::new(r.x - (w - r.w) * 0.5, r.y - (h - r.h) * 0.5, w, h).contains(x, y)
+    }).collect();
+    let area = |r: Rect| r.w * r.h;
+    let score = |r: Rect| {
+        let dx = (r.x - x).max(x - (r.x + r.w)).max(0.0);
+        let dy = (r.y - y).max(y - (r.y + r.h)).max(0.0);
+        let cx = r.x + r.w * 0.5 - x;
+        let cy = r.y + r.h * 0.5 - y;
+        (dx * dx + dy * dy, area(r), cx * cx + cy * cy)
+    };
+    candidates.iter().rev().copied().filter(|r| {
+        !candidates.iter().any(|child| {
+            let c = child.rect;
+            area(c) < area(r.rect) && r.rect.contains(c.x + c.w * 0.5, c.y + c.h * 0.5)
+        })
+    }).min_by(|a, b| {
+        let a = score(a.rect);
+        let b = score(b.rect);
+        a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.total_cmp(&b.2))
+    }).or(surface)
+}
+
 /// Eased interactive state for one hit region.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct ControlMotion {
@@ -520,6 +560,55 @@ fn match_host_action(norm: &KeyChord, ctx: KeyContext) -> Option<HostAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_targets_resolve_surfaces_containment_and_neighbor_distance() {
+        let region = |id: &str, rect, cursor, action: &str| HitRegion {
+            id: id.into(),
+            rect,
+            cursor,
+            action: action.into(),
+            payload: String::new(),
+        };
+        let button = |id, rect| region(id, rect, CursorKind::Pointer, id);
+        let surface = |id, rect| region(id, rect, CursorKind::Default, id);
+        let hit = |regions: &[HitRegion], x, y| hit_test_touch(regions, x, y).map(|r| r.id.clone());
+        let rect = Rect::new(10.0, 10.0, 20.0, 20.0);
+        let covered = button("covered", rect);
+        let stack = [
+            covered.clone(),
+            surface("dialog:scrim", Rect::new(0.0, 0.0, 90.0, 90.0)),
+            surface("dialog:body", Rect::new(20.0, 20.0, 50.0, 50.0)),
+            button("close", Rect::new(30.0, 35.0, 20.0, 20.0)),
+        ];
+        for (x, y, expected) in [(19.0, 36.0, "dialog:scrim"), (20.0, 21.0, "dialog:body"), (20.0, 36.0, "close")] {
+            assert_eq!(hit(&stack, x, y).as_deref(), Some(expected));
+        }
+
+        let disabled = region("disabled", Rect::new(37.0, 10.0, 20.0, 20.0), CursorKind::Default, "");
+        assert_eq!(hit(&[disabled, covered], 38.0, 20.0).as_deref(), Some("disabled"));
+
+        let nested = [
+            button("row", Rect::new(0.0, 0.0, 100.0, 32.0)),
+            button("···", Rect::new(80.0, 6.0, 20.0, 20.0)),
+        ];
+        assert_eq!(hit(&nested, 70.0, 16.0).as_deref(), Some("···"));
+        assert_eq!(hit(&nested, 30.0, 16.0).as_deref(), Some("row"));
+
+        let neighbors = [
+            button("Allow once", Rect::new(0.0, 0.0, 110.0, 28.0)),
+            button("▾", Rect::new(116.0, 0.0, 28.0, 28.0)),
+        ];
+        assert_eq!(hit(&neighbors, 109.0, 14.0).as_deref(), Some("Allow once"));
+        assert_eq!(hit_test(&neighbors, 114.0, 14.0), None);
+        let seam = [
+            button("left", Rect::new(0.0, 0.0, 28.0, 28.0)),
+            button("right", Rect::new(34.0, 0.0, 28.0, 28.0)),
+        ];
+        for (x, expected) in [(30.75, "left"), (31.0, "right"), (31.25, "right")] {
+            assert_eq!(hit(&seam, x, 14.0).as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn reserved_keys_block_plugin_overrides_and_record_conflict() {

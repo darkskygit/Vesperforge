@@ -2911,9 +2911,9 @@ fn render_stream_card(
             let allow_lbl = "Allow once";
             let allow_lbl_w = measurer.measure_weighted(allow_lbl, ui_tm.size, false, FontWeight::Medium);
             let allow_key = keys.chord("Mod+Enter");
-            // A narrow card drops the keycap so the buttons stay on one line.
-            let kbd_w = if narrow { 0.0 } else { measurer.measure_width(&allow_key, meta_tm.size, true) + 10.0 };
-            let allow_w = 11.0 + allow_lbl_w + if narrow { 0.0 } else { 6.0 + kbd_w } + 11.0;
+            let show_keycap = !keys.hide_shortcuts && !narrow;
+            let kbd_w = if !show_keycap { 0.0 } else { measurer.measure_width(&allow_key, meta_tm.size, true) + 10.0 };
+            let allow_w = 11.0 + allow_lbl_w + if !show_keycap { 0.0 } else { 6.0 + kbd_w } + 11.0;
             let allow_r = Rect::new(bx, by, allow_w, 28.0);
             let style = ButtonKind::Primary.style().disabled(!armed);
             let split_w = if session_rule.is_some() { 24.0 } else { 0.0 };
@@ -2927,7 +2927,7 @@ fn render_stream_card(
                 button_face(scene, pal, allow_r, style, Some(main))
             };
             scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-            if !narrow {
+            if show_keycap {
                 let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
                 crate::ui::keycap(scene, pal, kbd_r, &allow_key, crate::ui::KeycapStyle::OnAccent { enabled: *armed });
             }
@@ -2937,7 +2937,7 @@ fn render_stream_card(
                     let hdr_tm = TypeRole::Meta.metrics();
                     let vp_w = scene.viewport_width().max(240.0);
                     let max_menu_w = (vp_w - 16.0).min(440.0).max(200.0);
-                    let kbd2_w = if narrow { 0.0 } else { measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 18.0 };
+                    let kbd2_w = if !show_keycap { 0.0 } else { measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 18.0 };
                     let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
                     let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
@@ -3068,7 +3068,7 @@ fn render_stream_card(
             }
             card_data.has_draft = card_data.has_draft || fold.has_draft;
             card_data.armed = card_data.armed && fold.ask_armed;
-            crate::pause_card::render_ask_card(scene, pal, measurer, &card_data, x, y, w, narrow)
+            crate::pause_card::render_ask_card(scene, pal, measurer, &card_data, x, y, w, narrow, !keys.hide_shortcuts)
         }
         StreamCard::AskRow(data) => {
             let collapse_key = format!("ask:{}", data.call_node_id);
@@ -3262,7 +3262,8 @@ pub(crate) fn render_deferred_split_menu(
     let meta_tm = TypeRole::mono_meta();
     let hdr_lbl = "Allow in this session";
     let session_key = keys.chord("Mod+Shift+Enter");
-    let kbd2_w = if menu.narrow { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
+    let show_keycap = !keys.hide_shortcuts && !menu.narrow;
+    let kbd2_w = if !show_keycap { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
     let row_h = crate::menu::menu_row_height(menu.narrow);
 
     let prev_layer = scene.layer();
@@ -3294,7 +3295,7 @@ pub(crate) fn render_deferred_split_menu(
         ICON_STROKE,
     );
     let label_x = row1.x + 30.0;
-    let label_max_w = if menu.narrow {
+    let label_max_w = if !show_keycap {
         (row1.right() - 8.0 - label_x).max(40.0)
     } else {
         let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);

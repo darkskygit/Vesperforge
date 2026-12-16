@@ -207,7 +207,7 @@ pub fn render_workbench_frame(
     app.tick_timers();
 
     let pal = Palette2026::for_mode(app.mode);
-    let keys = Keycaps::new(app.key_router.control_is_mod());
+    let keys = Keycaps::new(app.key_router.control_is_mod()).with_hover(app.modality.can_hover);
     let narrow = vw < NARROW_BREAKPOINT;
     let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
 

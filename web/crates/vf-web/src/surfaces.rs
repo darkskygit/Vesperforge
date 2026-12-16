@@ -240,7 +240,7 @@ impl SurfaceId {
                 action,
                 "launchpad:workspace_edit" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg" | "launchpad:ws_pick"
             ),
-            Self::CommandPalette => matches!(action, "palette:run" | "composer:noop"),
+            Self::CommandPalette => matches!(action, "palette:run" | "palette:panel" | "composer:noop"),
             Self::Shortcuts => action == "shortcuts:close",
             Self::Processes => action.starts_with("proc:"),
             Self::SplitMenu => matches!(

@@ -27,7 +27,18 @@ const types = {
 
 const usage = "Usage: node tools/capture_visual_fixtures.mjs (--scenes a,b | --all) --out DIR\n" +
   "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--concurrency 4]\n" +
-  "  [--tar FILE.tar.gz] [--web-dir web] [--elevation] [--list]";
+  "  [--input desktop|touch|auto] [--tar FILE.tar.gz] [--web-dir web] [--elevation] [--list]";
+
+function installInputMode(mode) {
+  window.__vfInputMode = mode;
+  const matchMedia = window.matchMedia.bind(window);
+  window.matchMedia = query => {
+    const media = matchMedia(query);
+    const mode = { "(hover: hover)": "desktop", "(pointer: coarse)": "touch" }[query];
+    if (mode) Object.defineProperty(media, "matches", { get: () => window.__vfInputMode === mode });
+    return media;
+  };
+}
 
 // Scene names come from DEMO_SCENES in demo.rs, which a unit test keeps in step with the loaders.
 export async function demoScenes() {
@@ -150,7 +161,7 @@ async function main() {
     sizes: { type: "string" }, themes: { type: "string" }, dpr: { type: "string" },
     concurrency: { type: "string" }, tar: { type: "string" },
     "web-dir": { type: "string" }, list: { type: "boolean" }, elevation: { type: "boolean" },
-    "glass-mode": { type: "string" },
+    "glass-mode": { type: "string" }, input: { type: "string" },
   } });
   const known = await demoScenes();
   if (values.list) {
@@ -165,6 +176,9 @@ async function main() {
     .map(size => size.split("x").map(Number));
   const themes = list(values.themes ?? "light,dark", /^(light|dark)$/, "--themes");
   const dpr = Number(values.dpr ?? 2);
+  const input = values.input ?? "desktop";
+  assert(["desktop", "touch", "auto"].includes(input), "--input must be desktop, touch or auto");
+  const inputMode = width => input === "auto" ? (width < 900 ? "touch" : "desktop") : input;
   const glassMode = values["glass-mode"] ?? "auto";
   assert(["auto", "solid"].includes(glassMode), "--glass-mode must be auto or solid");
   assert(Number.isFinite(dpr) && dpr > 0 && dpr <= 4, "--dpr must be greater than 0 and at most 4");
@@ -271,6 +285,9 @@ async function main() {
         await configureReplay(session, {
           width: curWidth, height: curHeight, dpr, theme: curTheme, clockMs: 1000, spinnerPhase: 90,
         });
+        await send("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(curWidth))});`,
+        });
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
         await send("Page.navigate", { url: `${origin}/?demo=${encodeURIComponent(first.scene)}&theme=${first.theme}` });
@@ -283,6 +300,7 @@ async function main() {
         for (let taskIdx = 0; taskIdx < workerTasks.length; taskIdx += 1) {
           const { scene, theme, width, height, orderIndex } = workerTasks[taskIdx];
           if (width !== curWidth || height !== curHeight) {
+            await evaluate(`window.__vfInputMode = ${JSON.stringify(inputMode(width))}`);
             await send("Emulation.setDeviceMetricsOverride", {
               width, height, deviceScaleFactor: dpr, mobile: false,
             });

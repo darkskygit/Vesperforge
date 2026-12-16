@@ -100,7 +100,8 @@ pub(crate) fn render_topbar(
 
     // `⌘K` Omni-Palette chip
     let cmdk_key = keys.chord("Mod+K");
-    let cmdk_w = if narrow {
+    let show_keycap = !keys.hide_shortcuts && !narrow;
+    let cmdk_w = if !show_keycap {
         34.0
     } else {
         9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
@@ -108,7 +109,7 @@ pub(crate) fn render_topbar(
     let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
     crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
     draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
-    if !narrow {
+    if show_keycap {
         let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
         scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
     }

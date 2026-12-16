@@ -98,18 +98,19 @@ pub fn render_run_rail(
         false,
         FontWeight::Regular,
         false,
-        Some((new_btn.w - 72.0).max(40.0)),
+        Some((new_btn.w - if !keys.hide_shortcuts { 72.0 } else { 42.0 }).max(40.0)),
     );
-    // `⌘N` kbd badge on right
-    let new_key = keys.chord("Mod+N");
-    let kbd_w = measurer.measure_width(&new_key, meta_tm.size, true) + 8.0;
-    let kbd_rect = Rect::new(
-        new_btn.right() - 10.0 - kbd_w,
-        new_btn.y + (new_btn.h - 16.0) * 0.5,
-        kbd_w,
-        16.0,
-    );
-    crate::ui::keycap(scene, pal, kbd_rect, &new_key, crate::ui::KeycapStyle::Default);
+    if !keys.hide_shortcuts {
+        let new_key = keys.chord("Mod+N");
+        let kbd_w = measurer.measure_width(&new_key, meta_tm.size, true) + 8.0;
+        let kbd_rect = Rect::new(
+            new_btn.right() - 10.0 - kbd_w,
+            new_btn.y + (new_btn.h - 16.0) * 0.5,
+            kbd_w,
+            16.0,
+        );
+        crate::ui::keycap(scene, pal, kbd_rect, &new_key, crate::ui::KeycapStyle::Default);
+    }
 
     // Scrollable session list body
     let list_rect = Rect::new(
