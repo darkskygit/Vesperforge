@@ -9,6 +9,7 @@
 //     -o /tmp/native_dsv41_shared_ffn
 //   /tmp/native_dsv41_shared_ffn
 //   /tmp/native_dsv41_shared_ffn --bench-ab
+//   /tmp/native_dsv41_shared_ffn --bench-moe-sum-hc-post
 
 #include "deepseek41_block.hpp"
 #include "dsv41_shared_ffn.hpp"
@@ -59,7 +60,8 @@ private:
     std::shared_ptr<std::promise<double>> end_;
 };
 
-double bench_40l_ms(const std::function<std::vector<array>()>& fn, int warmup, int iters) {
+double bench_40l_ms(const std::function<std::vector<array>()>& fn, int warmup, int iters,
+                    const std::function<void()>& before_sample = {}) {
     for (int i = 0; i < warmup; ++i) {
         auto outs = fn();
         mx::eval(outs);
@@ -69,6 +71,7 @@ double bench_40l_ms(const std::function<std::vector<array>()>& fn, int warmup, i
     std::vector<double> times;
     times.reserve(static_cast<size_t>(iters));
     for (int it = 0; it < iters; ++it) {
+        if (before_sample) before_sample();
         auto outs = fn();
         auto start_p = std::make_shared<std::promise<double>>();
         auto end_p = std::make_shared<std::promise<double>>();
@@ -203,6 +206,149 @@ void assert_zero_ulp(const char* label, const array& ref, const array& got) {
                      "FAIL %s: %zu diffs (max_ulp=%d first_idx=%zu ref=0x%04x got=0x%04x)\n",
                      label, d.count, d.max_ulp, d.first_idx, d.first_a, d.first_b);
         std::exit(1);
+    }
+}
+
+struct MoePostInputs {
+    array down;
+    array shared;
+    array residual;
+    array post;
+    array comb;
+};
+
+array random_input(const mx::Shape& shape, mx::Dtype dtype, uint64_t seed) {
+    return mx::astype(mx::random::normal(shape, mx::float32, 0.0f, 0.5f, mx::random::key(seed)), dtype);
+}
+
+MoePostInputs make_moe_post_inputs(int rows, int dim, int topk, int streams, uint64_t seed) {
+    MoePostInputs in{
+        random_input({rows, topk, dim}, mx::bfloat16, seed),
+        random_input({rows, dim}, mx::bfloat16, seed + 1),
+        random_input({rows, streams, dim}, mx::bfloat16, seed + 2),
+        random_input({rows, streams}, mx::float32, seed + 3),
+        random_input({rows, streams, streams}, mx::float32, seed + 4),
+    };
+    mx::eval(in.down, in.shared, in.residual, in.post, in.comb);
+    return in;
+}
+
+array moe_post_baseline(const MoePostInputs& in) {
+    using namespace vf::dsv41;
+    return hc_post(moe_sum_routed_shared(in.down, in.shared), in.residual, in.post, in.comb);
+}
+
+std::optional<array> moe_post_fused(const MoePostInputs& in) {
+    return vf::dsv41::moe_sum_routed_shared_hc_post(in.down, in.shared, in.residual, in.post, in.comb);
+}
+
+void test_moe_sum_hc_post_zero_ulp() {
+    using namespace vf::dsv41;
+    const auto check = [](const MoePostInputs& in, const std::string& label) {
+        auto fused = moe_post_fused(in);
+        if (!fused) throw std::runtime_error(label + " fusion unavailable");
+        assert_zero_ulp(label.c_str(), moe_post_baseline(in), *fused);
+        assert_zero_ulp(label.c_str(), hc_post_stock(moe_sum_routed_shared_stock(in.down, in.shared),
+                                                     in.residual, in.post, in.comb), *fused);
+        std::printf("PASS %s 0 ULP\n", label.c_str());
+    };
+    for (const int dim : {4608, 5120}) {
+        const int topk = dim == 4608 ? 8 : 6;
+        for (const int rows : {1, 2, 4, 16, 32}) {
+            check(make_moe_post_inputs(rows, dim, topk, 4, 21000u + rows),
+                  "moe_sum_hc_post dim=" + std::to_string(dim) + " R=" + std::to_string(rows));
+        }
+    }
+
+    constexpr int dim = 4608;
+    constexpr int topk = 8;
+    auto in = make_moe_post_inputs(1, dim, topk, 4, 22000u);
+    const auto offset_view = [](const array& a, int offset, uint64_t seed) {
+        const int size = static_cast<int>(a.size());
+        auto buffer = random_input({size + offset}, mx::bfloat16, seed);
+        mx::eval(buffer);
+        return mx::reshape(mx::slice(buffer, {offset}, {size + offset}), a.shape());
+    };
+    for (const int offset : {1, 2, 3}) {
+        in.down = offset_view(in.down, offset, 22011u);
+        in.shared = offset_view(in.shared, offset, 22012u);
+        in.residual = offset_view(in.residual, offset, 22013u);
+        check(in, "moe_sum_hc_post lazy slice offset=" + std::to_string(2 * offset));
+        mx::eval(in.down, in.shared, in.residual);
+        const int64_t bytes = 2 * offset;
+        if (in.down.offset() != bytes || in.shared.offset() != bytes || in.residual.offset() != bytes) {
+            throw std::runtime_error("moe_sum_hc_post fixture lost its BF16 view offset");
+        }
+        check(in, "moe_sum_hc_post evaluated slice offset=" + std::to_string(bytes));
+    }
+
+    // The small term rounds away before cancellation. The shared term then lands on a BF16 midpoint.
+    auto ordered = mx::reshape(array({0x1p24f, 1.0f, -0x1p24f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f}),
+                               {1, topk, 1});
+    in.down = mx::astype(mx::broadcast_to(ordered, {1, topk, dim}), mx::bfloat16);
+    in.shared = mx::full({1, dim}, 0x1p-8f, mx::bfloat16);
+    in.residual = mx::ones({1, 4, dim}, mx::bfloat16);
+    in.post = mx::full({1, 4}, 1.5f, mx::float32);
+    in.comb = mx::full({1, 4, 4}, 0x1p-10f, mx::float32);
+    check(in, "moe_sum_hc_post ordered sum and BF16 midpoint");
+
+    auto non_bf16 = in;
+    non_bf16.residual = mx::astype(in.residual, mx::float32);
+    if (moe_post_fused(make_moe_post_inputs(2, 513, topk, 4, 22020u)) ||
+        moe_post_fused(make_moe_post_inputs(2, dim, topk, 3, 22030u)) ||
+        moe_post_fused(non_bf16)) {
+        throw std::runtime_error("moe_sum_hc_post accepted an unsupported input");
+    }
+    std::printf("PASS moe_sum_hc_post dimension, stream count and dtype fallback\n");
+}
+
+void test_moe_sum_hc_post_forward() {
+    using namespace vf::dsv41;
+    constexpr int dim = 4608;
+    constexpr int experts = 8;
+    constexpr int inner = 256;
+    const std::string prefix = "layers.0.ffn";
+    vf::Weights weights;
+    const auto add = [&](const std::string& name, const mx::Shape& shape, int bits, uint64_t seed) {
+        const auto quant = mx::quantize(random_input(shape, mx::bfloat16, seed), 64, bits, "affine");
+        mx::eval(quant);
+        weights.tensors.emplace(name + ".weight", quant[0]);
+        weights.tensors.emplace(name + ".scales", quant[1]);
+        weights.tensors.emplace(name + ".biases", quant[2]);
+        weights.overrides[name] = {64, bits};
+    };
+    add(prefix + ".experts.w1", {experts, inner, dim}, 2, 23001u);
+    add(prefix + ".experts.w3", {experts, inner, dim}, 2, 23002u);
+    add(prefix + ".experts.w2", {experts, dim, inner}, 2, 23003u);
+    add(prefix + ".shared_experts.w1", {inner, dim}, 4, 23004u);
+    add(prefix + ".shared_experts.w3", {inner, dim}, 4, 23005u);
+    add(prefix + ".shared_experts.w2", {dim, inner}, 4, 23006u);
+
+    vf::precision::Context context{};
+    context.plan = vf::precision::exact;  // Auto uses the exact plan on DeepSeek-V4.1.
+    context.default_row_exact_qmv = true;
+    vf::precision::Scope scope(context);
+    Config cfg{};
+    cfg.hidden_size = dim;
+    cfg.moe_experts = experts;
+    cfg.moe_topk = experts;
+    for (const int rows : {1, 2, 4, 16, 32}) {
+        auto in = make_moe_post_inputs(rows, dim, experts, 4, 23100u + rows);
+        const GateSelection selection{
+            mx::broadcast_to(mx::arange(experts, mx::uint32), {rows, experts}),
+            mx::full({rows, experts}, 0.125f, mx::float32),
+        };
+        const auto calls_before = moe_fused::calls;
+        auto baseline = moe_forward_routed(in.shared, selection, weights, prefix, cfg, true);
+        const HcPostInput hc{in.residual, in.post, in.comb};
+        auto fused = moe_forward_routed(in.shared, selection, weights, prefix, cfg, true, -1, nullptr,
+                                        false, &hc);
+        if (moe_fused::calls != calls_before + 2) {
+            throw std::runtime_error("moe_sum_hc_post forward fixture missed project_routed");
+        }
+        const auto label = "moe_sum_hc_post forward R=" + std::to_string(rows);
+        assert_zero_ulp(label.c_str(), hc_post(baseline, in.residual, in.post, in.comb), fused);
+        std::printf("PASS %s 0 ULP\n", label.c_str());
     }
 }
 
@@ -562,6 +708,50 @@ void run_bench_ab() {
     }
 }
 
+void run_bench_moe_sum_hc_post() {
+    constexpr int layers = 40;
+    constexpr int scrub_words = 128 * 1024 * 1024 / sizeof(uint32_t);
+    auto scrub = mx::arange(scrub_words, mx::uint32);
+    mx::eval(scrub);
+    // Evict cache lines outside the timed interval, including at R=1 where all layer inputs can fit.
+    const auto evict_cache = [&] { mx::eval(mx::sum(scrub)); };
+    std::printf("40-layer cold-input GPU medians (ms), 13 samples per leg, 128 MiB cache sweep\n");
+    std::printf("dim topk R stock_AB fused_AB fused_BA stock_BA saved_ms gain_pct\n");
+    for (const int dim : {4608, 5120}) {
+        const int topk = dim == 4608 ? 8 : 6;
+        for (const int rows : {1, 4, 16, 32}) {
+            std::vector<MoePostInputs> inputs;
+            inputs.reserve(layers);
+            for (int layer = 0; layer < layers; ++layer) {
+                inputs.push_back(make_moe_post_inputs(rows, dim, topk, 4, 24000u + 10u * layer));
+            }
+            const auto run = [&](bool fuse) {
+                std::vector<array> outputs;
+                outputs.reserve(layers);
+                for (const auto& in : inputs) {
+                    outputs.push_back(fuse ? moe_post_fused(in).value() : moe_post_baseline(in));
+                }
+                return outputs;
+            };
+            const auto stock = [&] { return run(false); };
+            const auto fused = [&] { return run(true); };
+            const double stock_ab = bench_40l_ms(stock, 3, 13, evict_cache);
+            const double fused_ab = bench_40l_ms(fused, 3, 13, evict_cache);
+            const double fused_ba = bench_40l_ms(fused, 3, 13, evict_cache);
+            const double stock_ba = bench_40l_ms(stock, 3, 13, evict_cache);
+            if (std::min({stock_ab, fused_ab, fused_ba, stock_ba}) <= 0.0) {
+                throw std::runtime_error("40-layer MoE benchmark did not record valid GPU timings");
+            }
+            const double stock_avg = (stock_ab + stock_ba) * 0.5;
+            const double saved = stock_avg - (fused_ab + fused_ba) * 0.5;
+            std::printf("%d %d %d %.6f %.6f %.6f %.6f %+.6f %+.2f%%\n",
+                        dim, topk, rows, stock_ab, fused_ab, fused_ba, stock_ba,
+                        saved, 100.0 * saved / stock_avg);
+            std::fflush(stdout);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -571,7 +761,13 @@ int main(int argc, char** argv) {
             run_bench_ab();
             return 0;
         }
+        if (std::string_view(argv[i]) == "--bench-moe-sum-hc-post") {
+            run_bench_moe_sum_hc_post();
+            return 0;
+        }
     }
     run_parity_tests();
+    test_moe_sum_hc_post_zero_ulp();
+    test_moe_sum_hc_post_forward();
     return 0;
 }

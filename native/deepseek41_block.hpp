@@ -1446,6 +1446,70 @@ inline Array moe_sum_routed_shared(const Array& down, const Array& shared_out) {
                   std::nullopt, false, {})[0];
 }
 
+inline std::optional<Array> moe_sum_routed_shared_hc_post(
+    const Array& down, const Array& shared_out, const Array& residual, const Array& post, const Array& comb) {
+    using dsv41_prefill_seg::hc_post_streams;
+    using dsv41_prefill_seg::hc_post_vector_input;
+    if (mx::default_device() != mx::Device::gpu || down.ndim() != 3 ||
+        down.dtype() != mx::bfloat16 || shared_out.dtype() != mx::bfloat16) {
+        return std::nullopt;
+    }
+    const int n = down.shape(0);
+    const int topk = down.shape(1);
+    const int dim = down.shape(2);
+    // MLX can bind inputs smaller than eight elements in constant space.
+    if (n <= 0 || topk <= 0 || dim < 8 || dim % 4 != 0 ||
+        shared_out.shape() != mx::Shape{n, dim} ||
+        residual.shape() != mx::Shape{n, hc_post_streams, dim} ||
+        post.shape() != mx::Shape{n, hc_post_streams} ||
+        comb.shape() != mx::Shape{n, hc_post_streams, hc_post_streams} ||
+        !hc_post_vector_input(residual) ||
+        post.dtype() != mx::float32 || !post.flags().row_contiguous ||
+        comb.dtype() != mx::float32 || !comb.flags().row_contiguous) {
+        return std::nullopt;
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_sum_routed_shared_hc_post",
+        {"down", "shared_out", "residual", "post", "comb"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const size_t pos = size_t(t) * DIM4 + d;
+        // BF16 views can start at any element.
+        const auto down4 = (const device packed_bfloat4*)down;
+        const auto shared4 = (const device packed_bfloat4*)shared_out;
+        const auto r = (const device packed_bfloat4*)residual + size_t(t) * 4u * DIM4 + d;
+        auto dest = (device packed_bfloat4*)out + size_t(t) * 4u * DIM4 + d;
+        const size_t base = size_t(t) * TOPK * DIM4 + d;
+        float4 sum = 0.0f;
+        for (uint k = 0; k < uint(TOPK); ++k) {
+            sum += float4(down4[base + size_t(k) * DIM4]);
+        }
+        sum += float4(shared4[pos]);
+        // Keep the BF16 rounding of the two-dispatch path.
+        const float4 x = float4(bfloat4(sum));
+        const float4 r0 = float4(r[0]);
+        const float4 r1 = float4(r[DIM4]);
+        const float4 r2 = float4(r[2u * DIM4]);
+        const float4 r3 = float4(r[3u * DIM4]);
+        for (uint k = 0; k < 4u; ++k) {
+            const size_t c = size_t(t) * 16u + k;
+            float4 acc = 0.0f;
+            acc += comb[c] * r0;
+            acc += comb[c + 4u] * r1;
+            acc += comb[c + 8u] * r2;
+            acc += comb[c + 12u] * r3;
+            dest[k * DIM4] = packed_bfloat4(bfloat4(post[size_t(t) * 4u + k] * x + acc));
+        }
+        )metal");
+    return kernel({mx::contiguous(down), mx::contiguous(shared_out), residual, post, comb},
+                  {{n, hc_post_streams, dim}}, {mx::bfloat16},
+                  {dim / 4, n, 1}, {128, 1, 1}, {{"TOPK", topk}, {"DIM4", dim / 4}},
+                  std::nullopt, false, {})[0];
+}
+
 // Read each sorted expert row in token order without copying the down tensor.
 inline Array moe_sum_routed_shared_indexed(const Array& down, const Array& inv, const Array& shared_out) {
     if (down.dtype() == mx::bfloat16 && shared_out.dtype() == mx::bfloat16) {
@@ -1820,9 +1884,12 @@ inline Array moe_forward_routed(const Array& x,
     }
     auto shared_out = shared_linear(*sh_act, sp + ".w2");
     profile_eval(ProfilePhase::moe_shared, shared_out);
-    if (hc && down_inverse) {
-        if (auto out = dsv41_prefill_seg::indexed_sum_hc_post(
-                down, *down_inverse, shared_out, hc->residual, hc->post, hc->comb)) {
+    if (hc) {
+        auto out = down_inverse
+            ? dsv41_prefill_seg::indexed_sum_hc_post(
+                  down, *down_inverse, shared_out, hc->residual, hc->post, hc->comb)
+            : moe_sum_routed_shared_hc_post(down, shared_out, hc->residual, hc->post, hc->comb);
+        if (out) {
             return *out;
         }
     }
