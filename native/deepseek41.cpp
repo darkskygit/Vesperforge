@@ -12,10 +12,13 @@
 #include <deque>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <tuple>
 #include <unordered_set>
 
 namespace vf::dsv41 {
@@ -2049,6 +2052,227 @@ std::vector<DsparkProposal> forward_dspark_propose_batch(
     return propose_dspark_block_batch(model.weights, model.prefix, model.config, lanes,
                                       confidence_threshold, exact_lanes,
                                       causal_block_for_test, always_eval_confidence);
+}
+
+namespace {
+
+// Set VESPERFORGE_DSV41_DECODE_PREWARM=0 to disable load-time decode kernel prewarm.
+bool decode_prewarm_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_DECODE_PREWARM");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+struct RestorePrewarmCalls {
+    uint64_t saved_affine;
+    uint64_t saved_shared;
+    RestorePrewarmCalls() noexcept
+        : saved_affine(affine_gemv::calls), saved_shared(shared_ffn::calls) {}
+    ~RestorePrewarmCalls() noexcept {
+        affine_gemv::calls = saved_affine;
+        shared_ffn::calls = saved_shared;
+    }
+};
+
+}  // namespace
+
+DecodePrewarmStats prewarm_decode(const Model& model) {
+    if (!decode_prewarm_enabled() || mx::default_device() != mx::Device::gpu) {
+        return {};
+    }
+    const bool warm_affine = affine_gemv::enabled();
+    const bool warm_shared = shared_ffn::enabled();
+    if (!warm_affine && !warm_shared) {
+        return {};
+    }
+    const RestorePrewarmCalls restore;
+    std::map<std::pair<int, int>, Array> zero_inputs;
+    std::vector<Array> roots;
+    try {
+        const auto& weights = model.weights;
+        const auto& cfg = model.config;
+        const std::string embed_key = model.key("embed");
+
+        using ShapeKey = std::tuple<int, int, int, int>;
+        struct AffineTarget {
+            const Array* weight;
+            const Array* scales;
+            const Array* biases;
+            Quant params;
+            int k;
+        };
+        std::map<ShapeKey, AffineTarget> affine_shapes;
+        if (warm_affine) {
+            constexpr std::string_view suffix = ".weight";
+            for (const auto& entry : weights.tensors) {
+                const auto& name = entry.first;
+                const auto& weight = entry.second;
+                if (!name.ends_with(suffix)) {
+                    continue;
+                }
+                const std::string prefix = name.substr(0, name.size() - suffix.size());
+                if (prefix == embed_key || prefix.ends_with(".embed") ||
+                    weights.is_iq4_nl(prefix) || !weights.affine(prefix) ||
+                    !weights.has(prefix + ".scales") || !weights.has(prefix + ".biases")) {
+                    continue;
+                }
+                const auto& scales = weights.get(prefix + ".scales");
+                const auto& biases = weights.get(prefix + ".biases");
+                const auto params = weights.quant(prefix);
+                if ((params.bits != 4 && params.bits != 8) ||
+                    (params.group_size != 32 && params.group_size != 64 && params.group_size != 128)) {
+                    continue;
+                }
+                if (weight.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
+                    weight.dtype() != mx::uint32 ||
+                    scales.dtype() != mx::bfloat16 || biases.dtype() != mx::bfloat16 ||
+                    !weight.flags().row_contiguous || !scales.flags().row_contiguous ||
+                    !biases.flags().row_contiguous) {
+                    continue;
+                }
+                const int n = weight.shape(0);
+                const int k = scales.shape(1) * params.group_size;
+                const int min_k_block = (params.bits == 4) ? 256 : 128;
+                const int pack_factor = 32 / params.bits;
+                if (n <= 0 || k < 512 || (k % min_k_block) != 0 || (k % params.group_size) != 0 ||
+                    weight.shape(1) != k / pack_factor ||
+                    scales.shape(0) != n || biases.shape(0) != n ||
+                    biases.shape(1) != scales.shape(1)) {
+                    continue;
+                }
+                affine_shapes.try_emplace(
+                    ShapeKey{params.bits, params.group_size, k, n},
+                    AffineTarget{&weight, &scales, &biases, params, k});
+            }
+        }
+
+        struct SharedFfnTarget {
+            const Array* w1;
+            const Array* s1;
+            const Array* b1;
+            const Array* w3;
+            const Array* s3;
+            const Array* b3;
+            Quant params;
+            int k;
+        };
+        std::map<ShapeKey, SharedFfnTarget> shared_shapes;
+        if (warm_shared && cfg.shared_experts > 0) {
+            auto collect_shared = [&](const std::string& base) {
+                const std::string sp = base + ".ffn.shared_experts";
+                const std::string k1 = sp + ".w1";
+                const std::string k3 = sp + ".w3";
+                if (weights.is_iq4_nl(k1) || weights.is_iq4_nl(k3) ||
+                    !weights.affine(k1) || !weights.affine(k3) ||
+                    !weights.has(k1 + ".weight") || !weights.has(k1 + ".scales") || !weights.has(k1 + ".biases") ||
+                    !weights.has(k3 + ".weight") || !weights.has(k3 + ".scales") || !weights.has(k3 + ".biases")) {
+                    return;
+                }
+                const auto q1 = weights.quant(k1);
+                const auto q3 = weights.quant(k3);
+                if (q1.group_size != q3.group_size || q1.bits != q3.bits ||
+                    (q1.bits != 4 && q1.bits != 8) ||
+                    (q1.group_size != 32 && q1.group_size != 64 && q1.group_size != 128)) {
+                    return;
+                }
+                const auto& w1 = weights.get(k1 + ".weight");
+                const auto& s1 = weights.get(k1 + ".scales");
+                const auto& b1 = weights.get(k1 + ".biases");
+                const auto& w3 = weights.get(k3 + ".weight");
+                const auto& s3 = weights.get(k3 + ".scales");
+                const auto& b3 = weights.get(k3 + ".biases");
+                if (w1.ndim() != 2 || w1.dtype() != mx::uint32 || w1.shape(0) <= 0 ||
+                    w3.shape() != w1.shape() || w3.dtype() != mx::uint32 ||
+                    s1.ndim() != 2 || s1.shape(1) <= 0 ||
+                    s1.dtype() != mx::bfloat16 || b1.dtype() != mx::bfloat16 ||
+                    s3.dtype() != mx::bfloat16 || b3.dtype() != mx::bfloat16 ||
+                    !w1.flags().row_contiguous || !s1.flags().row_contiguous || !b1.flags().row_contiguous ||
+                    !w3.flags().row_contiguous || !s3.flags().row_contiguous || !b3.flags().row_contiguous) {
+                    return;
+                }
+                const int n = w1.shape(0);
+                const int k = s1.shape(1) * q1.group_size;
+                const int values_per_thread = (q1.bits == 4) ? 16 : 8;
+                const int block_size = 32 * values_per_thread;
+                const mx::Shape affine_shape{n, k / q1.group_size};
+                if (k <= 0 || (k % block_size) != 0 || (k % q1.group_size) != 0 ||
+                    (q1.group_size % values_per_thread) != 0 ||
+                    w1.shape(1) != static_cast<int64_t>(k) * q1.bits / 32 ||
+                    s1.shape() != affine_shape || b1.shape() != affine_shape ||
+                    s3.shape() != affine_shape || b3.shape() != affine_shape) {
+                    return;
+                }
+                shared_shapes.try_emplace(
+                    ShapeKey{q1.bits, q1.group_size, k, n},
+                    SharedFfnTarget{&w1, &s1, &b1, &w3, &s3, &b3, q1, k});
+            };
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                collect_shared(model.layer_key(layer));
+            }
+            if (cfg.has_dspark()) {
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    collect_shared(model.key("mtp." + std::to_string(s)));
+                }
+            }
+        }
+
+        if (affine_shapes.empty() && shared_shapes.empty()) {
+            return {};
+        }
+
+        auto zeros_for = [&](int rows, int cols) -> const Array& {
+            auto it = zero_inputs.find({rows, cols});
+            if (it == zero_inputs.end()) {
+                it = zero_inputs.emplace(std::make_pair(rows, cols),
+                                         mx::zeros({rows, cols}, mx::bfloat16)).first;
+            }
+            return it->second;
+        };
+
+        roots.reserve(affine_shapes.size() * 3 + shared_shapes.size());
+        for (const auto& entry : affine_shapes) {
+            const auto& target = entry.second;
+            for (const int rows : {2, 3, 4}) {
+                if (auto out = affine_gemv::project(
+                        zeros_for(rows, target.k),
+                        *target.weight, *target.scales, *target.biases, target.params)) {
+                    roots.push_back(std::move(*out));
+                }
+            }
+        }
+        for (const auto& entry : shared_shapes) {
+            const auto& target = entry.second;
+            if (auto out = shared_ffn::project_w13_swiglu(
+                    zeros_for(4, target.k),
+                    *target.w1, *target.s1, *target.b1,
+                    *target.w3, *target.s3, *target.b3,
+                    target.params.group_size, target.params.bits, cfg.swiglu_limit)) {
+                roots.push_back(std::move(*out));
+            }
+        }
+        const DecodePrewarmStats stats{
+            affine_shapes.size(),
+            shared_shapes.size(),
+            roots.size(),
+        };
+        if (!roots.empty()) {
+            mx::eval(roots);
+            roots.clear();
+            zero_inputs.clear();
+            mx::synchronize();
+            mx::clear_cache();
+        }
+        return stats;
+    } catch (const std::exception& error) {
+        roots.clear();
+        zero_inputs.clear();
+        try {
+            mx::synchronize();
+            mx::clear_cache();
+        } catch (...) {
+        }
+        std::fprintf(stderr, "vesperforge: DeepSeek decode prewarm failed: %s\n", error.what());
+        return {};
+    }
 }
 
 }  // namespace vf::dsv41

@@ -7311,6 +7311,197 @@ void test_sparse_split_nax_decode() {
     std::printf("[NAX Sparse Split Decode] PASS\n");
 }
 
+void test_decode_kernel_prewarm() {
+    struct DeviceGuard {
+        mx::Device saved;
+        explicit DeviceGuard(mx::Device next) : saved(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~DeviceGuard() { mx::set_default_device(saved); }
+    };
+    struct EnvGuard {
+        std::string name;
+        std::optional<std::string> saved;
+        EnvGuard(const char* key, const char* value) : name(key) {
+            if (const char* prev = std::getenv(key)) {
+                saved = prev;
+            }
+            setenv(key, value, 1);
+        }
+        ~EnvGuard() {
+            if (saved) {
+                setenv(name.c_str(), saved->c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    auto make_quant = [](int n, int k, int bits, int gs, uint32_t seed) {
+        auto raw = synth_array({n, k}, mx::bfloat16, seed, 0.25f);
+        auto q = mx::quantize(raw, gs, bits, "affine");
+        mx::eval(q);
+        return q;
+    };
+
+    // Construct a 40-layer plus 2-stage MTP Model with deduplicated and negative shapes.
+    auto cfg = Config::checkpoint(40);
+    cfg.shared_experts = 1;
+    cfg.dspark_num_stages = 2;
+    cfg.dspark_target_layer_ids = {0, 1};
+
+    Weights weights;
+    weights.defaults = Quant{64, 4};
+    auto add_affine = [&](const std::string& prefix, const std::vector<Array>& q, Quant params) {
+        weights.tensors.insert_or_assign(prefix + ".weight", q[0]);
+        weights.tensors.insert_or_assign(prefix + ".scales", q[1]);
+        weights.tensors.insert_or_assign(prefix + ".biases", q[2]);
+        weights.overrides.insert_or_assign(prefix, params);
+    };
+
+    const auto q4_a = make_quant(512, 1024, 4, 64, 9101u);
+    const auto q4_b = make_quant(1024, 512, 4, 64, 9102u);
+    const auto q4_sh1 = make_quant(1024, 1024, 4, 64, 9103u);
+    const auto q4_sh3 = make_quant(1024, 1024, 4, 64, 9104u);
+    const auto q8_kv = make_quant(512, 1024, 8, 64, 9105u);
+    const auto q8_head = make_quant(1536, 1024, 8, 128, 9106u);
+    const auto q8_mtp_only = make_quant(512, 1536, 8, 64, 9107u);
+    const auto q4_embed_only = make_quant(768, 1024, 4, 64, 9108u);
+    const auto q4_small_k = make_quant(512, 256, 4, 64, 9109u);
+    const auto q8_mtp_sh1 = make_quant(768, 1024, 8, 64, 9110u);
+    const auto q8_mtp_sh3 = make_quant(768, 1024, 8, 64, 9111u);
+
+    for (int layer = 0; layer < 40; ++layer) {
+        const std::string base = "language_model.layers." + std::to_string(layer);
+        add_affine(base + ".attn.wq_a", q4_a, Quant{64, 4});
+        add_affine(base + ".attn.wq_b", q4_b, Quant{64, 4});
+        add_affine(base + ".attn.wkv", q8_kv, Quant{64, 8});
+        add_affine(base + ".attn.wo_b", q4_a, Quant{64, 4});
+        add_affine(base + ".ffn.shared_experts.w1", q4_sh1, Quant{64, 4});
+        // Layer 0 uses a mismatched w3 shape so collect_shared must skip it without shadowing layer 1.
+        add_affine(base + ".ffn.shared_experts.w3", layer == 0 ? q4_a : q4_sh3, Quant{64, 4});
+        add_affine(base + ".ffn.shared_experts.w2", q4_sh1, Quant{64, 4});
+    }
+    for (int stage = 0; stage < 2; ++stage) {
+        const std::string base = "language_model.mtp." + std::to_string(stage);
+        add_affine(base + ".attn.wq_a", q4_a, Quant{64, 4});
+        add_affine(base + ".attn.wkv", q8_kv, Quant{64, 8});
+        add_affine(base + ".ffn.shared_experts.w1", q8_mtp_sh1, Quant{64, 8});
+        add_affine(base + ".ffn.shared_experts.w3", q8_mtp_sh3, Quant{64, 8});
+    }
+    // MTP-only affine shape must be included.
+    add_affine("language_model.mtp.0.main_proj", q8_mtp_only, Quant{64, 8});
+    add_affine("language_model.head", q8_head, Quant{128, 8});
+
+    // Negative cases: embeddings, 3D routed expert bank, and k < 512 must be skipped.
+    add_affine("language_model.embed", q4_embed_only, Quant{64, 4});
+    add_affine("language_model.mtp.1.markov_head.embed", q4_embed_only, Quant{64, 4});
+    add_affine("language_model.layers.0.attn.small_proj", q4_small_k, Quant{64, 4});
+    {
+        auto exp_raw = synth_array({2, 512, 1024}, mx::bfloat16, 9112u, 0.25f);
+        auto exp_q = mx::quantize(exp_raw, 64, 4, "affine");
+        mx::eval(exp_q);
+        add_affine("language_model.layers.0.ffn.experts.w1", exp_q, Quant{64, 4});
+    }
+
+    const Model model(std::move(cfg), std::move(weights), "language_model");
+
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t active_before = mx::get_active_memory();
+
+    const uint64_t saved_affine_calls = affine_gemv::calls;
+    const uint64_t saved_shared_calls = shared_ffn::calls;
+    affine_gemv::calls = 17u;
+    shared_ffn::calls = 23u;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto stats = prewarm_decode(model);
+    const double prewarm_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const size_t active_after = mx::get_active_memory();
+
+    // Expect 7 affine shapes: q4_a(512,1024), q4_b(1024,512), q4_sh(1024,1024),
+    // q8_kv(512,1024), q8_head(1536,1024), q8_mtp_only(512,1536), q8_mtp_sh(768,1024).
+    // Expect 2 shared_ffn shapes: trunk q4(1024,1024) + MTP q8(768,1024).
+    require_true(stats.affine_shapes == 7u, "expected 7 deduplicated affine shapes");
+    require_true(stats.shared_shapes == 2u, "expected 2 deduplicated shared_ffn shapes");
+    require_true(stats.dispatches == stats.affine_shapes * 3u + stats.shared_shapes,
+                 "expected R={2,3,4} affine dispatches plus R=4 shared_ffn dispatches");
+    require_true(affine_gemv::calls == 17u, "prewarm_decode must restore affine_gemv::calls");
+    require_true(shared_ffn::calls == 23u, "prewarm_decode must restore shared_ffn::calls");
+    require_true(active_after <= active_before,
+                 "prewarm_decode must not leave residual temporary GPU memory");
+
+    // Verify 0-ULP numerical parity after prewarm for affine_gemv (R=2,3,4) and shared_ffn (R=4).
+    for (const int rows : {2, 3, 4}) {
+        auto x = synth_array({rows, 1024}, mx::bfloat16, 9200u + static_cast<uint32_t>(rows), 0.5f);
+        mx::eval(x);
+        auto got4 = affine_gemv::project(x, q4_a[0], q4_a[1], q4_a[2], Quant{64, 4});
+        require_true(got4.has_value(), "post-prewarm q4 affine_gemv hit");
+        std::vector<Array> ref4_rows;
+        for (int r = 0; r < rows; ++r) {
+            auto xr = mx::slice(x, {r, 0}, {r + 1, 1024});
+            ref4_rows.push_back(mx::quantized_matmul(xr, q4_a[0], q4_a[1], q4_a[2], true, 64, 4, "affine"));
+        }
+        auto ref4 = mx::concatenate(ref4_rows, 0);
+        require_true(compare_exact_bf16(*got4, ref4, "prewarm affine q4 R=" + std::to_string(rows)).equal,
+                     "post-prewarm q4 affine_gemv 0 ULP");
+
+        auto got8 = affine_gemv::project(x, q8_head[0], q8_head[1], q8_head[2], Quant{128, 8});
+        require_true(got8.has_value(), "post-prewarm q8 affine_gemv hit");
+        std::vector<Array> ref8_rows;
+        for (int r = 0; r < rows; ++r) {
+            auto xr = mx::slice(x, {r, 0}, {r + 1, 1024});
+            ref8_rows.push_back(mx::quantized_matmul(xr, q8_head[0], q8_head[1], q8_head[2], true, 128, 8, "affine"));
+        }
+        auto ref8 = mx::concatenate(ref8_rows, 0);
+        require_true(compare_exact_bf16(*got8, ref8, "prewarm affine q8 R=" + std::to_string(rows)).equal,
+                     "post-prewarm q8 affine_gemv 0 ULP");
+    }
+    {
+        auto x4 = synth_array({4, 1024}, mx::bfloat16, 9304u, 0.5f);
+        mx::eval(x4);
+        auto got_sh = shared_ffn::project_w13_swiglu(
+            x4, q4_sh1[0], q4_sh1[1], q4_sh1[2], q4_sh3[0], q4_sh3[1], q4_sh3[2], 64, 4, 7.0f);
+        require_true(got_sh.has_value(), "post-prewarm shared_ffn hit");
+        std::vector<Array> ref_sh_rows;
+        for (int r = 0; r < 4; ++r) {
+            auto xr = mx::slice(x4, {r, 0}, {r + 1, 1024});
+            auto g = mx::quantized_matmul(xr, q4_sh1[0], q4_sh1[1], q4_sh1[2], true, 64, 4, "affine");
+            auto u = mx::quantized_matmul(xr, q4_sh3[0], q4_sh3[1], q4_sh3[2], true, 64, 4, "affine");
+            ref_sh_rows.push_back(swiglu_clamped_bf16(g, u, 7.0f, mx::bfloat16));
+        }
+        auto ref_sh = mx::concatenate(ref_sh_rows, 0);
+        require_true(compare_exact_bf16(*got_sh, ref_sh, "prewarm shared_ffn R=4").equal,
+                     "post-prewarm shared_ffn 0 ULP");
+    }
+
+    // Non-GPU device must bypass prewarm_decode with zero work.
+    {
+        const DeviceGuard cpu_guard(mx::Device::cpu);
+        const auto cpu_stats = prewarm_decode(model);
+        require_true(cpu_stats.affine_shapes == 0u && cpu_stats.shared_shapes == 0u &&
+                     cpu_stats.dispatches == 0u,
+                     "CPU device must bypass prewarm_decode");
+    }
+
+    // VESPERFORGE_DSV41_DECODE_PREWARM=0 must bypass prewarm_decode with zero work.
+    {
+        const EnvGuard env_guard("VESPERFORGE_DSV41_DECODE_PREWARM", "0");
+        const auto env_stats = prewarm_decode(model);
+        require_true(env_stats.affine_shapes == 0u && env_stats.shared_shapes == 0u &&
+                     env_stats.dispatches == 0u,
+                     "VESPERFORGE_DSV41_DECODE_PREWARM=0 must bypass prewarm_decode");
+    }
+
+    affine_gemv::calls = saved_affine_calls;
+    shared_ffn::calls = saved_shared_calls;
+
+    std::printf("[Decode Kernel Prewarm] PASS (affine_shapes=%zu shared_shapes=%zu dispatches=%zu prewarm=%.2fms)\n",
+                stats.affine_shapes, stats.shared_shapes, stats.dispatches, prewarm_ms);
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -7362,6 +7553,10 @@ int main(int argc, char** argv) {
             test_verify_nax_readout_engram_indexer();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--decode-prewarm") {
+            test_decode_kernel_prewarm();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
@@ -7403,6 +7598,7 @@ int main(int argc, char** argv) {
         test_verify_nax_readout_engram_indexer();
         test_verify_nax_wide_decode_and_rollback();
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
+        test_decode_kernel_prewarm();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

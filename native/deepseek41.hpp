@@ -255,4 +255,13 @@ void flush_cone_tail(const Model& model,
 uint64_t cone_cohort_id(const Session& session);
 bool cone_midpoint_resident(const Session& session);
 
+struct DecodePrewarmStats {
+    size_t affine_shapes = 0;
+    size_t shared_shapes = 0;
+    size_t dispatches = 0;
+};
+
+// Compile deduplicated multi-row affine decode and shared FFN kernels at load time.
+DecodePrewarmStats prewarm_decode(const Model& model);
+
 }  // namespace vf::dsv41

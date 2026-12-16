@@ -7142,6 +7142,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                     vf::dsv41_prefill_seg::prewarm(weights, experts, cfg.hidden_size, cfg.swiglu_limit);
                 }
             }
+            (void)vf::dsv41::prewarm_decode(deepseek);
             return;
         }
         if (model.weights.oqh && model.dense_27b) {
