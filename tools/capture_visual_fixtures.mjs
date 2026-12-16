@@ -29,6 +29,21 @@ const usage = "Usage: node tools/capture_visual_fixtures.mjs (--scenes a,b | --a
   "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--concurrency 4]\n" +
   "  [--input desktop|touch|auto] [--tar FILE.tar.gz] [--web-dir web] [--elevation] [--list]";
 
+function installCaptureStyles() {
+  const inject = () => {
+    if (document.getElementById("vf-capture-deterministic")) return;
+    const style = document.createElement("style");
+    style.id = "vf-capture-deterministic";
+    style.textContent = "input, textarea { caret-color: transparent !important; }";
+    (document.head || document.documentElement).append(style);
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", inject, { once: true });
+  } else {
+    inject();
+  }
+}
+
 function installInputMode(mode) {
   window.__vfInputMode = mode;
   const matchMedia = window.matchMedia.bind(window);
@@ -151,11 +166,8 @@ async function renderSceneInTab(scene, dark, width, height, images) {
   }
   await document.fonts.ready;
   window.__vfRenderNow();
-  await new Promise(r => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => r();
-    channel.port2.postMessage(null);
-  });
+  // Wait two animation frames so Blink commits the painted canvas and DOM plates before capture.
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   return true;
 }
 
@@ -276,11 +288,17 @@ async function main() {
 
     const runWorker = async (workerTasks) => {
       if (workerTasks.length === 0) return;
+      let browserContextId = null;
       let targetId = null;
       let sessionId = null;
       let activeErrors = { console: [], page: [] };
       try {
-        ({ targetId } = await cdp.send("Target.createTarget", { url: "about:blank" }));
+        // Isolate each worker in its own browser context and foreground window so concurrent tabs
+        // never share a renderer font-metrics state, hide each other, or stall requestAnimationFrame.
+        ({ browserContextId } = await cdp.send("Target.createBrowserContext"));
+        ({ targetId } = await cdp.send("Target.createTarget", {
+          url: "about:blank", browserContextId, newWindow: true,
+        }));
         ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true }));
         sessionHandlers.set(sessionId, (method, params) => {
           if (method === "Runtime.consoleAPICalled" && params.type === "error") {
@@ -312,7 +330,8 @@ async function main() {
           width: curWidth, height: curHeight, dpr, theme: curTheme, clockMs: 1000, spinnerPhase: 90,
         });
         await send("Page.addScriptToEvaluateOnNewDocument", {
-          source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(curWidth))});`,
+          source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(curWidth))});` +
+            `(${installCaptureStyles.toString()})();`,
         });
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
@@ -321,6 +340,11 @@ async function main() {
           `${first.scene}: fixture did not boot. Build the Web package with --features visual-fixture`,
           () => evaluate("typeof window.__vfRenderFixture === 'function'").catch(() => false),
           15_000,
+        );
+        assert.equal(
+          await evaluate("document.visibilityState"),
+          "visible",
+          "capture tab must be visible so requestAnimationFrame fires",
         );
         assert.deepEqual(await evaluate(`[document.documentElement.lang,
           document.querySelector("body > canvas#vf-measure").lang,
@@ -389,6 +413,7 @@ async function main() {
             await evaluate("Boolean(window.__vfRenderNow())");
           };
           const captureState = async suffix => {
+            await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
             const shot = await send("Page.captureScreenshot", { format: "png" });
             const bytes = Buffer.from(shot.data, "base64");
             assert.equal(bytes.readUInt32BE(16), Math.round(width * dpr));
@@ -439,6 +464,7 @@ async function main() {
                 return display;
               })`);
             try {
+              await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
               const underlay = await send("Page.captureScreenshot", { format: "png" });
               const target = `elevation/${scene}.underlay.png`;
               await writeFile(join(out, target), Buffer.from(underlay.data, "base64"));
@@ -457,6 +483,7 @@ async function main() {
       } finally {
         if (sessionId) sessionHandlers.delete(sessionId);
         if (targetId) await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        if (browserContextId) await cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
       }
     };
 
