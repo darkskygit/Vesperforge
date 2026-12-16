@@ -292,7 +292,7 @@ void test_hc_pre_norm_zero_ulp() {
         check_bits(fused, rms_norm_stock(hc_pre_stock(h, pre), weight, eps), label + " stock");
     };
     const auto gpu = mx::default_device();
-    for (const int rows : {1, 2, 4, 15, 16, 31, 32, 64}) {
+    for (const int rows : {1, 2, 4, 7, 15, 16, 31, 32, 64}) {
         auto random_h = synth_array({rows, 4, dim}, mx::bfloat16, 715u, 2.0f);
         auto random_pre = synth_array({rows, 4}, mx::float32, 716u, 1.0f);
         auto random_weight = synth_array({dim}, mx::float32, 717u, 2.0f);
@@ -354,6 +354,27 @@ void test_hc_pre_norm_zero_ulp() {
     check(mx::transpose(synth_array({4, dim, 4}, mx::bfloat16, 731u, 1.0f), {0, 2, 1}),
           mx::transpose(synth_array({4, 4}, mx::bfloat16, 732u, 1.0f), {1, 0}),
           weight, production_eps, "transposed views");
+
+    const auto offset_bf = [](const mx::Shape& shape, int size, int offset, uint32_t seed) {
+        auto buffer = synth_array({size + 3}, mx::bfloat16, seed, 1.0f);
+        mx::eval(buffer);
+        return mx::reshape(mx::slice(buffer, {offset}, {offset + size}), shape);
+    };
+    const auto pre_off = synth_array({3, 4}, mx::float32, 733u, 0.75f);
+    for (int offset : {1, 2, 3}) {
+        for (bool eager : {false, true}) {
+            auto h_off = offset_bf({3, 4, dim}, 3 * 4 * dim, offset, 734u + offset);
+            auto w_off = offset_bf({dim}, dim, offset, 740u + offset);
+            const std::string label = "hc_pre_norm " + std::to_string(2 * offset) +
+                                      "B slice " + (eager ? "eager" : "lazy");
+            if (eager) {
+                mx::eval({h_off, w_off});
+                require_true(h_off.offset() == 2 * offset && w_off.offset() == 2 * offset,
+                             label + " fixture lost byte offset");
+            }
+            check(h_off, pre_off, w_off, production_eps, label);
+        }
+    }
 
     mx::set_default_device(mx::Device::cpu);
     const auto cpu_h = synth_array({2, 4, dim}, mx::bfloat16, 722u, 1.0f);
@@ -425,14 +446,124 @@ void test_hc_mixes_zero_ulp() {
                    mx::slice(inv_norms, {0}, {4}), sc, mx::slice(bs, {0}, {three_mixes}),
                    three_streams, "three-stream Sinkhorn fallback");
 
+    // Combined hc_mixes_and_pre_norm parity across widths, dtypes, and byte-offset slices.
+    const auto pre_in_all = synth_array({64, hc}, mx::float32, 1120u, 0.5f);
+    const auto nw_bf16 = synth_array({dim}, mx::bfloat16, 1121u, 1.0f);
+    const auto nw_f32 = synth_array({dim}, mx::float32, 1122u, 1.0f);
+    for (int rows : {0, 1, 2, 4, 7, 16, 32, 64}) {
+        const auto x = mx::slice(h, {0, 0, 0}, {rows, hc, dim});
+        const auto pre_r = mx::slice(pre_in_all, {0, 0}, {rows, hc});
+        const auto exp_mix = hc_mixes_stock(x, fn, sc, bs, cfg);
+        for (const bool use_bf16_w : {true, false}) {
+            const auto& nw = use_bf16_w ? nw_bf16 : nw_f32;
+            const auto pre_in = use_bf16_w ? pre_r : mx::astype(pre_r, mx::bfloat16);
+            const auto label = "hc_mixes_and_pre_norm R=" + std::to_string(rows) +
+                               (use_bf16_w ? " BF16w" : " FP32w");
+            const auto combined = hc_mixes_and_pre_norm(x, fn, sc, bs, pre_in, nw, cfg, true);
+            if (rows >= 1 && rows <= 4) {
+                require_true(combined.x_norm.has_primitive() &&
+                                 std::string_view(combined.x_norm.primitive().name()) == "CustomKernel" &&
+                                 combined.x_norm.siblings().size() == 3,
+                             label + " must dispatch fused 4-output CustomKernel");
+            }
+            check(combined.mix, exp_mix, label);
+            if (rows == 0) {
+                require_true(combined.x_norm.shape() == mx::Shape{0, dim}, label + " empty shape");
+                mx::eval(combined.x_norm);
+            } else {
+                const auto exp_pn = rms_norm_stock(hc_pre_stock(x, pre_in), nw, cfg.norm_eps);
+                require_true(compare_exact_bf16(combined.x_norm, exp_pn, label + " x_norm").equal,
+                             label + " x_norm mismatch");
+            }
+        }
+    }
+
+    // packed_bfloat4 / packed_float4 alignment safety on 2B/4B/6B offset slices.
+    const auto offset_slice = [](const mx::Shape& shape, mx::Dtype dtype, int size, int offset, uint32_t seed) {
+        auto buffer = synth_array({size + 3}, dtype, seed, 0.5f);
+        mx::eval(buffer);
+        return mx::reshape(mx::slice(buffer, {offset}, {offset + size}), shape);
+    };
+    for (int rows : {1, 3, 7}) {
+        const auto pre_r = synth_array({rows, hc}, mx::float32, 1130u + rows, 0.5f);
+        for (int offset : {1, 2, 3}) {
+            for (bool eager : {false, true}) {
+                auto x_off = offset_slice({rows, hc, dim}, mx::bfloat16, rows * hc * dim, offset, 1140u + offset);
+                auto fn_off = offset_slice({mixes, hc * dim}, mx::float32, mixes * hc * dim, offset, 1150u + offset);
+                auto nw_off = offset_slice({dim}, mx::bfloat16, dim, offset, 1160u + offset);
+                const std::string label = "hc_mixes R=" + std::to_string(rows) + " off=" +
+                                          std::to_string(offset) + (eager ? " eager" : " lazy");
+                if (eager) {
+                    mx::eval({x_off, fn_off, nw_off});
+                    require_true(x_off.offset() == 2 * offset && fn_off.offset() == 4 * offset &&
+                                 nw_off.offset() == 2 * offset, label + " fixture lost byte offset");
+                }
+                const auto mix_res = hc_mixes(x_off, fn_off, sc, bs, cfg, true);
+                const auto combined = hc_mixes_and_pre_norm(x_off, fn_off, sc, bs, pre_r, nw_off, cfg, true);
+                const auto exp_mix = hc_mixes_stock(x_off, fn_off, sc, bs, cfg);
+                const auto exp_pn = rms_norm_stock(hc_pre_stock(x_off, pre_r), nw_off, cfg.norm_eps);
+                check(mix_res, exp_mix, label);
+                check(combined.mix, exp_mix, label + " combined");
+                require_true(compare_exact_bf16(combined.x_norm, exp_pn, label + " combined x_norm").equal,
+                             label + " combined x_norm mismatch");
+            }
+        }
+    }
+
+    // Invalid input shapes must throw std::invalid_argument, and FP32 x must fall back to stock at 0 ULP.
+    const auto expect_invalid = [](auto&& fn_call, const std::string& label) {
+        bool threw = false;
+        try {
+            (void)fn_call();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, label + " must throw std::invalid_argument");
+    };
+    const auto x2 = mx::slice(h, {0, 0, 0}, {2, hc, dim});
+    const auto pre2 = mx::slice(pre_in_all, {0, 0}, {2, hc});
+    const auto fn_short = mx::slice(fn, {0, 0}, {mixes - 1, hc * dim});
+    const auto fn_transposed = mx::transpose(fn);
+    const auto sc_short = mx::slice(sc, {0}, {2});
+    const auto bs_short = mx::slice(bs, {0}, {mixes - 1});
+    const auto x_rank2 = mx::reshape(x2, {2, hc * dim});
+    expect_invalid([&]() { return hc_mixes(x2, fn_short, sc, bs, cfg, true); }, "hc_mixes short hc_fn");
+    expect_invalid([&]() { return hc_mixes(x2, fn_transposed, sc, bs, cfg, true); }, "hc_mixes transposed hc_fn");
+    expect_invalid([&]() { return hc_mixes(x2, fn, sc_short, bs, cfg, true); }, "hc_mixes short hc_scale");
+    expect_invalid([&]() { return hc_mixes(x2, fn, sc, bs_short, cfg, true); }, "hc_mixes short hc_base");
+    expect_invalid([&]() { return hc_mixes(x_rank2, fn, sc, bs, cfg, true); }, "hc_mixes rank-2 x");
+    expect_invalid([&]() { return hc_mixes_and_pre_norm(x2, fn_short, sc, bs, pre2, nw_bf16, cfg, true); },
+                   "hc_mixes_and_pre_norm short hc_fn");
+    expect_invalid([&]() { return hc_mixes_and_pre_norm(x2, fn_transposed, sc, bs, pre2, nw_bf16, cfg, true); },
+                   "hc_mixes_and_pre_norm transposed hc_fn");
+    expect_invalid([&]() { return hc_mixes_and_pre_norm(x2, fn, sc_short, bs, pre2, nw_bf16, cfg, true); },
+                   "hc_mixes_and_pre_norm short hc_scale");
+    expect_invalid([&]() { return hc_mixes_and_pre_norm(x2, fn, sc, bs_short, pre2, nw_bf16, cfg, true); },
+                   "hc_mixes_and_pre_norm short hc_base");
+    expect_invalid([&]() { return hc_mixes_and_pre_norm(x_rank2, fn, sc, bs, pre2, nw_bf16, cfg, true); },
+                   "hc_mixes_and_pre_norm rank-2 x");
+
+    const auto x_f32 = synth_array({2, hc, dim}, mx::float32, 1170u, 0.5f);
+    const auto exp_f32_mix = hc_mixes_stock(x_f32, fn, sc, bs, cfg);
+    check(hc_mixes(x_f32, fn, sc, bs, cfg, true), exp_f32_mix, "hc_mixes FP32 x fallback");
+    const auto comb_f32 = hc_mixes_and_pre_norm(x_f32, fn, sc, bs, pre2, nw_bf16, cfg, true);
+    check(comb_f32.mix, exp_f32_mix, "hc_mixes_and_pre_norm FP32 x fallback");
+
     const auto gpu = mx::default_device();
     mx::set_default_device(mx::Device::cpu);
     try {
         const auto cpu_h = synth_array({4, hc, dim}, mx::bfloat16, 1105u, 0.5f);
         const auto cpu_x = mx::slice(cpu_h, {0, 0, 0}, {4, hc, dim}, {2, 1, 1});
+        const auto cpu_pre = synth_array({2, hc}, mx::float32, 1125u, 0.5f);
         auto cpu = hc_mixes(cpu_x, fn, sc, bs, cfg, true);
         check(cpu, hc_mixes_stock(mx::contiguous(cpu_x), fn, sc, bs, cfg), "production CPU and strided");
-        mx::eval({cpu.pre, cpu.post, cpu.comb});
+        auto cpu_comb = hc_mixes_and_pre_norm(cpu_x, fn, sc, bs, cpu_pre, nw_bf16, cfg, true);
+        check(cpu_comb.mix, cpu, "production CPU combined mix");
+        require_true(compare_exact_bf16(cpu_comb.x_norm,
+                                        rms_norm_stock(hc_pre_stock(cpu_x, cpu_pre), nw_bf16, cfg.norm_eps),
+                                        "production CPU combined x_norm").equal,
+                     "production CPU combined x_norm mismatch");
+        mx::eval({cpu.pre, cpu.post, cpu.comb, cpu_comb.x_norm});
 
         mx::set_default_device(gpu);
         const auto metal = hc_mixes(cpu_x, fn, sc, bs, cfg, true);
