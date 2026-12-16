@@ -46,7 +46,7 @@ function viewportBrowser({ innerHeight = 844, height = innerHeight, onScheduleRe
     coarseQuery: target(), hoverQuery: target(), darkQuery: target(), reducedMotionQuery: target(),
     reducedTransparencyQuery: target(), textarea: target(), ephemeralInput: target(), ephemeralTextarea: target(),
     updateInputModality() {}, leavePage() {}, flushDrafts() {},
-    performance: { now: () => 0 }, localClock: () => ({ localMs: 0, offsetMs: 0 }),
+    performance: { now: () => 0 }, syncLocalClock() {},
     syncAwayIcon() {}, syncDomAnchors() {}, syncPlates() {},
     paintLayer() { paintCount += 1; },
     scheduleRender() {
@@ -66,7 +66,7 @@ function viewportBrowser({ innerHeight = 844, height = innerHeight, onScheduleRe
     source("let stageViewport", "let lastDpr"),
     source("function syncViewport(", "// Icon outlines"),
     source("function renderFrame(", "function paintLayer("),
-    source("const CLICK_SLOP_PX", "function isCopyChord("),
+    source("const CLICK_SLOP_PX", "function isPrimaryChord("),
     source("function wireDomListeners(", "let attachmentInput"),
     "wireDomListeners();",
   ].join("\n"), context);
@@ -303,7 +303,7 @@ function browser(fetchResponse, onUiEvent = () => []) {
     },
   });
   vm.runInContext([
-    source("function jsonBody(", "console.assert(jsonBody("),
+    source("function jsonBody(", "function syncLocalClock("),
     source("async function dispatchAndExecute(", "async function fetchTurnDetail("),
     source("async function getText(", "function abortAddressLoad("),
     source("function abortAddressLoad(", "// Open `/btw` streams"),

@@ -77,6 +77,13 @@ function effectiveDark() {
   if (themePreference === "light") return false;
   return darkQuery.matches;
 }
+
+function applyTheme(preference) {
+  themePreference = preference;
+  document.documentElement.style.colorScheme = preference === "system" ? "" : preference;
+  refreshImageColors();
+  client?.set_dark_mode(effectiveDark());
+}
 const SANS_FONT = 'system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif';
 const MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 const fontMetricsCache = new Map();
@@ -99,6 +106,9 @@ function canvasFont(size, mono, weight, italic) {
   return `${italic ? "italic " : ""}${weight} ${size}px ${mono ? MONO_FONT : SANS_FONT}`;
 }
 
+// Large bold sans text is set slightly tighter. Measurement and drawing must agree.
+const textSpacing = (size, mono, weight) => (!mono && size >= 19.5 && weight >= 600 ? "-0.01em" : "0px");
+
 document.documentElement.lang = navigator.language || "en";
 const measureCanvas = document.createElement("canvas");
 measureCanvas.id = "vf-measure";
@@ -113,7 +123,7 @@ let lastMeasureSpacing = "0px";
 globalThis.__vfMeasureText = function vfMeasureText(text, sizePx, mono, weight) {
   if (!measureCtx || !text) return 0;
   const font = canvasFont(sizePx, mono, weight, false);
-  const spacing = (!mono && sizePx >= 19.5 && weight >= 600) ? "-0.01em" : "0px";
+  const spacing = textSpacing(sizePx, mono, weight);
   if (font !== lastMeasureFont) {
     measureCtx.font = font;
     lastMeasureFont = font;
@@ -263,19 +273,8 @@ function iconPaths(id, scale) {
   return paths;
 }
 
-function createInstanceOpPrefix() {
-  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
-    const bytes = new Uint8Array(16);
-    globalThis.crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-}
-
-const instanceOpPrefix = createInstanceOpPrefix();
+// `randomUUID` needs a secure context. A plain HTTP page uses 128 random bits as hex.
+const instanceOpPrefix = crypto.randomUUID?.() ?? randomHandle().slice(0, 32);
 
 // Wasm exports a `u64` as a `BigInt`, which `JSON.stringify` refuses. Every request body goes
 // through this so a revision or a cursor is always written as a JSON integer.
@@ -283,11 +282,9 @@ function jsonBody(value) {
   return JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? Number(v) : v));
 }
 
-console.assert(jsonBody({ rev: 7n, nested: [1n] }) === '{"rev":7,"nested":[1]}', "jsonBody must write BigInt as a number");
-
-function localClock() {
+function syncLocalClock() {
   const offsetMs = -new Date().getTimezoneOffset() * 60000;
-  return { localMs: Date.now() + offsetMs, offsetMs };
+  client.set_local_clock_ms(Date.now() + offsetMs, offsetMs);
 }
 
 function recoveryUrl(session, branch) {
@@ -399,9 +396,11 @@ async function writeGlobalPlugin(intent, generation) {
   }
 }
 
-function isSafeSurfaceEntrypoint(ep) {
-  if (typeof ep !== "string" || ep.length === 0 || ep.length > 512) return false;
-  if (/[\x00-\x1f\x7f]/.test(ep)) return false;
+// The plugin id of a surface entrypoint `/plugins/<id>/surfaces/<path>`, or null when the
+// entrypoint could leave that tree.
+function surfacePluginId(ep) {
+  if (typeof ep !== "string" || ep.length === 0 || ep.length > 512) return null;
+  if (/[\x00-\x1f\x7f]/.test(ep)) return null;
   if (
     ep.startsWith("/v1/") ||
     ep.startsWith("/blob") ||
@@ -413,12 +412,13 @@ function isSafeSurfaceEntrypoint(ep) {
     ep.includes("#") ||
     ep.includes("\\")
   ) {
-    return false;
+    return null;
   }
-  if (!ep.startsWith("/plugins/")) return false;
+  if (!ep.startsWith("/plugins/")) return null;
   const rest = ep.slice("/plugins/".length);
   const idx = rest.indexOf("/surfaces/");
-  return idx > 0 && !rest.slice(0, idx).includes("/") && rest.slice(idx + "/surfaces/".length).length > 0;
+  const plugin = rest.slice(0, idx);
+  return idx > 0 && !plugin.includes("/") && rest.length > idx + "/surfaces/".length ? plugin : null;
 }
 
 function scheduleRender() {
@@ -488,27 +488,22 @@ function syncAwayIcon(mark) {
   }
 }
 
-const NOTIFY_AWAY_KEY = "vf.notifyWhenAway";
-function readNotifyAway() {
-  try {
-    return window.localStorage.getItem(NOTIFY_AWAY_KEY) === "1";
-  } catch {
-    return false;
-  }
+// A page without storage, or with a full one, keeps each choice until it reloads.
+function readStored(key) {
+  try { return window.localStorage.getItem(key); } catch { return null; }
 }
-function writeNotifyAway(enabled) {
-  try {
-    window.localStorage.setItem(NOTIFY_AWAY_KEY, enabled ? "1" : "0");
-  } catch {
-    // A page without storage keeps the choice until it reloads.
-  }
+function writeStored(key, value) {
+  try { window.localStorage.setItem(key, value); } catch {}
 }
 
+const NOTIFY_AWAY_KEY = "vf.notifyWhenAway";
 const COLLAPSED_GROUPS_KEY = "vf.collapsedSessionGroups";
+const TREE_SUMMARY_KEY = "vf.treeSummary";
+const teamActivityKey = (team) => `vf-team-activity:${team}`;
 
 function readCollapsedGroups() {
   try {
-    const groups = JSON.parse(window.localStorage.getItem(COLLAPSED_GROUPS_KEY));
+    const groups = JSON.parse(readStored(COLLAPSED_GROUPS_KEY));
     return Array.isArray(groups) ? groups.filter((key) => typeof key === "string") : [];
   } catch {
     return [];
@@ -539,8 +534,7 @@ function renderFrame() {
   let frame;
   try {
     client.set_now_ms(Math.floor(performance.now()));
-    const clock = localClock();
-    client.set_local_clock_ms(clock.localMs, clock.offsetMs);
+    syncLocalClock();
     frame = JSON.parse(client.render_frame_json(w, h, dpr));
   } catch (err) {
     console.error("render_frame failed", err);
@@ -961,17 +955,22 @@ function drawGradientStroke(c, { rect, radius, top, bottom }) {
   c.fill("evenodd");
 }
 
+// Icons, paths, arcs, polylines and the spinner all stroke with round caps and joins.
+function setRoundStroke(c, color, width) {
+  c.strokeStyle = color;
+  c.lineWidth = width;
+  c.lineCap = "round";
+  c.lineJoin = "round";
+}
+
 function drawIcon(c, { id, rect, color, stroke }) {
   const scale = Math.min(rect.w, rect.h) / 16;
   const paths = iconPaths(id, scale);
   c.save();
   c.translate(rect.x + (rect.w - 16 * scale) / 2, rect.y + (rect.h - 16 * scale) / 2);
   c.scale(scale, scale);
-  c.strokeStyle = color;
+  setRoundStroke(c, color, stroke);
   c.fillStyle = color;
-  c.lineWidth = stroke;
-  c.lineCap = "round";
-  c.lineJoin = "round";
   if (paths.stroke) c.stroke(paths.stroke);
   if (paths.fill) c.fill(paths.fill);
   c.restore();
@@ -979,9 +978,7 @@ function drawIcon(c, { id, rect, color, stroke }) {
 
 function drawText(c, cmd) {
   c.font = canvasFont(cmd.size, cmd.mono, cmd.weight, cmd.italic);
-  if ("letterSpacing" in c) {
-    c.letterSpacing = (!cmd.mono && cmd.size >= 19.5 && cmd.weight >= 600) ? "-0.01em" : "0px";
-  }
+  if ("letterSpacing" in c) c.letterSpacing = textSpacing(cmd.size, cmd.mono, cmd.weight);
   c.fillStyle = cmd.color;
   let y;
   if (cmd.baseline != null) {
@@ -996,7 +993,6 @@ function drawText(c, cmd) {
   // Canvas squeezes glyphs to meet a maxWidth argument, so text that does not fit ends in an
   // ellipsis instead.
   c.fillText(cmd.max_width == null ? cmd.text : fitText(c, cmd.text, cmd.max_width), cmd.x, y);
-
 }
 
 const fittedText = new Map();
@@ -1100,10 +1096,7 @@ function drawCommand(c, cmd) {
         c.fill(path);
       } else {
         c.save();
-        c.strokeStyle = cmd.color;
-        c.lineWidth = cmd.stroke;
-        c.lineCap = "round";
-        c.lineJoin = "round";
+        setRoundStroke(c, cmd.color, cmd.stroke);
         c.stroke(path);
         c.restore();
       }
@@ -1124,9 +1117,7 @@ function drawCommand(c, cmd) {
       const start = (cmd.start_deg * Math.PI) / 180;
       const end = start + (cmd.sweep_deg * Math.PI) / 180;
       c.save();
-      c.strokeStyle = cmd.color;
-      c.lineWidth = cmd.width;
-      c.lineCap = "round";
+      setRoundStroke(c, cmd.color, cmd.width);
       c.beginPath();
       c.arc(cmd.cx, cmd.cy, cmd.radius, start, end, cmd.sweep_deg < 0);
       c.stroke();
@@ -1136,10 +1127,7 @@ function drawCommand(c, cmd) {
     case "polyline": {
       const [first, ...rest] = cmd.points;
       c.save();
-      c.strokeStyle = cmd.color;
-      c.lineWidth = cmd.width;
-      c.lineCap = "round";
-      c.lineJoin = "round";
+      setRoundStroke(c, cmd.color, cmd.width);
       c.beginPath();
       c.moveTo(first[0], first[1]);
       for (const [x, y] of rest) c.lineTo(x, y);
@@ -1152,9 +1140,7 @@ function drawCommand(c, cmd) {
       break;
     case "spinner": {
       c.save();
-      c.lineWidth = 1.5;
-      c.lineCap = "round";
-      c.strokeStyle = effectiveDark() ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.14)";
+      setRoundStroke(c, effectiveDark() ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.14)", 1.5);
       c.beginPath();
       c.arc(cmd.cx, cmd.cy, cmd.radius, 0, Math.PI * 2);
       c.stroke();
@@ -1202,7 +1188,6 @@ function drawDot(c, { cx, cy, radius, color, fill, width }) {
 }
 
 function deliverToSurfaceEntry(entry, msg) {
-  if (!entry) return;
   if (securityDialogOpen || !entry.port) {
     if (entry.queue.length >= MAX_IFRAME_QUEUE) {
       entry.queue.shift();
@@ -1215,7 +1200,7 @@ function deliverToSurfaceEntry(entry, msg) {
 }
 
 function flushSurfaceQueue(entry) {
-  if (!entry || !entry.port || securityDialogOpen) return;
+  if (!entry.port || securityDialogOpen) return;
   if (entry.overflowed) {
     entry.port.postMessage({ kind: "resync" });
   }
@@ -1225,12 +1210,10 @@ function flushSurfaceQueue(entry) {
   entry.overflowed = false;
 }
 
-function extractPluginIdFromEntrypoint(ep) {
-  const prefix = "/plugins/";
-  if (!ep.startsWith(prefix)) return "";
-  const rest = ep.slice(prefix.length);
-  const idx = rest.indexOf("/surfaces/");
-  return idx > 0 ? rest.slice(0, idx) : "";
+function dropSurfaceFrame(id, entry) {
+  entry.port?.close();
+  entry.iframe.remove();
+  surfaceFrames.delete(id);
 }
 
 function syncDomAnchors(frame) {
@@ -1245,7 +1228,8 @@ function syncDomAnchors(frame) {
       ephemeralAnchor = anchor;
     } else if (anchor.kind.kind === "surface_iframe") {
       const ep = anchor.kind.entrypoint;
-      if (!isSafeSurfaceEntrypoint(ep)) continue;
+      const pluginId = surfacePluginId(ep);
+      if (pluginId === null) continue;
       const top = Math.max(frame.scene.host.safe_bottom, anchor.rect.y);
       const bottom = anchor.rect.y + anchor.rect.h;
       const height = Math.max(0, bottom - top);
@@ -1257,9 +1241,7 @@ function syncDomAnchors(frame) {
       if (session) url.searchParams.set("session", session);
       let entry = surfaceFrames.get(anchor.id);
       if (entry && entry.iframe.src !== url.href) {
-        entry.port?.close();
-        entry.iframe.remove();
-        surfaceFrames.delete(anchor.id);
+        dropSurfaceFrame(anchor.id, entry);
         entry = null;
       }
       if (!entry && visible) {
@@ -1271,7 +1253,7 @@ function syncDomAnchors(frame) {
         entry = {
           iframe,
           surfaceId: anchor.kind.surface_id || "",
-          pluginId: extractPluginIdFromEntrypoint(ep),
+          pluginId,
           port: null,
           queue: [],
           overflowed: false,
@@ -1298,26 +1280,13 @@ function syncDomAnchors(frame) {
         const isInert = Boolean(anchor.inert) || securityDialogOpen;
         iframe.style.pointerEvents = isInert ? "none" : "auto";
         iframe.inert = isInert;
-        if (isInert) {
-          iframe.setAttribute("inert", "");
-        } else {
-          iframe.removeAttribute("inert");
-        }
-        if (!securityDialogOpen) {
-          flushSurfaceQueue(entry);
-        }
+        flushSurfaceQueue(entry);
       }
     }
   }
 
-  for (const [id, entry] of surfaceFrames.entries()) {
-    if (!activeSurfaceIds.has(id)) {
-      if (entry.port && entry.port.close) {
-        entry.port.close();
-      }
-      entry.iframe.remove();
-      surfaceFrames.delete(id);
-    }
+  for (const [id, entry] of surfaceFrames) {
+    if (!activeSurfaceIds.has(id)) dropSurfaceFrame(id, entry);
   }
 
   InputAnchorPool.syncComposer(composerAnchor, frame);
@@ -1635,11 +1604,15 @@ function errorMessage(text, status) {
   return status ? `HTTP ${status}` : "request failed";
 }
 
+// A command reply the host took: no error code and not rejected.
+const commandAccepted = (resp) => Boolean(resp) && !resp.code && resp.status !== "rejected";
+const commandFailure = (resp) => !resp ? "Request failed" : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
+
 // Sends a command whose answer a dedicated handler settles instead of the action response path.
 async function sendSettledCommand(command, settle) {
   const generation = addressGeneration;
   const { status, data } = await postJsonWithStatus("/v1/commands", command);
-  const ok = Boolean(data) && status >= 200 && status < 300 && !data.code && data.status !== "rejected";
+  const ok = status >= 200 && status < 300 && commandAccepted(data);
   const body = data ? jsonBody(data) : jsonBody({ code: "transport", message: "Request failed" });
   try {
     settle(ok, body);
@@ -1655,12 +1628,8 @@ async function sendCommand(command) {
   const { status, data: resp } = await postJsonWithStatus("/v1/commands", command);
   if (client) {
     if (command && (command.type === "prompt" || command.type === "steer")) {
-      const ok = Boolean(
-        resp &&
-          (status === 0 || (status >= 200 && status < 300)) &&
-          !resp.code &&
-          resp.status !== "rejected",
-      );
+      // A transport failure has no reply, so only a 2xx reply can be accepted.
+      const ok = status >= 200 && status < 300 && commandAccepted(resp);
       const retrySameOp =
         !ok &&
         (!resp ||
@@ -1668,9 +1637,7 @@ async function sendCommand(command) {
           status >= 500 ||
           resp.code === "internal" ||
           /^http_5\d\d$/.test(resp.code || ""));
-      const message = !resp
-        ? "Request failed"
-        : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
+      const message = commandFailure(resp);
       try {
         client.handle_prompt_response_json(
           jsonBody({
@@ -2225,12 +2192,8 @@ const HTTP_INTENT_SPECS = {
       scheduleRender();
     },
   },
-  rollback_preflight: rollbackPreflight("preflight", (i) => {
-    const query = new URLSearchParams();
-    if (i.anchor != null) query.set("anchor", String(i.anchor));
-    query.set("tip", String(i.tip));
-    return query;
-  }),
+  rollback_preflight: rollbackPreflight("preflight",
+    (i) => new URLSearchParams({ ...(i.anchor != null && { anchor: i.anchor }), tip: i.tip })),
   rollback_undo_preflight: rollbackPreflight("undo-preflight", (i) => new URLSearchParams({ record: i.record })),
   rollback_diff: {
     scope: "branch", settleOnUnauthorized: true,
@@ -2251,6 +2214,16 @@ const HTTP_INTENT_SPECS = {
   plugin_ui_call: pluginRequest("ui_call", (i) => `${pluginPath(i)}/ui-call`, "POST",
     (i) => ({ tool: i.tool, args: i.args, op_id: i.op_id, confirmed: i.confirmed })),
 };
+
+function clickDownload(href, fileName) {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = fileName;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
 
 async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
@@ -2350,19 +2323,11 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       await uploadAttachment(intent.id);
       break;
     case "copy_text":
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(intent.text).catch(() => {});
-      }
+      await navigator.clipboard?.writeText(intent.text).catch(() => {});
       break;
     case "download_text": {
       const url = URL.createObjectURL(new Blob([intent.text], { type: "text/markdown;charset=utf-8" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = intent.file_name || "conversation.md";
-      link.rel = "noopener";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      clickDownload(url, intent.file_name || "conversation.md");
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
       break;
     }
@@ -2373,7 +2338,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         enabled = answer === "granted";
       }
       if (enabled && typeof Notification === "undefined") enabled = false;
-      writeNotifyAway(enabled);
+      writeStored(NOTIFY_AWAY_KEY, enabled ? "1" : "0");
       if (enabled !== Boolean(intent.enabled)) {
         await dispatchAndExecute({ type: "notify_away", enabled });
       }
@@ -2389,36 +2354,22 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     case "submit":
+    case "answer_user":
       await sendCommand(intent.command);
       break;
-    case "set_theme": {
+    case "set_theme":
       if (["system", "light", "dark"].includes(intent.preference)) {
-        themePreference = intent.preference;
-        document.documentElement.style.colorScheme =
-          themePreference === "system" ? "" : themePreference;
-        refreshImageColors();
-        if (client) {
-          client.set_dark_mode(effectiveDark());
-          scheduleRender();
-        }
+        applyTheme(intent.preference);
+        scheduleRender();
       }
       break;
-    }
-    case "set_glass": {
-      if (intent.mode === "auto" || intent.mode === "translucent" || intent.mode === "solid") {
-        setGlassMode(intent.mode);
-      }
+    case "set_glass":
+      setGlassMode(intent.mode);
       break;
-    }
     case "sign_out":
       flushDrafts();
       requireSignIn(intentGeneration);
-      try {
-        await fetch("/auth/logout?app=true", {
-          method: "POST",
-          credentials: "same-origin",
-        });
-      } catch (_) {}
+      await fetch("/auth/logout?app=true", { method: "POST", credentials: "same-origin" }).catch(() => {});
       break;
     case "reconnect_stream":
       if (intentGeneration === addressGeneration) await reconnectNow();
@@ -2467,7 +2418,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "save_team_activity":
-      try { window.localStorage.setItem(`vf-team-activity:${intent.team_id}`, String(intent.open)); } catch (_) {}
+      writeStored(teamActivityKey(intent.team_id), String(intent.open));
       break;
     case "check_archive_team": {
       if (intentGeneration !== addressGeneration || !client) break;
@@ -2513,7 +2464,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         question: intent.question,
         answer: intent.answer,
       });
-      const ok = Boolean(resp && !resp.code && resp.status !== "rejected" && typeof resp.branch === "string");
+      const ok = commandAccepted(resp) && typeof resp.branch === "string";
       await dispatchAndExecute({
         type: "btw_kept",
         req: intent.req,
@@ -2543,21 +2494,13 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         approval: intent.approval,
         decision: intent.decision,
       });
-      const ok = Boolean(resp && !resp.code && resp.status !== "rejected");
-      const message = !resp
-        ? "Request failed"
-        : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
       await dispatchAndExecute({
         type: "approval_resolved",
         approval: intent.approval,
         decision: intent.decision,
-        ok,
-        message: message || null,
+        ok: commandAccepted(resp),
+        message: commandFailure(resp) || null,
       });
-      break;
-    }
-    case "answer_user": {
-      await sendCommand(intent.command);
       break;
     }
     case "checkout_branch":
@@ -2570,11 +2513,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       await loadSessionList(intentGeneration, true);
       break;
     case "save_collapsed_groups":
-      try {
-        window.localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(intent.groups));
-      } catch {
-        // The rail preserves the current choice while the page is open.
-      }
+      writeStored(COLLAPSED_GROUPS_KEY, JSON.stringify(intent.groups));
       break;
     case "fetch_session_diff":
       await fetchSessionDiffAndWorktree(intent.session_uid);
@@ -2584,28 +2523,20 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     case "remove_worktree_and_archive": {
       if (!intent.session_uid || intentGeneration !== addressGeneration) break;
+      let failure = null;
       try {
-        const delRes = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/worktree`, {
-          method: "DELETE",
-          credentials: "same-origin",
-        });
-        if (delRes.status === 401) {
+        const res = await fetch(`${sessionPath(intent)}/worktree`, { method: "DELETE", credentials: "same-origin" });
+        if (res.status === 401) {
           requireSignIn(intentGeneration);
           break;
         }
-        if (!delRes.ok && delRes.status !== 404) {
-          const msg = errorMessage(await delRes.text(), delRes.status);
-          if (client) {
-            client.handle_archive_check_error(intent.session_uid, msg);
-            scheduleRender();
-          }
-          break;
-        }
+        if (!res.ok && res.status !== 404) failure = errorMessage(await res.text(), res.status);
       } catch (err) {
-        if (client) {
-          client.handle_archive_check_error(intent.session_uid, String(err));
-          scheduleRender();
-        }
+        failure = String(err);
+      }
+      if (failure !== null) {
+        client?.handle_archive_check_error(intent.session_uid, failure);
+        scheduleRender();
         break;
       }
       await updateSession({
@@ -2643,7 +2574,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       void sessionTree(intent.request, intentGeneration);
       break;
     case "save_tree_summary":
-      try { localStorage.setItem("vf.treeSummary", JSON.stringify(intent.enabled)); } catch {}
+      writeStored(TREE_SUMMARY_KEY, JSON.stringify(intent.enabled));
       break;
     case "host_command": {
       const command = intent.command;
@@ -2680,13 +2611,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     case "download_blob":
       if (typeof intent.hash === "string" && /^[0-9a-zA-Z_-]+$/.test(intent.hash)) {
-        const link = document.createElement("a");
-        link.href = `/blob/${encodeURIComponent(intent.hash)}`;
-        link.download = intent.file_name || intent.hash;
-        link.rel = "noopener";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        clickDownload(`/blob/${encodeURIComponent(intent.hash)}`, intent.file_name || intent.hash);
       }
       break;
   }
@@ -2697,7 +2622,6 @@ let archivedListRequest = 0;
 
 async function loadSessionList(generation, archived = false) {
   const request = archived ? ++archivedListRequest : ++sessionListRequest;
-  const failed = { type: archived ? "archived_sessions_failed" : "sessions_failed" };
   const query = archived ? "archived=true&limit=50" : "limit=100";
   const res = await getText(`/v1/sessions?${query}`);
   if (request !== (archived ? archivedListRequest : sessionListRequest)) return;
@@ -2715,7 +2639,7 @@ async function loadSessionList(generation, archived = false) {
     type: archived ? "archived_sessions_loaded" : "sessions_loaded",
     page,
     now_ms: Date.now(),
-  } : failed);
+  } : { type: archived ? "archived_sessions_failed" : "sessions_failed" });
   if (res.status === 401) requireSignIn(generation);
 }
 
@@ -2812,7 +2736,6 @@ async function fetchWorktreeInfo(sessionUid, generation = addressGeneration) {
 }
 
 async function fetchSessionDiffAndWorktree(sessionUid) {
-  if (!client || !sessionUid) return;
   await Promise.all([refreshSessionDiff(sessionUid), fetchWorktreeInfo(sessionUid)]);
 }
 
@@ -2825,14 +2748,12 @@ async function postJsonWithStatus(url, body) {
     });
     const text = await res.text();
     if (!res.ok) {
-      if (text) {
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed && typeof parsed === "object" && (parsed.code || parsed.message || parsed.status)) {
-            return { status: res.status, data: parsed };
-          }
-        } catch (_) {}
-      }
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && (parsed.code || parsed.message || parsed.status)) {
+          return { status: res.status, data: parsed };
+        }
+      } catch (_) {}
       return {
         status: res.status,
         data: {
@@ -2858,8 +2779,7 @@ const draftKeys = () => Object.keys(localStorage).filter(key => key.startsWith(D
 
 // Puts the drafts kept in this browser into the client before the first frame.
 function loadDrafts() {
-  const clock = localClock();
-  client.set_local_clock_ms(clock.localMs, clock.offsetMs);
+  syncLocalClock();
   let entries;
   try { entries = draftKeys().map(key => [key, localStorage.getItem(key)]); } catch (_) { return; }
   applyDraftWrites(client.load_drafts(JSON.stringify(entries)));
@@ -2874,8 +2794,7 @@ function flushDrafts() {
   window.clearTimeout(draftTimer);
   draftTimer = null;
   if (!client) return;
-  const clock = localClock();
-  client.set_local_clock_ms(clock.localMs, clock.offsetMs);
+  syncLocalClock();
   applyDraftWrites(client.take_draft_writes(true));
 }
 
@@ -3045,8 +2964,7 @@ function closeEventStream() {
 
 function reconnectNow() {
   if (!client) return;
-  addressLoad?.abort();
-  addressLoad = null;
+  abortAddressLoad();
   closeEventStream();
   reconnectSeconds = 1;
   if (connectionTarget?.team) return loadTeamSnapshot(connectionTarget.team);
@@ -3252,9 +3170,7 @@ async function loadTeamSnapshot(teamId, keepStream = false) {
   if (!snap || generation !== addressGeneration) return false;
   if (!keepStream) {
     syncUrlLocation(snap.lead, "main", teamId);
-    try {
-      client.set_team_activity_open(teamId, window.localStorage.getItem(`vf-team-activity:${teamId}`) === "true");
-    } catch (_) {}
+    client.set_team_activity_open(teamId, readStored(teamActivityKey(teamId)) === "true");
     connectTeamEventStream(teamId);
     dispatchAndExecute({ type: "sessions_stale" });
   }
@@ -3335,9 +3251,11 @@ function pointerFields(ev) {
   };
 }
 
-function isCopyChord(ev, modPrimary) {
-  return modPrimary && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "c";
+// A plain chord with the primary modifier on one of `keys`.
+function isPrimaryChord(ev, modPrimary, keys) {
+  return modPrimary && !ev.altKey && !ev.shiftKey && keys.includes(ev.key.toLowerCase());
 }
+const NATIVE_EDIT_KEYS = ["a", "c", "v", "x", "z", "y"];
 
 // Writes the canvas text selection to the system clipboard. Returns whether there was one.
 function copyCanvasSelection() {
@@ -3492,12 +3410,10 @@ function wireDomListeners() {
   canvas.addEventListener("lostpointercapture", (ev) => {
     if (touchPointer === ev.pointerId || mousePointer === ev.pointerId) endPointer(ev, true);
   });
-  canvas.addEventListener("pointerleave", () => {
-    dispatchAndExecute({ type: "pointer_leave" });
-  });
-  document.documentElement.addEventListener("pointerleave", () => {
-    dispatchAndExecute({ type: "pointer_leave" });
-  });
+  // The canvas also loses the pointer to a DOM input or a plugin frame above it.
+  for (const target of [canvas, document.documentElement]) {
+    target.addEventListener("pointerleave", () => dispatchAndExecute({ type: "pointer_leave" }));
+  }
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const { x, y } = pointerFields(ev);
@@ -3524,7 +3440,7 @@ function wireDomListeners() {
         document.activeElement === textarea || document.activeElement === InputAnchorPool.ephemeralNode ||
         ev.isComposing || imeComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
-    if (document.activeElement === canvas && isCopyChord(ev, modPrimary) && copyCanvasSelection()) {
+    if (document.activeElement === canvas && isPrimaryChord(ev, modPrimary, ["c"]) && copyCanvasSelection()) {
       ev.preventDefault();
       return;
     }
@@ -3570,7 +3486,10 @@ function wireDomListeners() {
         ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key) ||
         (ev.key === " " && field.value === "") ||
         (modPrimary && ev.key.toLowerCase() === "l"));
-      if (treeKey) {
+      // A multiline field keeps its line keys for editing.
+      const lineKey = field === ephemeralTextarea &&
+        ["Enter", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key);
+      if (treeKey || (EPHEMERAL_KEYS.has(ev.key) && !lineKey)) {
         ev.preventDefault();
         InputAnchorPool.ephemeralEvent("ephemeral_key_down", { key: ev.key, shift: ev.shiftKey, mod_primary: modPrimary });
         return;
@@ -3580,16 +3499,8 @@ function wireDomListeners() {
         await dispatchShortcutEvent(ev, modPrimary);
         return;
       }
-      if (field === ephemeralTextarea && ["Enter", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
-      if (EPHEMERAL_KEYS.has(ev.key)) {
-        ev.preventDefault();
-        InputAnchorPool.ephemeralEvent("ephemeral_key_down", {
-          key: ev.key, shift: ev.shiftKey, mod_primary: modPrimary,
-        });
-        return;
-      }
-      const nativeEdit = modPrimary && !ev.altKey && !ev.shiftKey &&
-        ["a", "c", "v", "x", "z", "y"].includes(ev.key.toLowerCase());
+      if (lineKey) return;
+      const nativeEdit = isPrimaryChord(ev, modPrimary, NATIVE_EDIT_KEYS);
       if ((modPrimary || ev.ctrlKey || ev.altKey) && !nativeEdit) {
         await dispatchShortcutEvent(ev, modPrimary);
       }
@@ -3625,10 +3536,8 @@ function wireDomListeners() {
     if (ev.isComposing || imeComposing) {
       return;
     }
-    const lowerKey = ev.key.toLowerCase();
-    const isNativeEdit =
-      modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey) &&
-      !(lowerKey === "z" && client?.tree_undo_available());
+    const isNativeEdit = isPrimaryChord(ev, modPrimary, NATIVE_EDIT_KEYS) &&
+      !(ev.key.toLowerCase() === "z" && client?.tree_undo_available());
     if ((modPrimary || ev.ctrlKey || ev.altKey) && !isNativeEdit) {
       if (await dispatchShortcutEvent(ev, modPrimary)) {
         return;
@@ -3791,31 +3700,20 @@ async function uploadAttachment(id) {
   if (!pending) return;
   const { file, meta } = pending;
   const generation = addressGeneration;
+  const update = (state) => dispatchAndExecute({ type: "composer_attachment_updated", id, state });
   let shown = 0;
   const res = await postBlob(file, meta, (pct) => {
     if (pct < 100 && pct - shown >= 2) {
       shown = pct;
-      void dispatchAndExecute({
-        type: "composer_attachment_updated",
-        id,
-        state: { status: "uploading", progress_pct: pct },
-      });
+      void update({ status: "uploading", progress_pct: pct });
     }
   });
   if (res.status >= 200 && res.status < 300) {
     pendingUploads.delete(id);
-    await dispatchAndExecute({
-      type: "composer_attachment_updated",
-      id,
-      state: { status: "ready", recipe_hash: res.data?.hash || "" },
-    });
+    await update({ status: "ready", recipe_hash: res.data?.hash || "" });
     return;
   }
-  await dispatchAndExecute({
-    type: "composer_attachment_updated",
-    id,
-    state: { status: "failed", message: res.error || `HTTP ${res.status}` },
-  });
+  await update({ status: "failed", message: res.error || `HTTP ${res.status}` });
   if (res.status === 401) requireSignIn(generation);
 }
 
@@ -3884,32 +3782,22 @@ async function boot() {
       fontCapHeight(octx, size);
     }
     refreshImageColors();
-    client = new WasmClient(darkQuery.matches, safeMode);
-    try { client.set_tree_summary(localStorage.getItem("vf.treeSummary") === "true"); } catch {}
-    updateInputModality();
-    client.set_control_is_mod(!macKeyboard);
-    client.set_op_prefix(instanceOpPrefix);
-    client.set_reduced_motion(reducedMotionQuery.matches);
-    client.set_now_ms(Math.floor(performance.now()));
-    if (!(params.get("demo") && typeof client.load_demo_state === "function")) loadDrafts();
+    createClient(darkQuery.matches, safeMode);
+    client.set_tree_summary(readStored(TREE_SUMMARY_KEY) === "true");
+    const demoParam = typeof client.load_demo_state === "function" ? params.get("demo") : null;
+    if (!demoParam) loadDrafts();
     if (bootRing0) {
       bootRing0.style.display = "none";
     }
     wireDomListeners();
     window.addEventListener("popstate", restoreHistoryRoute);
     if (document.hidden) dispatchAndExecute({ type: "visibility", hidden: true });
-    if (readNotifyAway()) dispatchAndExecute({ type: "notify_away", enabled: true });
+    if (readStored(NOTIFY_AWAY_KEY) === "1") dispatchAndExecute({ type: "notify_away", enabled: true });
     dispatchAndExecute({ type: "restore_collapsed_groups", groups: readCollapsedGroups() });
 
-    const demoParam = params.get("demo");
     const themeParam = params.get("theme");
-    if (themeParam === "light" || themeParam === "dark") {
-      themePreference = themeParam;
-      document.documentElement.style.colorScheme = themeParam;
-      refreshImageColors();
-      client.set_dark_mode(themeParam === "dark");
-    }
-    if (demoParam && typeof client.load_demo_state === "function") {
+    if (themeParam === "light" || themeParam === "dark") applyTheme(themeParam);
+    if (demoParam) {
       // Fixture scenes name images by fixed handles. The screenshot host registers a picture for
       // each, kept at full size so the viewer's 100% frame shows real pixels.
       window.__vfDemoImage = async (hash, blob) => {
@@ -3938,16 +3826,10 @@ async function boot() {
         InputAnchorPool.rename = null;
         securityDialogOpen = false;
         clearSceneImages();
-        for (const [id, entry] of surfaceFrames.entries()) {
-          entry.port?.close?.();
-          entry.iframe.remove();
-          surfaceFrames.delete(id);
-        }
-        if (textarea) {
-          textarea.value = "";
-          if (document.activeElement === textarea) textarea.blur();
-          InputAnchorPool.park(textarea);
-        }
+        for (const [id, entry] of surfaceFrames) dropSurfaceFrame(id, entry);
+        textarea.value = "";
+        if (document.activeElement === textarea) textarea.blur();
+        InputAnchorPool.park(textarea);
         const field = InputAnchorPool.ephemeralNode;
         field.value = "";
         if (document.activeElement === field) field.blur();
@@ -3959,17 +3841,8 @@ async function boot() {
         InputAnchorPool.ephemeralComposing = false;
         window.__vfLastFrame = null;
 
-        const isDark = Boolean(dark);
-        themePreference = isDark ? "dark" : "light";
-        document.documentElement.style.colorScheme = themePreference;
-        refreshImageColors();
-        client = new WasmClient(isDark, false);
-        updateInputModality();
-        client.set_control_is_mod(!macKeyboard);
-        client.set_op_prefix(instanceOpPrefix);
-        client.set_reduced_motion(reducedMotionQuery.matches);
-        client.set_now_ms(Math.floor(performance.now()));
-        client.set_dark_mode(isDark);
+        createClient(Boolean(dark), false);
+        applyTheme(dark ? "dark" : "light");
         if (client.set_connection_connected()) scheduleRender();
         client.load_demo_state(scene);
         cancelFrame();
@@ -3999,6 +3872,15 @@ async function boot() {
       bootStatus.textContent = `Client failed to boot (${err}). Open Recovery.`;
     }
   }
+}
+
+function createClient(dark, safe) {
+  client = new WasmClient(dark, safe);
+  updateInputModality();
+  client.set_control_is_mod(!macKeyboard);
+  client.set_op_prefix(instanceOpPrefix);
+  client.set_reduced_motion(reducedMotionQuery.matches);
+  client.set_now_ms(Math.floor(performance.now()));
 }
 
 async function openInitialSession() {
