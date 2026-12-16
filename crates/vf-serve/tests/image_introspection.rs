@@ -22,7 +22,7 @@ use vf_serve::{
         Asset, Fault, ImageEngineBackend, ImageJob, ImageRun, ImageStage, Memory, NoContextStore,
         Prepared, Result,
     },
-    config::Config,
+    config::{Config, ImageModelConfig},
     coordinator::{Coordinator, TextOptions},
     governor::DualGateBudget,
     native::{NativeImages, NoText},
@@ -315,6 +315,61 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
             .iter()
             .all(|model| model.load_count == 0)
     );
+    stop(app, server).await;
+}
+
+#[tokio::test]
+async fn lora_catalog_lists_every_adapter_in_name_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let adapters = root.join("adapters");
+    fs::create_dir(&adapters).unwrap();
+    let tokenizer = root.join("tokenizer.json");
+    tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default())
+        .save(&tokenizer, false)
+        .unwrap();
+
+    let header = br#"{"weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let header_len = header.len().next_multiple_of(8);
+    let mut adapter = (header_len as u64).to_le_bytes().to_vec();
+    adapter.extend_from_slice(header);
+    adapter.resize(8 + header_len, b' ');
+    adapter.extend_from_slice(&1.0f32.to_le_bytes());
+    let names: Vec<_> = (0..260)
+        .map(|i| format!("adapter-{i:03}.safetensors"))
+        .collect();
+    for name in names.iter().rev() {
+        fs::write(adapters.join(name), &adapter).unwrap();
+    }
+
+    let images = NativeImages::load(
+        Some(ImageModelConfig {
+            id: "moss-image".into(),
+            transformer: root.clone(),
+            text_encoder: root.clone(),
+            vae: root.clone(),
+            tokenizer,
+            lora_dir: Some(adapters),
+            lane_wired_bytes: GIB,
+            lane_peak_bytes: 2 * GIB,
+        }),
+        Default::default(),
+    )
+    .unwrap();
+    let app = open_test_app(&root.join("jobs.sqlite"), Arc::new(images)).await;
+    let (base, server) = listen(&app).await;
+    let client = Client::new();
+
+    let list = get(&client, &base, "/vf/v1/loras").await;
+    let data = list["data"].as_array().unwrap();
+    assert_eq!(data.len(), 260);
+    assert_eq!(
+        data.iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        names.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(get(&client, &base, "/vf/v1/loras").await, list);
     stop(app, server).await;
 }
 

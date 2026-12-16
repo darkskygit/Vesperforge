@@ -4,7 +4,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek},
@@ -4342,10 +4342,10 @@ fn lora_trigger_words(file: &mut File, bytes: u64) -> Option<Vec<String>> {
 }
 
 impl NativeImages {
-    fn lora_info(&self, mut file: File) -> io::Result<LoraInfo> {
+    fn lora_info(&self, mut file: File) -> io::Result<(LoraFileId, LoraInfo)> {
         let key = lora_file_id(&file)?;
         if let Some(info) = self.lora_cache.lock().unwrap().get(&key).cloned() {
-            return Ok(info);
+            return Ok((key, info));
         }
         let trigger_words = lora_trigger_words(&mut file, key.2).unwrap_or_default();
         file.rewind()?;
@@ -4356,12 +4356,8 @@ impl NativeImages {
         }
         let info = LoraInfo { sha256: format!("{:x}", hash.finalize()), bytes: key.2, trigger_words,
         };
-        let mut cache = self.lora_cache.lock().unwrap();
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(key, info.clone());
-        Ok(info)
+        self.lora_cache.lock().unwrap().insert(key, info.clone());
+        Ok((key, info))
     }
 
     fn record_loras(
@@ -4372,7 +4368,7 @@ impl NativeImages {
             let path = Path::new(&layer.path);
             let name = root.and_then(|root| path.strip_prefix(root).ok())
                 .ok_or_else(Fault::internal)?;
-            let info = OpenOptions::new()
+            let (_, info) = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path)
@@ -4837,6 +4833,15 @@ impl ImageEngineBackend for NativeImages {
     }
 
     fn loras(&self, requested: Option<&str>) -> Vec<Value> {
+        // Only a full listing can prune the cache. Keep entries added during the scan.
+        let mut stale = requested.is_none().then(|| {
+            self.lora_cache
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>()
+        });
         let mut roots = BTreeMap::new();
         for (id, model) in self.moss_models.read().unwrap().iter() {
             if let Some(root) = &model.config.lora_dir {
@@ -4868,9 +4873,6 @@ impl ImageEngineBackend for NativeImages {
                     && entry.file_type().is_ok_and(|kind| kind.is_file())
                 {
                     names.insert(entry.file_name());
-                    if names.len() > 256 {
-                        names.pop_last();
-                    }
                 }
             }
             for name in names {
@@ -4887,12 +4889,24 @@ impl ImageEngineBackend for NativeImages {
                     )
                 };
                 if fd >= 0
-                    && let Ok(info) = self.lora_info(unsafe { File::from_raw_fd(fd) }) {
+                    && let Ok((key, info)) = self.lora_info(unsafe { File::from_raw_fd(fd) }) {
+                    if let Some(stale) = &mut stale {
+                        stale.remove(&key);
+                    }
                     records.push(json!({
                         "model": id, "name": name, "sha256": info.sha256,
                         "bytes": info.bytes, "trigger_words": info.trigger_words,
                     }));
                 }
+            }
+        }
+        if let Some(stale) = stale.filter(|keys| !keys.is_empty()) {
+            let mut cache = self.lora_cache.lock().unwrap();
+            for key in stale {
+                cache.remove(&key);
+            }
+            if cache.len() < cache.capacity() / 2 {
+                cache.shrink_to_fit();
             }
         }
         records
@@ -7044,6 +7058,57 @@ fn tool_call_identifiers_keep_the_full_uuid_and_fit_the_wire_limit() {
     let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
     assert_eq!(uuid::Uuid::from_slice(&bytes).unwrap().get_version_num(), 4);
     assert!(format!("{first}_{}", u32::MAX).len() <= 40);
+}
+
+#[cfg(test)]
+#[test]
+fn lora_catalog_reuses_large_cache_and_prunes_removed_adapters() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let tokenizer = root.join("tokenizer.json");
+    Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default())
+        .save(&tokenizer, false)
+        .unwrap();
+    let images = NativeImages::load(
+        Some(ImageModelConfig {
+            id: "moss-image".into(),
+            transformer: root.clone(),
+            text_encoder: root.clone(),
+            vae: root.clone(),
+            tokenizer,
+            lora_dir: Some(root.clone()),
+            lane_wired_bytes: 1,
+            lane_peak_bytes: 2,
+        }),
+        Default::default(),
+    )
+    .unwrap();
+
+    for i in 0..1025 {
+        fs::write(root.join(format!("adapter-{i:04}.safetensors")), [0u8; 8]).unwrap();
+    }
+    let removed = root.join("adapter-0000.safetensors");
+    let removed_key = lora_file_id(&File::open(&removed).unwrap()).unwrap();
+    assert_eq!(images.loras(None).len(), 1025);
+    {
+        let mut cache = images.lora_cache.lock().unwrap();
+        assert_eq!(cache.len(), 1025);
+        // Mark cached values so rehashing any file is observable.
+        for info in cache.values_mut() {
+            info.sha256 = "cached".into();
+        }
+    }
+    let warm = images.loras(None);
+    assert_eq!(warm.len(), 1025);
+    assert!(warm.iter().all(|entry| entry["sha256"] == "cached"));
+    fs::remove_file(removed).unwrap();
+
+    assert_eq!(images.loras(Some("moss-image")).len(), 1024);
+    assert!(images.lora_cache.lock().unwrap().contains_key(&removed_key));
+    assert_eq!(images.loras(None).len(), 1024);
+    let cache = images.lora_cache.lock().unwrap();
+    assert_eq!(cache.len(), 1024);
+    assert!(!cache.contains_key(&removed_key));
 }
 
 #[cfg(test)]

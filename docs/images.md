@@ -30,8 +30,8 @@ operations, dimension limits, aspect presets, step and CFG limits, samplers,
 adapter support, prompt token limits and the checkpoint digest. Upscalers
 advertise the `upscale` operation.
 
-`GET /vf/v1/loras` lists up to 256 regular `.safetensors` files per configured
-adapter directory in name order. Use `?model=<id>` to filter the list. Each
+`GET /vf/v1/loras` lists all regular `.safetensors` files in each configured
+adapter directory, sorted by name. Use `?model=<id>` to filter the list. Each
 entry reports the model, relative name, byte size, SHA-256 checksum and any
 trigger words from file metadata.
 
