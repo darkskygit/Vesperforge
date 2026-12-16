@@ -1,5 +1,6 @@
-//! Read-only plugin history derived from committed tool results.
+//! Plugin history derived from committed tool results and their attachment links.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use assetpack::Hash32;
@@ -65,6 +66,7 @@ fn receipt_attachments(conn: &Connection) -> rusqlite::Result<rusqlite::CachedSt
          LEFT JOIN blob_meta m ON m.content_hash=b.content_hash
          LEFT JOIN blob_image_size sz ON sz.content_hash=b.content_hash
          WHERE b.node_id=?2 AND b.audience!='model_only' AND (?3 IS NULL OR b.slot=?3)
+         AND (NOT ?4 OR p.plugin_id IS NOT NULL)
          ORDER BY b.slot",
     )
 }
@@ -74,6 +76,41 @@ fn read_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceiptAttachmen
         blob_hash: row.get(0)?, mime: row.get(1)?, pinned: row.get(2)?,
         meta: json(row, 3)?, width: row.get(4)?, height: row.get(5)?,
     })
+}
+
+struct MatchedAttachment {
+    call: i64,
+    node: i64,
+    slot: String,
+    pinned: bool,
+}
+
+fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, selector: ReceiptSelector)
+    -> Result<Option<MatchedAttachment>, KernelError>
+{
+    let selector = match selector {
+        ReceiptSelector::Ordinal(ordinal) => {
+            let Ok(ordinal) = i64::try_from(ordinal) else { return Ok(None) };
+            rusqlite::types::Value::Integer(ordinal)
+        }
+        ReceiptSelector::BlobHash(hash) => rusqlite::types::Value::Blob(hash.as_bytes().to_vec()),
+    };
+    Ok(conn.prepare_cached(
+        "SELECT r.call_node_id, b.node_id, b.slot, p.plugin_id IS NOT NULL
+         FROM plugin_receipt_index r JOIN session s ON s.id=r.session_id
+         JOIN node_blob b ON b.node_id=json_extract(r.summary_json,'$.result_node_id')
+         JOIN node n ON n.id=b.node_id
+         LEFT JOIN blob_meta m ON m.content_hash=b.content_hash
+         LEFT JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=r.plugin_id
+         WHERE r.plugin_id=?1 AND (?2 IS NULL OR s.workspace_root=?2)
+         AND n.kind='tool_result' AND b.slot GLOB 'attachment:*'
+         AND b.audience!='model_only' AND (b.content_hash=?3 OR
+            json_extract(COALESCE(json_extract(n.meta_json,'$.attachment_meta.' || json_quote(b.slot)),
+                m.meta_json),'$.ordinal')=?3)
+         ORDER BY r.created_ms DESC,r.call_node_id DESC,b.slot LIMIT 1",
+    )?.query_row(params![plugin, workspace, selector], |row| Ok(MatchedAttachment {
+        call: row.get(0)?, node: row.get(1)?, slot: row.get(2)?, pinned: row.get(3)?,
+    })).optional()?)
 }
 
 impl SessionKernel {
@@ -133,7 +170,7 @@ impl SessionKernel {
             summary["session_title"] = json!(row.get::<_, Option<String>>(8)?);
             summary["session_archived"] = json!(row.get::<_, bool>(9)?);
             let attachments = bindings.query_map(
-                params![plugin, summary["result_node_id"].as_i64(), None::<&str>], read_attachment,
+                params![plugin, summary["result_node_id"].as_i64(), None::<&str>, query.pinned_only], read_attachment,
             )?.collect::<rusqlite::Result<_>>()?;
             Ok(PluginReceipt {
                 call_node_id: row.get(0)?, session_uid: row.get(1)?, branch_id: row.get(2)?,
@@ -146,53 +183,71 @@ impl SessionKernel {
     pub(super) fn lookup_plugin_receipt(&self, plugin: &str, root: Option<&Path>, selector: ReceiptSelector)
         -> Result<Option<(PluginReceipt, ReceiptAttachment)>, KernelError>
     {
-        let selector = match selector {
-            ReceiptSelector::Ordinal(ordinal) => {
-                let Ok(ordinal) = i64::try_from(ordinal) else { return Ok(None) };
-                rusqlite::types::Value::Integer(ordinal)
-            }
-            ReceiptSelector::BlobHash(hash) => rusqlite::types::Value::Blob(hash.as_bytes().to_vec()),
-        };
         let workspace = root.map(Path::to_string_lossy);
         self.with_db(|conn| {
             let tx = conn.transaction()?;
-            let matched = tx.query_row(
-                "SELECT r.call_node_id, b.node_id, b.slot
-                 FROM plugin_receipt_index r JOIN session s ON s.id=r.session_id
-                 JOIN node_blob b ON b.node_id=json_extract(r.summary_json,'$.result_node_id')
-                 JOIN node n ON n.id=b.node_id
-                 LEFT JOIN blob_meta m ON m.content_hash=b.content_hash
-                 WHERE r.plugin_id=?1 AND (?2 IS NULL OR s.workspace_root=?2)
-                 AND b.audience!='model_only' AND (b.content_hash=?3 OR
-                    json_extract(COALESCE(json_extract(n.meta_json,'$.attachment_meta.' || json_quote(b.slot)),
-                        m.meta_json),'$.ordinal')=?3)
-                 ORDER BY r.created_ms DESC,r.call_node_id DESC,b.slot LIMIT 1",
-                params![plugin, workspace.as_deref(), selector],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
-            ).optional()?;
-            let Some((call, node, slot)) = matched else { return Ok(None) };
+            let Some(matched) = resolve_attachment(&tx, plugin, workspace.as_deref(), selector)? else { return Ok(None) };
+            let MatchedAttachment { call, node, slot, .. } = matched;
             let receipt = Self::query_plugin_receipts(&tx, plugin, &MEDIA_RECEIPT, None, workspace.as_deref(), Some(call))?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let attachment = receipt_attachments(&tx)?.query_row(params![plugin, node, slot], read_attachment)?;
+            let attachment = receipt_attachments(&tx)?.query_row(params![plugin, node, slot, false], read_attachment)?;
             Ok(Some((receipt, attachment)))
         })
     }
 
-    pub(super) fn patch_media_receipt(&self, plugin: &str, call: i64) {
-        if !self.inner.registry.is_global_plugin_id(plugin) || !self.inner.bus.has_plugin_subscribers(None) { return; }
-        if let Ok(receipts) = self.read_plugin_receipts(plugin, &MEDIA_RECEIPT, None, None, Some(call)) {
-            self.patch_global_view(plugin, |patch| {
-                for receipt in receipts {
-                    if let Some(previous) = patch.media_receipts.iter_mut()
-                        .find(|previous| previous.call_node_id == receipt.call_node_id)
-                    {
-                        *previous = receipt;
-                    } else {
-                        patch.media_receipts.push(receipt);
-                    }
-                }
-            });
+    pub(super) fn delete_receipt_attachments(&self, plugin: &str, root: Option<&Path>, selectors: Vec<ReceiptSelector>)
+        -> Result<usize, KernelError>
+    {
+        if !(1..=64).contains(&selectors.len()) {
+            return Err(KernelError::Invalid("expected one to 64 attachment selectors".into()));
         }
+        let workspace = root.map(Path::to_string_lossy);
+        let (deleted, calls) = self.write(|tx| {
+            let mut slots = BTreeSet::new();
+            let mut calls = BTreeSet::new();
+            for selector in selectors {
+                let target = resolve_attachment(tx, plugin, workspace.as_deref(), selector)?
+                    .ok_or_else(|| KernelError::NotFound("plugin receipt attachment".into()))?;
+                if target.pinned {
+                    return Err(KernelError::Invalid("kept images cannot be deleted; unkeep them first".into()));
+                }
+                slots.insert((target.node, target.slot));
+                calls.insert(target.call);
+            }
+            let mut deleted = 0;
+            for (node, slot) in slots {
+                deleted += tx.execute("DELETE FROM node_blob WHERE node_id=?1 AND slot=?2", params![node, slot])?;
+            }
+            Ok((deleted, calls))
+        })?;
+        self.patch_media_receipts(root, plugin, calls);
+        Ok(deleted)
+    }
+
+    pub(super) fn patch_media_receipt(&self, plugin: &str, call: i64) {
+        if self.inner.registry.is_global_plugin_id(plugin) {
+            self.patch_media_receipts(None, plugin, [call]);
+        }
+    }
+
+    fn patch_media_receipts(&self, root: Option<&Path>, plugin: &str, calls: impl IntoIterator<Item = i64>) {
+        if !self.inner.bus.has_plugin_subscribers(root) { return; }
+        let query = ReceiptQuery { with_attachments: false, ..MEDIA_RECEIPT };
+        let refreshed: Vec<_> = calls.into_iter()
+            .filter_map(|call| self.read_plugin_receipts(plugin, &query, None, root, Some(call)).ok())
+            .flatten().collect();
+        if refreshed.is_empty() { return; }
+        self.patch_view(root, plugin, |patch| {
+            for receipt in refreshed {
+                if let Some(previous) = patch.media_receipts.iter_mut()
+                    .find(|previous| previous.call_node_id == receipt.call_node_id)
+                {
+                    *previous = receipt;
+                } else {
+                    patch.media_receipts.push(receipt);
+                }
+            }
+        });
     }
 
     pub(super) fn patch_pinned_receipt(&self, plugin: &str, hash: &str) -> Result<(), KernelError> {

@@ -44,9 +44,24 @@ fn invalid_params(error: impl std::fmt::Display) -> RpcError {
 }
 
 #[derive(Deserialize)]
-struct ReceiptLookup {
+struct AttachmentSelector {
     ordinal: Option<u64>,
     blob_hash: Option<String>,
+}
+
+impl AttachmentSelector {
+    fn parse(self) -> Result<ReceiptSelector, RpcError> {
+        match (self.ordinal, self.blob_hash) {
+            (Some(ordinal), None) => Ok(ReceiptSelector::Ordinal(ordinal)),
+            (None, Some(hash)) => super::blob::parse_hash(&hash).map(ReceiptSelector::BlobHash).map_err(invalid_params),
+            _ => Err(invalid_params("provide exactly one of ordinal or blob_hash")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteAttachments {
+    selectors: Vec<AttachmentSelector>,
 }
 
 fn decode<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, RpcError> {
@@ -155,12 +170,8 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     Ok(json!({"receipts": receipts}))
                 }
                 "receipts.lookup" => {
-                    let query: ReceiptLookup = serde_json::from_value(params).map_err(invalid_params)?;
-                    let selector = match (query.ordinal, query.blob_hash) {
-                        (Some(ordinal), None) => ReceiptSelector::Ordinal(ordinal),
-                        (None, Some(hash)) => ReceiptSelector::BlobHash(super::blob::parse_hash(&hash).map_err(invalid_params)?),
-                        _ => return Err(invalid_params("provide exactly one of ordinal or blob_hash")),
-                    };
+                    let query: AttachmentSelector = serde_json::from_value(params).map_err(invalid_params)?;
+                    let selector = query.parse()?;
                     let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, selector).map_err(rpc)?;
                     Ok(match found {
                         Some((receipt, attachment)) => json!({
@@ -168,6 +179,16 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                         }),
                         None => json!({"found": false}),
                     })
+                }
+                "receipts.delete_attachments" => {
+                    let request: DeleteAttachments = serde_json::from_value(params).map_err(invalid_params)?;
+                    if !(1..=64).contains(&request.selectors.len()) {
+                        return Err(invalid_params("expected one to 64 attachment selectors"));
+                    }
+                    let selectors = request.selectors.into_iter().map(AttachmentSelector::parse)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let deleted = kernel.delete_receipt_attachments(&key.plugin_id, root, selectors).map_err(rpc)?;
+                    Ok(json!({"deleted": deleted}))
                 }
                 "vf.image.catalog" => {
                     let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
@@ -236,7 +257,7 @@ fn recent_records(stream: &str) -> RecordQuery {
 }
 
 impl SessionKernel {
-    fn patch_view(&self, root: Option<&Path>, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
+    pub(super) fn patch_view(&self, root: Option<&Path>, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
         if !self.inner.bus.has_plugin_subscribers(root) { return; }
         let mut slot = lock(&self.inner.plugin_views);
         let start = slot.is_none();
@@ -250,8 +271,8 @@ impl SessionKernel {
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tokio::spawn(async move {
                 clock.tick().await;
-                let patches = lock(&kernel.inner.plugin_views).take().unwrap_or_default();
-                for ((root, _), patch) in patches {
+                let mut pending = lock(&kernel.inner.plugin_views);
+                for ((root, _), patch) in pending.take().unwrap_or_default() {
                     match root {
                         Some(root) => kernel.inner.bus.plugin_view(&root, patch),
                         None => kernel.inner.bus.plugin_view_global(patch),
@@ -335,16 +356,7 @@ impl SessionKernel {
         } else {
             None
         };
-        let active_tasks = self.with_db(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT t.call_node_id,t.started_ms,s.uid FROM backend_task t JOIN run r ON r.id=t.run_id
-                 JOIN session s ON s.id=r.session_id WHERE (?1 IS NULL OR s.uid=?1) AND t.plugin_id=?2",
-            )?;
-            Ok(stmt.query_map(rusqlite::params![session, id], |row| Ok(json!({
-                "call_node_id":row.get::<_, i64>(0)?, "started_ms":row.get::<_, i64>(1)?,
-                "session_uid":row.get::<_, String>(2)?,
-            })))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        let active_tasks = self.inner.active_tasks.view(root, id);
         let addr = SessionAddr { session: session.unwrap_or_default().into(), branch: "main".into() };
         let field = if root.is_some() { "workspace_docs" } else { "user_docs" };
         let mut view = json!({"plugin_id":id,"rev":self.inner.registry.pin(&addr).rev,"service_health":service_health,

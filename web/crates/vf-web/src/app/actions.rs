@@ -2331,11 +2331,12 @@ impl VfWebApp {
                         intents.push(ClientIntent::OpenTarget { target_kind: "url".into(), target });
                     }
                 }
-                OpenTarget::Node { id } => {
+                OpenTarget::Node { id, .. } => {
                     if let Some(node) = view_text(&id, &ctx).and_then(|id| id.parse().ok()) {
                         self.set_focused_node(Some(node));
                     }
                 }
+                OpenTarget::Viewer { .. } => {}
                 OpenTarget::Blob { hash } => {
                     if let Some(hash) = view_text(&hash, &ctx) {
                         intents.push(ClientIntent::DownloadBlob { hash, file_name: "attachment".into() });

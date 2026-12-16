@@ -430,7 +430,19 @@ blank when the icon name is empty or unknown. `leading` accepts these icon names
 `maximize`, `steps`, `unload`, `handoff`, `arrow_up`, `at`, `folder`, `checklist`, `lock`,
 `sun`, `power`.
 
-Item templates can also bind `value` to a value aligned on the right and `progress_text` to a step count.
+Item templates can bind `value` to a value aligned on the right, `progress_text` to a step count
+and `selected` to a boolean. Their optional `aspect` uses the same positive literal
+`width:height` form as an image. Row lists can use text templates and bind `group_meta`
+against the first item in each group. A group can expose a string or a pair of strings for
+its count and right-aligned metadata. Sections and lists accept a `plain` or `card` surface.
+
+Sections start open. A section can set `open = false` when it is collapsible.
+A section with a lead button or choice, or with `title` emphasis, stays noncollapsible.
+Inputs accept a `when` binding and can appear in section actions.
+Buttons accept `secondary`, `primary` and `ghost` variants, and can bind `disabled`.
+The legacy `primary` flag counts toward the same single-primary limit as the variant.
+A ghost button rejects the legacy primary flag. An icon button uses a built-in icon
+name and keeps its label for accessibility.
 
 A choice can declare static `options` or bind `options_source` to an array of objects with
 `value` and `label` strings and an optional `badge`. Dropdown menus can pin buttons at the
@@ -441,14 +453,18 @@ after editing pauses, outside IME composition. An in-flight UI call keeps at mos
 edit to send after it settles.
 
 A workbench can add a scrollable `sidebar` and a fixed `footer` with summary text, detail
-and explicit buttons. A page can consume the `receipts.media` feed. Live media receipts
-update by call node ID and stay separate from plugin UI call receipts.
+and explicit buttons. Footer detail accepts a text template, a binding that yields
+segments, or an array of one to four text templates. A page can consume the
+`receipts.media` feed. Live media receipts update by call node ID and stay separate
+from plugin UI call receipts.
 
 A canvas page declares a relative `surfaces/*.html` entry. The manifest loader checks that the
 entry exists in the same content snapshot the sandbox can serve. The browser loads that entry
 through the session scoped surface route.
 
 View actions can invoke a declared tool, set local state, open a target or fill the composer.
+A node target can carry templated session and branch identifiers. A viewer target binds
+a hash or hash array, optional labels and an optional index, and can request comparison.
 The browser sends invocations to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`.
 A button or item can also declare `kind = "run"` for a costly tool with `confirm = false`.
 The action carries literal object arguments or an expression that returns an object, plus a
@@ -608,6 +624,7 @@ The same capability allows `vf.image.catalog` for image and upscale models and t
 `vf.image.plan` for request planning, and `blobs.pin` for the plugin's own attachments.
 Attachment receipts include saved arguments, the session title and archive state, and image
 dimensions when known. Filtering with `with_attachments=true` happens before pagination.
+With `pinned_only=true`, every returned attachment must be pinned by the caller.
 
 ### Branch and session state
 
@@ -679,13 +696,27 @@ patches carry changed keys and revisions. Global document patches use `user_docs
 a null value at the deletion revision. Media receipts and pin changes use the `media_receipts`
 patch field. UI audit receipts use `receipt_appended`.
 Workers page their own history with `receipts.list`, using the receipt cursor and optional media or pin filters.
-`receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its frozen metadata and current pin state. Both calls use the worker's plugin and workspace scope.
+`receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its frozen
+metadata and current pin state. These calls use the worker's plugin and workspace scope.
+`receipts.delete_attachments` takes `{"selectors":[{"ordinal":12},{"blob_hash":"<hash>"}]}`
+with 1 to 64 selectors and returns the number of distinct slots deleted in `deleted`.
+A hash selects one visible slot in receipt order. The host validates every selector in one
+immediate transaction. A missing or out-of-scope attachment, or a pin owned by the caller,
+rejects the entire batch. The host removes only the attachment links. It preserves history
+and ordinals, and sends refreshed media receipts, including empty attachment lists.
+Garbage collection reclaims unreferenced blobs and metadata.
 
 Under `/v1/sessions/{session}/plugins/{plugin}`, `view-state`, `receipts` and `ui-call`
 address a workspace plugin. Under `/v1/plugins/{plugin}`, the same routes address an installed
 global plugin without a session. `view-state` returns declared documents, live state, recent
 records and receipts, and service health. Use `receipts.media` in a view to bind the media
-receipt page. Global receipts can filter by session. Both receipt routes accept the last
+receipt page. The read-only `tasks` source exposes in-flight tasks in `active_tasks`
+for the plugin's workspace or global scope. Each task carries its call and session IDs,
+start time, and available stage, step, batch index and queue position. View-state and
+volatile patches read the same in-memory table. A patch replaces that table for the
+scope, and an empty list clears it when the last task ends. Progress updates are
+coalesced at 50 ms without database writes or worker calls.
+Global receipts can filter by session. Both receipt routes accept the last
 receipt's `before_ms` and `before_node_id` and return up to 64 older rows. Reads use
 `Cache-Control: no-store`.
 

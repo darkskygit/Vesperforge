@@ -345,7 +345,7 @@ impl ValidatedManifest {
             }
             for (key, source) in &view.data {
                 check_name(&format!("{pointer}/data"), key)?;
-                let valid = matches!(source.as_str(), "receipts" | "receipts.media")
+                let valid = matches!(source.as_str(), "receipts" | "receipts.media" | "tasks")
                     || ["state.", "records."].iter().any(|prefix|
                         source.strip_prefix(prefix).is_some_and(|name| !name.is_empty()))
                     || source.strip_prefix("docs.workspace.").is_some_and(|name|

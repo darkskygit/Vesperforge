@@ -554,13 +554,26 @@ async fn m5_waiting_job_stages_and_generation_only_receipt_ms() {
         ("encoding_prompt", None), ("denoising", None), ("decoding_vae", None),
         ("upscaling", None), ("future_stage", None),
     ];
+    let manifest = format!("{}{}", MANIFEST.replace("state = true", "state = true\nslots = [\"page\"]"), r#"
+[[view]]
+id = "work"
+title = "Current work"
+data = { progress = "tasks" }
+[view.spec]
+sections = [{ kind = "section", title = "Current work" }]
+"#);
     for queued in [1200, 200, 0] {
         let (clock, held) = std::sync::mpsc::channel::<()>();
         let clock_guard = tokio::task::spawn_blocking(move || held.recv());
-        let fx = Fixture::new(Scripted { queued, stages: Mutex::new(cases.iter().map(|(stage, pos)|
+        let fx = Fixture::with_manifest(Scripted { queued, stages: Mutex::new(cases.iter().map(|(stage, pos)|
             json!({"stage":stage,"queue_position":pos,"step":if *stage == "denoising" { 12 } else { 50 },"total_steps":50})
-        ).collect()), ..Scripted::default() }).await;
+        ).collect()), ..Scripted::default() }, false, &manifest).await;
         let mut events = fx.kernel.subscribe(&fx.addr, Cursor::Live).unwrap();
+        let mut patches = fx.kernel.subscribe(&fx.addr, Cursor::Live).unwrap();
+        let db = rusqlite::Connection::open(fx.data.join("harness.sqlite")).unwrap();
+        let version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0)).unwrap();
+        let mut during_task = None;
+        assert_eq!(fx.kernel.plugin_view_state(&fx.addr.session, ID).await.unwrap()["active_tasks"], json!([]));
         fx.prompt("image".into(), &json!({"generate":true})).await;
         for (stage, pos) in cases {
             loop {
@@ -574,12 +587,46 @@ async fn m5_waiting_job_stages_and_generation_only_receipt_ms() {
                     assert_eq!(completed, Some(if stage == "denoising" { 12 } else { 50 }));
                     assert_eq!(total, Some(50));
                     assert!(detail.is_none());
-                    tokio::time::advance(Duration::from_millis(250)).await;
+                    assert_eq!(*during_task.get_or_insert_with(version), version(), "progress wrote to SQLite");
+                    let state = fx.kernel.plugin_view_state(&fx.addr.session, ID).await.unwrap();
+                    let task = &state["active_tasks"][0];
+                    assert!(task["call_node_id"].as_i64().unwrap() > 0);
+                    assert!(task["started_ms"].as_i64().unwrap() > 0);
+                    assert_eq!(task["stage"], stage);
+                    assert_eq!(task["session_uid"], fx.addr.session);
+                    assert_eq!(task["item_index"], 1);
+                    assert_eq!(task["item_count"], 1);
+                    assert_eq!(task["completed"], json!(completed));
+                    assert_eq!(task["total"], json!(total));
+                    assert_eq!(task["queue_position"], json!(pos));
+                    tokio::time::advance(Duration::from_millis(50)).await;
+                    loop {
+                        if let ServerEvent::PluginViewPatch(patch) = patches.next().await.unwrap().ev
+                            && let Some(tasks) = patch.active_tasks
+                            && tasks.first().is_some_and(|task| task.stage.as_deref() == Some(stage)
+                                && task.queue_position.map(u64::from) == pos)
+                        {
+                            assert_eq!(patch.plugin_id, ID);
+                            assert_eq!(json!(tasks), state["active_tasks"]);
+                            break;
+                        }
+                    }
+                    tokio::time::advance(Duration::from_millis(200)).await;
                     break;
                 }
             }
         }
         next_done(&mut events).await;
+        assert_eq!(fx.kernel.plugin_view_state(&fx.addr.session, ID).await.unwrap()["active_tasks"], json!([]));
+        tokio::time::advance(Duration::from_millis(50)).await;
+        loop {
+            if let ServerEvent::PluginViewPatch(patch) = patches.next().await.unwrap().ev
+                && patch.active_tasks == Some(vec![])
+            {
+                assert_eq!(patch.plugin_id, ID);
+                break;
+            }
+        }
         let result = fx.kernel.snapshot(&fx.addr).unwrap().nodes.into_iter()
             .find(|node| node.body.starts_with("Image generated.")).unwrap().body;
         let want = if queued > 1000 { "320 ms, queued 1200 ms" } else { "320 ms" };
@@ -636,11 +683,12 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
                 }
                 let list = kind == "list";
                 for (key, value) in fields {
-                    if key == "when" || (list && matches!(key.as_str(), "key" | "group_by" | "template" | "templates")) {
+                    if key == "when" || (list && matches!(key.as_str(), "key" | "group_by" | "group_meta" | "template" | "templates")) {
                         continue;
                     }
                     let field_path = format!("{path}/{key}");
-                    let expr = matches!(key.as_str(), "args" | "source" | "options_source" | "indent" | "modified" | "progress")
+                    let expr = matches!(key.as_str(), "args" | "source" | "options_source" | "indent" | "modified" | "progress" | "selected" | "disabled")
+                        || kind == "viewer" && matches!(key.as_str(), "hashes" | "labels" | "index")
                         || key == "value" && matches!(kind, "choice" | "toggle" | "input" | "number" | "set_local" | "text");
                     if let Some(text) = value.as_str().filter(|_| expr) {
                         eval(text, ctx, &field_path);
@@ -653,7 +701,7 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
                     assert!(source.is_null() || source.is_array(), "{path}: list source is not an array");
                     for item in source.as_array().into_iter().flatten() {
                         let row = EvalContext { item: Some(item), ..*ctx };
-                        for key in ["key", "group_by"] {
+                        for key in ["key", "group_by", "group_meta"] {
                             if let Some(expr) = node[key].as_str() { eval(expr, &row, path); }
                         }
                         check(&node["template"], &row, &format!("{path}/template"));
@@ -692,6 +740,7 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
             Some(("docs", key)) if key.starts_with("workspace.") => data["workspace_docs"][&key["workspace.".len()..]].clone(),
             _ if source == "receipts.media" => data["recent_media_receipts"].clone(),
             _ if source == "receipts" => data["recent_receipts"].clone(),
+            _ if source == "tasks" => data["active_tasks"].clone(),
             _ => panic!("unknown fixture data source {source}"),
         };
     }
@@ -1371,7 +1420,7 @@ async fn bridge_rpc(app: &axum::Router, method: &str, params: Value) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
-async fn worker_receipt_queries_are_paginated_and_scoped() {
+async fn worker_receipt_queries_and_attachment_deletes_are_scoped() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
@@ -1392,7 +1441,7 @@ async fn worker_receipt_queries_are_paginated_and_scoped() {
     }
     let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
     let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data, model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        data_dir: data.clone(), model: Arc::new(Scripted { distinct_images: true, ..Default::default() }), streams: None, log_poll: None,
         registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
     }, Arc::new(host)).unwrap();
     let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
@@ -1402,10 +1451,10 @@ async fn worker_receipt_queries_are_paginated_and_scoped() {
     let (clock, held) = std::sync::mpsc::channel::<()>();
     let clock_guard = tokio::task::spawn_blocking(move || held.recv());
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
-    for key in ["first", "second"] {
+    for (key, count) in [("first", 2), ("second", 1)] {
         kernel.dispatch(KernelCommand::RunPluginTool {
             addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
-            args: json!({"key":key,"count":1}), summary: "Generate fixture image".into(),
+            args: json!({"key":key,"count":count}), summary: "Generate fixture image".into(),
         }).await.unwrap();
         next_done(&mut events).await;
     }
@@ -1426,7 +1475,7 @@ async fn worker_receipt_queries_are_paginated_and_scoped() {
     let first = own("receipts.list", json!({"with_attachments":true,"limit":1})).await;
     assert_eq!(first["receipts"].as_array().unwrap().len(), 1);
     let newest = &first["receipts"][0];
-    assert_eq!(newest["attachments"][0]["meta"]["ordinal"], 2);
+    assert_eq!(newest["attachments"][0]["meta"]["ordinal"], 3);
     let next = own("receipts.list", json!({
         "with_attachments": true, "limit": 1, "before_ms": newest["created_ms"], "before_node_id": newest["call_node_id"],
     })).await;
@@ -1442,12 +1491,25 @@ async fn worker_receipt_queries_are_paginated_and_scoped() {
             "meta": receipt["attachments"][0]["meta"],
         }));
     }
-    assert_eq!(own("blobs.pin", json!({"blob_hash":hash,"pinned":true})).await["pinned"], true);
+    let kept_hash = oldest["attachments"][0]["blob_hash"].as_str().unwrap();
+    assert_eq!(own("blobs.pin", json!({"blob_hash":kept_hash,"pinned":true})).await["pinned"], true);
     let pinned = own("receipts.lookup", json!({"ordinal":1})).await;
     assert_eq!(pinned["attachment"]["pinned"], true);
-    assert_eq!(pinned["receipt"]["attachments"][0]["pinned"], true);
     assert_eq!(pinned["meta"], oldest["attachments"][0]["meta"]);
-    assert_eq!(own("receipts.list", json!({"pinned_only":true})).await["receipts"].as_array().unwrap().len(), 2);
+    let kept = own("receipts.list", json!({"pinned_only":true})).await;
+    assert_eq!(kept["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(kept["receipts"][0]["attachments"], json!([pinned["attachment"]]));
+
+    let remove = |selectors| own("receipts.delete_attachments", json!({"selectors":selectors}));
+    let rejected = remove(json!([{"ordinal":2},{"ordinal":1}])).await;
+    assert_eq!(rejected["message"], "kept images cannot be deleted; unkeep them first");
+    assert_eq!(own("receipts.lookup", json!({"ordinal":2})).await["found"], true);
+    for selectors in [json!([]), json!(vec![json!({"ordinal":2}); 65]), json!([{"ordinal":2,"blob_hash":hash}])] {
+        assert_eq!(remove(selectors).await["code"], -32602);
+    }
+    let missing = remove(json!([{"ordinal":2},{"ordinal":99}])).await;
+    assert_eq!(missing["code"], -32000);
+    assert_eq!(own("receipts.lookup", json!({"ordinal":2})).await["found"], true);
 
     for params in [json!({}), json!({"ordinal":1,"blob_hash":hash})] {
         assert_eq!(own("receipts.lookup", params).await["code"], -32602);
@@ -1458,10 +1520,39 @@ async fn worker_receipt_queries_are_paginated_and_scoped() {
             selector["scope_root"] = json!(workspace);
             assert_eq!(call(session, plugin, "receipts.lookup", selector).await, json!({"found":false}));
         }
+        assert_eq!(call(session, plugin, "receipts.delete_attachments", json!({
+            "selectors":[{"ordinal":1}], "plugin_id":"bridge", "scope_root":workspace,
+        })).await["code"], -32000);
         assert_eq!(call(session, plugin, "receipts.list", json!({
             "with_attachments": true, "plugin_id": "bridge", "scope_root": workspace,
         })).await, json!({"receipts":[]}));
     }
+    let old_call = oldest["call_node_id"].as_i64().unwrap();
+    let new_call = newest["call_node_id"].as_i64().unwrap();
+    let old_node = oldest["summary"]["result_node_id"].as_i64().unwrap();
+    let new_node = newest["summary"]["result_node_id"].as_i64().unwrap();
+    let db = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+    // A separate slot holds the same hash as the newest receipt.
+    db.execute("INSERT INTO node_blob
+        SELECT ?1,'attachment:002',recipe_hash,content_hash,mime,byte_len,audience
+        FROM node_blob WHERE node_id=?2 AND slot='attachment:000'", [old_node, new_node]).unwrap();
+    let snapshot = |id| kernel.snapshot(&addr).unwrap().nodes.into_iter().find(|node| node.id == id).unwrap();
+    let mut before = snapshot(new_node);
+    assert_eq!(remove(json!([{"blob_hash":hash},{"ordinal":3}])).await, json!({"deleted":1}));
+    assert!(media_patch(&mut events, new_call).await.attachments.is_empty());
+    before.blobs.clear();
+    assert_eq!(snapshot(new_node), before);
+    assert_eq!(own("receipts.lookup", json!({"blob_hash":hash})).await["receipt"]["call_node_id"], old_call);
+    assert_eq!(remove(json!([{"ordinal":2},{"blob_hash":hash}])).await, json!({"deleted":2}));
+    let refreshed = media_patch(&mut events, old_call).await;
+    assert_eq!(refreshed.attachments.len(), 1);
+    assert_eq!(refreshed.attachments[0].blob_hash, kept_hash);
+    db.execute("UPDATE upload_pin SET expires_ms=0", []).unwrap();
+    kernel.blobs().collect_garbage().unwrap();
+    assert!(kernel.blobs().get(hash).unwrap().is_none());
+    assert!(kernel.blobs().get(kept_hash).unwrap().is_some());
+    assert_eq!(db.query_row("SELECT count(*) FROM blob_meta", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+
     kernel.shutdown().await;
     drop(clock);
     assert!(clock_guard.await.unwrap().is_err());

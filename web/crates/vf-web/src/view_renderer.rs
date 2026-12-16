@@ -478,7 +478,10 @@ impl Draw<'_, '_> {
         if let Some((_, phase)) = self.page.run_action {
             summary = if summary.is_empty() { phase.label().into() } else { format!("{}  {summary}", phase.label()) };
         }
-        let detail = footer.detail.as_deref().map_or(String::new(), |s| self.text(s, None));
+        let detail = match &footer.detail {
+            Some(vf_harness_proto::view::FooterDetail::Text(text)) => self.text(text, None),
+            _ => String::new(),
+        };
         ui::row::workbench_copy(self.scene, self.pal,
             Rect::new(rect.x + pad, rect.y, (right - rect.x - pad).max(0.0), rect.h), &summary, &detail);
         self.scene.pop_clip();
@@ -514,7 +517,7 @@ impl Draw<'_, '_> {
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
         if !self.visible(node, item) { return 0.0; }
         match node {
-            ViewNode::List { source, layout, key, empty, group_by, template, templates } => {
+            ViewNode::List { source, layout, key, empty, group_by, template, templates, .. } => {
                 let items = self.value(source, None);
                 let mut group_indices = BTreeMap::new();
                 let mut groups = Vec::<(String, Vec<(String, &Value, &ViewNode)>)>::new();
@@ -965,7 +968,7 @@ impl Draw<'_, '_> {
                 self.menu = Some(ChoiceMenu { body: self.body, rect: anchor, id: format!("search/{id}"), rows, action: on_change.clone(),
                     value, multiple: *multiple, clearable: *clearable, enabled, footer, item: item.cloned(), search });
             }
-            ViewNode::Input { value, placeholder, multiline, mono, on_submit, on_change } => {
+            ViewNode::Input { value, placeholder, multiline, mono, on_submit, on_change, .. } => {
                 let value = self.value(value, item);
                 let enabled = self.bind(id, on_submit, item, value.clone(), Some(InputKind::Text { multiline: *multiline }));
                 if enabled { self.frame.actions.last_mut().unwrap().on_change = on_change.clone(); }

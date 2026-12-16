@@ -47,11 +47,43 @@ pub struct ViewSpec {
 #[serde(deny_unknown_fields)]
 pub struct ViewFooter {
     pub summary: String,
-    pub detail: Option<String>,
+    pub detail: Option<FooterDetail>,
     pub issue_action: Option<Box<ViewNode>>,
     pub primary: Box<ViewNode>,
     #[serde(default)]
     pub secondary: Vec<ViewNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FooterDetail {
+    Text(String),
+    Segments(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionEmphasis {
+    #[default]
+    Group,
+    Title,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceStyle {
+    #[default]
+    Plain,
+    Card,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    #[default]
+    Secondary,
+    Primary,
+    Ghost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +126,22 @@ pub enum ListLayout {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OpenTarget {
     File { path: String },
-    Node { id: String },
+    Node {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    Viewer {
+        hashes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compare: bool,
+    },
     Blob { hash: String },
     Url { href: String },
     Page { id: String, param: Option<String> },
@@ -149,6 +196,14 @@ pub enum ViewNode {
         when: Option<String>,
         #[serde(default)]
         collapsible: bool,
+        #[serde(default = "section_open", skip_serializing_if = "is_true")]
+        open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead: Option<Box<ViewNode>>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        emphasis: SectionEmphasis,
+        #[serde(default, skip_serializing_if = "is_default")]
+        surface: SurfaceStyle,
         #[serde(default)]
         actions: Vec<ViewNode>,
         #[serde(default)]
@@ -162,6 +217,10 @@ pub enum ViewNode {
         empty: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         group_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_meta: Option<String>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        surface: SurfaceStyle,
         #[serde(default)]
         layout: ListLayout,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +240,10 @@ pub enum ViewNode {
         progress: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         progress_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aspect: Option<String>,
         action: Option<ViewAction>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         actions: Vec<ViewNode>,
@@ -264,22 +327,35 @@ pub enum ViewNode {
         on_submit: ViewAction,
         #[serde(skip_serializing_if = "Option::is_none")]
         on_change: Option<ViewAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
     },
     Button {
         label: String,
         #[serde(default)]
         primary: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        variant: ButtonVariant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled: Option<String>,
         action: ViewAction,
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<String>,
     },
 }
 
+fn section_open() -> bool { true }
+fn is_true(value: &bool) -> bool { *value }
+fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+
 impl ViewNode {
     pub fn when(&self) -> Option<&str> {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
-            | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. } => when.as_deref(),
+            | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
+            | Self::Input { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
         }
@@ -343,7 +419,18 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
     }
     if let Some(footer) = &spec.footer {
         check_text(Some(&footer.summary), "/footer/summary")?;
-        check_text(footer.detail.as_deref(), "/footer/detail")?;
+        match &footer.detail {
+            Some(FooterDetail::Text(text)) => check_text(Some(text), "/footer/detail")?,
+            Some(FooterDetail::Segments(segments)) => {
+                if !(1..=4).contains(&segments.len()) {
+                    return Err(invalid("/footer/detail", "expected one to four detail segments"));
+                }
+                for (i, segment) in segments.iter().enumerate() {
+                    check_text(Some(segment), &format!("/footer/detail/{i}"))?;
+                }
+            }
+            None => {}
+        }
         for (field, control) in [("primary", Some(footer.primary.as_ref())),
             ("issue_action", footer.issue_action.as_deref())]
         {
@@ -407,19 +494,31 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     let text = |s: Option<&str>, field: &str| check_text(s, &format!("{path}/{field}"));
     if !matches!(node, ViewNode::Notice(_)) && let Some(when) = node.when() { binding(when, "when")?; }
     match node {
-        ViewNode::Section { title, summary, modified, actions, children, .. } => {
+        ViewNode::Section { title, summary, modified, collapsible, open, lead, emphasis, actions, children, .. } => {
+            if !open && !collapsible {
+                return Err(invalid(&format!("{path}/open"), "a closed section must be collapsible"));
+            }
+            if *collapsible && *emphasis == SectionEmphasis::Title {
+                return Err(invalid(&format!("{path}/emphasis"), "a title section cannot be collapsible"));
+            }
+            if let Some(lead) = lead {
+                if *collapsible {
+                    return Err(invalid(&format!("{path}/lead"), "a collapsible section cannot have a lead control"));
+                }
+                child(lead, "lead", &["choice", "button"], counts)?;
+            }
             text(title.as_deref(), "title")?;
             text(summary.as_deref(), "summary")?;
             if let Some(modified) = modified { binding(modified, "modified")?; }
-            check_controls(actions, &format!("{path}/actions"), &["button", "choice", "toggle"],
+            check_controls(actions, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
                 child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption"], counts)?;
             }
         }
-        ViewNode::List { source, key, empty, group_by, layout, template, templates } => {
+        ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates, .. } => {
             binding(source, "source")?;
-            for (expr, name) in [(key, "key"), (group_by, "group_by")] {
+            for (expr, name) in [(key, "key"), (group_by, "group_by"), (group_meta, "group_meta")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
             text(empty.as_deref(), "empty")?;
@@ -435,12 +534,12 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 }
             }
             let kinds: &[_] = if *layout == ListLayout::Tiles { &["item"] }
-                else { &["field", "item", "notice", "caption"] };
+                else { &["field", "item", "notice", "text", "caption"] };
             for (i, template) in templates.iter().enumerate() {
                 child(template, &format!("templates/{i}"), kinds, counts)?;
             }
         }
-        ViewNode::Item { title, subtitle, image, status, leading, value, progress, progress_text, action: click, actions, .. } => {
+        ViewNode::Item { title, subtitle, image, status, leading, value, progress, progress_text, selected, aspect, action: click, actions, .. } => {
             for (value, field) in [(Some(title.as_str()), "title"), (subtitle.as_deref(), "subtitle"),
                 (image.as_deref(), "image"), (status.as_deref(), "status"), (leading.as_deref(), "leading"),
                 (value.as_deref(), "value"), (progress_text.as_deref(), "progress_text")] {
@@ -452,6 +551,8 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 return Err(invalid(&format!("{path}/status"), "unknown item status"));
             }
             if let Some(value) = progress { binding(value, "progress")?; }
+            if let Some(selected) = selected { binding(selected, "selected")?; }
+            check_aspect(aspect.as_deref(), path)?;
             if let Some(click) = click { action(click, "action")?; }
             check_controls(actions, &format!("{path}/actions"), &["toggle", "number", "button", "choice"],
                 depth + 1, counts, tools)?;
@@ -486,9 +587,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
         }
         ViewNode::Image { src, aspect } => {
             text(Some(src), "src")?;
-            if aspect.as_deref().is_some_and(|s| image_aspect(s).is_none()) {
-                return Err(invalid(&format!("{path}/aspect"), "expected a positive width:height ratio"));
-            }
+            check_aspect(aspect.as_deref(), path)?;
         }
         ViewNode::Toggle { value, on_change } => {
             binding(value, "value")?;
@@ -525,9 +624,16 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             action(on_submit, "on_submit")?;
             if let Some(change) = on_change { action(change, "on_change")?; }
         }
-        ViewNode::Button { label, primary, action: click, .. } => {
+        ViewNode::Button { label, primary, variant, icon, disabled, action: click, .. } => {
             text(Some(label), "label")?;
-            if *primary && std::mem::replace(&mut counts.1, true) {
+            if *primary && *variant == ButtonVariant::Ghost {
+                return Err(invalid(&format!("{path}/variant"), "a primary button cannot use the ghost variant"));
+            }
+            if icon.as_deref().is_some_and(|name| !BUTTON_ICONS.contains(&name)) {
+                return Err(invalid(&format!("{path}/icon"), "unknown button icon"));
+            }
+            if let Some(expr) = disabled { binding(expr, "disabled")?; }
+            if (*primary || *variant == ButtonVariant::Primary) && std::mem::replace(&mut counts.1, true) {
                 return Err(invalid(&format!("{path}/primary"), "only one primary button is allowed"));
             }
             action(click, "action")?;
@@ -535,6 +641,24 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     }
     Ok(())
 }
+
+fn check_aspect(aspect: Option<&str>, path: &str) -> Check {
+    if aspect.is_some_and(|s| image_aspect(s).is_none()) {
+        return Err(invalid(&format!("{path}/aspect"), "expected a positive width:height ratio"));
+    }
+    Ok(())
+}
+
+// Serialized names of vf_gpui::scene::IconId.
+const BUTTON_ICONS: &[&str] = &[
+    "sidebar", "inspector", "plus", "compose", "chev_down", "chev_right", "chev_left", "branch",
+    "fork", "check", "check_circle", "x", "shield", "shield_check", "lifebuoy", "plugins",
+    "arrow_down", "stop", "terminal", "file", "file_plus", "pencil", "eye", "undo",
+    "copy", "more", "spark", "chip", "logout", "warning", "clock", "sliders",
+    "image", "user", "globe", "box", "pause", "diff", "retry", "team",
+    "chat", "star", "agent", "external", "reply", "maximize", "steps", "unload",
+    "handoff", "arrow_up", "at", "folder", "checklist", "lock", "sun", "power",
+];
 
 fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool, bool)) -> Check {
     let expr = |value: &str, field: &str| parse_expr(value, &EvalBudget::default())
@@ -569,7 +693,18 @@ fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool,
                 Ok(())
             }
             OpenTarget::File { path } => text(path, "target/path"),
-            OpenTarget::Node { id } => text(id, "target/id"),
+            OpenTarget::Node { id, session, branch } => {
+                text(id, "target/id")?;
+                if let Some(session) = session { text(session, "target/session")?; }
+                if let Some(branch) = branch { text(branch, "target/branch")?; }
+                Ok(())
+            }
+            OpenTarget::Viewer { hashes, labels, index, .. } => {
+                expr(hashes, "target/hashes")?;
+                if let Some(labels) = labels { expr(labels, "target/labels")?; }
+                if let Some(index) = index { expr(index, "target/index")?; }
+                Ok(())
+            }
             OpenTarget::Blob { hash } => text(hash, "target/hash"),
             OpenTarget::Page { id, param } => {
                 if id.trim().is_empty() {
@@ -792,6 +927,17 @@ mod tests {
             "kind":"open","target":{"kind":"page","id":" "}
         }});
         assert!(validate_control(button).unwrap_err().ends_with("/target/id"));
+    }
+
+    #[test]
+    fn section_lead_uses_the_same_depth_budget_as_other_controls() {
+        let node: ViewNode = serde_json::from_value(json!({
+            "kind":"section",
+            "lead":{"kind":"button","label":"Open","action":{"kind":"compose","text":"Open"}}
+        })).unwrap();
+        let check = |depth| check_node(&node, "/section", &["section"], depth, &mut (0, false), &|_| (false, false));
+        check(MAX_VIEW_DEPTH - 1).unwrap();
+        assert_eq!(check(MAX_VIEW_DEPTH).unwrap_err().pointer, "/section/lead");
     }
 
     #[test]

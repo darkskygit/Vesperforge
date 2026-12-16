@@ -41,6 +41,25 @@ pub enum RunProgressStage {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePluginTask {
+    pub call_node_id: i64,
+    pub session_uid: String,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginViewPatch {
     pub plugin_id: String,
@@ -58,6 +77,8 @@ pub struct PluginViewPatch {
     pub receipt_appended: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_receipts: Vec<crate::tree::PluginReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tasks: Option<Vec<ActivePluginTask>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

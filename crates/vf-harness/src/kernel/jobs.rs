@@ -1,6 +1,6 @@
 //! Managed background job lifecycle, bounded output ring buffers, and exit wakeups.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,9 +9,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
-use vf_harness_proto::events::{ContentPart, Envelope, RunProgressStage, ServerEvent};
+use vf_harness_proto::events::{ActivePluginTask, ContentPart, Envelope, RunProgressStage, ServerEvent};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
-use vf_harness_proto::jobs::{JobStatus, JobView, JobWakeMeta};
+use vf_harness_proto::jobs::{BackendProgress, JobStatus, JobView, JobWakeMeta};
 use vf_harness_proto::tree::{NodeKind, SessionAddr};
 
 use crate::builtin::job_tools::{JobStartArgs, JobStopArgs, JobWaitArgs};
@@ -1764,6 +1764,64 @@ struct BackendTask {
     started: i64,
 }
 
+struct ActiveTaskProgress {
+    plugin: String,
+    workspace: Option<PathBuf>,
+    task: ActivePluginTask,
+}
+
+#[derive(Default)]
+pub(super) struct ActiveTasks(Mutex<BTreeMap<i64, ActiveTaskProgress>>);
+
+impl ActiveTasks {
+    fn snapshot(tasks: &BTreeMap<i64, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) -> Vec<ActivePluginTask> {
+        tasks.values().filter(|entry| entry.workspace.as_deref() == root && entry.plugin == plugin)
+            .map(|entry| entry.task.clone()).collect()
+    }
+
+    pub(super) fn view(&self, root: Option<&Path>, plugin: &str) -> Vec<ActivePluginTask> {
+        Self::snapshot(&lock(&self.0), root, plugin)
+    }
+}
+
+struct ActiveTaskGuard<'a> {
+    kernel: &'a SessionKernel,
+    call: i64,
+}
+
+impl ActiveTaskGuard<'_> {
+    fn publish(&self, tasks: &BTreeMap<i64, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) {
+        self.kernel.patch_view(root, plugin, |patch| {
+            patch.active_tasks = Some(ActiveTasks::snapshot(tasks, root, plugin));
+        });
+    }
+
+    fn stage(&self, index: usize, stage: &str, progress: Option<&BackendProgress>) {
+        let mut tasks = lock(&self.kernel.inner.active_tasks.0);
+        let entry = tasks.get_mut(&self.call).expect("active task is registered");
+        let mut task = entry.task.clone();
+        task.stage = Some(stage.into());
+        task.item_index = Some((index + 1) as u32);
+        task.completed = progress.and_then(|p| p.step).and_then(|n| u32::try_from(n).ok());
+        task.total = progress.and_then(|p| p.total_steps).and_then(|n| u32::try_from(n).ok());
+        task.queue_position = progress.and_then(|p| p.queue_position).and_then(|n| u32::try_from(n).ok());
+        if task != entry.task {
+            entry.task = task;
+            let entry = &tasks[&self.call];
+            self.publish(&tasks, entry.workspace.as_deref(), &entry.plugin);
+        }
+    }
+}
+
+impl Drop for ActiveTaskGuard<'_> {
+    fn drop(&mut self) {
+        let mut tasks = lock(&self.kernel.inner.active_tasks.0);
+        if let Some(entry) = tasks.remove(&self.call) {
+            self.publish(&tasks, entry.workspace.as_deref(), &entry.plugin);
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct ImageBatch {
     items: Vec<VfImageItem>,
@@ -1918,6 +1976,26 @@ impl SessionKernel {
         self.drive_backend_task(backend.as_ref(), task, cancel).await
     }
 
+    fn track_backend_task(&self, task: &BackendTask) -> ActiveTaskGuard<'_> {
+        let progress = ActivePluginTask {
+            call_node_id: task.call,
+            session_uid: task.addr.session.clone(),
+            started_ms: task.started,
+            stage: Some("queued".into()),
+            completed: None,
+            total: None,
+            item_index: u32::try_from(task.batch.outputs.len() + 1).ok()
+                .filter(|_| task.batch.outputs.len() < task.batch.items.len()),
+            item_count: Some(task.batch.items.len() as u32),
+            queue_position: None,
+        };
+        let guard = ActiveTaskGuard { kernel: self, call: task.call };
+        let mut tasks = lock(&self.inner.active_tasks.0);
+        tasks.insert(task.call, ActiveTaskProgress { plugin: task.plugin.clone(), workspace: task.workspace.clone(), task: progress });
+        guard.publish(&tasks, task.workspace.as_deref(), &task.plugin);
+        guard
+    }
+
     async fn drive_backend_task(
         &self, backend: &dyn ImageBackend, mut task: BackendTask, mut cancel: watch::Receiver<bool>,
     ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
@@ -1939,11 +2017,13 @@ impl SessionKernel {
         let publish = |job: &JobView| self.emit_volatile(&addr, Some(run), ServerEvent::JobUpdated {
             session_uid: addr.session.clone(), branch_id: addr.branch.clone(), job: job.clone(),
         });
+        let active = self.track_backend_task(&task);
         publish(&view);
         let mut result = Ok(());
         for index in task.batch.outputs.len()..task.batch.items.len() {
             let item = task.batch.items[index].clone();
-            match self.drive_image_item(backend, &mut task, &view, index, item, &mut cancel, drain.as_mut(), &mut interval).await? {
+            active.stage(index, "queued", None);
+            match self.drive_image_item(backend, &mut task, &view, &active, index, item, &mut cancel, drain.as_mut(), &mut interval).await? {
                 Ok(output) => {
                     task.batch.outputs.push(output);
                     task.job_id = None;
@@ -1966,6 +2046,7 @@ impl SessionKernel {
             Err(_) => JobStatus::Exited { exit_code: Some(1) },
         };
         view.ended_ms = Some(db::now_ms());
+        drop(active);
         publish(&view);
         let mut lines: Vec<String> = task.batch.summary_header.into_iter().collect();
         let mut attachments = Vec::new();
@@ -1983,7 +2064,7 @@ impl SessionKernel {
     }
 
     async fn drive_image_item(
-        &self, backend: &dyn ImageBackend, task: &mut BackendTask, view: &JobView, index: usize,
+        &self, backend: &dyn ImageBackend, task: &mut BackendTask, view: &JobView, active: &ActiveTaskGuard<'_>, index: usize,
         item: VfImageItem, cancel: &mut watch::Receiver<bool>, mut drain: std::pin::Pin<&mut impl Future<Output = ()>>,
         interval: &mut tokio::time::Interval,
     ) -> Result<Result<(String, ToolAttachment), String>, KernelError> {
@@ -2012,6 +2093,7 @@ impl SessionKernel {
                 })?;
                 stopping = true;
             }
+            if stopping { active.stage(index, "stopping", None); }
             if stopping && !harvest_after_cancel {
                 let Some(id) = task.job_id.as_deref() else { break Ok(Err(IMAGE_CANCELLED.into())); };
                 let cancelled = tokio::select! {
@@ -2094,6 +2176,7 @@ impl SessionKernel {
                         "queued" | "running" => {
                             if stopping { break Ok(Err(IMAGE_CANCELLED.into())); }
                             if let Some(progress) = job.progress {
+                                active.stage(index, &progress.stage, Some(&progress));
                                 self.emit_volatile(&task.addr, Some(task.run), super::driver::progress_event(
                                     &task.addr, task.run, task.epoch, Progress {
                                         stage: RunProgressStage::WaitingJob {
