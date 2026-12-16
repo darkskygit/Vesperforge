@@ -27,6 +27,11 @@ struct EngramLayerInput {
     std::optional<Array> fp8_weights;    // [total_rows, cols * head_dim] uint8 (E4M3FN)
     std::optional<Array> ue8m0_scales;   // [total_rows, cols * (head_dim / 32)] uint8 (UE8M0)
     std::optional<Array> token_mask;     // [total_rows] bool (true = text, false = image/masked)
+    std::optional<Array> affine_weights = std::nullopt;
+    std::optional<Array> affine_scales = std::nullopt;
+    std::optional<Array> affine_biases = std::nullopt;
+    int affine_bits = 0;
+    int affine_group_size = 0;
 };
 
 struct EngramBatchInput {
@@ -65,7 +70,9 @@ struct EngramBatchInput {
         };
         const auto& input = it->second;
         return EngramLayerInput{reorder(input.embeddings_bf16), reorder(input.fp8_weights),
-                                reorder(input.ue8m0_scales), reorder(input.token_mask)};
+                                reorder(input.ue8m0_scales), reorder(input.token_mask),
+                                reorder(input.affine_weights), reorder(input.affine_scales),
+                                reorder(input.affine_biases), input.affine_bits, input.affine_group_size};
     }
 };
 
@@ -136,9 +143,17 @@ inline Array apply_engram(const Array& h,
                           const std::string& layer_prefix,
                           const Config& cfg,
                           bool exact_lanes = false) {
-    Array emb_bf16 = input.embeddings_bf16
-                         ? *input.embeddings_bf16
-                         : detail::dequantize_engram_fp8_gpu(*input.fp8_weights, *input.ue8m0_scales);
+    Array emb_bf16 = [&] {
+        if (input.embeddings_bf16) return *input.embeddings_bf16;
+        if (input.affine_weights) {
+            if (!input.affine_scales || !input.affine_biases || input.affine_bits <= 0 || input.affine_group_size <= 0) {
+                throw std::invalid_argument("invalid affine DeepSeek Engram input");
+            }
+            return mx::dequantize(*input.affine_weights, *input.affine_scales, *input.affine_biases,
+                                  input.affine_group_size, input.affine_bits, "affine", std::nullopt, mx::bfloat16);
+        }
+        return detail::dequantize_engram_fp8_gpu(*input.fp8_weights, *input.ue8m0_scales);
+    }();
     if (emb_bf16.dtype() != mx::bfloat16) {
         emb_bf16 = mx::astype(emb_bf16, mx::bfloat16);
     }

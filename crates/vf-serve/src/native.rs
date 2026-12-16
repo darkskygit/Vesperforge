@@ -906,8 +906,8 @@ impl NativeText {
                 .as_ref()
                 .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
                 .map_or(0, |_| manifest.vision_bytes());
-            let memory = load_policy::deepseek41_lane_memory(
-                &manifest.config, load_policy::deepseek41_cone_enabled(), streams,
+            let memory = load_policy::deepseek41_lane_memory_for_manifest(
+                &manifest, load_policy::deepseek41_cone_enabled(), streams,
             );
             let shared_cone = if streams > text_engine::MAX_BATCH {
                 memory.prefill_cone_bytes(streams)

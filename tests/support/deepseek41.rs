@@ -97,6 +97,68 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    #[allow(dead_code)]
+    pub fn write_equivalent_engram(&self, affine_bits: Option<usize>) {
+        const ROWS: usize = 128;
+        const WIDTH: usize = 256;
+        const GROUPS: usize = WIDTH / 32;
+        let mut tables = Shard::default();
+        for layer in 0..2 {
+            let name = format!("language_model.layers.{layer}.engram.embed");
+            // Encode the row ID across each group's codes and vary its scale by group.
+            let code = |i: usize| {
+                let row = i / WIDTH;
+                let col = i % WIDTH;
+                (((row >> (3 * (col % 3))) + col / 3 + layer) & 7) as u8
+            };
+            let shift = |i: usize| (i % GROUPS + i / GROUPS % 2 + layer) as i32 - 13;
+            if let Some(bits) = affine_bits {
+                assert!(matches!(bits, 4 | 8));
+                let scale = |i| 2.0f32.powi(shift(i));
+                let bf16 = |v: f32| (v.to_bits() >> 16) as u16;
+                let base = if bits == 4 { 7 } else { 128 };
+                // Both layouts represent (8 + code) * scale exactly.
+                tables.tensor(
+                    &format!("{name}.weight"),
+                    "U32",
+                    &[ROWS, WIDTH * bits / 32],
+                    (0..ROWS * WIDTH).step_by(8 / bits).map(|i| {
+                        let low = base + code(i);
+                        if bits == 4 { low | ((base + code(i + 1)) << 4) } else { low }
+                    }),
+                );
+                tables.bf16(&format!("{name}.scales"), &[ROWS, GROUPS], |i| bf16(scale(i)));
+                tables.bf16(&format!("{name}.biases"), &[ROWS, GROUPS], |i| {
+                    bf16((8.0 - f32::from(base)) * scale(i))
+                });
+            } else {
+                tables.tensor(
+                    &format!("{name}.weight"), "F8_E4M3", &[ROWS, WIDTH],
+                    (0..ROWS * WIDTH).map(|i| 0x50 + code(i)),
+                );
+                tables.tensor(
+                    &format!("{name}.scale"), "F8_E8M0", &[ROWS, GROUPS],
+                    (0..ROWS * GROUPS).map(|i| (127 + shift(i)) as u8),
+                );
+            }
+        }
+        let sidecar = self.0.join("engram/1.safetensors");
+        if affine_bits.is_some() {
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_dir(self.0.join("engram")).unwrap();
+            let shard = "affine-engram.safetensors";
+            tables.write(&self.0.join(shard));
+            let index_path = self.0.join("model.safetensors.index.json");
+            let mut index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+            index["weight_map"].as_object_mut().unwrap().extend(
+                tables.header.into_keys().map(|name| (name, json!(shard))),
+            );
+            fs::write(index_path, index.to_string()).unwrap();
+        } else {
+            tables.write(&sidecar);
+        }
+    }
+
     pub fn add_dspark(&self, legacy: bool) {
         let cfg_path = self.0.join("config.json");
         let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();

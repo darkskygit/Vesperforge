@@ -24,7 +24,7 @@ mod inkling2_runtime;
 use crate::{
     context_store::segment::CELL_BYTES,
     deepseek41_engram::DeepSeek41EngramHasher,
-    deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, PinnedShard, RowTableReader},
+    deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat, PinnedShard, RowTableReader},
     engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamGuard, StreamMode},
     gguf,
     glm_embed, load_policy,
@@ -799,12 +799,20 @@ pub struct OwnedVisionSpan {
 struct DeepSeekEngram {
     hasher: DeepSeek41EngramHasher,
     rows: RowTableReader,
+    format: EngramFormat,
     generation: AtomicU64,
     row_counts: [u64; 2],
     prefill_rows: usize,
 }
 
 impl DeepSeekEngram {
+    fn affine_params(&self) -> (u32, u32) {
+        match self.format {
+            EngramFormat::Fp8 => (0, 0),
+            EngramFormat::Affine { bits, group_size } => (bits, group_size),
+        }
+    }
+
     fn hash(&self, table: usize, tokens: &[u32], history: [Option<u32>; 3]) -> impl Iterator<Item = u64> {
         let rows = self.hasher.hash_rows(crate::deepseek41_engram::LAYER_IDS[table], tokens, history, &[]);
         let production = self.row_counts == crate::deepseek41_engram::TABLE_ROWS;
@@ -835,7 +843,7 @@ impl DeepSeekEngram {
                 let shard = pinned_files.get(extent_path).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotFound,
-                        format!("unpinned DeepSeek Engram sidecar {}", extent_path.display()),
+                        format!("unpinned DeepSeek Engram shard {}", extent_path.display()),
                     )
                 })?;
                 Ok(shard.clone())
@@ -843,7 +851,14 @@ impl DeepSeekEngram {
         )
         .map_err(|err| file_error(path, err))?;
         let prefill_rows = deepseek41_prefill_rows(&manifest.config, streams);
-        Ok(Self { hasher, rows, generation: AtomicU64::new(0), row_counts: manifest.config.engram_num_embeddings, prefill_rows })
+        Ok(Self {
+            hasher,
+            rows,
+            format: manifest.engram_format(),
+            generation: AtomicU64::new(0),
+            row_counts: manifest.config.engram_num_embeddings,
+            prefill_rows,
+        })
     }
 }
 
@@ -859,12 +874,13 @@ struct DeepSeekEngramLane {
 
 type DeepSeekEngramRead = unsafe extern "C" fn(
     *const c_void, u32, *const DeepSeekEngramLane, usize, *mut u8, *mut u8, *mut u8,
-    *mut c_char, usize,
+    *mut u8, *mut c_char, usize,
 ) -> bool;
 
 unsafe extern "C" fn deepseek_engram_read(
     reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize,
-    weights: *mut u8, scales: *mut u8, mask: *mut u8, error: *mut c_char, capacity: usize,
+    weights: *mut u8, scales: *mut u8, biases: *mut u8, mask: *mut u8,
+    error: *mut c_char, capacity: usize,
 ) -> bool {
     // The native graph consumes both tables in layer order on its device owner thread.
     let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
@@ -896,11 +912,30 @@ unsafe extern "C" fn deepseek_engram_read(
             }
         }
         let fetched = engram.rows.fetch_rows_ordered(table, generation, &rows)?;
-        let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * 256) };
-        let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * 8) };
-        for (row, payload) in fetched.chunks_exact(264).enumerate() {
-            weights[row * 256..][..256].copy_from_slice(&payload[..256]);
-            scales[row * 8..][..8].copy_from_slice(&payload[256..]);
+        match engram.format {
+            EngramFormat::Fp8 => {
+                let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * 256) };
+                let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * 8) };
+                for (row, payload) in fetched.chunks_exact(264).enumerate() {
+                    weights[row * 256..][..256].copy_from_slice(&payload[..256]);
+                    scales[row * 8..][..8].copy_from_slice(&payload[256..]);
+                }
+            }
+            EngramFormat::Affine { bits, group_size } => {
+                if biases.is_null() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing DeepSeek Engram bias buffer"));
+                }
+                let w_bytes = 256 * bits as usize / 8;
+                let s_bytes = 256 / group_size as usize * 2;
+                let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * w_bytes) };
+                let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * s_bytes) };
+                let biases = unsafe { std::slice::from_raw_parts_mut(biases, rows.len() * s_bytes) };
+                for (row, payload) in fetched.chunks_exact(engram.format.row_bytes()).enumerate() {
+                    weights[row * w_bytes..][..w_bytes].copy_from_slice(&payload[..w_bytes]);
+                    scales[row * s_bytes..][..s_bytes].copy_from_slice(&payload[w_bytes..w_bytes + s_bytes]);
+                    biases[row * s_bytes..][..s_bytes].copy_from_slice(&payload[w_bytes + s_bytes..]);
+                }
+            }
         }
         let image_id = engram.hasher.image_token_id() as i32;
         let mask = unsafe { std::slice::from_raw_parts_mut(mask, rows.len() / 24) };
@@ -1015,9 +1050,10 @@ impl DeepSeekLayerHost {
                                  mask.words.as_ptr(), mask.words.len(), err, cap)
             })?;
         }
+        let (bits, group_size) = host._engram.affine_params();
         unsafe {
             vf_dsv41_finish(host.native.as_ptr(), (&*host._engram as *const DeepSeekEngram).cast(),
-                            deepseek_engram_read, deepseek_engram_start_deferred, 0, 0);
+                            deepseek_engram_read, deepseek_engram_start_deferred, 0, 0, bits, group_size);
         }
         Ok(host)
     }
@@ -2261,7 +2297,7 @@ impl TextModel {
 
     /// Load a DeepSeek V4.1 checkpoint using pinned file descriptors across
     /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
-    /// and Engram sidecar binding.
+    /// and Engram table binding.
     /// Load a DeepSeek V4.1 checkpoint with an optional explicit MTP/DSpark override.
     pub fn load_deepseek41_with_mtp(
         path: &Path,
@@ -2664,9 +2700,11 @@ impl TextModel {
         }
         let digest = |bytes: &[u8]| u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let engram = model.deepseek_engram.as_deref().expect("DeepSeek Engram reader");
+        let (bits, group_size) = engram.affine_params();
         unsafe {
             vf_dsv41_finish(native, (engram as *const DeepSeekEngram).cast(), deepseek_engram_read,
-                deepseek_engram_start_deferred, digest(&source), digest(&model.effective_weight_fingerprint));
+                deepseek_engram_start_deferred, digest(&source), digest(&model.effective_weight_fingerprint),
+                bits, group_size);
         }
         native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) })?;
         let resident = unsafe { vf_text_model_weight_bytes(native) };
@@ -8641,6 +8679,7 @@ unsafe extern "C" {
     fn vf_dsv41_finish(
         model: *mut c_void, reader: *const c_void, read: DeepSeekEngramRead,
         start_deferred: unsafe extern "C" fn(*const c_void) -> bool, weight_digest: u64, config_digest: u64,
+        engram_bits: u32, engram_group_size: u32,
     );
 
     fn vf_glm_set_stream_embedding(
@@ -8934,6 +8973,38 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_affine_engram_matches_fp8_prefill_and_decode() {
+        let tokens: Vec<u32> = (0..257).map(|i| 9 + i % 101).collect();
+        let trace = |fixture: &deepseek41_fixture::Fixture| {
+            let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+            let mut session = model.session(512).unwrap();
+            session.set_plan(Plan::EXACT).unwrap();
+            let prefill = session.prefill(&tokens).unwrap();
+            let decode = session.decode(prefill.token_id).unwrap();
+            [prefill, decode].map(|output| {
+                assert!(output.logits.iter().all(|value| value.is_finite()));
+                (output.token_id, output.logits.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+            })
+        };
+
+        let (fp8, _) = deepseek41_fixture::Fixture::new();
+        let stock = trace(&fp8);
+        fp8.write_equivalent_engram(None);
+        let reference = trace(&fp8);
+        for (stage, (patterned, stock)) in ["prefill", "decode"].into_iter().zip(reference.iter().zip(&stock)) {
+            assert_ne!(patterned.1, stock.1, "{stage} logits must depend on the Engram data");
+        }
+        for bits in [4, 8] {
+            let (affine, _) = deepseek41_fixture::Fixture::new();
+            affine.write_equivalent_engram(Some(bits));
+            let output = trace(&affine);
+            for (stage, (actual, expected)) in ["prefill", "decode"].into_iter().zip(output.iter().zip(&reference)) {
+                assert_eq!(actual, expected, "{bits}-bit affine Engram {stage} must match FP8 at 0 ULP");
+            }
+        }
+    }
+
+    #[test]
     fn deepseek_wide_sampled_decode_matches_independent_sessions() {
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let model = TextModel::load_batch_streams_with(&fixture.0, 32, |_| Ok(())).unwrap();
@@ -8963,7 +9034,7 @@ mod tests {
     fn deepseek_zero_draft_error_keeps_wide_sessions_ready_for_retry() {
         unsafe extern "C" fn fail_engram(
             _: *const c_void, _: u32, _: *const DeepSeekEngramLane, _: usize, _: *mut u8,
-            _: *mut u8, _: *mut u8, error: *mut c_char, capacity: usize,
+            _: *mut u8, _: *mut u8, _: *mut u8, error: *mut c_char, capacity: usize,
         ) -> bool {
             let message = b"test Engram read failure\0";
             if capacity >= message.len() {
@@ -8992,11 +9063,12 @@ mod tests {
 
         let digest = |hash: &[u8; 32]| u64::from_le_bytes(hash[..8].try_into().unwrap());
         let engram = model.deepseek_engram.as_deref().unwrap();
+        let (bits, group_size) = engram.affine_params();
         let bind_reader = |read| unsafe {
             vf_dsv41_finish(
                 model.native.as_ptr(), (engram as *const DeepSeekEngram).cast(), read,
                 deepseek_engram_start_deferred, digest(&model.source_weight_fingerprint.unwrap()),
-                digest(&model.effective_weight_fingerprint),
+                digest(&model.effective_weight_fingerprint), bits, group_size,
             );
         };
         let mut lanes: Vec<_> = batch.iter_mut().zip(&seeds).map(|(lane, &seed)| (lane, seed, 1)).collect();

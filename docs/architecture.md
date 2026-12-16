@@ -221,7 +221,8 @@ more time to complete, which lowers reported `engram_wait_ms`. Use the default
 asynchronous route to measure end-to-end throughput.
 
 The checkpoint manifest selects one copy of each Engram projection.
-The external tables stream directly from the two SafeTensors extents with
+Engram tables stream directly from two SafeTensors extents per FP8 sidecar table
+or three extents per affine main-shard table. Both layouts use
 deferred async lookahead across both tables (`0` and `1`) on both cohort and
 single-session prefill paths and share an evictable cache.
 `VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` sets its budget, which defaults to

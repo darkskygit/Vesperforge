@@ -110,9 +110,12 @@ Each format loads every variant except these:
   `model.safetensors.index.json`, it reads `model.safetensors`). Every
   checkpoint, including a `BF16` one, needs packed Engram tensors: main shards
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
-  `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
-  table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
-  (`F8_E8M0`). Official upstream `FP8`/`FP4` snapshots do not load directly:
+  `engram.wkv.scales` (`U8`). Both tables can use sidecar shards under `engram/`
+  with `engram.embed.weight` (`F8_E4M3`) and `engram.embed.scale` (`F8_E8M0`),
+  or main shards with affine `engram.embed.weight` (`U32`),
+  `engram.embed.scales` and `engram.embed.biases` (both `BF16`). Affine tables
+  share the same bit width (2, 4 or 8) and group size (32, 64 or 128).
+  Official upstream `FP8`/`FP4` snapshots do not load directly:
   convert them once with `vesperforge quantize` (see
   [Convert a checkpoint](#convert-a-checkpoint)).
 - Ling-3.2-air loads the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`,

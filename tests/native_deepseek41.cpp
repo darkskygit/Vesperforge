@@ -925,6 +925,48 @@ void test_gate_a_official_oracle() {
             require_true(std::fabs(out0_f.data<float>()[i] - ref_e[i]) <= 1e-2f, "Engram row 0 ref mismatch");
         }
     }
+    // Affine rows and their image mask follow a ragged cohort's lane order.
+    {
+        constexpr int layer = 1;
+        constexpr int group_size = 32;
+        constexpr int bits = 4;
+        const auto model = build_mini_model(cfg, 210u);
+        const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        const auto dense = synth_array({3, width}, mx::bfloat16, 211u, 0.5f);
+        const auto packed = mx::quantize(dense, group_size, bits, "affine");
+        const std::array<uint8_t, 3> mask{1, 0, 1};
+        EngramBatchInput batch;
+        batch.by_layer.emplace(layer, EngramLayerInput{
+            .token_mask = Array(mask.data(), {3}, mx::bool_),
+            .affine_weights = packed[0],
+            .affine_scales = packed[1],
+            .affine_biases = packed[2],
+            .affine_bits = bits,
+            .affine_group_size = group_size,
+        });
+        const std::array<size_t, 2> caller_by_lane{1, 0};
+        const std::array<int, 2> lane_lengths{1, 2};
+        const auto affine = batch.resolve(layer, 0, caller_by_lane, lane_lengths);
+        require_true(affine.has_value(), "missing affine Engram layer");
+
+        const auto dequantized = mx::dequantize(packed[0], packed[1], packed[2],
+                                               group_size, bits, "affine", std::nullopt, mx::bfloat16);
+        const std::array<int, 3> row_order{2, 0, 1};
+        const std::array<uint8_t, 3> reordered_mask{1, 1, 0};
+        const EngramLayerInput reference{
+            .embeddings_bf16 = mx::take(dequantized, Array(row_order.data(), {3}, mx::int32), 0),
+            .token_mask = Array(reordered_mask.data(), {3}, mx::bool_),
+        };
+        const auto h = synth_array({3, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16, 212u, 0.5f);
+        const auto out = apply_engram(h, *affine, model.weights, model.layer_key(layer), cfg, true);
+        const auto expected = apply_engram(h, reference, model.weights, model.layer_key(layer), cfg, true);
+        require_true(compare_exact_bf16(out, expected, "affine Engram reordered cohort").equal,
+                     "affine Engram must match reordered BF16 embeddings at 0 ULP");
+        const mx::Shape start{2, 0, 0}, end{3, cfg.hc_mult, cfg.hidden_size};
+        require_true(compare_exact_bf16(mx::slice(out, start, end), mx::slice(h, start, end),
+                                        "affine Engram image row").equal,
+                     "affine Engram must preserve the masked image row at 0 ULP");
+    }
     std::printf("[Gate A] PASS\n");
 }
 

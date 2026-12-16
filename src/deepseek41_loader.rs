@@ -533,12 +533,31 @@ fn read_pinned_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngramFormat {
+    Fp8,
+    Affine { bits: u32, group_size: u32 },
+}
+
+impl EngramFormat {
+    /// Payload bytes in one hash row for a validated Engram format.
+    pub const fn row_bytes(self) -> usize {
+        match self {
+            Self::Fp8 => ENGRAM_WIDTH + ENGRAM_WIDTH / MX_GROUP,
+            Self::Affine { bits, group_size } => {
+                ENGRAM_WIDTH * bits as usize / 8 + 2 * (ENGRAM_WIDTH / group_size as usize * 2)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DeepSeek41Manifest {
     pub config: DeepSeek41Config,
     tensors: BTreeMap<String, DeepSeek41Tensor>,
     quant: BTreeMap<String, QuantSpec>,
     tables: [RowTableSpec; 2],
+    engram_format: EngramFormat,
     files: Vec<PathBuf>,
     base_bytes: u64,
     vision_bytes: u64,
@@ -573,6 +592,7 @@ impl DeepSeek41Manifest {
         let mut pinned_files = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         let mut external = BTreeMap::new();
+        let mut engram_main = BTreeMap::new();
         let mut found = BTreeSet::new();
         let mut vision_bytes = 0u64;
         // Rotation signs stay out of the model: the loader packs them into masks.
@@ -598,6 +618,7 @@ impl DeepSeek41Manifest {
                     return Err(format!("unindexed model tensor {name}"));
                 }
                 let key = name.strip_prefix("language_model.").unwrap_or(name);
+                let engram_embed = key.contains(".engram.embed.");
                 if !sidecar && !include_mtp && key.starts_with("mtp.") {
                     // Keep the source fingerprint independent of which tensors we map.
                     adopted.insert(root.join(&relative), path.clone());
@@ -614,7 +635,7 @@ impl DeepSeek41Manifest {
                 }
                 let entry: Entry = serde_json::from_value(value.clone())
                     .map_err(|err| format!("invalid tensor {name}: {err}"))?;
-                if !sidecar && matches!(entry.dtype.as_str(), "F8_E4M3" | "F8_E8M0") {
+                if !sidecar && !engram_embed && matches!(entry.dtype.as_str(), "F8_E4M3" | "F8_E8M0") {
                     return Err(format!(
                         "unpacked microscaling tensor in main shards: {name}"
                     ));
@@ -631,13 +652,15 @@ impl DeepSeek41Manifest {
                     shape: entry.shape,
                     range: range.start as u64..range.end as u64,
                 };
-                if !sidecar {
+                if !sidecar && !engram_embed {
                     loaded.push(key.to_owned());
                 }
                 // Rotated groups load under their model names and keep their stored names.
-                let model_key = if sidecar { None } else { oqh::model_name(key) };
+                let model_key = if sidecar || engram_embed { None } else { oqh::model_name(key) };
                 let selected = if sidecar {
                     &mut external
+                } else if engram_embed {
+                    &mut engram_main
                 } else if oqh::is_signs(key) {
                     &mut signs
                 } else {
@@ -647,7 +670,7 @@ impl DeepSeek41Manifest {
                 if selected.insert(key.to_owned(), tensor).is_some() {
                     return Err(format!("duplicate checkpoint tensor {key}"));
                 }
-                if !sidecar || key.contains(".engram.embed.") {
+                if !sidecar || engram_embed {
                     adopted.insert(root.join(&relative), path.clone());
                     shard_adopted = true;
                 }
@@ -682,7 +705,7 @@ impl DeepSeek41Manifest {
                 oqh_masks.push(oqh::pack_signs(prefix, *spec, cols, &sign.dtype, &sign.shape, &bytes)?);
             }
         }
-        let (tables, table_bytes) = engram_specs(&config, &tensors, &external)?;
+        let (tables, table_bytes, engram_format) = engram_specs(&config, &tensors, &external, &engram_main)?;
         let quant = packed_projections(&tensors, oqh.as_ref())?;
         let mut base_bytes = 0u64;
         let mut woa8_savings = BTreeMap::new();
@@ -707,6 +730,7 @@ impl DeepSeek41Manifest {
             tensors,
             quant,
             tables,
+            engram_format,
             files: adopted.keys().cloned().collect(),
             base_bytes,
             vision_bytes,
@@ -814,6 +838,10 @@ impl DeepSeek41Manifest {
 
     pub fn engram_table_specs(&self) -> [RowTableSpec; 2] {
         self.tables.clone()
+    }
+
+    pub fn engram_format(&self) -> EngramFormat {
+        self.engram_format
     }
 
     /// Device bytes for weights and caller-projected execution buffers.
@@ -1038,9 +1066,18 @@ fn engram_specs(
     config: &DeepSeek41Config,
     main: &BTreeMap<String, DeepSeek41Tensor>,
     sidecar: &BTreeMap<String, DeepSeek41Tensor>,
-) -> Result<([RowTableSpec; 2], StreamableTableBytes), String> {
+    engram_main: &BTreeMap<String, DeepSeek41Tensor>,
+) -> Result<([RowTableSpec; 2], StreamableTableBytes, EngramFormat), String> {
+    for name in engram_main.keys().chain(sidecar.keys()) {
+        if let Some((prefix, _)) = name.split_once(".engram.embed.")
+            && !config.engram_layer_ids.iter().any(|layer| prefix == format!("layers.{layer}"))
+        {
+            return Err(format!("unexpected Engram tensor {name}"));
+        }
+    }
     let mut tables = Vec::new();
     let mut byte_len = 0;
+    let mut table_format = None;
     let geometry = config.geometry()?;
     let hidden = geometry.hidden_size as usize;
     let hc_mult = geometry.hc_mult as usize;
@@ -1066,44 +1103,82 @@ fn engram_specs(
                 get(sidecar, suffix, dtype, &shape)?;
             }
         }
-        if main
-            .keys()
-            .any(|name| name.starts_with(&format!("{prefix}.embed.")))
+        let table_prefix = format!("{prefix}.embed.");
+        let embeds = |source: &BTreeMap<String, DeepSeek41Tensor>| {
+            source.range(table_prefix.clone()..)
+                .take_while(|(name, _)| name.starts_with(&table_prefix))
+                .map(|(name, _)| name[table_prefix.len()..].to_owned())
+                .collect::<Vec<_>>()
+        };
+        let main_embeds = embeds(engram_main);
+        let sidecar_embeds = embeds(sidecar);
+        let affine = !main_embeds.is_empty();
+        let unexpected = || format!("unexpected Engram layout for layer {layer}");
+        if (affine && !sidecar_embeds.is_empty())
             || main.contains_key(&format!("{prefix}.wkv.scale"))
             || sidecar.contains_key(&format!("{prefix}.wkv.scales"))
         {
-            return Err(format!("unexpected Engram layout for layer {layer}"));
+            return Err(unexpected());
+        }
+        let (names, allowed) = if affine {
+            (main_embeds, &["weight", "scales", "biases"][..])
+        } else {
+            (sidecar_embeds, &["weight", "scale"][..])
+        };
+        if let Some(suffix) = names.iter().find(|name| !allowed.contains(&name.as_str())) {
+            return Err(format!("unexpected Engram tensor {table_prefix}{suffix}"));
         }
         let rows_usize = usize::try_from(rows).map_err(|err| err.to_string())?;
-        let weights = get(
-            sidecar,
-            "embed.weight",
-            "F8_E4M3",
-            &[rows_usize, ENGRAM_WIDTH],
-        )?;
-        let scales = get(
-            sidecar,
-            "embed.scale",
-            "F8_E8M0",
-            &[rows_usize, ENGRAM_WIDTH / MX_GROUP],
-        )?;
-        byte_len += weights.bytes() + scales.bytes();
+        let (format, parts) = if affine {
+            let cols = |suffix| {
+                engram_main.get(&format!("{table_prefix}{suffix}")).and_then(|tensor| {
+                    let [_, cols] = tensor.shape[..] else { return None };
+                    Some(cols)
+                }).ok_or_else(unexpected)
+            };
+            let packed_cols = cols("weight")?;
+            let groups = cols("scales")?;
+            let group_size = ENGRAM_WIDTH.checked_div(groups)
+                .filter(|size| matches!(size, 32 | 64 | 128) && ENGRAM_WIDTH % groups == 0)
+                .ok_or_else(unexpected)?;
+            let packed_bits = packed_cols.checked_mul(32).ok_or_else(unexpected)?;
+            let bits = packed_bits / ENGRAM_WIDTH;
+            if packed_bits % ENGRAM_WIDTH != 0 || !matches!(bits, 2 | 4 | 8) {
+                return Err(unexpected());
+            }
+            let weights = get(engram_main, "embed.weight", "U32", &[rows_usize, packed_cols])?;
+            let scales = get(engram_main, "embed.scales", "BF16", &[rows_usize, groups])?;
+            let biases = get(engram_main, "embed.biases", "BF16", &[rows_usize, groups])?;
+            (
+                EngramFormat::Affine { bits: bits as u32, group_size: group_size as u32 },
+                vec![(weights, packed_cols * 4), (scales, groups * 2), (biases, groups * 2)],
+            )
+        } else {
+            let weights = get(sidecar, "embed.weight", "F8_E4M3", &[rows_usize, ENGRAM_WIDTH])?;
+            let scales = get(sidecar, "embed.scale", "F8_E8M0", &[rows_usize, ENGRAM_WIDTH / MX_GROUP])?;
+            (EngramFormat::Fp8, vec![(weights, ENGRAM_WIDTH), (scales, ENGRAM_WIDTH / MX_GROUP)])
+        };
+        if *table_format.get_or_insert(format) != format {
+            return Err(unexpected());
+        }
+        byte_len += parts.iter().map(|(tensor, _)| tensor.bytes()).sum::<u64>();
         tables.push(RowTableSpec {
             table_id: table_id as u32,
             rows,
-            extents: [(weights, ENGRAM_WIDTH), (scales, ENGRAM_WIDTH / MX_GROUP)]
+            extents: parts.into_iter()
                 .map(|(tensor, bytes)| RowExtent {
                     path: tensor.path.clone(),
                     base: tensor.range.start,
                     stride: bytes as u64,
                     bytes,
                 })
-                .into(),
+                .collect(),
         });
     }
     Ok((
         tables.try_into().expect("two Engram tables"),
         StreamableTableBytes::same(byte_len),
+        table_format.expect("two Engram tables"),
     ))
 }
 
@@ -1415,6 +1490,137 @@ mod tests {
             ]);
         }
         OqhFixture(dir)
+    }
+
+    type FixtureTensor = (String, &'static str, Vec<usize>, Option<Vec<u8>>);
+
+    fn affine_table(layer: usize, rows: u64) -> Vec<FixtureTensor> {
+        let prefix = format!("language_model.layers.{layer}.engram.embed");
+        vec![
+            (format!("{prefix}.weight"), "U32", vec![rows as usize, 32], None),
+            (format!("{prefix}.scales"), "BF16", vec![rows as usize, 8], None),
+            (format!("{prefix}.biases"), "BF16", vec![rows as usize, 8], None),
+        ]
+    }
+
+    fn affine_fixture(tables: &[(usize, Vec<FixtureTensor>)], keep_sidecars: &[usize]) -> OqhFixture {
+        let fixture = oqh_fixture(Vec::new(), serde_json::json!({}));
+        let dir = &fixture.0;
+        for layer in LAYER_IDS {
+            if !keep_sidecars.contains(&layer) {
+                fs::remove_file(dir.join(format!("engram/{layer}.safetensors"))).unwrap();
+            }
+        }
+        if keep_sidecars.is_empty() {
+            fs::remove_dir(dir.join("engram")).unwrap();
+        }
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        for (layer, tensors) in tables {
+            let filename = format!("table-{layer}.safetensors");
+            write_tensors(&dir.join(&filename), tensors);
+            for (name, ..) in tensors {
+                index["weight_map"][name] = serde_json::json!(filename);
+            }
+        }
+        fs::write(index_path, index.to_string()).unwrap();
+        fixture
+    }
+
+    #[test]
+    fn affine_engram_streams_from_pinned_main_shards() {
+        let tables = LAYER_IDS.into_iter().zip(TABLE_ROWS)
+            .map(|(layer, rows)| (layer, affine_table(layer, rows)))
+            .collect::<Vec<_>>();
+        let fixture = affine_fixture(&tables, &[]);
+        let fp8 = oqh_fixture(Vec::new(), serde_json::json!({}));
+        let fp8 = DeepSeek41Manifest::inspect(&fp8.0, false).unwrap();
+        let pinned = DeepSeek41Manifest::inspect_pinned(&fixture.0, false).unwrap();
+        let manifest = &pinned.manifest;
+        assert_eq!(fp8.engram_format(), EngramFormat::Fp8);
+        assert_eq!(manifest.engram_format(), EngramFormat::Affine { bits: 4, group_size: 32 });
+        assert!(!pinned.root.join("engram").exists());
+        assert!(manifest.tensors().keys().all(|name| !name.contains(".engram.embed.")));
+        assert_eq!(manifest.base_bytes, fp8.base_bytes);
+        assert_eq!(
+            manifest.streamable_table_bytes(),
+            StreamableTableBytes::same(TABLE_ROWS.iter().sum::<u64>() * 160),
+        );
+
+        let specs = manifest.engram_table_specs();
+        for (table, spec) in specs.iter().enumerate() {
+            let path = pinned.root.join(format!("table-{}.safetensors", LAYER_IDS[table]));
+            assert!(manifest.adopted_files().contains(&path));
+            assert_eq!(spec.table_id as usize, table);
+            assert_eq!(spec.rows, TABLE_ROWS[table]);
+            assert_eq!(spec.extents.len(), 3);
+            let header = Header::read(&pinned.files[&path].file).unwrap();
+            for ((extent, stride), (name, ..)) in spec.extents.iter().zip([128, 16, 16]).zip(&tables[table].1) {
+                let entry: Entry = serde_json::from_value(header.entries[name].clone()).unwrap();
+                let range = header.range(&entry, entry_bytes(&entry).unwrap()).unwrap();
+                assert_eq!(extent.path, path);
+                assert_eq!(extent.base, range.start as u64);
+                assert_eq!(extent.stride, stride);
+                assert_eq!(extent.bytes, stride as usize);
+            }
+        }
+        let reader = RowTableReader::with_cache_budget_with_opener(&specs, 0, |path| {
+            Ok(pinned.files[path].clone())
+        }).unwrap();
+        for (table, rows) in TABLE_ROWS.into_iter().enumerate() {
+            assert_eq!(reader.fetch_rows_ordered(table as u32, 1, &[rows - 1]).unwrap(), vec![0; 160]);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_engram_table_layouts() {
+        let [first, second] = LAYER_IDS;
+        let [rows1, rows2] = TABLE_ROWS;
+        let table1 = || affine_table(first, rows1);
+        let table2 = || affine_table(second, rows2);
+        let second_layout = format!("unexpected Engram layout for layer {second}");
+        let first_layout = format!("unexpected Engram layout for layer {first}");
+        let check = |tables: &[(usize, Vec<FixtureTensor>)], sidecars: &[usize], expected: &str| {
+            let fixture = affine_fixture(tables, sidecars);
+            let error = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap_err();
+            assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+        };
+
+        check(&[(first, table1())], &[second], &second_layout);
+        check(&[(first, table1()), (second, table2())], &[first], &first_layout);
+        check(&[(first, table1()), (second, table2()), (2, affine_table(2, rows1))], &[], "unexpected Engram tensor layers.2");
+
+        let mut missing = table2();
+        missing.pop();
+        check(&[(first, table1()), (second, missing)], &[], "embed.biases");
+        let mut unknown = table2();
+        unknown.push((format!("layers.{second}.engram.embed.extra"), "BF16", vec![1, 1], None));
+        check(&[(first, table1()), (second, unknown)], &[], "unexpected Engram tensor");
+
+        for (packed_cols, groups, expected) in [
+            (24, 8, "invalid bit width"),
+            (33, 8, "fractional bit width"),
+            (32, 16, "invalid group size"),
+            (32, 3, "fractional group size"),
+            (16, 8, "mismatched bit width"),
+            (32, 4, "mismatched group size"),
+        ] {
+            let mut table = table2();
+            table[0].2[1] = packed_cols;
+            table[1].2[1] = groups;
+            table[2].2[1] = groups;
+            let fixture = affine_fixture(&[(first, table1()), (second, table)], &[]);
+            assert_eq!(DeepSeek41Manifest::inspect(&fixture.0, false).unwrap_err(), second_layout, "{expected}");
+        }
+        let mut wrong_rows = table2();
+        wrong_rows[0].2[0] -= 1;
+        check(&[(first, table1()), (second, wrong_rows)], &[], "embed.weight");
+        let mut wrong_rank = table2();
+        wrong_rank[1].2.push(1);
+        check(&[(first, table1()), (second, wrong_rank)], &[], &second_layout);
+        let mut wrong_dtype = table2();
+        wrong_dtype[2].1 = "F16";
+        check(&[(first, table1()), (second, wrong_dtype)], &[], "embed.biases");
     }
 
     /// A rotated affine projection `[2 experts, rows, cols]` with its signs.

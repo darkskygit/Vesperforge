@@ -17,6 +17,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
+    deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, EngramFormat},
     precision::PrecisionMode,
     text::{TextError, TextModel},
 };
@@ -707,27 +708,45 @@ pub fn deepseek41_copy_enabled() -> bool {
     }
 }
 
+/// Estimate lane memory for a config with FP8 Engram rows.
 pub fn deepseek41_lane_memory(
-    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool, streams: usize,
+    config: &DeepSeek41Config, cone: bool, streams: usize,
 ) -> DeepSeek41LaneMemory {
     deepseek41_lane_memory_with_copy(config, cone, deepseek41_copy_enabled(), streams)
 }
 
+/// Use the checkpoint's Engram row size to budget cold reads at admission.
+pub fn deepseek41_lane_memory_for_manifest(
+    manifest: &DeepSeek41Manifest,
+    cone: bool,
+    streams: usize,
+) -> DeepSeek41LaneMemory {
+    deepseek41_lane_memory_with_chunk(
+        &manifest.config,
+        cone,
+        deepseek41_copy_enabled(),
+        streams,
+        None,
+        manifest.engram_format(),
+    )
+}
+
 pub fn deepseek41_lane_memory_with_copy(
-    config: &crate::deepseek41_loader::DeepSeek41Config,
+    config: &DeepSeek41Config,
     cone: bool,
     copy_history: bool,
     streams: usize,
 ) -> DeepSeek41LaneMemory {
-    deepseek41_lane_memory_with_chunk(config, cone, copy_history, streams, None)
+    deepseek41_lane_memory_with_chunk(config, cone, copy_history, streams, None, EngramFormat::Fp8)
 }
 
 fn deepseek41_lane_memory_with_chunk(
-    config: &crate::deepseek41_loader::DeepSeek41Config,
+    config: &DeepSeek41Config,
     cone: bool,
     copy_history: bool,
     streams: usize,
     prefill_chunk: Option<u64>,
+    engram_format: EngramFormat,
 ) -> DeepSeek41LaneMemory {
     let geometry = config.geometry().expect("supported DeepSeek checkpoint geometry");
     let hidden = u64::from(geometry.hidden_size);
@@ -769,8 +788,7 @@ fn deepseek41_lane_memory_with_chunk(
         + moe_topk * hidden) * 2
         + (5 * moe_topk + 4) * moe_inter * 4;
     let forward_row_bytes = attn_row_bytes.max(moe_row_bytes);
-    let engram_dim = u64::from(geometry.engram_head_dim);
-    let cold_read_row_bytes = u64::from(geometry.engram_cols) * (engram_dim + engram_dim / 32) * 4;
+    let cold_read_row_bytes = u64::from(geometry.engram_cols) * engram_format.row_bytes() as u64 * 4;
     DeepSeek41LaneMemory {
         base: ring_bytes + pending_bytes + ratio2_owners * slab_row_bytes / 2 + cone_bytes,
         cone_bytes,
@@ -813,7 +831,7 @@ fn deepseek41_wired_floor_with_vision(
     vision_bytes: u64,
     streams: usize,
 ) -> u64 {
-    let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled(), streams);
+    let lane = deepseek41_lane_memory_for_manifest(manifest, deepseek41_cone_enabled(), streams);
     manifest
         .device_projection_bytes(false, false, lane.batch_base_bytes(streams))
         .saturating_add(vision_bytes)
@@ -2099,18 +2117,34 @@ mod tests {
         assert_eq!(mini.per_token, 105);
         assert_eq!(mini.forward_workspace_peak_bytes(1), 6_280);
         let prod_cfg = make_cfg(40);
-        let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 1, Some(2048));
+        let fp8 = EngramFormat::Fp8;
+        let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 1, Some(2048), fp8);
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(1024), 1024 * 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(4096), 2048 * 579_584);
-        let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 1, Some(2048));
+        let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 1, Some(2048), fp8);
         assert_eq!(cone.base - prod.base, 193_242_816);
         assert_eq!(deepseek41_lane_memory(&make_cfg(4), true, 4).base - mini.base, 146_784);
         for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
+        }
+        for (format, row_bytes) in [
+            (fp8, 264),
+            (EngramFormat::Affine { bits: 4, group_size: 32 }, 160),
+            (EngramFormat::Affine { bits: 8, group_size: 32 }, 288),
+            (EngramFormat::Affine { bits: 8, group_size: 64 }, 272),
+        ] {
+            let memory = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 4, Some(2048), format);
+            for tokens in [0, 1, 1024, 2048, 4096] {
+                assert_eq!(
+                    memory.cold_read_peak_bytes(tokens),
+                    tokens.min(2048) * 24 * row_bytes * 4,
+                    "{format:?}"
+                );
+            }
         }
         // Cover concurrency-selected defaults (respecting any active env override) across streams.
         let env_chunk = std::env::var("VESPERFORGE_DSV41_PREFILL_CHUNK").ok();
@@ -2145,8 +2179,8 @@ mod tests {
             (Some(2048), 2048, 193_242_816),
             (Some(4096), 4096, 277_161_664),
         ] {
-            let plain = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 4, override_chunk);
-            let with_cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 4, override_chunk);
+            let plain = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 4, override_chunk, fp8);
+            let with_cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 4, override_chunk, fp8);
             assert_eq!(with_cone.base - plain.base, expected_cone_bytes);
             for tokens in [512, 1024, 2048, 4096, 8192] {
                 assert_eq!(plain.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
