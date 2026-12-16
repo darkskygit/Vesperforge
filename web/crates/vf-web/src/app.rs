@@ -1379,8 +1379,11 @@ impl VfWebApp {
                 ..Default::default()
             });
         }
-        if let Some((node, index, actual)) = self.demo.viewer {
+        if let Some((node, index, actual, compare)) = self.demo.viewer {
             self.open_viewer("viewer:open", &format!("{node}:{index}"));
+            if compare {
+                self.viewer.toggle_compare();
+            }
             if actual {
                 self.viewer.toggle_zoom();
             }
@@ -4095,11 +4098,6 @@ impl VfWebApp {
         if !touch {
             return hit_test(hits, x, y);
         }
-        if let Some(index) = hits.iter().rposition(|hit| hit.id == "viewer:scrim" && hit.rect.contains(x, y)) {
-            // The scrim is the fallback beneath the viewer's controls, even when the zoomed
-            // image has a larger hit rectangle than the scrim itself.
-            return hit_test_touch(&hits[index + 1..], x, y).or(Some(&hits[index]));
-        }
         hit_test_touch(hits, x, y)
     }
 
@@ -5451,19 +5449,22 @@ impl VfWebApp {
         }
         match *event {
             UiEvent::PointerDown { x, y, button: 0, touch, .. } => {
-                let on_image = self.pointer_hit(x, y, touch || !self.modality.can_hover)
-                    .is_some_and(|r| r.action == "viewer:image");
-                if on_image {
-                    self.tooltip.dismiss(self.now_ms);
-                    self.viewer.press(x, y);
-                }
-                on_image
+                let Some(hit) = self.pointer_hit(x, y, touch || !self.modality.can_hover) else { return false };
+                let cell = match hit.action.as_str() {
+                    "viewer:image" => None,
+                    "viewer:focus_cell" => hit.payload.parse().ok(),
+                    _ => return false,
+                };
+                self.tooltip.dismiss(self.now_ms);
+                self.viewer.press(x, y, cell);
+                true
             }
             UiEvent::PointerMove { x, y } if self.viewer.is_pressed() => {
                 self.viewer.drag(x, y);
                 true
             }
-            UiEvent::PointerUp { .. } if self.viewer.is_pressed() => {
+            UiEvent::PointerUp { x, y } if self.viewer.is_pressed() => {
+                self.viewer.drag(x, y);
                 self.viewer.release();
                 true
             }

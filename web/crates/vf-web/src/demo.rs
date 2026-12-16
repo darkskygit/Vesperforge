@@ -92,8 +92,8 @@ pub struct DemoOverride {
     /// Plugin records: one isolated after three failures and one degraded.
     pub plugin_failures: bool,
     pub service_health_menu: bool,
-    /// Opens the viewer on a prompt image (`node`, `index`), at 100% when `true`.
-    pub viewer: Option<(i64, usize, bool)>,
+    /// Opens the viewer on a prompt image (`node`, `index`, actual pixels, compare).
+    pub viewer: Option<(i64, usize, bool, bool)>,
     /// Per-hunk revert eligibility `(path, hunk_idx) -> can_revert`.
     pub hunk_revertable: std::collections::BTreeMap<(String, usize), bool>,
     /// Workspace has an active writer; revert buttons render disabled at 40% opacity.
@@ -1027,7 +1027,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
     "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
-    "locate-wash", "map", "markdown-heading-code",
+    "lightbox-compare-2up", "lightbox-compare-4up", "lightbox-compare-zoom", "locate-wash", "map", "markdown-heading-code",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
@@ -1233,19 +1233,22 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
         },
         "stream-tool-image" | "stream-tool-image-folded" | "stream-tool-image-viewer" => DemoOverride {
             turns: Vec::new(),
-            viewer: (name == "stream-tool-image-viewer").then_some((3, 0, false)),
+            viewer: (name == "stream-tool-image-viewer").then_some((3, 0, false, false)),
             session_title: "Mountain landscape".into(),
             ..idle()
         },
-        "stream-thumbs" | "viewer-fit" | "viewer-100" => {
+        "stream-thumbs" | "viewer-fit" | "viewer-100" | "lightbox-compare-2up" | "lightbox-compare-4up" | "lightbox-compare-zoom" => {
             let mut d = idle();
             if let Some(first) = d.turns.first_mut() {
                 first.prompt = "Compare the light session against these captures and list what is still off.".to_owned();
-                first.attachments = (0..4).map(stream_attachment).collect();
+                let count = if name == "lightbox-compare-2up" { 2 } else { 4 };
+                first.attachments = (0..count).map(stream_attachment).collect();
             }
             d.viewer = match name {
-                "viewer-fit" => Some((1, 0, false)),
-                "viewer-100" => Some((1, 0, true)),
+                "viewer-fit" => Some((1, 0, false, false)),
+                "viewer-100" => Some((1, 0, true, false)),
+                "lightbox-compare-2up" | "lightbox-compare-4up" => Some((1, 0, false, true)),
+                "lightbox-compare-zoom" => Some((1, 0, true, true)),
                 _ => None,
             };
             d
@@ -3893,8 +3896,8 @@ mod workbench_tests {
             ("tray-attach-failed", "tray:attachments", &[], true),
             ("tray-attach-unsupported", "tray:attachments", &[], true),
             ("stream-thumbs", "viewer:open", &[], true),
-            ("viewer-fit", "viewer:scrim", &[], true),
-            ("viewer-100", "viewer:scrim", &[], true),
+            ("viewer-fit", "viewer:scrim", &["Single", "Compare"], true),
+            ("viewer-100", "viewer:scrim", &["Single", "Compare"], true),
             ("model-menu-3-states", "composer:menu_bg", &[], true),
             ("model-menu-no-state", "composer:menu_bg", &[], true),
             ("model-menu-evict-busy", "composer:menu_bg", &[], false),

@@ -1715,6 +1715,23 @@ impl VfWebApp {
             }
             "viewer:previous" => self.viewer.step(-1),
             "viewer:next" => self.viewer.step(1),
+            "viewer:toggle_compare" => {
+                let comparing = !self.viewer.compare.is_empty();
+                let change = match payload {
+                    "single" => comparing,
+                    "compare" => !comparing,
+                    "" => true,
+                    _ => false,
+                };
+                if change {
+                    self.viewer.toggle_compare();
+                }
+            }
+            "viewer:focus_cell" => {
+                if let Ok(index) = payload.parse() {
+                    self.viewer.focus_cell(index);
+                }
+            }
             "viewer:image" => {}
             "composer:perm_menu" | "topbar:danger_badge" => {
                 if action == "topbar:danger_badge" && self.state.safe_mode {

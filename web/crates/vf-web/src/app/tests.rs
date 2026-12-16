@@ -7595,7 +7595,7 @@ fn zoomed_viewer_touch_drag_pans_and_the_close_ring_wins() {
     assert_eq!(rect(&after.scene, "viewer:image").x, rect(&before.scene, "viewer:image").x - 40.0);
 
     let close = rect(&after.scene, "viewer:close");
-    let (x, y) = (close.x - 4.0, close.y + 14.0);
+    let (x, y) = (close.x + 4.0, close.y + 22.0);
     app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
     app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: false });
     assert!(!app.viewer.is_open());

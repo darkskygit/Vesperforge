@@ -208,6 +208,9 @@ fn pg8_coarse_pointer_targets() {
     const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
     const SCENES: &[&str] = &[
         "active",
+        "lightbox-compare-2up",
+        "lightbox-compare-4up",
+        "lightbox-compare-zoom",
         "launchpad-resident",
         "approval-split-menu-bottom",
         "ask-card-focused",
@@ -264,6 +267,9 @@ fn pg8_coarse_pointer_targets() {
             _ => scene,
         };
         let required_actions: &[&str] = match scene {
+            "lightbox-compare-2up" | "lightbox-compare-4up" | "lightbox-compare-zoom" => {
+                &["viewer:image", "viewer:focus_cell", "viewer:toggle_compare", "viewer:close"]
+            }
             "changes-apply-header" => &["worktree:apply", "worktree:copy_patch", "diff:toggle_file"],
             "drawer-narrow-details" => &["inspector:close"],
             "drawer-narrow-team" => &["team:peek"],
@@ -674,6 +680,57 @@ fn touch_image_navigation_steps_and_wraps() {
     let single = touch_app("stream-tool-image-viewer").render_frame(390.0, 844.0, 2.0);
     assert!(single.scene.hit_regions.iter().any(|hit| hit.action == "viewer:close"));
     assert!(single.scene.hit_regions.iter().all(|hit| !matches!(hit.action.as_str(), "viewer:next" | "viewer:previous")));
+}
+
+#[test]
+fn lightbox_compare_routes_button_hotkey_and_cell_focus() {
+    let mut app = touch_app("lightbox-compare-2up");
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    let hit = |regions: &[HitRegion], action| {
+        regions.iter().find(|hit| hit.action == action).unwrap().rect
+    };
+    let (x, y) = center(hit(&frame.scene.hit_regions, "viewer:focus_cell"));
+    tap(&mut app, x, y);
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(hit(&frame.scene.hit_regions, "viewer:image").contains(x, y));
+
+    let tap_mode = |app: &mut VfWebApp, regions: &[HitRegion], mode| {
+        let button = regions.iter().find(|hit| hit.action == "viewer:toggle_compare" && hit.payload == mode).unwrap();
+        assert!(button.rect.w >= 44.0 && button.rect.h >= 44.0);
+        let (x, y) = center(button.rect);
+        tap(app, x, y);
+    };
+    tap_mode(&mut app, &frame.scene.hit_regions, "compare");
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "viewer:focus_cell"));
+    tap_mode(&mut app, &frame.scene.hit_regions, "single");
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().all(|hit| hit.action != "viewer:focus_cell"));
+    tap_mode(&mut app, &frame.scene.hit_regions, "compare");
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "viewer:focus_cell"));
+    tap_mode(&mut app, &frame.scene.hit_regions, "single");
+
+    let key = |repeat| UiEvent::KeyDown {
+        mod_primary: false, ctrl: false, alt: false, shift: false,
+        key: "c".into(), repeat,
+    };
+    app.dispatch_ui_event(UiEvent::ComposerFocus { focused: true });
+    app.dispatch_ui_event(key(false));
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().all(|hit| hit.action != "viewer:focus_cell"));
+
+    app.dispatch_ui_event(UiEvent::ComposerFocus { focused: false });
+    app.dispatch_ui_event(key(false));
+    app.dispatch_ui_event(key(true));
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "viewer:focus_cell"));
+    let close = hit(&frame.scene.hit_regions, "viewer:close");
+    assert!(close.w >= 44.0 && close.h >= 44.0);
+    assert_eq!(hit_test_touch(&frame.scene.hit_regions, 2.0, 2.0).unwrap().action, "viewer:scrim");
+    tap(&mut app, 2.0, 2.0);
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().all(|hit| !hit.action.starts_with("viewer:") || hit.action == "viewer:open"));
 }
 
 #[test]

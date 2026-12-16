@@ -1,11 +1,13 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, IconId, SceneBuilder, TextAlign};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, PathData, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
+use crate::lightbox::{ViewerItem, truncate_middle_with};
 use crate::tokens::{Palette2026, R_CHIP, R_DECK, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM};
-use crate::ui::{ButtonHit, ButtonKind, hit::hit_id, icon_button};
+use crate::ui::{ButtonHit, ButtonKind, ControlSurface, hit::hit_id, hit_styled, icon_button, segmented_for_pointer, segmented_width_for_pointer};
+use crate::ui::surface::FloatDepth;
 
 pub(crate) fn thumb(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
     thumbnail(scene, pal, rect, hash, hit, true);
@@ -60,25 +62,105 @@ pub(crate) fn thumb_width(size: Option<[u32; 2]>, height: f32) -> f32 {
 
 pub(crate) const VIEWER_CONTROL_BG: Color = Color { a: 255, ..VIEWER_SCRIM };
 
-pub(crate) fn viewer_navigation(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, viewport: Rect, inset: f32, position: usize, total: usize) {
+pub(crate) const VIEWER_TITLE_H: f32 = 24.0;
+
+pub(crate) fn viewer_footer_top(viewport: Rect, narrow: bool, comparing: bool) -> f32 {
+    let inset = if narrow { 12.0 } else { 16.0 };
+    let caption = if comparing { 0.0 } else { TypeRole::mono_meta().line_height + 6.0 };
+    viewport.bottom() - inset - TOUCH_TARGET - caption
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_navigation(
+    scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, viewport: Rect, narrow: bool,
+    position: usize, total: usize, show_arrows: bool, comparing: bool,
+) {
     let white = Color::rgb(255, 255, 255);
     let size = TOUCH_TARGET;
     let tm = TypeRole::mono_meta();
-    let y = viewport.bottom() - inset - tm.line_height - size - 6.0;
+    let y = viewer_footer_top(viewport, narrow, comparing);
     let x = viewport.x + viewport.w * 0.5;
     let label = format!("{position} / {total}");
     let center_w = (measurer.measure_width(&label, tm.size, true) + 20.0).max(size);
-    let center = Rect::new(x - center_w * 0.5, y, center_w, size);
-    scene.fill_rect(Rect::new(center.x - size, y, center_w + size * 2.0, size), VIEWER_CONTROL_BG, R_DECK);
-    scene.label(center, label, white, tm.size, true, FontWeight::Regular, TextAlign::Center);
-    let pal = Palette2026 { hover: white.faded(0.14), sel: white.faded(0.22), fg2: white, ..Palette2026::dark() };
+    const MODES: [(&str, &str); 2] = [("Single", "single"), ("Compare", "compare")];
+    let mode_width = segmented_width_for_pointer(measurer, &["Single", "Compare"], true);
+    let arrows_w = if show_arrows { center_w + size * 2.0 + 8.0 } else { 0.0 };
+    let left = x - (arrows_w + mode_width) * 0.5;
+    let dark = Palette2026::dark();
+    let controls = if comparing { dark.float } else { VIEWER_CONTROL_BG };
+    let mut pal = Palette2026 { hover: white.faded(0.14), sel: white.faded(0.22), fg2: white, ..dark };
     let style = ButtonKind::Ghost.style();
-    for (bx, icon, action, tip) in [
-        (center.x - size, IconId::ChevLeft, "viewer:previous", "Previous image"),
-        (center.right(), IconId::ChevRight, "viewer:next", "Next image"),
-    ] {
-        let button = Rect::new(bx, y, size, size);
-        icon_button(scene, &pal, button, style, icon,
-            ButtonHit { target: Some(button), ..ButtonHit::new(action, "") }, (tip, None));
+    if show_arrows {
+        let center = Rect::new(left + size, y, center_w, size);
+        scene.fill_rect(Rect::new(left, y, center_w + size * 2.0, size), controls, R_DECK);
+        scene.label(center, label, white, tm.size, true, FontWeight::Regular, TextAlign::Center);
+        for (bx, icon, action, tip) in [
+            (left, IconId::ChevLeft, "viewer:previous", "Previous image"),
+            (center.right(), IconId::ChevRight, "viewer:next", "Next image"),
+        ] {
+            let button = Rect::new(bx, y, size, size);
+            icon_button(scene, &pal, button, style, icon,
+                ButtonHit { target: Some(button), ..ButtonHit::new(action, "") }, (tip, None));
+        }
+    }
+    pal.control_well = controls;
+    pal.float_2 = white.mix(controls, 0.16);
+    pal.fg2 = dark.fg2;
+    let selected = usize::from(comparing);
+    segmented_for_pointer(scene, &pal, ControlSurface::Float(FloatDepth::Nested), measurer,
+        left + arrows_w + mode_width, y + size * 0.5, &MODES, selected, selected as f32,
+        "viewer:toggle_compare", true);
+    for (label, payload) in MODES {
+        scene.tooltip(format!("viewer:toggle_compare:{payload}"), label, Some("C"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viewer_cell(
+    scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
+    body: Rect, image: Rect, item: &ViewerItem, index: usize, active: bool,
+) {
+    const RADIUS: f32 = 10.0;
+    let body = body.snap(scene.dpr());
+    let cell = Rect::new(body.x, body.y - VIEWER_TITLE_H, body.w, body.h + VIEWER_TITLE_H);
+    let white = Color::rgb(255, 255, 255);
+    scene.fill_rect(cell, VIEWER_CONTROL_BG, RADIUS);
+    scene.push_clip(body);
+    scene.image_cover(&item.hash, image, 0.0);
+    scene.pop_clip();
+    // The rectangular image clip ends at the cell's two rounded bottom corners.
+    let r = RADIUS.min(body.w * 0.5).min(body.h);
+    let (left, right, bottom) = (body.x, body.right(), body.bottom());
+    let corners = PathData::new()
+        .arc(left + r, bottom - r, r, 180.0, -90.0).line_to(left, bottom).close()
+        .arc(right - r, bottom - r, r, 0.0, 90.0).line_to(right, bottom).close();
+    scene.path(&corners, pal.bg0, None);
+
+    let tm = TypeRole::Meta.metrics();
+    let fallback;
+    let label = if item.name.is_empty() {
+        fallback = format!("#{}", index + 1);
+        &fallback
+    } else {
+        &item.name
+    };
+    let pad = 8.0;
+    let title = Rect::new(cell.x + pad, cell.y, (cell.w - 2.0 * pad).max(0.0), VIEWER_TITLE_H);
+    let mut name_width = title.w;
+    if let Some([w, h]) = item.size {
+        let dims = format!("{w}×{h}");
+        let width = measurer.measure_width(&dims, tm.size, true).min(title.w);
+        scene.label(Rect::new(title.right() - width, title.y, width, title.h),
+            dims, white.faded(0.6), tm.size, true, FontWeight::Regular, TextAlign::Right);
+        name_width = (name_width - width - pad).max(0.0);
+    }
+    let text = truncate_middle_with(measurer, label, tm.size, false, name_width);
+    scene.label(Rect { w: name_width, ..title }, text, white.faded(0.9),
+        tm.size, false, FontWeight::Regular, TextAlign::Left);
+    if active {
+        scene.stroke_rect(cell.inset(0.75, 0.75), pal.accent, 1.5, RADIUS - 0.75, false);
+        hit_styled(scene, cell, "viewer:image", "", HitHoverStyle::None);
+    } else {
+        hit_styled(scene, cell, "viewer:focus_cell", index.to_string(), HitHoverStyle::None);
     }
 }

@@ -80,8 +80,19 @@ impl VfWebApp {
             self.needs_rerender = true;
             return (true, intents);
         }
-        if !mod_primary && !ctrl && !alt && self.viewer_key(&key) {
-            return (true, Vec::new());
+        if !mod_primary && !ctrl && !alt {
+            if self.viewer.is_open() && key.eq_ignore_ascii_case("c") && !prefer_text
+                && !self.composer.focused && self.page_interaction.edit.is_none()
+            {
+                if !repeat {
+                    self.viewer.toggle_compare();
+                    self.needs_rerender = true;
+                }
+                return (true, Vec::new());
+            }
+            if self.viewer_key(&key) {
+                return (true, Vec::new());
+            }
         }
         if self.tree_nav.is_visible() && !self.has_blocking_dialog() {
             let mut intents = Vec::new();
@@ -840,6 +851,7 @@ impl VfWebApp {
             "ArrowRight" => self.viewer.step(1),
             _ => return false,
         }
+        self.needs_rerender = true;
         true
     }
 
