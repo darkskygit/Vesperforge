@@ -11,8 +11,6 @@ fn touch_app(scene: &str) -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
     app.set_now_ms(1_000);
-    // Coarse pointer will set stacked row heights before the first touch.
-    // Until that layout uses it, the modality still reflects the target device.
     app.set_input_modality(InputModality {
         coarse_pointer: true,
         can_hover: false,
@@ -93,16 +91,16 @@ fn pg8_coarse_pointer_targets() {
     // Each scenario has its own ceiling at phone and tablet size. Only lower
     // these ceilings when more targets pass, so one scene cannot mask another.
     const SCENES: [(&str, usize, usize); 10] = [
-        ("active", 5, 22),
-        ("launchpad-resident", 9, 19),
-        ("approval-split-menu-bottom", 5, 16),
-        ("ask-card-focused", 5, 21),
-        ("hover-four-classes", 4, 5),
-        ("rail-menu-export", 5, 23),
-        ("slash-with-skills", 5, 31),
-        ("host-menu-plugins", 12, 26),
-        ("plugin-view-home-devices", 4, 34),
-        ("plugin-view-studio-recipe", 5, 29),
+        ("active", 0, 12),
+        ("launchpad-resident", 0, 8),
+        ("approval-split-menu-bottom", 0, 8),
+        ("ask-card-focused", 0, 12),
+        ("hover-four-classes", 0, 1),
+        ("rail-menu-export", 0, 17),
+        ("slash-with-skills", 0, 22),
+        ("host-menu-plugins", 0, 9),
+        ("plugin-view-home-devices", 0, 25),
+        ("plugin-view-studio-recipe", 0, 20),
     ];
     let mut regressions = Vec::new();
     for (scene, phone, tablet) in SCENES {
@@ -305,9 +303,7 @@ fn drawer_scrim_tap_closes_without_activating_the_covered_button() {
         .iter()
         .find(|hit| hit.action == "topbar:sidebar")
         .unwrap();
-    let (_, y) = center(sidebar.rect);
-    let x = sidebar.rect.x - 2.0;
-    assert!(!sidebar.rect.contains(x, y));
+    let (x, y) = center(sidebar.rect);
     assert_eq!(hit_test_touch(regions, x, y), Some(sidebar));
     tap(&mut app, x, y);
 
@@ -330,4 +326,35 @@ fn drawer_scrim_tap_closes_without_activating_the_covered_button() {
             .iter()
             .all(|hit| hit.id != "rail:scrim")
     );
+}
+
+#[test]
+fn touch_image_navigation_steps_and_wraps() {
+    use vf_gpui::scene::DrawCommand;
+
+    let mut app = touch_app("viewer-fit");
+    for (action, before, after) in [
+        ("viewer:next", "1 / 4", "2 / 4"),
+        ("viewer:previous", "2 / 4", "1 / 4"),
+        ("viewer:previous", "1 / 4", "4 / 4"),
+        ("viewer:next", "4 / 4", "1 / 4"),
+    ] {
+        let frame = app.render_frame(390.0, 844.0, 2.0);
+        let has_count = |draws: &[DrawCommand], value| draws.iter().any(|draw| {
+            matches!(draw, DrawCommand::Text { text, .. } if text == value)
+        });
+        assert!(has_count(&frame.scene.overlay, before));
+        let hits = &frame.scene.hit_regions;
+        let button = hits.iter().find(|hit| hit.action == action).unwrap();
+        assert_eq!((button.rect.w, button.rect.h), (44.0, 44.0));
+        let (x, y) = center(button.rect);
+        assert_eq!(hit_test_touch(hits, x, y).unwrap().action, action);
+        tap(&mut app, x, y);
+        let frame = app.render_frame(390.0, 844.0, 2.0);
+        assert!(has_count(&frame.scene.overlay, after));
+    }
+
+    let single = touch_app("stream-tool-image-viewer").render_frame(390.0, 844.0, 2.0);
+    assert!(single.scene.hit_regions.iter().any(|hit| hit.action == "viewer:close"));
+    assert!(single.scene.hit_regions.iter().all(|hit| !matches!(hit.action.as_str(), "viewer:next" | "viewer:previous")));
 }

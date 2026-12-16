@@ -106,14 +106,16 @@ pub fn render_launchpad(
     attachments_h: f32,
     now_ms: u64,
     narrow: bool,
+    coarse: bool,
 ) -> LaunchpadRender {
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     let lift = attachments_h.max(0.0);
-    let deck_h = 105.5 + lift;
+    let deck_body_h = 65.5 + crate::deck::control_height(coarse);
+    let deck_h = deck_body_h + lift;
     // The starter and model rows arrive with the session list and the branch snapshot. Their
     // space is always reserved, so the deck holds still while they load. The page centers as if
     // the tray were empty, and the tray grows upward, lifting the deck top and the title.
-    let total_h = 42.0 + 105.5 + 44.0 + 68.0;
+    let total_h = 42.0 + deck_body_h + 44.0 + 68.0;
     let center_y = stage.y + stage.h * 0.46;
     let top_y = (center_y - total_h * 0.5).max(stage.y + 24.0 + lift) - lift;
 
@@ -234,7 +236,7 @@ pub fn render_launchpad(
         let ui_tm = TypeRole::Ui.metrics();
         let mut sx = axis_x;
         let mut sy = next_y;
-        let chip_h = 30.0;
+        let chip_h = crate::tokens::pointer_size(30.0, coarse);
         for (idx, starter) in starters.iter().enumerate() {
             let (label_text, is_cmd, action, payload) = match starter {
                 StarterAction::ReviewModified { count } => (
@@ -281,7 +283,7 @@ pub fn render_launchpad(
             if team_selected {
                 scene.fill_rect(chip_rect, pal.sel, R_CHIP);
                 scene.stroke_rect(chip_rect, pal.line2, 1.0, R_CHIP, false);
-                scene.icon(IconId::X, Rect::new(chip_rect.right() - 18.0, chip_rect.y + 9.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+                scene.icon(IconId::X, Rect::new(chip_rect.right() - 18.0, chip_rect.y + (chip_rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
             }
 
             let cy = chip_rect.y + chip_rect.h * 0.5;

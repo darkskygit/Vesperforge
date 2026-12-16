@@ -18,7 +18,7 @@ use crate::bridge::{
     build_member_peek, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
-use crate::deck::{bottom_deck_rect, render_command_deck};
+use crate::deck::{bottom_deck_rect, control_height, render_command_deck_with_pointer};
 use crate::deck_vm::build_deck_vm;
 use crate::dialogs::render_security_dialog;
 use crate::inspector::{RightStageMode, render_right_stage};
@@ -209,6 +209,8 @@ pub fn render_workbench_frame(
     let pal = Palette2026::for_mode(app.mode);
     let keys = Keycaps::new(app.key_router.control_is_mod()).with_hover(app.modality.can_hover);
     let narrow = vw < NARROW_BREAKPOINT;
+    let coarse = app.modality.coarse_pointer;
+    app.fold.coarse_pointer = coarse;
     let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
 
     let has_team = app.team.is_some();
@@ -563,6 +565,7 @@ pub fn render_workbench_frame(
             attachments_h,
             app.now_ms,
             narrow,
+            coarse,
         );
         let launchpad = PresenceSnapshot::Launchpad(scene.draw_snapshot(&launchpad_start).into());
         let deck_rect = launchpad_drawn.deck_rect;
@@ -585,7 +588,7 @@ pub fn render_workbench_frame(
             vm.placeholder.clear();
         }
         active_deck_rect = Some(deck_rect);
-        let drawn = render_command_deck(
+        let drawn = render_command_deck_with_pointer(
             &mut scene,
             &pal,
             &measurer,
@@ -596,6 +599,7 @@ pub fn render_workbench_frame(
             false,
             app.now_ms,
             narrow,
+            coarse,
         );
         let slots =
             crate::deck_tray::DeckTrayState::slot_rects(deck_rect, drawn.pulse_h, 0.0, attachments_h);
@@ -649,9 +653,14 @@ pub fn render_workbench_frame(
             PulseState::Idle
         };
         let mut deck_rect = bottom_deck_rect(stage, &draw_pulse, narrow);
+        let controls_extra = control_height(coarse) - control_height(false);
+        let pulse_h = crate::deck::pulse_height(&draw_pulse, coarse);
+        let deck_extra = controls_extra + pulse_h - draw_pulse.height();
+        deck_rect.y -= deck_extra;
+        deck_rect.h += deck_extra;
         if pulse_t < 0.999 && !matches!(draw_pulse, PulseState::Idle) {
             let full_h = deck_rect.h;
-            let anim_h = crate::layout_row::DECK_BODY_H + draw_pulse.height() * pulse_t;
+            let anim_h = crate::layout_row::DECK_BODY_H + controls_extra + pulse_h * pulse_t;
             deck_rect.y += full_h - anim_h;
             deck_rect.h = anim_h;
         }
@@ -927,7 +936,7 @@ pub fn render_workbench_frame(
         vm.input_extra_h = input_extra_h;
         active_deck_rect = Some(deck_rect);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        let drawn = render_command_deck(
+        let drawn = render_command_deck_with_pointer(
             &mut scene,
             &pal,
             &measurer,
@@ -938,6 +947,7 @@ pub fn render_workbench_frame(
             true,
             app.now_ms,
             narrow,
+            coarse,
         );
         let slots = crate::deck_tray::DeckTrayState::slot_rects(
             deck_rect,
@@ -1075,7 +1085,7 @@ pub fn render_workbench_frame(
         let rect = motion.paint(&mut scene, |scene| render_host_menu(
             &app.state, host_button, !app.state.safe_mode && !security_dialog_open,
             &mut app.popover_scroll_y, &mut app.popover_max_scroll_y, vw, vh, menu_top,
-            &app.theme, app.mode, &app.host_menu_controls, app.now_ms, app.reduced_motion,
+            &app.theme, app.mode, &app.host_menu_controls, app.now_ms, app.reduced_motion, coarse,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer), scene,
             if app.presence.get(&PresenceKey::Dialog).is_some() { FloatDepth::Nested } else { FloatDepth::Base },
             !css_plate, &mut plates,
@@ -1190,7 +1200,7 @@ pub fn render_workbench_frame(
     app.viewer.settle(app.now_ms);
     {
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        app.viewer.render(&mut scene, &pal, &measurer, Rect::new(0.0, 0.0, vw, vh), narrow, app.now_ms);
+        app.viewer.render(&mut scene, &pal, &measurer, Rect::new(0.0, 0.0, vw, vh), narrow, coarse, app.now_ms);
     }
 
     if let Some(prev) = app.last_frame.as_ref() {
@@ -1471,6 +1481,7 @@ fn paint_dialog_contents(
         );
     } else if let Some(dialog) = app.rollback.as_mut() {
         let total = 1 + app.dialogs.total_count();
+        dialog.set_coarse_pointer(app.modality.coarse_pointer);
         render_rollback(
             dialog,
             total,
@@ -1535,7 +1546,7 @@ fn paint_rail(
     let active_uid = app.active_rail_uid().map(str::to_owned);
     motion.paint(scene, |scene| render_run_rail(
         scene, pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-        &mut app.sessions, &app.state, rect, is_empty, active_uid.as_deref(), app.now_ms, narrow, keys,
+        &mut app.sessions, &app.state, rect, is_empty, active_uid.as_deref(), app.now_ms, narrow, app.modality.coarse_pointer, keys,
     ));
     if motion.open {
         app.register_scroll("rail", motion.rect(app.sessions.list_rect), ScrollAxes::Vertical,

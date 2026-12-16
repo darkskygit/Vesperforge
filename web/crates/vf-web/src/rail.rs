@@ -9,7 +9,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::sessions::{RowEnd, SessionListView};
 use crate::state::{ClientState, SessionStatus, SessionSummary, abbreviate_home};
 use crate::tokens::{
-    NARROW_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOPBAR_H, TypeRole,
+    NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
     format_relative_time,
 };
 use crate::ui::{Keycaps, block_hits};
@@ -53,6 +53,7 @@ pub fn render_run_rail(
     active_uid: Option<&str>,
     now_ms: u64,
     as_drawer: bool,
+    coarse: bool,
     keys: Keycaps,
 ) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
@@ -73,20 +74,23 @@ pub fn render_run_rail(
     block_hits(scene, rect, "rail:bg");
 
     // Top 40px header with `+ New session  ⌘N` (no rail title).
-    let head_rect = Rect::new(rect.x, rect.y, rect.w, TOPBAR_H);
+    let search = as_drawer && scene.viewport_width() < PHONE_BREAKPOINT;
+    let header_button = pointer_size(28.0, coarse || search);
+    let row_h = pointer_size(RAIL_ROW_H, coarse);
+    let head_rect = Rect::new(rect.x, rect.y, rect.w, header_button + 12.0);
     let new_btn = Rect::new(
         head_rect.x + 6.0,
         head_rect.y + 6.0,
-        head_rect.w - 12.0,
-        28.0,
+        head_rect.w - 12.0 - if search { TOUCH_TARGET } else { 0.0 },
+        header_button,
     );
     let style = crate::ui::ButtonStyle { selected: in_empty_state, ..crate::ui::ButtonKind::Ghost.style() };
     crate::ui::button_face(scene, pal, new_btn, style,
-        Some(crate::ui::ButtonHit { id: Some("rail:new_session"), ..crate::ui::ButtonHit::new("sessions:new", "") }));
+        Some(crate::ui::ButtonHit { id: Some("rail:new_session"), target: Some(new_btn), ..crate::ui::ButtonHit::new("sessions:new", "") }));
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let icon_rect = Rect::new(new_btn.x + 8.0, new_btn.y + 6.0, 16.0, 16.0);
+    let icon_rect = Rect::new(new_btn.x + 8.0, new_btn.y + (new_btn.h - 16.0) * 0.5, 16.0, 16.0);
     scene.icon(IconId::Plus, icon_rect, pal.fg2, ICON_STROKE);
     scene.text(
         new_btn.x + 32.0,
@@ -110,6 +114,13 @@ pub fn render_run_rail(
             16.0,
         );
         crate::ui::keycap(scene, pal, kbd_rect, &new_key, crate::ui::KeycapStyle::Default);
+    }
+
+    if search {
+        let r = Rect::new(new_btn.right(), new_btn.y, TOUCH_TARGET, TOUCH_TARGET);
+        crate::ui::button_face(scene, pal, r, crate::ui::ButtonKind::Ghost.style(),
+            Some(crate::ui::ButtonHit { target: Some(r), ..crate::ui::ButtonHit::new("topbar:cmdk", "rail").tip("Search", None) }));
+        crate::topbar::draw_search_icon(scene, Rect::new(r.x + 15.0, r.y + 15.0, 14.0, 14.0), pal.fg2);
     }
 
     // Scrollable session list body
@@ -198,7 +209,7 @@ pub fn render_run_rail(
 
     let content_h = groups
         .iter()
-        .map(|group| GROUP_H + group.body_height())
+        .map(|group| GROUP_H + group.body_height(row_h))
         .sum::<f32>()
         + 16.0;
     let max_scroll_y = (content_h - list_rect.h).max(0.0);
@@ -214,16 +225,16 @@ pub fn render_run_rail(
         let heading_rect = Rect::new(list_rect.x, y, list_rect.w, GROUP_H);
         draw_group_label(scene, pal, heading_rect, &group.heading, as_drawer, phase);
         y += GROUP_H;
-        let body_h = group.body_height();
+        let body_h = group.body_height(row_h);
         if body_h > 0.0 {
             let body_rect = Rect::new(list_rect.x, y, list_rect.w, body_h).intersect(list_rect);
             scene.push_clip(body_rect);
             for (i, row) in group.rows.iter().enumerate() {
                 let row_rect = Rect::new(
                     list_rect.x + 6.0,
-                    y + i as f32 * RAIL_ROW_H,
+                    y + i as f32 * row_h,
                     list_rect.w - 12.0,
-                    RAIL_ROW_H,
+                    row_h,
                 );
                 let visible = row_rect.intersect(body_rect);
                 if visible.h <= 0.0 {
@@ -241,6 +252,7 @@ pub fn render_run_rail(
                     !in_empty_state,
                     wall_ms,
                     phase,
+                    coarse,
                 );
             }
             scene.pop_clip();
@@ -273,8 +285,8 @@ struct RailGroup<'a> {
 }
 
 impl RailGroup<'_> {
-    fn body_height(&self) -> f32 {
-        self.rows.len() as f32 * RAIL_ROW_H * self.progress
+    fn body_height(&self, row_h: f32) -> f32 {
+        self.rows.len() as f32 * row_h * self.progress
     }
 }
 
@@ -449,6 +461,7 @@ fn draw_rail_row(
     show_selection: bool,
     wall_ms: u64,
     phase: f32,
+    coarse: bool,
 ) {
     let selected = show_selection && current == Some(row.uid.as_str());
     // The rename field draws the text. The row only draws the field's frame under it.
@@ -469,7 +482,7 @@ fn draw_rail_row(
 
     let hit_id = format!("sessions:row:{}", row.uid);
     let hovered = sessions.hovered_row.as_deref() == Some(row.uid.as_str());
-    let show_more = hovered || scene.motion(&hit_id).hover > 0.0 || sessions.menu.as_deref() == Some(row.uid.as_str());
+    let show_more = !coarse && (hovered || scene.motion(&hit_id).hover > 0.0 || sessions.menu.as_deref() == Some(row.uid.as_str()));
     let end = sessions.row_end(row, current);
     if let RowEnd::Processes(n) = end {
         let label = if n == 1 { "process" } else { "processes" };
@@ -494,10 +507,8 @@ fn draw_rail_row(
         RowEnd::Processes(_) | RowEnd::Time => None,
     };
     let more_id = format!("sessions:more:{}", row.uid);
-    let trailing = show_more.then(|| (
-        ButtonHit { id: Some(&more_id), ..ButtonHit::new("sessions:menu", &row.uid) },
-        IconId::More, "Session actions",
-    ));
+    let row_menu_hit = || ButtonHit { id: Some(&more_id), ..ButtonHit::new("sessions:menu", &row.uid) };
+    let trailing = show_more.then(|| (row_menu_hit(), IconId::More, "Session actions"));
     let team = row.team.as_ref().filter(|_| !row.archived && !show_more);
     let count = team.map(|team| {
         if team.running_members > 0 { format!("{}/{}", team.running_members, team.members) }
@@ -513,12 +524,17 @@ fn draw_rail_row(
         ListRow {
             title: &short_session_title(&row.title, &row.uid),
             leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(crate::ui::row::RowLeading::Icon(IconId::Branch)),
-            subtitle: "", progress: None, progress_text: "", inactive: false, control_w: 0.0, external: false,
+            subtitle: "", progress: None, progress_text: "", inactive: false, control_w: if coarse { TOUCH_TARGET } else { 0.0 }, external: false,
             detail: count.as_deref().zip(team_icon), process_count: processes.as_deref(),
             value: &time, status, trailing, selected, hovered,
             emphasis: !row.archived && (selected || live || sessions.is_unread(row, current)),
         },
     );
+    if coarse {
+        let more = Rect::new(row_rect.right() - TOUCH_TARGET, row_rect.y, TOUCH_TARGET, row_rect.h);
+        crate::ui::icon_button(scene, pal, more, crate::ui::ButtonKind::Ghost.style(), IconId::More,
+            ButtonHit { target: Some(more), ..row_menu_hit() }, ("Session actions", None));
+    }
 }
 
 /// Returns a short single-line session title (never the full first prompt paragraph).

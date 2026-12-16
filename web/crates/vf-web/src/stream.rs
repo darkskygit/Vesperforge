@@ -384,6 +384,7 @@ pub struct StreamFold {
     /// The newest turn of the last frame, whose receipt fades in.
     newest_turn: Option<i64>,
     pub reduced_motion: bool,
+    pub(crate) coarse_pointer: bool,
     /// The piece at the top edge of the viewport last frame and its content offset. Content
     /// above it that changes height moves the scroll offset by the same amount.
     anchor: Option<(PieceKey, f32)>,
@@ -404,7 +405,7 @@ struct TurnLayoutEntry {
 struct TurnLayoutKey {
     width: u32,
     revision: u64,
-    flags: (bool, bool),
+    flags: (bool, bool, bool),
     expanded: u64,
 }
 
@@ -445,6 +446,7 @@ impl Default for StreamFold {
             receipt_in: None,
             newest_turn: None,
             reduced_motion: false,
+            coarse_pointer: false,
             anchor: None,
             piece_tops: Vec::new(),
             turn_layouts: Rc::default(),
@@ -745,6 +747,7 @@ pub fn render_work_stream(
     turn_tops.clear();
     fold.newest_turn = turns.last().map(|t| t.node_id);
     fold.deferred_split_menu = None;
+    let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
     fold.approval_collapse.begin_frame();
     fold.pause_collapse.set_reduced_motion(fold.reduced_motion);
     fold.pause_collapse.begin_frame();
@@ -847,7 +850,7 @@ pub fn render_work_stream(
                 for id in turn.blocks.iter().filter_map(step_id) {
                     fold.steps.contains(&id).hash(&mut rows);
                 }
-                TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only), expanded: rows.finish() }
+                TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only, fold.coarse_pointer), expanded: rows.finish() }
             });
         let cached = layout_key.and_then(|key| fold.turn_layouts.get(&turn.node_id)
             .filter(|entry| entry.key == key && entry.turn == *turn));
@@ -985,7 +988,7 @@ pub fn render_work_stream(
                     let key = (turn.node_id, seg.ordinal);
                     let opened = fold.work.contains(&key);
                     let current = fold.hold_current(key, seg.current.clone(), now_ms);
-                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened);
+                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened, row_h);
                     let fkey = FoldKey::Work(key.0, key.1);
                     let shown = fold.revealed(fkey, opened, now_ms);
                     if shown > 0.0 {
@@ -1287,7 +1290,8 @@ fn render_prompt_block(
     let sib_size: f32 = if narrow { 44.0 } else { 22.0 };
     let count_w = (label_w + 10.0).max(sib_size);
     let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
-    let aux_w = sib_w + if narrow { if sib_w > 0.0 { 44.0 } else { 26.0 } } else { 0.0 };
+    let branch_footer = scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT && sib_w > 0.0;
+    let aux_w = if branch_footer { 44.0 } else if narrow { if sib_w > 0.0 { sib_w + 44.0 } else { 26.0 } } else { sib_w };
 
     let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
     let lines: Vec<_> = wrap_text_lines_with_breaks(
@@ -1298,7 +1302,7 @@ fn render_prompt_block(
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
     let extra_h = if narrow { menu.map_or(0.0, |menu| 44.0 * menu.surface.alpha) } else { 0.0 };
-    let box_h = pad_v * 2.0 + text_h + att_h + extra_h;
+    let box_h = pad_v * 2.0 + text_h + att_h + extra_h + if branch_footer { sib_size } else { 0.0 };
     let card = Rect::new(x, y, w, box_h);
 
     let hit_id = format!("turn:prompt:{}", turn.node_id);
@@ -1364,14 +1368,19 @@ fn render_prompt_block(
     if !read_only && turn.sibling_total > 1 {
         let meta_tm = TypeRole::mono_meta();
         let size = sib_size;
-        let next_r = Rect::new(rx - size, ty + 11.0 - size / 2.0, size, size);
+        let (right, top) = if branch_footer {
+            (card.right(), card.bottom() - extra_h - size)
+        } else {
+            (rx, ty + 11.0 - size / 2.0)
+        };
+        let next_r = Rect::new(right - size, top, size, size);
         let icon = (size - 12.0) / 2.0;
         scene.icon(IconId::ChevRight, Rect::new(next_r.x + icon, next_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
         hit(scene, next_r, "branch:next_sibling", turn.node_id.to_string());
         let lw = label_w;
         let count = Rect::new(next_r.x - count_w, next_r.y, count_w, size);
         let fg = if scene.motion(&format!("nav:fork:{}", turn.node_id)).hover > 0.0 { pal.fg2 } else { pal.fg3 };
-        scene.text(count.x + (count.w - lw) / 2.0, ty + 3.0, &label, fg, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(count.x + (count.w - lw) / 2.0, if branch_footer { count.y + (count.h - meta_tm.line_height) * 0.5 } else { ty + 3.0 }, &label, fg, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         hit_with_tooltip(scene, count, "nav:fork", turn.node_id.to_string(), "Show fork in tree", None);
         let prev_r = Rect::new(count.x - size, next_r.y, size, size);
         scene.icon(IconId::ChevLeft, Rect::new(prev_r.x + icon, prev_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
@@ -1628,10 +1637,11 @@ fn render_thought_row(
     y: f32,
     axis_w: f32,
     expanded: bool,
+    row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let ui_tm = TypeRole::Ui.metrics();
-    let cy = row.y + 14.0;
+    let cy = row.y + row.h * 0.5;
     let mut lx = axis_x;
     if expandable {
         scene.icon(
@@ -1926,6 +1936,7 @@ fn render_step(
     let block = &turn.blocks[idx];
     let opened = step_open(block, fold);
     let stage = scene_stage(scene);
+    let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
     let key_size = if scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 20.0 };
     let detail_key = |scene: &mut SceneBuilder, top: f32, step: i64| {
         let r = Rect::new(x + w - key_size, top, key_size, key_size);
@@ -1935,7 +1946,7 @@ fn render_step(
     match block {
         TurnBlock::Thought { node_id, duration_ms, detail, live } => {
             let expandable = !detail.is_empty() || !narration.is_empty();
-            y = render_thought_row(scene, pal, *node_id, *duration_ms, *live, expandable, x, y, w, opened);
+            y = render_thought_row(scene, pal, *node_id, *duration_ms, *live, expandable, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
                 let top = y;
@@ -1971,8 +1982,8 @@ fn render_step(
             let expandable = step.changed.is_none()
                 && (step.request_preview.is_some() || !step.output.is_empty() || !narration.is_empty());
             if collapse_t > 0.001 {
-                let h = 28.0 + (122.0 - 28.0) * collapse_t;
-                let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
+                let h = row_h + (122.0 - row_h) * collapse_t;
+                let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h);
                 let overlay_r = Rect::new(x, y, w, h);
                 scene.with_hits_inert(|scene| {
                     scene.fill_rect(overlay_r, pal.amber_bg.faded(collapse_t), R_CARD);
@@ -1980,7 +1991,7 @@ fn render_step(
                 });
                 y += h;
             } else {
-                y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
+                y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h);
                 let shown = if step.changed.is_none() {
                     fold.revealed(FoldKey::Step(step.node_id), opened, now_ms)
                 } else {
@@ -2015,7 +2026,7 @@ fn render_step(
             }
         }
         TurnBlock::Summary { node_id, text } => {
-            y = render_summary_row(scene, pal, measurer, *node_id, text, x, y, w, opened);
+            y = render_summary_row(scene, pal, measurer, *node_id, text, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
                 let top = y;
@@ -2043,10 +2054,11 @@ fn render_summary_row(
     y: f32,
     axis_w: f32,
     expanded: bool,
+    row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let ui_tm = TypeRole::Ui.metrics();
-    let cy = row.y + 14.0;
+    let cy = row.y + row.h * 0.5;
     scene.icon(if expanded { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(axis_x, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
     scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     let mut lx = axis_x + 40.0;
@@ -2153,8 +2165,9 @@ fn render_work_row(
     y: f32,
     axis_w: f32,
     opened: bool,
+    row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let payload = format!("{turn_node}:{}", seg.ordinal);
     let hit_id = format!("turn:toggle_work:{payload}");
     let motion = scene.motion(&hit_id);
@@ -2165,7 +2178,7 @@ fn render_work_row(
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let cy = row.y + 14.0;
+    let cy = row.y + row.h * 0.5;
     scene.icon(
         if opened { IconId::ChevDown } else { IconId::ChevRight },
         Rect::new(axis_x, cy - 6.5, 11.0, 11.0),
@@ -2331,12 +2344,13 @@ fn render_tool_row(
     expanded: bool,
     expandable: bool,
     now_ms: u64,
+    row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let cy = row.y + 14.0;
+    let cy = row.y + row.h * 0.5;
     let mut lx = axis_x;
     if expandable {
         scene.icon(

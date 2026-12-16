@@ -413,6 +413,7 @@ pub(crate) fn render_host_menu(
     motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
+    coarse: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
     depth: FloatDepth,
@@ -423,7 +424,7 @@ pub(crate) fn render_host_menu(
     // comes back.
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    let rect = draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, depth, canvas, plates);
+    let rect = draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, coarse, measurer, scene, depth, canvas, plates);
     scene.set_layer(prev);
     rect
 }
@@ -443,6 +444,7 @@ fn draw_host_menu(
     motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
+    coarse: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
     depth: FloatDepth,
@@ -459,13 +461,13 @@ fn draw_host_menu(
     let px = (anchor.x + anchor.w - pop_w).clamp(8.0, (viewport_w - pop_w - 8.0).max(8.0));
     let py = top;
     let max_h = (viewport_h - py - 16.0).max(160.0);
-    let rows_h = host_menu_rows_height(state);
+    let rows_h = host_menu_rows_height(state, coarse);
 
     if !with_plugins {
         let rect = Rect::new(px, py, pop_w, rows_h.min(max_h));
         float(scene, &pal, rect, FloatKind::HostMenu { canvas }, depth, plates);
         block_menu_hits(scene, rect);
-        render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, measurer, scene);
+        render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, coarse, measurer, scene);
         *max_scroll_y = 0.0;
         *scroll_y = 0.0;
         return rect;
@@ -511,7 +513,7 @@ fn draw_host_menu(
 
     float(scene, &pal, rect, FloatKind::HostMenu { canvas }, depth, plates);
     block_menu_hits(scene, rect);
-    render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, measurer, scene);
+    render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, coarse, measurer, scene);
 
     // The plugin list sits under a separator: "Plugins" with the count of each state.
     let meta = crate::tokens::TypeRole::Meta.metrics();
@@ -614,14 +616,15 @@ fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {
 }
 
 /// Height of the rows above the plugin list, with the padding at both ends.
-fn host_menu_rows_height(state: &ClientState) -> f32 {
+fn host_menu_rows_height(state: &ClientState, coarse: bool) -> f32 {
     use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_SEP_H};
-    let mut h = 2.0 * MENU_PAD + 5.0 * MENU_ROW_H + MENU_SEP_H;
+    let row_h = crate::tokens::pointer_size(MENU_ROW_H, coarse);
+    let mut h = 2.0 * MENU_PAD + 5.0 * row_h + MENU_SEP_H;
     if connection_issue(state).is_some() {
-        h += MENU_SEP_H + MENU_ROW_H;
+        h += MENU_SEP_H + row_h;
     }
     if state.can_sign_out {
-        h += MENU_SEP_H + MENU_ROW_H;
+        h += MENU_SEP_H + row_h;
     }
     h
 }
@@ -637,6 +640,7 @@ fn render_menu_rows(
     motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
+    coarse: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
 ) {
@@ -646,7 +650,8 @@ fn render_menu_rows(
 
     let ui = crate::tokens::TypeRole::Ui.metrics();
     let meta = crate::tokens::TypeRole::Meta.metrics();
-    let row_at = |y: f32| Rect::new(rect.x + MENU_PAD, y, rect.w - 2.0 * MENU_PAD, MENU_ROW_H);
+    let row_h = crate::tokens::pointer_size(MENU_ROW_H, coarse);
+    let row_at = |y: f32| Rect::new(rect.x + MENU_PAD, y, rect.w - 2.0 * MENU_PAD, row_h);
     let label = |scene: &mut SceneBuilder, row: Rect, text: &str, color: Color| {
         scene.text(
             row.x + MENU_TEXT_X,
@@ -682,6 +687,7 @@ fn render_menu_rows(
         ThemePreference::Dark => 2,
     };
     let theme_pos = motion.theme.value(theme_idx as f32, now_ms, reduced_motion);
+    let first = scene.hit_count();
     segmented(
         scene,
         pal,
@@ -694,12 +700,16 @@ fn render_menu_rows(
         theme_pos,
         "ring0:set_theme",
     );
-    y += MENU_ROW_H;
+    if coarse {
+        expand_theme_segments(scene, first);
+    }
+    y += row_h;
 
     let row = row_at(y);
     label(scene, row, "Glass", pal.fg1);
     let glass_idx = usize::from(state.glass_preference == GlassPreference::Solid);
     let glass_pos = motion.glass.value(glass_idx as f32, now_ms, reduced_motion);
+    let first = scene.hit_count();
     segmented(
         scene,
         pal,
@@ -712,7 +722,10 @@ fn render_menu_rows(
         glass_pos,
         "ring0:set_glass",
     );
-    y += MENU_ROW_H;
+    if coarse {
+        expand_theme_segments(scene, first);
+    }
+    y += row_h;
 
     // Notify when away: off until turned on. The browser asks for permission the first time.
     let row = row_at(y);
@@ -720,7 +733,7 @@ fn render_menu_rows(
     label(scene, row, "Notify when away", pal.fg1);
     let on = motion.notify.value(f32::from(u8::from(state.notify_when_away)), now_ms, reduced_motion);
     switch(scene, pal, surface, row_right(row), row.y + row.h * 0.5, on, 1.0);
-    y += MENU_ROW_H;
+    y += row_h;
 
     y = menu_separator(scene, pal, rect, y);
 
@@ -729,7 +742,7 @@ fn render_menu_rows(
     label(scene, row, "Safe mode", pal.fg1);
     let on = motion.safe.value(f32::from(u8::from(state.safe_mode)), now_ms, reduced_motion);
     switch(scene, pal, surface, row_right(row), row.y + row.h * 0.5, on, 1.0);
-    y += MENU_ROW_H;
+    y += row_h;
 
     let row = row_at(y);
     pressable(scene, row, "host_menu:recovery", "ring0:open_recovery");
@@ -740,7 +753,7 @@ fn render_menu_rows(
         pal.fg3,
         ICON_STROKE,
     );
-    y += MENU_ROW_H;
+    y += row_h;
 
     if let Some((dot, text, action)) = connection_issue(state) {
         y = menu_separator(scene, pal, rect, y);
@@ -787,7 +800,7 @@ fn render_menu_rows(
             false,
             Some(available),
         );
-        y += MENU_ROW_H;
+        y += row_h;
     }
 
     // Sign out ends this browser lease only. Revoke all stays on /recovery.
@@ -797,6 +810,20 @@ fn render_menu_rows(
         pressable(scene, row, "host_menu:sign_out", "ring0:sign_out");
         label(scene, row, "Sign out", pal.red);
     }
+}
+
+
+fn expand_theme_segments(scene: &mut SceneBuilder, first: usize) {
+    let size = crate::tokens::TOUCH_TARGET;
+    let mut right = 0.0_f32;
+    scene.retain_hits_from(first, |hit| {
+        hit.rect.x = hit.rect.x.max(right);
+        hit.rect.y -= (size - hit.rect.h) * 0.5;
+        hit.rect.w = hit.rect.w.max(size);
+        hit.rect.h = size;
+        right = hit.rect.x + hit.rect.w;
+        true
+    });
 }
 
 fn measure_popover_content_h(

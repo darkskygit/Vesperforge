@@ -5,7 +5,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
 use crate::state::{ClientState, PermissionMode};
 use crate::tokens::{
-    NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
+    NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TOUCH_TARGET, TypeRole,
     truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, chip, icon_button};
@@ -24,6 +24,9 @@ pub struct TopbarChanges {
 
 /// The topbar's `···` host menu button at the right end of a viewport `viewport_w` wide.
 pub fn host_menu_button(viewport_w: f32) -> Rect {
+    if viewport_w < PHONE_BREAKPOINT {
+        return Rect::new(viewport_w - 8.0 - TOUCH_TARGET, 0.0, TOUCH_TARGET, TOUCH_TARGET);
+    }
     let narrow = viewport_w < NARROW_BREAKPOINT;
     let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
     let right = viewport_w - if narrow { 8.0 } else { 10.0 };
@@ -34,7 +37,7 @@ pub fn host_menu_button(viewport_w: f32) -> Rect {
 /// a second copy, so Safe mode and Recovery stay one click away.
 pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_rect: Rect) {
     icon_button(scene, pal, menu_rect, ButtonKind::Ghost.style(), IconId::More,
-        ButtonHit { id: Some("ring0:menu"), ..ButtonHit::new("ring0:toggle_host_menu", "") },
+        ButtonHit { id: Some("ring0:menu"), target: Some(menu_rect), ..ButtonHit::new("ring0:toggle_host_menu", "") },
         ("Host menu", None));
 }
 
@@ -66,6 +69,9 @@ pub(crate) fn render_topbar(
     let narrow = viewport_w < NARROW_BREAKPOINT;
     let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
     let bar = Rect::new(rect.x, rect.y, rect.w, h);
+    let phone = viewport_w < PHONE_BREAKPOINT;
+    let button_size = if phone { TOUCH_TARGET } else { 28.0 };
+    let button_gap = if phone { 0.0 } else { 4.0 };
 
     scene.fill_rect(bar, pal.bg1, 0.0);
     scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, 1.0);
@@ -75,52 +81,55 @@ pub(crate) fn render_topbar(
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
     let cy = bar.y + bar.h * 0.5;
-    let mut lx = bar.x + 6.0;
+    let mut lx = bar.x + if phone { 0.0 } else { 6.0 };
 
     // 1. Sidebar toggle `[◧]` (never filled when open; hover only)
-    let sb_rect = Rect::new(lx, cy - 14.0, 28.0, 28.0);
+    let sb_rect = Rect::new(lx, cy - button_size * 0.5, button_size, button_size);
     icon_button(scene, pal, sb_rect, ButtonKind::Ghost.style(), IconId::Sidebar,
-        ButtonHit::new("topbar:sidebar", ""), ("Toggle sidebar", None));
+        ButtonHit { target: Some(sb_rect), ..ButtonHit::new("topbar:sidebar", "") }, ("Toggle sidebar", None));
     let _ = sidebar_open;
-    lx = sb_rect.right() + 4.0;
+    lx = sb_rect.right() + button_gap;
 
     // 2. Right-side anchors first so we know max width for breadcrumb
-    let mut rx = bar.right() - (if narrow { 8.0 } else { 10.0 });
-
     // `···` host menu
-    let menu_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+    let menu_rect = host_menu_button(viewport_w);
     draw_host_menu_button(scene, pal, menu_rect);
-    rx = menu_rect.x - 4.0;
+    let mut rx = menu_rect.x - button_gap;
 
     // Session details drawer toggle, on every session.
-    let details_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+    let details_rect = Rect::new(rx - button_size, cy - button_size * 0.5, button_size, button_size);
     icon_button(scene, pal, details_rect, ButtonStyle { selected: details_open, ..ButtonKind::Ghost.style() },
-        IconId::Inspector, ButtonHit::new("topbar:details", ""), ("Session details", None));
-    rx = details_rect.x - 4.0;
+        IconId::Inspector, ButtonHit { target: Some(details_rect), ..ButtonHit::new("topbar:details", "") }, ("Session details", None));
+    rx = details_rect.x - button_gap;
 
     // `⌘K` Omni-Palette chip
-    let cmdk_key = keys.chord("Mod+K");
-    let show_keycap = !keys.hide_shortcuts && !narrow;
-    let cmdk_w = if !show_keycap {
-        34.0
-    } else {
-        9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
-    };
-    let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
-    crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
-    draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
-    if show_keycap {
-        let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
-        scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
+    if !phone {
+        let cmdk_key = keys.chord("Mod+K");
+        let show_keycap = !keys.hide_shortcuts && !narrow;
+        let cmdk_w = if !show_keycap {
+            34.0
+        } else {
+            9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
+        };
+        let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
+        crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
+        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
+        if show_keycap {
+            let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
+            scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
+        }
+        hit(scene, cmdk_rect, "topbar:cmdk", "");
+        rx = cmdk_rect.x - 4.0;
     }
-    hit(scene, cmdk_rect, "topbar:cmdk", "");
-    rx = cmdk_rect.x - 4.0;
 
     // Conditional Ring 0 Danger Pill: ONLY when `Full access` or `Safe mode`!
     let full_access = team_full_access.unwrap_or_else(|| {
         team_archived.is_none() && state.permissions.as_ref().is_some_and(|p| p.mode == PermissionMode::FullAccess)
     });
-    if state.safe_mode || full_access {
+    let danger = state.safe_mode || full_access;
+    let (process_count, process_opacity, process_open, has_processes) = processes;
+    let slot = |right| Rect::new(right - TOUCH_TARGET, cy - TOUCH_TARGET * 0.5, TOUCH_TARGET, TOUCH_TARGET);
+    if danger {
         let danger_label = if state.safe_mode {
             "Safe mode"
         } else {
@@ -136,18 +145,18 @@ pub(crate) fn render_topbar(
         } else {
             8.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0
         };
-        let d_rect = Rect::new(rx - dw, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
+        let d_rect = Rect::new(rx - if phone { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
         chip::chip(scene, pal, d_rect, if narrow { "" } else { danger_label },
             Some(danger_icon), chip::ChipTone::Warning);
         if !narrow {
             hit(scene, d_rect, "topbar:danger_badge", "");
         } else {
-            hit_with_tooltip(scene, d_rect, "topbar:danger_badge", "", danger_label, None);
+            hit_with_tooltip(scene, if phone { slot(rx) } else { d_rect }, "topbar:danger_badge", "", danger_label, None);
         }
-        rx = d_rect.x - 4.0;
+        rx = if phone { slot(rx).x } else { d_rect.x - 4.0 };
     }
 
-    let (process_count, process_opacity, process_open, has_processes) = processes;
+    let compact_process = phone && process_opacity > 0.0;
     let process_label = process_count.to_string();
     let process_width = 18.0 + ICON_BOX_16 + CHIP_GAP
         + measurer.measure_width(&process_label, mono_tm.size, true);
@@ -155,7 +164,13 @@ pub(crate) fn render_topbar(
     let narrow_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
 
     // Changes chip `[± N  +A −D]` (only when `changes.files > 0`)
-    if changes.files > 0 {
+    if phone && !danger && !compact_process && changes.files > 0 && rx - lx - TOUCH_TARGET >= bar.w * 0.4 {
+        let r = slot(rx);
+        let tip = crate::tokens::counted(changes.files, "changed file");
+        compact_count(scene, pal, measurer, r, IconId::Diff, changes.files, changes.reviewing, changes_open,
+            "topbar:changes", &tip, true);
+        rx = r.x;
+    } else if !phone && changes.files > 0 {
         let count_str = format!("{}", changes.files);
         let add_str = format!("+{}", changes.added);
         let del_str = format!("−{}", changes.removed);
@@ -235,7 +250,15 @@ pub(crate) fn render_topbar(
         rx = c_rect.x - 4.0;
     }
 
-    let process_anchor = (process_opacity > 0.0).then(|| {
+    let process_anchor = if compact_process {
+        let r = slot(rx);
+        scene.push_layer(process_opacity, 1.0, (r.x, r.y), (0.0, 0.0));
+        compact_count(scene, pal, measurer, r, IconId::Terminal, process_count, None, process_open,
+            "proc:toggle", &crate::proc_popover::process_count(process_count), has_processes);
+        scene.pop_layer();
+        rx = r.x;
+        Some(r)
+    } else if !phone && process_opacity > 0.0 {
         let chip = Rect::new(rx - process_width, cy - CHIP_H * 0.5, process_width, CHIP_H);
         scene.push_layer(process_opacity, 1.0, (chip.x, chip.y), (0.0, 0.0));
         crate::ui::chip::chip_frame(scene, pal, chip, "proc:toggle", process_open);
@@ -248,13 +271,13 @@ pub(crate) fn render_topbar(
             hit_with_tooltip(scene, chip, "proc:toggle", "", crate::proc_popover::process_count(process_count), None);
         }
         rx = chip.x - 4.0;
-        chip
-    });
+        Some(chip)
+    } else { None };
 
     // 3. Branch chip (only if `branch_count > 1`), placed after breadcrumb
     let branch_compact = narrow && process_reserved > 0.0
         && rx - lx - 47.0 - 7.0 < 88.0;
-    let branch_chip_w = if branch_count > 1 {
+    let branch_chip_w = if !phone && branch_count > 1 {
         let count_s = format!("{branch_count}");
         if narrow {
             if branch_compact { 32.0 } else { 47.0 }
@@ -272,7 +295,9 @@ pub(crate) fn render_topbar(
 
     // 4. Breadcrumb `workspace / [branch] / title ▾`
     let narrow_processes = narrow && process_reserved > 0.0;
-    let max_crumb_w = if narrow_processes {
+    let max_crumb_w = if phone {
+        (rx - lx).max(0.0)
+    } else if narrow_processes {
         (rx - lx - branch_chip_w - if branch_count > 1 { 7.0 } else { 0.0 }).max(0.0)
     } else {
         (rx - lx - branch_chip_w - 12.0).max(80.0)
@@ -300,12 +325,13 @@ pub(crate) fn render_topbar(
     let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
     let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
     let archive_w = if archived { 16.0 } else { 0.0 };
-    let title_floor = if narrow_processes { 0.0 } else { 40.0 };
+    let title_floor = if phone || narrow_processes { 0.0 } else { 40.0 };
     let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
     let crumb_w = (6.0 + ws_w + wt_w + archive_w + team_icon_w + title_w + chev_w + 6.0).min(max_crumb_w);
-    let crumb_rect = Rect::new(lx, cy - 14.0, crumb_w, 28.0);
+    let crumb_rect = if phone { Rect::new(lx, bar.y, max_crumb_w, bar.h) }
+        else { Rect::new(lx, cy - 14.0, crumb_w, 28.0) };
     let crumb_motion = scene.motion("topbar:crumb");
     if crumb_motion.hover > 0.0 {
         scene.fill_rect(crumb_rect, pal.hover.faded(crumb_motion.hover), R_CHIP);
@@ -426,7 +452,7 @@ pub(crate) fn render_topbar(
     }
     lx = crumb_rect.right() + 7.0;
 
-    if branch_count > 1 {
+    if !phone && branch_count > 1 {
         let b_rect = Rect::new(lx, cy - 13.0, branch_chip_w, 26.0);
         crate::ui::chip::chip_frame(scene, pal, b_rect, "topbar:branch", tree_open);
         let mut bx = b_rect.x + 8.0;
@@ -478,7 +504,31 @@ pub(crate) fn render_topbar(
     (bar, process_anchor)
 }
 
-fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
+#[allow(clippy::too_many_arguments)]
+fn compact_count(
+    scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, target: Rect,
+    icon: IconId, count: usize, spinner: Option<u16>, selected: bool, action: &str, tip: &str, clickable: bool,
+) {
+    let tm = TypeRole::mono_meta();
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let label_w = measurer.measure_width(&label, tm.size, true);
+    let cy = target.y + target.h * 0.5;
+    let face = Rect::new(target.x + 2.0, cy - CHIP_H * 0.5, target.w - 4.0, CHIP_H);
+    chip::chip_frame(scene, pal, face, action, selected);
+    let x = target.x + (target.w - label_w - 15.0) * 0.5;
+    if let Some(phase) = spinner {
+        scene.spinner(x + 5.5, cy, 5.0, pal.accent, f32::from(phase));
+    } else {
+        scene.icon(icon, Rect::new(x, cy - 5.5, 11.0, 11.0), pal.fg2, ICON_STROKE);
+    }
+    scene.text(x + 15.0, cy - tm.line_height * 0.5, label, pal.fg1, tm.size, tm.line_height,
+        true, FontWeight::Regular, false, None);
+    if clickable {
+        hit_with_tooltip(scene, target, action, "", tip, None);
+    }
+}
+
+pub(crate) fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
     let r = rect.w * 0.32;
     let cx = rect.x + rect.w * 0.42;
     let cy = rect.y + rect.h * 0.42;

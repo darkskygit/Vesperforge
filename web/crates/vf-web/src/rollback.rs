@@ -145,6 +145,7 @@ pub struct RollbackDialog {
     /// keyboard moves can scroll the selection into view.
     pub row_tops: Vec<(String, f32)>,
     pub view_h: f32,
+    file_row_h: f32,
     pub stopping_jobs: bool,
 }
 
@@ -274,6 +275,7 @@ impl RollbackDialog {
             range_summary,
             row_tops: Vec::new(),
             view_h: 0.0,
+            file_row_h: ROW_H,
             stopping_jobs: false,
             plan,
             request,
@@ -498,6 +500,10 @@ impl RollbackDialog {
         }
     }
 
+    pub(crate) fn set_coarse_pointer(&mut self, coarse: bool) {
+        self.file_row_h = crate::tokens::pointer_size(ROW_H, coarse);
+    }
+
     /// Scrolls the list so the selected row is fully visible.
     fn scroll_into_view(&mut self) {
         let Some(sel) = self.selected.as_ref() else {
@@ -513,8 +519,8 @@ impl RollbackDialog {
         };
         if top < self.scroll_y {
             self.scroll_y = top;
-        } else if self.view_h > 0.0 && top + ROW_H > self.scroll_y + self.view_h {
-            self.scroll_y = top + ROW_H - self.view_h;
+        } else if self.view_h > 0.0 && top + self.file_row_h > self.scroll_y + self.view_h {
+            self.scroll_y = top + self.file_row_h - self.view_h;
         }
     }
 
@@ -1380,6 +1386,7 @@ fn render_small(
     let field_height = 24.0 + u;
     let stacked = fields.iter().any(|(_, value)| crate::ui::row::field_row_stacks(ctx.measurer, inner, value));
     let fields_height = fields.len() as f32 * (field_height + if stacked { TypeRole::Ui.metrics().line_height } else { 0.0 });
+    let row_h = dialog.file_row_h;
     let rows = dialog.row_order();
     let already = dialog
         .plan
@@ -1389,7 +1396,7 @@ fn render_small(
         .count();
     let untracked = untracked_warning(&dialog.plan);
     let mut content_h = ctx.base.line_height + 3.0 * u + fields_height + 2.0 * u;
-    content_h += rows.len() as f32 * ROW_H;
+    content_h += rows.len() as f32 * row_h;
     if untracked.is_some() {
         content_h += u + ctx.sm.line_height.max(14.0);
     }
@@ -1397,7 +1404,7 @@ fn render_small(
         content_h += 240.0 + u;
     }
     if already > 0 {
-        content_h += ROW_H;
+        content_h += row_h;
     }
     content_h += 3.0 * u + ctx.sm.line_height + confirmation_lines.len() as f32 * ctx.sm.line_height;
     let title_h = ctx.title.line_height + 3.0 * u;
@@ -1467,19 +1474,19 @@ fn render_small(
             .row_tops
             .push((path.clone(), y - body.y + dialog.scroll_y));
         let expanded = dialog.expanded.as_deref() == Some(path.as_str());
-        if visible(y, ROW_H)
+        if visible(y, row_h)
             && let Some(file) = dialog.file(path).cloned()
         {
             file_row(
                 dialog,
                 &file,
-                Rect::new(x, y, inner, ROW_H),
+                Rect::new(x, y, inner, row_h),
                 true,
                 ctx,
                 scene,
             );
         }
-        y += ROW_H;
+        y += row_h;
         if expanded {
             if visible(y, 240.0)
                 && let Some(file) = dialog.file(path).cloned()
@@ -1491,7 +1498,7 @@ fn render_small(
         }
     }
     if already > 0 {
-        let row = Rect::new(x, y, inner, ROW_H);
+        let row = Rect::new(x, y, inner, row_h);
         label(
             scene,
             x,
@@ -1506,7 +1513,7 @@ fn render_small(
             inner,
         );
         hit(scene, row, "rollback:toggle_already", "");
-        y += ROW_H;
+        y += row_h;
     }
     if let Some(text) = &untracked {
         y += u;
@@ -1615,8 +1622,9 @@ fn file_row(
         ctx.c("ink-3")
     };
     let choice = dialog.choices.get(&file.path).copied();
+    let check_w = if row.h > ROW_H { row.h } else { 22.0 };
     let mut x = row.x + u;
-    let cy = row.y + (ROW_H - ctx.sm.line_height) * 0.5;
+    let cy = row.y + (row.h - ctx.sm.line_height) * 0.5;
     match file.status {
         FileRollbackStatus::Conflict => {
             label(
@@ -1632,7 +1640,8 @@ fn file_row(
         }
         FileRollbackStatus::AlreadyRestored => {}
         FileRollbackStatus::Clean | FileRollbackStatus::NoSavedCopy => {
-            let cb = Rect::new(x, row.y + 6.0, 16.0, 16.0);
+            let touch = Rect::new(row.x - u, row.y, check_w, row.h);
+            let cb = Rect::new(x, row.y + (row.h - 16.0) * 0.5, 16.0, 16.0);
             crate::ui::checkbox(
                 scene,
                 ctx.theme,
@@ -1642,15 +1651,15 @@ fn file_row(
                 file.status == FileRollbackStatus::NoSavedCopy,
             );
             if file.status == FileRollbackStatus::Clean {
-                hit(scene, cb, "rollback:toggle", file.path.clone());
+                hit(scene, if row.h > ROW_H { touch } else { cb }, "rollback:toggle", file.path.clone());
             }
         }
     }
-    x += 22.0;
+    x += check_w;
     mono_label(
         scene,
         x,
-        row.y + (ROW_H - ctx.xs.line_height) * 0.5,
+        row.y + (row.h - ctx.xs.line_height) * 0.5,
         change_letter(file.change),
         muted_fg,
         ctx.xs,
@@ -1694,7 +1703,7 @@ fn file_row(
         };
         let dw = ctx.measurer.measure_width(&del_s, ctx.xs.size, true);
         let aw = ctx.measurer.measure_width(&add_s, ctx.xs.size, true);
-        let sy = row.y + (ROW_H - ctx.xs.line_height) * 0.5;
+        let sy = row.y + (row.h - ctx.xs.line_height) * 0.5;
         if !del_s.is_empty() {
             mono_label(
                 scene,
@@ -1735,7 +1744,7 @@ fn file_row(
     );
     hit(
         scene,
-        Rect::new(row.x + 22.0, row.y, row.w - 22.0, row.h),
+        Rect::new(row.x + check_w, row.y, row.w - check_w, row.h),
         "rollback:open_file",
         file.path.clone(),
     );
@@ -2001,10 +2010,11 @@ fn render_drawer_list(
         entries.push(ListEntry::Group("NO SAVED COPY"));
         push_files(&mut entries, FileRollbackStatus::NoSavedCopy);
     }
+    let row_h = dialog.file_row_h;
     let group_h = ctx.xs.line_height + u;
     let height = |e: &ListEntry| match e {
         ListEntry::Group(_) => group_h,
-        ListEntry::File(_) | ListEntry::Already(_) => ROW_H,
+        ListEntry::File(_) | ListEntry::Already(_) => row_h,
     };
     let content_h: f32 = entries.iter().map(height).sum::<f32>() + 4.0 * u;
     rollback_scroll_hit(scene, rect);
@@ -2039,7 +2049,7 @@ fn render_drawer_list(
                         file_row(
                             dialog,
                             f,
-                            Rect::new(rect.x + u, y, rect.w - 2.0 * u, ROW_H),
+                            Rect::new(rect.x + u, y, rect.w - 2.0 * u, row_h),
                             false,
                             ctx,
                             scene,
@@ -2047,7 +2057,7 @@ fn render_drawer_list(
                     }
                 }
                 ListEntry::Already(n) => {
-                    let row = Rect::new(rect.x + u, y, rect.w - 2.0 * u, ROW_H);
+                    let row = Rect::new(rect.x + u, y, rect.w - 2.0 * u, row_h);
                     label(
                         scene,
                         row.x + 2.0 * u,

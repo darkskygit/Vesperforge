@@ -255,6 +255,10 @@ The workbench is one column of work with its controls around it. Every part belo
 
 The left and right panels resize the stage in one frame on wide viewports. Narrow drawers use `PANEL_UNIT` to drive the fraction of the panel on screen and the scrim opacity. See the motion rules in section 4. A settled transition stops requesting frames. `PathSnapshot.stage_layout` remains on the wire for compatibility.
 
+Below 480 px, the rail toggle, Details and host menu each take 44 px. The Safe mode or Full access badge and the process count each take 44 px when present. The title gets at least 40% of the row at 390 px and yields space to these controls on smaller screens. The changed file count can use the slot when both controls are absent and the title has room. Open Changes from the right drawer, find the branch in the prompt's action menu and open search beside New session in the rail drawer. While a blocking dialog is open on a phone, the drawer close button yields to the host menu button.
+
+With a coarse pointer, stacked stream, rail, Deck, rollback, host menu and Launchpad controls use at least 44 px of row height. Each touch rail row keeps its `···` button visible. Below 480 px, a prompt with siblings places its branch switcher in a 44 px footer below the text.
+
 ### 6.2 Plugin pages
 
 The Right Stage groups extra top level plugin pages in an overflow menu. The header shows
@@ -871,7 +875,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 `Mod` is `Cmd` on macOS and `Ctrl` elsewhere. A keycap drawn in the interface shows the platform form: `⌘` on macOS and `Ctrl+` on other platforms, so `Mod+Enter` draws as `⌘↵` or `Ctrl+↵`. This document draws the macOS form. Reserved keys are handled before any plugin keymap and cannot be rebound.
 
-Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard shortcuts still work.
+Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard shortcuts still work. The image viewer shows previous and next buttons with a position counter for multiple images on a coarse pointer.
 
 | Key | Action | Reserved |
 |---|---|---|

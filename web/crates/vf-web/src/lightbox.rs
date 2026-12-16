@@ -6,7 +6,7 @@ use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, Sc
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
-use crate::tokens::{M_MOVE, Palette2026, RectExt, TypeRole, VIEWER_SCRIM, truncate_end};
+use crate::tokens::{M_MOVE, Palette2026, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM, truncate_end};
 use crate::ui::{META_GAP, MetaOverflow, block_hits, hit_styled, hit_with_tooltip, lerp_rect, meta_row};
 
 /// How long the image takes to return to its thumbnail.
@@ -186,6 +186,10 @@ impl ViewerState {
         }
     }
 
+    pub(crate) fn cancel_press(&mut self) {
+        self.press = None;
+    }
+
     pub fn is_animating(&self, now_ms: u64) -> bool {
         if self.reduced_motion || self.items.is_empty() {
             return false;
@@ -240,13 +244,18 @@ impl ViewerState {
         measurer: &dyn TextMeasurer,
         viewport: Rect,
         narrow: bool,
+        coarse: bool,
         now_ms: u64,
     ) {
         if self.items.is_empty() {
             return;
         }
         self.dpr = scene.dpr();
-        let target = self.target_rect(viewport, narrow);
+        let navigation = coarse && self.items.len() > 1;
+        let image_viewport = if navigation && self.zoom.is_none() {
+            Rect { h: (viewport.h - TypeRole::mono_meta().line_height - TOUCH_TARGET - 12.0).max(1.0), ..viewport }
+        } else { viewport };
+        let target = self.target_rect(image_viewport, narrow);
         let (rect, t) = match self.closing_at {
             Some(at) => {
                 let p = (now_ms.saturating_sub(at) as f32 / VIEWER_CLOSE_MS as f32).clamp(0.0, 1.0);
@@ -290,13 +299,21 @@ impl ViewerState {
             let white = Color::rgb(255, 255, 255);
             let close = Rect::new(viewport.right() - 16.0 - 28.0, viewport.y + 16.0, 28.0, 28.0);
             let m = scene.motion("viewer:close");
-            scene.fill_rect(close, white.faded(0.10 + 0.10 * m.hover), crate::tokens::R_DECK);
+            let close_bg = if coarse {
+                white.mix(crate::ui::media::VIEWER_CONTROL_BG, 0.10 * m.hover)
+            } else {
+                white.faded(0.10 + 0.10 * m.hover)
+            };
+            scene.fill_rect(close, close_bg, crate::tokens::R_DECK);
             scene.mark_hit_styled_with_radius("viewer:close", 14.0);
             scene.icon(IconId::X, Rect::new(close.x + 7.0, close.y + 7.0, 14.0, 14.0), white.faded(0.85), ICON_STROKE);
             hit_with_tooltip(scene, close, "viewer:close", "", "Close", Some("esc"));
             let tm = TypeRole::mono_meta();
             let inset = if narrow { 12.0 } else { 16.0 };
             let max_w = (viewport.w - inset * 2.0).max(40.0);
+            if navigation {
+                crate::ui::media::viewer_navigation(scene, measurer, viewport, inset, self.index + 1, self.items.len());
+            }
             let mut parts = caption_parts(&item);
             if !item.name.is_empty() {
                 let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true) + META_GAP).sum::<f32>();
@@ -400,7 +417,7 @@ mod tests {
         let pal = Palette2026::dark();
         let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
         v.settle(now_ms);
-        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, now_ms);
+        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, false, now_ms);
         scene.finish()
     }
 
@@ -437,15 +454,47 @@ mod tests {
     }
 
     #[test]
+    fn touch_viewer_reserves_room_for_two_digit_counts_and_tall_images() {
+        use vf_gpui::scene::DrawCommand;
+
+        let mut v = ViewerState::default();
+        let mut tall = item("tall.png");
+        tall.size = Some([1000, 2400]);
+        v.open(vec![tall; 12], 8, None, 0);
+        v.step(1);
+
+        let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
+        let viewport = Rect::new(0.0, 0.0, 390.0, 844.0);
+        v.render(&mut scene, &Palette2026::light(), &FixedMeasurer, viewport, true, true, 0);
+        let frame = scene.finish();
+        let label_w = frame.overlay.iter().find_map(|cmd| match cmd {
+            DrawCommand::Text { text, max_width: Some(w), size, .. } if text == "10 / 12" => {
+                Some((*w, FixedMeasurer.measure_width(text, *size, true)))
+            }
+            _ => None,
+        }).expect("the viewer shows the full counter");
+        let (center_w, text_w) = label_w;
+        assert!(center_w >= text_w + 16.0 && center_w > 46.5);
+        let target = |action| frame.hit_regions.iter().find(|h| h.action == action).unwrap().rect;
+        let previous = target("viewer:previous");
+        let next = target("viewer:next");
+        for r in [previous, next] {
+            assert_eq!((r.w, r.h), (44.0, 44.0));
+        }
+        assert!(next.x - previous.right() >= center_w - 0.01);
+        assert!(v.image_rect.bottom() <= previous.y - 4.0);
+    }
+
+    #[test]
     fn actual_pixels_put_one_image_pixel_on_one_device_pixel() {
         let mut v = ViewerState::default();
         v.open(vec![item("shot.png")], 0, None, 0);
         let pal = Palette2026::dark();
         let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
-        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, 500);
+        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, false, 500);
         v.toggle_zoom();
         let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
-        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, 600);
+        v.render(&mut scene, &pal, &FixedMeasurer, Rect::new(0.0, 0.0, 1440.0, 900.0), false, false, 600);
         assert_eq!((v.image_rect.w, v.image_rect.h), (1440.0, 900.0), "2880 image pixels on 2880 device pixels");
     }
 

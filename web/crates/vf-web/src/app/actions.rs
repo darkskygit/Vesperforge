@@ -117,6 +117,9 @@ impl VfWebApp {
             return true;
         }
         if action == "topbar:cmdk" {
+            if payload == "rail" {
+                self.panels.drawer_left_open = false;
+            }
             self.command_palette_open = !self.command_palette_open;
             self.command_palette_selected = 0;
             self.palette_query.clear();
@@ -1651,6 +1654,8 @@ impl VfWebApp {
             "viewer:close" | "viewer:scrim" => {
                 self.viewer.close(self.now_ms);
             }
+            "viewer:previous" => self.viewer.step(-1),
+            "viewer:next" => self.viewer.step(1),
             "viewer:image" => {}
             "composer:perm_menu" | "topbar:danger_badge" => {
                 if action == "topbar:danger_badge" && self.state.safe_mode {

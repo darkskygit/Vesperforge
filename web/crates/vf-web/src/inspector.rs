@@ -91,6 +91,18 @@ pub struct MemberPeekData {
     pub files: Vec<ChangedFileSummary>,
 }
 
+fn enlarge_drawer_tabs(scene: &mut SceneBuilder, first: usize) {
+    let size = crate::tokens::TOUCH_TARGET;
+    scene.retain_hits_from(first, |hit| {
+        hit.rect.y -= (size - hit.rect.h) * 0.5;
+        hit.rect.h = size;
+        if hit.action == "view:overflow" {
+            hit.rect.w = size;
+        }
+        true
+    });
+}
+
 /// Shared diff-drawer and Member Peek interaction state passed into `render_right_stage`.
 #[derive(Clone, Default)]
 pub struct InspectorDiffViewState<'a> {
@@ -200,7 +212,11 @@ pub(crate) fn render_right_stage(
     }
 
     // Unified Right Stage Header (`40px` desktop, `44px` narrow)
-    let head_h = if diff_state.narrow {
+    let touch_drawer = diff_state.narrow
+        && diff_state.plugin_app.is_some_and(|app| app.modality.coarse_pointer);
+    let head_h = if touch_drawer {
+        crate::tokens::TOUCH_TARGET + 4.0
+    } else if diff_state.narrow {
         crate::tokens::TOPBAR_H_NARROW
     } else {
         TOPBAR_H
@@ -235,9 +251,12 @@ pub(crate) fn render_right_stage(
     if diff_state.narrow {
         let close_hit = Rect::new(head.right() - 44.0, head.y, 44.0, 44.0);
         let close_vis = Rect::new(close_hit.x + 8.0, close_hit.y + 8.0, 28.0, 28.0);
-        icon_button(scene, pal, close_vis, ButtonKind::Ghost.style(), IconId::X,
-            ButtonHit { target: Some(close_hit), ..ButtonHit::new("inspector:close", "") },
-            ("Close inspector", None));
+        if scene.viewport_width() >= crate::tokens::PHONE_BREAKPOINT
+            || !diff_state.plugin_app.is_some_and(|app| app.has_blocking_dialog()) {
+            icon_button(scene, pal, close_vis, ButtonKind::Ghost.style(), IconId::X,
+                ButtonHit { target: Some(close_hit), ..ButtonHit::new("inspector:close", "") },
+                ("Close inspector", None));
+        }
         rx = close_hit.x - 4.0;
         if let Some(key) = review_key.filter(|_| !changes_subbar) {
             let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
@@ -298,10 +317,24 @@ pub(crate) fn render_right_stage(
     } else {
         [("details", "Details", 0), ("changes", "Changes", changes.len())]
     };
+    let first_tab = scene.hit_count();
     let remaining = tabs::builtins(scene, pal, measurer, head, lx - 8.0,
         rx - if pages.is_empty() { 0.0 } else { 30.0 }, &builtins, mode.tab());
+    if touch_drawer {
+        enlarge_drawer_tabs(scene, first_tab);
+    }
     let mut body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
     if let Some(app) = diff_state.plugin_app {
+        let draw_tabs = |scene: &mut SceneBuilder| {
+            let first = scene.hit_count();
+            let right = rx - if touch_drawer { crate::tokens::TOUCH_TARGET - 28.0 } else { 0.0 };
+            let overflow = tabs::pages(scene, pal, measurer, head, remaining + 4.0, right, &pages, active,
+                app.plugin_views.overflow);
+            if touch_drawer {
+                enlarge_drawer_tabs(scene, first);
+            }
+            overflow
+        };
         if let RightStageMode::PluginPanel { plugin_id, view_id, param } = mode
             && let Some((plugin, view)) = app.state.plugin_pages().find(|(plugin, view)| &plugin.plugin_id == plugin_id && &view.id == view_id)
         {
@@ -319,12 +352,14 @@ pub(crate) fn render_right_stage(
                 } else {
                     (body.x + 12.0, body.w - 24.0)
                 };
-                let heading = Rect::new(x, body.y, w, 32.0);
+                let back_w = crate::tokens::pointer_size(28.0, touch_drawer);
+                let heading = Rect::new(x, body.y, w, crate::tokens::pointer_size(32.0, touch_drawer));
                 if !app.plugin_views.parents.is_empty() {
-                    icon_button(scene, pal, Rect { w: 28.0, ..heading }, ButtonKind::Ghost.style(), IconId::ChevLeft,
-                        ButtonHit::new("view:back", ""), ("Back to plugin page", None));
+                    let back = Rect { w: back_w, ..heading };
+                    icon_button(scene, pal, back, ButtonKind::Ghost.style(), IconId::ChevLeft,
+                        ButtonHit { target: touch_drawer.then_some(back), ..ButtonHit::new("view:back", "") }, ("Back to plugin page", None));
                 }
-                crate::ui::row::section_header(scene, pal, Rect { x: heading.x + 36.0, w: heading.w - 36.0, ..heading }, &title);
+                crate::ui::row::section_header(scene, pal, Rect { x: heading.x + back_w + 8.0, w: heading.w - back_w - 8.0, ..heading }, &title);
                 body.y += heading.h;
                 body.h = (body.h - heading.h).max(0.0);
             }
@@ -356,12 +391,10 @@ pub(crate) fn render_right_stage(
                 max_scroll_y = page.render(scene, pal, measurer, body, scroll, plates, page_frame);
             }
             page_frame.scroll_y = Some(scroll);
-            page_frame.overflow = tabs::pages(scene, pal, measurer, head, remaining + 4.0, rx, &pages, active,
-                app.plugin_views.overflow);
+            page_frame.overflow = draw_tabs(scene);
             return RightStageMetrics { max_scroll_y, viewport_h: body.h, ..RightStageMetrics::default() };
         }
-        page_frame.overflow = tabs::pages(scene, pal, measurer, head, remaining + 4.0, rx, &pages, active,
-            app.plugin_views.overflow);
+        page_frame.overflow = draw_tabs(scene);
     }
     scene.push_clip(body);
     match mode {

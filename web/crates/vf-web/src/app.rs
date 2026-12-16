@@ -4027,6 +4027,19 @@ impl VfWebApp {
         true
     }
 
+    fn pointer_hit(&self, x: f32, y: f32, touch: bool) -> Option<&vf_gpui::input::HitRegion> {
+        let hits = &self.last_frame.as_ref()?.hit_regions;
+        if !touch {
+            return hit_test(hits, x, y);
+        }
+        if let Some(index) = hits.iter().rposition(|hit| hit.id == "viewer:scrim" && hit.rect.contains(x, y)) {
+            // The scrim is the fallback beneath the viewer's controls, even when the zoomed
+            // image has a larger hit rectangle than the scrim itself.
+            return hit_test_touch(&hits[index + 1..], x, y).or(Some(&hits[index]));
+        }
+        hit_test_touch(hits, x, y)
+    }
+
     fn touch_start(&mut self, x: f32, y: f32, clicks: u8) {
         self.scroll_motion = None;
         self.interaction.clear_pointer(self.now_ms);
@@ -4035,7 +4048,7 @@ impl VfWebApp {
         self.hovered_turn = None;
         self.sessions.set_hovering(false);
         self.sessions.hovered_row = None;
-        let hit = self.last_frame.as_ref().and_then(|frame| hit_test_touch(&frame.hit_regions, x, y));
+        let hit = self.pointer_hit(x, y, true);
         self.touch_scroll = Some(TouchScroll {
             origin: (x, y), last: (x, y), clicks,
             pressed: hit.map(|h| h.id.clone()),
@@ -4109,7 +4122,7 @@ impl VfWebApp {
             }
             return None;
         }
-        let hit = self.last_frame.as_ref().and_then(|frame| hit_test_touch(&frame.hit_regions, x, y));
+        let hit = self.pointer_hit(x, y, true);
         (touch.pressed.as_deref() == hit.map(|h| h.id.as_str())).then_some(UiEvent::PointerDown {
             x, y, clicks: touch.clicks, shift: false, button: 0, touch: true,
         })
@@ -4225,12 +4238,7 @@ impl VfWebApp {
                     self.sessions.hovered_row = None;
                 }
                 self.last_shift_down = shift;
-                let test_hit = if touch || !self.modality.can_hover { hit_test_touch } else { hit_test };
-                let hit = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| test_hit(&f.hit_regions, x, y))
-                    .cloned();
+                let hit = self.pointer_hit(x, y, touch || !self.modality.can_hover).cloned();
                 if button == 0 && !touch && self.start_page_slide(x, y) { return intents; }
                 if self.page_interaction.menu.is_some()
                     && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:button"))
@@ -4319,6 +4327,11 @@ impl VfWebApp {
                 }
             }
             UiEvent::TouchMove { x, y } => {
+                if self.viewer_pointer(&UiEvent::PointerMove { x, y }) {
+                    self.pointer_changed = true;
+                    self.needs_rerender = true;
+                    return intents;
+                }
                 if !self.move_page_slide(x) { self.touch_move(x, y); }
             }
             UiEvent::TouchEnd { x, y, cancelled } => {
@@ -4326,7 +4339,11 @@ impl VfWebApp {
                 if let Some(tap) = self.touch_end(x, y, cancelled) {
                     intents.extend(self.dispatch_ui_event(tap));
                 }
-                self.viewer_pointer(&UiEvent::PointerUp { x, y });
+                if cancelled {
+                    self.viewer.cancel_press();
+                } else {
+                    self.viewer_pointer(&UiEvent::PointerUp { x, y });
+                }
             }
             UiEvent::KeyDown {
                 mod_primary,
@@ -5350,11 +5367,8 @@ impl VfWebApp {
             return false;
         }
         match *event {
-            UiEvent::PointerDown { x, y, button: 0, .. } => {
-                let on_image = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| hit_test(&f.hit_regions, x, y))
+            UiEvent::PointerDown { x, y, button: 0, touch, .. } => {
+                let on_image = self.pointer_hit(x, y, touch || !self.modality.can_hover)
                     .is_some_and(|r| r.action == "viewer:image");
                 if on_image {
                     self.tooltip.dismiss(self.now_ms);

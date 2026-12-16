@@ -37,6 +37,12 @@ pub const RAIL_ROW_H: f32 = 32.0;
 pub const TOPBAR_H: f32 = 40.0;
 pub const TOPBAR_H_NARROW: f32 = 44.0;
 pub const NARROW_BREAKPOINT: f32 = 900.0;
+pub(crate) const PHONE_BREAKPOINT: f32 = 480.0;
+pub(crate) const TOUCH_TARGET: f32 = 44.0;
+
+pub(crate) fn pointer_size(size: f32, coarse: bool) -> f32 {
+    if coarse { size.max(TOUCH_TARGET) } else { size }
+}
 pub const AXIS_MAX_W: f32 = 760.0;
 pub const AXIS_MARGIN_SUM: f32 = 88.0;
 pub const PROSE_MAX_W: f32 = 680.0;

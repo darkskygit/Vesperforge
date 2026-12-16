@@ -2056,11 +2056,23 @@ async function main() {
     });
     await shot("process-compact-output");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
     for (const theme of ["light", "dark"]) {
       await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme })}`);
-      await until(`390px ${theme} process chip`, () => hit("proc:toggle"));
+      const badge = await until(`390px ${theme} Full access badge`, () => hit("topbar:danger_badge"));
+      const process = await until(`390px ${theme} process chip`, () => hit("proc:toggle"));
+      assert.equal((await api(processPath)).permissions?.mode, "full-access");
+      assert.equal((await running()).length, 2);
+      for (const { rect } of [badge, process]) {
+        assert(rect.w >= 44 && rect.h >= 44);
+        assert(rect.y >= 0 && rect.y + rect.h <= 44);
+      }
+      assert(process.rect.x + process.rect.w <= badge.rect.x);
+      assert((await hit("topbar:crumb")).rect.w >= 390 * 0.4);
       await shot(`process-390-${theme}`);
-      await click("proc:toggle");
+      const point = { x: process.rect.x + 0.5, y: process.rect.y + 0.5 };
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       const row = await until(`390px ${theme} list`, () => hit("proc:locate"));
       assert.equal(row.rect.x, 12);
       assert.equal(row.rect.w, 366);
@@ -2069,6 +2081,8 @@ async function main() {
       assert(await hit("proc:stop_all"));
       await shot(`process-390-list-${theme}`);
     }
+    log("PASS Full access and the 390px process list are both reachable in light and dark mode");
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await open(processSession);
     await click("proc:toggle");

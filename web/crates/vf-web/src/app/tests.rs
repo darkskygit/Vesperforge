@@ -2236,6 +2236,64 @@ fn running_rail_rows_show_team_slots_or_solo_elapsed_time() {
 }
 
 #[test]
+fn touch_rail_team_row_keeps_its_icon_count_and_menu() {
+    use crate::state::{InputModality, SessionStatus, TeamListing};
+    use vf_gpui::scene::{DrawCommand, IconId};
+
+    let mut app = rich_app(true);
+    app.set_reduced_motion(true);
+    app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false });
+    app.panels.drawer_left_open = true;
+    let row = &mut app.sessions.rows[1];
+    row.status = SessionStatus::Running;
+    row.team = Some(TeamListing { id: 1, members: 3, running_members: 2, last_from: None });
+    let frame = app.render_frame(390.0, 844.0, 2.0).scene;
+    let row = frame.hit_regions.iter().find(|h| h.action == "sessions:open" && h.payload == "other").unwrap();
+    let menu = frame.hit_regions.iter().find(|h| h.action == "sessions:menu" && h.payload == "other").unwrap();
+    assert_eq!((menu.rect.w, menu.rect.h), (44.0, 44.0));
+    assert!(region_texts(&frame, row.rect).iter().any(|text| text == "2/3"));
+    assert!(frame.commands.iter().chain(&frame.overlay).any(|cmd| matches!(cmd,
+        DrawCommand::Icon { id: IconId::Team, rect, .. } if row.rect.contains(rect.x, rect.y))));
+}
+
+#[test]
+fn phone_topbar_keeps_full_access_and_process_touch_targets() {
+    use crate::state::InputModality;
+    use vf_harness_proto::jobs::{JobStatus, JobView};
+
+    let mut app = rich_app(true);
+    app.set_reduced_motion(true);
+    app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false });
+    for call_node_id in [3, 4] {
+        app.state.apply_job_update(JobView {
+            job_id: format!("job_{call_node_id}"),
+            branch_id: "main".to_owned(),
+            call_node_id,
+            command: "cargo watch".to_owned(),
+            started_ms: 1,
+            ended_ms: None,
+            status: JobStatus::Running,
+            tail_lines: Vec::new(),
+        });
+    }
+    for width in [320.0, 390.0] {
+        let frame = app.render_frame(width, 844.0, 2.0);
+        let hits = &frame.scene.hit_regions;
+        let find = |action| hits.iter().find(|h| h.action == action).unwrap();
+        for hit in [find("topbar:danger_badge"), find("proc:toggle")] {
+            let r = hit.rect;
+            assert_eq!((r.w, r.h), (44.0, 44.0));
+            for (x, y) in [(r.x + 0.5, r.y + 0.5), (r.right() - 0.5, r.bottom() - 0.5)] {
+                assert_eq!(hit_test_touch(hits, x, y).unwrap().action, hit.action);
+            }
+        }
+        if width == 390.0 {
+            assert_eq!(find("topbar:crumb").rect.w, 162.0);
+        }
+    }
+}
+
+#[test]
 fn process_events_update_the_rail_and_schedule_only_the_next_second() {
     use vf_harness_proto::events::ServerEvent;
     use vf_harness_proto::jobs::{JobStatus, JobView};
@@ -4888,7 +4946,11 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
             .iter()
             .find(|r| r.action == "topbar:danger_badge")
             .expect("narrow danger badge exists");
-        assert!(danger.rect.w <= 30.0, "narrow danger pill must be icon-only, got {}", danger.rect.w);
+        assert_eq!((danger.rect.w, danger.rect.h), (44.0, 44.0));
+        assert!(frame.scene.commands.iter().any(|c| matches!(
+            c, vf_gpui::scene::DrawCommand::StrokeRect { rect, .. }
+                if rect.w == 28.0 && rect.h == 22.0 && danger.rect.contains(rect.x, rect.y)
+        )), "the icon-only face stays compact inside the touch target");
         assert!(
             !frame.scene.commands.iter().any(|c| matches!(
                 c,
@@ -7296,6 +7358,43 @@ fn open_test_viewer(app: &mut VfWebApp) {
         byte_len: 1024,
     };
     app.viewer.open(vec![item], 0, None, app.now_ms);
+}
+
+#[test]
+fn zoomed_viewer_touch_drag_pans_and_the_close_ring_wins() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+    app.set_reduced_motion(true);
+    let item = crate::lightbox::ViewerItem {
+        hash: "fictional-hash".to_owned(),
+        name: "tall.png".to_owned(),
+        size: Some([1000, 2400]),
+        byte_len: 1024,
+    };
+    app.viewer.open(vec![item], 0, None, 0);
+    app.render_frame(390.0, 844.0, 2.0);
+    app.viewer.toggle_zoom();
+    let before = app.render_frame(390.0, 844.0, 2.0);
+    let rect = |frame: &vf_gpui::scene::SceneFrame, action| {
+        frame.hit_regions.iter().find(|h| h.action == action).unwrap().rect
+    };
+    let (x, y) = (180.0, 420.0);
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: true });
+    assert!(!app.viewer.is_fit() && !app.viewer.is_pressed());
+
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchMove { x: x - 40.0, y });
+    app.dispatch_ui_event(UiEvent::TouchEnd { x: x - 40.0, y, cancelled: false });
+    assert!(!app.viewer.is_fit());
+    let after = app.render_frame(390.0, 844.0, 2.0);
+    assert_eq!(rect(&after.scene, "viewer:image").x, rect(&before.scene, "viewer:image").x - 40.0);
+
+    let close = rect(&after.scene, "viewer:close");
+    let (x, y) = (close.x - 4.0, close.y + 14.0);
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: false });
+    assert!(!app.viewer.is_open());
 }
 
 fn open_test_workspace_editor(app: &mut VfWebApp) {

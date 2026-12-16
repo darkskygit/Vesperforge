@@ -137,6 +137,33 @@ pub fn render_command_deck(
     now_ms: u64,
     narrow: bool,
 ) -> DeckRender {
+    render_command_deck_with_pointer(scene, pal, measurer, stage, deck_rect, tray_h, vm,
+        draw_fade_scrim, now_ms, narrow, false)
+}
+
+pub(crate) fn control_height(coarse: bool) -> f32 {
+    crate::tokens::pointer_size(40.0, coarse)
+}
+
+pub(crate) fn pulse_height(pulse: &PulseState, coarse: bool) -> f32 {
+    let height = pulse.height();
+    if coarse && height > 0.0 { 32.0 } else { height }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_command_deck_with_pointer(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    stage: Rect,
+    deck_rect: Rect,
+    tray_h: f32,
+    vm: &DeckViewModel,
+    draw_fade_scrim: bool,
+    now_ms: u64,
+    narrow: bool,
+    coarse: bool,
+) -> DeckRender {
     let mut overlays = DeckOverlays::default();
     if draw_fade_scrim {
         let fade_r = Rect::new(stage.x, stage.bottom() - DECK_FADE_H, stage.w, DECK_FADE_H);
@@ -167,14 +194,17 @@ pub fn render_command_deck(
     block_hits(scene, deck_rect, "deck:bg");
 
     let tray_h = tray_h.max(0.0);
-    let pulse_h = if vm.pulse.height() > 0.0 {
-        (deck_rect.h - tray_h - vm.input_extra_h - crate::layout_row::DECK_BODY_H).max(0.0)
+    let ctl_h = control_height(coarse);
+    let body_h = crate::layout_row::DECK_BODY_H + ctl_h - control_height(false);
+    let pulse_target_h = pulse_height(&vm.pulse, coarse);
+    let pulse_h = if pulse_target_h > 0.0 {
+        (deck_rect.h - tray_h - vm.input_extra_h - body_h).max(0.0)
     } else {
         0.0
     };
-    if pulse_h > 0.5 && vm.pulse.height() > 0.0 {
+    if pulse_h > 0.5 {
         let pulse_clip = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, pulse_h);
-        let pulse_rect = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, vm.pulse.height());
+        let pulse_rect = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, pulse_target_h);
         scene.push_clip(pulse_clip);
         render_pulse_bar(scene, pal, measurer, &vm.pulse, pulse_rect, now_ms, narrow, vm.keys);
         scene.pop_clip();
@@ -182,11 +212,10 @@ pub fn render_command_deck(
 
     // Input area (`#vf-composer` DomAnchor)
     let input_top = deck_rect.y + pulse_h + tray_h;
-    let ctl_h = 40.0;
     let input_h = (deck_rect.h - pulse_h - tray_h - ctl_h).max(40.0);
     let is_hero_launchpad = (deck_rect.h - tray_h - vm.input_extra_h) > 100.0 && vm.pulse.height() == 0.0;
     let input_y = if is_hero_launchpad { input_top + 12.0 } else { input_top + 14.5 };
-    let input_rect = Rect::new(deck_rect.x + 15.0, input_y, deck_rect.w - 30.0, input_h - 14.0);
+    let input_rect = Rect::new(deck_rect.x + 15.0, input_y, deck_rect.w - 30.0, input_h - if coarse { 14.5 } else { 14.0 });
 
     let prompt_tm = TypeRole::Prompt.metrics();
     if vm.input_text.is_empty() {
@@ -209,17 +238,23 @@ pub fn render_command_deck(
 
     // Control row (`40px` at bottom)
     let ctl = Rect::new(deck_rect.x, deck_rect.bottom() - ctl_h, deck_rect.w, ctl_h);
-    let cy = ctl.y + 16.0;
+    let button_h = crate::tokens::pointer_size(28.0, coarse);
+    let control_hit = |action, rect| ButtonHit {
+        target: coarse.then_some(rect), ..ButtonHit::new(action, "")
+    };
+    let button_y = ctl.y + if coarse { 0.0 } else { 2.0 };
+    let cy = button_y + button_h * 0.5;
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
     let mut lx = ctl.x + 6.0;
 
     // `[+]` attach button (`28x28`)
-    let plus_r = Rect::new(lx, cy - 14.0, 28.0, 28.0);
+    let plus_r = Rect::new(lx, button_y, 28.0, button_h);
     let mut menu_anchor: Option<(DeckMenuKind, Rect)> = None;
     if !vm.is_team && !vm.team_launchpad {
         icon_button(scene, pal, plus_r, ButtonKind::Ghost.style(), IconId::Plus,
-            ButtonHit::new("composer:attach", ""), ("Attach files", None));
+            control_hit("composer:attach", Rect::new(plus_r.right() + 2.0 - button_h, button_y, button_h, button_h)),
+            ("Attach files", None));
         lx = plus_r.right() + 2.0;
     }
 
@@ -228,14 +263,14 @@ pub fn render_command_deck(
         let max_w = if narrow { 146.0 } else { 248.0 };
         let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - 34.0 - icon_w);
         let rw = 34.0 + icon_w + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
-        let rr = Rect::new(lx, cy - 14.0, rw, 28.0);
+        let rr = Rect::new(lx, button_y, rw, button_h);
         if vm.reply_bound {
             button_face(scene, pal, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
-                Some(ButtonHit::new("team:cancel_reply", "").tip("Cancel reply", None)));
+                Some(control_hit("team:cancel_reply", rr).tip("Cancel reply", None)));
             scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.accent, ICON_STROKE);
             scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         } else {
-            button_face(scene, pal, rr, ButtonKind::Ghost.style(), Some(ButtonHit::new("team:recipient_menu", "")));
+            button_face(scene, pal, rr, ButtonKind::Ghost.style(), Some(control_hit("team:recipient_menu", rr)));
             scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
             menu_anchor = Some((DeckMenuKind::Recipient, rr));
         }
@@ -310,8 +345,8 @@ pub fn render_command_deck(
             (clipped, w)
         };
         let mw = model_overhead + nm_w;
-        let mr = Rect::new(lx, cy - 14.0, mw, 28.0);
-        button_face(scene, pal, mr, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:model_menu", "")));
+        let mr = Rect::new(lx, button_y, mw, button_h);
+        button_face(scene, pal, mr, ButtonKind::Ghost.style(), Some(control_hit("composer:model_menu", mr)));
         let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
         match vm.model_residency {
             Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, crate::tokens::capsule_radius(7.0)),
@@ -340,8 +375,8 @@ pub fn render_command_deck(
     let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
     let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) }
         + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
-    let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
-    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:perm_menu", "")));
+    let pr = Rect::new(lx, button_y, pw, button_h);
+    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(control_hit("composer:perm_menu", pr)));
     use crate::state::PermissionMode;
     let (shield_icon, shield_col) = match vm.permission_mode {
         Some(PermissionMode::Plan) => (IconId::Eye, pal.accent),
@@ -378,8 +413,8 @@ pub fn render_command_deck(
                 6.0 + measurer.measure_width(ws_text, ui_tm.size, false)
             }
             + 24.0;
-        let wr = Rect::new(lx, cy - 14.0, ww, 28.0);
-        button_face(scene, pal, wr, ButtonKind::Ghost.style(), Some(ButtonHit::new("launchpad:workspace_menu", "").tip(ws_label, None)));
+        let wr = Rect::new(lx, button_y, ww, button_h);
+        button_face(scene, pal, wr, ButtonKind::Ghost.style(), Some(control_hit("launchpad:workspace_menu", wr).tip(ws_label, None)));
         scene.icon(
             IconId::Branch,
             Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
@@ -414,8 +449,8 @@ pub fn render_command_deck(
 
     if show_context_ruler {
         // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
-        let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
-        button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:usage_menu", "")));
+        let ruler_btn = Rect::new(lx, button_y, 50.0, button_h);
+        button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(control_hit("composer:usage_menu", ruler_btn)));
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
         scene.fill_rect(r_rect, pal.line2, crate::tokens::capsule_radius(4.0));
         if vm.context_fraction > 0.001 {
@@ -439,9 +474,9 @@ pub fn render_command_deck(
         let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);
         let esc_w = 30.0;
         let sw = 31.0 + stop_lbl_w + if !show_keycap || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
-        let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
+        let sr = Rect::new(rx - sw, button_y, sw, button_h);
         let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
-        let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(ButtonHit::new(stop_action, "")));
+        let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(control_hit(stop_action, sr)));
         let sq_x = if narrow { sr.x + 14.0 } else { sr.x + 12.5 };
         scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, crate::tokens::R_CHIP * 0.25);
         let tx = sr.x + 31.0;
@@ -481,15 +516,15 @@ pub fn render_command_deck(
         let show_trailing = show_keycap || (!narrow && vm.send == SendState::Uploading);
         let sw = 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
             + if show_trailing { 8.0 + 18.0 + 8.0 } else { 12.0 };
-        let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
+        let sr = Rect::new(rx - sw, button_y, sw, button_h);
         if vm.is_team && vm.running {
-            let stop = Rect::new(sr.x - 34.0, cy - 14.0, 28.0, 28.0);
+            let stop = Rect::new(sr.x - button_h - 6.0, button_y, button_h, button_h);
             icon_button(scene, pal, stop, ButtonKind::Ghost.style(), IconId::Stop,
-                ButtonHit::new("team:stop_all", ""), ("Stop all", None));
+                control_hit("team:stop_all", stop), ("Stop all", None));
         }
         let armed = vm.send == SendState::Ready;
         let (_, white) = button_face(scene, pal, sr, ButtonKind::Primary.style().disabled(!armed),
-            armed.then(|| ButtonHit::new("composer:send", "")));
+            armed.then(|| control_hit("composer:send", sr)));
         if vm.team_launchpad {
             scene.icon(IconId::Team, Rect::new(sr.x + 10.0, cy - 7.0, 14.0, 14.0), white, ICON_STROKE);
         }
@@ -681,8 +716,12 @@ mod tests {
     }
 
     fn deck_frame_with(input: &str, running: bool, queue_editing: bool, queue_only: bool) -> vf_gpui::scene::SceneFrame {
+        render_test_deck(input, running, queue_editing, queue_only, false).0
+    }
+
+    fn render_test_deck(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool) -> (vf_gpui::scene::SceneFrame, DeckRender) {
         let pal = Palette2026::for_mode(ThemeMode::Light);
-        let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
+        let stage = if coarse { Rect::new(0.0, 44.0, 390.0, 800.0) } else { Rect::new(232.0, 40.0, 1048.0, 760.0) };
         let pulse = if running {
             PulseState::Decoding {
                 tok_s: Some(40.0),
@@ -694,7 +733,12 @@ mod tests {
         } else {
             PulseState::Idle
         };
-        let deck_rect = bottom_deck_rect(stage, &pulse, false);
+        let mut deck_rect = bottom_deck_rect(stage, &pulse, coarse);
+        if coarse {
+            let extra = if running { 8.0 } else { 4.0 };
+            deck_rect.y -= extra;
+            deck_rect.h += extra;
+        }
         let vm = DeckViewModel {
             pulse,
             keys: Keycaps::default(),
@@ -730,9 +774,23 @@ mod tests {
             queue_only,
             input_extra_h: 0.0,
         };
-        let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
-        render_command_deck(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, false);
-        scene.finish()
+        let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), 1.0);
+        let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, coarse, coarse);
+        (scene.finish(), drawn)
+    }
+
+    #[test]
+    fn touch_composer_stays_above_controls_when_the_pulse_opens() {
+        let (idle, idle_deck) = render_test_deck("", false, false, false, true);
+        let (running, running_deck) = render_test_deck("", true, false, false, true);
+        assert_eq!(idle_deck.pulse_h, 0.0);
+        assert_eq!(running_deck.pulse_h, 32.0);
+        let composer = |frame: &vf_gpui::scene::SceneFrame| {
+            frame.dom_anchors.iter().find(|a| a.id == "vf-composer").unwrap().rect
+        };
+        let controls = running.hit_regions.iter().find(|h| h.action == "composer:attach").unwrap().rect;
+        assert!(composer(&running).bottom() <= controls.y);
+        assert_eq!(composer(&running), composer(&idle));
     }
 
     fn texts(frame: &vf_gpui::scene::SceneFrame) -> Vec<(f32, String)> {
