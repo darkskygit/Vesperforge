@@ -248,6 +248,13 @@ fn pg8_coarse_pointer_targets() {
         "active-process-popover",
         "model-menu-3-states",
         "plugin-view-studio-gallery",
+        "plugin-view-studio-image",
+        "plugin-view-studio-library-single",
+        "plugin-view-studio-library-agent",
+        "plugin-view-studio-multi",
+        "plugin-view-studio-parameters",
+        "plugin-view-studio-slot-menu",
+        "plugin-view-studio-untitled",
     ];
     let mut regressions = Vec::new();
     for &scene in SCENES {
@@ -264,7 +271,8 @@ fn pg8_coarse_pointer_targets() {
             "cmdk-prefix-slash" => &["palette:slash"],
             "active-process-popover" => &["proc:locate", "proc:stop", "proc:stop_all"],
             "model-menu-3-states" => &["composer:select_model", "composer:select_effort"],
-            "plugin-view-studio-gallery" => &["view:image"],
+            "plugin-view-studio-gallery" => &["view:button"],
+            "plugin-view-studio-image" => &["view:image"],
             "global-draft-replaced" => &["toast:action", "toast:dismiss"],
             "global-rail-safe" | "global-settings-empty" => &["global:settings"],
             "global-page-return" => &["global:return", "view:compose_new"],

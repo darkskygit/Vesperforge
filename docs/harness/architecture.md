@@ -709,11 +709,21 @@ Invoke arguments can use `object("field", $local.value)` to assemble an object f
 Object keys must be distinct strings. The expression limits bound the number of arguments,
 nesting depth and evaluation steps.
 
-Copy either reference plugin from `plugins/` into `.vf/plugins/` in a workspace, then open
-the workspace and approve its contents. Image Studio lists, creates, edits and deletes recipes from chat or its Recipes page.
-It checks document revisions inside the worker. It also composes a generation prompt and
-displays completed job images. Home Assistant simulates
-household devices in a persistent service. It publishes state and records, and demonstrates
+Install Image Studio by copying `plugins/image-studio/` into
+`$VESPERFORGE_HOME/plugins/image-studio/`. Open it from the global plugin rail.
+Create combines the active recipe with the workbench draft, previews the image job,
+and runs it directly through the host. Library edits recipes, reusable slots and
+adapter word groups. It records changes for undo. Gallery shows images across
+sessions and can keep individual images or reload their settings into Create.
+
+Chat can call `studio.read`, `studio.save`, `studio.delete`, `studio.plan`,
+`studio.generate` and `studio.upscale`. The workbench uses a separate UI-only tool.
+Recipes, slots, adapter profiles and workbench drafts use SQLite user documents.
+Related edits commit through a single document batch.
+
+Copy `plugins/home-assistant/` into `.vf/plugins/home-assistant/` in a workspace,
+then open the workspace and approve its contents. Home Assistant simulates household
+devices in a persistent service. It publishes state and records, and demonstrates
 the lock confirmation and service reset paths with its local devices.
 
 The broker accepts `net.http`, `net.ws_open`, `net.ws_send` and `net.ws_close` and sends `net.ws_event`.

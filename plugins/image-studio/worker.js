@@ -1,120 +1,2391 @@
-const store = { scope: "workspace", collection: "recipes", key: "catalog" }
-const initial = [
-  { id: "portrait", name: "Portrait", guidance: 6, prompt: "A studio portrait by a tall window\nSoft shadow, warm film grain" },
-  { id: "coast", name: "Coast", guidance: 5, prompt: "An empty coast after rain\nLow clouds and a silver horizon" },
-]
-let next = 0
-const pending = new Map()
+// Selection, request compilation, provenance and transaction preflight use plain values.
+const {
+  MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
+  owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
+  idOf, slug, freshId, text, choose, documents, recipeByName,
+  mountId, selection, defaultsFor, fileName, models, profileFor, payloadOf,
+  splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
+  normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
+  checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
+  SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage, promptRows,
+} = (() => {
+  const MAX_SLOT_DEPTH = 4
+  const MAX_IMAGES = 16
+  const NONE = ""
+  const COLLECTIONS = ["slots", "adapters", "recipes", "workbench"]
+  const EMPTY_RECIPE = { id: null, name: "Untitled", slots: [], defaults: {}, params: {} }
 
-function send(frame) { host.send(JSON.stringify({ jsonrpc: "2.0", ...frame })) }
-function result(id, content, is_error = false) { send({ id, result: { content, is_error } }) }
-function request(method, params, done) {
-  const id = `studio-${++next}`
-  pending.set(id, done)
-  send({ id, method, params })
-}
+  function fail(message) { throw new Error(message) }
+  function clone(value) { return JSON.parse(JSON.stringify(value)) }
+  function owns(value, key) { return Object.prototype.hasOwnProperty.call(value, key) }
+  function same(a, b) {
+    if (a === b) return true
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false
+    const keys = Object.keys(a)
+    return keys.length === Object.keys(b).length && keys.every(key => owns(b, key) && same(a[key], b[key]))
+  }
+  function dict(value) { return Object.assign(Object.create(null), value) }
+  function utf8Size(value) {
+    let size = 0
+    for (const char of value) {
+      const cp = char.codePointAt(0)
+      size += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
+    }
+    return size
+  }
 
-function revisionChanged(failure) { return failure?.message === "plugin document revision changed" }
-
-function ensureCatalog(done) {
-  request("docs.get", store, (doc, failure) => {
-    if (doc || failure) return done(doc, failure)
-    request("docs.put", { ...store, expected_rev: 0, value: initial }, (seed, rejected) => {
-      if (revisionChanged(rejected)) return request("docs.get", store, done)
-      done(seed, rejected)
+  function draftKey(id) { return `draft-${id ?? "-untitled"}` }
+  function draftFor(data, id) {
+    return {
+      schema: 1, recipe_id: id, mode: "single", locked_from_image: null, picks: {},
+      frozen_word_overrides: {}, orphaned_picks: [], run_positive: "", run_negative: "",
+      param_overrides: {}, adapter_overrides: {}, vary: null,
+      ...data.workbench[draftKey(id)]?.value,
+    }
+  }
+  function activeRecipe(data) {
+    const id = data.workbench.active?.value?.recipe_id
+    return (id == null ? null : data.recipes[id]?.value) ?? EMPTY_RECIPE
+  }
+  function idOf(value) {
+    if (typeof value !== "string" || !/^[a-z0-9][a-z0-9_-]{0,57}$/.test(value)) fail(`Invalid id '${value}'`)
+    return value
+  }
+  function slug(value) {
+    if (typeof value !== "string" || !value.trim()) fail("Enter a name")
+    return value.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 58) || "item"
+  }
+  function freshId(base, occupied) {
+    if (!occupied(base)) return base
+    for (let number = 2; ; number++) {
+      const suffix = `-${number}`
+      const id = base.slice(0, 58 - suffix.length) + suffix
+      if (!occupied(id)) return id
+    }
+  }
+  function text(value, label) {
+    if (typeof value !== "string" || !value.trim()) fail(`${label} is required`)
+    return value.trim()
+  }
+  function normalizedPath(path) {
+    return text(path, "Path").split("/").map(segment => segment.trim()).join(" / ").toLowerCase()
+  }
+  function choose(path, candidates, kind) {
+    const name = normalizedPath(path)
+    const exact = candidates.filter(candidate => candidate.key === path)
+    const full = candidates.filter(candidate => normalizedPath(candidate.path) === name)
+    const short = candidates.filter(candidate => [candidate.id, candidate.label, ...(candidate.aliases ?? [])]
+      .some(alias => alias && normalizedPath(alias) === name))
+    const hits = exact.length ? exact : full.length ? full : short
+    if (hits.length === 1) return hits[0]
+    const options = (hits.length ? hits : candidates).map(candidate => `'${candidate.path}'`)
+    fail(`${hits.length ? "Ambiguous" : "Unknown"} ${kind} '${path}'${options.length ? `: choose ${options.join(" or ")}` : ""}`)
+  }
+  function documents(data, collection) {
+    return Object.entries(data[collection]).map(([id, doc]) => {
+      const label = doc.value.name ?? doc.value.label ?? id
+      return { id, key: id, label, path: label, doc, aliases: [doc.value.file] }
     })
-  })
-}
-
-function mutateCatalog(transform, done, retry = true) {
-  ensureCatalog((doc, failure) => {
-    if (failure) return done(failure.message, true)
-    let mutation
-    try { mutation = transform(doc.value, doc.rev) }
-    catch (error) { return done(error.message, true) }
-    request("docs.put", { ...store, expected_rev: doc.rev, value: mutation.value }, (_, rejected) => {
-      if (revisionChanged(rejected)) {
-        if (retry) return mutateCatalog(transform, done, false)
-        return done("The recipes changed while saving. Try again.", true)
+  }
+  function recipeByName(data, name) {
+    return name == null || name === "-untitled" ? EMPTY_RECIPE : choose(name, documents(data, "recipes"), "recipe").doc.value
+  }
+  function mountId(mount) { return mount.mount_id ?? mount.slot_id }
+  function childPath(path, item, mount) { return `${path}=${item.id}/${mountId(mount)}` }
+  function selection(slot, mount, raw, title) {
+    const name = typeof raw === "string" ? raw.trim().toLowerCase() : null
+    const none = (mount.none_label ?? slot.none_label ?? "None").toLowerCase()
+    const noItem = (name === "none" || name === none)
+      && !slot.items.some(item => item.id === raw || item.label.toLowerCase() === name)
+    const values = raw == null || raw === NONE || noItem ? [] : Array.isArray(raw) ? raw : [raw]
+    if (!values.length && !(mount.allow_none ?? slot.allow_none)) {
+      if (slot.selection === "multi") fail(`Keep at least one item selected in '${title}'`)
+      fail(`'${title}' needs a selection`)
+    }
+    if (slot.selection === "single" && values.length > 1) fail(`'${title}' takes one selection`)
+    const ids = new Set(values.map(value => choose(value, slot.items.map(item => ({
+      id: item.id, key: item.id, label: item.label, path: item.label,
+    })), "item").id))
+    return slot.items.filter(item => ids.has(item.id))
+  }
+  function defaultsFor(recipe, slot, mount, path) {
+    return (!mount.pinned ? recipe.defaults?.[path] : null) ?? mount.default ?? slot.default ?? []
+  }
+  function fileName(file) {
+    file = text(file, "Adapter file").replace(/\\/g, "/")
+    if (file.startsWith("/") || file.includes(":") || file.split("/").includes("..")) fail(`Invalid adapter file '${file}'`)
+    const normalized = file.split("/").filter(part => part && part !== ".").join("/")
+    if (!normalized) fail("Adapter file is required")
+    return normalized
+  }
+  function models(catalog, kind = "image") {
+    return catalog.models.filter(model => (model.kind ?? model.type ?? "image") === kind)
+  }
+  function profileFor(data, catalog, file, model) {
+    const entry = Object.values(data.adapters).find(doc => doc.value.file === file)?.value
+    const adapter = catalog.loras.find(item => (!model || !item.model || item.model === model) && fileName(item.name ?? item.file) === file)
+    if (entry) return { entry, adapter }
+    const words = adapter?.trigger_words ?? []
+    return {
+      adapter,
+      entry: {
+        file, label: file, default_scale: 1, default_sets: words.length ? ["default"] : [],
+        prompt_sets: words.length ? [{ id: "default", label: "File triggers", positive: words.join(", ") }] : [],
+      },
+    }
+  }
+  function payloadOf(value) {
+    return {
+      positive: value.positive ?? "", negative: value.negative ?? "", loras: value.loras ?? [],
+    }
+  }
+  function splitClauses(source) {
+    const close = { "(": ")", "[": "]", "{": "}", '"': '"' }
+    const stack = []
+    const clauses = []
+    let start = 0
+    let escaped = false
+    for (let index = 0; index < source.length; index++) {
+      const char = source[index]
+      if (escaped) { escaped = false; continue }
+      if (char === "\\") { escaped = true; continue }
+      const end = stack[stack.length - 1]
+      if (end === char) stack.pop()
+      else if (end !== '"' && owns(close, char)) stack.push(close[char])
+      else if (!stack.length && (char === "," || char === "\n")) {
+        const clause = source.slice(start, index).trim()
+        if (clause) clauses.push(clause)
+        start = index + 1
       }
-      done(rejected?.message ?? mutation.content, Boolean(rejected))
+    }
+    const last = source.slice(start).trim()
+    if (last) clauses.push(last)
+    return clauses
+  }
+  function clauseKey(text) { return text.replace(/\s+/g, " ").replace(/[A-Z]/g, char => char.toLowerCase()) }
+  function issue(message, pointer = "", severity = "warning", action = null) {
+    return { severity, pointer, message, action }
+  }
+  function slotMatchesModel(slot, model) {
+    return !slot.model_families?.length || !model || slot.model_families.includes(model.family ?? model.id)
+  }
+  function integer(value, min, max, label) {
+    if (!Number.isSafeInteger(value) || value < min || value > max) fail(`${label} must be an integer from ${min} to ${max}`)
+    return value
+  }
+  function seed(value) { return integer(value, 0, Number.MAX_SAFE_INTEGER, "Seed") }
+  function count(value) { return integer(value ?? 1, 1, MAX_IMAGES, "Images") }
+  function imageSize(params, model) {
+    if (params.size_mode === "pixels" || (params.size_mode == null && (params.width != null || params.height != null))) {
+      return {
+        mode: "exact",
+        width: integer(params.width ?? model?.defaults?.width ?? 1024, 1, 0xffffffff, "Width"),
+        height: integer(params.height ?? model?.defaults?.height ?? 1024, 1, 0xffffffff, "Height"),
+      }
+    }
+    if (params.aspect != null) {
+      const match = /^(\d+):(\d+)$/.exec(params.aspect)
+      if (!match) fail("Use an aspect such as 3:4")
+      return {
+        mode: "aspect_preset", num: integer(Number(match[1]), 1, 65535, "Aspect width"),
+        den: integer(Number(match[2]), 1, 65535, "Aspect height"),
+        max_side: integer(params.max_side ?? 1024, 1, 0xffffffff, "Maximum side"),
+      }
+    }
+    return undefined
+  }
+
+  function resolveGeneration(data, catalog, recipe, draft, options = {}) {
+    const params = { ...recipe.params, ...draft.param_overrides }
+    const modelId = params.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
+    const model = models(catalog).find(model => model.id === modelId)
+    const issues = []
+    const slotRows = []
+    const active = []
+    const picks = []
+    const adapterMap = new Map()
+    const adapterOverrides = dict(draft.adapter_overrides)
+    const seenSets = new Map()
+    const positive = new Set()
+    const negative = new Set()
+    const build = []
+    const displayedOrphans = new Set()
+    const overrides = dict(draft.picks)
+    const visited = new Set()
+
+    function addWords(value, source, channel) {
+      const seen = channel === "positive" ? positive : negative
+      const clauses = splitClauses(value).map(text => {
+        const key = clauseKey(text)
+        const deduped = seen.has(key)
+        seen.add(key)
+        return { text, deduped }
+      })
+      for (const clause of clauses) build.push({ ...source, channel, ...clause })
+    }
+
+    function binding(bind, source, recordSource = true) {
+      const file = fileName(bind.file)
+      const override = adapterOverrides[file]
+      if (!adapterMap.has(file)) {
+        const { entry, adapter } = profileFor(data, catalog, file, modelId)
+        const scale = entry.default_scale ?? 1
+        adapterMap.set(file, {
+          file, label: entry.label ?? file, profile_id: entry.id, scale, default_scale: scale,
+          sources: [], active_sets: [], prompt_sets: entry.prompt_sets ?? [],
+          enabled: override?.enabled !== false && override?.scale !== 0, modified: Boolean(override),
+        })
+        if (!adapter && adapterMap.get(file).enabled) {
+          const relink = entry.last_seen_sha256 && catalog.loras.find(candidate => candidate.sha256 === entry.last_seen_sha256)
+          issues.push(issue(`Adapter '${file}' is missing`, "/loras", "error", {
+            op: "set_adapter", file, value: { enabled: false }, label: "Turn off",
+          }))
+          if (relink) adapterMap.get(file).relink_to = relink.name ?? relink.file
+        } else if (adapter && entry.last_seen_sha256 && adapter.sha256 && entry.last_seen_sha256 !== adapter.sha256) {
+          issues.push(issue(`Checksum updated on disk for '${file}'`, "/loras", "warning", {
+            op: "acknowledge", id: entry.id, label: "OK",
+          }))
+        }
+      }
+      const row = adapterMap.get(file)
+      if (recordSource) row.sources.push({ path: source.path, label: source.label, scale: bind.scale ?? null, use_sets: bind.use_sets ?? null })
+      if (bind.scale != null) {
+        if (!Number.isFinite(bind.scale)) fail(`Invalid scale for '${file}'`)
+        row.scale = bind.scale
+      }
+      if (!row.enabled) return
+      const entry = profileFor(data, catalog, file, modelId).entry
+      const sets = bind.use_sets ?? entry.default_sets ?? []
+      const allowed = override?.use_sets
+      if (!seenSets.has(file)) seenSets.set(file, new Set())
+      const seen = seenSets.get(file)
+      for (const id of sets) {
+        if (seen.has(id) || (allowed && !allowed.includes(id))) continue
+        seen.add(id)
+        const set = row.prompt_sets.find(set => set.id === id)
+        if (!set) {
+          issues.push(issue(`Adapter '${file}' has no word group '${id}'`, "/loras", "error"))
+          continue
+        }
+        row.active_sets.push(id)
+        const origin = { ...source, label: `${source.label} · ${row.label} / ${set.label}`, adapter: file }
+        addWords(set.positive ?? "", origin, "positive")
+        addWords(set.negative ?? "", origin, "negative")
+      }
+    }
+    function payload(value, source) {
+      addWords(value.positive ?? "", source, "positive")
+      addWords(value.negative ?? "", source, "negative")
+      for (const bind of value.loras ?? []) binding(bind, source)
+    }
+    function takeOrphanRows(path, depth) {
+      const rows = []
+      for (const orphan of draft.orphaned_picks ?? []) {
+        if (displayedOrphans.has(orphan.key)) continue
+        if (orphan.path !== path && (path !== null || visited.has(orphan.path))) continue
+        displayedOrphans.add(orphan.key)
+        const indent = path === null ? orphan.depth : depth
+        const source = { path: orphan.path, depth: indent, label: orphan.label, orphan: true }
+        const note = `Deleted since ${draft.locked_from_image}`
+        issues.push(issue(`${orphan.label} · ${note}`, "/slots"))
+        rows.push({
+          row_kind: "orphan_field", key: orphan.key, depth: indent, label: orphan.label, note,
+          detail: orphan.entries.flatMap(entry => entry.items.flatMap(item =>
+            [item.payload.positive, item.payload.negative].filter(Boolean))).join(" · "),
+          can_recreate: Boolean(data.slots[orphan.slot_id]),
+        })
+        for (const entry of orphan.entries) {
+          for (const item of entry.items) payload(item.payload, { ...source, label: item.label })
+        }
+      }
+      return rows
+    }
+    function visit(mount, path, names, depth, indent, ancestors) {
+      const doc = data.slots[mount.slot_id]
+      if (!doc || depth >= MAX_SLOT_DEPTH || ancestors.has(mount.slot_id)) {
+        issues.push(issue(!doc ? `Missing slot '${mount.slot_id}'` : `Stopped expanding '${path}' at a cycle or depth limit`, "/slots"))
+        return false
+      }
+      const slot = doc.value
+      const label = mount.label ?? slot.label
+      const full = [...names, label].join(" / ")
+      const pinned = Boolean(mount.pinned)
+      if (!slotMatchesModel(slot, model ?? (modelId && { id: modelId }))) {
+        issues.push(issue(`'${full}' does not apply to ${modelId}`, "/model"))
+        return false
+      }
+      visited.add(path)
+      const wasRestored = draft.orphaned_picks?.some(orphan => orphan.path === path)
+      const original = defaultsFor(recipe, slot, mount, path)
+      const defaults = selection(slot, mount, original, full)
+      const selected = !pinned && owns(overrides, path)
+        ? selection(slot, wasRestored ? { ...mount, allow_none: true } : mount, overrides[path], full) : defaults
+      if (pinned && !defaults.length) fail(`Pinned slot '${full}' needs a default`)
+      const selectedIds = selected.map(item => item.id)
+      const defaultIds = new Set(defaults.map(item => item.id))
+      const modified = selectedIds.length !== defaultIds.size || selectedIds.some(id => !defaultIds.has(id))
+      const source = { path, depth: indent, label, pinned, modified, shared: slot.shared }
+      const ancestry = new Set(ancestors).add(slot.id)
+      const hasChildren = item => item.slots?.some(child => Boolean(data.slots[child.slot_id]) && !ancestry.has(child.slot_id)
+        && depth + 1 < MAX_SLOT_DEPTH && slotMatchesModel(data.slots[child.slot_id].value, model ?? (modelId && { id: modelId })))
+      const mode = slot.selection ?? "single"
+      const options = slot.items.map(item => ({
+        value: item.id, label: item.label,
+        badge: defaults.some(value => value.id === item.id) ? "default" : undefined,
+      }))
+      const allowNone = mount.allow_none ?? slot.allow_none
+      const noneLabel = mount.none_label ?? slot.none_label ?? "None"
+      if (allowNone || wasRestored) options.unshift({ value: NONE, label: noneLabel, badge: defaults.length ? undefined : "default" })
+      const varied = draft.mode === "compare" && draft.vary?.target === path
+      const changed = draft.changed_picks?.[path]?.filter(entry => selectedIds.includes(entry.id)) ?? []
+      const hasOldWords = changed.length > 0 && !draft.frozen_word_overrides?.[path]
+      const removed = takeOrphanRows(path, indent)
+      const orphan = !pinned && !varied ? removed.shift() : null
+      const changedNote = hasOldWords ? `Changed since ${draft.locked_from_image}` : null
+      if (changedNote) issues.push(issue(`${full} · ${changedNote}`, "/slots"))
+      const row = {
+        key: path, row_kind: mode, depth: indent, label, slot_id: slot.id, options, modified, allow_none: allowNone,
+        varies: varied, value: mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
+        edit: selected.length === 1 ? `${slot.id}=${selected[0].id}` : null,
+        note: [changedNote, orphan && `${orphan.note} · ${orphan.label}`].filter(Boolean).join(" · ") || null,
+        use_old_words: hasOldWords, orphan,
+      }
+      if (!pinned) slotRows.push(row)
+      slotRows.push(...removed)
+      if ((pinned || varied) && changedNote) {
+        slotRows.push({ ...row, key: `history:${path}`, path, row_kind: "history_field", note: changedNote })
+      }
+      active.push({ id: slot.id, key: path, path: full, label, pinned, slot, mount, options, selectedIds })
+      picks.push({
+        path, depth: indent, slot_id: slot.id, slot_rev: doc.rev, slot_label: label, pinned, modified,
+        selection_label: selected.map(item => item.label).join(", ") || noneLabel,
+        items: selected.map(item => ({
+          id: item.id, label: item.label,
+          payload: draft.frozen_word_overrides?.[path]?.[item.id] ?? payloadOf(item),
+          mounts: item.slots ?? [],
+        })),
+      })
+      if (pinned) build.push({ ...source, text: selected.map(item => item.label).join(", "), caption: true })
+      for (const item of selected) {
+        const itemSource = { ...source, label: `${label} · ${item.label}` }
+        payload(draft.frozen_word_overrides?.[path]?.[item.id] ?? item, itemSource)
+        if (hasChildren(item) && (pinned || (mode === "multi" && selected.length > 1))) {
+          slotRows.push({
+            ...itemSource, key: `${path}=${item.id}`, row_kind: "caption", slot_label: label,
+            value: item.label, edit: `${slot.id}=${item.id}`, badge: pinned ? "pinned" : null,
+          })
+        }
+        for (const child of item.slots ?? []) {
+          visit(child, childPath(path, item, child), [...names, label, item.label], depth + 1, indent + (pinned ? 0 : 1), ancestry)
+        }
+      }
+      return true
+    }
+
+    payload(recipe.prefix ?? {}, { path: "prefix", depth: 0, label: "Recipe prefix" })
+    for (const mount of (recipe.slots ?? []).filter(mount => !mount.after_prompt)) visit(mount, mountId(mount), [], 0, 0, new Set())
+    for (const orphan of draft.orphaned_picks ?? []) {
+      if (orphan.path.includes("/") || recipe.slots?.some(mount => mountId(mount) === orphan.path && !mount.after_prompt)) continue
+      if (!recipe.slots?.some(mount => mountId(mount) === orphan.path)) slotRows.push(...takeOrphanRows(orphan.path, orphan.depth))
+    }
+    slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0 })
+    payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run" })
+    for (const mount of (recipe.slots ?? []).filter(mount => mount.after_prompt)) visit(mount, mountId(mount), [], 0, 0, new Set())
+    slotRows.push(...takeOrphanRows(null, 0))
+    payload({ positive: recipe.suffix_positive }, { path: "suffix", depth: 0, label: "Recipe suffix" })
+    for (const [file, override] of Object.entries(adapterOverrides)) {
+      const source = { path: `adapter:${file}`, depth: 0, label: "This run" }
+      if (!adapterMap.has(file)) binding({ file, ...override }, source)
+      else if (Array.isArray(override.use_sets)) binding({ file, use_sets: override.use_sets }, source, false)
+      const row = adapterMap.get(file)
+      if (override.scale != null) {
+        if (!Number.isFinite(override.scale)) fail(`Invalid scale for '${file}'`)
+        row.scale = override.scale
+      }
+    }
+    for (const key of positive) {
+      if (negative.has(key)) issues.push(issue(`'${key}' appears in both positive and negative words`, "/negative_prompt"))
+    }
+    const words = channel => build.filter(row => row.channel === channel && !row.deduped).map(row => row.text).join(", ")
+    const request = {
+      operation: "generate", model: modelId, prompt: words("positive"), negative_prompt: words("negative") || undefined,
+      size: imageSize(params, model), steps: params.steps ?? undefined, cfg: params.cfg ?? undefined,
+      sampler: params.sampler ?? undefined, seed: params.seed == null ? undefined : seed(params.seed),
+      loras: [...adapterMap.values()].filter(row => row.enabled && row.scale !== 0).map(row => ({ path: row.file, scale: row.scale })),
+    }
+    if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
+    if (!request.prompt && !options.allowEmpty) issues.push(issue("Enter a prompt or choose a slot with words", "/prompt", "error"))
+    return { request, model, params, active, slot_rows: slotRows, adapters: [...adapterMap.values()], build, picks, issues }
+  }
+
+  function assignFields(current, patch, fields) {
+    for (const key of fields) if (owns(patch, key)) current[key] = patch[key]
+    return current
+  }
+  function normalizeBindings(bindings = []) {
+    if (!Array.isArray(bindings)) fail("Adapters must be a list")
+    return bindings.map(binding => {
+      if (binding.scale != null && !Number.isFinite(binding.scale)) fail("Adapter scale must be a number")
+      if (binding.use_sets != null && (!Array.isArray(binding.use_sets) || binding.use_sets.some(id => typeof id !== "string"))) {
+        fail("Adapter word groups must be a list of names")
+      }
+      return { file: fileName(binding.file), scale: binding.scale ?? null, use_sets: binding.use_sets ?? null }
     })
+  }
+  function normalizedPayload(current, patch) {
+    const value = assignFields({ ...current }, patch, ["positive", "negative"])
+    for (const key of ["positive", "negative"]) {
+      if (value[key] != null && typeof value[key] !== "string") fail(`${key} must be text`)
+    }
+    if (owns(patch, "loras")) value.loras = normalizeBindings(patch.loras)
+    return value
+  }
+  function mountFrom(input) {
+    return assignFields({ slot_id: idOf(input.slot_id) }, input,
+      ["mount_id", "label", "allow_none", "none_label", "default", "after_prompt", "pinned"])
+  }
+  function itemPaths(data, recipe) {
+    const paths = []
+    function walk(mount, key, names, ancestors) {
+      const doc = data.slots[mount.slot_id]
+      if (!doc || ancestors.has(mount.slot_id) || ancestors.size >= MAX_SLOT_DEPTH) return
+      const slot = doc.value
+      const label = mount.label ?? slot.label
+      const path = [...names, label].join(" / ")
+      const branch = new Set(ancestors).add(slot.id)
+      paths.push({ type: "slot", id: slot.id, key, label, path, doc, mount })
+      for (const item of slot.items) {
+        const itemPath = `${path} / ${item.label}`
+        paths.push({ type: "item", id: item.id, key: `${key}=${item.id}`, label: item.label, path: itemPath, doc, item })
+        for (const child of item.slots ?? []) walk(child, childPath(key, item, child), [...names, label, item.label], branch)
+      }
+    }
+    const roots = recipe ? (recipe.slots ?? []) : Object.values(data.slots).filter(doc => doc.value.shared)
+      .map(doc => ({ slot_id: doc.value.id }))
+    for (const mount of roots) walk(mount, mountId(mount), [], new Set())
+    return paths
+  }
+  function targetPaths(data, recipe, kind) {
+    const all = itemPaths(data)
+    const contextual = recipe ? itemPaths(data, recipe) : []
+    const entries = [...contextual, ...all].filter(row => row.type === kind)
+    const unique = new Map()
+    for (const row of entries) {
+      const key = `${row.key}\0${row.doc.value.id}`
+      if (!unique.has(key)) unique.set(key, row)
+    }
+    return [...unique.values()]
+  }
+  function assetPath(data, path, target, recipe) {
+    if (target === "recipe") return choose(path, documents(data, "recipes"), "recipe")
+    if (target === "adapter") return choose(path, documents(data, "adapters"), "adapter")
+    if (target === "slot" && data.slots[path]) {
+      const doc = data.slots[path]
+      return { id: path, key: path, label: doc.value.label, path: doc.value.label, doc }
+    }
+    if (target === "item" && typeof path === "string") {
+      const [slotId, itemId] = path.split("=")
+      const doc = data.slots[slotId]
+      const item = path.split("=").length === 2 && doc?.value.items.find(item => item.id === itemId)
+      if (item) return { id: item.id, key: path, label: item.label, path: `${doc.value.label} / ${item.label}`, doc, item }
+    }
+    return choose(path, targetPaths(data, recipe, target), target)
+  }
+  function findOrCreate(data, input, collection, name) {
+    const candidates = documents(data, collection)
+    const path = input ?? name
+    const normalized = normalizedPath(path)
+    const matches = candidates.filter(row => row.key === path || normalizedPath(row.label) === normalized
+      || row.aliases.some(alias => alias && normalizedPath(alias) === normalized))
+    if (matches.length) return choose(path, matches, collection.slice(0, -1))
+    if (!name) return choose(path, candidates, collection.slice(0, -1))
+    const id = freshId(/^[a-z0-9][a-z0-9_-]{0,57}$/.test(path) ? path : slug(name), id => owns(data[collection], id))
+    return { id, path: name, doc: null }
+  }
+
+  function checkMounts(data, mounts, recipe, owner = null, ancestors = [], parent = "") {
+    if (!Array.isArray(mounts)) fail("Slots must be a list")
+    const ids = new Set()
+    for (const mount of mounts) {
+      const id = idOf(mountId(mount))
+      if (ids.has(id)) fail(`Duplicate mount '${id}'`)
+      ids.add(id)
+      const path = parent ? `${parent}/${id}` : id
+      const child = data.slots[mount.slot_id]?.value
+      if (!child) fail(`Slot '${mount.slot_id}' does not exist`)
+      if (!child.shared && !same(owner, child.owner)) fail(`Private slot '${child.label}' belongs to another item`)
+      if (ancestors.includes(child.id)) fail(`Slot cycle at '${path}'`)
+      if (ancestors.length >= MAX_SLOT_DEPTH) fail(`Slot '${path}' exceeds ${MAX_SLOT_DEPTH} levels`)
+      if (owner && mount.after_prompt) fail("Only recipe slots can appear after the prompt")
+      const defaults = selection(child, mount, defaultsFor(recipe, child, mount, path), path)
+      if (mount.pinned && !defaults.length) fail(`Pinned slot '${path}' needs a default`)
+      for (const item of child.items) {
+        checkMounts(data, item.slots ?? [], recipe, { slot_id: child.id, item_id: item.id },
+          [...ancestors, child.id], `${path}=${item.id}`)
+      }
+    }
+  }
+  function checkGraph(data) {
+    for (const [id, { value: slot }] of Object.entries(data.slots)) {
+      if (!["single", "multi"].includes(slot.selection)) fail(`Invalid selection mode for '${id}'`)
+      if (!slot.shared && !data.slots[slot.owner?.slot_id]?.value.items.some(item =>
+        item.id === slot.owner?.item_id && item.slots?.some(mount => mount.slot_id === id))) fail(`Private slot '${id}' needs an owner`)
+      const keys = new Set(slot.items.map(item => idOf(item.id)))
+      if (keys.size !== slot.items.length) fail(`Duplicate items in '${id}'`)
+      selection(slot, {}, slot.default, slot.label)
+      for (const item of slot.items) {
+        checkMounts(data, item.slots ?? [], EMPTY_RECIPE, { slot_id: id, item_id: item.id }, [id], `${id}=${item.id}`)
+      }
+    }
+    for (const { value: recipe } of Object.values(data.recipes)) {
+      checkMounts(data, recipe.slots, recipe)
+      const paths = new Map(itemPaths(data, recipe).filter(entry => entry.type === "slot").map(entry => [entry.key, entry]))
+      for (const [path, selected] of Object.entries(recipe.defaults ?? {})) {
+        const entry = paths.get(path)
+        if (!entry) fail(`Unknown default path '${path}'`)
+        if (entry.mount.pinned) fail(`Slot '${path}' is pinned`)
+        selection(entry.doc.value, entry.mount, selected, path)
+      }
+    }
+  }
+
+  const MAX_BATCH_BYTES = 1024 * 1024
+  const MAX_RECORD_BYTES = 60 * 1024
+  const UNDO_TOO_LARGE = "Too large to store undo snapshot. This change cannot be undone."
+  function checkDocBatch(ops, action = "Change") {
+    if (ops.length > 64) fail(`${action} affects ${ops.length} documents. The atomic limit is 64.`)
+    let size = 0
+    for (const op of ops) {
+      const bytes = utf8Size(JSON.stringify(op.value ?? null))
+      if (bytes > 256 * 1024) fail(`Document '${op.collection}/${op.key}' exceeds 256 KiB`)
+      size += bytes
+    }
+    if (size > MAX_BATCH_BYTES) fail(`${action} requires ${size} bytes. The atomic limit is 1 MiB.`)
+  }
+  function changeRecords(batchId, path, lines, caller, undoOps, now) {
+    const record = payload => ({ stream: "changes", entity_id: batchId, ts_ms: now, payload })
+    const header = { type: "change", batch_id: batchId, path, diff_lines: lines, caller }
+    if (utf8Size(JSON.stringify({ ...header, undo_ops: undoOps })) <= MAX_RECORD_BYTES) {
+      return [record({ ...header, undo_ops: undoOps })]
+    }
+    // The encoded snapshot can contain a single document larger than a record.
+    const serialized = JSON.stringify(undoOps)
+    const chunks = []
+    let start = 0
+    while (start < serialized.length && chunks.length < 63) {
+      let end = Math.min(start + 15000, serialized.length)
+      const last = serialized.charCodeAt(end - 1)
+      if (end < serialized.length && last >= 0xd800 && last <= 0xdbff) end--
+      const payload = { type: "undo_chunk", batch_id: batchId, index: chunks.length, data: serialized.slice(start, end) }
+      if (utf8Size(JSON.stringify(payload)) > MAX_RECORD_BYTES) break
+      chunks.push(record(payload))
+      start = end
+    }
+    const frameBytes = utf8Size(JSON.stringify(chunks)) + utf8Size(JSON.stringify(header))
+    if (start < serialized.length || utf8Size(JSON.stringify(header)) > MAX_RECORD_BYTES || frameBytes > 1900000) {
+      return null
+    }
+    return [...chunks, record({ ...header, chunk_count: chunks.length })]
+  }
+  function checkUndoSnapshot(mutation, change) {
+    const reservedId = "0".repeat(48)
+    const records = changeRecords(reservedId, change.path, change.lines, "agent", mutation.undoOps(), Number.MAX_SAFE_INTEGER)
+    if (!records) fail(UNDO_TOO_LARGE)
+  }
+
+  function randomSeed(random = Math.random) {
+    return Math.floor(random() * 0x200000) * 0x100000000 + Math.floor(random() * 0x100000000)
+  }
+  function draftWithPicks(data, catalog, recipe, draft, input) {
+    const picks = dict(draft.picks)
+    const remaining = Object.entries(input ?? {})
+    const applied = new Set()
+    while (remaining.length) {
+      const resolved = resolveGeneration(data, catalog, recipe, { ...draft, picks }, { allowEmpty: true })
+      let candidate
+      let failure
+      for (const [index, pair] of remaining.entries()) {
+        try {
+          const slot = choose(pair[0], resolved.active, "slot")
+          const depth = slot.key.split("/").length
+          if (!candidate || candidate.depth > depth) candidate = { slot, depth, index }
+        } catch (error) {
+          failure ??= error
+        }
+      }
+      if (!candidate) throw failure
+      const { slot, index } = candidate
+      if (slot.pinned) fail(`Slot '${slot.path}' is pinned in this recipe`)
+      if (applied.has(slot.key)) fail(`Slot '${slot.path}' was selected more than once`)
+      applied.add(slot.key)
+      const [, value] = remaining.splice(index, 1)[0]
+      picks[slot.key] = selection(slot.slot, slot.mount, value, slot.path).map(item => item.id)
+    }
+    if (applied.size) {
+      const resolved = resolveGeneration(data, catalog, recipe, { ...draft, picks }, { allowEmpty: true })
+      const active = new Set(resolved.active.map(slot => slot.key))
+      for (const key of applied) if (!active.has(key)) fail(`Slot '${key}' is not active after applying picks`)
+    }
+    return { ...draft, picks }
+  }
+  function adapterOptions(existing, input) {
+    const overridden = dict(existing)
+    if (input != null && !Array.isArray(input)) fail("Adapters must be a list")
+    for (const adapter of input ?? []) {
+      const file = fileName(adapter.file)
+      overridden[file] = assignFields({ ...overridden[file] }, adapter, ["enabled", "scale", "use_sets"])
+    }
+    return overridden
+  }
+  function choiceTree(recipe, picks) {
+    return [recipe.name ?? "Untitled", ...picks.map(row => {
+      const tag = row.pinned ? " · pinned" : row.modified ? "" : " · default"
+      return `${"  ".repeat(row.depth + 1)}${row.slot_label} · ${row.items.map(item => item.label).join(", ") || "None"}${tag}`
+    })].join("\n")
+  }
+  function promptRows(text) {
+    return (text ?? "").split("\n").flatMap(line => {
+      const rows = []
+      let fragment = ""
+      let width = 0
+      for (const character of line) {
+        const size = character.codePointAt(0) < 256 ? 1 : 2
+        if (width + size > 37) {
+          rows.push(fragment)
+          fragment = ""
+          width = 0
+        }
+        fragment += character
+        width += size
+      }
+      if (fragment) rows.push(fragment)
+      return rows
+    })
+  }
+  function makeImageItem(data, recipe, draft, resolved, request, label, derivation) {
+    return {
+      request, label, provenance: {
+        recipe_id: recipe.id, recipe_name: recipe.name, recipe_rev: data.recipes[recipe.id]?.rev ?? null,
+        picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
+        param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
+        frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
+        prompt_rows: promptRows(request.prompt), negative_rows: promptRows(request.negative_prompt),
+        cell_label: label ?? null,
+      },
+    }
+  }
+  const SWEEP_PARAMETERS = ["cfg", "steps", "sampler", "model", "seed"]
+  function varyTarget(resolved, target) {
+    if (SWEEP_PARAMETERS.includes(target)) return { key: target, label: target === "cfg" ? "CFG" : target }
+    if (target.startsWith("adapter:")) {
+      const file = fileName(target.slice(8))
+      const adapter = resolved.adapters.find(adapter => adapter.file === file && adapter.enabled && adapter.scale !== 0)
+      if (!adapter) fail(`Adapter '${file}' is not active`)
+      return { key: `adapter:${file}`, file, label: adapter.label }
+    }
+    const slot = choose(target, resolved.active, "slot")
+    if (slot.pinned) fail(`Slot '${slot.path}' is pinned in this recipe`)
+    return { key: slot.key, slot, label: slot.label }
+  }
+  function variedDraft(draft, target, value, sharedSeed) {
+    const params = { ...draft.param_overrides, seed: sharedSeed }
+    let label = String(value)
+    if (target.slot) {
+      const { slot, mount, path, key } = target.slot
+      const items = selection(slot, mount, value, path)
+      label = items.map(item => item.label).join(", ") || (mount.none_label ?? slot.none_label ?? "None")
+      return {
+        draft: { ...draft, picks: { ...draft.picks, [key]: items.map(item => item.id) }, param_overrides: params }, label,
+      }
+    }
+    if (target.file) {
+      if (!Number.isFinite(value)) fail("Adapter scale must be a number")
+      return { draft: { ...draft, param_overrides: params, adapter_overrides: {
+        ...draft.adapter_overrides, [target.file]: { ...draft.adapter_overrides?.[target.file], scale: value },
+      } }, label }
+    }
+    if (target.key === "seed") seed(value)
+    if (target.key === "steps") integer(value, 1, 0xffffffff, "Steps")
+    if (target.key === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
+    if (["model", "sampler"].includes(target.key)) text(value, target.label)
+    params[target.key] = value
+    return { draft: { ...draft, param_overrides: params }, label }
+  }
+  function generationItems(data, catalog, recipe, draft, random = Math.random, preview = false) {
+    // For model sweeps the selected model can make conditional slots appear or disappear.
+    const resolved = resolveGeneration(data, catalog, recipe, draft)
+    const issues = [...resolved.issues]
+    let cells
+    let summary = choiceTree(recipe, resolved.picks)
+    const vary = draft.mode === "compare" ? draft.vary : null
+    if (draft.mode === "compare" && !vary?.target) fail("Choose what to vary")
+    if (vary) {
+      if (!Array.isArray(vary.values) || vary.values.length < 2 || vary.values.length > MAX_IMAGES) fail("Compare needs 2 to 16 values")
+      if (new Set(vary.values.map(value => JSON.stringify(value))).size !== vary.values.length) fail("Compare values must be distinct")
+      const target = varyTarget(resolved, vary.target)
+      const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? randomSeed(random)
+      cells = vary.values.map(value => {
+        const variant = variedDraft(draft, target, value, shared)
+        const cell = resolveGeneration(data, catalog, recipe, variant.draft)
+        return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
+      })
+      issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
+      summary = `${target.label} × ${cells.length}${shared == null ? "" : ` · seed ${shared}`}\n${summary}`
+    } else {
+      const images = count(resolved.params.count)
+      cells = Array.from({ length: images }, (_, index) => {
+        const original = resolved.request.seed
+        const value = original == null
+          ? (preview ? undefined : randomSeed(random))
+          : (original + index <= Number.MAX_SAFE_INTEGER ? original + index : index - (Number.MAX_SAFE_INTEGER - original) - 1)
+        const request = { ...resolved.request, seed: value }
+        return { resolved, item: makeImageItem(data, recipe, draft, resolved, request, undefined, "single") }
+      })
+    }
+    return { resolved, cells, summary, issues }
+  }
+  function frozenRequest(image) {
+    const result = image.result ?? {}
+    const effective = result.effective ?? {}
+    const saved = image.provenance?.frozen_request ?? {}
+    const prompt = effective.prompt ?? saved.prompt
+    if (!prompt && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
+    if (saved.operation === "upscale") return { ...saved }
+    const width = effective.width ?? result.width
+    const height = effective.height ?? result.height
+    return {
+      ...saved, operation: "generate", model: effective.model ?? saved.model, prompt,
+      negative_prompt: effective.negative_prompt ?? saved.negative_prompt,
+      size: width && height ? { mode: "exact", width, height } : saved.size,
+      steps: effective.steps ?? saved.steps, cfg: effective.cfg ?? saved.cfg, sampler: effective.sampler ?? saved.sampler,
+      seed: result.seed ?? effective.seed ?? saved.seed,
+      loras: result.loras?.map(lora => ({ path: lora.name ?? lora.path, scale: lora.scale })) ?? saved.loras,
+    }
+  }
+  function replayBlockers(image, catalog) {
+    const result = image.result ?? {}
+    const frozen = result.effective ?? {}
+    const modelId = frozen.model ?? image.provenance?.frozen_request?.model
+    const model = catalog.models.find(model => model.id === modelId)
+    const issues = []
+    const digest = model?.image_capabilities?.weights_digest
+    if (result.weights_digest && digest !== result.weights_digest) {
+      issues.push(issue(`Weights for '${modelId}' have changed since ${image.label}`, "/model", "error"))
+    }
+    for (const lora of result.loras ?? []) {
+      if (!catalog.loras.some(file => (!file.model || file.model === modelId)
+        && (file.name ?? file.file) === (lora.name ?? lora.path) && file.sha256 === lora.sha256)) {
+        issues.push(issue(`Adapter '${lora.name ?? lora.path}' has changed since ${image.label}`, "/loras", "error"))
+      }
+    }
+    return issues
+  }
+
+  function settingsFromImage(data, image) {
+    const snapshot = image.provenance ?? {}
+    const request = frozenRequest(image)
+    if (request.operation !== "generate") fail("Use settings from a generated image")
+    const recipe = data.recipes[snapshot.recipe_id]?.value ?? EMPTY_RECIPE
+    const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
+    const picks = dict()
+    const changes = dict()
+    const orphans = []
+    const params = {
+      ...snapshot.param_overrides, model: request.model, seed: request.seed, seed_policy: "fixed",
+      size_mode: "pixels", width: request.size?.width, height: request.size?.height,
+      steps: request.steps, cfg: request.cfg, sampler: request.sampler,
+    }
+    const restored = {
+      ...draftFor({ workbench: {} }, recipe.id), locked_from_image: image.label, source_blob: image.blob_hash,
+      picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: params,
+      run_positive: snapshot.run_positive ?? request.prompt, run_negative: snapshot.run_negative ?? request.negative_prompt ?? "",
+      adapter_overrides: snapshot.adapter_overrides ?? {},
+    }
+    if (!snapshot.picks) return restored
+    for (const entry of snapshot.picks) {
+      const match = known.get(entry.path)
+      const slot = match?.doc.value
+      const selected = []
+      for (const oldItem of entry.items) {
+        const ancestor = orphans.find(orphan => entry.path.startsWith(`${orphan.path}=${orphan.item.id}/`))
+        if (ancestor) {
+          let row = ancestor.entries.find(row => row.path === entry.path)
+          if (!row) ancestor.entries.push(row = { ...entry, items: [] })
+          row.items.push(oldItem)
+          continue
+        }
+        const item = slot?.items.find(item => item.id === oldItem.id)
+        if (item) {
+          selected.push(item.id)
+          if (!same(payloadOf(item), payloadOf(oldItem.payload))) {
+            const row = changes[entry.path] ??= []
+            row.push({ id: item.id, payload: oldItem.payload })
+          }
+        } else {
+          orphans.push({
+            key: `orphan:${entry.path}=${oldItem.id}`, path: entry.path, depth: entry.depth,
+            slot_id: slot?.id ?? entry.slot_id, label: `${entry.slot_label} · ${oldItem.label}`, item: oldItem,
+            entries: [{ ...entry, items: [oldItem] }],
+          })
+        }
+      }
+      if (match && !match.mount.pinned) picks[entry.path] = selected
+    }
+    return restored
+  }
+
+  return {
+    MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
+    owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
+    idOf, slug, freshId, text, choose, documents, recipeByName,
+    mountId, selection, defaultsFor, fileName, models, profileFor, payloadOf,
+    splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
+    normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
+    checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
+    SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage, promptRows,
+  }
+})()
+
+// Asset mutations accumulate edits and inverse operations before calling SQLite.
+const {
+  Mutation, itemEdit, writeSlot, saveItem, saveRecipe, bindingReferences, saveAdapter,
+  mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
+} = (() => {
+  class Mutation {
+    constructor(data) {
+      this.data = data
+      this.edits = new Map()
+    }
+
+    set(collection, key, value, inverse = null) {
+      const doc = this.data[collection][key]
+      if (!doc && value == null) return
+      if (doc && same(doc.value, value)) return
+      const ref = `${collection}/${key}`
+      const previous = this.edits.get(ref)
+      const before = previous ? previous.before : doc
+      const previousInverse = previous?.inverse
+      const undo = !previous ? inverse
+        : (inverse && previousInverse && inverse.item_id === previousInverse.item_id ? previousInverse : null)
+      this.edits.set(ref, { collection, key, value, before, inverse: undo })
+      if (value == null) delete this.data[collection][key]
+      else this.data[collection][key] = { rev: before?.rev ?? 0, value }
+    }
+
+    operations() {
+      return [...this.edits.values()].map(edit => ({
+        collection: edit.collection, key: edit.key, expected_rev: edit.before?.rev ?? 0,
+        ...(edit.value == null ? { op: "delete" } : { op: "put", value: edit.value }),
+      }))
+    }
+
+    undoOps(result = []) {
+      return [...this.edits.values()].map((edit, index) => ({
+        ...(edit.inverse ?? { kind: "put_doc", prev_value: edit.before?.value ?? null }),
+        doc_ref: { collection: edit.collection, key: edit.key },
+        expected_after_rev: result[index]?.rev ?? Number.MAX_SAFE_INTEGER,
+      }))
+    }
+  }
+  function itemEdit(mutation, slot, value, index, previous, previousIndex, newDefault = slot.default) {
+    const next = slot.items.filter(item => item.id !== (previous?.id ?? value?.id))
+    if (value) next.splice(index, 0, value)
+    mutation.set("slots", slot.id, { ...slot, items: next, default: newDefault }, {
+      kind: previous ? "put_item" : "delete_item",
+      item_id: previous?.id ?? value.id, prev_item: previous ?? null, prev_index: previousIndex,
+      reset_defaults: !same(newDefault, slot.default) ? slot.default : undefined,
+    })
+  }
+  function inlineMount(mutation, definition, owner) {
+    if (definition.slot_id) return mountFrom(definition)
+    const id = freshId(definition.id ? idOf(definition.id) : slug(`${owner.item_id}-${definition.label}`),
+      id => owns(mutation.data.slots, id))
+    writeSlot(mutation, id, { ...definition, shared: false }, null, owner)
+    return mountFrom({ slot_id: id, ...assignFields({}, definition, ["mount_id", "pinned", "after_prompt"]) })
+  }
+  function normalizeItem(mutation, slotId, current, input, fallbackId = null) {
+    const label = text(input.label ?? current?.label ?? fallbackId, "Item name")
+    const id = current?.id ?? idOf(input.id ?? fallbackId ?? slug(label))
+    const item = { ...normalizedPayload(current ?? {}, input), id, label }
+    if (owns(input, "slots")) {
+      if (!Array.isArray(input.slots)) fail("Child slots must be a list")
+      item.slots = input.slots.map(definition => inlineMount(mutation, definition, { slot_id: slotId, item_id: id }))
+    }
+    return item
+  }
+  function writeSlot(mutation, id, input, current, owner = null) {
+    const slot = assignFields(current ? { ...current } : {
+      schema: 1, id, label: id, shared: owner == null, owner, selection: "single",
+      allow_none: true, none_label: "None", model_families: [], default: [], items: [],
+    }, input, ["label", "shared", "selection", "allow_none", "none_label", "model_families", "default"])
+    slot.label = text(slot.label, "Slot name")
+    if (slot.shared) slot.owner = null
+    if (owns(input, "items")) {
+      if (!Array.isArray(input.items)) fail("Slot items must be a list")
+      slot.items = input.items.map(definition => {
+        const previous = current?.items.find(item => item.id === (definition.id ?? slug(definition.label)))
+        return normalizeItem(mutation, id, previous, definition)
+      })
+    }
+    if (input.move_item) {
+      const previous = selection({ ...slot, selection: "single" }, {}, input.move_item.item, slot.label)[0]
+      if (!previous) fail("Choose an item to move")
+      const index = integer(input.move_item.index, 0, slot.items.length - 1, "Item position")
+      return itemEdit(mutation, slot, previous, index, previous, slot.items.indexOf(previous))
+    }
+    mutation.set("slots", id, slot)
+  }
+
+  function ensureItemParent(mutation, parts) {
+    const data = mutation.data
+    const path = parts.join(" / ")
+    try {
+      return assetPath(data, path, "slot", activeRecipe(data)).doc
+    } catch (error) {
+      if (error.message.startsWith("Ambiguous") || parts.length < 3) throw error
+    }
+
+    const slotLabel = parts[parts.length - 1]
+    const ownerPath = parts.slice(0, -1).join(" / ")
+    let owner
+    try {
+      owner = assetPath(data, ownerPath, "item", activeRecipe(data))
+    } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+      const { value: parent } = ensureItemParent(mutation, parts.slice(0, -2))
+      const label = parts[parts.length - 2]
+      const id = freshId(slug(label), id => parent.items.some(item => item.id === id))
+      const item = normalizeItem(mutation, parent.id, null, { label, id })
+      itemEdit(mutation, parent, item, parent.items.length, null, null)
+      owner = { doc: data.slots[parent.id], item }
+    }
+    const slot = owner.doc.value
+    const mount = inlineMount(mutation, { label: slotLabel }, { slot_id: slot.id, item_id: owner.item.id })
+    const index = slot.items.indexOf(owner.item)
+    itemEdit(mutation, slot, { ...owner.item, slots: [...(owner.item.slots ?? []), mount] },
+      index, owner.item, index)
+    return data.slots[mount.slot_id]
+  }
+  function saveItem(mutation, args) {
+    const data = mutation.data
+    const input = args.item ?? {}
+    const path = text(args.path, "Item path")
+    const parts = path.split("/").map(part => part.trim())
+    let target
+    try { target = assetPath(data, path, "item", activeRecipe(data)) } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+    }
+    if (!target && parts.length < 2) fail("Use a slot and item path to create an item")
+    const name = parts.pop()
+    const parent = target?.doc ?? ensureItemParent(mutation, parts)
+    const slot = parent.value
+    const previous = target?.item
+    const index = previous ? slot.items.indexOf(previous) : slot.items.length
+    const id = previous?.id ?? freshId(input.id ? idOf(input.id) : slug(name), id => slot.items.some(item => item.id === id))
+    const value = normalizeItem(mutation, slot.id, previous, { label: previous?.label ?? name, ...input }, id)
+    itemEdit(mutation, slot, value, input.index == null ? index :
+      integer(input.index, 0, slot.items.length - Number(Boolean(previous)), "Item position"), previous, index)
+    for (const child of previous?.slots ?? []) {
+      if (!value.slots?.some(mount => mount.slot_id === child.slot_id)) deletePrivate(mutation, child.slot_id)
+    }
+    const displayPath = target?.path ?? `${slot.label} / ${value.label}`
+    return { path: displayPath, lines: [`${previous ? "~" : "+"} ${displayPath}`] }
+  }
+  function saveRecipe(mutation, args) {
+    const input = args.recipe ?? {}
+    const row = findOrCreate(mutation.data, args.path, "recipes", input.name)
+    const current = row.doc?.value
+    const recipe = assignFields(current ? { ...current } : {
+      schema: 1, id: row.id, name: input.name, model: null, prefix: {}, slots: [], defaults: {},
+      suffix_positive: "", params: {},
+    }, input, ["name", "model", "prefix", "slots", "defaults", "suffix_positive", "params"])
+    recipe.name = text(recipe.name, "Recipe name")
+    recipe.prefix = normalizedPayload({}, recipe.prefix ?? {})
+    recipe.slots = recipe.slots.map(mountFrom)
+    mutation.set("recipes", recipe.id, recipe)
+    return { path: recipe.name, lines: [`${current ? "~" : "+"} ${recipe.name}`] }
+  }
+  function deletePrivate(mutation, slotId, lines = []) {
+    const slot = mutation.data.slots[slotId]?.value
+    if (!slot || slot.shared) return
+    for (const item of slot.items) for (const mount of item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
+    mutation.set("slots", slotId, null)
+    lines.push(`- Private slot ${slot.label}`)
+  }
+  function bindingReferences(value, collection, from, to) {
+    let count = 0
+    function replace(list) {
+      for (const item of list ?? []) if (item.file === from) {
+        count++
+        if (to) item.file = to
+      }
+    }
+    if (collection === "slots") for (const item of value.items) replace(item.loras)
+    if (collection === "recipes") replace(value.prefix?.loras)
+    if (collection === "workbench") {
+      for (const key of ["frozen_word_overrides", "changed_picks"]) {
+        for (const row of Object.values(value[key] ?? {})) {
+          for (const entry of Object.values(row)) replace((entry.payload ?? entry).loras)
+        }
+      }
+      for (const orphan of value.orphaned_picks ?? []) for (const entry of orphan.entries) {
+        for (const item of entry.items) replace(item.payload.loras)
+      }
+      if (owns(value.adapter_overrides ?? {}, from)) {
+        if (to) {
+          value.adapter_overrides[to] = { ...value.adapter_overrides[from], ...value.adapter_overrides[to] }
+          delete value.adapter_overrides[from]
+        }
+        count++
+      }
+      if (value.vary?.target === `adapter:${from}`) {
+        if (to) value.vary.target = `adapter:${to}`
+        count++
+      }
+    }
+    return count
+  }
+  function saveAdapter(mutation, catalog, args) {
+    const input = args.adapter ?? {}
+    const row = findOrCreate(mutation.data, args.path, "adapters", input.file)
+    const current = row.doc?.value
+    const file = fileName(input.file ?? current?.file)
+    if (current && file !== current.file) fail("Use Relink to change the adapter file")
+    if (Object.values(mutation.data.adapters).some(doc => doc.value.id !== row.id && doc.value.file === file)) fail("This file already has an adapter profile")
+    const disk = catalog.loras.find(item => (item.name ?? item.file) === file)
+    const initial = profileFor(mutation.data, catalog, file).entry
+    const adapter = assignFields(current ? { ...current } : {
+      ...initial, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
+    }, input, ["label", "default_scale", "default_sets", "prompt_sets"])
+    if (!Array.isArray(adapter.prompt_sets) || !Array.isArray(adapter.default_sets)) fail("Word groups must be lists")
+    if (adapter.default_scale != null && !Number.isFinite(adapter.default_scale)) fail("Default scale must be a number")
+    const groups = new Set(adapter.prompt_sets.map(group => idOf(group.id)))
+    if (groups.size !== adapter.prompt_sets.length || !adapter.default_sets.every(group => groups.has(group))) fail("Check adapter word group ids and defaults")
+    if (input.acknowledge_sha256) {
+      if (!disk?.sha256) fail("Adapter file is missing")
+      adapter.last_seen_sha256 = disk.sha256
+    }
+    if (input.relink_to) {
+      const to = fileName(input.relink_to)
+      if (to === file) fail("Choose a different file")
+      if (disk) fail("The original adapter is still on disk")
+      if (!adapter.last_seen_sha256 || !catalog.loras.some(candidate =>
+        (candidate.name ?? candidate.file) === to && candidate.sha256 === adapter.last_seen_sha256)) {
+        fail("Choose a replacement with the same checksum")
+      }
+      if (Object.values(mutation.data.adapters).some(doc => doc.value.file === to)) fail("The replacement already has an adapter profile")
+      let places = 0
+      for (const collection of ["slots", "recipes", "workbench"]) for (const [key, doc] of Object.entries(mutation.data[collection])) {
+        const value = clone(doc.value)
+        const refs = bindingReferences(value, collection, file, to)
+        if (refs) mutation.set(collection, key, value)
+        places += refs
+      }
+      adapter.file = to
+      mutation.set("adapters", row.id, adapter)
+      return { path: adapter.label, lines: [`- ${file}`, `+ ${to} (${places} places)`], relink: true }
+    }
+    mutation.set("adapters", row.id, adapter)
+    return { path: adapter.label, lines: [`${current ? "~" : "+"} ${adapter.label}`] }
+  }
+
+  function mountedIn(data, slotId) {
+    const references = []
+    for (const { value: recipe } of Object.values(data.recipes)) {
+      if (recipe.slots.some(mount => mount.slot_id === slotId)) references.push(recipe.name)
+    }
+    for (const { value: slot } of Object.values(data.slots)) {
+      for (const item of slot.items) {
+        if (item.slots?.some(mount => mount.slot_id === slotId)) references.push(`${slot.label} / ${item.label}`)
+      }
+    }
+    return references
+  }
+  function prunePicks(map, itemId, slotId, data, recipe, lines) {
+    const next = dict(map)
+    const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
+    for (const [path, ids] of Object.entries(map ?? {})) {
+      const mount = known.get(path)
+      if (!mount) delete next[path]
+      else if (mount.id === slotId && ids.includes(itemId)) {
+        const filtered = ids.filter(id => id !== itemId)
+        const allowNone = mount.mount.allow_none ?? mount.doc.value.allow_none
+        next[path] = filtered.length || allowNone ? filtered : defaultsFor(recipe, mount.doc.value, mount.mount, path)
+        if (next[path].includes(itemId)) next[path] = mount.doc.value.default
+        lines.push(`- ${recipe.name} / ${path} default ${itemId}${!next[path].length ? " → None" : ""}`)
+      }
+    }
+    return next
+  }
+  function deleteItem(mutation, target, lines) {
+    const data = mutation.data
+    const slot = target.doc.value
+    const itemId = target.item.id
+    const remaining = slot.items.filter(item => item.id !== itemId)
+    const pickReplacement = (defaults, allowNone, pinned = false) => {
+      const next = defaults.filter(id => id !== itemId)
+      return next.length || (allowNone && !pinned) || !remaining.length ? next : [remaining[0].id]
+    }
+    const newDefault = pickReplacement(slot.default, slot.allow_none)
+    itemEdit(mutation, slot, null, 0, target.item, slot.items.indexOf(target.item), newDefault)
+
+    function resetMounts(mounts, parent) {
+      return mounts?.map(mount => {
+        if (mount.slot_id !== slot.id || !mount.default?.includes(itemId)) return mount
+        const next = pickReplacement(mount.default, mount.allow_none ?? slot.allow_none, mount.pinned)
+        lines.push(`- ${parent} / ${mount.label ?? slot.label} default ${itemId}${next.length ? "" : " → None"}`)
+        return { ...mount, default: next }
+      })
+    }
+    for (const [id, { value }] of Object.entries(data.slots)) {
+      const items = value.items.map(item => ({ ...item, slots: resetMounts(item.slots, `${value.label} / ${item.label}`) }))
+        .map(item => item.slots === undefined ? Object.fromEntries(Object.entries(item).filter(([key]) => key !== "slots")) : item)
+      if (!same(items, value.items)) mutation.set("slots", id, { ...value, items })
+    }
+    for (const [id, { value }] of Object.entries(data.recipes)) {
+      const recipe = { ...value, slots: resetMounts(value.slots, value.name) }
+      recipe.defaults = prunePicks(value.defaults, itemId, slot.id, data, recipe, lines)
+      mutation.set("recipes", id, recipe)
+    }
+    for (const [key, { value: draft }] of Object.entries(data.workbench)) {
+      if (!key.startsWith("draft-")) continue
+      const recipe = data.recipes[draft.recipe_id]?.value ?? EMPTY_RECIPE
+      const picks = prunePicks(draft.picks, itemId, slot.id, data, recipe, [])
+      if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
+    }
+    for (const mount of target.item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
+  }
+  function unmountSlot(mutation, args, lines) {
+    const data = mutation.data
+    const active = activeRecipe(data)
+    const parts = text(args.path, "Mount path").split("/").map(part => part.trim())
+    const name = parts.pop()
+    if (!parts.length && !active.id) fail("Select a recipe before unmounting a slot")
+    const path = parts.join(" / ") || active.id
+    const [slotId, itemId] = path.split("=")
+    const item = itemId && data.slots[slotId]?.value.items.find(item => item.id === itemId)
+    const owner = item ? assetPath(data, path, "item", active) : choose(path, [
+      ...documents(data, "recipes"), ...targetPaths(data, active, "item"),
+    ], "mount owner")
+    const asset = owner.item ?? owner.doc.value
+    const selected = choose(name, (asset.slots ?? []).map(mount => {
+      const label = mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id
+      return { id: mount.slot_id, key: mountId(mount), label, path: label }
+    }), "slot mount")
+    const slots = asset.slots.filter(mount => mountId(mount) !== selected.key)
+    if (owner.item) {
+      const slot = owner.doc.value
+      const index = slot.items.indexOf(owner.item)
+      itemEdit(mutation, slot, { ...asset, slots }, index, owner.item, index)
+      if (!slots.some(mount => mount.slot_id === selected.id)) deletePrivate(mutation, selected.id, lines)
+    } else mutation.set("recipes", owner.id, { ...asset, slots })
+    pruneRemovedMountPaths(mutation, lines)
+    lines.push(`- Unmount ${owner.path} / ${selected.path}`)
+  }
+  function deleteAdapterSet(mutation, args, lines) {
+    const parts = text(args.path, "Word group path").split("/").map(part => part.trim())
+    const name = parts.pop()
+    const target = assetPath(mutation.data, parts.join("/"), "adapter")
+    const value = target.doc.value
+    const group = choose(name, value.prompt_sets.map(set => ({ ...set, key: set.id, path: set.label })), "word group")
+    mutation.set("adapters", target.id, { ...value,
+      default_sets: value.default_sets.filter(id => id !== group.id),
+      prompt_sets: value.prompt_sets.filter(set => set.id !== group.id),
+    })
+    lines.push(`- ${target.path} / ${group.label}`)
+  }
+  function deleteAsset(mutation, args) {
+    const data = mutation.data
+    const lines = []
+    if (args.target === "unmount_slot") unmountSlot(mutation, args, lines)
+    else if (args.target === "adapter_set") deleteAdapterSet(mutation, args, lines)
+    else {
+      if (!["recipe", "slot", "item"].includes(args.target)) fail("Choose a recipe, slot, item, word group or mount")
+      const target = assetPath(data, args.path, args.target, activeRecipe(data))
+      lines.push(`- ${target.path}`)
+      switch (args.target) {
+        case "item":
+          deleteItem(mutation, target, lines)
+          break
+        case "slot": {
+          const references = mountedIn(data, target.id)
+          if (references.length) fail(`'${target.path}' is still mounted by ${references.join(", ")}. Unmount it first.`)
+          const slot = target.doc.value
+          for (const item of slot.items) for (const mount of item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
+          mutation.set("slots", target.id, null)
+          break
+        }
+        case "recipe":
+          mutation.set("recipes", target.id, null)
+          mutation.set("workbench", draftKey(target.id), null)
+          if (data.workbench.active?.value.recipe_id === target.id) {
+            mutation.set("workbench", "active", { schema: 1, recipe_id: null })
+          }
+          break
+      }
+    }
+    checkGraph(data)
+    return { path: lines[0]?.replace(/^[-+] /, "") ?? args.path, lines }
+  }
+
+  function diffLines(mutation, change) {
+    const result = [...change.lines]
+    const data = mutation.data
+    const label = (collection, key) => data[collection][key]?.value.label
+      ?? mutation.edits.get(`${collection}/${key}`)?.before?.value.label ?? key
+    const words = (bind, profile) => bind.use_sets == null ? "Default words" : !bind.use_sets.length
+      ? "Weights only" : bind.use_sets.map(id => profile?.prompt_sets.find(set => set.id === id)?.label ?? id).join(", ")
+    const adapters = list => (list ?? []).map(bind => {
+      const profile = Object.values(data.adapters).find(doc => doc.value.file === bind.file)?.value
+      return `${profile?.label ?? bind.file} × ${bind.scale ?? "Inherit"} · ${words(bind, profile)}`
+    }).join(", ")
+    const slots = list => (list ?? []).map(mount => mount.label ?? label("slots", mount.slot_id)).join(", ")
+    const fields = [
+      ["label", "Name"], ["name", "Name"], ["positive", "Positive words"], ["negative", "Negative words"],
+      ["loras", "Adapters", adapters], ["slots", "Slots", slots], ["suffix_positive", "Suffix words"],
+      ["model", "Model"], ["selection", "Selection"], ["allow_none", "Allow none"], ["none_label", "None label"],
+      ["file", "File"], ["default_scale", "Default scale"], ["last_seen_sha256", "Checksum"],
+    ]
+    const emit = (caption, before, after) => {
+      if (same(before, after)) return
+      if (before != null && before !== "") result.push(`- ${caption} · ${before}`)
+      if (after != null && after !== "") result.push(`+ ${caption} · ${after}`)
+    }
+    const changed = (before, after, prefix = "") => {
+      for (const [key, caption, format = value => value] of fields) {
+        if (!same(before?.[key], after?.[key])) emit(`${prefix}${caption}`, format(before?.[key]), format(after?.[key]))
+      }
+    }
+    for (const edit of mutation.edits.values()) {
+      if (edit.collection === "workbench") continue
+      const previous = edit.before?.value
+      const current = edit.value
+      if (!current || !previous) {
+        const value = current ?? previous
+        const line = `${current ? "+" : "-"} ${value.label ?? value.name}`
+        if (!result.some(existing => existing === line || existing.endsWith(` / ${value.label ?? value.name}`))) result.push(line)
+        continue
+      }
+      if (edit.inverse?.item_id) {
+        const itemId = edit.inverse.item_id
+        const was = previous.items.find(item => item.id === itemId)
+        const next = current.items.find(item => item.id === itemId)
+        changed(was, next)
+        const from = previous.items.indexOf(was)
+        const to = current.items.indexOf(next)
+        if (from >= 0 && to >= 0 && from !== to) result.push(`- Position ${from + 1}`, `+ Position ${to + 1}`)
+        continue
+      }
+      changed(previous, current)
+      changed(previous.prefix, current.prefix, "Prefix · ")
+      if (current.items) {
+        const names = slot => slot.default.map(id => slot.items.find(item => item.id === id)?.label ?? id).join(", ")
+        emit("Defaults", names(previous), names(current))
+        emit("Items", previous.items.map(item => item.label).join(", "), current.items.map(item => item.label).join(", "))
+      }
+      if (current.prompt_sets) {
+        const sets = profile => profile.prompt_sets.map(set => `${set.label}: ${set.positive ?? ""}${set.negative ? ` · Avoid ${set.negative}` : ""}`).join("\n")
+        emit("Word groups", sets(previous), sets(current))
+      }
+    }
+    return result
+  }
+  function pruneRemovedMountPaths(mutation, lines) {
+    const data = mutation.data
+    const previous = { ...data, slots: dict(data.slots) }
+    for (const edit of mutation.edits.values()) {
+      if (edit.collection !== "slots") continue
+      if (edit.before) previous.slots[edit.key] = edit.before
+      else delete previous.slots[edit.key]
+    }
+    for (const [id, doc] of Object.entries(data.recipes)) {
+      const old = mutation.edits.get(`recipes/${id}`)?.before?.value ?? doc.value
+      const before = new Set(itemPaths(previous, old).filter(row => row.type === "slot").map(row => row.key))
+      const after = new Set(itemPaths(data, doc.value).filter(row => row.type === "slot").map(row => row.key))
+      const present = ([path]) => !before.has(path) || after.has(path)
+      const defaults = Object.fromEntries(Object.entries(doc.value.defaults ?? {}).filter(present))
+      if (!same(defaults, doc.value.defaults)) {
+        lines.push(`- Unmounted defaults in ${doc.value.name}`)
+        mutation.set("recipes", id, { ...doc.value, defaults })
+      }
+      const key = draftKey(id)
+      const draft = data.workbench[key]?.value
+      if (draft) {
+        const picks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(present))
+        if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
+      }
+    }
+  }
+
+  function saveDraft(mutation, recipe, draft, args) {
+    const params = { ...recipe.params, ...draft.param_overrides }
+    const model = params.model ?? recipe.model
+    delete params.model
+    const defaults = { ...recipe.defaults, ...draft.picks }
+    // A deleted image pick is temporary. Retain the persisted default for that path.
+    for (const orphan of draft.orphaned_picks ?? []) {
+      if (owns(recipe.defaults, orphan.path)) defaults[orphan.path] = recipe.defaults[orphan.path]
+      else delete defaults[orphan.path]
+    }
+    const name = args.name ?? recipe.name
+    saveRecipe(mutation, { path: recipe.id ?? slug(name), recipe: { name, model, defaults, params,
+      prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive,
+    } })
+    const saved = recipe.id ? mutation.data.recipes[recipe.id].value
+      : choose(name, documents(mutation.data, "recipes"), "recipe").doc.value
+    mutation.set("workbench", "active", { schema: 1, recipe_id: saved.id })
+    mutation.set("workbench", draftKey(saved.id), {
+      ...draft, recipe_id: saved.id, picks: {}, param_overrides: {}, orphaned_picks: [],
+      frozen_word_overrides: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
+    })
+    if (saved.id !== recipe.id) mutation.set("workbench", draftKey(recipe.id), null)
+    return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
+  }
+
+  return {
+    Mutation, itemEdit, writeSlot, saveItem, saveRecipe, bindingReferences, saveAdapter,
+    mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
+  }
+})()
+
+// The classic worker entry keeps all JSON-RPC frame handling behind this interface.
+const {
+  emit, rpc, drive, nextSerial, acceptReply,
+} = (() => {
+  const RPC = { next: 0, pending: new Map() }
+
+  function emit(frame) { host.send(JSON.stringify({ jsonrpc: "2.0", ...frame })) }
+  function rpc(method, params) { return { method, params } }
+  function drive(iterator, done, value, error) {
+    try {
+      const step = error ? iterator.throw(new Error(error.message)) : iterator.next(value)
+      if (step.done) return done(step.value)
+      const id = `studio-${nextSerial()}`
+      RPC.pending.set(id, (reply, failure) => drive(iterator, done, reply, failure))
+      emit({ id, ...step.value })
+    } catch (error) {
+      done({ content: error.message, is_error: true })
+    }
+  }
+  function nextSerial() { return ++RPC.next }
+
+  function acceptReply(id, result, error) {
+    const callback = RPC.pending.get(id)
+    RPC.pending.delete(id)
+    callback?.(result, error)
+  }
+
+  return {
+    emit, rpc, drive, nextSerial, acceptReply,
+  }
+})()
+
+// Tools and view projections use the domain values and host RPCs above.
+const documentRpc = (method, args) => rpc(`docs.${method}`, { scope: "user", ...args })
+function* assets(collections = COLLECTIONS) {
+  const result = {}
+  for (const collection of collections) result[collection] = dict(yield documentRpc("list", { collection }))
+  return result
+}
+
+function* commit(mutation, change, caller, log = true) {
+  const ops = mutation.operations()
+  if (!ops.length) return { content: "No changes" }
+  checkDocBatch(ops, change.relink ? "Relink" : "Change")
+  const now = Date.now()
+  const batchId = `${now}-${nextSerial()}-${Math.floor(Math.random() * 0x100000000)}`
+  const makeRecords = result => changeRecords(batchId, change.path, change.lines, caller, mutation.undoOps(result), now)
+  // Prepare with the longest safe revision before writing. A recreated document
+  // may have a tombstone revision that the read interface does not return.
+  if (log) checkUndoSnapshot(mutation, change)
+  const result = yield documentRpc("batch", { ops })
+  const lines = [...change.lines]
+  if (log) {
+    try {
+      const records = makeRecords(result)
+      yield rpc("records.append", { records })
+    } catch {
+      lines.push("Saved, but undo entry could not be recorded.")
+    }
+  }
+  return { content: lines.join("\n") }
+}
+function* readRecords(query = {}) {
+  return yield rpc("records.query", { stream: "changes", limit: 64, ...query })
+}
+function* findChange(changeId) {
+  let beforeId
+  for (;;) {
+    const page = yield* readRecords({ before_id: beforeId })
+    const entry = page.find(row => row.id === changeId)
+    if (entry) return entry
+    if (!page.length || page[page.length - 1].id < changeId) fail(`Change ${changeId} is unavailable`)
+    beforeId = page[page.length - 1].id
+  }
+}
+function* undoChange(data, changeId, caller) {
+  integer(changeId, 1, Number.MAX_SAFE_INTEGER, "Change id")
+  const record = yield* findChange(changeId)
+  const entry = record.payload
+  if (entry.type !== "change" || entry.undo_unavailable) fail(entry.undo_unavailable ?? "Choose a change to undo")
+  const history = yield* readRecords({ entity_id: entry.batch_id, limit: 128 })
+  if (history.some(row => row.payload.undone_of === changeId)) fail("This change was already undone")
+  let inverse = entry.undo_ops
+  if (!inverse) {
+    const chunks = history.filter(row => row.payload.type === "undo_chunk").sort((a, b) => a.payload.index - b.payload.index)
+    if (chunks.length !== entry.chunk_count || chunks.some((row, index) => row.payload.index !== index)) fail("Undo snapshot has expired")
+    inverse = JSON.parse(chunks.map(row => row.payload.data).join(""))
+  }
+  const ops = inverse.map(inverse => {
+    const { collection, key } = inverse.doc_ref
+    const doc = data[collection][key]
+    const stale = () => fail("Changed again since then. Inspect its page.")
+    if (doc && doc.rev !== inverse.expected_after_rev) stale()
+    let value
+    if (inverse.kind === "put_doc") value = inverse.prev_value
+    else {
+      if (!doc) stale()
+      const slot = doc.value
+      const items = slot.items.filter(item => item.id !== inverse.item_id)
+      if (inverse.kind === "put_item") items.splice(inverse.prev_index, 0, inverse.prev_item)
+      value = { ...slot, items, default: inverse.reset_defaults ?? slot.default }
+    }
+    if (value == null) delete data[collection][key]
+    else data[collection][key] = { rev: inverse.expected_after_rev + 1, value }
+    return { collection, key, expected_rev: inverse.expected_after_rev,
+      ...(value == null ? { op: "delete" } : { op: "put", value }),
+    }
   })
+  checkGraph(data)
+  checkDocBatch(ops, "Undo")
+  try {
+    yield documentRpc("batch", { ops })
+  } catch (error) {
+    if (error.message.includes("revision changed")) fail("Changed again since then. Inspect its page.")
+    throw error
+  }
+  try {
+    yield rpc("records.append", { records: [{
+      stream: "changes", entity_id: entry.batch_id, ts_ms: Date.now(),
+      payload: { type: "undone", undone_of: changeId, path: entry.path, caller },
+    }] })
+  } catch {
+    return { content: `Undo ${entry.path}\nSaved, but undo entry could not be recorded.` }
+  }
+  return { content: `Undo ${entry.path}` }
 }
 
-function recipeFields({ name, prompt, guidance }, current) {
-  if (name !== undefined) {
-    name = typeof name === "string" ? name.trim() : ""
-    if (!name) throw new Error("A recipe name is required")
-    if ([...name].length > 80) throw new Error("A recipe name can have at most 80 characters")
-    current.name = name
+function* imageCatalog(optional = false) {
+  try {
+    const catalog = yield rpc("vf.image.catalog", {})
+    return { models: catalog.models ?? [], loras: catalog.loras ?? [] }
+  } catch (error) {
+    if (!optional) throw error
+    return { models: [], loras: [], error: error.message }
   }
-  if (prompt !== undefined) {
-    if (typeof prompt !== "string" || [...prompt].length > 2000) throw new Error("A prompt can have at most 2000 characters")
-    current.prompt = prompt
+}
+function* lookupImage(image) {
+  if (typeof image !== "string") fail("Enter an image number or blob hash")
+  const ordinal = /^#([1-9]\d*)$/.exec(image)
+  if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
+  const reply = yield rpc("receipts.lookup", ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() })
+  if (!reply.found || !reply.attachment) fail(`Image '${image}' is unavailable`)
+  const meta = reply.meta ?? reply.attachment.meta
+  return { ...reply.attachment, ...meta, receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
+}
+function* imageCount() {
+  let cursor = {}
+  let images = 0
+  for (;;) {
+    const page = yield rpc("receipts.list", { with_attachments: true, limit: 64, ...cursor })
+    const rows = page.receipts
+    images += rows.reduce((total, row) => total + row.attachments.filter(item => item.mime.startsWith("image/")).length, 0)
+    if (rows.length < 64) return images
+    const last = rows[rows.length - 1]
+    cursor = { before_ms: last.created_ms, before_node_id: last.call_node_id }
   }
-  if (guidance !== undefined) {
-    if (!Number.isFinite(guidance) || guidance < 1 || guidance > 15) throw new Error("Guidance must be a number from 1 to 15")
-    current.guidance = guidance
+}
+let olderGallery = null
+function* galleryPage(args) {
+  const limit = 16
+  const cursor = args.value
+  if (!cursor || !Number.isSafeInteger(cursor.before_ms) || !Number.isSafeInteger(cursor.before_node_id)) {
+    fail("The gallery cursor is unavailable")
   }
-  return current
+  const page = yield rpc("receipts.list", {
+    before_ms: cursor.before_ms, before_node_id: cursor.before_node_id,
+    with_attachments: true, limit,
+  })
+  const rows = page.receipts.map(row => ({ row, images: row.attachments
+    .filter(image => image.mime.startsWith("image/")).map(image => ({ ...image, meta: {
+      ...image.meta, provenance: { ...image.meta?.provenance,
+        picks: (image.meta?.provenance?.picks ?? []).map(pick => ({ ...pick,
+          selection_label: pick.selection_label ?? (pick.items.map(item => item.label).join(", ") || "None"),
+        })),
+      },
+    } })) }))
+  olderGallery = { images: [], next: null }
+  for (const { row, images } of rows) {
+    const next = { before_ms: row.created_ms, before_node_id: row.call_node_id }
+    let batch = [...olderGallery.images, ...images]
+    if (utf8Size(JSON.stringify({ images: batch, next })) > 64 * 1024) {
+      if (olderGallery.next) break
+      // Large receipts still carry the display fields. Actions look up the frozen receipt by hash.
+      batch = images.map(({ meta, ...image }) => ({ ...image, meta: { ordinal: meta.ordinal,
+        provenance: { cell_label: meta.provenance.cell_label, picks: meta.provenance.picks.map(pick => ({
+          path: pick.path, slot_label: pick.slot_label, depth: pick.depth, pinned: pick.pinned,
+          selection_label: pick.selection_label,
+        })) },
+      } }))
+      if (utf8Size(JSON.stringify({ images: batch, next })) > 64 * 1024) fail("Older receipt is too large to display")
+    }
+    olderGallery = { images: batch, next }
+    if (row === page.receipts.at(-1) && rows.length < limit) olderGallery.next = null
+  }
+  yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
+  const count = olderGallery.images.length
+  return { content: count ? `Loaded ${count} older images` : "No older images" }
 }
 
-exports.service = ({ id, method, params, result: reply, error }) => {
-  if (!method) {
-    const done = pending.get(id)
-    pending.delete(id)
-    done?.(reply, error)
+function* historicalItems(args, catalog, preview) {
+  const replay = Boolean(args.replay_of)
+  const image = yield* lookupImage(args.replay_of ?? args.vary_of)
+  const request = frozenRequest(image)
+  if (!replay && request.operation === "upscale") fail("Vary a generated image")
+  if (replay && request.operation !== "upscale") seed(request.seed)
+  const images = replay ? 1 : count(args.params?.count ?? 4)
+  const cells = Array.from({ length: images }, () => {
+    const copy = replay ? { ...request } : { ...request, seed: preview ? undefined : randomSeed() }
+    return { item: {
+      request: copy, input_blob: request.operation === "upscale" ? image.provenance?.parent_blob_hash : undefined,
+      provenance: { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
+        derivation: replay ? "replay" : "vary", cell_label: null },
+    } }
+  })
+  const issues = replay ? replayBlockers(image, catalog) : []
+  return { cells, issues, summary: `${replay ? "Replay" : "Vary"} ${image.label}\n${choiceTree({
+    name: image.provenance?.recipe_name,
+  }, image.provenance?.picks ?? [])}` }
+}
+function* planItems(generation) {
+  const reports = []
+  const seen = new Map()
+  const issues = [...generation.issues]
+  if (!issues.some(row => row.severity === "error")) {
+    for (const { item } of generation.cells) {
+      const { seed, ...request } = item.request
+      const key = JSON.stringify([request, item.input_blob])
+      if (!seen.has(key)) {
+        const args = { request: item.request, input_blob: item.input_blob }
+        const report = yield rpc("vf.image.plan", args)
+        seen.set(key, report)
+        issues.push(...(report.issues ?? []))
+        if (!report.valid && !report.issues?.length) issues.push(issue("Image planning failed", "", "error"))
+      }
+      reports.push(seen.get(key))
+    }
+  }
+  const unique = [...new Map(issues.map(note => [JSON.stringify(note), note])).values()]
+  const peak = Math.max(0, ...reports.map(report => report.estimated_memory?.peak_bytes ?? 0))
+  return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
+}
+function* generateOrPlan(data, catalog, args, planOnly) {
+  if (args.replay_of && args.vary_of) fail("Choose either replay or vary")
+  let generation
+  if (args.replay_of || args.vary_of) {
+    generation = yield* historicalItems(args, catalog, planOnly)
+  } else {
+    const recipe = args.from_workbench ? activeRecipe(data) : recipeByName(data, args.recipe)
+    let draft = args.from_workbench ? draftFor(data, recipe.id) : draftFor({ workbench: {} }, recipe.id)
+    draft = {
+      ...draft, mode: args.vary ? "compare" : draft.mode, vary: args.vary ?? draft.vary,
+      run_positive: args.prompt ?? draft.run_positive, run_negative: args.negative_prompt ?? draft.run_negative,
+      param_overrides: { ...draft.param_overrides, ...args.params },
+      adapter_overrides: adapterOptions(draft.adapter_overrides, args.adapters),
+    }
+    draft = draftWithPicks(data, catalog, recipe, draft, args.picks)
+    generation = generationItems(data, catalog, recipe, draft, Math.random, planOnly)
+  }
+  const report = yield* planItems(generation)
+  if (planOnly) {
+    const lines = [report.valid ? "Ready" : "Blocked", ...report.issues.map(note => note.message), generation.summary]
+    if (report.peak_bytes) lines.push(`Peak memory ${report.peak_bytes} bytes`)
+    for (const { resolved, item } of generation.cells) {
+      if (item.label) lines.push(item.label)
+      if (resolved) {
+        for (const row of resolved.build) {
+          lines.push(`${"  ".repeat(row.depth)}${row.label} · ${row.channel === "negative" ? "Avoid: " : ""}${row.text}${row.deduped ? " (duplicate)" : ""}`)
+        }
+        for (const adapter of resolved.request.loras) lines.push(`  Adapter ${adapter.path} × ${adapter.scale}`)
+      }
+    }
+    return { content: lines.join("\n") }
+  }
+  if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
+  return backendTask(generation.cells.map(cell => cell.item), generation.summary)
+}
+function backendTask(items, summary) {
+  const key = `studio-${Date.now()}-${nextSerial()}-${randomSeed()}`
+  const title = summary.split("\n")[0]
+  const { derivation } = items[0].provenance
+  const countLabel = `${items.length} ${items.length === 1 ? "image" : "images"}`
+  const seed = items[0].request.seed
+  const label = derivation === "compare" || derivation === "upscale" ? title
+    : [title, derivation === "replay" ? null : countLabel, seed == null ? null : `seed ${seed}`].filter(Boolean).join(" · ")
+  for (const item of items) item.provenance = { ...item.provenance, group: label }
+  return { content: summary, backend_task: {
+    service: "vf.image", endpoint_path: "/vf/v1/image-jobs",
+    idempotency_key: key, items, summary_header: summary,
+  } }
+}
+function* upscaleImage(args) {
+  const image = yield* lookupImage(args.image)
+  if (args.scale != null && ![2, 4].includes(args.scale)) fail("Choose 2× or 4×")
+  const request = { operation: "upscale", model: args.model, scale: args.scale }
+  const item = { request, input_blob: image.blob_hash, provenance: {
+    ...image.provenance, frozen_request: request, parent_blob_hash: image.blob_hash, derivation: "upscale",
+  } }
+  const report = yield* planItems({ cells: [{ item }], issues: [] })
+  if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
+  return backendTask([item], `Upscale ${image.label}${args.scale ? ` ×${args.scale}` : ""}`)
+}
+
+function issueActions(note) {
+  if (note.action) return note
+  if (note.pointer === "/loras") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
+  if (note.pointer === "/steps" || note.pointer === "/cfg" || note.pointer === "/sampler") {
+    return { ...note, action: { op: "reset_param", field: note.pointer.slice(1), label: "Use model default" } }
+  }
+  return note
+}
+const ADAPTER_PAGE_SIZE = 96
+const adapterBrowser = { create: { query: "", page: 0 }, library: { query: "", page: 0 } }
+function adapterPage(entries, browser) {
+  const query = browser.query.trim().toLowerCase()
+  const filtered = entries.filter(row => `${row.label} ${row.file ?? row.value}`.toLowerCase().includes(query))
+  const page = Math.min(browser.page, Math.max(0, Math.ceil(filtered.length / ADAPTER_PAGE_SIZE) - 1))
+  const start = page * ADAPTER_PAGE_SIZE
+  return {
+    entries: filtered.slice(start, start + ADAPTER_PAGE_SIZE), query: browser.query,
+    previous: page > 0 ? page - 1 : null, next: start + ADAPTER_PAGE_SIZE < filtered.length ? page + 1 : null,
+  }
+}
+function modelControls(catalog, resolved, draft) {
+  const caps = resolved.model?.image_capabilities ?? {}
+  const params = resolved.params
+  const choice = value => ({ value, label: value })
+  const configured = models(catalog)
+  return {
+    options: [{ value: "", label: "Default" }, ...configured.map(model => ({ value: model.id, label: model.id }))],
+    upscale_options: [{ value: "", label: "None" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: model.id }))],
+    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: (caps.aspect_presets ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(choice),
+    supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
+    has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
+    has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
+    steps_default: caps.steps?.default, cfg_default: caps.cfg?.default, sampler_default: caps.samplers?.[0],
+    selected: draft.param_overrides?.model ?? "",
+    active: resolved.request.model ?? "Default",
+    params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params },
+  }
+}
+function* workbenchProjection(data, catalog) {
+  const recipe = activeRecipe(data)
+  const draft = draftFor(data, recipe.id)
+  let resolved
+  let report
+  let length = 0
+  try {
+    resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+    const generated = generationItems(data, catalog, recipe, draft, Math.random, true)
+    length = generated.cells.length
+    report = yield* planItems(generated)
+  } catch (error) {
+    report = { valid: false, reports: [], issues: [issue(error.message, "", "error")] }
+    resolved ??= { request: {}, params: {}, active: [], adapters: [], slot_rows: [{ key: "prompt", row_kind: "prompt" }], build: [] }
+  }
+  let issues = report.issues.map(issueActions)
+  if (catalog.error) issues = [issue(catalog.error, "", "error"), ...issues]
+  const controls = modelControls(catalog, resolved, draft)
+  const choice = value => ({ value, label: value })
+  const varyTargets = [
+    ...resolved.active.filter(slot => !slot.pinned).map(slot => ({ value: slot.key, label: slot.path })),
+    ...resolved.adapters.filter(adapter => adapter.enabled && adapter.scale !== 0)
+      .map(adapter => ({ value: `adapter:${adapter.file}`, label: adapter.label })),
+    ...SWEEP_PARAMETERS.map(parameter => ({ value: parameter, label: parameter === "cfg" ? "CFG" : parameter })),
+  ]
+  const selectedTarget = draft.vary?.target
+  const varyOptions = resolved.active.find(slot => slot.key === selectedTarget)?.options
+    ?? (selectedTarget === "model" ? models(catalog).map(model => choice(model.id))
+      : selectedTarget === "sampler" ? controls.sampler_options : [])
+  const notes = issues.filter(note => note.severity !== "error").length
+  const blocked = issues.filter(note => note.severity === "error").length
+  const effective = report.reports[0]?.effective
+  const summary = blocked ? `${blocked} ${blocked === 1 ? "problem" : "problems"}`
+    : `${length} ${length === 1 ? "image" : "images"}${notes ? ` · ${notes} ${notes === 1 ? "note" : "notes"}` : ""}`
+  const detail = [
+    effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : null,
+    report.peak_bytes ? `${(report.peak_bytes / 1e9).toFixed(1)} GB peak` : null,
+    effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
+  ].filter(Boolean).join(" · ")
+  const adapters = resolved.adapters.map(row => ({
+    ...row,
+    source_summary: row.sources.map(source => `${source.label} (${source.scale ?? "—"})`).join(", "),
+    set_options: row.prompt_sets.map(set => ({ value: set.id, label: set.label })),
+    words_summary: row.active_sets.length ? row.active_sets.join(", ") : "Weights only",
+  }))
+  const available = [...new Set(catalog.loras.filter(row => !resolved.request.model || !row.model || row.model === resolved.request.model)
+    .map(row => row.name ?? row.file))].map(choice)
+  const adapterPageInfo = adapterPage(available, adapterBrowser.create)
+  return {
+    recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
+    modified: Object.keys(draft.picks ?? {}).length > 0 || Object.keys(draft.param_overrides ?? {}).length > 0
+      || Object.keys(draft.adapter_overrides ?? {}).length > 0,
+    draft: {
+      mode: draft.mode, locked_from_image: draft.locked_from_image,
+      run_positive: draft.run_positive, run_negative: draft.run_negative,
+      param_overrides: draft.param_overrides, vary: draft.vary,
+    },
+    controls, adapters,
+    recipes: [{ value: "-untitled", label: "Untitled" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
+    adapter_options: adapterPageInfo.entries, adapter_browse: { query: adapterPageInfo.query, previous: adapterPageInfo.previous, next: adapterPageInfo.next },
+    slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
+      ...row, key: `word-${index}`, label: row.channel === "negative" ? `Avoid · ${row.label}` : row.label,
+    })),
+    positive: resolved.request.prompt?.slice(0, 16000), negative: resolved.request.negative_prompt?.slice(0, 16000),
+    vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
+    vary_text: draft.vary?.values?.join(", ") ?? "",
+    compare_summary: draft.vary?.values?.length
+      ? `${draft.vary.values.length} images${selectedTarget !== "seed" ? ` · seed ${resolved.request.seed ?? draft.compare_seed}` : ""}` : "",
+    fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
+    summary, detail, issues, ready: report.valid && !catalog.error, length,
+    generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
+  }
+}
+function libraryProjection(data, catalog) {
+  const countLabel = count => `${count} ${count === 1 ? "item" : "items"}`
+  return {
+    recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
+      key: id, route: `recipe:${id}`, label, model: value.model ?? "Default",
+      positive: value.prefix.positive ?? "", negative: value.prefix.negative ?? "", suffix: value.suffix_positive ?? "",
+      slots: value.slots.map(mount => mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id).join(", "),
+    })),
+    slots: documents(data, "slots").filter(row => row.doc.value.shared).map(({ id, label, doc: { value } }) => ({
+      key: id, route: `slot:${id}`, label, count: countLabel(value.items.length),
+      selection: value.selection === "multi" ? "Multiple" : "Single",
+      items: value.items.map(item => ({ key: `${id}=${item.id}`, label: item.label })),
+    })),
+    all_items: Object.values(data.slots).flatMap(({ value: slot }) => slot.items.map(item => ({
+      key: `${slot.id}=${item.id}`, label: item.label, positive: item.positive ?? "", negative: item.negative ?? "",
+    }))),
+    adapters: [...new Set([
+      ...catalog.loras.map(row => row.name ?? row.file), ...Object.values(data.adapters).map(doc => doc.value.file),
+    ])].map(file => {
+      const { entry, adapter } = profileFor(data, catalog, file)
+      let references = 0
+      for (const collection of ["slots", "recipes", "workbench"]) for (const doc of Object.values(data[collection])) {
+        references += bindingReferences(doc.value, collection, file)
+      }
+      const relink = !adapter && entry.last_seen_sha256 && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
+      return {
+        file, key: entry.id ?? file, route: `adapter:${entry.id ?? file}`, label: entry.label, references, missing: !adapter,
+        scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
+        checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
+        relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
+        bytes: adapter?.bytes, model: adapter?.model, trigger_words: adapter?.trigger_words?.join(", "),
+      }
+    }),
+  }
+}
+function* refreshViews() {
+  const data = yield* assets()
+  const catalog = yield* imageCatalog(true)
+  const workbench = yield* workbenchProjection(data, catalog)
+  yield rpc("state.publish", { entity_id: "workbench", state: workbench })
+  const library = libraryProjection(data, catalog)
+  const page = adapterPage(library.adapters, adapterBrowser.library)
+  yield rpc("state.publish", { entity_id: "library", state: { ...library, adapters: page.entries,
+    adapter_browse: { query: page.query, previous: page.previous, next: page.next },
+  } })
+  const records = yield* readRecords()
+  const undone = new Set(records.filter(row => row.payload.type === "undone").map(row => row.payload.undone_of))
+  const changes = records.filter(row => row.payload.type === "change").map(row => ({
+    id: row.id, path: row.payload.path, caller: row.payload.caller === "ui" ? "You" : "Agent",
+    diff: row.payload.diff_lines.find(line => line.startsWith("+ ") && line.includes(" · "))?.slice(0, 120) ?? "",
+    undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
+  }))
+  yield rpc("state.publish", { entity_id: "changes", state: changes })
+  if (selectedDetail) {
+    try { yield* detail(data, selectedDetail, catalog) } catch {
+      selectedDetail = null
+      yield rpc("state.publish", { entity_id: "detail", state: {} })
+    }
+  }
+}
+function* keepImages(args) {
+  if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
+  if (typeof args.keep !== "boolean") fail("Keep must be true or false")
+  const images = []
+  for (const reference of args.images) images.push(yield* lookupImage(reference))
+  for (const image of images) yield rpc("blobs.pin", { blob_hash: image.blob_hash, pinned: args.keep })
+  const older = olderGallery?.images.filter(old => images.some(image => image.blob_hash === old.blob_hash)) ?? []
+  if (older.length) {
+    for (const image of older) image.pinned = args.keep
+    yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
+  }
+  return { content: images.map(image => `${image.label} · ${args.keep ? "Kept" : "Unkept"}`).join("\n") }
+}
+
+function* saveTool(data, args, caller) {
+  if (args.target === "keep") return yield* keepImages(args)
+  if (args.target === "undo") return yield* undoChange(data, args.change_id, caller)
+  const mutation = new Mutation(data)
+  let change
+  switch (args.target) {
+    case "recipe": change = saveRecipe(mutation, args); break
+    case "item": change = saveItem(mutation, args); break
+    case "slot": {
+      const input = args.slot ?? {}
+      const row = findOrCreate(data, args.path, "slots", input.label)
+      writeSlot(mutation, row.id, input, row.doc?.value)
+      change = { path: row.path, lines: [`${row.doc ? "~" : "+"} ${row.path}`] }
+      break
+    }
+    case "adapter": change = saveAdapter(mutation, yield* imageCatalog(), args); break
+    default: fail("Choose a recipe, slot, item, adapter, image or change")
+  }
+  if (args.target === "item" || args.target === "recipe") pruneRemovedMountPaths(mutation, change.lines)
+  checkGraph(data)
+  change.lines = diffLines(mutation, change)
+  return yield* commit(mutation, change, caller)
+}
+function* readTool(data, args) {
+  const section = args.section ?? "overview"
+  if (section === "delete_preview") {
+    const mutation = new Mutation(data)
+    const target = args.path
+    const recipe = activeRecipe(data)
+    const choices = [
+      ...targetPaths(data, recipe, "slot"), ...targetPaths(data, recipe, "item"),
+      ...documents(data, "recipes").map(row => ({ ...row, type: "recipe" })),
+    ]
+    const row = args.target ? { type: args.target } : choose(target, choices, "asset")
+    const change = deleteAsset(mutation, { target: row.type, path: target })
+    const count = yield* imageCount()
+    let preflight = "Undo available"
+    try {
+      checkDocBatch(mutation.operations(), "Deletion")
+      checkUndoSnapshot(mutation, change)
+    } catch (error) {
+      preflight = `Deletion blocked. ${error.message}`
+    }
+    return { content: [...change.lines, `${count} historical images unchanged`, preflight].join("\n") }
+  }
+  const catalog = ["overview", "adapters", "models", "workbench"].includes(section) ? yield* imageCatalog(true) : null
+  const depth = args.depth == null ? MAX_SLOT_DEPTH : integer(args.depth, 1, MAX_SLOT_DEPTH, "Depth")
+  let lines = []
+  if (section === "overview") lines = [
+    `${Object.keys(data.recipes).length} recipes`, `${Object.keys(data.slots).length} slots`,
+    `${catalog.loras.length} adapter files`, `${models(catalog).length} image models`,
+  ]
+  if (section === "recipes") {
+    const recipes = args.path ? [recipeByName(data, args.path)] : documents(data, "recipes").map(row => row.doc.value)
+    for (const recipe of recipes) {
+      lines.push(`${recipe.name} (${recipe.id})${recipe.model ? ` · ${recipe.model}` : ""}`)
+      for (const mount of recipe.slots) lines.push(`  ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}${mount.pinned ? " · pinned" : ""}`)
+    }
+  }
+  if (section === "slots" || args.path && section === "overview") {
+    let entries = itemPaths(data)
+    if (args.path) {
+      let row
+      try { row = assetPath(data, args.path, "item", activeRecipe(data)) } catch (error) {
+        if (error.message.startsWith("Ambiguous")) throw error
+        row = assetPath(data, args.path, "slot", activeRecipe(data))
+      }
+      entries = [row, ...entries.filter(entry => entry.key.startsWith(`${row.key}/`) || !row.item && entry.key.startsWith(`${row.key}=`))]
+        .filter((entry, index, rows) => rows.findIndex(row => row.key === entry.key) === index)
+    }
+    for (const entry of entries) {
+      const indent = (entry.key.match(/[/=]/g) ?? []).length
+      if (Math.floor(indent / 2) >= depth) continue
+      const words = entry.item ? [entry.item.positive, entry.item.negative].filter(Boolean).join(" / avoid ") : ""
+      lines.push(`${"  ".repeat(indent)}${entry.label} (${entry.id})${words ? ` · ${words}` : ""}`)
+    }
+  }
+  if (section === "adapters") {
+    let rows = libraryProjection(data, catalog).adapters
+    if (args.path) rows = [choose(args.path, rows.map(row => ({ ...row, id: row.key, path: row.label, aliases: [row.file] })), "adapter")]
+    for (const row of rows) {
+      lines.push(`${row.label} (${row.file})${row.missing ? " · missing" : ""}`)
+      for (const group of profileFor(data, catalog, row.file).entry.prompt_sets) lines.push(`  ${group.label} · ${group.positive ?? ""}`)
+    }
+  }
+  if (section === "models") lines = catalog.models.map(model => {
+    const caps = model.image_capabilities ?? {}
+    return `${model.id} · ${model.kind}${caps.steps?.fixed != null ? ` · fixed ${caps.steps.fixed} steps` : ""}`
+  })
+  if (section === "changes") {
+    const entries = yield* readRecords()
+    const undone = new Set(entries.map(row => row.payload.undone_of))
+    lines = entries.filter(row => row.payload.type === "change").flatMap(row =>
+      [`#${row.id} · ${row.payload.path}${undone.has(row.id) ? " · undone" : ""}`, ...row.payload.diff_lines])
+  }
+  if (section === "workbench") {
+    const recipe = activeRecipe(data)
+    const draft = draftFor(data, recipe.id)
+    const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+    lines = [choiceTree(recipe, resolved.picks), resolved.request.prompt]
+  }
+  if (args.query) lines = lines.filter(line => line.toLowerCase().includes(args.query.toLowerCase()))
+  return { content: lines.join("\n") || "No matches" }
+}
+
+const PARAMS = new Set(["model", "aspect", "size_mode", "max_side", "width", "height", "steps", "cfg", "sampler", "upscale", "seed", "seed_policy", "count"])
+function setDraftParam(draft, field, value) {
+  if (!PARAMS.has(field)) fail(`Unknown setting '${field}'`)
+  if (value == null || value === "") delete draft.param_overrides[field]
+  else {
+    if (field === "seed") seed(value)
+    if (field === "count") count(value)
+    if (["width", "height", "max_side", "steps"].includes(field)) integer(value, 1, 0xffffffff, field)
+    if (field === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
+    draft.param_overrides[field] = value
+  }
+  if (field === "size_mode" && value === "aspect") {
+    delete draft.param_overrides.width
+    delete draft.param_overrides.height
+  }
+  if (field === "model") for (const key of ["steps", "cfg", "sampler"]) delete draft.param_overrides[key]
+}
+
+function imageRows(data, image) {
+  const rows = []
+  for (const entry of image.provenance?.picks ?? []) {
+    const slot = data.slots[entry.slot_id]?.value
+    const warnings = []
+    for (const chosen of entry.items) {
+      const current = slot?.items.find(item => item.id === chosen.id)
+      if (!current) warnings.push(`${chosen.label} deleted since ${image.label}`)
+      else if (!same(payloadOf(current), payloadOf(chosen.payload))) warnings.push(`${chosen.label} changed since ${image.label}`)
+    }
+    rows.push({
+      key: entry.path, label: entry.slot_label, value: entry.selection_label ?? (entry.items.map(item => item.label).join(", ") || "None"),
+      depth: entry.depth, badge: entry.pinned ? "pinned" : null, note: warnings.join(" · "),
+    })
+  }
+  return rows
+}
+let selectedDetail = null
+let selectedChange = false
+function* detail(data, args, catalog) {
+  const { target, path } = args
+  let value
+  if (target === "image") {
+    const image = yield* lookupImage(path)
+    catalog ??= yield* imageCatalog(true)
+    const blockers = replayBlockers(image, catalog)
+    value = { ...image, rows: imageRows(data, image), replay_note: blockers.map(row => row.message).join("\n"),
+      replay_available: !blockers.length && Boolean(image.provenance?.frozen_request || image.result?.effective?.prompt),
+      settings_available: image.provenance?.derivation !== "upscale",
+    }
+  } else if (target === "new_item") {
+    const slot = assetPath(data, path, "slot")
+    value = { target, path, label: `New item in ${slot.label}` }
+  } else if (target === "adapter") {
+    catalog ??= yield* imageCatalog(true)
+    let row
+    try { row = assetPath(data, path, "adapter") } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+    }
+    const file = row?.doc.value.file ?? path
+    const library = libraryProjection(data, catalog).adapters.find(row => row.file === file)
+    const asset = profileFor(data, catalog, file).entry
+    value = { ...asset, ...library, target, path, asset, label: asset.label,
+      groups: asset.prompt_sets.map(group => ({ value: group.id, label: group.label })),
+    }
+  } else {
+    const row = assetPath(data, path, target, activeRecipe(data))
+    const asset = row.item ?? row.doc.value
+    const payload = target === "recipe" ? asset.prefix : asset
+    const attached = payload?.loras ?? []
+    if (attached.length) catalog ??= yield* imageCatalog(true)
+    const attached_adapters = attached.map(bind => {
+      const { entry } = profileFor(data, catalog, bind.file)
+      return {
+        file: bind.file, label: entry.label ?? bind.file, scale: bind.scale ?? null,
+        words_mode: bind.use_sets == null ? "default" : bind.use_sets.length ? "custom" : "weights",
+        active_sets: bind.use_sets ?? entry.default_sets ?? [],
+        set_options: entry.prompt_sets.map(set => ({ value: set.id, label: set.label })),
+      }
+    })
+    const mounts = (asset.slots ?? []).map(mount => {
+      const slot = data.slots[mount.slot_id]?.value
+      const itemOptions = slot?.items.map(item => ({ label: item.label, value: item.id })) ?? []
+      return {
+        ...mount, label: mount.label ?? slot?.label ?? mount.slot_id, key: mountId(mount),
+        summary: `${slot?.shared ? "Shared · " : ""}${itemOptions.length} ${itemOptions.length === 1 ? "item" : "items"}`,
+        path: `${row.key} / ${mountId(mount)}`,
+        default: mount.default ?? slot?.default ?? [], none_label: mount.none_label ?? slot?.none_label ?? "None",
+        allow_none: mount.allow_none ?? slot?.allow_none, options: itemOptions,
+      }
+    })
+    const items = asset.items?.map((item, index) => ({
+      id: item.id, label: item.label, index, previous: index - 1, next: index + 1, path: `${asset.id}=${item.id}`,
+      last: index === asset.items.length - 1,
+      subtitle: [...(item.slots ?? []).map(mount => data.slots[mount.slot_id]?.value.label ?? mount.slot_id),
+        ...(item.loras ?? []).map(binding => binding.file)].join(" · "),
+    }))
+    value = {
+      target, path, label: row.label, asset, mounts, items, attached_adapters,
+      key: row.key, used_in: target === "slot" ? mountedIn(data, row.id).join("\n") : "",
+      shared_options: documents(data, "slots").filter(row => row.doc.value.shared)
+        .map(row => ({ value: row.id, label: row.label })),
+      last_revision: row.doc.rev,
+      default_options: asset.items?.map(item => ({ label: item.label, value: item.id })) ?? [],
+    }
+  }
+  if (target !== "image") {
+    selectedDetail = args
+    if (selectedChange) {
+      selectedChange = false
+      yield rpc("state.publish", { entity_id: "change", state: {} })
+    }
+  }
+  yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
+  return { content: value.label }
+}
+function* editWorkbench(data, args, caller) {
+  if (caller !== "ui") fail("Workbench actions are available from Image Studio")
+  if (args.op === "open_change") {
+    const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
+    const lines = (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).flatMap(promptRows)
+    if (selectedDetail) {
+      selectedDetail = null
+      yield rpc("state.publish", { entity_id: "detail", state: {} })
+    }
+    selectedChange = true
+    yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, lines: lines.slice(0, 256) } })
+    return { content: payload.path }
+  }
+  if (args.op === "open") return yield* detail(data, args.value)
+  if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
+  if (args.op === "browse_adapters") {
+    const browser = adapterBrowser[args.target]
+    if (!browser || !["create", "library"].includes(args.target)) fail("Choose an adapter list")
+    if (typeof args.value === "string") {
+      browser.query = args.value
+      browser.page = 0
+    } else browser.page = integer(args.value, 0, Number.MAX_SAFE_INTEGER, "Adapter page")
+    return { content: "Updated adapter list" }
+  }
+  if (["edit_detail", "new_item", "edit_mount", "move_mount", "add_mount", "move_item", "new_group",
+    "preview_set", "edit_group", "set_group_defaults", "attach_adapter", "edit_attached_adapter",
+    "detach_adapter", "new_slot", "edit_prefix"].includes(args.op)) {
+    return yield* editLibrary(data, args, caller)
+  }
+  if (args.op === "refresh") {
+    yield* refreshViews()
+    return { content: "Refreshed" }
+  }
+  if (args.op === "acknowledge" || args.op === "relink") return yield* saveTool(data, {
+    target: "adapter", path: args.id, adapter: args.op === "relink" ? { relink_to: args.value } : { acknowledge_sha256: true },
+  }, caller)
+  const mutation = new Mutation(data)
+  if (args.op === "use_settings" || args.op === "save_as_recipe") {
+    const image = yield* lookupImage(args.image)
+    const draft = settingsFromImage(data, image)
+    if (args.op === "save_as_recipe") {
+      const request = frozenRequest(image)
+      const name = text(args.value, "Recipe name")
+      const recipeId = freshId(slug(name), id => owns(data.recipes, id))
+      const params = { ...draft.param_overrides }
+      delete params.model
+      saveRecipe(mutation, { path: recipeId, recipe: {
+        name, model: request.model, params, prefix: {
+          positive: request.prompt, negative: request.negative_prompt ?? "",
+          loras: request.loras?.map(layer => ({ file: layer.path, scale: layer.scale, use_sets: [] })) ?? [],
+        },
+      } })
+      checkGraph(data)
+      return yield* commit(mutation, { path: name, lines: [`+ ${name}`] }, caller)
+    }
+    mutation.set("workbench", "active", { schema: 1, recipe_id: draft.recipe_id })
+    mutation.set("workbench", draftKey(draft.recipe_id), draft)
+    return yield* commit(mutation, { lines: [`Loaded ${image.label}`] }, caller, false)
+  }
+  if (args.op === "switch") {
+    const recipe = recipeByName(data, args.value)
+    mutation.set("workbench", "active", { schema: 1, recipe_id: recipe.id })
+    return yield* commit(mutation, { lines: [recipe.name] }, caller, false)
+  }
+  const recipe = activeRecipe(data)
+  let draft = clone(draftFor(data, recipe.id))
+  switch (args.op) {
+    case "mode":
+      if (!["single", "compare"].includes(args.value)) fail("Choose Single or Compare")
+      draft.mode = args.value
+      if (draft.mode === "compare") draft.compare_seed ??= randomSeed()
+      break
+    case "prompt":
+    case "negative":
+      if (typeof args.value !== "string") fail("Enter text")
+      draft[args.op === "prompt" ? "run_positive" : "run_negative"] = args.value
+      break
+    case "set_pick": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const row = choose(args.path, resolved.active, "slot")
+      if (row.pinned) fail(`Slot '${row.path}' is pinned in this recipe`)
+      if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
+      const value = Array.isArray(args.value) && args.value.includes(NONE) ? [] : args.value
+      draft = draftWithPicks(data, catalog, recipe, draft, { [row.key]: value })
+      if (same(draft.picks[row.key], defaultsFor(recipe, row.slot, row.mount, row.key))) delete draft.picks[row.key]
+      delete draft.frozen_word_overrides?.[row.key]
+      break
+    }
+    case "reset_pick":
+      delete draft.picks[args.path]
+      delete draft.frozen_word_overrides?.[args.path]
+      break
+    case "set_param": setDraftParam(draft, args.field, args.value); break
+    case "reset_param":
+      setDraftParam(draft, args.field, null)
+      if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null
+      break
+    case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }]); break
+    case "reset_adapter": delete draft.adapter_overrides[args.file]; break
+    case "disable_adapters": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], enabled: false }
+      break
+    }
+    case "vary_target": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const target = varyTarget(resolved, args.value)
+      draft.vary = { target: target.key, values: [] }
+      draft.compare_seed ??= randomSeed()
+      break
+    }
+    case "vary_values": {
+      if (!draft.vary) fail("Choose what to vary")
+      const values = typeof args.value === "string" ? splitClauses(args.value) : args.value
+      if (!Array.isArray(values) || values.length > MAX_IMAGES) fail("Compare supports up to 16 values")
+      const target = draft.vary.target
+      const numeric = ["seed", "cfg", "steps"].includes(target) || target.startsWith("adapter:")
+      draft.vary.values = numeric ? values.map(value => {
+        const number = Number(value)
+        if (!Number.isFinite(number)) fail("Enter numeric Compare values")
+        return number
+      }) : values
+      break
+    }
+    case "use_old_words": {
+      const changed = draft.changed_picks?.[args.path]
+      if (!changed?.length) fail("No frozen words for this selection")
+      draft.frozen_word_overrides[args.path] = Object.fromEntries(changed.map(row => [row.id, row.payload]))
+      break
+    }
+    case "dismiss_orphan": draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path); break
+    case "recreate_item": {
+      const orphan = draft.orphaned_picks.find(row => row.key === args.path)
+      const slot = data.slots[orphan?.slot_id]?.value
+      if (!orphan || !slot) fail("The original slot no longer exists")
+      if (slot.items.some(item => item.id === orphan.item.id)) fail("An item already uses this id")
+      const item = { ...orphan.item.payload, id: orphan.item.id, label: orphan.item.label, slots: [] }
+      itemEdit(mutation, slot, item, slot.items.length, null, null)
+      draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path)
+      draft.picks[orphan.path] = slot.selection === "multi"
+        ? [...new Set([...(draft.picks[orphan.path] ?? []), item.id])] : [item.id]
+      break
+    }
+    case "save": {
+      const change = saveDraft(mutation, recipe, draft, { name: args.value })
+      checkGraph(data)
+      return yield* commit(mutation, change, caller)
+    }
+    case "delete_preview": {
+      const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target })
+      yield rpc("state.publish", { entity_id: "delete_preview", state: {
+        path: args.path, target: args.target, route: `${args.target}:${args.path}`,
+        content: result.content, lines: promptRows(result.content).slice(0, 256),
+      } })
+      return result
+    }
+    default: fail(`Unknown workbench action '${args.op}'`)
+  }
+  mutation.set("workbench", draftKey(recipe.id), draft)
+  return yield* commit(mutation, { lines: ["Updated workbench"] }, caller, args.op === "recreate_item")
+}
+
+function* editLibrary(data, args, caller) {
+  const applied = function* (target, path, value) {
+    return yield* saveTool(data, { target, path, [target]: value }, caller)
+  }
+  if (args.op === "new_item") {
+    const row = assetPath(data, args.path, "slot", activeRecipe(data))
+    const label = text(typeof args.value === "string" ? args.value : args.value?.label, "Item name")
+    const value = typeof args.value === "object" ? args.value : {}
+    return yield* applied("item", `${row.path} / ${label}`, { ...value, label })
+  }
+  if (args.op === "move_item") return yield* applied("item", args.path, { index: args.value })
+  if (args.op === "edit_prefix" && args.target === "recipe") {
+    const row = assetPath(data, args.id, "recipe")
+    return yield* applied("recipe", row.id, { prefix: { ...row.doc.value.prefix, ...args.value } })
+  }
+  if (!selectedDetail) fail("Select a Library asset first")
+  const { target, path } = selectedDetail
+  if (args.op === "edit_detail") {
+    if (args.field !== "label") fail("Choose an editable field")
+    return yield* applied(target, path, { [target === "recipe" ? "name" : "label"]: args.value })
+  }
+  if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
+    if (target !== "adapter") fail("Select an adapter first")
+    let adapter
+    try { adapter = assetPath(data, path, "adapter").doc.value } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+      adapter = profileFor(data, yield* imageCatalog(), path).entry
+    }
+    const groups = [...adapter.prompt_sets]
+    if (args.op === "preview_set") {
+      const group = adapter.prompt_sets.find(group => group.id === args.path)
+      if (!group) fail("Choose a word group")
+      const row = { path: `${path}/${group.id}`, target: "adapter_set", content: `- ${adapter.label} / ${group.label}\nUndo available` }
+      yield rpc("state.publish", { entity_id: "delete_preview", state: row })
+      return { content: row.content }
+    }
+    if (args.op === "set_group_defaults") return yield* applied("adapter", path, { file: adapter.file, default_sets: args.value })
+    if (args.op === "new_group") {
+      const label = text(args.value, "Word group name")
+      const id = freshId(slug(label), id => groups.some(group => group.id === id))
+      groups.push({ id, label, positive: "", negative: "" })
+    } else {
+      const index = groups.findIndex(group => group.id === args.path)
+      if (index < 0) fail("Choose a word group")
+      groups[index] = assignFields({ ...groups[index] }, args.value, ["label", "positive", "negative"])
+    }
+    return yield* applied("adapter", path, { file: adapter.file, prompt_sets: groups })
+  }
+  const row = assetPath(data, path, target, activeRecipe(data))
+  const asset = row.item ?? row.doc.value
+  if (args.op === "edit_prefix" && target === "recipe") {
+    return yield* applied(target, path, { prefix: { ...asset.prefix, [args.field]: args.value } })
+  }
+  if (args.op === "new_slot" && target === "item") {
+    const label = text(args.value, "Slot name")
+    return yield* applied(target, path, { slots: [...(asset.slots ?? []), { label, items: [] }] })
+  }
+  if (["attach_adapter", "edit_attached_adapter", "detach_adapter"].includes(args.op)) {
+    if (target !== "item" && target !== "recipe") fail("Select a recipe or item first")
+    const payload = target === "recipe" ? asset.prefix : asset
+    const loras = [...(payload.loras ?? [])]
+    const file = fileName(args.op === "attach_adapter" ? args.value : args.file)
+    const index = loras.findIndex(bind => bind.file === file)
+    if (args.op === "attach_adapter") {
+      if (index >= 0) return { content: "Adapter already attached" }
+      loras.push({ file, scale: null, use_sets: null })
+    } else {
+      if (index < 0) fail("Choose an attached adapter")
+      if (args.op === "detach_adapter") loras.splice(index, 1)
+      else if (args.field === "scale") loras[index] = { ...loras[index], scale: args.value }
+      else if (args.field === "sets") loras[index] = { ...loras[index], use_sets: args.value }
+      else if (args.field === "words_mode") {
+        const { entry } = profileFor(data, yield* imageCatalog(true), file)
+        const modes = { default: null, weights: [], custom: entry.default_sets?.length
+          ? entry.default_sets : entry.prompt_sets.slice(0, 1).map(set => set.id) }
+        if (!owns(modes, args.value)) fail("Choose an adapter word mode")
+        if (args.value === "custom" && !entry.prompt_sets.length) fail("This adapter has no word groups")
+        loras[index] = { ...loras[index], use_sets: modes[args.value] }
+      } else fail("Choose an editable adapter field")
+    }
+    return yield* applied(target, path, target === "recipe" ? { prefix: { ...payload, loras } } : { loras })
+  }
+  if (!["recipe", "item"].includes(target)) fail("Select a recipe or item first")
+  const mounts = [...(asset.slots ?? [])]
+  if (args.op === "add_mount") {
+    const slot = data.slots[args.value]?.value
+    if (!slot?.shared) fail("Choose a shared slot")
+    const mountIdValue = freshId(slot.id, id => mounts.some(mount => mountId(mount) === id))
+    mounts.push({ slot_id: slot.id, mount_id: mountIdValue })
+  } else {
+    const index = mounts.findIndex(mount => mountId(mount) === args.path)
+    if (index < 0) fail("Choose a mounted slot")
+    const mount = mounts[index]
+    if (args.op === "move_mount") {
+      const to = Math.max(0, Math.min(mounts.length - 1, index + args.value))
+      mounts.splice(index, 1)
+      mounts.splice(to, 0, mount)
+    } else mounts[index] = mountFrom({ ...mount, ...args.value })
+  }
+  return yield* applied(target, path, { slots: mounts })
+}
+
+function* toolCall(name, args, caller) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
+  if (name === "studio.upscale") return yield* upscaleImage(args)
+  if (name === "studio.workbench" && args.op === "gallery_more" && caller === "ui") return yield* galleryPage(args)
+  if (name === "studio.save" && args.target === "keep") return yield* keepImages(args)
+  const data = yield* assets()
+  switch (name) {
+    case "studio.read": return yield* readTool(data, args)
+    case "studio.save": return yield* saveTool(data, args, caller)
+    case "studio.delete": {
+      const mutation = new Mutation(data)
+      const change = deleteAsset(mutation, args)
+      return yield* commit(mutation, change, caller)
+    }
+    case "studio.plan":
+    case "studio.generate": return yield* generateOrPlan(data, yield* imageCatalog(), args, name === "studio.plan")
+    case "studio.workbench": return yield* editWorkbench(data, args, caller)
+    default: fail(`Unknown Image Studio tool '${name}'`)
+  }
+}
+
+// Finish a document read before starting the next mutation. A batch can
+// update several collections, which the worker reads with separate RPCs.
+const queue = []
+const changedTools = new Set(["studio.save", "studio.delete", "studio.workbench"])
+let running = false
+let refreshQueued = false
+
+function runNext() {
+  if (running) return
+  if (!queue.length && !refreshQueued) return
+  running = true
+  if (!queue.length) {
+    refreshQueued = false
+    drive(refreshViews(), () => {
+      running = false
+      runNext()
+    })
     return
   }
-  if (method === "service.init") {
-    ensureCatalog((_, failure) => {
-      if (failure) send({ id, error: failure })
-      else send({ id, result: { ok: true } })
-    })
+  const task = queue.shift()
+  drive(toolCall(task.name, task.args, task.caller), result => {
+    emit({ id: task.id, result: { is_error: false, ...result } })
+    running = false
+    if (changedTools.has(task.name) && !result.is_error &&
+      !["open", "open_change", "refresh", "delete_preview", "gallery_more"].includes(task.args.op)) refreshQueued = true
+    runNext()
+  })
+}
+
+exports.service = ({ id, method, params, result, error }) => {
+  if (!method) {
+    acceptReply(id, result, error)
     return
   }
   if (method.startsWith("service.")) {
-    send({ id, result: { ok: true } })
+    emit({ id, result: { ok: true } })
+    if (method === "service.init") {
+      refreshQueued = true
+      runNext()
+    }
     return
   }
   if (method !== "tool.call") return
-  const { name, args } = params
-  if (name === "studio.generate") {
-    if (typeof args.prompt !== "string" || !args.prompt.trim()) return result(id, "A prompt is required", true)
-    const request = { prompt: args.prompt }
-    if (Number.isFinite(args.guidance)) request.cfg = args.guidance
-    send({ id, result: { content: "Generating image", backend_task: {
-      service: "vf.image", endpoint_path: "/vf/v1/image-jobs", request,
-      idempotency_key: `studio-${Date.now()}-${++next}`,
-    } } })
-    return
-  }
-  const done = (content, error) => result(id, content, error)
-  if (name === "studio.list_recipes") {
-    return ensureCatalog((doc, failure) => {
-      if (failure) done(failure.message, true)
-      else done(JSON.stringify(doc.value))
-    })
-  }
-  mutateCatalog((value, rev) => {
-    if (name === "studio.create_recipe") {
-      if (value.length >= 100) throw new Error("The catalog holds 100 recipes. Delete one first.")
-      const recipe = recipeFields({ ...args, name: args.name ?? "" }, {
-        id: `recipe-${rev + 1}`, prompt: "", guidance: 6,
-      })
-      return { value: [recipe, ...value], content: `Saved recipe ${recipe.name} with id ${recipe.id}` }
-    }
-    const index = value.findIndex(entry => entry.id === args.id)
-    if (index < 0) throw new Error(`No recipe has the id ${args.id}`)
-    const recipe = value[index]
-    if (name === "studio.delete_recipe") {
-      return { value: value.filter(entry => entry.id !== args.id), content: `Deleted recipe ${recipe.name}` }
-    }
-    if (args.name === undefined && args.prompt === undefined && args.guidance === undefined) {
-      throw new Error("Pass a name, a prompt or a guidance value to change")
-    }
-    value[index] = recipeFields(args, { ...recipe })
-    return { value, content: `Saved recipe ${value[index].name}` }
-  }, done)
+  const { name, args, caller = "agent" } = params
+  queue.push({ id, name, args, caller })
+  runNext()
 }

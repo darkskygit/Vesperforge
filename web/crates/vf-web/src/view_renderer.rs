@@ -192,16 +192,19 @@ impl Page<'_> {
         let Some(spec) = &self.view.spec else { return 0.0 };
         let instance_id = instance(self.plugin, &self.view.id, self.param);
         let local = self.state.local_states.get(&instance_id).unwrap_or(&Value::Null);
-        let doc = Arc::new(document(self.state, self.plugin, self.view, self.param));
+        let viewport = scene.viewport_width();
+        let split = !spec.sidebar.is_empty() && viewport >= 900.0 && body.w >= 620.0;
+        let mut doc = document(self.state, self.plugin, self.view, self.param);
+        doc["viewport"] = json!({"split":split});
+        let doc = Arc::new(doc);
         let title = self.view.resolved_title(&EvalContext { doc: &doc, local, item: None }).into_owned();
         let plugin_title = self.state.plugin_registrations.get(self.plugin).map_or(self.plugin, |plugin| plugin.title());
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, menu: None,
+            in_scroll_column: false,
             title, item_title: None, plugin_title,
         };
-        let viewport = draw.scene.viewport_width();
-        let split = !spec.sidebar.is_empty() && viewport >= 900.0 && body.w >= 620.0;
         let mut sidebar = Rect { w: if split {
             if viewport >= 1200.0 { 420.0 } else { 360.0 }
         } else { body.w }, ..body };
@@ -222,7 +225,7 @@ impl Page<'_> {
         } else if !spec.sidebar.is_empty() {
             y = draw.column(&spec.sidebar, sidebar, y, "side", false);
         }
-        y = draw.column(&spec.sections, results, y, "s", self.stage && !split);
+        y = draw.column(&spec.sections, results, y, "s", self.stage);
         if self.view.data.iter().any(|(alias, source)| source.starts_with("records.")
             && draw.doc[alias].as_array().is_some_and(|records| records.len() == 64)) {
             draw.scene.push_clip(results);
@@ -311,6 +314,14 @@ fn choice_value(value: &Value, option: Option<&str>, multiple: bool, clearable: 
     if clearable && next.is_empty() { Value::Null } else { Value::Array(next) }
 }
 
+fn choice_selected(value: &Value, option: &str) -> bool {
+    value.as_str() == Some(option) || value.as_array().is_some_and(|values| values.iter().any(|v| v == option))
+}
+
+fn scroll_hit_visible(touch: bool, body: Rect, raw: Rect) -> bool {
+    !touch || raw.h < 44.0 || raw.intersect(body).h >= 44.0
+}
+
 struct Draw<'a, 'b> {
     scene: &'a mut SceneBuilder,
     pal: &'a Palette2026,
@@ -322,6 +333,7 @@ struct Draw<'a, 'b> {
     local: &'a Value,
     instance: String,
     body: Rect,
+    in_scroll_column: bool,
     menu: Option<ChoiceMenu>,
     title: String,
     item_title: Option<String>,
@@ -377,6 +389,7 @@ impl Draw<'_, '_> {
 
     fn column(&mut self, nodes: &[ViewNode], rect: Rect, mut y: f32, prefix: &str, center: bool) -> f32 {
         let old_body = std::mem::replace(&mut self.body, rect);
+        self.in_scroll_column = true;
         let full = (rect.w - 32.0).max(1.0);
         let w = if center { full.min(crate::tokens::PROSE_MAX_W) } else { full };
         let tiles = nodes.iter().any(section_has_tiles);
@@ -405,7 +418,8 @@ impl Draw<'_, '_> {
                         else { preferred.min(limit) }
                     }).collect();
                     let actions_w = widths.iter().map(|width| width + 6.0).sum::<f32>();
-                    let title_w = self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false) + 32.0;
+                    let title_w = if title.is_empty() { if modified { 12.0 } else { 0.0 } }
+                        else { self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false) + 32.0 };
                     let split = global_actions && actions_w + title_w > bar_w;
                     let mut right = x + bar_w;
                     let actions_y = y + if split { ui::row::SECTION_BAR_STRIDE } else { 0.0 };
@@ -437,6 +451,7 @@ impl Draw<'_, '_> {
         }
         self.scene.pop_clip();
         self.body = old_body;
+        self.in_scroll_column = false;
         y
     }
 
@@ -573,8 +588,18 @@ impl Draw<'_, '_> {
                 let multiline = matches!(control.as_ref(), ViewNode::Input { multiline: true, .. });
                 let width = if multiline { (rect.w * 0.68).max(160.0) } else { self.control_width(control, item) };
                 let title = self.text(label, item);
-                let stretch = matches!(control.as_ref(), ViewNode::Choice { .. } | ViewNode::Number { .. } | ViewNode::Input { .. });
                 let touch = self.page.narrow || self.page.coarse;
+                let stretch = match control.as_ref() {
+                    ViewNode::Choice { options, options_source, multiple, placeholder, value, .. } => {
+                        let options = self.choices(options, options_source.as_deref(), item);
+                        let labels: Vec<_> = options.iter().take(9).map(|option| option.label.as_str()).collect();
+                        let selected = self.value(value, item);
+                        let has_pick = options.iter().any(|option| choice_selected(&selected, &option.value));
+                        !(has_pick || placeholder.is_none()) || self.choice_inline_width(&labels, *multiple, touch).is_none()
+                    }
+                    ViewNode::Number { .. } | ViewNode::Input { .. } => true,
+                    _ => false,
+                };
                 let changed = self.test(modified.as_deref(), item, false);
                 let mark_size = if touch { 44.0 } else { 20.0 };
                 let (mut face, label_rect) = ui::row::field_row_layout(self.scene, self.pal, self.measure, rect, &title,
@@ -584,7 +609,8 @@ impl Draw<'_, '_> {
                     let cy = label_rect.y + label_rect.h * 0.5;
                     let hit = Rect::new(label_rect.right() + 6.0 - mark_size * 0.5, cy - mark_size * 0.5, mark_size, mark_size);
                     let reset_id = format!("{id}/reset");
-                    let reset = on_reset.as_ref().is_some_and(|reset| self.bind(&reset_id, reset, item, Value::Null, None));
+                    let reset = scroll_hit_visible(touch, self.body, hit)
+                        && on_reset.as_ref().is_some_and(|reset| self.bind(&reset_id, reset, item, Value::Null, None));
                     ui::row::workbench_modified(self.scene, self.pal, hit, cy, reset.then_some(reset_id.as_str()));
                 }
                 if multiline { face.h = 92.0; }
@@ -649,19 +675,22 @@ impl Draw<'_, '_> {
         let act = action.as_ref().is_some_and(|a| self.bind(id, a, item, Value::Null, None));
         let hit = if stop { ButtonHit::new("view:stop", &self.instance) }
             else { ButtonHit::new(if act { "view:button" } else { "" }, id) };
+        let touch = self.page.narrow || self.page.coarse;
         let mut rect = rect;
         if tile {
             let image_rect = Rect { h: rect.w, ..rect };
             let hash = image.as_deref().map_or(String::new(), |s| self.text(s, item));
             ui::row::tile_card(self.scene, self.pal, image_rect, &hash);
-            if stop { ui::hit(self.scene, image_rect, "view:stop", &self.instance); }
-            else if act { ui::hit(self.scene, image_rect, "view:button", id); }
-            else if !hash.is_empty() { ui::hit(self.scene, image_rect, "view:image", hash); }
+            if scroll_hit_visible(touch, self.body, image_rect) {
+                if stop { ui::hit(self.scene, image_rect, "view:stop", &self.instance); }
+                else if act { ui::hit(self.scene, image_rect, "view:button", id); }
+                else if !hash.is_empty() { ui::hit(self.scene, image_rect, "view:image", hash); }
+            }
             rect.y += rect.w + 2.0;
             rect.h -= rect.w + 2.0;
         }
+        let hit = if scroll_hit_visible(touch, self.body, rect) { hit } else { ButtonHit::new("", id) };
         let controls: Vec<_> = actions.iter().enumerate().filter(|(_, node)| self.visible(node, item)).collect();
-        let touch = self.page.narrow || self.page.coarse;
         let min = if touch { 44.0 } else { 24.0 };
         let limit = ((rect.w * 0.55 - 4.0 * controls.len() as f32) / controls.len().max(1) as f32).max(min);
         let widths: Vec<_> = controls.iter().map(|(_, node)| self.control_width(node, item).clamp(min, limit)).collect();
@@ -709,7 +738,14 @@ impl Draw<'_, '_> {
     fn choice_menu(&mut self, menu: ChoiceMenu) {
         let touch = self.page.narrow || self.page.coarse;
         self.frame.live_choice = menu.multiple;
-        let layout = ui::row::choice_menu_layout(menu.body, menu.rect, menu.rows.len(),
+        let footer_gap = 4.0;
+        let footer_widths: Vec<_> = menu.footer.iter().map(|(_, node)|
+            crate::tokens::pointer_size(self.control_width(node, menu.item.as_ref()), touch)).collect();
+        let footer_total: f32 = footer_widths.iter().sum();
+        let footer_gaps = footer_widths.len().saturating_sub(1) as f32 * footer_gap;
+        let width = if footer_widths.is_empty() { menu.rect.w } else { menu.rect.w.max(footer_total + footer_gaps + 8.0) };
+        let anchor = Rect { x: menu.rect.right() - width, w: width, ..menu.rect };
+        let layout = ui::row::choice_menu_layout(menu.body, anchor, menu.rows.len(),
             menu.search, !menu.footer.is_empty(), touch, self.page.interaction.menu_scroll);
         if layout.bounds.h <= 0.0 { return; }
         let prior = self.scene.layer();
@@ -742,12 +778,14 @@ impl Draw<'_, '_> {
         }
         self.scene.pop_clip();
         if let Some(footer) = layout.footer {
-            let count = menu.footer.len() as f32;
-            let w = (footer.w - 4.0 * (count - 1.0)) / count;
+            let available = (footer.w - footer_gaps).max(0.0);
+            let scale = (available / footer_total).min(1.0);
+            let extra = (available - footer_total).max(0.0) / footer_widths.len() as f32;
             let mut x = footer.x;
-            for (id, node) in menu.footer {
+            for ((id, node), preferred) in menu.footer.into_iter().zip(footer_widths) {
+                let w = preferred * scale + extra;
                 self.control(&node, Rect::new(x, footer.y, w, footer.h), &id, menu.item.as_ref());
-                x += w + 4.0;
+                x += w + footer_gap;
             }
         }
         self.scene.pop_clip();
@@ -776,13 +814,16 @@ impl Draw<'_, '_> {
                     } else { 0.0 }
             }
             ViewNode::Number { .. } | ViewNode::Input { .. } => 160.0,
-            ViewNode::Choice { options, options_source, multiple, clearable, footer_actions, .. } => {
+            ViewNode::Choice { value, options, options_source, multiple, clearable, footer_actions, placeholder, .. } => {
                 let options = self.choices(options, options_source.as_deref(), item);
                 let labels: Vec<_> = options.iter().take(9).map(|option| option.label.as_str()).collect();
                 let touch = self.page.narrow || self.page.coarse;
                 let menu = *clearable || footer_actions.iter().any(|node| self.visible(node, item))
                     || options.iter().any(|option| option.badge.is_some());
-                self.choice_inline_width(&labels, *multiple, touch).map_or(114.0, |width| {
+                let value = self.value(value, item);
+                let (selected, has_pick) = self.choice_label(&options, &value, *multiple, placeholder.as_deref(), item);
+                let dropdown = (self.measure.measure_width(&selected, TypeRole::Ui.metrics().size, false) + 26.0).max(114.0);
+                self.choice_inline_width(&labels, *multiple, touch).filter(|_| has_pick || placeholder.is_none()).map_or(dropdown, |width| {
                     let trigger = if menu { crate::tokens::pointer_size(24.0, touch) + 4.0 } else { 0.0 };
                     (width + trigger).max(if *multiple { 114.0 } else { 100.0 })
                 })
@@ -797,16 +838,18 @@ impl Draw<'_, '_> {
         let cy = rect.y + rect.h * 0.5;
         let touch = self.page.narrow || self.page.coarse;
         let target = ui::row::page_control_target(rect, touch);
+        let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, target);
         match node {
             ViewNode::Button { label, action, primary, .. } => {
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, phase)|
                     phase.can_stop() && (running == id || *primary || id == "footer/primary"));
                 if stop {
                     ui::button::page_button(self.scene, pal, rect, ButtonKind::Secondary.style(), "Stop", false,
-                        ButtonHit { target: Some(target), ..ButtonHit::new("view:stop", &self.instance) });
+                        ButtonHit { target: Some(target), ..ButtonHit::new(if hittable { "view:stop" } else { "" }, &self.instance) });
                     return;
                 }
                 let label = self.text(label, item);
+                let action_name = if hittable { "view:button" } else { "" };
                 let enabled = self.bind(id, action, item, Value::Null, None);
                 if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
                 let mut style = if *primary || id == "footer/primary" { ButtonKind::Primary } else { ButtonKind::Secondary }.style().disabled(!enabled);
@@ -820,12 +863,12 @@ impl Draw<'_, '_> {
                     let first = Rect { w: (rect.w - gap - extra).max(0.0), ..rect };
                     let second = Rect { x: first.right() + gap, w: extra, ..rect };
                     ui::button::page_button(self.scene, pal, first, style, &label, false,
-                        ButtonHit { target: Some(ui::row::page_control_target(first, touch)), ..ButtonHit::new("view:button", id) });
+                        ButtonHit { target: Some(ui::row::page_control_target(first, touch)), ..ButtonHit::new(action_name, id) });
                     ui::button::page_button(self.scene, pal, second, secondary,
                         "In new session", false, ButtonHit { target: Some(ui::row::page_control_target(second, touch)),
-                            ..ButtonHit::new("view:compose_new", id) });
+                            ..ButtonHit::new(if hittable { "view:compose_new" } else { "" }, id) });
                 } else {
-                    let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:button", id) };
+                    let hit = ButtonHit { target: Some(target), ..ButtonHit::new(action_name, id) };
                     ui::button::page_button(self.scene, pal, rect, style, &label, action.opens_url(), hit);
                 }
             }
@@ -838,9 +881,7 @@ impl Draw<'_, '_> {
             ViewNode::Choice { value, options, options_source, on_change, multiple, placeholder, clearable, footer_actions } => {
                 let options = self.choices(options, options_source.as_deref(), item);
                 let value = self.value(value, item);
-                let selected = |option: &str| {
-                    value.as_str() == Some(option) || value.as_array().is_some_and(|values| values.iter().any(|v| v == option))
-                };
+                let selected = |option: &str| choice_selected(&value, option);
                 let picked = options.iter().position(|o| selected(&o.value));
                 let footer: Vec<_> = footer_actions.iter().enumerate().filter(|(_, node)| self.visible(node, item))
                     .map(|(i, node)| (format!("{id}/footer/{i}"), node.clone())).collect();
@@ -859,7 +900,9 @@ impl Draw<'_, '_> {
                 if inline {
                     let keys: Vec<_> = (0..options.len()).map(|i| format!("{id}/{i}")).collect();
                     let segments: Vec<_> = labels.iter().zip(&keys).map(|(label, key)| (*label, key.as_str())).collect();
-                    let action = if enabled { "view:button" } else { "" };
+                    let raw = if touch && !multiple { Rect { y: cy - 22.0, h: 44.0, ..inline_rect } } else { inline_rect };
+                    let hittable = enabled && scroll_hit_visible(touch, self.body, raw);
+                    let action = if hittable { "view:button" } else { "" };
                     if *multiple {
                         ui::row::choice_pills(self.scene, pal, self.measure, inline_rect, &segments, touch, action,
                             |i| selected(&options[i].value));
@@ -867,7 +910,7 @@ impl Draw<'_, '_> {
                         ui::toggle::segmented_for_pointer(self.scene, pal, ControlSurface::Paper, self.measure, inline_rect.right(), cy,
                             &segments, picked.unwrap_or(usize::MAX), picked.unwrap_or_default() as f32, action, touch);
                     }
-                    if enabled {
+                    if hittable {
                         for (option, key) in options.iter().zip(keys) {
                             let next = choice_value(&value, Some(&option.value), *multiple, *clearable);
                             self.bind(&key, on_change, item, next, None);
@@ -876,32 +919,21 @@ impl Draw<'_, '_> {
                     if !has_menu_actions { return; }
                 }
                 let open = (enabled || *multiple && busy) && self.page.interaction.menu.as_deref() == Some(id);
-                let anchor = if inline {
+                let (anchor, hittable) = if inline {
                     let face = Rect::new(rect.right() - trigger, rect.y, trigger, rect.h);
-                    let hit = ButtonHit::new(if enabled { "view:menu" } else { "" }, id);
+                    let hittable = scroll_hit_visible(touch, self.body, face);
+                    let hit = ButtonHit::new(if enabled && hittable { "view:menu" } else { "" }, id);
                     ui::icon_button(self.scene, pal, face, ButtonKind::Ghost.style().compact().disabled(!enabled),
                         IconId::ChevDown, ButtonHit { target: Some(face), ..hit }, ("Options", None));
-                    face
+                    (face, hittable)
                 } else {
-                    let mut selection = options.iter().filter(|o| selected(&o.value));
-                    let empty = picked.is_none();
-                    let label = if *multiple && !empty {
-                        let first = selection.next().unwrap().label.as_str();
-                        if let Some(second) = selection.next() {
-                            let more = selection.count();
-                            if more > 0 { format!("{first}, {} +{more}", second.label) } else { format!("{first}, {}", second.label) }
-                        } else { first.to_owned() }
-                    } else {
-                        picked.map(|i| options[i].label.clone()).unwrap_or_else(|| {
-                            placeholder.as_deref().map(|s| self.text(s, item)).filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| if options.is_empty() { "No options" } else { "Choose" }.into())
-                        })
-                    };
-                    ui::chip::choice_chip(self.scene, pal, rect, &label, open, empty);
-                    ui::hit(self.scene, target, if enabled { "view:menu" } else { "" }, id);
-                    target
+                    let (label, has_pick) = self.choice_label(&options, &value, *multiple, placeholder.as_deref(), item);
+                    ui::chip::choice_chip(self.scene, pal, rect, &label, open, !has_pick);
+                    let hittable = scroll_hit_visible(touch, self.body, target);
+                    ui::hit(self.scene, target, if enabled && hittable { "view:menu" } else { "" }, id);
+                    (target, hittable)
                 };
-                if !open || anchor.intersect(self.body).h <= 0.0 { return; }
+                if !open || !hittable || anchor.intersect(self.body).h <= 0.0 { return; }
                 let search = options.len() > 8;
                 let query = self.page.interaction.menu_query.to_lowercase();
                 let mut rows: Vec<_> = options.iter().enumerate()
@@ -952,11 +984,27 @@ impl Draw<'_, '_> {
         }
     }
 
+    fn choice_label(&self, options: &[ChoiceOption], value: &Value, multiple: bool, placeholder: Option<&str>, item: Option<&Value>) -> (String, bool) {
+        let mut selection = options.iter().filter(|option| choice_selected(value, &option.value));
+        let Some(first) = selection.next() else {
+            let fallback = if options.is_empty() { "No options" } else { "Choose" };
+            return (placeholder.map(|s| self.text(s, item)).filter(|s| !s.is_empty()).unwrap_or_else(|| fallback.into()), false);
+        };
+        if multiple && let Some(second) = selection.next() {
+            let more = selection.count();
+            return (if more > 0 { format!("{}, {} +{more}", first.label, second.label) }
+                else { format!("{}, {}", first.label, second.label) }, true);
+        }
+        (first.label.clone(), true)
+    }
+
     fn text_field(&mut self, rect: Rect, id: &str, value: &str, placeholder: &str, enabled: bool, mono: bool, multiline: bool) {
         let edit = self.page.interaction.edit.as_ref().filter(|(act, _)| enabled && act.id == id);
         let text = edit.map_or(value, |(_, draft)| draft);
         ui::input::page_text_field(self.scene, self.pal, self.measure, rect, id, text, placeholder, edit.is_some(), !enabled, mono, multiline);
-        ui::hit(self.scene, rect, if enabled { "view:edit" } else { "" }, id);
+        let touch = self.page.narrow || self.page.coarse;
+        let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, rect);
+        ui::hit(self.scene, rect, if enabled && hittable { "view:edit" } else { "" }, id);
     }
 }
 
@@ -965,6 +1013,38 @@ mod tests {
     use super::*;
     use vf_gpui::{anchor::DomAnchorKind, scene::DrawCommand, text::CachedTextMeasurer};
     use vf_harness_proto::view::ViewKind;
+
+    #[test]
+    fn touch_scroll_hides_clipped_hits_and_keeps_undersized_controls_visible_to_checks() {
+        let state = ClientState::default();
+        let interaction = PageInteraction::default();
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"list","title":"Items","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"item","title":"First","action":{"kind":"set_local","key":"first"}},
+                {"kind":"item","title":"Second","action":{"kind":"set_local","key":"second"}}
+            ]}]}
+        })).unwrap();
+        let body = Rect::new(0.0, 0.0, 390.0, 77.0);
+        let render = |scroll| {
+            let mut scene = SceneBuilder::new(390.0, 77.0, 2.0);
+            let pal = Palette2026::light();
+            Page {
+                global: true, invokes_available: true, compose_new_session: false,
+                state: &state, interaction: &interaction, plugin: "studio", view: &view,
+                param: None, offline: false, offline_since_ms: None, obscured: false,
+                narrow: true, coarse: true, now_ms: 0, stage: true, service: None,
+                local_ms: 0, anchor: None, busy_action: None, run_action: None,
+            }.render(&mut scene, &pal, &CachedTextMeasurer::new(), body, scroll,
+                &mut ui::surface::Plates::default(), &mut PageFrame::default());
+            scene.finish()
+        };
+        let clipped = render(0.0);
+        assert!(clipped.commands.iter().any(|draw| matches!(draw, DrawCommand::Text { text, .. } if text == "Second")));
+        assert!(!clipped.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "s0/1"));
+        let shown = render(48.0);
+        assert!(shown.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "s0/1" && hit.rect.h == 44.0));
+        assert!(scroll_hit_visible(true, body, Rect::new(20.0, 20.0, 60.0, 24.0)));
+    }
 
     fn draw(app: &mut crate::app::VfWebApp, view: PluginView, offline: bool) -> vf_gpui::scene::SceneFrame {
         draw_at_width(app, view, offline, 390.0)
@@ -981,6 +1061,31 @@ mod tests {
         }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 44.0, width, 800.0),
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
         scene.finish()
+    }
+
+    #[test]
+    fn dropdown_fits_measured_selection_and_short_choices_stay_inline() {
+        let selected = "Character / Mira / Outfit / Winter coat / Hat";
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"choices","title":"Choices","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"field","label":"Vary","control":{"kind":"choice","value":"\"hat\"",
+                    "options":[{"label":selected,"value":"hat"},{"label":"Recipe","value":"recipe"}],
+                    "on_change":{"kind":"set_local","key":"vary"}}},
+                {"kind":"field","label":"Mode","control":{"kind":"choice","value":"\"single\"",
+                    "options":[{"label":"Single","value":"single"},{"label":"Compare","value":"compare"}],
+                    "on_change":{"kind":"set_local","key":"mode"}}}
+            ]}]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let find = |frame: &vf_gpui::scene::SceneFrame, action, payload| frame.hit_regions.iter()
+            .find(|hit| hit.action == action && hit.payload == payload).unwrap().rect;
+        let desktop = draw_at_width(&mut app, view.clone(), false, 1440.0);
+        let width = CachedTextMeasurer::new().measure_width(selected, TypeRole::Ui.metrics().size, false);
+        assert!(find(&desktop, "view:menu", "s0/0").w >= width + 24.0);
+        let phone = draw_at_width(&mut app, view, false, 390.0);
+        let mode = find(&phone, "view:button", "s0/1/0");
+        assert!(phone.commands.iter().any(|command| matches!(command, DrawCommand::Text { text, y, .. }
+            if text == "Mode" && *y >= mode.y && *y < mode.bottom())));
     }
 
     #[test]
@@ -1073,7 +1178,9 @@ mod tests {
                 {"kind":"field","label":"Mix","indent":"1","control":{"kind":"choice","value":"$local.mode",
                     "placeholder":"Choose a mix","options":[{"label":"Mono","value":"mono"},
                         {"label":"Stereo","value":"stereo","badge":"default"}],
-                    "footer_actions":[{"kind":"button","label":"Add mix","action":{"kind":"set_local","key":"adding","value":"true"}}],
+                    "footer_actions":[
+                        {"kind":"button","label":"New item…","action":{"kind":"set_local","key":"adding","value":"true"}},
+                        {"kind":"button","label":"Edit selected item…","action":{"kind":"set_local","key":"editing","value":"true"}}],
                     "on_change":{"kind":"set_local","key":"mode"}}}
             ]}]}
         })).unwrap();
@@ -1089,6 +1196,10 @@ mod tests {
         let open = draw(&mut app, view, false);
         assert!(open.overlay.iter().any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "default")));
         assert!(open.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "s0/0/footer/0"));
+        let edit = "Edit selected item…";
+        let edit_width = CachedTextMeasurer::new().measure_width(edit, TypeRole::Ui.metrics().size, false);
+        assert!(open.overlay.iter().any(|c| matches!(c, DrawCommand::Text { text, max_width: Some(width), .. }
+            if text == edit && *width >= edit_width)));
     }
 
     #[test]

@@ -1,0 +1,715 @@
+// Run the classic scripts in one realm, with a host and exports supplied by the runner.
+const fixture = {
+  collections: {},
+  records: [],
+  media: [],
+  frames: [],
+  calls: [],
+  state: {},
+  pins: {},
+  conflict: false,
+  rejectRecords: false,
+  countBatches: 0,
+  catalog: {},
+}
+const reports = []
+const failures = []
+let testCallId = 0
+function assert(condition, message = "Assertion failed") {
+  if (!condition) throw new Error(message)
+}
+function eq(actual, expected) {
+  assert(same(actual, expected), `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+function raises(fn, pattern) {
+  try { fn() } catch (error) {
+    assert(pattern.test(error.message), error.message)
+    return
+  }
+  assert(false, `Expected ${pattern}`)
+}
+function test(name, action) {
+  reports.push(name)
+  try {
+    action()
+    print(`ok ${reports.length} - ${name}`)
+  } catch (error) {
+    failures.push(name)
+    print(`not ok ${reports.length} - ${name}\n${error.stack}`)
+  }
+}
+function reset() {
+  fixture.collections = Object.fromEntries(COLLECTIONS.map(collection => [collection, {}]))
+  fixture.records = []
+  fixture.media = []
+  fixture.frames = []
+  fixture.calls = []
+  fixture.state = {}
+  fixture.pins = {}
+  fixture.conflict = false
+  fixture.rejectRecords = false
+  fixture.countBatches = 0
+  selectedDetail = null
+  selectedChange = false
+  olderGallery = null
+  Object.assign(adapterBrowser.create, { query: "", page: 0 })
+  Object.assign(adapterBrowser.library, { query: "", page: 0 })
+  fixture.catalog = { models: [
+    { id: "image-a", family: "full", kind: "image", default: true, image_capabilities: {
+      steps: { default: 24, min: 1, max: 50 }, cfg: { default: 4, min: 0, max: 15 }, samplers: ["euler", "er_sde"],
+      supports_negative_prompt: true, supports_loras: true, weights_digest: "weights-1",
+    } },
+    { id: "image-b", family: "fixed", kind: "image", image_capabilities: {
+      steps: { default: 8, min: 8, max: 8, fixed: 8 }, cfg: null, samplers: ["pdd"], supports_negative_prompt: false,
+      supports_loras: false, weights_digest: "weights-2",
+    } },
+    { id: "upscale-a", kind: "upscale" },
+  ], loras: [
+    { model: "image-a", name: "mix.safetensors", sha256: "lora-1", trigger_words: ["file triggers"] },
+    { model: "image-a", name: "raw.safetensors", sha256: "lora-2", trigger_words: ["raw triggers"] },
+  ] }
+}
+function put(collection, key, value, rev = 1) {
+  fixture.collections[collection][key] = { value: clone(value), rev }
+}
+function liveData() {
+  return Object.fromEntries(COLLECTIONS.map(collection => [collection,
+    dict(Object.fromEntries(Object.entries(fixture.collections[collection]).filter(([,doc]) => doc.value !== null)))]))
+}
+function mock(method, params) {
+  if (method === "docs.list") {
+    return Object.fromEntries(Object.entries(fixture.collections[params.collection]).filter(([,doc]) => doc.value !== null))
+  }
+  if (method === "docs.batch") {
+    fixture.countBatches++
+    const ops = params.ops
+    assert(params.scope === "user")
+    assert(ops.length > 0 && ops.length <= 64)
+    if (fixture.conflict) throw new Error("plugin document revision changed")
+    for (const op of ops) {
+      const doc = fixture.collections[op.collection][op.key]
+      const possible = doc?.value == null && op.op === "put" ? [doc?.rev ?? 0, 0, undefined] : [doc?.rev]
+      if (!possible.includes(op.expected_rev)) throw new Error("plugin document revision changed")
+    }
+    return ops.map(op => {
+      const rev = (fixture.collections[op.collection][op.key]?.rev ?? 0) + 1
+      const doc = { rev, value: op.op === "put" ? clone(op.value) : null }
+      fixture.collections[op.collection][op.key] = doc
+      return doc
+    })
+  }
+  if (method === "records.append") {
+    if (fixture.rejectRecords) throw new Error("record quota")
+    for (const record of params.records) {
+      assert(utf8Size(JSON.stringify(record.payload)) < 64 * 1024)
+      fixture.records.push({ ...record, id: fixture.records.length + 1 })
+    }
+    return null
+  }
+  if (method === "records.query") {
+    return fixture.records.filter(record => record.id < (params.before_id ?? Infinity) &&
+      (!params.entity_id || record.entity_id === params.entity_id)).reverse().slice(0, params.limit)
+  }
+  if (method === "vf.image.catalog") return fixture.catalog
+  if (method === "vf.image.plan") {
+    const request = params.request
+    if (request.steps === 99) return { valid: false, issues: [{ severity: "error", pointer: "/steps", message: "Steps out of range" }] }
+    if (request.model === "image-b" && request.loras?.length) {
+      return { valid: false, issues: [{ severity: "error", pointer: "/loras", message: "Adapters unsupported" }] }
+    }
+    return { valid: true, effective: { width: 1024, height: 1024, steps: 24, prompt_tokens: 3 },
+      estimated_memory: { peak_bytes: 1200000000 }, issues: [] }
+  }
+  if (method === "receipts.lookup") {
+    const receipt = fixture.media.find(row => row.attachments.some(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash))
+    const attachment = receipt?.attachments.find(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash)
+    return { found: Boolean(attachment), receipt, attachment, meta: attachment?.meta }
+  }
+  if (method === "receipts.list") return { receipts: fixture.media.filter(row =>
+    row.call_node_id < (params.before_node_id ?? Infinity)).slice(0, params.limit) }
+  if (method === "blobs.pin") { fixture.pins[params.blob_hash] = params.pinned; return null }
+  if (method === "state.publish") {
+    fixture.state[params.entity_id] = params.state
+    return null
+  }
+  throw new Error(`Unexpected RPC ${method}`)
+}
+host.send = message => fixture.frames.push(JSON.parse(message))
+function drain() {
+  const responses = {}
+  let iterations = 0
+  while (fixture.frames.length) {
+    assert(++iterations < 1000, "Host requests did not settle")
+    const frame = fixture.frames.shift()
+    if (!frame.method) {
+      responses[frame.id] = frame.result
+      continue
+    }
+    fixture.calls.push(frame)
+    let result
+    try { result = { result: mock(frame.method, frame.params) } } catch (error) {
+      result = { error: { message: error.message } }
+    }
+    exports.service(clone({ id: frame.id, ...result }))
+  }
+  return responses
+}
+function start(tool, args = {}, caller = "agent") {
+  const id = ++testCallId
+  exports.service({ id, method: "tool.call", params: { name: `studio.${tool}`, args, caller } })
+  return id
+}
+function call(tool, args = {}, caller = "agent") {
+  const id = start(tool, args, caller)
+  const result = drain()[id]
+  assert(result, `Missing result from ${tool}`)
+  return result
+}
+function ok(tool, args, caller) {
+  const result = call(tool, args, caller)
+  assert(!result.is_error, result.content)
+  return result
+}
+function bad(tool, args, pattern, caller) {
+  const result = call(tool, args, caller)
+  assert(result.is_error, `Expected error, got ${JSON.stringify(result)}`)
+  assert(pattern.test(result.content), result.content)
+}
+const wb = (op, args = {}) => ok("workbench", { op, ...args }, "ui")
+const item = (id, label, positive, extra = {}) => ({ id, label, positive, ...extra })
+const mount = (slot_id, extra = {}) => ({ slot_id, ...extra })
+const testMount = (id, owner, items, extra = {}) => ({
+  schema: 1, id, label: id, items, owner, shared: owner == null, default: [items[0].id],
+  selection: "single", allow_none: false, ...extra,
+})
+function composition() {
+  reset()
+  put("slots", "character", testMount("character", null, [
+    item("mira", "Mira", "silver hair", { slots: [mount("mira-outfit")],
+      loras: [{ file: "mix.safetensors", scale: 0.7 }] }),
+    item("pip", "Pip", "orange ears", { slots: [mount("pip-outfit")] }),
+  ], { label: "Character" }))
+  put("slots", "mira-outfit", testMount("mira-outfit", { slot_id: "character", item_id: "mira" }, [
+    item("coat", "Winter coat", "Wool coat", { slots: [mount("hat")],
+      loras: [{ file: "./mix.safetensors", scale: null, use_sets: ["coat","base"] }] }),
+    item("cape", "Cape", "velvet cape", { slots: [mount("pin")],
+      loras: [{ file: "mix.safetensors", scale: 0.85, use_sets: [] }] }),
+    item("shirt", "Shirt", "cotton shirt"),
+  ], { label: "Outfit", selection: "multi" }))
+  put("slots", "pip-outfit", testMount("pip-outfit", { slot_id: "character", item_id: "pip" }, [
+    item("jacket", "Jacket", "rain jacket"),
+  ], { label: "Outfit" }))
+  put("slots", "hat", testMount("hat", { slot_id: "mira-outfit", item_id: "coat" }, [
+    item("on", "On", 'beret, (gold, blue), "scene, long"', { slots: [mount("emblem")] }),
+    item("off", "Off", "", { negative: "BERET, frost" }),
+  ], { label: "Hat" }))
+  put("slots", "emblem", testMount("emblem", { slot_id: "hat", item_id: "on" }, [
+    item("star", "Star", "silver star"),
+  ], { label: "Emblem" }))
+  put("slots", "pin", testMount("pin", { slot_id: "mira-outfit", item_id: "cape" }, [
+    item("rose", "Rose", "rose pin"),
+  ], { label: "Pin" }))
+  put("slots", "scene", testMount("scene", null, [
+    item("cafe", "Café", "Rainy café"), item("market", "Night market", "night market"),
+  ], { label: "Scene", allow_none: true }))
+  put("adapters", "mix", { schema: 1, id: "mix", file: "mix.safetensors", label: "Mix", default_scale: 0.8,
+    last_seen_sha256: "lora-1", default_sets: ["base"], prompt_sets: [
+      { id: "base", label: "Base", positive: "mira_v2", negative: "short hair" },
+      { id: "coat", label: "Coat", positive: "knit texture, SILVER   HAIR" },
+    ],
+  })
+  put("recipes", "portraits", { schema: 1, id: "portraits", name: "Portraits", model: "image-a",
+    prefix: { positive: "photo" }, slots: [mount("character"), mount("scene", { after_prompt: true })],
+    defaults: {}, suffix_positive: "film grain", params: { aspect: "3:4" },
+  })
+}
+function resolve(picks = {}, extra = {}) {
+  const data = liveData()
+  const recipe = data.recipes.portraits.value
+  const draft = draftWithPicks(data, fixture.catalog, recipe, { ...draftFor(data, recipe.id), ...extra }, picks)
+  return resolveGeneration(data, fixture.catalog, recipe, draft, { allowEmpty: true })
+}
+function receiptFrom(item, ordinal = 1284, extra = {}) {
+  const hash = ordinal.toString(16).padStart(64, "0")
+  const request = item.request
+  const row = { call_node_id: ordinal, created_ms: ordinal, session_uid: `session-${ordinal}`, attachments: [{
+    blob_hash: hash, mime: "image/png", pinned: false, meta: {
+      ordinal, provenance: item.provenance, result: {
+        width: 896, height: 1152, seed: request.seed, weights_digest: "weights-1",
+        loras: request.loras?.map(layer => ({ name: layer.path, sha256: "lora-1", scale: layer.scale })) ?? [],
+        effective: { model: "image-a", steps: 24, cfg: 4, sampler: "euler" },
+        ...extra,
+      },
+    },
+  }] }
+  fixture.media.unshift(row)
+  return hash
+}
+
+test("zero-config generation uses the host request and an exact 53-bit seed", () => {
+  reset()
+  const out = ok("generate", { prompt: "An empty coast", params: { seed: 9007199254740991 } })
+  const items = out.backend_task.items
+  eq(items.length, 1)
+  eq(items[0].request.seed, Number.MAX_SAFE_INTEGER)
+  eq(items[0].request.prompt, "An empty coast")
+  eq(out.backend_task.endpoint_path, "/vf/v1/image-jobs")
+  bad("generate", { prompt: "Coast", params: { seed: Number.MAX_SAFE_INTEGER + 1 } }, /Seed/)
+  bad("generate", {}, /Enter a prompt/)
+  bad("generate", { prompt: "Coast", params: { count: 17 } }, /Images/)
+})
+test("classic service initializes without seeding fixed asset kinds", () => {
+  reset()
+  exports.service({ id: 0, method: "service.init" })
+  eq(drain()[0], { ok: true })
+  eq(fixture.state.workbench.recipe_name, "Untitled")
+  eq(fixture.state.workbench.slot_rows[0].row_kind, "prompt")
+  eq(fixture.state.library.slots, [])
+  assert(fixture.calls.every(frame => frame.method !== "docs.batch"))
+})
+test("four layers, placement, top-level clauses and multi selection follow definition order", () => {
+  composition()
+  const result = resolve({ Outfit: ["Cape","Winter coat"] }, { run_positive: "Silver hair\nA long sentence stays intact", run_negative: "BERET" })
+  eq(result.request.prompt,
+    'photo, silver hair, mira_v2, Wool coat, knit texture, beret, (gold, blue), "scene, long", silver star, velvet cape, rose pin, A long sentence stays intact, Rainy café, film grain')
+  eq(result.picks.map(row => row.depth), [0,1,2,3,2,0])
+  eq(result.slot_rows.filter(row => row.row_kind === "caption").map(row => row.value), ["Winter coat","Cape"])
+  eq(result.build.filter(row => row.deduped).map(row => row.text), ["SILVER   HAIR","Silver hair"])
+  assert(result.issues.some(row => row.message.includes("both positive and negative")))
+  eq(splitClauses('one [a, b], two {c, d}\nthree "x\\", y", four'), ["one [a, b]","two {c, d}",'three "x\\", y"',"four"])
+  eq(result.request.size, { mode: "aspect_preset", num: 3, den: 4, max_side: 1024 })
+})
+test("pinned slots keep build and summary rows but remove one indentation step", () => {
+  composition()
+  fixture.collections.recipes.portraits.value.slots[0].pinned = true
+  const result = resolve()
+  eq(result.slot_rows[0].badge, "pinned")
+  eq(result.slot_rows[1].depth, 0)
+  assert(result.build.some(row => row.caption && row.pinned))
+  bad("generate", { recipe: "portraits", picks: { Character: "Mira" } }, /pinned/)
+  bad("plan", { recipe: "portraits", vary: { target: "Character", values: ["mira","pip"] } }, /pinned/)
+  bad("save", { target: "recipe", path: "portraits", recipe: { slots: [mount("character", { pinned: true, default: [] })] } }, /selection|default/)
+})
+test("duplicate shared mounts resolve by path and report every ambiguous candidate", () => {
+  composition()
+  fixture.collections.recipes.portraits.value.slots = [
+    mount("character", { mount_id: "lead", label: "Lead", pinned: true }),
+    mount("character", { mount_id: "companion", label: "Companion", pinned: true, default: ["pip"] }),
+  ]
+  bad("plan", { recipe: "Portraits", picks: { Outfit: "Cape" } }, /Lead \/ Mira \/ Outfit.*Companion \/ Pip \/ Outfit/)
+  const output = ok("generate", { recipe: "Portraits", picks: { "lead=mira/mira-outfit": ["Cape"] }, params: { seed: 5 } })
+  assert(output.backend_task.summary_header.includes("Lead · Mira · pinned"))
+  assert(output.backend_task.summary_header.includes("Companion · Pip · pinned"))
+  assert(output.backend_task.summary_header.includes("Outfit · Cape"))
+})
+test("A mount exposes its own None option and resolves its custom name", () => {
+  composition()
+  fixture.collections.recipes.portraits.value.slots[1].none_label = "Not added"
+  fixture.collections.recipes.portraits.value.slots[1].default = []
+  const result = resolve({ Scene: "not added" })
+  const row = result.slot_rows.find(row => row.label === "Scene")
+  eq(row.options[0], { value: "", label: "Not added", badge: "default" })
+  eq(row.value, "")
+  assert(!result.request.prompt.includes("Rainy café"))
+})
+test("asset writes reject cycles and depth five while read traversal truncates bad data", () => {
+  composition()
+  const cloneSlot = fixture.collections.slots.scene.value
+  bad("save", { target: "item", path: "Scene / Night market", item: { slots: [mount("scene")] } }, /cycle/)
+  eq(fixture.collections.slots.scene.value, cloneSlot)
+  bad("save", { target: "item", path: "emblem=star", item: { slots: [mount("scene")] } }, /4 levels/)
+  fixture.collections.slots.emblem.value.items[0].slots = [mount("scene")]
+  assert(resolve().issues.some(row => row.message.includes("cycle or depth")))
+  fixture.collections.slots.hat.value.items[0].slots = [mount("character")]
+  assert(resolve().issues.some(row => row.message.includes("cycle or depth")))
+})
+test("picks follow canonical parent paths, per-recipe drafts and save dormant choices", () => {
+  composition()
+  put("recipes", "other", { ...fixture.collections.recipes.portraits.value, id: "other", name: "Other" })
+  wb("switch", {value:"portraits"})
+  wb("set_pick", {path:"Hat",value:"off"})
+  wb("set_pick", {path:"Character",value:"pip"})
+  wb("switch", {value:"other"})
+  wb("prompt", {value:"Only in other"})
+  wb("switch", {value:"portraits"})
+  eq(fixture.state.workbench.draft.run_positive, "")
+  wb("save")
+  eq(fixture.collections.recipes.portraits.value.defaults["character=mira/mira-outfit=coat/hat"], ["off"])
+  eq(fixture.collections.workbench["draft-portraits"].value.picks, {})
+  wb("set_pick", {path:"Character",value:"mira"})
+  eq(fixture.state.workbench.slot_rows.find(row => row.label === "Hat").value, "off")
+  const before = fixture.countBatches
+  bad("workbench", {op:"set_pick",path:"Outfit",value:[]}, /Keep at least one.+Outfit/, "ui")
+  eq(fixture.countBatches, before)
+  eq(fixture.state.workbench.slot_rows.find(row => row.label === "Outfit").value, ["coat"])
+  wb("switch", {value:"other"})
+  eq(fixture.state.workbench.draft.run_positive, "Only in other")
+  wb("switch", {value:"-untitled"})
+  wb("prompt", {value:"Untitled prompt"})
+  assert(fixture.collections.workbench["draft--untitled"].value.run_positive === "Untitled prompt")
+})
+test("adapter vocabulary and strength are independent with three use_sets states", () => {
+  composition()
+  const base = resolve({ Outfit: ["coat","cape"] })
+  eq(base.request.loras, [{ path: "mix.safetensors", scale: 0.85 }])
+  assert(base.request.prompt.includes("mira_v2, Wool coat, knit texture"))
+  eq(base.adapters[0].active_sets, ["base","coat"])
+  eq(base.adapters[0].sources.length, 3)
+  const manual = resolve({}, { adapter_overrides: { "mix.safetensors": { scale: 0.2, use_sets: ["coat"] } } })
+  eq(manual.request.loras[0].scale, 0.2)
+  eq(manual.adapters[0].sources.length, 2)
+  assert(!manual.request.prompt.includes("mira_v2") && manual.request.prompt.includes("knit texture"))
+  const disabled = resolve({}, { adapter_overrides: { "mix.safetensors": { enabled: false }, "raw.safetensors": {} } })
+  eq(disabled.request.loras, [{ path: "raw.safetensors", scale: 1 }])
+  assert(disabled.request.prompt.endsWith("raw triggers") && !disabled.request.prompt.includes("mira_v2"))
+  const weightsOnly = resolve({}, { adapter_overrides: { "mix.safetensors": { use_sets: [] }, "raw.safetensors": { scale: 0 } } })
+  eq(weightsOnly.request.loras, [{ path: "mix.safetensors", scale: 0.7 }])
+  eq(weightsOnly.adapters[0].active_sets, [])
+})
+test("Compare sweeps 2–16 cells, replaces multi selections, shares one seed and checks every unique plan", () => {
+  composition()
+  const out = ok("generate", { recipe: "portraits", vary: { target: "Outfit", values: [["coat","cape"],["shirt"]] } })
+  const rows = out.backend_task.items
+  eq(rows.map(row => row.label), ["Winter coat, Cape", "Shirt"])
+  eq(rows[0].request.seed, rows[1].request.seed)
+  assert(Number.isSafeInteger(rows[0].request.seed))
+  eq(rows[0].provenance.group, `Outfit × 2 · seed ${rows[0].request.seed}`)
+  assert(rows[0].request.prompt.includes("rose pin") && !rows[1].request.prompt.includes("rose pin"))
+  const sixteen = ok("generate", { recipe: "portraits", vary: { target: "seed", values: Array.from({ length: 16 }, (_, i) => i) } })
+  eq(sixteen.backend_task.items.map(item => item.request.seed), Array.from({ length: 16 }, (_, i) => i))
+  bad("generate", { recipe: "portraits", vary: { target: "seed", values: [1] } }, /2 to 16/)
+  bad("generate", { recipe: "portraits", vary: { target: "seed", values: Array.from({ length: 17 }, (_, i) => i) } }, /2 to 16/)
+  bad("generate", { recipe: "portraits", vary: { target: "steps", values: [25,99] } }, /Steps out of range/)
+  eq(ok("generate", { recipe:"portraits", vary:{ target:"adapter:mix.safetensors", values:[0,0.6] } }).backend_task.items[0].request.loras, [])
+  const alternatives = [
+    { target: "cfg", values: [1,2] }, { target: "sampler", values: ["euler","er_sde"] },
+    { target: "model", values: ["image-a","image-b"] },
+  ]
+  for (const vary of alternatives) {
+    const result = ok("generate", { prompt:"Compare", vary })
+    eq(result.backend_task.items.length, 2)
+    eq(result.backend_task.items[0].request.seed, result.backend_task.items[1].request.seed)
+  }
+})
+test("Selection marks compare effective ordered and multi defaults", () => {
+  composition()
+  fixture.collections.slots["mira-outfit"].value.default = ["coat", "cape"]
+  const equal = resolve({ Outfit:["cape", "coat"], Character:"mira" })
+  assert(!equal.slot_rows.find(row => row.label === "Outfit").modified)
+  assert(choiceTree({name:"Portraits"}, equal.picks).includes("Outfit · Winter coat, Cape · default"))
+  const edited = resolve({ Outfit:["cape"] })
+  assert(edited.slot_rows.find(row => row.label === "Outfit").modified)
+  assert(!choiceTree({name:"Portraits"}, edited.picks).includes("Outfit · Cape · default"))
+  wb("switch", {value:"portraits"})
+  wb("set_pick", {path:"Outfit",value:["cape"]})
+  wb("set_pick", {path:"Outfit",value:["cape","coat"]})
+  assert(!fixture.state.workbench.slot_rows.find(row => row.label === "Outfit").modified)
+})
+test("History reports display paths, human field names and both original words", () => {
+  composition()
+  const result = ok("save", {target:"item",path:"scene=market",item:{positive:"warm paper lanterns",negative:"flat light"}})
+  assert(result.content.includes("Scene / Night market"))
+  assert(result.content.includes("- Positive words · night market"))
+  assert(result.content.includes("+ Positive words · warm paper lanterns"))
+  assert(result.content.includes("+ Negative words · flat light"))
+  assert(!result.content.includes('scene=market') && !result.content.includes('"warm'))
+  eq(fixture.state.changes[0].caller, "Agent")
+  wb("open_change", {value:fixture.state.changes[0].id})
+  assert(fixture.state.change.lines.includes("- Positive words · night market"))
+  wb("edit_prefix", {target:"recipe",id:"portraits",value:{negative:"glare"}})
+  eq(fixture.state.changes[0].caller, "You")
+  eq(fixture.collections.recipes.portraits.value.prefix, {positive:"photo",negative:"glare"})
+})
+test("plan does not mutate data and a fixed model omits unsupported controls", () => {
+  reset()
+  const plan = ok("plan", {prompt:"Hills",params:{model:"image-b",steps:99}})
+  assert(plan.content.includes("Blocked") && plan.content.includes("Steps out of range"))
+  assert(fixture.calls.every(frame => !["docs.batch","records.append"].includes(frame.method)))
+  wb("set_param",{field:"model",value:"image-b"})
+  wb("prompt",{value:"Hills"})
+  eq(fixture.state.workbench.fixed_message, "Fixed at 8 steps")
+  assert(!fixture.state.workbench.controls.has_cfg && !fixture.state.workbench.controls.supports_negative)
+  assert(fixture.state.workbench.ready)
+})
+test("inline child, item reordering, Make shared and CAS failure preserve document consistency", () => {
+  composition()
+  const args = { target:"item",path:"Character / Mira / Outfit / Raincoat",item:{
+    positive:"raincoat", slots:[{label:"Hood",default:["up"],allow_none:false,items:[{label:"Up",positive:"hood up"},{label:"Down"}]}],
+  } }
+  fixture.conflict = true
+  bad("save", args,/revision changed/)
+  assert(!fixture.collections.slots["raincoat-hood"])
+  fixture.conflict = false
+  const before = fixture.countBatches
+  const result = ok("save", args)
+  eq(fixture.countBatches, before + 1)
+  eq(fixture.collections.slots["raincoat-hood"].value.owner,{slot_id:"mira-outfit",item_id:"raincoat"})
+  const receipt = fixture.records[0].payload
+  eq(result.content, receipt.diff_lines.join("\n"))
+  assert(receipt.undo_ops.some(op => op.kind === "delete_item" && op.item_id === "raincoat"))
+  ok("save",{target:"slot",path:"mira-outfit",slot:{move_item:{item:"raincoat",index:0}}})
+  eq(fixture.collections.slots["mira-outfit"].value.items[0].id,"raincoat")
+  ok("save",{target:"slot",path:"raincoat-hood",slot:{shared:true}})
+  eq(fixture.collections.slots["raincoat-hood"].value.owner,null)
+})
+test("One save creates missing descendant slots and items in a single reversible change", () => {
+  composition()
+  const before = fixture.countBatches
+  ok("save", { target: "item", path: "Character / Rowan / Outfit / Parka / Hood / Up",
+    item: { positive: "hood up" } })
+  eq(fixture.countBatches, before + 1)
+  const rowan = fixture.collections.slots.character.value.items.find(item => item.id === "rowan")
+  eq(rowan.slots, [mount("rowan-outfit")])
+  const parka = fixture.collections.slots["rowan-outfit"].value.items[0]
+  eq(parka.slots, [mount("parka-hood")])
+  eq(fixture.collections.slots["parka-hood"].value.items[0].positive, "hood up")
+  const change = fixture.records[fixture.records.length - 1]
+  ok("save", { target: "undo", change_id: change.id })
+  assert(!fixture.collections.slots.character.value.items.some(item => item.id === "rowan"))
+  eq(fixture.collections.slots["rowan-outfit"].value, null)
+  eq(fixture.collections.slots["parka-hood"].value, null)
+})
+test("deletion previews history, resets defaults, cascades private slots and undoes with CAS", () => {
+  composition()
+  fixture.collections.recipes.portraits.value.defaults.scene = ["market"]
+  const snapshot = ok("generate",{recipe:"portraits",params:{seed:21}}).backend_task.items[0]
+  receiptFrom(snapshot)
+  const preview = ok("read",{section:"delete_preview",path:"Character / Mira"})
+  assert(preview.content.includes("Private slot") && preview.content.includes("1 historical images") && preview.content.includes("Undo available"))
+  bad("delete",{target:"slot",path:"scene"},/still mounted/)
+  const out = ok("delete",{target:"item",path:"scene=market"})
+  eq(fixture.collections.recipes.portraits.value.defaults.scene,[])
+  const last = fixture.records[fixture.records.length-1]
+  eq(out.content,last.payload.diff_lines.join("\n"))
+  ok("save",{target:"undo",change_id:last.id})
+  eq(fixture.collections.recipes.portraits.value.defaults.scene,["market"])
+  bad("save",{target:"undo",change_id:last.id},/already undone/)
+  ok("delete",{target:"item",path:"character=mira"})
+  eq(fixture.collections.slots["mira-outfit"].value,null)
+  const deleted = fixture.records[fixture.records.length-1]
+  ok("save",{target:"undo",change_id:deleted.id})
+  eq(fixture.collections.slots["mira-outfit"].rev,3)
+  eq(fixture.collections.slots.character.value.items[0].id,"mira")
+  eq(fixture.collections.slots.character.value.default,["mira"])
+  ok("save",{target:"item",path:"character=mira",item:{positive:"updated"}})
+  const stale = fixture.records[fixture.records.length-1]
+  ok("save",{target:"item",path:"character=pip",item:{positive:"updated again"}})
+  bad("save",{target:"undo",change_id:stale.id},/Changed again/)
+})
+test("large inverse documents fragment and a failed journal append does not roll back data", () => {
+  composition()
+  fixture.collections.slots["mira-outfit"].value.items[0].positive = "🍂".repeat(18000)
+  ok("delete",{target:"item",path:"character=mira"})
+  const rows = fixture.records
+  assert(rows.some(row => row.payload.type === "undo_chunk"))
+  assert(rows[rows.length-1].payload.chunk_count > 1)
+  ok("save",{target:"undo",change_id:rows[rows.length-1].id})
+  assert(fixture.collections.slots["mira-outfit"].value.items[0].positive.length === 36000)
+  fixture.rejectRecords = true
+  const saved = ok("save",{target:"item",path:"scene=cafe",item:{positive:"still saved"}})
+  assert(saved.content.includes("undo entry could not be recorded"))
+  eq(fixture.collections.slots.scene.value.items[0].positive,"still saved")
+})
+test("Relink acknowledges checksums, atomically rewrites references and rejects an over-limit batch", () => {
+  composition()
+  fixture.catalog.loras[0].sha256 = "lora-retrained"
+  assert(resolve().issues.some(note => note.message.includes("Checksum updated")))
+  ok("save",{target:"adapter",path:"mix",adapter:{acknowledge_sha256:true}})
+  eq(fixture.collections.adapters.mix.value.last_seen_sha256,"lora-retrained")
+  fixture.catalog.loras[0].name = "renamed.safetensors"
+  const relink = {target:"adapter",path:"mix",adapter:{relink_to:"renamed.safetensors"}}
+  assert(resolve().issues.some(note => note.message.includes("missing")))
+  fixture.conflict = true
+  bad("save",relink,/revision/)
+  eq(fixture.collections.slots.character.value.items[0].loras[0].file,"mix.safetensors")
+  fixture.conflict = false
+  const before = fixture.countBatches
+  ok("save",relink)
+  eq(fixture.countBatches,before+1)
+  eq(fixture.collections.slots.character.value.items[0].loras[0].file,"renamed.safetensors")
+  const change = fixture.records[fixture.records.length-1]
+  ok("save",{target:"undo",change_id:change.id})
+  eq(fixture.collections.slots.character.value.items[0].loras[0].file,"mix.safetensors")
+  for (let i=0;i<66;i++) put("workbench",`draft-copy-${i}`,{adapter_overrides:{"mix.safetensors":{scale:.9}}})
+  const saturated = fixture.countBatches
+  const snapshot = clone(fixture.collections)
+  bad("save", relink, /affects 69 documents.*atomic limit is 64/)
+  eq(fixture.countBatches, saturated)
+  eq(fixture.collections, snapshot)
+  for (let i=0;i<66;i++) delete fixture.collections.workbench[`draft-copy-${i}`]
+  for (let i=0;i<6;i++) put("workbench",`draft-large-${i}`,{
+    adapter_overrides:{"mix.safetensors":{scale:.9}}, run_positive:"a".repeat(190 * 1024),
+  })
+  const oversized = clone(fixture.collections)
+  bad("save", relink, /atomic limit is 1 MiB/)
+  eq(fixture.countBatches, saturated)
+  eq(fixture.collections, oversized)
+})
+test("Oversized undo previews and rejects the deletion before either write", () => {
+  composition()
+  const owner = fixture.collections.slots.character.value.items[0]
+  for (let i=0;i<5;i++) {
+    const id = `extra-${i}`
+    owner.slots.push(mount(id))
+    put("slots", id, testMount(id, { slot_id: "character", item_id: "mira" },
+      [item("default", "Default", '"'.repeat(110 * 1024))]))
+  }
+  const before = clone(fixture.collections)
+  const preview = ok("read", { section: "delete_preview", path: "Character / Mira" })
+  assert(preview.content.includes("Deletion blocked") && preview.content.includes("cannot be undone"))
+  bad("delete", { target: "item", path: "character=mira" }, /cannot be undone/)
+  eq(fixture.countBatches, 0)
+  eq(fixture.records, [])
+  eq(fixture.collections, before)
+})
+test("historical seek by ordinal and hash supports replay, vary, upscale and keep", () => {
+  composition()
+  const generated = ok("generate",{recipe:"portraits",prompt:"fresh rain",params:{seed:503}}).backend_task.items[0]
+  const hash = receiptFrom(generated)
+  const replay = ok("generate",{replay_of:"#1284"}).backend_task.items[0]
+  eq(replay.request.seed,503)
+  eq(replay.request.prompt,generated.request.prompt)
+  eq(replay.request.size,{mode:"exact",width:896,height:1152})
+  eq(ok("generate",{vary_of:hash}).backend_task.items.length,4)
+  const up = ok("upscale",{image:"#1284",model:"upscale-a",scale:2}).backend_task.items[0]
+  eq(up.input_blob,hash)
+  eq(up.request,{operation:"upscale",model:"upscale-a",scale:2})
+  const before = fixture.records.length
+  ok("save",{target:"keep",images:["#1284"],keep:true})
+  eq(fixture.pins[hash],true)
+  eq(fixture.records.length,before)
+  fixture.catalog.loras[0].sha256 = "changed"
+  bad("generate",{replay_of:hash},/changed since/)
+  bad("upscale",{image:"#1284",scale:3},/2× or 4×/)
+  bad("generate",{replay_of:"#8888"},/unavailable/)
+})
+test("Use settings preserves changed and orphaned choices and only recreates one item", () => {
+  composition()
+  const historical = ok("generate",{recipe:"portraits",params:{seed:700}}).backend_task.items[0]
+  receiptFrom(historical)
+  ok("save",{target:"item",path:"character=mira",item:{positive:"new hair"}})
+  ok("delete",{target:"item",path:"mira-outfit=coat"})
+  wb("use_settings",{image:"#1284"})
+  const draft = fixture.collections.workbench["draft-portraits"].value
+  eq(draft.param_overrides.seed,700)
+  eq(draft.orphaned_picks.length,1)
+  eq(draft.orphaned_picks[0].entries.length,3)
+  const removed = fixture.state.workbench.slot_rows.find(row => row.orphan?.key === draft.orphaned_picks[0].key)
+  eq(removed.label, "Outfit")
+  eq(removed.depth, 1)
+  assert(removed.orphan.detail.includes("Wool coat"))
+  assert(fixture.state.workbench.positive.includes("Wool coat"))
+  assert(fixture.state.workbench.slot_rows.some(row => row.note === "Changed since #1284"))
+  wb("use_old_words",{path:"character"})
+  assert(fixture.state.workbench.positive.includes("silver hair"))
+  wb("set_pick",{path:"character",value:"mira"})
+  assert(fixture.state.workbench.positive.includes("new hair"))
+  wb("use_old_words",{path:"character"})
+  wb("reset_pick",{path:"character"})
+  assert(fixture.state.workbench.positive.includes("new hair"))
+  wb("recreate_item",{path:draft.orphaned_picks[0].key})
+  const item = fixture.collections.slots["mira-outfit"].value.items.find(item => item.id === "coat")
+  eq(item.slots,[])
+  eq(fixture.collections.workbench["draft-portraits"].value.orphaned_picks,[])
+  wb("save")
+  assert(!owns(fixture.collections.recipes.portraits.value,"orphaned_picks"))
+  assert(!owns(fixture.collections.recipes.portraits.value,"frozen_word_overrides"))
+})
+test("queued writes serialize and workbench is never available to agents", () => {
+  reset()
+  bad("workbench",{op:"prompt",value:"No"},/available from Image Studio/)
+  const first = start("workbench",{op:"prompt",value:"First"},"ui")
+  const second = start("workbench",{op:"prompt",value:"Second"},"ui")
+  const results = drain()
+  assert(!results[first].is_error && !results[second].is_error)
+  eq(fixture.collections.workbench["draft--untitled"].value.run_positive,"Second")
+})
+test("Gallery pages older image receipts without mutating the live first page", () => {
+  reset()
+  for (let id = 1; id <= 82; id++) receiptFrom({ request: { seed: id }, provenance: {} }, id)
+  wb("gallery_more", { value: { before_ms: 19, before_node_id: 19 } })
+  eq(fixture.state.gallery.images.map(image => image.meta.ordinal), Array.from({ length: 16 }, (_, index) => 18 - index))
+  eq(fixture.state.gallery.next, { before_ms: 3, before_node_id: 3 })
+  wb("gallery_more", { value: fixture.state.gallery.next })
+  eq(fixture.state.gallery.images.map(image => image.meta.ordinal), [2,1])
+  eq(fixture.state.gallery.next, null)
+  eq(fixture.media[0].call_node_id, 82)
+})
+test("Library edits and removes bindings on items and recipe prefixes", () => {
+  composition()
+  wb("open", {value:{target:"item",path:"character=mira"}})
+  const file = "mix.safetensors"
+  eq(fixture.state.detail.attached_adapters[0].words_mode, "default")
+  wb("edit_attached_adapter", {file,field:"scale",value:null})
+  eq(fixture.state.detail.attached_adapters[0].scale, null)
+  wb("attach_adapter", {value:file})
+  eq(fixture.state.detail.attached_adapters[0].scale, null)
+  wb("edit_attached_adapter", {file,field:"words_mode",value:"weights"})
+  eq(fixture.state.detail.attached_adapters[0].words_mode, "weights")
+  wb("edit_attached_adapter", {file,field:"words_mode",value:"custom"})
+  wb("edit_attached_adapter", {file,field:"sets",value:["coat"]})
+  eq(fixture.state.detail.attached_adapters[0].active_sets, ["coat"])
+  wb("detach_adapter", {file})
+  eq(fixture.state.detail.attached_adapters, [])
+  wb("open", {value:{target:"recipe",path:"portraits"}})
+  wb("attach_adapter", {value:file})
+  eq(fixture.collections.recipes.portraits.value.prefix.loras[0], {file,scale:null,use_sets:null})
+  eq(fixture.state.library.all_items.find(row => row.key === "character=mira").positive, "silver hair")
+})
+test("Unmount prunes dormant choices and deletes only private subtrees", () => {
+  composition()
+  wb("switch", {value:"portraits"})
+  wb("set_pick", {path:"Hat",value:"off"})
+  ok("save", {target:"recipe",path:"portraits",recipe:{defaults:{"character=mira/mira-outfit=coat/hat":["on"],scene:["market"]}}})
+  ok("delete", {target:"unmount_slot",path:"Character / Mira / mira-outfit"})
+  eq(fixture.collections.slots["mira-outfit"].value, null)
+  eq(fixture.collections.recipes.portraits.value.defaults, {scene:["market"]})
+  eq(fixture.collections.workbench["draft-portraits"].value.picks, {})
+  ok("save", {target:"undo",change_id:fixture.records.at(-1).id})
+  assert(fixture.collections.slots["mira-outfit"].value)
+  ok("delete", {target:"unmount_slot",path:"portraits / scene"})
+  assert(fixture.collections.slots.scene.value)
+  eq(fixture.collections.recipes.portraits.value.defaults, {"character=mira/mira-outfit=coat/hat":["on"]})
+  ok("delete", {target:"unmount_slot",path:"Character"})
+  eq(fixture.collections.recipes.portraits.value.slots, [])
+})
+test("Recreating a deleted single pick replaces a chosen fallback", () => {
+  composition()
+  const image = ok("generate", {recipe:"portraits",picks:{scene:"market"},params:{seed:7}}).backend_task.items[0]
+  receiptFrom(image)
+  ok("delete", {target:"item",path:"scene=market"})
+  wb("use_settings", {image:"#1284"})
+  wb("set_pick", {path:"scene",value:"cafe"})
+  const orphan = fixture.collections.workbench["draft-portraits"].value.orphaned_picks[0]
+  wb("recreate_item", {path:orphan.key})
+  eq(fixture.collections.workbench["draft-portraits"].value.picks.scene, ["market"])
+  assert(fixture.state.workbench.positive.includes("night market"))
+})
+test("Older image details retain frozen multi-picks and Keep state", () => {
+  composition()
+  const item = ok("generate", {recipe:"portraits",picks:{Outfit:["coat","cape"],Scene:[]}}).backend_task.items[0]
+  for (const pick of item.provenance.picks) delete pick.selection_label
+  const hash = receiptFrom(item, 1)
+  wb("gallery_more", {value:{before_ms:2,before_node_id:2}})
+  const older = fixture.state.gallery.images[0]
+  eq(older.meta.result.width, 896)
+  eq(older.meta.provenance.picks.find(pick => pick.slot_id === "mira-outfit").selection_label, "Winter coat, Cape")
+  eq(older.meta.provenance.picks.find(pick => pick.slot_id === "scene").selection_label, "None")
+  wb("keep_image", {image:hash,value:true})
+  eq(fixture.state.gallery.images[0].pinned, true)
+})
+test("adapter catalog search can reach files beyond the first page", () => {
+  reset()
+  fixture.catalog.loras = Array.from({ length: 300 }, (_, index) => ({
+    name: `file-${String(index).padStart(3, "0")}.safetensors`, model: "image-a",
+  }))
+  wb("refresh")
+  eq(fixture.state.library.adapters.length, 96)
+  eq(fixture.state.library.adapter_browse.next, 1)
+  wb("browse_adapters", { target: "library", value: 3 })
+  eq(fixture.state.library.adapters[11].file, "file-299.safetensors")
+  wb("browse_adapters", { target: "create", value: "299" })
+  eq(fixture.state.workbench.adapter_options.map(row => row.value), ["file-299.safetensors"])
+})
+print(`1..${reports.length}`)
+if (failures.length) throw new Error(failures.join("\n"))

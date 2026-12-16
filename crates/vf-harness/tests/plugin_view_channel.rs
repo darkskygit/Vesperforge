@@ -99,36 +99,74 @@ struct Scripted {
     model_calls: Arc<AtomicUsize>,
     offered: Arc<Mutex<Vec<String>>>,
     submitted: Arc<Mutex<Vec<Value>>>,
+    distinct_images: bool,
+    adapter_renamed: std::sync::atomic::AtomicBool,
 }
 
 impl ImageBackend for &Scripted {
     fn endpoint(&self) -> &str { "fixture" }
 
     fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
-        Box::pin(async { Ok(json!([{"id":"image-model","kind":"image","image_capabilities":{"operations":["generate"]}}])) })
+        Box::pin(async { Ok(json!([
+            {"id":"image-model","kind":"image","default":true,"family":"full","image_capabilities":{
+                "operations":["generate"],"steps":{"default":24,"min":1,"max":50},
+                "cfg":{"default":4,"min":0,"max":15},"samplers":["euler","er_sde"],
+                "supports_negative_prompt":true,"supports_loras":true,"weights_digest":"fixture-weights"
+            }},
+            {"id":"fixed-model","kind":"image","family":"fixed","image_capabilities":{
+                "operations":["generate"],"steps":{"default":8,"min":8,"max":8,"fixed":8},
+                "cfg":null,"samplers":["pdd"],"supports_negative_prompt":false,
+                "supports_loras":false,"weights_digest":"fixed-weights"
+            }},
+            {"id":"upscale-model","kind":"upscale","image_capabilities":{"operations":["upscale"]}}
+        ])) })
     }
 
     fn loras<'a>(&'a self, model: Option<&'a str>) -> BoxFuture<'a, Result<Value, BackendError>> {
-        Box::pin(async move { Ok(json!([{"name":"fixture.safetensors","model":model}])) })
+        Box::pin(async move {
+            let file = if self.adapter_renamed.load(std::sync::atomic::Ordering::Relaxed) {
+                "fixture-renamed.safetensors"
+            } else {
+                "fixture.safetensors"
+            };
+            Ok(json!([{"name":file,"model":model,"sha256":"fixture-adapter","trigger_words":["window light"]}]))
+        })
     }
 
     fn plan<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value, BackendError>> {
-        Box::pin(async move { Ok(json!({"peak_bytes":42,"request":request})) })
+        Box::pin(async move { Ok(if request["steps"] == 99 {
+            json!({"valid":false,"request":request,"issues":[{"severity":"error","pointer":"/steps",
+                "message":"This model accepts at most 50 steps"}]})
+        } else {
+            json!({"valid":true,"peak_bytes":42,"request":request,"issues":[],
+                "effective":{"width":896,"height":1152,"prompt_tokens":30},
+                "estimated_memory":{"peak_bytes":1200000000u64}})
+        }) })
     }
 
     fn job<'a>(&'a self, action: ImageAction<'a>) -> BoxFuture<'a, Result<BackendJob, BackendError>> {
         Box::pin(async move {
             let value = match action {
                 ImageAction::Submit(request) => {
-                    self.submitted.lock().unwrap().push(request.clone());
-                    json!({"id":"fixture","status":"queued"})
+                    let mut requests = self.submitted.lock().unwrap();
+                    requests.push(request.clone());
+                    let id = if self.distinct_images { format!("image-{}", requests.len()) } else { "fixture".into() };
+                    json!({"id":id,"status":"queued"})
                 },
-                ImageAction::Check(_) => {
+                ImageAction::Check(id) => {
                     if let Some(progress) = self.stages.lock().unwrap().pop_front() {
-                        json!({"id":"fixture","status":"running","progress":progress})
+                        json!({"id":id,"status":"running","progress":progress})
                     } else {
-                        json!({"id":"fixture","status":"completed","asset_id":"asset",
-                            "result":{"elapsed_ms":320 + self.queued,"queued_ms":self.queued}})
+                        let request = self.submitted.lock().unwrap().last().cloned().unwrap_or_default();
+                        let asset_id = if self.distinct_images { id } else { "asset" };
+                        let loras = request["loras"].as_array().into_iter().flatten().map(|layer|
+                            json!({"name":layer["path"], "scale":layer["scale"], "sha256":"fixture-adapter"}))
+                            .collect::<Vec<_>>();
+                        json!({"id":id,"status":"completed","asset_id":asset_id,
+                            "result":{"elapsed_ms":320 + self.queued,"queued_ms":self.queued,
+                                "seed":request["seed"],"weights_digest":"fixture-weights","loras":loras,
+                                "effective":{"model":request["model"],"width":2,"height":3,
+                                    "steps":request["steps"],"cfg":request["cfg"],"sampler":request["sampler"]}}})
                     }
                 }
                 ImageAction::Cancel(_) => json!({"id":"fixture","status":"cancelled"}),
@@ -137,8 +175,12 @@ impl ImageBackend for &Scripted {
         })
     }
 
-    fn asset<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<BackendImage, BackendError>> {
-        Box::pin(async { Ok(BackendImage { mime: "image/gif".into(), bytes: b"GIF89a\x02\x00\x03\x00".to_vec() }) })
+    fn asset<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BackendImage, BackendError>> {
+        Box::pin(async move {
+            let mut bytes = b"GIF89a\x02\x00\x03\x00".to_vec();
+            if self.distinct_images { bytes.extend_from_slice(id.as_bytes()); }
+            Ok(BackendImage { mime: "image/gif".into(), bytes })
+        })
     }
 }
 
@@ -155,9 +197,12 @@ impl Model for Scripted {
             self.offered.lock().unwrap().clone_from(&req.tools.iter().map(|tool| tool.name.clone()).collect());
             let mut turn = ModelTurn { text: "done".into(), ..Default::default() };
             if let Some(Message::User { text, .. }) = req.messages.last()
-                && let Ok(args) = serde_json::from_str::<Value>(text)
+                && let Ok(mut args) = serde_json::from_str::<Value>(text)
             {
-                let name = if args["generate"] == true { "generate" } else { "ha_call_service" };
+                let name = if args.get("studio_fixture_edit") == Some(&Value::Bool(true)) {
+                    args.as_object_mut().unwrap().remove("studio_fixture_edit");
+                    "studio.save"
+                } else if args["generate"] == true { "generate" } else { "ha_call_service" };
                 turn.tool_calls.push(ToolCallReq {
                     call_id: "fixture-call".into(), name: name.into(), args, thought: None,
                 });
@@ -313,14 +358,11 @@ async fn workbench_snapshot_and_direct_run_share_the_manifest() {
 fn reference_manifests_use_spec_pages_and_host_gates() {
     use vf_harness::ext::manifest::Manifest;
     use vf_harness_proto::view::ViewKind;
-    let studio = Manifest::parse(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    let studio = Manifest::parse(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap_err();
+    assert_eq!(studio.pointer, "/capabilities/docs/user");
     let home = Manifest::parse(include_str!("../../../plugins/home-assistant/plugin.toml")).unwrap();
-    for plugin in [&studio, &home] {
-        assert_eq!(plugin.views.len(), 3);
-        assert!(plugin.views.iter().all(|view| view.kind == ViewKind::Spec && view.entrypoint.is_none()));
-    }
-    assert!(studio.capabilities.tools.iter().any(|tool| tool.confirm()));
-    assert!(studio.capabilities.tools.iter().any(|tool| tool.costly()));
+    assert_eq!(home.views.len(), 3);
+    assert!(home.views.iter().all(|view| view.kind == ViewKind::Spec && view.entrypoint.is_none()));
     assert_eq!(home.capabilities.tools[0].confirm_domains(), ["lock"]);
 }
 
@@ -552,86 +594,88 @@ async fn m5_waiting_job_stages_and_generation_only_receipt_ms() {
 const STUDIO: &str = "image-studio";
 const HOME: &str = "home-assistant";
 
-async fn reference_kernel() -> (tempfile::TempDir, SessionKernel, SessionAddr) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("workspace");
-    let data = dir.path().join("data");
-    std::fs::create_dir(&data).unwrap();
-    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    for (id, entry) in [(STUDIO, "worker.js"), (HOME, "service.js")] {
-        let path = PathBuf::from(".vf/plugins").join(id);
-        let target = root.join(&path);
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::copy(source.join(id).join("plugin.toml"), target.join("plugin.toml")).unwrap();
-        let mut script = std::fs::read_to_string(source.join(id).join(entry)).unwrap();
-        if id == HOME {
-            // Fix the worker clock only here. The seed stays inside record retention on every host.
-            script.insert_str(0, "Date.now = () => 4102444800000\n");
-        }
-        std::fs::write(target.join(entry), script).unwrap();
-        let preview = PluginPreview::read(&root, &path).unwrap();
-        trust.grant(&root, id, &preview.content_hash).unwrap();
-    }
-    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
-    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data, model: Arc::new(Scripted::default()), streams: None, log_poll: None,
-        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
-    }, Arc::new(host)).unwrap();
-    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
-    (dir, kernel, addr)
+async fn studio_call(kernel: &SessionKernel, serial: &mut u32, tool: &str, args: Value) -> Value {
+    *serial += 1;
+    let reply = kernel.global_plugin_ui_call(STUDIO.into(), vf_harness::kernel::plugin_views::UiCall {
+        tool: format!("studio.{tool}"),
+        op_id: format!("studio-{}", serial),
+        args,
+        confirmed: true,
+    }).await.unwrap();
+    assert_eq!(reply["is_error"], false, "{tool}: {reply}");
+    reply
 }
 
-fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>) {
-    use vf_harness_proto::expr::{EvalBudget, EvalContext, TemplateSegment, eval_expr, eval_parsed, parse_template};
-    use vf_harness_proto::view::view_text;
+async fn studio_view(kernel: &SessionKernel, events: &mut vf_harness::kernel::EventStream,
+    ready: impl Fn(&Value) -> bool) -> Value
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+            if ready(&state) { return state; }
+            events.next().await.expect("global plugin view event");
+        }
+    }).await.expect("Image Studio did not publish its view")
+}
 
-    fn check(value: &Value, ctx: &EvalContext<'_>) {
-        let budget = EvalBudget::default();
-        match value {
-            Value::Object(object) if value["kind"] == "list" => {
-                for (key, value) in object {
-                    if !matches!(key.as_str(), "template" | "key" | "group_by") {
-                        check(value, ctx);
+fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, local: &Value, split: Option<bool>) {
+    use vf_harness_proto::expr::{EvalBudget, EvalContext, TemplateSegment, eval_expr, eval_parsed, parse_template};
+
+    fn eval(expression: &str, ctx: &EvalContext<'_>, path: &str) -> Value {
+        eval_expr(expression, ctx, &EvalBudget::default())
+            .unwrap_or_else(|error| panic!("{path}: {expression}: {error}"))
+    }
+
+    fn check(node: &Value, ctx: &EvalContext<'_>, path: &str) {
+        match node {
+            Value::Object(fields) => {
+                let kind = node["kind"].as_str().unwrap_or("");
+                if let Some(when) = node["when"].as_str() {
+                    let visible = eval(when, ctx, path);
+                    if visible == Value::Null || visible == false { return; }
+                }
+                let list = kind == "list";
+                for (key, value) in fields {
+                    if key == "when" || (list && matches!(key.as_str(), "key" | "group_by" | "template" | "templates")) {
+                        continue;
+                    }
+                    let field_path = format!("{path}/{key}");
+                    let expr = matches!(key.as_str(), "args" | "source" | "options_source" | "indent" | "modified" | "progress")
+                        || key == "value" && matches!(kind, "choice" | "toggle" | "input" | "number" | "set_local");
+                    if let Some(text) = value.as_str().filter(|_| expr) {
+                        eval(text, ctx, &field_path);
+                    } else {
+                        check(value, ctx, &field_path);
                     }
                 }
-                let source = value["source"].as_str().unwrap();
-                let rows = eval_expr(source, ctx, &budget).unwrap();
-                for item in rows.as_array().unwrap() {
-                    let row = EvalContext { item: Some(item), ..*ctx };
-                    for key in ["key", "group_by", "template"] {
-                        check(&value[key], &row);
+                if list {
+                    let source = eval(node["source"].as_str().unwrap(), ctx, path);
+                    assert!(source.is_null() || source.is_array(), "{path}: list source is not an array");
+                    for item in source.as_array().into_iter().flatten() {
+                        let row = EvalContext { item: Some(item), ..*ctx };
+                        for key in ["key", "group_by"] {
+                            if let Some(expr) = node[key].as_str() { eval(expr, &row, path); }
+                        }
+                        check(&node["template"], &row, &format!("{path}/template"));
+                        check(&node["templates"], &row, &format!("{path}/templates"));
                     }
-                }
-                if rows.as_array().unwrap().is_empty() {
-                    assert!(value["empty"].as_str().is_some_and(|text| !text.is_empty()));
                 }
             }
-            Value::Object(object) => object.values().for_each(|value| check(value, ctx)),
-            Value::Array(items) => items.iter().for_each(|value| check(value, ctx)),
-            Value::String(text) if ["$doc.", "$item.", "$local."].iter().any(|root| text.contains(root)) => {
-                let present = |value: Value| {
-                    fn missing(value: &Value) -> bool {
-                        match value {
-                            Value::Null => true,
-                            Value::Object(items) => items.values().any(missing),
-                            Value::Array(items) => items.iter().any(missing),
-                            _ => false,
-                        }
+            Value::Array(items) => {
+                for (index, value) in items.iter().enumerate() {
+                    check(value, ctx, &format!("{path}/{index}"));
+                }
+            }
+            Value::String(text) if text.contains('{') => {
+                let budget = EvalBudget::default();
+                let source = text.replace("${", "{").replace('{', "${");
+                let parts = parse_template(&source, &budget)
+                    .unwrap_or_else(|error| panic!("{path}: {text}: {error}"));
+                for part in parts {
+                    if let TemplateSegment::Expr(expression) = part {
+                        eval_parsed(&expression, ctx, &budget)
+                            .unwrap_or_else(|error| panic!("{path}: {text}: {error}"));
                     }
-                    assert!(!missing(&value), "{text}: {value} in {}", ctx.doc);
-                };
-                if text.contains('{') {
-                    let template = text.replace("${", "{");
-                    let template = template.replace('{', "${");
-                    for segment in parse_template(&template, &budget).unwrap() {
-                        if let TemplateSegment::Expr(expr) = segment {
-                            present(eval_parsed(&expr, ctx, &budget).unwrap());
-                        }
-                    }
-                    assert!(view_text(text, ctx).is_some(), "{text}");
-                } else {
-                    present(eval_expr(text, ctx, &budget).unwrap());
                 }
             }
             _ => {}
@@ -642,84 +686,388 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>) {
     for (alias, source) in view["data"].as_object().into_iter().flatten() {
         let source = source.as_str().unwrap();
         doc[alias] = match source.split_once('.') {
-            Some(("docs", key)) => data["workspace_docs"][key.strip_prefix("workspace.").unwrap()].clone(),
             Some(("state", key)) => data["live_state"][key].clone(),
             Some(("records", key)) => data["recent_records"][key].clone(),
+            Some(("docs", key)) if key.starts_with("user.") => data["user_docs"][&key["user.".len()..]].clone(),
+            Some(("docs", key)) if key.starts_with("workspace.") => data["workspace_docs"][&key["workspace.".len()..]].clone(),
+            _ if source == "receipts.media" => data["recent_media_receipts"].clone(),
             _ if source == "receipts" => data["recent_receipts"].clone(),
             _ => panic!("unknown fixture data source {source}"),
         };
     }
     if let Some(param) = param { doc[view["param"].as_str().unwrap()] = json!(param); }
-    let ctx = EvalContext { doc: &doc, local: &json!({"value": 6}), item: None };
-    assert!(view_text(view["title"].as_str().unwrap(), &ctx).is_some());
-    check(&view["spec"], &ctx);
+    if let Some(split) = split { doc["viewport"] = json!({"split":split}); }
+    let ctx = EvalContext { doc: &doc, local, item: None };
+    let page = view["id"].as_str().unwrap();
+    check(&view["title"], &ctx, page);
+    check(&view["spec"], &ctx, page);
+}
+
+fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str) {
+    let views = views.as_array().unwrap();
+    assert_eq!(views.len(), 9);
+    for view in views {
+        let param = match view["id"].as_str().unwrap() {
+            "issues" => Some("footer"),
+            "save-recipe" => Some("create"),
+            "library-asset" => {
+                for asset in ["recipe:portraits", "slot:style", "adapter:film"] {
+                    assert_reference_bindings(view, state, Some(asset), local, Some(false));
+                }
+                continue;
+            }
+            "asset-item" => Some("character=mira"),
+            "new-item" => Some("character"),
+            "image" => Some(image),
+            "create" | "library" | "gallery" => None,
+            id => panic!("missing bindings case for {id}"),
+        };
+        for split in [None, Some(false), Some(true)] {
+            assert_reference_bindings(view, state, param, local, split);
+        }
+    }
+}
+
+fn apply_reference_overlay(state: &Value, overlay: &Value) -> Value {
+    let mut state = state.clone();
+    for (key, patch) in overlay.as_object().unwrap() {
+        if key == "live_state" {
+            state[key].as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        } else {
+            state[key] = patch.clone();
+        }
+    }
+    state
 }
 
 #[tokio::test]
 async fn reference_plugins_match_canonical_fixture_and_bindings() {
-    let (_dir, kernel, addr) = reference_kernel().await;
+    const CHILD: &str = "VF_TEST_REFERENCE_PLUGIN_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "reference_plugins_match_canonical_fixture_and_bindings", "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    let root = home.join("workspace");
+    let data = home.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let studio = home.join("plugins").join(STUDIO);
+    std::fs::create_dir_all(&studio).unwrap();
+    let clock = "Date.now = () => 4102444800000; Math.random = () => 0.25;\n";
+    std::fs::write(studio.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    std::fs::write(studio.join("worker.js"),
+        format!("{clock}{}", include_str!("../../../plugins/image-studio/worker.js"))).unwrap();
+    let ha_rel = PathBuf::from(".vf/plugins").join(HOME);
+    let ha = root.join(&ha_rel);
+    std::fs::create_dir_all(&ha).unwrap();
+    std::fs::write(ha.join("plugin.toml"), include_str!("../../../plugins/home-assistant/plugin.toml")).unwrap();
+    std::fs::write(ha.join("service.js"),
+        format!("{clock}{}", include_str!("../../../plugins/home-assistant/service.js"))).unwrap();
+    let preview = PluginPreview::read(&root, &ha_rel).unwrap();
+    trust.grant(&root, HOME, &preview.content_hash).unwrap();
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, ..Scripted::default() });
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.clone(), model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
-    let mut states = serde_json::Map::new();
-    for id in [STUDIO, HOME] {
-        let state = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let state = kernel.plugin_view_state(&addr.session, id).await.unwrap();
-                let seeded = if id == STUDIO {
-                    state["workspace_docs"]["recipes"]["catalog"]["value"].as_array().is_some_and(|rows| rows.len() == 2)
-                } else {
-                    state["live_state"]["devices"].as_array().is_some_and(|rows| rows.len() == 5)
-                        && state["recent_records"]["events"].as_array().is_some_and(|rows| rows.len() == 64)
-                };
-                if seeded && state["service_health"]["state"] == "running" { break state; }
-                events.next().await.expect("reference plugin view event");
-            }
-        }).await.unwrap_or_else(|_| panic!("{id} did not publish its fixture state"));
-        states.insert(id.into(), state);
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (_, settings) = host_request(&app, "GET", "/v1/settings", Value::Null).await;
+    let global = settings["global_plugins"].as_array().unwrap().iter().find(|entry| entry["plugin_id"] == STUDIO).unwrap();
+    assert!(global["diagnostic"].is_null(), "{global}");
+    assert_eq!(global["manifest"]["views"].as_array().unwrap().iter().filter(|view| view["param"].is_null())
+        .map(|view| view["id"].as_str().unwrap()).collect::<Vec<_>>(), ["create", "library", "gallery"]);
+    let declarations = global["manifest"]["capabilities"]["tools"].as_array().unwrap();
+    assert_eq!(declarations.len(), 7);
+    assert!(declarations.iter().any(|tool| tool["name"] == "studio.workbench" && tool["ui_only"] == true));
+    assert!(declarations.iter().any(|tool| tool["name"] == "studio.delete" && tool["confirm"] == true));
+
+    let gallery_empty = studio_view(&kernel, &mut events, |state| {
+        let live = &state["live_state"];
+        live["workbench"]["recipe_name"] == "Untitled"
+            && live["library"].is_object()
+            && live["changes"].as_array().is_some_and(Vec::is_empty)
+    }).await;
+    let mut serial = 0;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"adapter","path":"film","adapter":{
+        "file":"fixture.safetensors","label":"Portrait studies","default_scale":0.75,"default_sets":["film"],
+        "prompt_sets":[
+            {"id":"film","label":"Window light","positive":"soft film grain"},
+            {"id":"mira","label":"Mira portrait","positive":"amber eyes","negative":"flat light"}
+        ]
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"slot","path":"style","slot":{
+        "label":"Style","default":["analogue"],"model_families":["full"],"items":[
+            {"id":"analogue","label":"Analogue","positive":"warm colour grade",
+             "loras":[{"file":"fixture.safetensors","use_sets":null}]},
+            {"id":"studio","label":"Studio","positive":"studio lighting"}
+        ]
+    }})).await;
+    let emblem = json!({"id":"emblem","label":"Emblem","default":["star"],"items":[
+        {"id":"star","label":"Star","positive":"gold embroidery"}
+    ]});
+    let hat = json!({"id":"hat","label":"Hat","default":["beret"],"items":[
+        {"id":"beret","label":"Beret","positive":"burgundy beret","slots":[emblem]},
+        {"id":"none","label":"No hat","negative":"beret"}
+    ]});
+    let action = json!({"id":"action","label":"Action","default":["reading"],"items":[
+        {"id":"reading","label":"Reading","positive":"holding a book"},
+        {"id":"waiting","label":"Waiting","positive":"looking outside"}
+    ]});
+    let outfit = json!({"id":"outfit","label":"Outfit","default":["coat"],"allow_none":false,"items":[
+        {"id":"coat","label":"Winter coat","positive":"wool coat",
+         "loras":[{"file":"fixture.safetensors","scale":0.85,"use_sets":[]}],"slots":[hat,action]}
+    ]});
+    studio_call(&kernel, &mut serial, "save", json!({"target":"slot","path":"character","slot":{
+        "label":"Character","default":["mira"],"allow_none":false,"items":[
+            {"id":"mira","label":"Mira","positive":"silver hair","loras":[{"file":"fixture.safetensors","use_sets":["mira"]}],
+             "slots":[outfit]},
+            {"id":"pip","label":"Pip","positive":"orange ears"}
+        ]
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"slot","path":"scene","slot":{
+        "label":"Scene","default":["cafe"],"items":[
+            {"id":"cafe","label":"Rainy café","positive":"window light"},
+            {"id":"market","label":"Night market","positive":"paper lanterns"}
+        ]
+    }})).await;
+    for (id, name, model, pinned) in [
+        ("portraits", "Winter Portraits", "image-model", false),
+        ("fixed", "Fixed Steps", "fixed-model", false),
+        ("pinned", "Pinned Portrait", "image-model", true),
+    ] {
+        studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":id,"recipe":{
+            "name":name,"model":model,"prefix":{"positive":"editorial portrait"},
+            "slots":[{"slot_id":"style"},{"slot_id":"character","pinned":pinned},
+                 {"slot_id":"scene","after_prompt":true,"none_label":"Not added"}],
+            "params":{"aspect":"3:4","seed":8208}
+        }})).await;
     }
-    let mut plugins = kernel.snapshot(&addr).unwrap().plugins;
-    kernel.shutdown().await;
-    plugins.sort_by(|a, b| a["plugin_id"].as_str().cmp(&b["plugin_id"].as_str()));
-    assert_eq!(plugins.len(), 2);
-    let images: Vec<_> = ["a1", "b2", "c3", "d4", "e5"].into_iter().enumerate().map(|(i, hash)| {
-        json!({"call_node_id": 5 - i, "created_ms": 50 - i, "attachments": [{"blob_hash": hash.repeat(32)}]})
-    }).collect();
-    let overlays = json!({
-        "gallery": {"recent_receipts": images},
-        "gallery_empty": {"recent_receipts": []},
-        "recipes_empty": {"workspace_docs": {"recipes": {"catalog": {"rev": 2, "value": []}}}},
-        "offline": {"service_health": {"state": "starting"}},
-        "isolated": {"service_health": {"state":"quarantined", "crash_count":5, "span_s":21,
-            "reason":"service exited", "stderr":""}}
-    });
-    for plugin in &mut plugins {
-        let id = plugin["plugin_id"].as_str().unwrap();
-        for view in plugin["views"].as_array().unwrap() {
-            let param = match view["id"].as_str().unwrap() {
-                "recipe" => Some("portrait"),
-                "device" => Some("lock.front_door"),
-                _ => None,
-            };
-            let base = &states[id];
-            assert_reference_bindings(view, base, param);
-            let variants: &[&str] = match view["id"].as_str().unwrap() {
-                "gallery" => &["gallery", "gallery_empty"],
-                "recipes" => &["recipes_empty"],
-                "devices" | "events" | "device" => &["offline", "isolated"],
-                _ => &[],
-            };
-            for variant in variants {
-                let mut data = base.clone();
-                data.as_object_mut().unwrap().extend(overlays[variant].as_object().unwrap().clone());
-                assert_reference_bindings(view, &data, param);
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"portraits"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":"Seated by a rain-streaked window"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_pick","path":"Scene","value":"market"})).await;
+    let full = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["recipe_id"] == "portraits" &&
+        state["live_state"]["workbench"]["positive"].as_str().is_some_and(|text| text.contains("paper lanterns"))
+    ).await;
+    let workbench = &full["live_state"]["workbench"];
+    assert!(workbench["slot_rows"].as_array().unwrap().iter().any(|row| row["depth"] == 3));
+    assert_eq!(workbench["ready"], true);
+    assert_eq!(workbench["adapters"][0]["active_sets"], json!(["film","mira"]));
+    assert_eq!(workbench["adapters"][0]["scale"], 0.85);
+
+    let run = |op: &str, tool: &str, args: Value| KernelCommand::RunPluginTool {
+        addr: addr.clone(), op: OpId(op.into()), plugin: STUDIO.into(), tool: format!("studio.{tool}"),
+        summary: "Generate a studio image".into(), args,
+    };
+    kernel.dispatch(run("studio-generate", "generate", json!({"from_workbench":true}))).await.unwrap();
+    next_done(&mut events).await;
+    assert_eq!(backend.model_calls.load(Ordering::Relaxed), 0);
+    assert!(backend.offered.lock().unwrap().is_empty());
+    let generated = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    let media = &generated["recent_media_receipts"][0];
+    assert_eq!(media["attachments"][0]["meta"]["ordinal"], 1);
+    assert_eq!(media["attachments"][0]["meta"]["provenance"]["group"], "Winter Portraits · 1 image · seed 8208");
+    let hash = media["attachments"][0]["blob_hash"].as_str().unwrap().to_owned();
+    assert!(kernel.snapshot(&addr).unwrap().nodes.iter().any(|node| node.body.starts_with("Winter Portraits\n  Style · Analogue · default")
+        && node.body.contains("\n  Character · Mira · default")));
+    studio_call(&kernel, &mut serial, "save", json!({"target":"keep","images":["#1"],"keep":true})).await;
+    let kept = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    assert_eq!(kept["recent_media_receipts"][0]["attachments"][0]["pinned"], true);
+    assert!(!kept["recent_records"]["changes"].as_array().unwrap().iter().any(|row| row["payload"]["path"] == "#1"));
+    let preview = studio_call(&kernel, &mut serial, "read", json!({"section":"delete_preview","path":"Scene / Night market"})).await;
+    assert!(preview["content"].as_str().unwrap().contains("1 historical images"));
+
+    studio_call(&kernel, &mut serial, "save", json!({"target":"item","path":"outfit=coat","item":{"positive":"coarse wool coat"}})).await;
+    studio_call(&kernel, &mut serial, "delete", json!({"target":"item","path":"scene=market"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"use_settings","image":"#1"})).await;
+    let restored = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["draft"]["locked_from_image"] == "#1"
+    ).await;
+    assert!(restored["live_state"]["workbench"]["slot_rows"].as_array().unwrap().iter()
+        .any(|row| row["orphan"].is_object() || row["row_kind"] == "orphan_field"));
+    let modified: Vec<_> = restored["live_state"]["workbench"]["slot_rows"].as_array().unwrap().iter()
+        .filter(|row| row["modified"] == true).map(|row| row["label"].clone()).collect();
+    assert_eq!(modified, [json!("Scene")]);
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":hash}})).await;
+    let image = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    assert!(image["live_state"]["image"]["rows"].as_array().unwrap().iter()
+        .any(|row| row["note"].as_str().is_some_and(|note| note.contains("deleted since"))));
+    kernel.dispatch(run("studio-replay","generate",json!({"replay_of":"#1"}))).await.unwrap();
+    next_done(&mut events).await;
+    assert_eq!(backend.submitted.lock().unwrap()[1]["seed"], 8208);
+    kernel.dispatch(run("studio-upscale","upscale",json!({"image":"#1","scale":2}))).await.unwrap();
+    next_done(&mut events).await;
+    assert!(backend.submitted.lock().unwrap()[2]["input"].as_str().unwrap().starts_with("data:image/gif;base64,"));
+
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"fixed"})).await;
+    let fixed = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["fixed_message"] == "Fixed at 8 steps"
+    ).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"pinned"})).await;
+    let pinned = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["recipe_id"] == "pinned"
+    ).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"steps","value":99})).await;
+    let blocked = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["primary_issue"]["pointer"] == "/steps"
+    ).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"reset_param","field":"steps"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"mode","value":"compare"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_target","value":"Hat"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_values","value":["beret","none"]})).await;
+    studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["length"] == 2 && state["live_state"]["workbench"]["ready"] == true
+    ).await;
+    kernel.dispatch(run("studio-compare", "generate", json!({"from_workbench":true}))).await.unwrap();
+    next_done(&mut events).await;
+    let compare = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    let group = compare["recent_media_receipts"][0]["attachments"].as_array().unwrap();
+    assert_eq!(group.len(), 2);
+    assert_eq!(group[0]["meta"]["provenance"]["cell_label"], "Beret");
+    assert_eq!(group[0]["meta"]["provenance"]["group"], "Hat × 2 · seed 8208");
+    assert_eq!(group[1]["meta"]["provenance"]["cell_label"], "No hat");
+    assert_eq!(group[0]["meta"]["result"]["seed"], group[1]["meta"]["result"]["seed"]);
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"item","path":"character=mira"}})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"edit_attached_adapter","file":"fixture.safetensors",
+        "field":"scale","value":0.7})).await;
+    let library = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["detail"]["attached_adapters"][0]["scale"] == 0.7
+    ).await;
+    assert_eq!(library["live_state"]["detail"]["attached_adapters"][0]["words_mode"], "custom");
+    let cursor = compare["recent_media_receipts"][0].clone();
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_more","value":{
+        "before_ms":cursor["created_ms"],"before_node_id":cursor["call_node_id"]
+    }})).await;
+    let older = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    assert!(older["live_state"]["gallery"]["images"].as_array().unwrap().iter().any(|row|
+        row["blob_hash"] == hash && row["meta"]["provenance"]["picks"].is_array()));
+
+    let mut library_details = serde_json::Map::new();
+    for (target, path) in [("recipe", "portraits"), ("slot", "style"), ("adapter", "film")] {
+        studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":target,"path":path}})).await;
+        let state = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+        assert_eq!(state["live_state"]["detail"]["target"], target);
+        library_details.insert(format!("studio_library_{target}"), studio_overlay(state, Some(&hash), &["library", "changes", "detail"], false));
+    }
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"recipe","path":"portraits"}})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"delete_preview","target":"recipe","path":"portraits"})).await;
+    let deletion = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    studio_call(&kernel, &mut serial, "save", json!({"target":"slot","path":"accessory","slot":{
+        "label":"Accessories","selection":"multi","default":["scarf","gloves"],"items":[
+            {"id":"scarf","label":"Scarf","positive":"silk scarf"},
+            {"id":"gloves","label":"Gloves","positive":"leather gloves"},
+            {"id":"pin","label":"Lapel pin","positive":"silver pin"}
+        ]
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":"accessories","recipe":{
+        "name":"Accessories","slots":[{"slot_id":"accessory"}]
+    }})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"accessories"})).await;
+    let multi = studio_view(&kernel, &mut events, |state|
+        state["live_state"]["workbench"]["slot_rows"][0]["row_kind"] == "multi"
+    ).await;
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: addr.clone(), op: OpId("studio-agent-edit".into()), content: vec![ContentPart::Text {
+            text: json!({"studio_fixture_edit":true,"target":"item","path":"Scene / Rainy café",
+                "item":{"positive":"muted window light"}}).to_string(),
+        }], expected_head: None, turn_key: None, plan_implement: false,
+    }).await.unwrap();
+    next_done(&mut events).await;
+    let agent = studio_view(&kernel, &mut events, |state| state["live_state"]["changes"][0]["caller"] == "Agent").await;
+    let change_id = agent["live_state"]["changes"][0]["id"].clone();
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open_change","value":change_id})).await;
+    let agent = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    assert_eq!(agent["live_state"]["change"]["title"], "Scene / Rainy café");
+    assert_eq!(agent["live_state"]["change"]["lines"], json!([
+        "- Positive words · window light", "+ Positive words · muted window light"
+    ]));
+
+    let docs = kernel.plugin_documents(STUDIO, None).unwrap();
+    for i in 0..65 {
+        docs.put("workbench", &format!("draft-collision-{i}"), None,
+            json!({"adapter_overrides":{"fixture.safetensors":{"scale":0.8}}})).unwrap();
+    }
+    backend.adapter_renamed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let profile_before = docs.get("adapters", "film").unwrap().unwrap();
+    let relink = kernel.global_plugin_ui_call(STUDIO.into(), vf_harness::kernel::plugin_views::UiCall {
+        tool: "studio.save".into(), op_id: "over-limit-relink".into(),
+        args: json!({"target":"adapter","path":"film","adapter":{"relink_to":"fixture-renamed.safetensors"}}),
+        confirmed: false,
+    }).await.unwrap();
+    assert_eq!(relink["is_error"], true, "{relink}");
+    assert!(relink["content"].as_str().unwrap().contains("atomic limit is 64"));
+    assert_eq!(docs.get("adapters", "film").unwrap().unwrap(), profile_before);
+    assert!(docs.get("workbench", "draft-collision-0").unwrap().unwrap().value
+        ["adapter_overrides"].get("fixture.safetensors").is_some());
+
+    let ha = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = kernel.plugin_view_state(&addr.session, HOME).await.unwrap();
+            if state["recent_records"]["events"].as_array().is_some_and(|rows| rows.len() == 64) {
+                break state;
             }
+            events.next().await.expect("home plugin view event");
         }
-        // Keep the registration portable across workspaces.
+    }).await.unwrap();
+    let mut plugins = kernel.snapshot(&addr).unwrap().plugins;
+    for plugin in &mut plugins {
         let entry = plugin.as_object_mut().unwrap();
         entry.remove("plugin_path");
         entry.remove("manifest_path");
     }
+    kernel.shutdown().await;
+
+    let view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None)});
+    let mut overlays = json!({
+        "gallery": studio_overlay(compare.clone(), Some(&hash), &[], true),
+        "gallery_empty": studio_overlay(gallery_empty, None, &["workbench", "library", "changes"], true),
+        "studio_fixed": studio_overlay(fixed, Some(&hash), &["workbench"], false),
+        "studio_pinned": studio_overlay(pinned, Some(&hash), &["workbench"], false),
+        "studio_blocked": studio_overlay(blocked, Some(&hash), &["workbench"], false),
+        "studio_compare": studio_overlay(compare, Some(&hash), &["workbench"], true),
+        "studio_library": studio_overlay(library, Some(&hash), &["library", "changes", "detail"], false),
+        "studio_library_delete": studio_overlay(deletion, Some(&hash), &["library", "changes", "detail", "delete_preview"], false),
+        "studio_library_agent": studio_overlay(agent, Some(&hash), &["library", "changes", "detail", "change"], false),
+        "studio_multi": studio_overlay(multi, Some(&hash), &["workbench"], false),
+        "studio_image": studio_overlay(image, Some(&hash), &["image"], false),
+        "gallery_older": studio_overlay(older, Some(&hash), &["gallery"], false),
+        "studio_restored": studio_overlay(restored, Some(&hash), &["workbench"], false),
+        "offline": {"service_health": {"state": "starting"}},
+        "isolated": {"service_health": {"state":"quarantined", "crash_count":5, "span_s":21,
+            "reason":"service exited", "stderr":""}}
+    });
+    overlays.as_object_mut().unwrap().extend(library_details);
+    let local = json!({"value":0.75,"mount":"outfit","attached":"fixture.safetensors","build":true});
+    let studio = &view_state[STUDIO];
+    let views = &global["manifest"]["views"];
+    let image = "a1".repeat(32);
+    assert_studio_bindings(views, studio, &local, &image);
+    for (name, overlay) in overlays.as_object().unwrap() {
+        let mut state = apply_reference_overlay(studio, overlay);
+        if name == "gallery_older" { state["recent_media_receipts"] = json!([]); }
+        assert_studio_bindings(views, &state, &local, &image);
+    }
+    let home = plugins.iter().find(|entry| entry["plugin_id"] == HOME).unwrap();
+    let views = home["views"].as_array().unwrap();
+    assert_eq!(views.len(), 3);
+    for overlay in [json!({}), overlays["offline"].clone(), overlays["isolated"].clone()] {
+        let state = apply_reference_overlay(&view_state[HOME], &overlay);
+        for view in views {
+            let param = view["param"].as_str().map(|_| "lock.front_door");
+            assert_reference_bindings(view, &state, param, &local, None);
+        }
+    }
     let rendered = format!("{}\n", serde_json::to_string_pretty(&json!({
-        "plugins": plugins, "view_state": states, "overlays": overlays
+        "plugins": plugins, "global_plugins": [global], "view_state": view_state, "overlays": overlays,
     })).unwrap());
     let fixture = "reference-plugins.json";
     if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
@@ -729,104 +1077,73 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }
 }
 
-#[tokio::test]
-async fn image_studio_can_edit_and_rebuild_an_empty_catalog() {
-    use vf_harness::kernel::plugin_views::UiCall;
-    let (_dir, kernel, addr) = reference_kernel().await;
-    let call = |tool: &str, op: &str, args, confirmed| {
-        kernel.plugin_ui_call(addr.session.clone(), STUDIO.into(), UiCall {
-            tool: format!("studio.{tool}"), op_id: op.into(), args, confirmed,
-        })
-    };
-    let list = || async {
-        let reply = call("list_recipes", "", json!({}), false).await.unwrap();
-        assert_eq!(reply["is_error"], false);
-        serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
-    };
-    assert_eq!(list().await.as_array().unwrap().len(), 2);
-    let created = call("create_recipe", "create", json!({"name":" Dusk "}), false).await.unwrap();
-    let rows = list().await;
-    let id = rows[0]["id"].as_str().unwrap();
-    assert_eq!(created["content"], format!("Saved recipe Dusk with id {id}"));
-    assert_eq!(rows[0], json!({"id":id,"name":"Dusk","prompt":"","guidance":6}));
-
-    let edited = call("edit_recipe", "edit", json!({"id":id,"prompt":"Light through the window"}), false).await.unwrap();
-    assert_eq!(edited["content"], "Saved recipe Dusk");
-    assert_eq!(list().await[0], json!({"id":id,"name":"Dusk","prompt":"Light through the window","guidance":6}));
-    let bad = call("edit_recipe", "invalid", json!({"id":id,"guidance":16}), false).await.unwrap();
-    assert_eq!(bad, json!({"is_error":true,"content":"Guidance must be a number from 1 to 15"}));
-    let unconfirmed = call("delete_recipe", "delete-dusk", json!({"id":id}), false).await.unwrap();
-    assert_eq!(unconfirmed["reason"], "this action cannot be undone");
-    for recipe in [id, "portrait", "coast"] {
-        let deleted = call("delete_recipe", &format!("delete-{recipe}"), json!({"id":recipe}), true).await.unwrap();
-        assert_eq!(deleted["is_error"], false);
+fn studio_overlay(state: Value, hash: Option<&str>, sources: &[&str], media: bool) -> Value {
+    let mut state = canonical_studio_state(state, hash);
+    let mut overlay = json!({});
+    if !sources.is_empty() {
+        overlay["live_state"] = Value::Object(sources.iter().map(|source|
+            (source.to_string(), std::mem::take(&mut state["live_state"][source]))).collect());
     }
-    assert_eq!(list().await, json!([]));
-    call("create_recipe", "rebuild", json!({"name":"Dusk"}), false).await.unwrap();
-    let rows = list().await;
-    assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_ne!(rows[0]["id"], id);
-    kernel.shutdown().await;
+    if media {
+        overlay["recent_media_receipts"] = std::mem::take(&mut state["recent_media_receipts"]);
+    }
+    overlay
+}
+
+fn canonical_studio_state(mut state: Value, hash: Option<&str>) -> Value {
+    // Keep live output and data shapes. Only substitute volatile IDs and timestamps
+    // and the image bytes the visual fixture supplies through its resource loader.
+    state["rev"] = json!(1);
+    state["recent_ui_calls"] = json!([]);
+    state["recent_receipts"] = json!([]);
+    state["active_tasks"] = json!([]);
+    let mut serialized = state.to_string();
+    let colors = ["a1", "b2", "c3", "d4", "e5"];
+    for image in state["recent_media_receipts"].as_array().into_iter().flatten()
+        .flat_map(|row| row["attachments"].as_array().into_iter().flatten()) {
+        if let (Some(blob), Some(ordinal)) = (image["blob_hash"].as_str(), image["meta"]["ordinal"].as_u64()) {
+            serialized = serialized.replace(blob, &colors[(ordinal.saturating_sub(1) as usize) % colors.len()].repeat(32));
+        }
+    }
+    if let Some(hash) = hash {
+        serialized = serialized.replace(hash, &"a1".repeat(32));
+    }
+    let mut state: Value = serde_json::from_str(&serialized).unwrap();
+    if let Some(media) = state["recent_media_receipts"].as_array_mut() {
+        for (index, receipt) in media.iter_mut().enumerate() {
+            receipt["call_node_id"] = json!(100 - index);
+            receipt["created_ms"] = json!(100 - index);
+            receipt["session_uid"] = json!("studio-fixture");
+            receipt["summary"]["result_node_id"] = json!(200 - index);
+            receipt["summary"]["session_title"] = json!("Studio session");
+        }
+    }
+    if state["live_state"]["image"].is_object() {
+        let receipt = &mut state["live_state"]["image"]["receipt"];
+        *receipt = json!({"call_node_id":100,"session_uid":"studio-fixture","branch_id":"main"});
+    }
+    state
 }
 
 #[test]
-fn image_studio_recipe_replies_match_their_contract() {
+fn image_studio_worker_passes_the_domain_contract_in_quickjs() {
     let runtime = rquickjs::Runtime::new().unwrap();
     let context = rquickjs::Context::full(&runtime).unwrap();
-    let script = include_str!("../../../plugins/image-studio/worker.js");
-    let cases = [
-        ("list_recipes", json!({}), 0, "[]", false),
-        ("create_recipe", json!({"name":"Dusk"}), 0, "Saved recipe Dusk with id recipe-2", false),
-        ("edit_recipe", json!({"id":"recipe-2","prompt":"A quiet coast"}), 1, "Saved recipe Dusk", false),
-        ("delete_recipe", json!({"id":"recipe-2"}), 0, "Deleted recipe Dusk", false),
-        ("delete_recipe", json!({"id":"missing"}), 0, "No recipe has the id missing", true),
-        ("create_recipe", json!({"name":"  "}), 0, "A recipe name is required", true),
-        ("create_recipe", json!({"name":"x".repeat(81)}), 0, "A recipe name can have at most 80 characters", true),
-        ("create_recipe", json!({"name":"Dusk","prompt":"x".repeat(2001)}), 0, "A prompt can have at most 2000 characters", true),
-        ("create_recipe", json!({"name":"Dusk","guidance":16}), 0, "Guidance must be a number from 1 to 15", true),
-        ("edit_recipe", json!({"id":"saved"}), 0, "Pass a name, a prompt or a guidance value to change", true),
-        ("create_recipe", json!({"name":"Dusk"}), 2, "The recipes changed while saving. Try again.", true),
-        ("create_recipe", json!({"name":"Dusk"}), 0, "The catalog holds 100 recipes. Delete one first.", true),
-    ];
     context.with(|ctx| {
-        ctx.eval::<(), _>(r#"
-            const exports = {}
-            const frames = []
-            const host = { send: frame => frames.push(JSON.parse(frame)) }
-            let catalog = { rev: 1, value: [] }
-            function invoke(tool, args, conflicts) {
-              exports.service({ id: 1, method: "tool.call", params: { name: "studio." + tool, args } })
-              while (frames.length > 0) {
-                const frame = frames.shift()
-                if (!frame.method) return JSON.stringify(frame.result)
-                if (frame.method === "docs.get") {
-                  exports.service({ id: frame.id, result: catalog })
-                } else if (frame.method === "docs.put") {
-                  if (frame.params.expected_rev !== catalog.rev) throw new Error("unexpected revision")
-                  if (conflicts > 0) {
-                    conflicts--
-                    catalog = { ...catalog, rev: catalog.rev + 1 }
-                    exports.service({ id: frame.id, error: { message: "plugin document revision changed" } })
-                  } else {
-                    catalog = { rev: catalog.rev + 1, value: frame.params.value }
-                    exports.service({ id: frame.id, result: catalog })
-                  }
-                } else throw new Error(frame.method)
-              }
-            }
-        "#).unwrap();
-        ctx.eval::<(), _>(script).unwrap();
-        for (tool, args, conflicts, content, is_error) in cases {
-            if args["id"] == "saved" {
-                ctx.eval::<(), _>(r#"catalog.value = [{ id: "saved", name: "Saved", prompt: "", guidance: 6 }]"#).unwrap();
-            }
-            if content == "The catalog holds 100 recipes. Delete one first." {
-                ctx.eval::<(), _>(r#"catalog.value = Array.from({ length: 100 }, (_, i) => ({ id: "saved-" + i }))"#).unwrap();
-            }
-            let rendered: String = ctx.eval(format!("invoke({tool:?}, {args}, {conflicts})")).unwrap();
-            let reply = serde_json::from_str::<Value>(&rendered).unwrap();
-            assert_eq!(reply, json!({"content":content,"is_error":is_error}), "{tool} {args}");
-        }
+        let setup = r#"
+            const host = {}, exports = {}, reportsOut = []
+            const print = line => reportsOut.push(line)
+            Math.random = (() => {
+                let seed = 97
+                return () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296
+            })()
+        "#;
+        let worker = include_str!("../../../plugins/image-studio/worker.js");
+        let tests = include_str!("../../../plugins/image-studio/worker.test.js");
+        let result = ctx.eval::<(), _>(format!("{setup}\n{worker}\n{tests}"));
+        let reports = ctx.eval::<String, _>("reportsOut.join('\\n')").unwrap();
+        assert!(result.is_ok(), "{reports}\n{result:?}");
+        assert!(!reports.contains("not ok"), "{reports}");
     });
 }
 

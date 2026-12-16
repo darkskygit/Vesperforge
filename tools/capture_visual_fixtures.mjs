@@ -136,7 +136,7 @@ function serveStatic(root, missing) {
 
 // Renders one scene on an already booted fixture tab, lazily creating each needed demo bitmap
 // once per tab and stepping the fixture clock past entry motion.
-async function renderSceneInTab(scene, dark, width, height, images) {
+async function renderSceneInTab(scene, dark, width, height, images, loadImages) {
   window.__vfCaptureRender(false);
   const lang = scene === "cjk-mixed-prose" ? "zh-CN" : "en-US";
   document.documentElement.lang = lang;
@@ -152,6 +152,15 @@ async function renderSceneInTab(scene, dark, width, height, images) {
     advanceFixtureClock(1000);
     frame = window.__vfRenderNow();
   }
+  await loadImages(frame, images);
+  await document.fonts.ready;
+  window.__vfRenderNow();
+  // Wait two animation frames so Blink commits the painted canvas and DOM plates before capture.
+  await window.__vfAfterPaint();
+  return true;
+}
+
+async function loadDemoBitmaps(frame, images) {
   const needed = new Set();
   for (const layer of [frame?.scene?.commands ?? [], frame?.scene?.overlay ?? []]) {
     for (const cmd of layer) {
@@ -177,11 +186,6 @@ async function renderSceneInTab(scene, dark, width, height, images) {
       await window.__vfDemoImage(hash, await canvas.convertToBlob({ type: "image/png" }));
     }));
   }
-  await document.fonts.ready;
-  window.__vfRenderNow();
-  // Wait two animation frames so Blink commits the painted canvas and DOM plates before capture.
-  await window.__vfAfterPaint();
-  return true;
 }
 
 function mixedTextWidths() {
@@ -368,7 +372,7 @@ async function main() {
           const errors = taskIdx === 0 ? bootErrors : { console: [], page: [] };
           activeErrors = errors;
           const missedBefore = taskIdx === 0 ? bootMissed : missing.length;
-          await evaluate(`(${renderSceneInTab.toString()})(${JSON.stringify(scene)}, ${theme === "dark"}, ${width}, ${height}, ${imagesJson})`);
+          await evaluate(`(${renderSceneInTab.toString()})(${JSON.stringify(scene)}, ${theme === "dark"}, ${width}, ${height}, ${imagesJson}, ${loadDemoBitmaps.toString()})`);
           const textWidths = scene === "cjk-mixed-prose"
             ? await evaluate(`(${mixedTextWidths.toString()})()`) : null;
           for (const { size, mono, weight, offscreen, main } of textWidths ?? []) {
@@ -439,8 +443,16 @@ async function main() {
           }
           if (scene === "plugin-view-studio-recipes-offline") {
             assert(await evaluate(`!window.__vfLastFrame.scene.hit_regions.some(
-              hit => hit.action === "view:edit")`), "An offline plugin must disable recipe edits");
-            await captureClick("view:button", 's0/1/key:"portrait"', "recipe-open");
+              hit => hit.action === "view:edit")`), "An offline Library must disable asset edits");
+            await captureClick("global:tab", "image-studio/gallery", "gallery-open", async () => {
+              assert(await evaluate(`window.__vfLastFrame.scene.hit_regions.some(
+                hit => hit.action === "view:button" && hit.payload.startsWith("s0/0/key:"))`),
+                "Gallery must open from the cached reference receipts");
+              await evaluate(`(async () => {
+                await (${loadDemoBitmaps.toString()})(window.__vfLastFrame, ${imagesJson});
+                window.__vfRenderNow();
+              })()`);
+            });
           }
           const row = {
             ...(textWidths && { textWidths }),

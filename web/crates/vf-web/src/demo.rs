@@ -1035,10 +1035,17 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-empty", "plugin-view-full-form", "plugin-view-full-stage",
     "plugin-view-home-confirm", "plugin-view-home-devices", "plugin-view-home-events",
     "plugin-view-home-isolated", "plugin-view-home-starting", "plugin-view-offline",
-    "plugin-view-rows", "plugin-view-split", "plugin-view-studio-failure", "plugin-view-studio-gallery",
-    "plugin-view-studio-gallery-empty", "plugin-view-studio-gallery-full", "plugin-view-studio-recipe",
+    "plugin-view-rows", "plugin-view-split", "plugin-view-studio-blocked", "plugin-view-studio-build",
+    "plugin-view-studio-compare", "plugin-view-studio-create", "plugin-view-studio-failure",
+    "plugin-view-studio-fixed", "plugin-view-studio-gallery", "plugin-view-studio-gallery-empty",
+    "plugin-view-studio-gallery-full", "plugin-view-studio-image", "plugin-view-studio-issues",
+    "plugin-view-studio-library", "plugin-view-studio-library-adapter", "plugin-view-studio-library-agent",
+    "plugin-view-studio-library-profile", "plugin-view-studio-library-recipe", "plugin-view-studio-library-single",
+    "plugin-view-studio-library-slot", "plugin-view-studio-multi", "plugin-view-studio-parameters",
+    "plugin-view-studio-pinned", "plugin-view-studio-recipe",
     "plugin-view-studio-recipe-confirm", "plugin-view-studio-recipes", "plugin-view-studio-recipes-empty",
-    "plugin-view-studio-recipes-offline", "plugin-view-tabs-overflow",
+    "plugin-view-studio-recipes-offline", "plugin-view-studio-restored", "plugin-view-studio-slot-menu",
+    "plugin-view-studio-untitled", "plugin-view-tabs-overflow",
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
     "rail-groups", "rail-groups-collapsed", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
@@ -3483,6 +3490,81 @@ pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
     app.state.connection = if offline { ConnectionStatus::Reconnecting { retry_in_s: 3 } } else { ConnectionStatus::Connected };
 }
 
+fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &Value) {
+    use crate::global_stage::GlobalRoute;
+    use crate::state::ConnectionStatus;
+    use vf_harness_proto::events::ServiceHealthView;
+
+    app.apply_global_settings(
+        &json!({"host":{"can_sign_out":false}, "global_plugins":fixture["global_plugins"], "mcp_servers":[]})
+            .to_string(),
+    );
+    let (view, param, overlay) = match scene {
+        "plugin-view-studio-fixed" => ("create", None, Some("studio_fixed")),
+        "plugin-view-studio-blocked" | "plugin-view-studio-failure" => ("create", None, Some("studio_blocked")),
+        "plugin-view-studio-compare" => ("create", None, Some("studio_compare")),
+        "plugin-view-studio-issues" => ("issues", Some("footer".into()), Some("studio_blocked")),
+        "plugin-view-studio-pinned" => ("create", None, Some("studio_pinned")),
+        "plugin-view-studio-restored" => ("create", None, Some("studio_restored")),
+        "plugin-view-studio-multi" => ("create", None, Some("studio_multi")),
+        "plugin-view-studio-untitled" => ("create", None, Some("gallery_empty")),
+        "plugin-view-studio-library-recipe" => ("library", None, Some("studio_library_recipe")),
+        "plugin-view-studio-library-slot" => ("library", None, Some("studio_library_slot")),
+        "plugin-view-studio-library-profile" => ("library", None, Some("studio_library_adapter")),
+        "plugin-view-studio-library-single" => ("library-asset", Some("recipe:portraits".into()), Some("studio_library_recipe")),
+        "plugin-view-studio-library-agent" => ("library", None, Some("studio_library_agent")),
+        "plugin-view-studio-recipe-confirm" => ("library-asset", Some("recipe:portraits".into()), Some("studio_library_delete")),
+        "plugin-view-studio-library" | "plugin-view-studio-library-adapter" |
+        "plugin-view-studio-recipes" | "plugin-view-studio-recipes-offline" =>
+            ("library", None, Some("studio_library")),
+        "plugin-view-studio-recipes-empty" => ("library", None, Some("gallery_empty")),
+        "plugin-view-studio-gallery" | "plugin-view-studio-gallery-full" =>
+            ("gallery", None, Some("gallery")),
+        "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
+        "plugin-view-studio-image" => ("image", Some("a1".repeat(32)), Some("studio_image")),
+        _ => ("create", None, None),
+    };
+    let mut state = fixture["view_state"]["image-studio"].clone();
+    if let Some(key) = overlay {
+        for (field, value) in fixture["overlays"][key].as_object().expect("studio fixture overlay") {
+            if field == "live_state" {
+                state[field].as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
+            } else {
+                state[field] = value.clone();
+            }
+        }
+    }
+    app.state.boundary.service_health("image-studio", ServiceHealthView::Running);
+    app.state.plugin_view_data.insert("image-studio".into(), state);
+    app.global.route = Some(GlobalRoute::Page { plugin: "image-studio".into(), view: view.into(), param });
+    app.global.origin = app.active_rail_uid().map(str::to_owned);
+    app.global.parent_view = [("image", "gallery"), ("library-asset", "library")].into_iter()
+        .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()));
+    let instance = crate::view_renderer::instance("image-studio", view, None);
+    if scene == "plugin-view-studio-build" {
+        app.state.set_local_value(&instance, "build", json!(true));
+    } else if scene == "plugin-view-studio-slot-menu" {
+        app.page_interaction.menu = Some(r#"side3/0/key:"character""#.into());
+    }
+    let scroll = match scene {
+        "plugin-view-studio-build" => 350.0,
+        "plugin-view-studio-parameters" => 620.0,
+        "plugin-view-studio-fixed" => 620.0,
+        _ => 0.0,
+    };
+    app.page_interaction.sidebar_scroll = scroll;
+    app.global.scroll = if scene == "plugin-view-studio-library-adapter" {
+        let instance = crate::view_renderer::instance("image-studio", "library", None);
+        app.state.set_local_value(&instance, "attached", json!("fixture.safetensors"));
+        1100.0
+    } else { scroll };
+    app.state.connection = if scene == "plugin-view-studio-recipes-offline" {
+        ConnectionStatus::Reconnecting { retry_in_s: 3 }
+    } else {
+        ConnectionStatus::Connected
+    };
+}
+
 fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
     use crate::app::{UiEvent, plugin_pages::PluginRequest};
     use crate::state::{ClientIntent, ConnectionStatus};
@@ -3490,24 +3572,20 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
 
     let fixture: Value = serde_json::from_str(include_str!("../../../fixtures/plugins/reference-plugins.json"))
         .expect("reference plugins");
-    let plugins = fixture["plugins"].as_array().expect("reference plugin registrations");
-    for id in ["image-studio", "home-assistant"] {
-        let registration = plugins.iter().find(|entry| entry["plugin_id"] == id).expect("reference plugin");
-        app.state.register_plugin_entry(serde_json::from_value(registration.clone()).expect("reference plugin registration"));
+    if !scene.starts_with("plugin-view-home-") {
+        studio_reference_demo(app, scene, &fixture);
+        return;
     }
-    let home = scene.starts_with("plugin-view-home-");
-    let plugin = if home { "home-assistant" } else { "image-studio" };
+    let plugin = "home-assistant";
+    let registration = fixture["plugins"].as_array().unwrap().iter()
+        .find(|entry| entry["plugin_id"] == plugin).expect("reference plugin");
+    app.state.register_plugin_entry(serde_json::from_value(registration.clone()).expect("reference plugin registration"));
     let (view, param, overlay) = match scene {
         "plugin-view-home-confirm" => ("device", Some("lock.front_door"), None),
         "plugin-view-home-events" => ("events", None, None),
         "plugin-view-home-starting" => ("devices", None, Some("offline")),
         "plugin-view-home-isolated" => ("devices", None, Some("isolated")),
-        "plugin-view-studio-recipe" | "plugin-view-studio-recipe-confirm" | "plugin-view-studio-failure" => ("recipe", Some("portrait"), None),
-        "plugin-view-studio-recipes" | "plugin-view-studio-recipes-offline" => ("recipes", None, None),
-        "plugin-view-studio-recipes-empty" => ("recipes", None, Some("recipes_empty")),
-        "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
-        _ if home => ("devices", None, None),
-        _ => ("gallery", None, Some("gallery")),
+        _ => ("devices", None, None),
     };
     let stage = |view: &str, param: Option<&str>| RightStageMode::PluginPanel {
         plugin_id: plugin.into(), view_id: view.into(), param: param.map(str::to_owned),
@@ -3515,7 +3593,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
     app.right_stage = stage(view, param);
     app.state.connection = ConnectionStatus::Connected;
     if param.is_some() {
-        app.plugin_views.parents.push(stage(if home { "devices" } else { "recipes" }, None));
+        app.plugin_views.parents.push(stage("devices", None));
     }
     app.prepare_plugin_frame();
     let request = std::mem::take(&mut app.frame_intents).into_iter().find_map(|intent| match intent {
@@ -3530,15 +3608,9 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         kind: PluginRequest::ViewState, plugin_id: plugin.into(), request, status: 200, payload: payload.to_string(),
     });
     app.prepare_plugin_frame();
-    if scene == "plugin-view-studio-recipes-offline" {
-        app.state.connection = ConnectionStatus::Reconnecting { retry_in_s: 3 };
-    }
     app.diff_scroll_y = if scene == "plugin-view-home-events" { 2800.0 } else { 0.0 };
-    app.plugin_views.overflow = scene == "plugin-view-tabs-overflow";
     let (action, status, payload) = match scene {
         "plugin-view-home-confirm" => ("s0/a0", 409, json!({"code":"confirm_required", "reason":"lock always asks"})),
-        "plugin-view-studio-recipe-confirm" => ("s0/a0", 409, json!({"code":"confirm_required", "reason":"this action cannot be undone"})),
-        "plugin-view-studio-failure" => ("s0/2", 200, json!({"is_error":true, "content":"Guidance must be a number from 1 to 15"})),
         _ => return,
     };
     let (_, view) = app.state.plugin_pages()
@@ -4001,7 +4073,7 @@ mod workbench_tests {
 pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
     use crate::global_stage::{GlobalRoute, SettingsTab};
     use crate::state::PluginRegistration;
-    use vf_harness_proto::ext::{DocsSpec, PluginCapabilities, PluginTool, ServiceSpec};
+    use vf_harness_proto::ext::{PluginCapabilities, PluginTool, ServiceSpec};
 
     if name.starts_with("global-workbench") {
         let fixture: Value = serde_json::from_str(include_str!("../../../fixtures/plugins/workbench.json"))
@@ -4099,47 +4171,19 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
     };
     let mut global_plugins = Vec::new();
     if size > 0 {
-        let mut studio = reference("image-studio");
-        for view in &mut studio.views {
-            for source in view.data.values_mut() {
-                if let Some(name) = source.strip_prefix("docs.workspace.") {
-                    *source = format!("docs.user.{name}");
-                }
-            }
+        let mut studio = fixture["global_plugins"][0].clone();
+        if name == "global-page-return" {
+            // Compose is a host capability. Use a separate fixture action to keep
+            // the new-session target covered when this plugin uses direct runs.
+            studio["manifest"]["views"][0]["spec"]["sidebar"] = json!([]);
+            studio["manifest"]["views"][0]["spec"]["footer"] = Value::Null;
+            studio["manifest"]["views"][0]["spec"]["sections"] = json!([{
+                "kind":"section", "actions":[{"kind":"button","label":"Open draft",
+                    "primary":true,"action":{"kind":"compose","text":"A study of window light"}}]
+            }]);
         }
-        global_plugins.push(installed(
-            "image-studio",
-            "Image Studio",
-            "1.2.0",
-            &studio.content_hash,
-            &studio.views,
-            &PluginCapabilities {
-                tools: [
-                    "studio.list_recipes",
-                    "studio.create_recipe",
-                    "studio.edit_recipe",
-                    "studio.delete_recipe",
-                    "studio.generate",
-                ]
-                .into_iter()
-                .map(|name| PluginTool::Name(name.into()))
-                .collect(),
-                slots: vec!["page".into()],
-                service: Some(ServiceSpec::default()),
-                docs: Some(DocsSpec {
-                    user: vec!["recipes".into()],
-                    ..Default::default()
-                }),
-                tasks: vec!["vf.image".into()],
-                ..Default::default()
-            },
-            Value::Null,
-        ));
-        let mut view_state = fixture["view_state"]["image-studio"].clone();
-        view_state["user_docs"] = std::mem::take(&mut view_state["workspace_docs"]);
-        app.state
-            .plugin_view_data
-            .insert("image-studio".into(), view_state);
+        global_plugins.push(studio);
+        app.state.plugin_view_data.insert("image-studio".into(), fixture["view_state"]["image-studio"].clone());
     }
 
     let home = reference("home-assistant");
@@ -4209,7 +4253,7 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
     };
     app.global.route = Some(match name {
         "global-draft-replaced" | "global-page-direct" | "global-page-return" => {
-            page("image-studio", "recipe", Some("portrait"))
+            page("image-studio", "create", None)
         }
         "global-rail-eight" | "global-rail-more" => page("tasks", "devices", None),
         "global-settings-empty"

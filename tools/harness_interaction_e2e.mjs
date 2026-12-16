@@ -171,7 +171,14 @@ function modelServer(state) {
     try {
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: MOCK_MODELS }));
+        const studioModels = state.studioReady ? [{
+          id: "studio-image", kind: "image", family: "fixture", image_capabilities: {
+            steps: { default: 24, min: 1, max: 50 }, cfg: { default: 4, min: 1, max: 12 },
+            samplers: ["euler", "er_sde"], supports_loras: true, supports_negative_prompt: true,
+            weights_digest: "fixture-weights",
+          },
+        }] : [];
+        res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [...MOCK_MODELS, ...studioModels] }));
         return;
       }
       // The harness reads one model snapshot while a chat response head is pending.
@@ -187,19 +194,38 @@ function modelServer(state) {
         res.end(JSON.stringify({ status: "estimated", input_tokens: 1200, reusable_tokens: 900 }));
         return;
       }
+      if (req.method === "GET" && req.url.startsWith("/vf/v1/loras")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: [] }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/vf/v1/image-jobs/plan") {
+        let body = "";
+        for await (const part of req) body += part;
+        const request = JSON.parse(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ valid: true, issues: [],
+          effective: { model: request.model, width: 320, height: 224, prompt_tokens: 12 },
+          estimated_memory: { peak_bytes: 1200000000 } }));
+        return;
+      }
       if (req.method === "POST" && req.url === "/vf/v1/image-jobs") {
         let body = "";
         for await (const part of req) body += part;
         const request = JSON.parse(body);
         assert.equal(request.cfg, 9);
-        assert.equal(request.prompt, "Reference portrait");
+        assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
+        if (state.referenceVariant) assert(Number.isSafeInteger(request.seed) && request.seed !== 8208);
+        else assert.equal(request.seed, 8208);
+        state.referenceRequest = request;
         res.writeHead(202, { "content-type": "application/json" });
         res.end(JSON.stringify({ id: "reference", status: "queued" }));
         return;
       }
       if (req.method === "GET" && req.url === "/vf/v1/image-jobs/reference") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: "reference", status: "completed", asset_id: "reference", result: { elapsed_ms: 320 } }));
+        res.end(JSON.stringify({ id: "reference", status: "completed", asset_id: "reference", result: { elapsed_ms: 320, width: 320, height: 224, seed: state.referenceRequest?.seed,
+          weights_digest: "fixture-weights", effective: { model: "studio-image", cfg: 9, steps: 24, sampler: "euler" }, loras: [] } }));
         return;
       }
       if (req.method === "GET" && req.url === "/vf/v1/assets/reference") {
@@ -275,10 +301,10 @@ function modelServer(state) {
       ] : null;
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
       const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("Use studio.generate") ? [
-        { call: ["studio.generate", { prompt: "Reference portrait", guidance: 9 }] },
+        { call: ["studio.generate", { prompt: "Reference portrait", params: { cfg: 9, seed: 8208 } }] },
         { text: "The reference image is ready." },
       ] : lastUser.includes("Save a recipe named Window Study") ? [
-        { call: ["studio.create_recipe", { name: "Window Study", prompt: "Morning light on the floor" }] },
+        { call: ["studio.save", { target: "recipe", recipe: { name: "Window Study", prefix: { positive: "Morning light on the floor" } } }] },
         { text: "Saved the Window Study recipe." },
       ] : lastUser.includes("DETAIL_RUN") ? [
         { think: Array.from({ length: 80 }, (_, i) => `Thought line ${i + 1}.`).join("\n"),
@@ -421,11 +447,15 @@ async function main() {
     const workspace = join(tmp, "workspace");
     await mkdir(workspace);
     await writeFile(join(workspace, "fixture.txt"), "before\n");
+    const studioHome = join(tmp, "home");
+    const studioInstall = join(studioHome, "plugins", "image-studio");
+    await mkdir(join(studioHome, "plugins"), { recursive: true });
+    await cp(new URL("../plugins/image-studio", import.meta.url), studioInstall, { recursive: true });
     const token = "fictional-interaction-fixture";
     server = launch(harnessBin, [
       "serve", "--listen", "127.0.0.1:0", "--base-url", model, "--model", "mock-1", "--protocol", "chat",
       "--data-dir", join(tmp, "data"), ...(webDir ? ["--web-dir", webDir] : []), "--permission-mode", "full-access",
-    ], { env: { ...process.env, VF_HARNESS_TOKEN: token, VF_HARNESS_API_KEY: "" } });
+    ], { env: { ...process.env, VESPERFORGE_HOME: studioHome, VF_HARNESS_TOKEN: token, VF_HARNESS_API_KEY: "" } });
     const base = await until("harness address", () => {
       assert.equal(server.exit, null, server.output);
       return server.output.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
@@ -2532,59 +2562,47 @@ async function main() {
     const pluginWorkspace = join(tmp, "reference-plugins");
     const installed = join(pluginWorkspace, ".vf", "plugins");
     await mkdir(installed, { recursive: true });
-    for (const id of ["image-studio", "home-assistant"]) {
-      await cp(new URL(`../plugins/${id}`, import.meta.url), join(installed, id), { recursive: true });
-    }
+    await cp(new URL("../plugins/home-assistant", import.meta.url), join(installed, "home-assistant"), { recursive: true });
     const pluginSession = await api("/v1/sessions", { cwd: pluginWorkspace });
     const pluginBranch = `/v1/sessions/${pluginSession.session}/branches/main`;
     const pluginPath = id => `/v1/sessions/${pluginSession.session}/plugins/${id}`;
-    const pluginTab = async (page) => {
+    const pluginTab = async page => {
       if (!await hit("view:page", page)) await click("view:overflow");
       await click("view:page", page);
     };
-    for (const id of ["image-studio", "home-assistant"]) {
-      const snapshot = await api(pluginBranch);
-      const entry = snapshot.plugins.find(entry => entry.plugin_id === id);
-      assert(entry?.needs_trust, `Missing reference plugin ${id}`);
-      await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: `trust-${id}`,
-        view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: id, content_hash: entry.content_hash } });
-    }
+    const snapshot = await api(pluginBranch);
+    const entry = snapshot.plugins.find(entry => entry.plugin_id === "home-assistant");
+    assert(entry?.needs_trust, "Missing Home Assistant");
+    await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: "trust-home-assistant",
+      view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: "home-assistant", content_hash: entry.content_hash } });
     await open(pluginSession);
-    await click("topbar:cmdk");
-    await cdp.send("Input.insertText", { text: "Recipes" });
-    await click("view:page", "image-studio/recipes");
-    const portrait = 's0/1/key:"portrait"';
-    await click("view:button", portrait);
-    await until("dynamic recipe title", () => hasText("Portrait"));
-    await click("inspector:maximize");
-    check(Boolean(await hit("composer:send")) || !(await evaluate("vfObserved.frame.composer_disabled")),
-      "full stage keeps the Command Deck available");
-    await shot("studio-recipe-full");
-    await key("Escape", "Escape", 27);
-    await click("view:slide", "s0/2");
-    const recipe = async () => (await api(`${pluginPath("image-studio")}/view-state`)).workspace_docs.recipes.catalog;
-    const edited = await until("recipe revision advanced after dragging guidance", async () => {
-      const doc = await recipe();
-      return doc.rev > 1 && doc.value[0].guidance !== 6 ? doc : null;
-    });
-    await click("view:edit", "s0/1");
-    check(await evaluate(`document.activeElement?.id === "vf-ephemeral-textarea" && document.activeElement.value.includes("\\n")`),
-      "a multiline recipe prompt uses the native textarea");
-    const nUi = () => evaluate(`performance.getEntriesByType("resource").filter(entry => entry.name.endsWith("/ui-call")).length`);
-    const beforeBlur = await nUi();
-    await evaluate("document.activeElement.blur(); true");
-    await waitFrames();
-    check(await nUi() === beforeBlur && (await recipe()).rev === edited.rev, "unchanged recipe blur makes no request");
-    await click("view:button", "s0/a0");
-    await until("delete confirmation", () => hasText("Delete Portrait?"));
-    check(await hasText("this action cannot be undone") && (await recipe()).rev === edited.rev,
-      "delete confirmation holds the recipe revision and displays the host reason");
-    await key("Escape", "Escape", 27);
-    check(!await hit("view:confirm") && (await recipe()).rev === edited.rev, "Escape cancels without applying the edit");
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
-    await click("view:button", "s0/a1");
-    check(await evaluate(`!vfObserved.frame.composer_disabled && document.activeElement?.id === "vf-composer" &&
-      document.activeElement.value.includes("Use studio.generate")`), "390px Generate closes the drawer and focuses the composed prompt");
+    state.studioReady = true;
+    const studio = "/v1/plugins/image-studio";
+    let studioOp = 0;
+    const studioTool = async (tool, args, confirmed = false) => {
+      const result = await api(`${studio}/ui-call`, { tool: `studio.${tool}`, args, confirmed, op_id: `studio-${++studioOp}` });
+      assert.equal(result.is_error, false, JSON.stringify(result));
+      return result;
+    };
+    await studioTool("save", { target: "slot", path: "scene", slot: {
+      label: "Scene", default: ["cafe"], items: [
+        { label: "Café", id: "cafe", positive: "warm lamp" },
+        { label: "Market", id: "market", positive: "red lanterns" },
+      ],
+    } });
+    await studioTool("save", { target: "recipe", path: "portrait", recipe: {
+      name: "Portrait", model: "studio-image", prefix: { positive: "Reference portrait" },
+      slots: [{ slot_id: "scene" }], params: { cfg: 9, seed: 8208 },
+    } });
+    await studioTool("workbench", { op: "switch", value: "portrait" });
+    await studioTool("workbench", { op: "prompt", value: "Window light" });
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    if (!await hit("global:plugin", "image-studio")) await click("topbar:sidebar");
+    await click("global:plugin", "image-studio");
+    await until("global Create page shows the composed recipe", () => hasText("Portrait"));
+    await until("Generate becomes available after planning", () => hit("view:button", "footer/primary"));
+    await shot("studio-create");
+
     state.referenceImage = Buffer.from(await evaluate(`(() => {
       const canvas = document.createElement("canvas");
       canvas.width = 320;
@@ -2596,89 +2614,81 @@ async function main() {
       context.fillRect(32, 24, 112, 176);
       return canvas.toDataURL("image/png").split(",")[1];
     })()`), "base64");
-    await click("composer:send");
-    const imageReceipts = `${pluginPath("image-studio")}/receipts`;
-    const generated = await until("reference image is committed", async () => {
-      const rows = await api(`${imageReceipts}?limit=64`);
+    const requestsBeforeGenerate = state.requests.length;
+    await click("view:button", "footer/primary");
+    const imageReceipts = `${studio}/receipts?with_attachments=true&limit=64`;
+    const generated = await until("Image Studio commits the first image", async () => {
+      const rows = await api(imageReceipts);
       return rows.length ? rows : null;
     });
-    await waitIdle(pluginSession, "reference image run ends");
-    check(generated.length === 1 && generated[0].attachments.length === 1, "the reference worker returns a backend image receipt");
-    const streamThumbnail = `${generated[0].call_node_id}:0`;
-    const preview = await until("generated image appears in the stream", () => hit("viewer:open", streamThumbnail));
-    check(preview.rect.w === 320 && preview.rect.h === 224, "the stream preview fits the generated image at its original size");
-    const streamBlob = `/blob/${generated[0].attachments[0].blob_hash}`;
-    await until("stream requests and receives its image", () => evaluate(
-      `performance.getEntriesByName(location.origin + ${JSON.stringify(streamBlob)})
+    await waitIdle(pluginSession, "direct image run ends");
+    check(state.requests.length === requestsBeforeGenerate, "Generate does not call the chat model");
+    check(generated[0].attachments.length === 1 && generated[0].attachments[0].meta.ordinal === 1,
+      "global Image Studio commits an ordinal and receipt");
+    const firstImage = generated[0].attachments[0];
+    await click("global:tab", "image-studio/gallery");
+    await until("Gallery shows the completed image from SSE", () => hasText("#1"));
+    await shot("studio-gallery");
+    const tile = await until("gallery exposes an image page action", () => hit("view:button", 's0/0/key:1'));
+    await click(tile.action, tile.payload);
+    await until("single image page shows replay control", () => hasText("Replay exactly"));
+    await until("image page requests the stored blob", () => evaluate(
+      `performance.getEntriesByName(location.origin + "/blob/${firstImage.blob_hash}")
         .some(entry => entry.initiatorType === "fetch" && entry.responseStatus === 200)`));
-    await click("viewer:open", streamThumbnail);
-    check(Boolean(await hit("viewer:close")), "the live stream thumbnail opens the viewer");
-    await key("Escape", "Escape", 27);
-    await until("stream lightbox closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:closing")));
-    await shot("stream-studio-image-live");
-    const { stdout: oldestReceipt } = await execFile("python3", ["-c", `
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    session, ts, summary = db.execute("SELECT session_id, created_ms, summary_json FROM plugin_receipt_index WHERE call_node_id=?", (sys.argv[2],)).fetchone()
-    for _ in range(69):
-        node = db.execute("INSERT INTO node(session_id, kind, created_ms) VALUES (?, 'tool_call', ?)", (session, ts - 1)).lastrowid
-        db.execute("INSERT INTO plugin_receipt_index VALUES (?, 'image-studio', 'studio.generate', ?, 'main', 'done', ?, ?)", (node, session, ts - 1, summary))
-    print(db.execute("SELECT min(call_node_id) FROM plugin_receipt_index WHERE session_id=? AND created_ms<?", (session, ts)).fetchone()[0])
-`, join(tmp, "data", "harness.sqlite"), String(generated[0].call_node_id)]);
+    await shot("studio-image");
+    const clickStudioRow = async label => {
+      const row = await until(`Image Studio action ${label}`, () => evaluate(`(() => {
+        const scene = vfObserved.frame?.scene;
+        const labels = scene?.commands.filter(command => command.op === "text" && command.text === ${JSON.stringify(label)}) ?? [];
+        if (!labels.length) return null;
+        return scene.hit_regions.find(({ action, rect }) => action === "view:button" &&
+          labels.some(copy => copy.x >= rect.x && copy.x < rect.x + rect.w && copy.y >= rect.y && copy.y < rect.y + rect.h)) ?? null;
+      })()`));
+      await click(row.action, row.payload);
+    };
+    await clickStudioRow("Keep");
+    await until("Keep updates the image receipt", async () => (await api(imageReceipts))[0].attachments[0].pinned);
+    await clickStudioRow("Use settings");
+    await until("Use settings adopts the first image", async () =>
+      (await api(`${studio}/view-state`)).user_docs.workbench["draft-portrait"].value.locked_from_image === "#1");
+    state.referenceVariant = true;
+    const requestsBeforeVary = state.requests.length;
+    await click("view:button", "s0/a0");
+    await until("Vary commits four images from the frozen settings", async () =>
+      (await api(imageReceipts))[0].attachments.length === 4);
+    await waitIdle(pluginSession, "direct Vary ends");
+    check(state.requests.length === requestsBeforeVary, "Vary does not call the chat model");
+    await click("global:tab", "image-studio/create");
+    await until("Use settings locks the originating seed", () => hasText("Seed locked"));
+    await click("global:tab", "image-studio/library");
+    await until("Library shows the saved recipe", () => hasText("Portrait"));
+    for (const width of [640, 390]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: false });
+      await until(`the ${width}px frame is active`, () => evaluate(`vfObserved.frame?.scene.width === ${width}`));
+      await clickStudioRow("Portrait");
+      await until(`Library opens recipe details at the top at ${width}px`, () => hasText("Recipe prefix"));
+      await shot(`studio-library-detail-${width}`);
+      await click("global:back", "image-studio");
+      await until("Library returns to its recipe list", () => hasText("New recipe"));
+    }
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-    await click("topbar:details");
-    await click("view:overflow");
-    await shot("plugin-tabs-overflow");
-    await pluginTab("image-studio/gallery");
-    await click("view:image", generated[0].attachments[0].blob_hash);
-    check(Boolean(await hit("viewer:close")), "a gallery tile opens a large image preview");
-    await key("Escape", "Escape", 27);
-    await until("gallery lightbox closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:closing")));
-    await shot("studio-gallery-split");
-    await click("inspector:maximize");
-    await until("gallery full stage", async () => (await hit("inspector:bg"))?.rect.w > 1000);
-    await shot("studio-gallery-full");
+    await studioTool("workbench", { op: "delete_preview", target: "recipe", path: "portrait" });
+    await studioTool("delete", { target: "recipe", path: "portrait" }, true);
+    await until("recipe deletion is reflected in Library", () => hasText("No recipes yet"));
+    const deleted = (await api(`${studio}/view-state`)).recent_records.changes.find(row => row.payload.type === "change");
+    await studioTool("save", { target: "undo", change_id: deleted.id });
+    await until("Undo restores the recipe", () => hasText("Portrait"));
+    await shot("studio-library");
+    await click("global:return");
+    await open(pluginSession);
     const wheelPlugin = async () => {
       const [x, y] = center(await hit("inspector:bg"));
       await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: 18000 });
       await waitFrames();
     };
-    await wheelPlugin();
-    await until("gallery requested the next cursor", () => evaluate(`performance.getEntriesByType("resource").some(entry =>
-      entry.name.includes("/plugins/image-studio/receipts?before_ms=") && entry.responseStatus === 200)`));
-    await wheelPlugin();
-    await until("oldest gallery tile is visible", () => hasText(`Image ${oldestReceipt.trim()}`));
-    check(true, "the gallery appends all 6 remaining images");
-    await key("Escape", "Escape", 27);
-    await until("gallery split restored", async () => (await hit("inspector:bg"))?.rect.w < 600);
-    await pluginTab("image-studio/recipes");
-    await click("view:button", portrait);
-    await click("view:button", "s0/a0");
-    await click("view:confirm");
-    await until("confirmed recipe deletion", async () => !(await recipe()).value.some(entry => entry.id === "portrait"));
-    await until("recipe deletion returns to the list", () => hit("view:edit", "s0/0"));
-    await click("view:button", 's0/1/key:"coast"');
-    await click("view:button", "s0/a0");
-    await until("last recipe confirmation", () => hasText("Delete Coast?"));
-    await click("view:confirm");
-    await until("empty recipe list", () => hasText("No recipes yet"));
-    await click("view:edit", "s0/0");
-    await cdp.send("Input.insertText", { text: "Evening coast" });
-    await key("Enter", "Enter", 13);
-    await until("new recipe appears", () => hasText("Evening coast"));
-    check((await recipe()).value[0]?.prompt === "", "new recipe keeps the default empty prompt");
-    const viewReads = () => evaluate(`performance.getEntriesByType("resource").filter(entry =>
-      entry.name.endsWith("/plugins/image-studio/view-state")).length`);
-    const recipeRows = async () => (await hits())
-      .filter(({ action, payload }) => action === "view:button" && payload.startsWith("s0/1/key:"));
-    const rowsBeforeChat = (await recipeRows()).length;
-    const readsBeforeChat = await viewReads();
-    await sendPrompt("Save a recipe named Window Study");
-    await until("chat creates a recipe on the open page", async () =>
-      (await recipeRows()).length === rowsBeforeChat + 1 && await hasText("Window Study"));
-    await waitIdle(pluginSession, "the recipe tool turn ends");
-    check(await viewReads() === readsBeforeChat, "the open Recipes page gains the chat recipe without a reload");
-    await pluginTab("home-assistant/devices");
+    await click("topbar:cmdk");
+    await cdp.send("Input.insertText", { text: "Devices" });
+    await click("view:page", "home-assistant/devices");
     await until("room list", () => hasText("Front Door"));
     await shot("home-devices");
     await click("view:button", 's0/0/key:"lock.front_door"');
