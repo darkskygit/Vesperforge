@@ -274,20 +274,17 @@ Array attention_single_row_cohort(const Model& model,
     const auto& weights = model.weights;
     const int width = x.shape(0);
     const int ratio = cfg.compress_ratio(layer);
-    const int swa_stride = cfg.packed_swa_bytes_per_row();
     const auto rotate = [&](const Array& rows, bool inverse = false) {
         return rope::apply_partial_traditional_gpu(rows, inv_freqs, positions, cfg.rope_head_dim, inverse);
     };
     const Array q_rot = rotate(q);
-    const Array swa_packed = quant::pack_fp8_ue8m0_gpu(rotate(wkv), cfg.swa_main_group_size);
-
-    std::vector<Array> swa_sources;
-    swa_sources.reserve(width);
+    std::vector<PagedSwaRing*> swa_rings;
+    swa_rings.reserve(static_cast<size_t>(width));
     for (int i = 0; i < width; ++i) {
-        auto& ring = sessions[i]->swa_rings[static_cast<size_t>(layer)];
-        ring.write_rows_gpu(starts[i], mx::slice(swa_packed, {i, 0}, {i + 1, swa_stride}));
-        swa_sources.push_back(ring.ring_array());
+        swa_rings.push_back(&sessions[static_cast<size_t>(i)]->swa_rings[static_cast<size_t>(layer)]);
     }
+    std::vector<Array> swa_sources = swa_write_cohort_gpu(
+        wkv, inv_freqs, starts, swa_rings, cfg.rope_head_dim, cfg.swa_main_group_size);
 
     std::vector<Array> roots;
     auto* profile_roots = active_profile ? &roots : nullptr;

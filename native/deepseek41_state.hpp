@@ -629,6 +629,8 @@ struct SwaRingPage {
 
     SwaRingPage(int num_slots, int stride)
         : packed_bytes(mx::zeros({num_slots, stride}, mx::uint8)), slots(num_slots) {}
+    SwaRingPage(Array bytes, int num_slots)
+        : packed_bytes(std::move(bytes)), slots(num_slots) {}
     SwaRingPage(const SwaRingPage& other)
         : packed_bytes(mx::copy(other.packed_bytes)), slots(other.slots) {}
 };
@@ -699,6 +701,30 @@ public:
     // Zero-copy direct GPU array (zero concatenation).
     Array ring_array() const {
         return page_->packed_bytes;
+    }
+
+    // True when this ring exclusively owns its evaluated contiguous GPU buffer with no active
+    // COW marks or external array handles, so a multi-output primitive may donate it in place.
+    bool is_donatable_exclusive() const {
+        return page_ && page_.use_count() == 1 &&
+               page_->packed_bytes.is_available() &&
+               page_->packed_bytes.flags().row_contiguous &&
+               page_->packed_bytes.is_donatable();
+    }
+
+    // Replace the backing ring array after a batched GPU update while preserving COW marks.
+    void replace_ring_gpu(Array new_packed_bytes, int start_pos, int count = 1) {
+        if (count <= 0) {
+            return;
+        }
+        if (page_.use_count() > 1) {
+            page_ = std::make_shared<SwaRingPage>(std::move(new_packed_bytes), ring_size_);
+        } else {
+            page_->packed_bytes = std::move(new_packed_bytes);
+        }
+        if (start_pos + count > length_) {
+            length_ = start_pos + count;
+        }
     }
 
     Array read_chronological_eval() const {
