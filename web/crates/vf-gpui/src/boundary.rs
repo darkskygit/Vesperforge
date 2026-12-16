@@ -392,6 +392,18 @@ impl SlotBoundaryRegistry {
         rec.state
     }
 
+    /// Restores the breaker reported for an installed plugin.
+    pub fn report_breaker(&mut self, plugin_id: &str, hash: &str, strikes: u8, quarantined: bool) {
+        let max_strikes = self.max_strikes;
+        let record = self.ensure_record(plugin_id, hash);
+        record.strikes = if quarantined { max_strikes } else { strikes };
+        if quarantined {
+            record.state = PluginHealthState::BreakerOpen;
+        } else if strikes > 0 && record.state == PluginHealthState::Healthy {
+            record.state = PluginHealthState::Degraded;
+        }
+    }
+
     pub fn is_blocked(&self, plugin_id: &str, content_hash: &str) -> bool {
         let key = PluginHashKey {
             plugin_id: plugin_id.to_owned(),

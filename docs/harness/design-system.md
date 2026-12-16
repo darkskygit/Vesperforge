@@ -302,6 +302,14 @@ Plugins declare pages in the `page` slot. Each page renders in the Right Stage a
 
 At 390 px the page uses 44 px control targets. Offline pages keep local changes, navigation and composing available. Plugin calls are disabled.
 
+### 7.1 Global pages
+
+The run rail ends in a fixed, divided list of user-installed plugin pages and Settings, with 16 px icons and rows of 32 px or 44 px for touch. Sort plugins by title. With five or more entries show three and a More row with the remaining count. Promote the active plugin into the third slot. Safe mode dims plugin entries. The list scrolls independently of the fixed rows.
+
+A global page takes the central and right stage. Its topbar shows the sidebar key, page owner, top-level tabs, search and the host menu. Phones put search in the rail and tabs in a second 44 px row. Tabs use the page overflow menu when space is short. The return row below the topbar shows the originating session and its current run state. Click it, press Esc with no surface or text field active, or use browser Back to return to the same session, branch, scroll position and inspector. The session stream stays connected. An archived origin no longer appears. The page and session addresses can share a URL.
+
+General shows Theme, Glass and Notify when away. Plugins shows Everywhere and the originating workspace, with status, version, a short hash, capabilities and manage actions. Center settings and form rows in the 680 px reading column. A page action that replaces draft text offers Undo for six seconds. A primary Compose action with a session origin also offers In new session.
+
 ## 8. Ring 0 host islands and plugin health
 
 ### 8.1 Ring 0 host islands
@@ -316,12 +324,10 @@ Host menu:
 
 ```text
 +--------------------------------------+
-| Theme            [System|Light|Dark] |  30
-| Glass                   [Auto|Solid] |  30
-| Notify when away               (o )  |  30
-| ------------------------------------ |   9
 | Safe mode                      (o )  |  30
 | Open Recovery                     ↗  |  30
+| ------------------------------------ |   9
+| All plugins                          |  30
 +--------------------------------------+
 ```
 
@@ -329,13 +335,12 @@ The host menu, the session row menu and the Deck menus share a solid `float` mat
 
 | Part | Spec |
 |---|---|
-| Surface | Width 256 (420 with plugin records, at most viewport width - 16), right aligned to the menu button, 4 px below the topbar, down to at most 16 px above the viewport bottom with internal scroll. Colors come from the built-in `Palette2026`, so no theme override reaches it. Height 167 in the common case. The menu rests on a solid CSS plate in the primary layer. Above a dialog or narrow drawer it draws a solid surface on the overlay canvas. While a security dialog is open the menu button is drawn above its scrim so Safe mode and Recovery stay one click away. Plugin rows use the built-in colors too. Closes on `Esc`, outside click or a click on the menu button. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
-| Rows | Labels start 12 px into the menu. `Theme` with a segmented control (`System`, `Light`, `Dark`), `Glass` with a segmented control (`Auto`, `Solid`), `Notify when away` with a switch, a separator, `Safe mode` with a switch and `Open Recovery` with a 12 px `External` icon in `fg3`. The switch rows and `Open Recovery` are clickable over their whole width. |
-| Segmented control | A 22 px groove with radius 6 lays `control_well` over its parent surface. The selected segment uses the parent surface color and a 1 px `line2` border, inset 2, radius 4, that slides over `M_HOVER`. The light groove has at least 1.10 to 1 contrast against the menu surface. `Meta` 11 Medium labels, 9 px side padding, `fg1` chosen and `fg2` otherwise, `fg1` on hover. Selection stays neutral. |
+| Surface | Width 256 (420 with plugin records, at most viewport width - 16), right aligned to the menu button, 4 px below the topbar, down to at most 16 px above the viewport bottom with internal scroll. Colors come from the built-in `Palette2026`, so no theme override reaches it. Height 107 in the common case. The menu rests on a solid CSS plate in the primary layer. Above a dialog or narrow drawer it draws a solid surface on the overlay canvas. While a security dialog is open the menu button is drawn above its scrim so Safe mode and Recovery stay one click away. Plugin rows use the built-in colors too. Closes on `Esc`, outside click or a click on the menu button. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
+| Rows | Labels start 12 px into the menu. Safe mode is a switch. Open Recovery has a 12 px External icon. All plugins opens Settings › Plugins. Each row takes clicks over its whole width. |
 | Switch | 28 by 16 with radius 8. The off track uses the same recess and a 1 px `line2` border. Its 12 px knob uses the parent surface color. The on track uses neutral `fg1` with a `bg1` knob. The knob slides over `M_HOVER`. |
 | Conditional rows | Each under its own separator, after the rows above. Use a 6 px status dot. Reconnecting uses `amber_dot` and a `Reconnect` key. Sign in uses `red` and a `Sign in` key that opens Recovery. An unavailable session or team uses `red` and a label naming that target. Other errors use `red`, the error message and a `Reconnect` key. The read-only status for an unavailable target has no key. With `can_sign_out`, show `Sign out` in `red`. A healthy connection takes no row. |
-| Plugins | Only outside Safe mode and only when plugin records exist. Under a separator: "Plugins" `Meta` weight 500 `fg3`, then the counts with their state colors, in a 28 px row. |
-| Groups | Isolated, Rolled back, Degraded, Needs trust, Disabled, then Healthy folded as "> N healthy". Group labels in `Meta` 11 `fg3`, like the rail's group labels. |
+| Plugins | Only outside Safe mode and only when plugins need attention. Under a separator: "Plugins" `Meta` weight 500 `fg3`, then the counts with their state colors, in a 28 px row. |
+| Groups | Isolated, Rolled back, Degraded and Needs trust. Group labels in `Meta` 11 `fg3`, like the rail's group labels. |
 | Row | Line 1, 28 px: light icon in state color, plugin id `sm` weight 500, hash = first 7 hex of `content_hash` in mono `xs` `ink-3` (hidden below 400 px menu width to give the plugin id room), state words `sm` in state color. Line 2, 20 px: failure reason `sm` `ink-3`: slot, diagnostic code, JSON pointer and strike count with time span. Line 3: actions, right aligned, 24 px buttons, gap 2u. Rows separate with a 1 px `line`, omitted after the last visible row. |
 | Reset (isolated) | Clears the 3 strikes for this exact `(plugin_id, content_hash)` and loads it again. If it fails 3 more times it is isolated again. Outline button. |
 | Reload (isolated, rolled back) | Reads the plugin files again and runs the 4 stage `plugin_reload`. A new content hash starts with zero strikes. A new hash that needs trust goes to Needs trust instead. Secondary button (`well` fill). |
@@ -670,7 +675,7 @@ A solo turn opens under `Details` from its receipt, prompt actions or an expande
 
 `Copy as Markdown` and `Export Markdown` sit in the Rail row menu between `Rename` and `Archive`, and in `Mod+K` for the open session. Both write the conversation of the branch as Markdown: the title as a heading, then each turn with its prompt as a quote and its reply text. Copy puts it on the clipboard. Export saves a `.md` file named after the title with no dialog. A session that is not open is read from its `main` branch snapshot first.
 
-The host menu has a `Notify when away` switch, off by default. Turning it on asks the browser for permission the first time, and a refusal turns it off again. While it is on and the page is hidden, the same events that mark the tab also show a system notification with the marked title. The choice is kept in the browser.
+Settings › General has a `Notify when away` switch, off by default. Turning it on asks the browser for permission the first time, and a refusal turns it off again. While it is on and the page is hidden, the same events that mark the tab also show a system notification with the marked title. The choice is kept in the browser.
 
 ### 9.10 Message search in `Mod+K`
 
@@ -873,6 +878,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | Open recovery | Opens `/recovery` in the same tab. |
 
 ## 11. Keyboard map
+
+`Mod+,` opens Settings. On a global page, `Esc` returns to the originating session after menus and text fields release it.
 
 `Mod` is `Cmd` on macOS and `Ctrl` elsewhere. A keycap drawn in the interface shows the platform form: `⌘` on macOS and `Ctrl+` on other platforms, so `Mod+Enter` draws as `⌘↵` or `Ctrl+↵`. This document draws the macOS form. Reserved keys are handled before any plugin keymap and cannot be rebound.
 

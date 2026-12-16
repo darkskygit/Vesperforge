@@ -216,6 +216,7 @@ pub fn render_workbench_frame(
     app.fold.prompt_menu = prompt_menu;
     let topbar_h = crate::topbar::height(vw, coarse);
 
+    let global = app.global.route.clone();
     let has_team = app.team.is_some();
     let current_uid_owned = app.active_rail_uid().map(ToOwned::to_owned);
     let current_uid = current_uid_owned.as_deref();
@@ -223,7 +224,7 @@ pub fn render_workbench_frame(
         false
     } else {
         app.rail_open_override.unwrap_or_else(|| {
-            !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
+            global.is_some() || !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
         })
     };
     let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
@@ -236,7 +237,7 @@ pub fn render_workbench_frame(
     }
     let active_right = app.right_stage.clone();
     let member_session = app.state.is_read_only_member();
-    let right_drawer_open = active_right.is_drawer();
+    let right_drawer_open = global.is_none() && active_right.is_drawer();
     let right_open = !narrow && right_drawer_open;
     let security_dialog_open = app.has_blocking_dialog();
     let palette_open = app.command_palette_open;
@@ -250,7 +251,7 @@ pub fn render_workbench_frame(
     // input instead of dropping it.
     let deck_disabled = app.address_loading || app.team_create.is_some()
         || app.team.as_ref().is_some_and(|team| team.snapshot.archived);
-    let composer_blocked = overlay_obscuring || deck_disabled;
+    let composer_blocked = overlay_obscuring || deck_disabled || global.is_some();
 
     let force_full_frame = std::mem::take(&mut app.force_full_frame);
     let mut plates = crate::ui::surface::Plates::default();
@@ -332,7 +333,15 @@ pub fn render_workbench_frame(
     // Anchor 2: Solid Ring 0 Topbar
     let active_branch_id_str = app.state.active_branch_id().unwrap_or("main");
     let process_opacity = app.processes.update_chip(process_count, app.now_ms, app.reduced_motion);
-    let (topbar_rect, process_anchor) = render_topbar(
+    let mut global_tabs = None;
+    let (topbar_rect, process_anchor) = if let Some(route) = &global {
+        let (rect, tabs) = crate::global_stage::topbar(
+            app, &mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            Rect::new(left_w, 0.0, vw - left_w, topbar_h), route, touch, keys,
+        );
+        global_tabs = tabs;
+        (rect, None)
+    } else { render_topbar(
         &mut scene,
         &pal,
         &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -355,10 +364,10 @@ pub fn render_workbench_frame(
         vw,
         coarse,
         keys,
-    );
+    ) };
 
     // Reload strip below topbar when plugins are reloading or failed
-    if !has_team {
+    if !has_team && global.is_none() {
         crate::ring0::render_reload_strip(
             &app.state,
             Rect::new(left_w, topbar_rect.bottom() + 8.0, (vw - left_w).max(200.0), 32.0),
@@ -379,7 +388,7 @@ pub fn render_workbench_frame(
     let diff_pending_revert = app.pending_diff_revert.as_ref()
         .map(|pending| (pending.path.clone(), pending.hunk_idx, pending.started_ms));
 
-    let plugin_panel = matches!(active_right, RightStageMode::PluginPanel { .. });
+    let plugin_panel = global.is_none() && matches!(active_right, RightStageMode::PluginPanel { .. });
     let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
     let changes_maximized = !narrow && !plugin_panel && app.inspector_maximized;
     let drawer_w = if narrow {
@@ -401,7 +410,7 @@ pub fn render_workbench_frame(
     );
     app.right_stage_metrics = Default::default();
     app.page_frame = Default::default();
-    let right = app.presence.get(&PresenceKey::RightDrawer).and_then(|entry| {
+    let right = app.presence.get(&PresenceKey::RightDrawer).filter(|_| global.is_none()).and_then(|entry| {
         let PresenceSnapshot::Right(mode) = entry.snapshot else { return None };
         Some((mode.clone(), entry.progress, SurfaceMotion::new(&entry, (vw, 0.0), 0.0, false, &scene)))
     });
@@ -519,7 +528,7 @@ pub fn render_workbench_frame(
         || app.sessions.menu.is_some()
         || app.viewer.is_open();
 
-    let selection_enabled = !is_empty
+    let selection_enabled = global.is_none() && !is_empty
         && !app.has_modal_overlay()
         && !app.address_loading
         && !app.processes.open
@@ -528,7 +537,20 @@ pub fn render_workbench_frame(
     app.selection_bounds = Rect::default();
     if !selection_enabled { app.selection.set_spans(Vec::new()); }
 
-    if is_empty {
+    if global.is_some() {
+        active_deck_rect = None;
+        crate::global_stage::render_body(app, &mut scene, &pal, &mut plates, stage, touch);
+        if let Some(overflow) = global_tabs {
+            let (rect, max) = crate::ui::tabs::overflow_menu(&mut scene, &pal, overflow,
+                app.plugin_views.overflow_scroll, touch, &mut plates);
+            app.register_scroll("plugin_tabs", rect, ScrollAxes::Vertical,
+                app.plugin_views.overflow_scroll, max, true);
+        }
+        if let Some((rect, max)) = app.page_frame.choice_scroll {
+            app.register_scroll("plugin_choice", rect, ScrollAxes::Vertical,
+                app.page_interaction.menu_scroll, max, true);
+        }
+    } else if is_empty {
         app.stream_paint = None;
         app.btw.rect = None;
         app.sync_presence(PresenceKey::Btw, None, true, SpringSpec::OVERLAY);
@@ -1137,6 +1159,7 @@ pub fn render_workbench_frame(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &toast.text, toast.tone, action.as_ref(), vw, vh, topbar_h, stage.right(),
             narrow && (right_drawer_open || (archive && app.panels.drawer_left_open)),
+            touch,
             opaque, if modal { FloatDepth::Nested } else { FloatDepth::Base }, &mut plates,
         ));
         motion.plates(&mut plates, first, dpr);
@@ -1557,11 +1580,22 @@ fn paint_rail(
         plates.track_drawer(rect, viewport);
         if motion.open { crate::ui::block_hits(scene, viewport, "rail:scrim"); }
     }
+    let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let active_uid = app.active_rail_uid().map(str::to_owned);
-    motion.paint(scene, |scene| render_run_rail(
-        scene, pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-        &mut app.sessions, &app.state, rect, is_empty, active_uid.as_deref(), app.now_ms, narrow, app.modality.coarse_pointer, keys,
-    ));
+    let touch = narrow || app.modality.coarse_pointer;
+    let plugins = crate::global_stage::rail_plugins(&app.state);
+    let footer_h = crate::global_stage::rail_height(plugins.len(), touch);
+    let global = app.global.route.is_some();
+    let more = motion.paint(scene, |scene| {
+        render_run_rail(
+            scene, pal, &measure, &mut app.sessions, &app.state, rect, is_empty,
+            active_uid.as_deref(), app.now_ms, narrow, touch, keys, footer_h, !global,
+        );
+        crate::global_stage::render_rail(&app.state, &app.global, scene, pal, &measure, rect, &plugins, touch, plates)
+    });
+    if motion.open && let Some((rect, max)) = more {
+        app.register_scroll("global_rail", motion.rect(rect), ScrollAxes::Vertical, app.global.more_scroll, max, true);
+    }
     if motion.open {
         app.register_scroll("rail", motion.rect(app.sessions.list_rect), ScrollAxes::Vertical,
             app.sessions.scroll_y, app.sessions.max_scroll_y, narrow);
@@ -1596,6 +1630,7 @@ fn render_top_right_toast(
     topbar_h: f32,
     stage_right: f32,
     narrow_drawer_open: bool,
+    touch_action: bool,
     opaque: bool,
     depth: FloatDepth,
     plates: &mut crate::ui::surface::Plates,
@@ -1603,9 +1638,9 @@ fn render_top_right_toast(
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let ui_tm = TypeRole::Ui.metrics();
-    let close_w = 24.0;
+    let close_w = crate::tokens::pointer_size(24.0, touch_action);
     let action_w = action
-        .map(|a| measurer.measure_weighted(&a.label, ui_tm.size, false, FontWeight::Medium) + 20.0)
+        .map(|a| crate::tokens::pointer_size(measurer.measure_weighted(&a.label, ui_tm.size, false, FontWeight::Medium) + 20.0, touch_action) + if touch_action { 8.0 } else { 0.0 })
         .unwrap_or(0.0);
     let avail_w = if narrow_drawer_open { vw } else { stage_right };
     let max_text_w = (avail_w - 32.0 - 28.0 - close_w - action_w).clamp(120.0, 440.0);
@@ -1615,7 +1650,8 @@ fn render_top_right_toast(
         .map(|l| measurer.measure_width(l, ui_tm.size, false))
         .fold(0.0_f32, f32::max);
     let tw = text_w + 28.0 + action_w + close_w;
-    let th = 16.0 + ui_tm.line_height * lines.len().max(1) as f32;
+    let text_h = ui_tm.line_height * lines.len().max(1) as f32;
+    let th = (16.0 + text_h).max(close_w);
     let (rx, ry) = if narrow_drawer_open {
         ((vw - 16.0 - tw).max(16.0), (vh - 16.0 - th).max(topbar_h + 12.0))
     } else {
@@ -1625,10 +1661,11 @@ fn render_top_right_toast(
     let is_danger = tone == crate::state::ToastTone::Danger;
     let text_col = if is_danger { pal.red } else { pal.fg1 };
     float(scene, pal, r, FloatKind::Toast { danger: is_danger, opaque }, depth, plates);
+    crate::ui::block_hits(scene, r, "toast:bg");
     for (i, line) in lines.iter().enumerate() {
         scene.text(
             r.x + 14.0,
-            r.y + 8.0 + ui_tm.line_height * i as f32,
+            r.y + (th - text_h) * 0.5 + ui_tm.line_height * i as f32,
             line,
             text_col,
             ui_tm.size,
@@ -1642,12 +1679,14 @@ fn render_top_right_toast(
     if let Some(act) = action {
         let btn_w = action_w - 8.0;
         let btn_r = Rect::new(r.right() - close_w - 10.0 - btn_w, r.y + (th - 24.0) * 0.5, btn_w, 24.0);
+        let target = Rect::new(btn_r.x, r.y + (th - close_w) * 0.5, btn_w, close_w);
         crate::ui::button::button(scene, pal, btn_r, ButtonKind::Secondary.style().compact(), &act.label,
-            ButtonHit::new(&act.action, act.payload.clone()));
+            ButtonHit { target: touch_action.then_some(target), ..ButtonHit::new(&act.action, act.payload.clone()) });
     }
-    let close = Rect::new(r.right() - close_w - 6.0, r.y + 6.0, close_w, close_w);
-    crate::ui::button::icon_button(scene, pal, close, ButtonKind::Ghost.style().compact(),
-        vf_gpui::scene::IconId::X, ButtonHit::new("toast:dismiss", ""), ("Dismiss notification", None));
+    let close = Rect::new(r.right() - close_w - 6.0, r.y + if touch_action { (th - close_w) * 0.5 } else { 6.0 }, close_w, close_w);
+    let face = if touch_action { close.inset(10.0, 10.0) } else { close };
+    crate::ui::button::icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(),
+        vf_gpui::scene::IconId::X, ButtonHit { target: touch_action.then_some(close), ..ButtonHit::new("toast:dismiss", "") }, ("Dismiss notification", None));
     scene.set_layer(prev);
 }
 

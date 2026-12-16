@@ -57,6 +57,7 @@ mod actions;
 mod turn_detail;
 mod composer_flow;
 mod draft_flow;
+mod global_pages;
 mod keys;
 pub(crate) mod plugin_pages;
 mod team_flow;
@@ -188,6 +189,8 @@ fn scroll_region(id: &str, rect: Rect, axes: ScrollAxes, offset: f32, max: f32, 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    GlobalRoute { route: Option<crate::global_stage::GlobalRoute> },
+    GlobalSettings { payload: String },
     PluginReply {
         kind: plugin_pages::PluginRequest,
         plugin_id: String,
@@ -656,6 +659,7 @@ impl Default for ShellPanels {
 
 /// Top-level browser client application coordinating GPUI and domain state.
 pub struct VfWebApp {
+    pub(crate) global: crate::global_stage::GlobalStage,
     pub theme: ThemeTokenStore,
     pub mode: ThemeMode,
     pub state: ClientState,
@@ -1025,6 +1029,7 @@ impl VfWebApp {
             rollback_retry: None,
             rollback_queued: None,
             undo_toast: None,
+            global: Default::default(),
             archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
@@ -1163,6 +1168,9 @@ impl VfWebApp {
         self.page_interaction = PageInteraction::default();
         self.plugin_offline_since_ms = None;
         self.plugin_views = Default::default();
+        self.global = Default::default();
+        let fixture_plugins: Vec<_> = self.state.global_plugins().map(|p| p.plugin_id.clone()).collect();
+        for plugin in fixture_plugins { self.state.remove_plugin_entry(&plugin); }
         for plugin in ["studio", "image-studio", "home-assistant"] { self.state.remove_plugin_entry(plugin); }
         self.team = None;
         self.launchpad_team = None;
@@ -1629,6 +1637,15 @@ impl VfWebApp {
             self.composer.slash_menu_open = name == "slash-with-skills";
         }
         self.load_btw_search_demo(name);
+        if name.starts_with("global-") {
+            crate::demo::global_demo(self, name);
+            if name == "global-draft-replaced" {
+                let session = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
+                let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+                self.composer.set_draft_text(&session, &branch, "Compare the retry traces".into());
+                self.compose_from_view("Generate a studio portrait by a tall window".into(), false, &mut Vec::new());
+            }
+        }
     }
 
 
@@ -3949,6 +3966,8 @@ impl VfWebApp {
                 if dy > 0.0 && max_y - y <= 1.0 { self.transcript_scroll.follow_tail = true; }
             }
             "rail" => self.sessions.scroll_by(dy),
+            "global_stage" => self.global.scroll = y,
+            "global_rail" => self.global.more_scroll = y,
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
@@ -3981,7 +4000,8 @@ impl VfWebApp {
     }
 
     fn plugin_page_accepts_keys(&self) -> bool {
-        matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. })
+        (matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Page { .. }))
+            || self.global.route.is_none() && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }))
             && !self.has_drawer_blocking_overlay() && !self.state.has_pending_approval()
     }
 
@@ -4156,6 +4176,8 @@ impl VfWebApp {
             return intents;
         }
         match event {
+            UiEvent::GlobalRoute { route } => self.set_global_route(route),
+            UiEvent::GlobalSettings { payload } => self.apply_global_settings(&payload),
             UiEvent::PluginReply { kind, plugin_id, request, status, payload } => {
                 self.plugin_reply(kind, plugin_id, request, status, serde_json::from_str(&payload).unwrap_or_default(), &mut intents);
             }
@@ -5457,7 +5479,7 @@ impl VfWebApp {
     fn toggle_sidebar_left(&mut self) {
         if self.last_viewport.0 >= crate::tokens::NARROW_BREAKPOINT {
             let current = self.rail_open_override.unwrap_or_else(|| {
-                !crate::rail::should_auto_collapse_rail(
+                self.global.route.is_some() || !crate::rail::should_auto_collapse_rail(
                     &self.sessions,
                     self.team.is_some(),
                     self.active_rail_uid(),

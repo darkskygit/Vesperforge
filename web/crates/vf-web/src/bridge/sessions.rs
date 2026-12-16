@@ -111,6 +111,18 @@ pub fn build_palette_items(
             payload: cmd.label.clone(),
         });
     }
+    for (title, target) in [("General", "/general"), ("Plugins", "/plugins")] {
+        out.push(PaletteItem {
+            group: PaletteGroup::Commands, title: title.into(), tag: Some("Settings".into()),
+            residency: None, right_meta: None, action: "global:tab".into(), payload: target.into(),
+        });
+    }
+    out.extend(state.global_plugins().filter(|plugin| !state.safe_mode && !plugin.disabled)
+        .flat_map(|plugin| plugin.views.iter().filter(|view| view.param.is_none()).map(|view| PaletteItem {
+            group: PaletteGroup::Commands, title: view.title.clone(), tag: Some(plugin.title().into()),
+            residency: None, right_meta: None, action: "global:tab".into(),
+            payload: format!("{}/{}", plugin.plugin_id, view.id),
+        })));
     out.extend(state.plugin_pages().filter(|(_, view)| view.param.is_none()).map(|(plugin, view)| PaletteItem {
         group: PaletteGroup::Commands, title: view.title.clone(), tag: Some(plugin.title().into()),
         residency: None, right_meta: None, action: "view:page".into(),

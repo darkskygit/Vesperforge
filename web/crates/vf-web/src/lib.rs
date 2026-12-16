@@ -14,6 +14,7 @@ pub mod demo;
 pub mod dialogs;
 pub mod draft_store;
 pub mod inspector;
+mod global_stage;
 pub mod launchpad;
 pub mod lightbox;
 pub mod layout_row;

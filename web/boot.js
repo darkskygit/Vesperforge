@@ -313,7 +313,90 @@ function syncUrlLocation(sessionUid, branchId, teamId = null) {
   } else {
     url.searchParams.delete("branch");
   }
-  window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+function globalRoute(url) {
+  const settings = url.searchParams.get("settings");
+  if (settings !== null) {
+    return { kind: "settings", tab: settings === "plugins" ? "plugins" : "general" };
+  }
+  const target = url.searchParams.get("page");
+  if (!target) return null;
+  const [plugin, view, extra] = target.split("/");
+  if (!plugin || !view || extra !== undefined) return null;
+  return { kind: "page", plugin, view, param: url.searchParams.get("param") };
+}
+
+function writeGlobalRoute(route) {
+  const url = new URL(window.location.href);
+  const wasGlobal = globalRoute(url) !== null;
+  for (const key of ["settings", "page", "param"]) url.searchParams.delete(key);
+  if (route?.kind === "settings") url.searchParams.set("settings", route.tab);
+  if (route?.kind === "page") {
+    url.searchParams.set("page", route.plugin + "/" + route.view);
+    if (route.param != null) url.searchParams.set("param", route.param);
+  }
+  const address = url.pathname + url.search + url.hash;
+  // All global tabs share one history entry so Back returns to the session.
+  if (route && !wasGlobal) window.history.pushState({ vfGlobal: true }, "", address);
+  else window.history.replaceState(route ? window.history.state : null, "", address);
+}
+
+async function restoreHistoryRoute() {
+  if (!client) return;
+  const url = new URL(window.location.href);
+  const session = url.searchParams.get("session");
+  const branch = url.searchParams.get("branch") || "main";
+  const team = url.searchParams.get("team");
+  if (team && /^\d+$/.test(team) && Number(team) !== client.active_team_id()) {
+    await loadTeamSnapshot(Number(team));
+  } else if (session && (session !== client.active_session_uid() || branch !== client.active_branch_id())) {
+    await loadBranchSnapshot(session, branch);
+  }
+  await dispatchAndExecute({ type: "global_route", route: globalRoute(url) });
+}
+
+let globalSettingsRequest = 0;
+const globalPluginWrites = new Set();
+
+async function readGlobalSettings(generation = addressGeneration) {
+  const request = ++globalSettingsRequest;
+  const response = await fetch("/v1/settings", { cache: "no-store", credentials: "same-origin" }).catch(() => null);
+  if (!response || !client || generation !== addressGeneration || request !== globalSettingsRequest) return;
+  if (response.status === 401) {
+    requireSignIn(generation);
+  } else if (response.ok) {
+    const payload = await response.text().catch(() => "");
+    if (generation === addressGeneration && request === globalSettingsRequest && payload) {
+      canLoadImages = true;
+      await dispatchAndExecute({ type: "global_settings", payload });
+    }
+  }
+}
+
+async function writeGlobalPlugin(intent, generation) {
+  const plugin = intent.plugin_id;
+  if (globalPluginWrites.has(plugin) || generation !== addressGeneration) return;
+  globalPluginWrites.add(plugin);
+  try {
+    const reload = intent.kind === "reload_global_plugin";
+    const url = reload ? `/v1/plugins/${encodeURIComponent(plugin)}/reload` : "/v1/settings";
+    const response = await fetch(url, {
+      method: "POST", credentials: "same-origin",
+      ...(reload ? {} : { headers: { "content-type": "application/json" },
+        body: jsonBody({ plugin_id: plugin, enabled: intent.enabled }) }),
+    }).catch(() => null);
+    if (generation !== addressGeneration || !client) return;
+    if (response?.status === 401) requireSignIn(generation);
+    else if (response?.ok) await readGlobalSettings(generation);
+    else {
+      client.push_toast(response ? errorMessage(await response.text().catch(() => ""), response.status) : "Could not update plugin");
+      scheduleRender();
+    }
+  } finally {
+    globalPluginWrites.delete(plugin);
+  }
 }
 
 function isSafeSurfaceEntrypoint(ep) {
@@ -1834,7 +1917,7 @@ const intentBranchPath = (intent) => branchPath(intent.session_uid, intent.branc
 const sessionDiffPath = (intent) => `${sessionPath(intent)}/diff`;
 const memberPath = (intent) => `${teamPath(intent.team_id)}/members/${encodeURIComponent(intent.session_uid)}`;
 const reviewPath = (intent) => `${intentBranchPath(intent)}/review`;
-const pluginPath = (intent) => `${sessionPath(intent)}/plugins/${encodeURIComponent(intent.plugin_id)}`;
+const pluginPath = (intent) => `${intent.session_uid ? sessionPath(intent) : "/v1"}/plugins/${encodeURIComponent(intent.plugin_id)}`;
 const responseMessage = ({ data, status }, fallback) => data?.message || (status ? `HTTP ${status}` : fallback);
 const responseText = ({ text, status, transportError }) =>
   text || jsonBody({ message: transportError || `HTTP ${status}` });
@@ -1855,6 +1938,7 @@ function sessionRule(restored) {
   };
 }
 
+let composingNewSession = false;
 const newSession = {
   scope: "generation", method: "POST", url: () => "/v1/sessions", settleOnUnauthorized: true,
   body: (i) => i.kind === "new_worktree_session" ? { cwd: i.cwd, worktree: true } : { cwd: i.cwd },
@@ -1866,7 +1950,14 @@ const newSession = {
         message: responseMessage(res, `The ${label} could not be created.`) }, true, res.status !== 401);
       return;
     }
+    if (i.kind === "compose_new_session") writeGlobalRoute(null);
     const loaded = await loadBranchSnapshot(opened.session, opened.branch || "main");
+    if (loaded && i.kind === "compose_new_session") {
+      const generation = addressGeneration;
+      const intents = JSON.parse(client.settle_compose_new_session(i.text, i.submit));
+      for (const intent of intents) await executeIntent(intent, generation);
+      scheduleRender();
+    }
     if (loaded && i.kind === "new_team_launchpad" && client?.activate_team_launchpad(opened.session)) {
       scheduleRender();
       await executeIntent({ kind: "focus_composer" });
@@ -2128,6 +2219,36 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeBid = client ? client.active_branch_id() : "main";
 
   switch (intent.kind) {
+    case "clear_session_address":
+      if (intentGeneration !== addressGeneration) break;
+      flushDrafts();
+      abortAddressLoad();
+      closeEventStream();
+      addressGeneration += 1;
+      connectionTarget = null;
+      syncUrlLocation(null, "main");
+      break;
+    case "set_global_route":
+      writeGlobalRoute(intent.route);
+      if (intent.route?.tab === "plugins") void readGlobalSettings(intentGeneration);
+      break;
+    case "return_from_global":
+      if (window.history.state?.vfGlobal && globalRoute(new URL(window.location.href))) {
+        window.history.back();
+      } else {
+        writeGlobalRoute(null);
+      }
+      break;
+    case "set_global_plugin_enabled":
+    case "reload_global_plugin":
+      await writeGlobalPlugin(intent, intentGeneration);
+      break;
+    case "compose_new_session":
+      if (composingNewSession) break;
+      composingNewSession = true;
+      try { await requestHttp(newSession, intent, intentGeneration, activeSid); }
+      finally { composingNewSession = false; }
+      break;
     case "focus_composer":
     case "focus_composer_at_end":
       focusComposer = intent.kind;
@@ -3730,6 +3851,7 @@ async function boot() {
       bootRing0.style.display = "none";
     }
     wireDomListeners();
+    window.addEventListener("popstate", restoreHistoryRoute);
     if (document.hidden) dispatchAndExecute({ type: "visibility", hidden: true });
     if (readNotifyAway()) dispatchAndExecute({ type: "notify_away", enabled: true });
     dispatchAndExecute({ type: "restore_collapsed_groups", groups: readCollapsedGroups() });
@@ -3815,14 +3937,18 @@ async function boot() {
       return;
     }
 
-    let teamParam = params.get("team");
-    if (teamParam && /^\d+$/.test(teamParam)) {
-      await loadTeamSnapshot(Number(teamParam));
-      return;
-    }
+    const route = globalRoute(new URL(window.location.href));
+    const teamParam = params.get("team");
     const sessionParam = params.get("session");
-    if (sessionParam) await loadBranchSnapshot(sessionParam, params.get("branch") || "main");
-    else await openInitialSession();
+    if (teamParam && /^\d+$/.test(teamParam)) await loadTeamSnapshot(Number(teamParam));
+    else if (sessionParam) await loadBranchSnapshot(sessionParam, params.get("branch") || "main");
+    else if (route) {
+      client.set_connection_connected();
+      dispatchAndExecute({ type: "sessions_stale" });
+      readModelCatalog(() => fetch("/v1/models"), addressGeneration);
+    } else await openInitialSession();
+    if (route) await dispatchAndExecute({ type: "global_route", route });
+    void readGlobalSettings();
   } catch (err) {
     if (bootStatus) {
       bootStatus.textContent = `Client failed to boot (${err}). Open Recovery.`;

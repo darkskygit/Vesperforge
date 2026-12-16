@@ -1,0 +1,1144 @@
+use serde::{Deserialize, Serialize};
+use vf_gpui::{
+    boundary::PluginHealthState,
+    layout::Rect,
+    scene::{FontWeight, IconId, LayerId, SceneBuilder},
+    text::TextMeasurer,
+};
+use vf_harness_proto::{events::ServiceHealthView, ext::Origin};
+
+use crate::{
+    app::VfWebApp,
+    state::{ClientState, GlassPreference, PluginRegistration, ThemePreference},
+    tokens::{
+        PHONE_BREAKPOINT, PROSE_MAX_W, Palette2026, RectExt, TypeRole, pointer_size, truncate_end,
+    },
+    ui::{
+        self, ButtonHit, ButtonKind, Keycaps,
+        status::{StatusDot, status_dot},
+        surface::Plates,
+    },
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GlobalRoute {
+    Settings {
+        tab: SettingsTab,
+    },
+    Page {
+        plugin: String,
+        view: String,
+        param: Option<String>,
+    },
+}
+
+impl GlobalRoute {
+    pub(crate) fn from_target(target: &str) -> Option<Self> {
+        let (plugin, view) = target.split_once('/')?;
+        if plugin.is_empty() {
+            let tab = match view {
+                "general" => SettingsTab::General,
+                "plugins" => SettingsTab::Plugins,
+                _ => return None,
+            };
+            return Some(Self::Settings { tab });
+        }
+        Some(Self::Page {
+            plugin: plugin.into(),
+            view: view.into(),
+            param: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsTab {
+    General,
+    Plugins,
+}
+
+#[derive(Default)]
+pub(crate) struct GlobalStage {
+    pub route: Option<GlobalRoute>,
+    pub origin: Option<String>,
+    pub catalog_loaded: bool,
+    pub parent_view: Option<String>,
+    pub scroll: f32,
+    pub more: bool,
+    pub more_scroll: f32,
+}
+
+fn plugin_health(
+    state: &ClientState,
+    plugin: &PluginRegistration,
+) -> (Option<StatusDot>, &'static str) {
+    if state.safe_mode {
+        return (None, "Off in Safe mode");
+    }
+    if plugin.disabled {
+        return (None, "Disabled");
+    }
+    let record = state
+        .boundary
+        .record(&plugin.plugin_id, &plugin.content_hash);
+    match record.map(|r| r.state) {
+        Some(PluginHealthState::BreakerOpen) => (Some(StatusDot::Failed), "Isolated"),
+        Some(PluginHealthState::NeedsTrust) => (Some(StatusDot::Attention), "Needs trust"),
+        Some(PluginHealthState::Degraded) => (Some(StatusDot::Attention), "Degraded"),
+        Some(PluginHealthState::RolledBack) => (Some(StatusDot::Attention), "Rolled back"),
+        _ => (None, "Healthy"),
+    }
+}
+
+pub(crate) fn rail_plugins(state: &ClientState) -> Vec<&PluginRegistration> {
+    let mut plugins: Vec<_> = state
+        .global_plugins()
+        .filter(|plugin| root_view(plugin).is_some())
+        .collect();
+    plugins.sort_by_cached_key(|plugin| (plugin.title().to_lowercase(), &plugin.plugin_id));
+    plugins
+}
+
+fn root_view(plugin: &PluginRegistration) -> Option<&str> {
+    plugin
+        .views
+        .iter()
+        .find(|view| view.param.is_none())
+        .map(|view| view.id.as_str())
+}
+
+pub(crate) fn rail_height(count: usize, touch: bool) -> f32 {
+    1.0 + (count.min(4) + 1) as f32 * pointer_size(32.0, touch)
+}
+
+fn rail_split<'a>(
+    plugins: &[&'a PluginRegistration],
+    route: Option<&GlobalRoute>,
+) -> (Vec<&'a PluginRegistration>, Vec<&'a PluginRegistration>) {
+    if plugins.len() <= 4 {
+        return (plugins.to_vec(), Vec::new());
+    }
+    let mut ordered = plugins.to_vec();
+    if let Some(GlobalRoute::Page { plugin, .. }) = route
+        && let Some(index) = ordered.iter().position(|entry| entry.plugin_id == *plugin)
+        && index > 2
+    {
+        let active = ordered.remove(index);
+        ordered.insert(2, active);
+    }
+    let hidden = ordered.split_off(3);
+    (ordered, hidden)
+}
+
+pub(crate) fn render_rail(
+    state: &ClientState,
+    global: &GlobalStage,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    bounds: Rect,
+    plugins: &[&PluginRegistration],
+    touch: bool,
+    plates: &mut Plates,
+) -> Option<(Rect, f32)> {
+    let route = global.route.as_ref();
+    let (visible, hidden) = rail_split(plugins, route);
+    let row_h = pointer_size(32.0, touch);
+    let top = bounds.bottom() - rail_height(plugins.len(), touch);
+    scene.line(
+        bounds.x,
+        top + 0.5,
+        bounds.right() - 1.0,
+        top + 0.5,
+        pal.line,
+        1.0,
+    );
+    let mut row = Rect::new(bounds.x + 6.0, top + 1.0, bounds.w - 12.0, row_h);
+    let plugin_row = |scene: &mut SceneBuilder, row: Rect, entry: &PluginRegistration| {
+        let selected =
+            matches!(route, Some(GlobalRoute::Page { plugin, .. }) if plugin == &entry.plugin_id);
+        let (status, health) = plugin_health(state, entry);
+        let disabled = state.safe_mode || entry.disabled;
+        let safe_note_fits = state.safe_mode
+            && measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false)
+                + measure.measure_width(health, TypeRole::mono_meta().size, true)
+                + 48.0
+                <= row.w;
+        rail_row(
+            scene,
+            pal,
+            measure,
+            row,
+            IconId::Plugins,
+            entry.title(),
+            status,
+            if safe_note_fits { health } else { "" },
+            selected,
+            disabled,
+            ButtonHit {
+                id: disabled.then_some(entry.plugin_id.as_str()),
+                ..ButtonHit::new(
+                    if disabled { "" } else { "global:plugin" },
+                    &entry.plugin_id,
+                )
+                .tip(health, None)
+            },
+        );
+    };
+    for entry in visible {
+        plugin_row(scene, row, entry);
+        row.y += row_h;
+    }
+    if !hidden.is_empty() {
+        rail_row(
+            scene,
+            pal,
+            measure,
+            row,
+            IconId::More,
+            "More",
+            None,
+            &hidden.len().to_string(),
+            global.more,
+            false,
+            ButtonHit::new("global:more", ""),
+        );
+        row.y += row_h;
+    }
+    rail_row(
+        scene,
+        pal,
+        measure,
+        row,
+        IconId::Sliders,
+        "Settings",
+        None,
+        "",
+        matches!(route, Some(GlobalRoute::Settings { .. })),
+        false,
+        ButtonHit::new("global:settings", ""),
+    );
+    if !global.more || hidden.is_empty() {
+        return None;
+    }
+
+    let content_h = hidden.len() as f32 * row_h + 8.0;
+    let bottom = top - 8.0;
+    let h = content_h.min((bottom - bounds.y - 8.0).max(row_h + 8.0));
+    let menu = Rect::new(row.x, bottom - h, row.w, h);
+    let max = content_h - h;
+    let prev = scene.layer();
+    scene.set_layer(LayerId::Overlay);
+    let depth = plates.float_depth(menu);
+    ui::surface::float(
+        scene,
+        pal,
+        menu,
+        ui::surface::FloatKind::Menu,
+        depth,
+        plates,
+    );
+    ui::block_hits(scene, menu, "global:more_body");
+    scene.push_clip(menu);
+    for (i, entry) in hidden.into_iter().enumerate() {
+        plugin_row(
+            scene,
+            Rect::new(
+                menu.x + 4.0,
+                menu.y + 4.0 + i as f32 * row_h - global.more_scroll.min(max),
+                menu.w - 8.0,
+                row_h,
+            ),
+            entry,
+        );
+    }
+    scene.pop_clip();
+    scene.set_layer(prev);
+    Some((menu, max))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rail_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    row: Rect,
+    icon: IconId,
+    title: &str,
+    dot: Option<StatusDot>,
+    value: &str,
+    selected: bool,
+    inactive: bool,
+    button: ButtonHit<'_>,
+) {
+    ui::row::list_row(
+        scene,
+        pal,
+        measure,
+        row,
+        button,
+        ui::row::ListRow {
+            title,
+            leading: Some(ui::row::RowLeading::Icon(icon)),
+            subtitle: "",
+            progress: None,
+            progress_text: "",
+            inactive,
+            control_w: 0.0,
+            external: false,
+            detail: None,
+            process_count: None,
+            value,
+            status: dot,
+            trailing: None,
+            selected,
+            hovered: false,
+            emphasis: selected,
+        },
+    );
+}
+
+pub(crate) fn topbar(
+    app: &VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    bar: Rect,
+    route: &GlobalRoute,
+    touch: bool,
+    keys: Keycaps,
+) -> (Rect, Option<ui::tabs::Overflow>) {
+    use ui::tabs::PageTab;
+    let phone = scene.viewport_width() < PHONE_BREAKPOINT;
+    let button_w = pointer_size(28.0, touch);
+    let cy = bar.y + bar.h * 0.5;
+    let sidebar = Rect::new(
+        bar.x + if phone { 0.0 } else { 6.0 },
+        cy - button_w * 0.5,
+        button_w,
+        button_w,
+    );
+    let menu = crate::topbar::host_menu_button(scene.viewport_width(), touch);
+    scene.fill_rect(bar, pal.bg1, 0.0);
+    ui::block_hits(scene, bar, "topbar:bg");
+    ui::icon_button(
+        scene,
+        pal,
+        sidebar,
+        ButtonKind::Ghost.style(),
+        IconId::Sidebar,
+        ButtonHit {
+            target: Some(sidebar),
+            ..ButtonHit::new("topbar:sidebar", "")
+        },
+        ("Toggle sidebar", None),
+    );
+    crate::topbar::draw_host_menu_button(scene, pal, menu);
+
+    let mut right = menu.x - 4.0;
+    if !phone {
+        let chord = keys.chord("Mod+K");
+        let show_chord = !keys.hide_shortcuts && !touch;
+        let meta = TypeRole::mono_meta();
+        let width = if show_chord {
+            36.0 + measure.measure_width(&chord, meta.size, true)
+        } else {
+            button_w
+        };
+        let search = Rect::new(right - width, cy - button_w * 0.5, width, button_w);
+        ui::button_face(
+            scene,
+            pal,
+            search,
+            ButtonKind::Ghost.style(),
+            Some(ButtonHit {
+                target: Some(search),
+                ..ButtonHit::new("topbar:cmdk", "").tip("Search", Some(&chord))
+            }),
+        );
+        let icon_x = if show_chord {
+            search.x + 8.0
+        } else {
+            search.x + (width - 14.0) * 0.5
+        };
+        crate::topbar::draw_search_icon(scene, Rect::new(icon_x, cy - 7.0, 14.0, 14.0), pal.fg2);
+        if show_chord {
+            ui::label(
+                scene,
+                search.x + 27.0,
+                cy - meta.line_height * 0.5,
+                &chord,
+                pal.fg3,
+                meta,
+                FontWeight::Regular,
+                width - 27.0,
+            );
+        }
+        right = search.x - 4.0;
+    }
+    if app.state.safe_mode {
+        let w = if phone { 28.0 } else { 92.0 };
+        ui::chip::chip(
+            scene,
+            pal,
+            Rect::new(right - w, cy - ui::chip::CHIP_H * 0.5, w, ui::chip::CHIP_H),
+            if phone { "" } else { "Safe mode" },
+            Some(IconId::Shield),
+            ui::chip::ChipTone::Warning,
+        );
+        right -= w + 8.0;
+    }
+    if let Some(issue) = crate::ring0::plugin_issue(&app.state) {
+        status_dot(
+            scene,
+            pal,
+            menu.x + menu.w * 0.5 + 8.0,
+            menu.y + menu.h * 0.5 - 7.0,
+            if issue == "err" {
+                StatusDot::Failed
+            } else {
+                StatusDot::Attention
+            },
+        );
+    }
+    let mut tabs = Vec::new();
+    let (title, active) =
+        match route {
+            GlobalRoute::Settings { tab } => {
+                for (view, title) in [("general", "General"), ("plugins", "Plugins")] {
+                    tabs.push(PageTab {
+                        plugin: "",
+                        plugin_title: "Settings",
+                        view,
+                        title,
+                    });
+                }
+                ("Settings", Some(usize::from(*tab == SettingsTab::Plugins)))
+            }
+            GlobalRoute::Page {
+                plugin,
+                view,
+                param,
+            } => {
+                let entry = app
+                    .state
+                    .global_plugins()
+                    .find(|entry| &entry.plugin_id == plugin);
+                let title = entry.map_or(plugin.as_str(), PluginRegistration::title);
+                if let Some(entry) = entry {
+                    tabs.extend(entry.views.iter().filter(|v| v.param.is_none()).map(|v| {
+                        PageTab {
+                            plugin,
+                            plugin_title: title,
+                            view: &v.id,
+                            title: &v.title,
+                        }
+                    }));
+                }
+                let active = if param.is_some() {
+                    app.global
+                        .parent_view
+                        .as_deref()
+                        .or_else(|| tabs.first().map(|tab| tab.view))
+                } else {
+                    Some(view.as_str())
+                };
+                (title, tabs.iter().position(|tab| Some(tab.view) == active))
+            }
+        };
+    let tm = TypeRole::Ui.metrics();
+    let x = sidebar.right() + 6.0;
+    let title_room = (right
+        - x
+        - if !phone && !tabs.is_empty() {
+            button_w + 12.0
+        } else {
+            0.0
+        })
+    .clamp(0.0, if phone { 290.0 } else { 250.0 });
+    let clipped = truncate_end(measure, title, tm.size, false, title_room);
+    ui::label(
+        scene,
+        x,
+        cy - tm.line_height * 0.5,
+        &clipped,
+        pal.fg1,
+        tm,
+        FontWeight::Medium,
+        title_room,
+    );
+    let tab_head = if phone && !tabs.is_empty() {
+        let rect = Rect::new(bar.x, bar.bottom(), bar.w, 44.0);
+        scene.fill_rect(rect, pal.bg1, 0.0);
+        ui::block_hits(scene, rect, "topbar:bg");
+        rect
+    } else {
+        bar
+    };
+    let tab_x = if phone {
+        bar.x + 12.0
+    } else {
+        x + measure.measure_weighted(&clipped, tm.size, false, FontWeight::Medium) + 16.0
+    };
+    let tab_right = if phone { bar.right() - 12.0 } else { right };
+    let overflow = ui::tabs::page_tabs(
+        scene,
+        pal,
+        measure,
+        tab_head,
+        tab_x,
+        tab_right,
+        &tabs,
+        active,
+        app.plugin_views.overflow,
+        tabs.len(),
+        touch,
+        "global:tab",
+    );
+    scene.line(
+        bar.x,
+        tab_head.bottom() - 0.5,
+        bar.right(),
+        tab_head.bottom() - 0.5,
+        pal.line,
+        1.0,
+    );
+    (
+        Rect {
+            h: tab_head.bottom() - bar.y,
+            ..bar
+        },
+        overflow,
+    )
+}
+
+pub(crate) fn render_body(
+    app: &mut VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    plates: &mut Plates,
+    mut body: Rect,
+    touch: bool,
+) {
+    let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+    if let Some(uid) = app.global_origin() {
+        let row = Rect {
+            h: pointer_size(32.0, touch),
+            ..body
+        };
+        return_strip(app, scene, pal, &measure, row, uid);
+        body.y += row.h;
+        body.h = (body.h - row.h).max(0.0);
+    }
+    let Some(route) = &app.global.route else {
+        return;
+    };
+    let max = match route {
+        GlobalRoute::Settings { tab } => {
+            let w = (body.w - 32.0).min(PROSE_MAX_W);
+            let column = Rect::new(body.x + (body.w - w) * 0.5, body.y, w, body.h);
+            scene.push_clip(body);
+            let bottom = match tab {
+                SettingsTab::General => general(app, scene, pal, &measure, column, touch),
+                SettingsTab::Plugins => plugins(app, scene, pal, &measure, column, touch),
+            };
+            scene.pop_clip();
+            (bottom + app.global.scroll - body.bottom()).max(0.0)
+        }
+        GlobalRoute::Page {
+            plugin,
+            view,
+            param,
+        } => {
+            let entry = app
+                .state
+                .global_plugins()
+                .find(|entry| &entry.plugin_id == plugin);
+            let current = entry.and_then(|entry| {
+                entry
+                    .views
+                    .iter()
+                    .find(|v| &v.id == view && v.param.is_some() == param.is_some())
+            });
+            let Some((entry, current)) = entry
+                .zip(current)
+                .filter(|(entry, _)| app.state.plugin_enabled(&entry.plugin_id))
+            else {
+                let label = if current.is_none() {
+                    "Plugin page unavailable"
+                } else {
+                    entry.map_or("Plugin page unavailable", |p| {
+                        plugin_health(&app.state, p).1
+                    })
+                };
+                ui::row::section_header(
+                    scene,
+                    pal,
+                    Rect::new(body.x + 16.0, body.y + 16.0, body.w - 32.0, 28.0),
+                    label,
+                );
+                return;
+            };
+            if param.is_some() {
+                let doc =
+                    crate::view_renderer::document(&app.state, plugin, current, param.as_deref());
+                let title = current.resolved_title(&vf_harness_proto::expr::EvalContext {
+                    doc: &doc,
+                    local: &serde_json::Value::Null,
+                    item: None,
+                });
+                let h = pointer_size(32.0, touch);
+                let back = Rect::new(body.x + 6.0, body.y, pointer_size(28.0, touch), h);
+                ui::button_face(
+                    scene,
+                    pal,
+                    back,
+                    ButtonKind::Ghost.style(),
+                    Some(ButtonHit {
+                        target: Some(back),
+                        ..ButtonHit::new("global:back", plugin).tip("Back to plugin page", None)
+                    }),
+                );
+                scene.icon(
+                    IconId::ChevLeft,
+                    Rect::new(body.x + 12.0, body.y + h * 0.5 - 8.0, 16.0, 16.0),
+                    pal.fg2,
+                    vf_gpui::scene::ICON_STROKE,
+                );
+                line(
+                    scene,
+                    Rect::new(body.x + 30.0, body.y, body.w - 46.0, h),
+                    &title,
+                    pal.fg1,
+                    FontWeight::Medium,
+                );
+                body.y += h;
+                body.h = (body.h - h).max(0.0);
+            }
+            let service = app
+                .state
+                .boundary
+                .record(plugin, &entry.content_hash)
+                .and_then(|r| r.service_health.clone());
+            let page = crate::view_renderer::Page {
+                state: &app.state,
+                interaction: &app.page_interaction,
+                plugin,
+                view: current,
+                param: param.as_deref(),
+                offline: app.state.connection.is_offline(),
+                offline_since_ms: app.plugin_offline_since_ms,
+                local_ms: app.local_clock_ms,
+                service,
+                stage: true,
+                obscured: app.has_modal_overlay(),
+                narrow: touch,
+                coarse: app.modality.coarse_pointer,
+                now_ms: if app.reduced_motion { 0 } else { app.now_ms },
+                anchor: None,
+                busy_action: None,
+                global: true,
+                invokes_available: app.global.catalog_loaded,
+                compose_new_session: app.global_origin().is_some(),
+            };
+            page.render(
+                scene,
+                pal,
+                &measure,
+                body,
+                app.global.scroll,
+                plates,
+                &mut app.page_frame,
+            )
+        }
+    };
+    app.global.scroll = app.global.scroll.min(max);
+    app.register_scroll(
+        "global_stage",
+        body,
+        vf_gpui::scroll::ScrollAxes::Vertical,
+        app.global.scroll,
+        max,
+        false,
+    );
+}
+
+fn return_strip(
+    app: &VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    row: Rect,
+    uid: &str,
+) {
+    let title = app.current_title_string();
+    let status = app
+        .sessions
+        .row(uid)
+        .map(|session| app.sessions.row_end(session, Some(uid)));
+    use crate::app::sessions::RowEnd;
+    let phase = if app.reduced_motion {
+        0.0
+    } else {
+        (app.now_ms % 900) as f32 * 0.4
+    };
+    let (dot, tip) = if app.state.active_question().is_some()
+        || app.state.has_pending_approval()
+        || status == Some(RowEnd::AsksYou)
+    {
+        (Some(StatusDot::Attention), "Waiting")
+    } else if app.run_busy() || status == Some(RowEnd::Running) {
+        (Some(StatusDot::Busy(phase)), "Running")
+    } else if status == Some(RowEnd::Failed) {
+        (Some(StatusDot::Failed), "Failed")
+    } else {
+        (None, "Return to session")
+    };
+    let face = Rect::new(row.x + 6.0, row.y, row.w - 12.0, row.h);
+    ui::button_face(
+        scene,
+        pal,
+        face,
+        ButtonKind::Ghost.style(),
+        Some(ButtonHit {
+            target: Some(face),
+            ..ButtonHit::new("global:return", "").tip(tip, None)
+        }),
+    );
+    let cy = row.y + row.h * 0.5;
+    scene.icon(
+        IconId::ChevLeft,
+        Rect::new(face.x + 6.0, cy - 8.0, 16.0, 16.0),
+        pal.fg2,
+        vf_gpui::scene::ICON_STROKE,
+    );
+    let tm = TypeRole::Ui.metrics();
+    let available = (face.w - 56.0).max(0.0);
+    let title = truncate_end(measure, &title, tm.size, false, available);
+    let x = face.x + 24.0;
+    ui::label(
+        scene,
+        x,
+        cy - tm.line_height * 0.5,
+        &title,
+        pal.fg1,
+        tm,
+        FontWeight::Regular,
+        available,
+    );
+    if let Some(dot) = dot {
+        status_dot(
+            scene,
+            pal,
+            x + measure.measure_width(&title, tm.size, false) + 14.0,
+            cy,
+            dot,
+        );
+    }
+    scene.line(
+        row.x,
+        row.bottom() - 0.5,
+        row.right(),
+        row.bottom() - 0.5,
+        pal.line,
+        1.0,
+    );
+}
+
+fn general(
+    app: &VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    column: Rect,
+    touch: bool,
+) -> f32 {
+    let mut y = column.y + 24.0 - app.global.scroll;
+    let h = pointer_size(44.0, touch);
+    let theme = match app.state.theme_preference {
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
+    };
+    let glass = usize::from(app.state.glass_preference == GlassPreference::Solid);
+    let mut preference = |title, choices: &[(&str, &str)], selected, action| {
+        let row = Rect { y, h, ..column };
+        line(scene, row, title, pal.fg1, FontWeight::Medium);
+        ui::segmented_for_pointer(
+            scene,
+            pal,
+            ui::ControlSurface::Paper,
+            measure,
+            row.right(),
+            y + h * 0.5,
+            choices,
+            selected,
+            selected as f32,
+            action,
+            touch,
+        );
+        divider(scene, pal, row);
+        y += h;
+    };
+    preference(
+        "Theme",
+        &[("System", "system"), ("Light", "light"), ("Dark", "dark")],
+        theme,
+        "ring0:set_theme",
+    );
+    preference(
+        "Glass",
+        &[("Auto", "auto"), ("Solid", "solid")],
+        glass,
+        "ring0:set_glass",
+    );
+    let row = Rect { y, h, ..column };
+    line(scene, row, "Notify when away", pal.fg1, FontWeight::Medium);
+    ui::switch(
+        scene,
+        pal,
+        ui::ControlSurface::Paper,
+        row.right(),
+        y + h * 0.5,
+        if app.state.notify_when_away { 1.0 } else { 0.0 },
+        1.0,
+    );
+    ui::hit(scene, row, "ring0:toggle_notify_away", "");
+    divider(scene, pal, row);
+    row.bottom() + 24.0
+}
+
+fn plugins(
+    app: &VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    column: Rect,
+    touch: bool,
+) -> f32 {
+    let mut y = column.y + 24.0 - app.global.scroll;
+    let global: Vec<_> = app.state.global_plugins().collect();
+    y = plugin_group(
+        app,
+        scene,
+        pal,
+        measure,
+        Rect { y, ..column },
+        "Everywhere",
+        &global,
+        touch,
+    );
+    y += 24.0;
+    if app.global_origin().is_some() {
+        let workspace: Vec<_> = app
+            .state
+            .plugin_registrations
+            .values()
+            .filter(|p| p.origin == Origin::Project)
+            .collect();
+        let title = format!("This workspace · {}", app.workspace_identity().0);
+        plugin_group(
+            app,
+            scene,
+            pal,
+            measure,
+            Rect { y, ..column },
+            &title,
+            &workspace,
+            touch,
+        ) + 24.0
+    } else {
+        line(
+            scene,
+            Rect {
+                y,
+                h: 32.0,
+                ..column
+            },
+            "Open a session to see its workspace plugins",
+            pal.fg2,
+            FontWeight::Regular,
+        );
+        y + 56.0
+    }
+}
+
+fn plugin_group(
+    app: &VfWebApp,
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    column: Rect,
+    title: &str,
+    entries: &[&PluginRegistration],
+    touch: bool,
+) -> f32 {
+    let rect = Rect { h: 32.0, ..column };
+    ui::row::section_header(scene, pal, rect, title);
+    let mut y = rect.bottom();
+    if entries.is_empty() {
+        line(
+            scene,
+            Rect {
+                y,
+                h: 32.0,
+                ..column
+            },
+            "No plugins installed",
+            pal.fg2,
+            FontWeight::Regular,
+        );
+        return y + 32.0;
+    }
+    let mut entries = entries.to_vec();
+    entries.sort_by_cached_key(|p| (p.title().to_lowercase(), &p.plugin_id));
+    for plugin in entries {
+        let record = app
+            .state
+            .boundary
+            .record(&plugin.plugin_id, &plugin.content_hash);
+        let (status, health) = plugin_health(&app.state, plugin);
+        let row = Rect {
+            y,
+            h: 48.0,
+            ..column
+        };
+        let h = pointer_size(28.0, touch);
+        let control = Rect::new(row.right() - 48.0, y + (row.h - h) * 0.5, 48.0, h);
+        let title = Rect::new(row.x, y + 2.0, row.w - 52.0, 22.0);
+        line(scene, title, plugin.title(), pal.fg1, FontWeight::Medium);
+        let hash: String = plugin.content_hash.chars().take(7).collect();
+        let mut metadata = [plugin.version.as_deref().unwrap_or(""), &hash]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        if !metadata.is_empty() {
+            metadata.push_str("  ·  ");
+        }
+        let measure_meta =
+            |label: &str| measure.measure_width(label, TypeRole::Ui.metrics().size, false);
+        let status_x = row.x + measure_meta(&metadata);
+        if let Some(dot) = status {
+            line(
+                scene,
+                Rect::new(row.x, y + 24.0, (status_x - row.x).max(0.0), 20.0),
+                &metadata,
+                pal.fg2,
+                FontWeight::Regular,
+            );
+            status_dot(scene, pal, status_x + 4.0, y + 34.0, dot);
+            let text_x = status_x + 14.0;
+            line(
+                scene,
+                Rect::new(text_x, y + 24.0, (title.right() - text_x).max(0.0), 20.0),
+                health,
+                pal.fg2,
+                FontWeight::Regular,
+            );
+        } else {
+            metadata.push_str(health);
+            line(
+                scene,
+                Rect::new(row.x, y + 24.0, title.w, 20.0),
+                &metadata,
+                pal.fg2,
+                FontWeight::Regular,
+            );
+        }
+        let enabled = !app.state.safe_mode && !plugin.disabled;
+        let is_global = plugin.origin == Origin::UserGlobal;
+        let can_manage = (plugin.origin == Origin::Project
+            || is_global && app.global.catalog_loaded)
+            && !app.state.safe_mode
+            && !app.state.connection.is_offline();
+        ui::switch(
+            scene,
+            pal,
+            ui::ControlSurface::Paper,
+            control.right(),
+            control.y + h * 0.5,
+            if enabled { 1.0 } else { 0.0 },
+            if can_manage { 1.0 } else { 0.45 },
+        );
+        if can_manage {
+            let action = if is_global {
+                "global:toggle_plugin"
+            } else if enabled {
+                "ring0:disable_plugin"
+            } else {
+                "ring0:enable_plugin"
+            };
+            ui::hit_with_tooltip(
+                scene,
+                control,
+                action,
+                &plugin.plugin_id,
+                if enabled {
+                    "Disable plugin"
+                } else {
+                    "Enable plugin"
+                },
+                None,
+            );
+        }
+        y += row.h;
+        if !plugin.capabilities.is_empty() {
+            let tm = TypeRole::Ui.metrics();
+            for label in
+                measure.wrap_lines(&plugin.capabilities.join(", "), column.w, tm.size, false)
+            {
+                line(
+                    scene,
+                    Rect {
+                        y,
+                        h: 20.0,
+                        ..column
+                    },
+                    &label,
+                    pal.fg2,
+                    FontWeight::Regular,
+                );
+                y += 20.0;
+            }
+        }
+        if let Some(rec) = record.filter(|_| status.is_some()) {
+            y += 8.0;
+            let payload = serde_json::json!({"plugin_id":plugin.plugin_id,"content_hash":plugin.content_hash}).to_string();
+            let mut actions = Vec::new();
+            if can_manage && is_global {
+                if rec.state != PluginHealthState::NeedsTrust {
+                    actions.push((
+                        if rec.state == PluginHealthState::BreakerOpen {
+                            "Reset"
+                        } else {
+                            "Reload"
+                        },
+                        "global:reload_plugin",
+                        plugin.plugin_id.as_str(),
+                    ));
+                }
+            } else if can_manage {
+                match rec.state {
+                    PluginHealthState::BreakerOpen => {
+                        actions.push(("Reset", "ring0:retry_plugin", payload.as_str()))
+                    }
+                    PluginHealthState::RolledBack | PluginHealthState::Degraded => {
+                        actions.push(("Reload", "ring0:reload_plugin", payload.as_str()))
+                    }
+                    PluginHealthState::NeedsTrust => actions.push((
+                        "Review trust",
+                        "ring0:review_trust",
+                        plugin.plugin_id.as_str(),
+                    )),
+                    PluginHealthState::Healthy => {}
+                }
+            }
+            actions.push((
+                "Details",
+                "health_pop:toggle_details",
+                plugin.plugin_id.as_str(),
+            ));
+            let mut x = row.x;
+            for (label, action, payload) in actions {
+                let w = pointer_size(
+                    ui::button_width(measure, label, TypeRole::Ui.metrics(), 5.0),
+                    touch,
+                );
+                let target = Rect::new(x, y, w, h);
+                ui::button(
+                    scene,
+                    pal,
+                    target,
+                    ButtonKind::Secondary.style(),
+                    label,
+                    ButtonHit {
+                        target: Some(target),
+                        ..ButtonHit::new(action, payload)
+                    },
+                );
+                x += w + 6.0;
+            }
+            y += h + 4.0;
+            if app
+                .state
+                .popover_expanded_details
+                .contains(&plugin.plugin_id)
+            {
+                let message = rec
+                    .last_diagnostic
+                    .as_ref()
+                    .map(|diagnostic| diagnostic.message.as_str())
+                    .or_else(|| match &rec.service_health {
+                        Some(
+                            ServiceHealthView::Restarting { reason, .. }
+                            | ServiceHealthView::Quarantined { reason, .. },
+                        ) => Some(reason.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or(health);
+                for label in
+                    measure.wrap_lines(message, column.w, TypeRole::Ui.metrics().size, false)
+                {
+                    line(
+                        scene,
+                        Rect {
+                            y,
+                            h: 22.0,
+                            ..column
+                        },
+                        &label,
+                        pal.fg2,
+                        FontWeight::Regular,
+                    );
+                    y += 22.0;
+                }
+            }
+        }
+        y += 8.0;
+        divider(
+            scene,
+            pal,
+            Rect {
+                y,
+                h: 1.0,
+                ..column
+            },
+        );
+        y += 4.0;
+    }
+    y
+}
+
+fn line(
+    scene: &mut SceneBuilder,
+    row: Rect,
+    text: &str,
+    ink: vf_gpui::theme::Color,
+    weight: FontWeight,
+) {
+    let tm = TypeRole::Ui.metrics();
+    ui::label(
+        scene,
+        row.x,
+        row.y + (row.h - tm.line_height) * 0.5,
+        text,
+        ink,
+        tm,
+        weight,
+        row.w,
+    );
+}
+
+fn divider(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect) {
+    scene.line(
+        row.x,
+        row.bottom() - 0.5,
+        row.right(),
+        row.bottom() - 0.5,
+        pal.line,
+        1.0,
+    );
+}

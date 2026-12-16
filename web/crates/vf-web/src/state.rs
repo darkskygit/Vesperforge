@@ -34,6 +34,16 @@ use vf_harness_proto::tree::{
 };
 use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, validate_view_spec, validate_view_title};
 
+pub(crate) fn merge_receipts(current: &mut Value, incoming: Value) {
+    let mut receipts = BTreeMap::new();
+    for receipt in incoming.as_array().into_iter().flatten().chain(current.as_array().into_iter().flatten()) {
+        if let (Some(ms), Some(node)) = (receipt["created_ms"].as_i64(), receipt["call_node_id"].as_i64()) {
+            receipts.insert((ms, node), receipt.clone());
+        }
+    }
+    *current = Value::Array(receipts.into_values().rev().collect());
+}
+
 /// Browser input capabilities from pointer and hover media queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputModality {
@@ -359,6 +369,8 @@ pub struct PluginRegistration {
     pub plugin_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub content_hash: String,
     pub origin: Origin,
     #[serde(default)]
@@ -470,6 +482,7 @@ impl Default for PluginRegistration {
         Self {
             plugin_id: String::new(),
             title: None,
+            version: None,
             content_hash: String::new(),
             origin: Origin::Project,
             disabled: false,
@@ -503,6 +516,12 @@ pub enum SubmitKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
+    ClearSessionAddress,
+    SetGlobalRoute { route: Option<crate::global_stage::GlobalRoute> },
+    ReturnFromGlobal,
+    SetGlobalPluginEnabled { plugin_id: String, enabled: bool },
+    ReloadGlobalPlugin { plugin_id: String },
+    ComposeNewSession { cwd: String, text: String, submit: bool },
     SessionTree { request: crate::bridge::tree::Request },
     SaveTreeSummary { enabled: bool },
     FocusComposer,
@@ -1262,7 +1281,13 @@ impl ClientIntent {
             Self::TrustPlugin { op_id, .. } => (HostAction::TrustPlugin, None, Some(op_id)),
             Self::CancelPluginTrust { .. } => (HostAction::CancelPluginTrust, None, None),
             Self::ReloadPlugin { op_id, .. } => (HostAction::ReloadPlugin, None, Some(op_id)),
-            Self::FocusComposer
+            Self::ClearSessionAddress
+            | Self::SetGlobalRoute { .. }
+            | Self::ReturnFromGlobal
+            | Self::SetGlobalPluginEnabled { .. }
+            | Self::ReloadGlobalPlugin { .. }
+            | Self::ComposeNewSession { .. }
+            | Self::FocusComposer
             | Self::FocusComposerAtEnd
             | Self::BlurComposer
             | Self::PickAttachments
@@ -1444,7 +1469,6 @@ pub struct ClientState {
     pub reload_success: Option<(String, String, u64)>,
     pub popover_expanded_details: BTreeSet<String>,
     pub popover_overflow_plugin: Option<String>,
-    pub popover_healthy_expanded: bool,
     pub sandbox_details_open: BTreeSet<i64>,
     pub sandbox_all_denials_open: BTreeSet<i64>,
     pub raw_scroll_offsets: BTreeMap<i64, usize>,
@@ -1571,7 +1595,6 @@ impl ClientState {
             reload_success: None,
             popover_expanded_details: BTreeSet::new(),
             popover_overflow_plugin: None,
-            popover_healthy_expanded: false,
             sandbox_details_open: BTreeSet::new(),
             sandbox_all_denials_open: BTreeSet::new(),
             raw_scroll_offsets: BTreeMap::new(),
@@ -1790,6 +1813,8 @@ impl ClientState {
         self.workspace_files.clear();
         self.workspace_files_query.clear();
         self.boundary = SlotBoundaryRegistry::new();
+        let global_plugins: Vec<_> = self.plugin_registrations.values()
+            .filter(|plugin| plugin.origin == Origin::UserGlobal).cloned().collect();
         self.plugin_registrations.clear();
         self.pending_trust_requests.clear();
         self.reload_dismissed_hashes.clear();
@@ -1822,13 +1847,18 @@ impl ClientState {
         self.connection = ConnectionStatus::Connected;
         self.head_state = HeadState::Idle;
 
-        for plugin in snap.plugins {
+        for plugin in global_plugins.into_iter().chain(snap.plugins) {
             self.register_plugin_entry(plugin);
         }
         self.plugin_registration_order.retain(|id| self.plugin_registrations.contains_key(id));
     }
 
     pub fn register_plugin_entry(&mut self, mut plugin: PluginRegistration) {
+        if plugin.origin != Origin::UserGlobal && self.plugin_registrations.get(&plugin.plugin_id)
+            .is_some_and(|current| current.origin == Origin::UserGlobal)
+        {
+            return;
+        }
         if !self.plugin_registration_order.contains(&plugin.plugin_id) {
             self.plugin_registration_order.push(plugin.plugin_id.clone());
         }
@@ -1900,7 +1930,12 @@ impl ClientState {
     pub fn plugin_pages(&self) -> impl Iterator<Item = (&PluginRegistration, &PluginView)> {
         self.plugin_registration_order.iter().filter(|id| self.plugin_enabled(id))
             .filter_map(|id| self.plugin_registrations.get(id))
+            .filter(|plugin| plugin.origin != Origin::UserGlobal)
             .flat_map(|plugin| plugin.views.iter().map(move |view| (plugin, view)))
+    }
+
+    pub(crate) fn global_plugins(&self) -> impl Iterator<Item = &PluginRegistration> {
+        self.plugin_registrations.values().filter(|plugin| plugin.origin == Origin::UserGlobal)
     }
 
     pub(crate) fn plugin_enabled(&self, plugin: &str) -> bool {
@@ -1918,10 +1953,14 @@ impl ClientState {
         let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
         for (key, value) in patch.live_state { data["live_state"][key] = value; }
         for (key, value) in patch.records { data["recent_records"][key] = json!(value); }
-        for (collection, entries) in patch.docs {
-            for (key, doc) in entries {
-                let slot = &mut data["workspace_docs"][&collection][&key];
-                if slot["rev"].as_u64().is_none_or(|old| old < doc.rev) { *slot = json!(doc); }
+        for (scope, collections) in [("workspace_docs", patch.docs), ("user_docs", patch.user_docs)] {
+            for (collection, entries) in collections {
+                for (key, doc) in entries {
+                    let slot = &mut data[scope][&collection][&key];
+                    if slot["rev"].as_u64().is_none_or(|old| old < doc.rev) {
+                        *slot = json!(doc);
+                    }
+                }
             }
         }
         let uid = self.session.as_ref().map(|s| s.uid.as_str());
@@ -1930,6 +1969,15 @@ impl ClientState {
             data["recent_ui_calls"] = json!(patch.receipt_appended.into_iter()
                 .filter(|receipt| receipt["session_uid"].as_str() == uid)
                 .chain(receipts).take(64).collect::<Vec<_>>());
+        }
+        if !patch.media_receipts.is_empty() {
+            let receipts = &mut data["recent_media_receipts"];
+            let mut updated = json!(patch.media_receipts);
+            merge_receipts(&mut updated, std::mem::take(receipts));
+            if let Value::Array(rows) = &mut updated {
+                rows.truncate(64);
+            }
+            *receipts = updated;
         }
     }
 

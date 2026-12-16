@@ -55,6 +55,8 @@ pub fn render_run_rail(
     as_drawer: bool,
     coarse: bool,
     keys: Keycaps,
+    footer_h: f32,
+    show_selection: bool,
 ) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -84,7 +86,7 @@ pub fn render_run_rail(
         head_rect.w - 12.0 - if search { TOUCH_TARGET } else { 0.0 },
         header_button,
     );
-    let style = crate::ui::ButtonStyle { selected: in_empty_state, ..crate::ui::ButtonKind::Ghost.style() };
+    let style = crate::ui::ButtonStyle { selected: in_empty_state && show_selection, ..crate::ui::ButtonKind::Ghost.style() };
     crate::ui::button_face(scene, pal, new_btn, style,
         Some(crate::ui::ButtonHit { id: Some("rail:new_session"), target: Some(new_btn), ..crate::ui::ButtonHit::new("sessions:new", "") }));
 
@@ -128,7 +130,7 @@ pub fn render_run_rail(
         rect.x,
         head_rect.bottom(),
         rect.w,
-        (rect.bottom() - head_rect.bottom()).max(0.0),
+        (rect.bottom() - head_rect.bottom() - footer_h).max(0.0),
     );
     sessions.list_rect = list_rect;
     scene.push_clip(list_rect);
@@ -249,7 +251,7 @@ pub fn render_run_rail(
                     row,
                     row_rect,
                     active_uid,
-                    !in_empty_state,
+                    !in_empty_state && show_selection,
                     wall_ms,
                     phase,
                     coarse,

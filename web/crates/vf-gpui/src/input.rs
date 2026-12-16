@@ -322,6 +322,7 @@ pub enum ReservedAction {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     CommandPalette,
+    OpenSettings,
     SessionSwitcher,
     BranchMenu,
     FocusTree,
@@ -502,10 +503,16 @@ fn reserved_source_name(chord: &KeyChord) -> Option<&'static str> {
     if !chord.mod_primary && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "i" {
         return Some("host.reserved:turn_details");
     }
+    if chord.mod_primary && !chord.alt && !chord.shift && chord.key == "," {
+        return Some("host.reserved:open_settings");
+    }
     None
 }
 
 fn match_host_action(norm: &KeyChord, ctx: KeyContext) -> Option<HostAction> {
+    if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "," {
+        return Some(HostAction::OpenSettings);
+    }
     if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "k" {
         return Some(HostAction::CommandPalette);
     }

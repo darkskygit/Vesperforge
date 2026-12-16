@@ -344,9 +344,6 @@ pub fn layout_host_islands(
 /// Slides of the host menu controls: the segmented thumbs and the switch knobs.
 #[derive(Clone, Debug)]
 pub struct HostMenuControls {
-    pub theme: crate::deck_popovers::TickTween,
-    pub glass: crate::deck_popovers::TickTween,
-    pub notify: crate::deck_popovers::TickTween,
     pub safe: crate::deck_popovers::TickTween,
 }
 
@@ -354,9 +351,6 @@ impl Default for HostMenuControls {
     fn default() -> Self {
         let tween = || crate::deck_popovers::TickTween::new(crate::tokens::M_HOVER);
         Self {
-            theme: tween(),
-            glass: tween(),
-            notify: tween(),
             safe: tween(),
         }
     }
@@ -364,9 +358,7 @@ impl Default for HostMenuControls {
 
 impl HostMenuControls {
     pub fn is_animating(&self, now_ms: u64) -> bool {
-        [&self.theme, &self.glass, &self.notify, &self.safe]
-            .iter()
-            .any(|t| t.is_animating(now_ms))
+        self.safe.is_animating(now_ms)
     }
 }
 
@@ -453,7 +445,9 @@ fn draw_host_menu(
 ) -> Rect {
     let pal = crate::tokens::Palette2026::for_mode(mode);
     let u = theme.geometry().space_unit;
-    let records = state.boundary.records();
+    let records: Vec<_> = state.boundary.records().into_iter()
+        .filter(|record| !record.disabled && record.state != PluginHealthState::Healthy)
+        .collect();
     let with_plugins = with_plugins && !records.is_empty();
 
     let want_w = if with_plugins { HOST_MENU_PLUGINS_W } else { HOST_MENU_W };
@@ -492,22 +486,14 @@ fn draw_host_menu(
         .copied()
         .filter(|r| !r.disabled && r.state == PluginHealthState::NeedsTrust)
         .collect();
-    let healthy: Vec<&PluginHealthRecord> = records
-        .iter()
-        .copied()
-        .filter(|r| !r.disabled && r.state == PluginHealthState::Healthy)
-        .collect();
-
-    let disabled: Vec<_> = records.iter().copied().filter(|rec| rec.disabled).collect();
-    let groups: [(&str, &[&PluginHealthRecord]); 5] = [
+    let groups: [(&str, &[&PluginHealthRecord]); 4] = [
         ("Isolated", &isolated),
         ("Rolled back", &rolled_back),
         ("Degraded", &degraded),
         ("Needs trust", &needs_trust),
-        ("Disabled", &disabled),
     ];
     let header_h = 28.0;
-    let content_h = measure_popover_content_h(state, &groups, &healthy, u);
+    let content_h = measure_popover_content_h(state, &groups, u);
     let pop_h = (rows_h + crate::menu::MENU_SEP_H + header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
@@ -527,7 +513,6 @@ fn draw_host_menu(
         (rolled_back.len(), "rolled back", "warn"),
         (degraded.len(), "degraded", "warn"),
         (needs_trust.len(), "need trust", "ink"),
-        (healthy.len(), "healthy", "ok"),
     ] {
         if cnt == 0 {
             continue;
@@ -556,47 +541,11 @@ fn draw_host_menu(
         }
         scene.text(rect.x + 12.0, cy + 2.0 * u, *label, pal.fg3, meta.size, meta.line_height, false, FontWeight::Regular, false, Some(pop_w - 24.0));
         cy += 2.0 * u + meta.line_height + u;
-        let is_last_group = last_non_empty_group == Some(group_idx) && healthy.is_empty();
+        let is_last_group = last_non_empty_group == Some(group_idx);
         for (row_idx, rec) in list.iter().enumerate() {
             cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene, plates);
             if !(is_last_group && row_idx + 1 == list.len()) {
                 scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, 1.0);
-            }
-        }
-    }
-
-    if !healthy.is_empty() {
-        let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
-        let fold_icon = if state.popover_healthy_expanded {
-            IconId::ChevDown
-        } else {
-            IconId::ChevRight
-        };
-        let fold_rect = Rect::new(rect.x, cy, rect.w, 28.0);
-        scene.icon(fold_icon, Rect::new(rect.x + 3.0 * u, cy + 6.0, 16.0, 16.0), pal.fg3, ICON_STROKE);
-        scene.text(
-            rect.x + 3.0 * u + 22.0,
-            cy + 5.0,
-            format!("{} healthy", healthy.len()),
-            pal.fg3,
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(pop_w - 6.0 * u),
-        );
-        scene.push_hit(HitRegion {
-            id: "health_pop:toggle_healthy".to_owned(),
-            rect: fold_rect,
-            cursor: CursorKind::Pointer,
-            action: "health_pop:toggle_healthy".to_owned(),
-            payload: String::new(),
-        });
-        cy += 28.0;
-        if state.popover_healthy_expanded {
-            for rec in &healthy {
-                cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene, plates);
             }
         }
     }
@@ -619,7 +568,7 @@ fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {
 fn host_menu_rows_height(state: &ClientState, coarse: bool) -> f32 {
     use crate::menu::{MENU_PAD, MENU_SEP_H, menu_row_height};
     let row_h = menu_row_height(coarse);
-    let mut h = 2.0 * MENU_PAD + 5.0 * row_h + MENU_SEP_H;
+    let mut h = 2.0 * MENU_PAD + 3.0 * row_h + MENU_SEP_H;
     if connection_issue(state).is_some() {
         h += MENU_SEP_H + row_h;
     }
@@ -629,8 +578,6 @@ fn host_menu_rows_height(state: &ClientState, coarse: bool) -> f32 {
     h
 }
 
-/// The host menu rows: Theme, Glass, Notify when away, then Safe mode and Open Recovery, then a
-/// connection problem and Sign out when they apply.
 #[allow(clippy::too_many_arguments)]
 fn render_menu_rows(
     state: &ClientState,
@@ -645,8 +592,7 @@ fn render_menu_rows(
     scene: &mut SceneBuilder,
 ) {
     use crate::menu::{MENU_PAD, MENU_TEXT_X, menu_row_height, menu_row_hover, menu_separator, row_right};
-    use crate::ui::{segmented, switch};
-    use crate::state::{GlassPreference, ThemePreference};
+    use crate::ui::switch;
 
     let ui = crate::tokens::TypeRole::Ui.metrics();
     let meta = crate::tokens::TypeRole::Meta.metrics();
@@ -680,64 +626,6 @@ fn render_menu_rows(
     let mut y = rect.y + MENU_PAD;
 
     let row = row_at(y);
-    label(scene, row, "Theme", pal.fg1);
-    let theme_idx = match state.theme_preference {
-        ThemePreference::System => 0,
-        ThemePreference::Light => 1,
-        ThemePreference::Dark => 2,
-    };
-    let theme_pos = motion.theme.value(theme_idx as f32, now_ms, reduced_motion);
-    let first = scene.hit_count();
-    segmented(
-        scene,
-        pal,
-        surface,
-        measurer,
-        row_right(row),
-        row.y + row.h * 0.5,
-        &[("System", "system"), ("Light", "light"), ("Dark", "dark")],
-        theme_idx,
-        theme_pos,
-        "ring0:set_theme",
-    );
-    if coarse {
-        expand_theme_segments(scene, first);
-    }
-    y += row_h;
-
-    let row = row_at(y);
-    label(scene, row, "Glass", pal.fg1);
-    let glass_idx = usize::from(state.glass_preference == GlassPreference::Solid);
-    let glass_pos = motion.glass.value(glass_idx as f32, now_ms, reduced_motion);
-    let first = scene.hit_count();
-    segmented(
-        scene,
-        pal,
-        surface,
-        measurer,
-        row_right(row),
-        row.y + row.h * 0.5,
-        &[("Auto", "auto"), ("Solid", "solid")],
-        glass_idx,
-        glass_pos,
-        "ring0:set_glass",
-    );
-    if coarse {
-        expand_theme_segments(scene, first);
-    }
-    y += row_h;
-
-    // Notify when away: off until turned on. The browser asks for permission the first time.
-    let row = row_at(y);
-    pressable(scene, row, "host_menu:notify_away", "ring0:toggle_notify_away");
-    label(scene, row, "Notify when away", pal.fg1);
-    let on = motion.notify.value(f32::from(u8::from(state.notify_when_away)), now_ms, reduced_motion);
-    switch(scene, pal, surface, row_right(row), row.y + row.h * 0.5, on, 1.0);
-    y += row_h;
-
-    y = menu_separator(scene, pal, rect, y);
-
-    let row = row_at(y);
     pressable(scene, row, "host_menu:safe_mode", "ring0:toggle_safe_mode");
     label(scene, row, "Safe mode", pal.fg1);
     let on = motion.safe.value(f32::from(u8::from(state.safe_mode)), now_ms, reduced_motion);
@@ -753,6 +641,12 @@ fn render_menu_rows(
         pal.fg3,
         ICON_STROKE,
     );
+    y += row_h;
+
+    y = menu_separator(scene, pal, rect, y);
+    let row = row_at(y);
+    pressable(scene, row, "host_menu:all_plugins", "ring0:all_plugins");
+    label(scene, row, "All plugins", pal.fg1);
     y += row_h;
 
     if let Some((dot, text, action)) = connection_issue(state) {
@@ -813,28 +707,11 @@ fn render_menu_rows(
 }
 
 
-fn expand_theme_segments(scene: &mut SceneBuilder, first: usize) {
-    let size = crate::tokens::TOUCH_TARGET;
-    let mut right = 0.0_f32;
-    scene.retain_hits_from(first, |hit| {
-        hit.rect.x = hit.rect.x.max(right);
-        hit.rect.y -= (size - hit.rect.h) * 0.5;
-        hit.rect.w = hit.rect.w.max(size);
-        hit.rect.h = size;
-        right = hit.rect.x + hit.rect.w;
-        true
-    });
-}
-
 fn measure_popover_content_h(
     state: &ClientState,
     groups: &[(&str, &[&PluginHealthRecord])],
-    healthy: &[&PluginHealthRecord],
     u: f32,
 ) -> f32 {
-    if groups.iter().all(|(_, list)| list.is_empty()) && healthy.is_empty() {
-        return 40.0;
-    }
     let mut h = 0.0_f32;
     for &(_, list) in groups {
         if list.is_empty() {
@@ -843,14 +720,6 @@ fn measure_popover_content_h(
         h += 2.0 * u + 16.0 + u;
         for rec in list {
             h += popover_row_height(state, rec);
-        }
-    }
-    if !healthy.is_empty() {
-        h += 28.0;
-        if state.popover_healthy_expanded {
-            for rec in healthy {
-                h += popover_row_height(state, rec);
-            }
         }
     }
     h
@@ -985,7 +854,8 @@ fn render_popover_row(
         ICON_STROKE,
     );
     let show_hash = w >= 400.0;
-    let id_text = truncate_middle(&rec.plugin_id, if show_hash { 18 } else { 24 });
+    let title = state.plugin_registrations.get(&rec.plugin_id).map_or(rec.plugin_id.as_str(), |entry| entry.title());
+    let id_text = truncate_middle(title, if show_hash { 18 } else { 24 });
     let id_max_w = if show_hash { 132.0 } else { 184.0 };
     scene.text(
         x + pad_x + 24.0,

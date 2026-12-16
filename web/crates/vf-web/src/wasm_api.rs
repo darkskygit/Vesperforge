@@ -105,6 +105,12 @@ impl WasmClient {
         }).to_string())
     }
 
+    pub fn settle_compose_new_session(&mut self, text: String, submit: bool) -> Result<String, JsValue> {
+        let intents = self.app.settle_compose_new_session(text, submit);
+        self.project_intents(&intents).and_then(|intents| serde_json::to_string(&intents).map_err(|err| JsValue::from_str(&err.to_string())))
+    }
+
+
     /// Multiplies every type step except the host islands, after the theme override clamp, so
     /// layout, wrapping and hit regions follow a larger reading size. Returns the scale in effect,
     /// clamped to `vf_gpui::theme::FONT_SCALE_RANGE`.
@@ -226,6 +232,7 @@ impl WasmClient {
     }
 
     pub fn set_connection_auth_required(&mut self) {
+        self.app.clear_global_settings();
         self.fail_connection(ConnectionStatus::AuthRequired);
     }
 

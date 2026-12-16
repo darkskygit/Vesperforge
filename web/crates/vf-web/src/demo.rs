@@ -1014,7 +1014,12 @@ pub const DEMO_SCENES: &[&str] = &[
     "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
-    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty",
+    "global-draft-replaced", "global-page-direct", "global-page-return", "global-rail-eight",
+    "global-rail-more", "global-rail-one", "global-rail-safe", "global-rail-three",
+    "global-settings-empty", "global-settings-general", "global-settings-menu",
+    "global-settings-plugins", "global-settings-plugins-direct",
+    "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
     "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
     "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
@@ -3537,6 +3542,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         .expect("reference plugin page");
     // Build the action without warming the workbench text before its first browser frame.
     let page = crate::view_renderer::Page {
+        global: false, invokes_available: true, compose_new_session: false,
         state: &app.state, interaction: &app.page_interaction, plugin, view, param,
         offline: false, offline_since_ms: None, local_ms: app.local_clock_ms, service: None,
         stage: app.plugin_views.full_stage, anchor: None, busy_action: None,
@@ -3983,5 +3989,192 @@ mod workbench_tests {
                 "missing visible Retry icon inside failed thumb {failed_rect:?} at {vw}x{vh}: {retry_icons:?}"
             );
         }
+    }
+}
+
+
+/// Populates the shell from the same wire records as a session snapshot.
+pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
+    use crate::global_stage::{GlobalRoute, SettingsTab};
+    use crate::state::PluginRegistration;
+    use vf_harness_proto::ext::{DocsSpec, PluginCapabilities, PluginTool, ServiceSpec};
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/plugins/reference-plugins.json"
+    ))
+    .expect("reference plugins");
+    let registrations = fixture["plugins"]
+        .as_array()
+        .expect("reference plugin registrations");
+    let reference = |id: &str| -> PluginRegistration {
+        let entry = registrations
+            .iter()
+            .find(|entry| entry["plugin_id"] == id)
+            .unwrap();
+        serde_json::from_value(entry.clone()).unwrap()
+    };
+    let installed = |id: &str,
+                     title: &str,
+                     version: &str,
+                     hash: &str,
+                     views: &[vf_harness_proto::view::PluginView],
+                     capabilities: &PluginCapabilities,
+                     service_health: Value| {
+        json!({
+            "plugin_id": id, "origin": "user_global", "content_hash": hash,
+            "manifest": { "title": title, "version": version, "views": views, "capabilities": capabilities },
+            "enabled": true,
+            "health": { "healthy": { "consecutive_failures": 0 } },
+            "service_health": service_health, "diagnostic": null,
+        })
+    };
+
+    let size: usize = match name {
+        "global-settings-empty" => 0,
+        "global-rail-eight" | "global-rail-more" => 8,
+        "global-rail-safe"
+        | "global-rail-three"
+        | "global-settings-plugins"
+        | "global-settings-menu" => 3,
+        _ => 1,
+    };
+    let mut global_plugins = Vec::new();
+    if size > 0 {
+        let mut studio = reference("image-studio");
+        for view in &mut studio.views {
+            for source in view.data.values_mut() {
+                if let Some(name) = source.strip_prefix("docs.workspace.") {
+                    *source = format!("docs.user.{name}");
+                }
+            }
+        }
+        global_plugins.push(installed(
+            "image-studio",
+            "Image Studio",
+            "1.2.0",
+            &studio.content_hash,
+            &studio.views,
+            &PluginCapabilities {
+                tools: [
+                    "studio.list_recipes",
+                    "studio.create_recipe",
+                    "studio.edit_recipe",
+                    "studio.delete_recipe",
+                    "studio.generate",
+                ]
+                .into_iter()
+                .map(|name| PluginTool::Name(name.into()))
+                .collect(),
+                slots: vec!["page".into()],
+                service: Some(ServiceSpec::default()),
+                docs: Some(DocsSpec {
+                    user: vec!["recipes".into()],
+                    ..Default::default()
+                }),
+                tasks: vec!["vf.image".into()],
+                ..Default::default()
+            },
+            Value::Null,
+        ));
+        let mut view_state = fixture["view_state"]["image-studio"].clone();
+        view_state["user_docs"] = std::mem::take(&mut view_state["workspace_docs"]);
+        app.state
+            .plugin_view_data
+            .insert("image-studio".into(), view_state);
+    }
+
+    let home = reference("home-assistant");
+    let titles = [
+        ("devices", "Devices"),
+        ("notes", "Notes"),
+        ("artifacts", "Artifacts"),
+        ("reader", "Reader"),
+        ("reports", "Reports"),
+        ("search", "Search"),
+        ("tasks", "Tasks"),
+    ];
+    for (i, (id, title)) in titles.into_iter().take(size.saturating_sub(1)).enumerate() {
+        let title = if name == "global-rail-safe" && id == "notes" {
+            "Project planning notes"
+        } else {
+            title
+        };
+        let service_health = if i == 0 {
+            json!({"state": "restarting", "crash_count": 2, "reason": "Service restarting"})
+        } else {
+            Value::Null
+        };
+        global_plugins.push(installed(
+            id,
+            title,
+            "0.4.1",
+            &format!("{:07x}", 0xe02d228 + i),
+            &home.views,
+            &PluginCapabilities {
+                tools: vec![PluginTool::Name("home.list_devices".into())],
+                slots: vec!["page".into()],
+                state: true,
+                service: Some(ServiceSpec::default()),
+                ..Default::default()
+            },
+            service_health,
+        ));
+    }
+    app.apply_global_settings(
+        &json!({
+            "host": { "can_sign_out": false },
+            "global_plugins": global_plugins,
+            "mcp_servers": [],
+            "mcp_config_path": null,
+        })
+        .to_string(),
+    );
+    if matches!(name, "global-settings-plugins" | "global-settings-menu") {
+        let mut plugin = home;
+        plugin.plugin_id = "workspace-devices".into();
+        plugin.title = Some("Workspace devices".into());
+        plugin.version = Some("0.8.2".into());
+        plugin.service_health = Some(vf_harness_proto::events::ServiceHealthView::Quarantined {
+            crash_count: 5,
+            span_s: 20,
+            reason: "Service exited".into(),
+            stderr: String::new(),
+        });
+        app.state.register_plugin_entry(plugin);
+    }
+
+    let page = |plugin: &str, view: &str, param: Option<&str>| GlobalRoute::Page {
+        plugin: plugin.into(),
+        view: view.into(),
+        param: param.map(str::to_owned),
+    };
+    app.global.route = Some(match name {
+        "global-draft-replaced" | "global-page-direct" | "global-page-return" => {
+            page("image-studio", "recipe", Some("portrait"))
+        }
+        "global-rail-eight" | "global-rail-more" => page("tasks", "devices", None),
+        "global-settings-empty"
+        | "global-settings-plugins"
+        | "global-settings-plugins-direct"
+        | "global-settings-menu" => GlobalRoute::Settings {
+            tab: SettingsTab::Plugins,
+        },
+        _ => GlobalRoute::Settings {
+            tab: SettingsTab::General,
+        },
+    });
+    if !matches!(
+        name,
+        "global-page-direct" | "global-settings-plugins-direct"
+    ) {
+        app.global.origin = app.active_rail_uid().map(str::to_owned);
+    }
+    app.rail_open_override = Some(true);
+    app.panels.drawer_left_open =
+        name.starts_with("global-rail-") || name == "global-settings-empty";
+    app.global.more = name == "global-rail-more";
+    app.host_menu_open = name == "global-settings-menu";
+    if name == "global-rail-safe" {
+        app.state.safe_mode = true;
     }
 }

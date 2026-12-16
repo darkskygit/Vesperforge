@@ -1805,6 +1805,43 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
   await cdp.send("Input.insertText", { text: "Draft kept through sign-in" });
   await until("unsent draft", () =>
     evaluate("document.getElementById('vf-composer').value === 'Draft kept through sign-in'"));
+  const streamCount = () => responses(`${branchPath()}/events`).length;
+  const streamBeforeSettings = streamCount();
+  await click("topbar:details");
+  await until("session details before opening Settings", () => hit("inspector:tab", "details"));
+  const comma = { key: ",", code: "Comma", windowsVirtualKeyCode: 188,
+    modifiers: await evaluate('/Macintosh|iPad|iPhone/.test(navigator.userAgent)') ? 4 : 2 };
+  const openSettings = async () => {
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...comma });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...comma });
+    await until("global General route", () => evaluate('new URL(location.href).searchParams.get("settings") === "general"'));
+    await until("return row visible", () => hit("global:return"));
+    assert.equal(await hit("topbar:details"), null);
+    assert.equal(await hit("composer:send"), null);
+  };
+  const assertReturned = async () => {
+    await until("session address restored", () => evaluate('!new URL(location.href).searchParams.has("settings")'));
+    await until("session details restored", () => hit("inspector:tab", "details"));
+    assert.equal(await evaluate("document.getElementById('vf-composer').value"), "Draft kept through sign-in");
+    assert.equal(streamCount(), streamBeforeSettings, "Settings must reuse the session stream");
+  };
+  await openSettings();
+  await click("ring0:toggle_host_menu");
+  await click("ring0:all_plugins");
+  await until("All plugins opens the Plugins tab", () => evaluate('new URL(location.href).searchParams.get("settings") === "plugins"'));
+  await evaluate("history.back()");
+  await assertReturned();
+  const historyWithGlobalPage = await evaluate("history.length");
+  await openSettings();
+  await pressKey(cdp, "Escape", 27);
+  await assertReturned();
+  await openSettings();
+  await click("global:return");
+  await assertReturned();
+  assert.equal(await evaluate("history.length"), historyWithGlobalPage, "Returning must reuse the session history entry");
+  await click("topbar:details");
+  console.log("PASS Settings shortcut, host menu, return paths, draft, inspector, and session stream");
+
   const listen = new URL(base).host;
   await stop(state.server);
   assert.equal(await startHarness(listen), base);

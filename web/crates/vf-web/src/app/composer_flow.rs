@@ -648,6 +648,12 @@ impl VfWebApp {
             return None;
         }
         let draft = self.composer.draft_for(session_uid, branch_id);
+        if session_uid.is_empty() {
+            return Some(ClientIntent::ComposeNewSession {
+                cwd: self.current_workspace().unwrap_or_else(|| ".".into()),
+                text: draft.text, submit: true,
+            });
+        }
         // While an `ask_user` question is pending, submitting text from the Deck answers it
         // directly instead of creating a steer turn.
         if let Some(req) = self.state.active_question().cloned() {

@@ -72,6 +72,7 @@ pub(crate) struct Overflow {
     head: Rect,
     anchor: Rect,
     entries: Vec<OverflowEntry>,
+    action: &'static str,
 }
 
 struct OverflowEntry {
@@ -84,16 +85,22 @@ struct OverflowEntry {
 
 pub(crate) fn pages(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     head: Rect, left: f32, right: f32, pages: &[PageTab<'_>], active: Option<usize>, open: bool) -> Option<Overflow> {
+    page_tabs(scene, pal, measure, head, left, right, pages, active, open, 2, false, "view:page")
+}
+
+pub(crate) fn page_tabs(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    head: Rect, left: f32, right: f32, pages: &[PageTab<'_>], active: Option<usize>, open: bool,
+    max_tabs: usize, touch: bool, action: &'static str) -> Option<Overflow> {
     if pages.is_empty() { return None; }
     let available = (right - left).max(0.0);
-    let budget = |count: usize| available - if pages.len() > count { OVERFLOW_W + GAP } else { 0.0 }
+    let overflow_w = crate::tokens::pointer_size(OVERFLOW_W, touch);
+    let budget = |count: usize| available - if pages.len() > count { overflow_w + GAP } else { 0.0 }
         - count.saturating_sub(1) as f32 * GAP;
-    let count = (0..=2.min(pages.len())).rev().find(|&n| budget(n) >= n as f32 * MIN_PLUGIN_W).unwrap_or(0);
-    let visible: Vec<usize> = match count {
-        2 => vec![0, active.filter(|&index| index > 1).unwrap_or(1)],
-        1 => vec![active.unwrap_or(0)],
-        _ => Vec::new(),
-    };
+    let count = (0..=max_tabs.min(pages.len())).rev().find(|&n| budget(n) >= n as f32 * MIN_PLUGIN_W).unwrap_or(0);
+    let mut visible: Vec<_> = (0..count).collect();
+    if let Some((last, index)) = visible.last_mut().zip(active).filter(|(_, index)| *index >= count) {
+        *last = index;
+    }
     let prefer: Vec<_> = visible.iter().map(|&i| (label_width(measure, pages[i].title, Some(i) == active) + 16.0).max(MIN_PLUGIN_W)).collect();
     let mut unused = (budget(count) - count as f32 * MIN_PLUGIN_W).max(0.0);
     let mut x = left;
@@ -106,25 +113,34 @@ pub(crate) fn pages(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn T
         let title = truncate_end(measure, page.title, TypeRole::Ui.metrics().size, false, w - 16.0);
         let rect = Rect::new(x, head.y + (head.h - 27.0) * 0.5, w, 26.0);
         let target = format!("{}/{}", page.plugin, page.view);
-        tab(scene, pal, rect, 8.0, &title, None, 0.0, selected, "view:page", &target, Some(page.plugin_title));
+        let first = scene.hit_count();
+        tab(scene, pal, rect, 8.0, &title, None, 0.0, selected, action, &target, Some(page.plugin_title));
+        if touch {
+            scene.retain_hits_from(first, |hit| {
+                hit.rect.y = head.y + (head.h - overflow_w) * 0.5;
+                hit.rect.h = overflow_w;
+                true
+            });
+        }
         x += w + GAP;
     }
     if pages.len() == count { return None; }
-    let overflow = Rect::new(x.min(right - OVERFLOW_W).max(left), head.y + (head.h - 28.0) * 0.5, OVERFLOW_W, 28.0);
+    let overflow = Rect::new(x.min(right - overflow_w).max(left), head.y + (head.h - 28.0) * 0.5, OVERFLOW_W, 28.0);
+    let target = Rect::new(overflow.x, head.y + (head.h - overflow_w) * 0.5, overflow_w, overflow_w);
     icon_button(scene, pal, overflow, ButtonKind::Ghost.style(), IconId::More,
-        ButtonHit::new("view:overflow", ""), ("Plugin pages", None));
+        ButtonHit { target: touch.then_some(target), ..ButtonHit::new("view:overflow", "") }, ("Plugin pages", None));
     if !open { return None; }
 
     let entries = pages.iter().enumerate().filter(|(index, _)| !visible.contains(index)).map(|(index, page)| OverflowEntry {
         plugin: page.plugin.into(), plugin_title: page.plugin_title.into(), title: page.title.into(),
         target: format!("{}/{}", page.plugin, page.view), selected: Some(index) == active,
     }).collect();
-    Some(Overflow { head, anchor: overflow, entries })
+    Some(Overflow { head, anchor: overflow, entries, action })
 }
 
 pub(crate) fn overflow_menu(scene: &mut SceneBuilder, pal: &Palette2026, overflow: Overflow,
     scroll: f32, touch: bool, plates: &mut surface::Plates) -> (Rect, f32) {
-    let Overflow { head, anchor, entries } = overflow;
+    let Overflow { head, anchor, entries, action } = overflow;
     let groups = entries.chunk_by(|left, right| left.plugin == right.plugin);
     let row_h = menu::menu_row_height(touch);
     let content_h = 8.0 + groups.clone().count() as f32 * 22.0 + entries.len() as f32 * row_h;
@@ -144,11 +160,11 @@ pub(crate) fn overflow_menu(scene: &mut SceneBuilder, pal: &Palette2026, overflo
         y += 22.0;
         for entry in group {
             let row = Rect::new(rect.x + 4.0, y, w - 8.0, row_h);
-            let id = format!("view:page:{}", entry.target);
+            let id = format!("{action}:{}", entry.target);
             menu::menu_row(scene, pal, row, &id, entry.selected, scene.motion(&id).hover);
             let tm = TypeRole::Ui.metrics();
             label(scene, row.x + 8.0, row.y + (row.h - tm.line_height) * 0.5, &entry.title, pal.fg1, tm, FontWeight::Regular, row.w - 16.0);
-            hit(scene, row, "view:page", &entry.target);
+            hit(scene, row, action, &entry.target);
             y += row_h;
         }
     }

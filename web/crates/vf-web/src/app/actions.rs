@@ -549,6 +549,7 @@ impl VfWebApp {
             return true;
         }
 
+        if self.handle_global_hit(action, payload, intents) { return true; }
         match action {
             "dialog:scrim" | "dialog:noop" | "health_pop:noop" => {}
             "dialog:safe" => {
@@ -600,7 +601,12 @@ impl VfWebApp {
             "view:page" => {
                 self.command_palette_open = false;
                 if let Some((plugin, page)) = payload.split_once('/') {
-                    self.open_plugin_page(plugin, page, None);
+                    if self.state.global_plugins().any(|entry| entry.plugin_id == plugin) {
+                        self.open_global_plugin(plugin, Some(page), None, intents);
+                    } else {
+                        self.navigate_global(None, intents);
+                        self.open_plugin_page(plugin, page, None);
+                    }
                 }
             }
             "view:back" => {
@@ -618,7 +624,10 @@ impl VfWebApp {
             "view:cancel" => self.plugin_views.confirmation = None,
             "view:confirm" => self.confirm_plugin_call(intents),
             "view:fold" => {
-                if let crate::inspector::RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
+                if let Some(crate::global_stage::GlobalRoute::Page { plugin, view, param }) = &self.global.route {
+                    let instance = crate::view_renderer::instance(plugin, view, param.as_deref());
+                    self.state.toggle_local_bool(&instance, payload, false);
+                } else if let crate::inspector::RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
                     let instance = crate::view_renderer::instance(plugin_id, view_id, param.as_deref());
                     self.state.toggle_local_bool(&instance, payload, false);
                 }
@@ -646,9 +655,11 @@ impl VfWebApp {
                     hash: payload.to_owned(), name: "Image".to_owned(), size: None, byte_len: 0,
                 }], 0, origin, self.now_ms);
             }
-            "view:button" => {
+            "view:button" | "view:compose_new" => {
                 self.page_interaction.menu = None;
-                if let Some(action) = self.page_action(payload) { self.activate_view_action(action, intents); }
+                if let Some(button) = self.page_action(payload) {
+                    self.activate_view_action_in(button, action == "view:compose_new", intents);
+                }
             }
             "card:focus" => {
                 if let Ok(cid) = payload.parse::<i64>() {
@@ -1117,6 +1128,7 @@ impl VfWebApp {
             }
             "sessions:new" => {
                 self.sessions_new_menu_open = false;
+                self.navigate_global(None, intents);
                 let cwd = self
                     .sessions
                     .row(&session_uid)
@@ -1126,6 +1138,9 @@ impl VfWebApp {
             "sessions:open" => {
                 self.sessions.menu = None;
                 self.sessions_new_menu_open = false;
+                let returning = self.global_origin() == Some(payload);
+                self.navigate_global(None, intents);
+                if returning { return true; }
                 if let Some(team_id) = self
                     .sessions
                     .row(payload)
@@ -1353,9 +1368,6 @@ impl VfWebApp {
             }
             "topbar:worktree_info" | "team:bento_scroll" => {}
             "ring0:toggle_inspector" => self.toggle_sidebar_right(),
-            "health_pop:toggle_healthy" => {
-                self.state.popover_healthy_expanded = !self.state.popover_healthy_expanded;
-            }
             "health_pop:toggle_details" => {
                 if !self
                     .state
@@ -1381,6 +1393,12 @@ impl VfWebApp {
                 }
             }
             "ring0:reload_plugin" => {
+                if let Ok(value) = serde_json::from_str::<Value>(payload)
+                    && let Some(id) = value["plugin_id"].as_str()
+                    && self.state.global_plugins().any(|plugin| plugin.plugin_id == id)
+                {
+                    return self.handle_global_hit("global:reload_plugin", id, intents);
+                }
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let (Some(pid), Some(hash)) = (
                         v.get("plugin_id").and_then(Value::as_str),
@@ -1401,6 +1419,9 @@ impl VfWebApp {
             }
             "ring0:disable_plugin" | "ring0:enable_plugin" => {
                 self.state.popover_overflow_plugin = None;
+                if self.state.global_plugins().any(|plugin| plugin.plugin_id == payload) {
+                    return self.handle_global_hit("global:toggle_plugin", payload, intents);
+                }
                 intents.push(ClientIntent::TogglePluginDisabled {
                     plugin_id: payload.to_owned(),
                     disabled: action == "ring0:disable_plugin",
@@ -1567,6 +1588,12 @@ impl VfWebApp {
                 }
             }
             "ring0:retry_plugin" => {
+                if let Ok(value) = serde_json::from_str::<Value>(payload)
+                    && let Some(id) = value["plugin_id"].as_str()
+                    && self.state.global_plugins().any(|plugin| plugin.plugin_id == id)
+                {
+                    return self.handle_global_hit("global:reload_plugin", id, intents);
+                }
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let (Some(pid), Some(hash)) = (
                         v.get("plugin_id").and_then(Value::as_str),
@@ -2151,6 +2178,10 @@ impl VfWebApp {
     }
 
     pub(crate) fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
+        self.activate_view_action_in(act, false, intents);
+    }
+
+    fn activate_view_action_in(&mut self, act: ViewButtonAction, new_session: bool, intents: &mut Vec<ClientIntent>) {
         use vf_harness_proto::view::{OpenTarget, view_text, web_url};
         let mut local = self.state.local_states.get(&act.instance_id).cloned().unwrap_or_else(|| json!({}));
         local["value"] = act.value.clone();
@@ -2164,7 +2195,8 @@ impl VfWebApp {
                 };
                 if let Some(value) = value { self.state.set_local_value(&act.instance_id, &key, value); }
             }
-            ViewAction::Invoke { tool, args } if !session.is_empty() && !self.state.is_read_only_member()
+            ViewAction::Invoke { tool, args } if (self.global.catalog_loaded && self.global.route.is_some()
+                || !session.is_empty() && !self.state.is_read_only_member())
                 && self.state.connection == crate::state::ConnectionStatus::Connected
                 && self.state.plugin_enabled(&act.plugin_id) && self.plugin_views.pending.is_none() => {
                 let args = match args {
@@ -2174,6 +2206,7 @@ impl VfWebApp {
                 if let Some(args) = args {
                     let label = act.button_label.as_deref().unwrap_or("Confirm").to_owned();
                     let verb = act.button_label.as_deref().unwrap_or("Change");
+                    let session = if self.global.route.is_some() { String::new() } else { session };
                     let call = super::plugin_pages::Invocation { session, plugin_title: act.plugin_title,
                         plugin: act.plugin_id, op: self.state.next_op_id(), tool, args, label,
                         title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id };
@@ -2185,7 +2218,11 @@ impl VfWebApp {
             ViewAction::Open { target } => match target {
                 OpenTarget::Page { id, param } => {
                     let param = param.as_deref().and_then(|s| view_text(s, &ctx));
-                    self.open_plugin_page(&act.plugin_id, &id, param);
+                    if self.global.route.is_some() {
+                        self.open_global_plugin(&act.plugin_id, Some(&id), param, intents);
+                    } else {
+                        self.open_plugin_page(&act.plugin_id, &id, param);
+                    }
                 }
                 OpenTarget::Url { href } => {
                     if let Some(target) = view_text(&href, &ctx).filter(|s| web_url(s)) {
@@ -2210,13 +2247,7 @@ impl VfWebApp {
             },
             ViewAction::Compose { text } => {
                 if let Some(text) = view_text(&text, &ctx) {
-                    if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
-                        self.handle_hit_action("inspector:close", "", intents);
-                        self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
-                    }
-                    let branch = self.state.active_branch_id().unwrap_or("main");
-                    self.composer.set_draft_text(&session, branch, text);
-                    intents.push(ClientIntent::FocusComposerAtEnd);
+                    self.compose_from_view(text, new_session, intents);
                 }
             }
         }
@@ -2230,7 +2261,7 @@ impl VfWebApp {
         intents: &mut Vec<ClientIntent>,
     ) -> bool {
         match action {
-            "rollback:noop" | "card:menu_noop" => {}
+            "rollback:noop" | "card:menu_noop" | "toast:bg" => {}
             "toast:action" => {
                 if let Some(toast) = self.undo_toast.take() {
                     if toast.action == "sessions:unarchive" {

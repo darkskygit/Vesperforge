@@ -3297,7 +3297,7 @@ fn signout_keeps_draft_and_fences_stream() {
         .find(|h| h.id == "host_menu:bg")
         .map(|h| h.rect)
         .unwrap_or_else(|| panic!("no host menu"));
-    assert_eq!((menu.w, menu.h), (256.0, 167.0));
+    assert_eq!((menu.w, menu.h), (256.0, 107.0));
     // The hard cap moved to the hover of the context popover's used figure.
     app.host_menu_open = false;
     app.composer.usage_popover_open = true;
@@ -3822,7 +3822,7 @@ fn at_mention_ignores_emails_and_drills_into_directories() {
 #[test]
 fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
     let allowed_chrome: &[&str] = &[
-        "New session", "Active", "vesperforge", "northstar",
+        "Settings", "New session", "Active", "vesperforge", "northstar",
         "Details", "Changes", "Team", "Apply",
         "Send", "Stop", "Stop all", "Ask", "Full access",
         "In place", "Worktree", "Warm", "Start a team", "External",
@@ -4384,6 +4384,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "/tree",
     ];
     let allowed = [
+        "Settings",
         "New session",
         "Search",
         "Filter",
@@ -5381,6 +5382,7 @@ fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
         "Ready",
     ];
     let allowed = [
+        "Settings",
         "New session",
         "Search",
         "Filter",
@@ -6662,9 +6664,7 @@ fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
             &frame.scene,
             "health_pop:noop",
             &[
-                "ring0:set_theme",
-                "ring0:set_glass",
-                "ring0:toggle_notify_away",
+                "ring0:all_plugins",
                 "ring0:toggle_safe_mode",
                 "ring0:open_recovery",
                 "ring0:reconnect",
@@ -7744,6 +7744,7 @@ fn outside_press_and_escape_close_turn_and_file_menus() {
 fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
     match surface {
         SurfaceId::PluginTabs => app.plugin_views.overflow = true,
+        SurfaceId::GlobalRailMore => app.global.more = true,
         SurfaceId::PluginConfirmation => {
             app.plugin_views.confirmation = Some(super::plugin_pages::Confirmation {
                 call: super::plugin_pages::Invocation {

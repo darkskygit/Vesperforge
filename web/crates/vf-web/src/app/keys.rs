@@ -105,6 +105,26 @@ impl VfWebApp {
             if !repeat { self.handle_hit_action("toast:action", "", &mut intents); }
             return (true, intents);
         }
+        let chord = KeyChord { mod_primary, ctrl, alt, shift, key: key.clone() };
+        if !self.has_blocking_dialog()
+            && self.key_router.route(&chord, KeyContext::default(), self.state.safe_mode) == KeyRouteResult::Host(HostAction::OpenSettings)
+        {
+            if !repeat { self.handle_hit_action("global:settings", "", &mut intents); }
+            return (true, intents);
+        }
+        if self.global.route.is_some() && !mod_primary && !ctrl && !alt && !shift && key == "Escape" {
+            if let Some(surface) = self.top_escape_surface() {
+                surface.close(self);
+            } else if self.page_interaction.edit.take().is_some() || self.page_interaction.menu.take().is_some() {
+                self.page_interaction.focus = None;
+            } else if self.panels.drawer_left_open {
+                self.panels.drawer_left_open = false;
+            } else if !prefer_text && !self.has_blocking_dialog() && !repeat {
+                self.return_from_global(&mut intents);
+            }
+            self.needs_rerender = true;
+            return (true, intents);
+        }
         if self.state.is_read_only_member() {
             if key == "Escape" {
                 return (self.close_escape_layer(), intents);
@@ -118,13 +138,6 @@ impl VfWebApp {
             }
             return (false, intents);
         }
-        let chord = KeyChord {
-            mod_primary,
-            ctrl,
-            alt,
-            shift,
-            key: key.clone(),
-        };
         let ctx = KeyContext {
             in_text_input: self.composer.focused,
             approval_dialog_open: self.dialogs.is_open()
@@ -179,7 +192,7 @@ impl VfWebApp {
         {
             if self.turn_detail_key(&key, &mut intents) { return (true, intents); }
         }
-        if self.team.is_some() && !self.has_drawer_blocking_overlay() {
+        if self.global.route.is_none() && self.team.is_some() && !self.has_drawer_blocking_overlay() {
             if !mod_primary && !ctrl && !alt && key == "Tab" && self.composer.focused && !self.mention_open
                 && let Some(id) = self.team.as_ref().and_then(|team| team.latest_question())
             {
@@ -303,8 +316,10 @@ impl VfWebApp {
             }
             return (true, intents);
         }
-        if key == "Escape" && self.top_escape_surface() == Some(SurfaceId::PluginTabs) {
-            SurfaceId::PluginTabs.close(self);
+        if key == "Escape"
+            && let Some(surface @ (SurfaceId::PluginTabs | SurfaceId::GlobalRailMore)) = self.top_escape_surface()
+        {
+            surface.close(self);
             return (true, intents);
         }
         if self.processes.open && !mod_primary && !ctrl && !alt {
@@ -580,6 +595,10 @@ impl VfWebApp {
                 }
                 true
             }
+            KeyRouteResult::Host(HostAction::OpenSettings) => true,
+            KeyRouteResult::Host(HostAction::FocusTree | HostAction::BranchMenu | HostAction::ToggleSidebarRight
+                | HostAction::TogglePanelBottom | HostAction::JumpToLatest | HostAction::PrevUserTurn
+                | HostAction::NextUserTurn) if self.global.route.is_some() => true,
             KeyRouteResult::Host(HostAction::FocusTree | HostAction::BranchMenu) => {
                 self.open_tree(None, false, &mut intents);
                 true
@@ -967,7 +986,7 @@ impl VfWebApp {
             return None;
         }
         // A palette, menu or dialog above the drawer owns the keys.
-        if self.team.is_none() && !self.composer.focused
+        if self.global.route.is_none() && self.team.is_none() && !self.composer.focused
             && !self.has_drawer_blocking_overlay()
             && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)
             && (plain || key == "@")

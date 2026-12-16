@@ -1,0 +1,630 @@
+use super::*;
+use crate::global_stage::{GlobalRoute, SettingsTab};
+
+use serde::Deserialize;
+use vf_harness_proto::{
+    events::ServiceHealthView,
+    ext::{Origin, PluginCapabilities},
+    session::ManifestDiagnostic,
+    view::PluginView,
+};
+
+#[derive(Deserialize)]
+struct GlobalSettings {
+    host: SettingsHost,
+    global_plugins: Vec<InstalledPlugin>,
+}
+
+#[derive(Deserialize)]
+struct SettingsHost {
+    can_sign_out: bool,
+}
+
+#[derive(Deserialize)]
+struct InstalledPlugin {
+    plugin_id: String,
+    origin: Origin,
+    content_hash: Option<String>,
+    manifest: Option<InstalledManifest>,
+    enabled: bool,
+    health: Option<InstalledHealth>,
+    service_health: Option<Value>,
+    diagnostic: Option<ManifestDiagnostic>,
+}
+
+#[derive(Deserialize)]
+struct InstalledManifest {
+    title: Option<String>,
+    version: String,
+    views: Vec<PluginView>,
+    capabilities: PluginCapabilities,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InstalledHealth {
+    Healthy { consecutive_failures: u8 },
+    Quarantined,
+}
+
+impl VfWebApp {
+    pub(crate) fn global_origin(&self) -> Option<&str> {
+        let origin = self.global.origin.as_deref()?;
+        (self.active_rail_uid() == Some(origin)
+            && !self
+                .state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.archived)
+            && !self
+                .team
+                .as_ref()
+                .is_some_and(|team| team.snapshot.archived)
+            && !self.sessions.row(origin).is_some_and(|row| row.archived))
+        .then_some(origin)
+    }
+
+    pub(crate) fn clear_global_settings(&mut self) {
+        let ids: Vec<_> = self
+            .state
+            .global_plugins()
+            .map(|plugin| plugin.plugin_id.clone())
+            .collect();
+        for id in ids {
+            self.state.remove_plugin_entry(&id);
+        }
+        self.global.catalog_loaded = false;
+    }
+
+    pub(crate) fn apply_global_settings(&mut self, payload: &str) {
+        let Ok(settings) = serde_json::from_str::<GlobalSettings>(payload) else {
+            return;
+        };
+        let installed: BTreeSet<_> = settings
+            .global_plugins
+            .iter()
+            .map(|plugin| plugin.plugin_id.as_str())
+            .collect();
+        let removed: Vec<_> = self
+            .state
+            .global_plugins()
+            .filter(|plugin| !installed.contains(plugin.plugin_id.as_str()))
+            .map(|plugin| plugin.plugin_id.clone())
+            .collect();
+        for id in removed {
+            self.state.remove_plugin_entry(&id);
+        }
+        self.state.can_sign_out = settings.host.can_sign_out;
+        self.global.catalog_loaded = true;
+        for plugin in settings.global_plugins {
+            if plugin.origin != Origin::UserGlobal {
+                continue;
+            }
+            let service_health = plugin.service_health.and_then(|mut health| {
+                // The settings endpoint omits service stderr. The view model uses an empty excerpt.
+                if matches!(health["state"].as_str(), Some("restarting" | "quarantined"))
+                    && health.get("stderr").is_none()
+                {
+                    health["stderr"] = Value::String(String::new());
+                }
+                serde_json::from_value::<ServiceHealthView>(health).ok()
+            });
+            let mut registration = crate::state::PluginRegistration {
+                plugin_id: plugin.plugin_id,
+                content_hash: plugin.content_hash.unwrap_or_default(),
+                origin: Origin::UserGlobal,
+                disabled: !plugin.enabled,
+                service_health,
+                diagnostic: plugin.diagnostic,
+                ..Default::default()
+            };
+            if let Some(manifest) = plugin.manifest {
+                registration.title = manifest.title;
+                registration.version = Some(manifest.version);
+                registration.views = manifest.views;
+                let caps = manifest.capabilities;
+                registration.capabilities = [
+                    (!caps.commands.is_empty(), "commands"),
+                    (!caps.tools.is_empty(), "tools"),
+                    (!caps.points.is_empty(), "hooks"),
+                    (
+                        !registration.views.is_empty() || !caps.slots.is_empty(),
+                        "views",
+                    ),
+                    (caps.state, "state"),
+                    (caps.service.is_some(), "services"),
+                    (caps.network.is_some(), "network"),
+                    (caps.docs.is_some(), "documents"),
+                    (caps.records.is_some(), "records"),
+                    (!caps.tasks.is_empty(), "backend tasks"),
+                ]
+                .into_iter()
+                .filter(|(present, _)| *present)
+                .map(|(_, label)| label.to_owned())
+                .collect();
+            }
+            let id = registration.plugin_id.clone();
+            let hash = registration.content_hash.clone();
+            if self
+                .state
+                .plugin_registrations
+                .get(&id)
+                .is_none_or(|old| old != &registration)
+            {
+                self.state.boundary.retry(&id, &hash);
+                self.state.register_plugin_entry(registration);
+            }
+            match plugin.health {
+                Some(InstalledHealth::Quarantined) => {
+                    self.state.boundary.report_breaker(&id, &hash, 0, true)
+                }
+                Some(InstalledHealth::Healthy {
+                    consecutive_failures,
+                }) => {
+                    if self
+                        .state
+                        .boundary
+                        .record(&id, &hash)
+                        .is_some_and(|r| r.strikes != consecutive_failures)
+                        && let Some(entry) = self.state.plugin_registrations.get(&id).cloned()
+                    {
+                        self.state.boundary.retry(&id, &hash);
+                        self.state.register_plugin_entry(entry);
+                    }
+                    self.state
+                        .boundary
+                        .report_breaker(&id, &hash, consecutive_failures, false);
+                }
+                None => {}
+            }
+        }
+        self.sync_health_cues();
+        self.needs_rerender = true;
+    }
+
+    pub(super) fn set_global_route(&mut self, route: Option<GlobalRoute>) {
+        if self.global.route == route {
+            return;
+        }
+        if self.global.route.is_none() {
+            self.global.origin = self.active_rail_uid().map(str::to_owned);
+        }
+        self.global.parent_view = match (&self.global.route, &route) {
+            (
+                Some(GlobalRoute::Page {
+                    plugin,
+                    view,
+                    param: None,
+                }),
+                Some(GlobalRoute::Page {
+                    plugin: next,
+                    param: Some(_),
+                    ..
+                }),
+            ) if plugin == next => Some(view.clone()),
+            (
+                Some(GlobalRoute::Page { plugin, .. }),
+                Some(GlobalRoute::Page {
+                    plugin: next,
+                    param: Some(_),
+                    ..
+                }),
+            ) if plugin == next => self.global.parent_view.take(),
+            _ => None,
+        };
+        if route.is_none() {
+            self.global.origin = None;
+        }
+        self.global.route = route;
+        self.global.scroll = 0.0;
+        self.close_transient_overlays();
+        self.composer.slash_menu_open = false;
+        self.composer.focused = false;
+        self.panels.drawer_left_open = false;
+        self.page_interaction = Default::default();
+        self.page_frame = Default::default();
+        self.scroll_motion = None;
+        self.force_full_frame = true;
+        self.needs_rerender = true;
+    }
+
+    pub(super) fn navigate_global(
+        &mut self,
+        route: Option<GlobalRoute>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        if self.global.route == route {
+            if route.is_some() {
+                self.panels.drawer_left_open = false;
+                self.close_transient_overlays();
+            }
+            return;
+        }
+        self.set_global_route(route.clone());
+        if route.is_some() {
+            intents.push(ClientIntent::BlurComposer);
+        }
+        intents.push(ClientIntent::SetGlobalRoute { route });
+    }
+
+    pub(super) fn return_from_global(&mut self, intents: &mut Vec<ClientIntent>) {
+        if self.global.route.is_some() {
+            self.set_global_route(None);
+            intents.push(ClientIntent::ReturnFromGlobal);
+        }
+    }
+
+    pub(super) fn open_global_plugin(
+        &mut self,
+        plugin: &str,
+        view: Option<&str>,
+        param: Option<String>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let Some(entry) = self
+            .state
+            .global_plugins()
+            .find(|entry| entry.plugin_id == plugin)
+        else {
+            return;
+        };
+        if self.state.safe_mode || entry.disabled {
+            return;
+        }
+        let Some(view) = entry
+            .views
+            .iter()
+            .find(|entry| view.map_or(entry.param.is_none(), |view| entry.id == view))
+        else {
+            return;
+        };
+        self.navigate_global(
+            Some(GlobalRoute::Page {
+                plugin: plugin.into(),
+                view: view.id.clone(),
+                param,
+            }),
+            intents,
+        );
+    }
+
+    pub(super) fn handle_global_hit(
+        &mut self,
+        action: &str,
+        payload: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) -> bool {
+        match action {
+            "global:settings" => self.navigate_global(
+                Some(GlobalRoute::Settings {
+                    tab: SettingsTab::General,
+                }),
+                intents,
+            ),
+            "ring0:all_plugins" => {
+                self.host_menu_open = false;
+                if !self.has_blocking_dialog() {
+                    self.navigate_global(
+                        Some(GlobalRoute::Settings {
+                            tab: SettingsTab::Plugins,
+                        }),
+                        intents,
+                    );
+                }
+            }
+            "global:tab" => {
+                if let Some(route) = GlobalRoute::from_target(payload) {
+                    match route {
+                        GlobalRoute::Settings { .. } => self.navigate_global(Some(route), intents),
+                        GlobalRoute::Page { plugin, view, .. } => {
+                            self.open_global_plugin(&plugin, Some(&view), None, intents)
+                        }
+                    }
+                }
+            }
+            "global:plugin" => self.open_global_plugin(payload, None, None, intents),
+            "global:back" => {
+                let parent = self.global.parent_view.clone();
+                self.open_global_plugin(payload, parent.as_deref(), None, intents);
+            }
+            "global:more" => {
+                self.global.more = !self.global.more;
+                self.global.more_scroll = 0.0;
+            }
+            "global:more_body" => {}
+            "global:return" => self.return_from_global(intents),
+            "global:toggle_plugin" | "global:reload_plugin" => {
+                if !self.state.safe_mode
+                    && self.global.catalog_loaded
+                    && let Some(plugin) = self
+                        .state
+                        .global_plugins()
+                        .find(|plugin| plugin.plugin_id == payload)
+                {
+                    intents.push(if action == "global:toggle_plugin" {
+                        ClientIntent::SetGlobalPluginEnabled {
+                            plugin_id: payload.into(),
+                            enabled: plugin.disabled,
+                        }
+                    } else {
+                        ClientIntent::ReloadGlobalPlugin {
+                            plugin_id: payload.into(),
+                        }
+                    });
+                }
+            }
+            "global:undo_draft" => {
+                if let Ok((session, branch, previous, replacement)) =
+                    serde_json::from_str::<(String, String, String, String)>(payload)
+                    && self.composer.draft_for(&session, &branch).text == replacement
+                {
+                    self.composer.set_draft_text(&session, &branch, previous);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn discard_archived_origin(&mut self, intents: &mut Vec<ClientIntent>) {
+        let has_origin_address = self.state.session.is_some() || self.team.is_some();
+        if !has_origin_address || self.global_origin().is_some() {
+            return;
+        }
+        let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
+        let can_sign_out = self.state.can_sign_out;
+        let models = std::mem::take(&mut self.state.models);
+        self.pending_fork_edit = None;
+        self.load_snapshot(SessionSnapshot {
+            session: vf_harness_proto::tree::SessionMeta {
+                uid: String::new(),
+                workspace_root: cwd,
+                title: String::new(),
+                active_branch: "main".into(),
+                created_ms: 0,
+                archived: false,
+            },
+            branches: Vec::new(),
+            nodes: Vec::new(),
+            execs: Vec::new(),
+            last_seq: 0,
+            view_revision: 1,
+            plugins: Vec::new(),
+            models: Vec::new(),
+        });
+        self.state.session = None;
+        self.state.models = models;
+        self.state.can_sign_out = can_sign_out;
+        self.state.session_meta_rev = None;
+        self.right_stage = crate::inspector::RightStageMode::Closed;
+        intents.push(ClientIntent::ClearSessionAddress);
+    }
+
+    pub(super) fn compose_from_view(
+        &mut self,
+        text: String,
+        new_session: bool,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let global = self.global.route.is_some();
+        if global && new_session && self.global_origin().is_some() {
+            let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
+            intents.push(ClientIntent::ComposeNewSession {
+                cwd,
+                text,
+                submit: false,
+            });
+            return;
+        }
+        if global {
+            self.discard_archived_origin(intents);
+            self.navigate_global(None, intents);
+        } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+            self.handle_hit_action("inspector:close", "", intents);
+            self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
+        }
+        let session = self
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .unwrap_or_default();
+        let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+        let draft = self.composer.draft_for(&session, &branch);
+        if !draft.text.is_empty() && draft.text != text {
+            self.undo_toast = Some(UndoToast {
+                text: "Draft replaced".into(),
+                action_label: "Undo".into(),
+                action: "global:undo_draft".into(),
+                payload: serde_json::json!([session, branch, draft.text, text]).to_string(),
+                until_ms: self.now_ms.saturating_add(6_000),
+                tone: ToastTone::Default,
+            });
+        }
+        self.composer.set_draft_text(&session, &branch, text);
+        intents.push(ClientIntent::FocusComposerAtEnd);
+    }
+
+    pub(crate) fn settle_compose_new_session(
+        &mut self,
+        text: String,
+        submit: bool,
+    ) -> Vec<ClientIntent> {
+        let Some(session) = self
+            .state
+            .session
+            .as_ref()
+            .map(|session| session.uid.clone())
+        else {
+            return Vec::new();
+        };
+        let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+        self.set_global_route(None);
+        self.composer.set_draft_text(&session, &branch, text);
+        self.composer.focused = true;
+        self.needs_rerender = true;
+        let mut intents = vec![ClientIntent::FocusComposerAtEnd];
+        if submit {
+            self.composer.clear_draft("", "main");
+            intents.extend(self.submit_composer(&session, &branch));
+        }
+        intents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_catalog_uses_the_installed_manifest_and_scoped_actions() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let settings = serde_json::json!({
+            "host": { "can_sign_out": true },
+            "global_plugins": [{
+                "plugin_id": "image-studio", "origin": "user_global",
+                "content_hash": "0123456789abcdef",
+                "manifest": {
+                    "title": "Image Studio", "version": "1.2.0",
+                    "views": [{ "id": "recipes", "title": "Recipes", "spec": { "sections": [] } }],
+                    "capabilities": { "commands": ["recipes"], "tools": ["studio.generate"] }
+                },
+                "enabled": true, "health": "quarantined",
+                "service_health": { "state": "quarantined", "crash_count": 5, "span_s": 20, "reason": "Service exited" },
+                "diagnostic": null
+            }],
+            "mcp_servers": [], "mcp_config_path": null
+        });
+        app.apply_global_settings(&settings.to_string());
+        let plugin = app.state.global_plugins().next().unwrap();
+        assert_eq!(plugin.title(), "Image Studio");
+        assert_eq!(plugin.version.as_deref(), Some("1.2.0"));
+        assert_eq!(plugin.content_hash, "0123456789abcdef");
+        assert_eq!(plugin.capabilities, ["commands", "tools", "views"]);
+        assert!(
+            matches!(&plugin.service_health, Some(ServiceHealthView::Quarantined { stderr, .. }) if stderr.is_empty())
+        );
+        assert!(app.state.plugin_pages().next().is_none());
+        assert!(app.state.can_sign_out);
+        assert!(
+            app.state
+                .boundary
+                .is_blocked("image-studio", &plugin.content_hash)
+        );
+
+        let mut intents = Vec::new();
+        app.handle_hit_action("global:toggle_plugin", "image-studio", &mut intents);
+        app.handle_hit_action("global:reload_plugin", "image-studio", &mut intents);
+        assert!(matches!(
+            intents.as_slice(),
+            [
+                ClientIntent::SetGlobalPluginEnabled { enabled: false, .. },
+                ClientIntent::ReloadGlobalPlugin { .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn compose_replaces_only_draft_text_and_undo_expires() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let mut intents = Vec::new();
+        app.composer.set_draft_text("", "main", "old draft".into());
+        app.navigate_global(
+            Some(GlobalRoute::Settings {
+                tab: SettingsTab::General,
+            }),
+            &mut intents,
+        );
+        app.compose_from_view("new prompt".into(), false, &mut intents);
+        assert!(app.global.route.is_none());
+        assert_eq!(app.composer.draft_for("", "main").text, "new prompt");
+        assert!(matches!(
+            intents.last(),
+            Some(ClientIntent::FocusComposerAtEnd)
+        ));
+        assert!(!intents.iter().any(|intent| matches!(
+            intent,
+            ClientIntent::NewSession { .. } | ClientIntent::ComposeNewSession { .. }
+        )));
+        assert_eq!(app.undo_toast.as_ref().unwrap().until_ms, 6_000);
+        app.handle_hit_action("toast:action", "", &mut intents);
+        assert_eq!(app.composer.draft_for("", "main").text, "old draft");
+
+        app.compose_from_view("another prompt".into(), false, &mut intents);
+        app.composer.set_draft_text("", "main", "new edit".into());
+        app.handle_hit_action("toast:action", "", &mut intents);
+        assert_eq!(app.composer.draft_for("", "main").text, "new edit");
+    }
+
+    #[test]
+    fn compose_from_an_archived_origin_uses_an_empty_launchpad() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let mut intents = Vec::new();
+        app.state.session = Some(vf_harness_proto::tree::SessionMeta {
+            uid: "archived".into(),
+            workspace_root: ".".into(),
+            title: "Old session".into(),
+            active_branch: "side".into(),
+            created_ms: 0,
+            archived: false,
+        });
+        app.composer
+            .set_draft_text("archived", "side", "Preserve this".into());
+        app.navigate_global(
+            Some(GlobalRoute::Settings {
+                tab: SettingsTab::General,
+            }),
+            &mut intents,
+        );
+        app.state.session.as_mut().unwrap().archived = true;
+        assert!(app.global_origin().is_none());
+        app.compose_from_view("Fresh prompt".into(), false, &mut intents);
+        assert!(app.state.session.is_none());
+        assert_eq!(
+            app.composer.draft_for("archived", "side").text,
+            "Preserve this"
+        );
+        assert_eq!(app.composer.draft_for("", "main").text, "Fresh prompt");
+        assert!(
+            intents
+                .iter()
+                .any(|intent| matches!(intent, ClientIntent::ClearSessionAddress))
+        );
+        assert!(matches!(
+            intents.last(),
+            Some(ClientIntent::FocusComposerAtEnd)
+        ));
+    }
+
+    #[test]
+    fn global_navigation_keeps_the_session_branch_drawer_and_scroll() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let mut intents = Vec::new();
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        app.transcript_scroll.scroll_y = 450.0;
+        app.transcript_scroll.follow_tail = false;
+        app.diff_scroll_y = 135.0;
+        let (handled, update) =
+            app.route_key_down(true, false, false, false, ",".into(), "", "main");
+        assert!(handled);
+        assert!(matches!(
+            update.last(),
+            Some(ClientIntent::SetGlobalRoute { route: Some(_) })
+        ));
+        app.handle_hit_action("global:tab", "/plugins", &mut intents);
+        app.handle_hit_action("global:return", "", &mut intents);
+        assert!(matches!(
+            intents.last(),
+            Some(ClientIntent::ReturnFromGlobal)
+        ));
+        assert_eq!(app.right_stage, crate::inspector::RightStageMode::Changes);
+        assert_eq!(app.transcript_scroll.scroll_y, 450.0);
+        assert!(!app.transcript_scroll.follow_tail);
+        assert_eq!(app.diff_scroll_y, 135.0);
+        assert!(
+            intents
+                .iter()
+                .all(|intent| !matches!(intent, ClientIntent::CheckoutBranch { .. }))
+        );
+    }
+}

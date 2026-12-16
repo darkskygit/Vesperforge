@@ -75,13 +75,16 @@ pub(crate) struct PageFrame {
 
 pub(crate) fn document(state: &ClientState, plugin: &str, view: &PluginView, param: Option<&str>) -> Value {
     let data = state.plugin_view_data.get(plugin).unwrap_or(&Value::Null);
+    let global = state.plugin_registrations.get(plugin).is_some_and(|entry| entry.origin == vf_harness_proto::ext::Origin::UserGlobal);
     let mut doc = serde_json::Map::new();
     for (alias, source) in &view.data {
         let (kind, key) = source.split_once('.').unwrap_or((source, ""));
         let value = match kind {
             "state" => data["live_state"].get(key),
             "records" => data["recent_records"].get(key),
+            "receipts" if key == "media" => data.get("recent_media_receipts"),
             "receipts" => data.get("recent_receipts"),
+            "docs" if global => key.strip_prefix("user.").and_then(|name| data["user_docs"].get(name)),
             "docs" => key.strip_prefix("workspace.").and_then(|name| data["workspace_docs"].get(name)),
             _ => None,
         };
@@ -108,6 +111,9 @@ pub(crate) fn has_tiles(view: &PluginView) -> bool {
 
 pub(crate) struct Page<'a> {
     pub state: &'a ClientState,
+    pub global: bool,
+    pub invokes_available: bool,
+    pub compose_new_session: bool,
     pub interaction: &'a PageInteraction,
     pub plugin: &'a str,
     pub view: &'a PluginView,
@@ -136,7 +142,7 @@ impl Page<'_> {
             body.h -= notice_h;
         }
         if let Some(path) = &self.view.entrypoint {
-            if self.state.session.is_some() {
+            if !self.global && self.state.session.is_some() {
                 let url = format!("/plugins/{}/{}", self.plugin, path);
                 scene.push_anchor(DomAnchor::surface(
                     format!("{}/{}", self.plugin, self.view.id), &self.view.id, url, body, self.obscured,
@@ -167,16 +173,30 @@ impl Page<'_> {
             let closed = local[&id].as_bool().unwrap_or(false);
             if *collapsible || !title.is_empty() || !actions.is_empty() {
                 let bar_w = if section_has_tiles(section) { full } else { w };
+                let touch = self.narrow || self.coarse;
+                let global_actions = self.global && !actions.is_empty();
+                let action_h = if global_actions && touch { 44.0 } else { ui::row::SECTION_BAR_HEIGHT };
+                let limit = bar_w / (actions.len() as f32 + 0.5);
+                let widths: Vec<_> = actions.iter().map(|control| {
+                    let preferred = draw.control_width(control, None);
+                    if global_actions { preferred.max(if touch { 44.0 } else { 0.0 }) }
+                    else { preferred.min(limit) }
+                }).collect();
+                let actions_w = widths.iter().map(|width| width + 6.0).sum::<f32>();
+                let title_w = measure.measure_width(&title, TypeRole::Ui.metrics().size, false) + 32.0;
+                let split = global_actions && actions_w + title_w > bar_w;
                 let mut right = x + bar_w;
-                for (j, control) in actions.iter().enumerate().rev() {
-                    let width = draw.control_width(control, None).min(bar_w / (actions.len() as f32 + 0.5));
+                let actions_y = y + if split { ui::row::SECTION_BAR_STRIDE } else { 0.0 };
+                for (j, (control, width)) in actions.iter().zip(widths).enumerate().rev() {
+                    let width = if global_actions && actions_w > bar_w { width * bar_w / actions_w } else { width };
                     right -= width;
-                    draw.control(control, Rect::new(right, y, width, ui::row::SECTION_BAR_HEIGHT), &format!("{id}/a{j}"), None);
+                    draw.control(control, Rect::new(right, actions_y, width, action_h), &format!("{id}/a{j}"), None);
                     right -= 6.0;
                 }
-                ui::row::section_bar(draw.scene, pal, Rect::new(x, y, (right - x).max(0.0), ui::row::SECTION_BAR_HEIGHT),
-                    &title, collapsible.then_some((id.as_str(), closed)), self.narrow || self.coarse);
-                y += ui::row::SECTION_BAR_STRIDE;
+                let title_w = if split { bar_w } else { (right - x).max(0.0) };
+                ui::row::section_bar(draw.scene, pal, Rect::new(x, y, title_w, if split { ui::row::SECTION_BAR_HEIGHT } else { action_h }),
+                    &title, collapsible.then_some((id.as_str(), closed)), touch);
+                y = actions_y + (action_h + 8.0).max(ui::row::SECTION_BAR_STRIDE);
             }
             if !closed {
                 let row_h = if self.narrow || self.coarse { 44.0 } else { 32.0 };
@@ -203,7 +223,7 @@ impl Page<'_> {
     }
 
     fn invokes_disabled(&self) -> bool {
-        self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running)
+        !self.invokes_available || self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running)
             || self.state.is_read_only_member()
     }
 
@@ -440,9 +460,12 @@ impl Draw<'_, '_> {
     fn control_width(&self, node: &ViewNode, item: Option<&Value>) -> f32 {
         match node {
             ViewNode::Toggle { .. } => 44.0,
-            ViewNode::Button { label, action, .. } => {
+            ViewNode::Button { label, action, primary } => {
                 ui::button::button_width(self.measure, &self.text(label, item), TypeRole::Ui.metrics(), 5.0)
                     + if action.opens_url() { 16.0 } else { 0.0 }
+                    + if self.page.compose_new_session && *primary && matches!(action, ViewAction::Compose { .. }) {
+                        ui::button::button_width(self.measure, "In new session", TypeRole::Ui.metrics(), 5.0) + 6.0
+                    } else { 0.0 }
             }
             ViewNode::Number { .. } | ViewNode::Input { .. } => 160.0,
             ViewNode::Choice { options, options_source, multiple: false, .. } => {
@@ -468,8 +491,23 @@ impl Draw<'_, '_> {
                 if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
                 let mut style = if *primary { ButtonKind::Primary } else { ButtonKind::Secondary }.style().disabled(!enabled);
                 if rect.h < 28.0 { style = style.compact(); }
-                let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:button", id) };
-                ui::button::page_button(self.scene, pal, rect, style, &label, action.opens_url(), hit);
+                if self.page.compose_new_session && *primary && matches!(action, ViewAction::Compose { .. }) {
+                    let gap = 6.0;
+                    let extra = ui::button::button_width(self.measure, "In new session", TypeRole::Ui.metrics(), 5.0);
+                    let mut secondary = ButtonKind::Secondary.style().disabled(!enabled);
+                    if rect.h < 28.0 { secondary = secondary.compact(); }
+                    let extra = extra.min((rect.w - gap) * 0.65);
+                    let first = Rect { w: (rect.w - gap - extra).max(0.0), ..rect };
+                    let second = Rect { x: first.right() + gap, w: extra, ..rect };
+                    ui::button::page_button(self.scene, pal, first, style, &label, false,
+                        ButtonHit { target: Some(ui::row::page_control_target(first, touch)), ..ButtonHit::new("view:button", id) });
+                    ui::button::page_button(self.scene, pal, second, secondary,
+                        "In new session", false, ButtonHit { target: Some(ui::row::page_control_target(second, touch)),
+                            ..ButtonHit::new("view:compose_new", id) });
+                } else {
+                    let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:button", id) };
+                    ui::button::page_button(self.scene, pal, rect, style, &label, action.opens_url(), hit);
+                }
             }
             ViewNode::Toggle { value, on_change } => {
                 let on = self.value(value, item).as_bool().unwrap_or_default();
@@ -577,6 +615,7 @@ mod tests {
     fn draw(app: &mut crate::app::VfWebApp, view: PluginView, offline: bool) -> vf_gpui::scene::SceneFrame {
         let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
         Page {
+            global: false, invokes_available: true, compose_new_session: false,
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
             param: None, offline, offline_since_ms: None, obscured: false, narrow: true, coarse: false, now_ms: 0,
             local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,

@@ -206,7 +206,7 @@ fn open_process_popover(app: &mut VfWebApp, w: f32, h: f32) {
 #[test]
 fn pg8_coarse_pointer_targets() {
     const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
-    const SCENES: [&str; 20] = [
+    const SCENES: &[&str] = &[
         "active",
         "launchpad-resident",
         "approval-split-menu-bottom",
@@ -215,6 +215,19 @@ fn pg8_coarse_pointer_targets() {
         "rail-menu-export",
         "slash-with-skills",
         "host-menu-plugins",
+        "global-draft-replaced",
+        "global-page-direct",
+        "global-page-return",
+        "global-rail-eight",
+        "global-rail-more",
+        "global-rail-one",
+        "global-rail-safe",
+        "global-rail-three",
+        "global-settings-empty",
+        "global-settings-general",
+        "global-settings-menu",
+        "global-settings-plugins",
+        "global-settings-plugins-direct",
         "plugin-view-home-devices",
         "plugin-view-studio-recipe",
         "changes-apply-header",
@@ -229,7 +242,7 @@ fn pg8_coarse_pointer_targets() {
         "plugin-view-studio-gallery",
     ];
     let mut regressions = Vec::new();
-    for scene in SCENES {
+    for &scene in SCENES {
         let fixture = match scene {
             "active-process-popover" => "active",
             "changes-line-selected" | "changes-file-actions" => "changes-apply-header",
@@ -244,6 +257,13 @@ fn pg8_coarse_pointer_targets() {
             "active-process-popover" => &["proc:locate", "proc:stop", "proc:stop_all"],
             "model-menu-3-states" => &["composer:select_model", "composer:select_effort"],
             "plugin-view-studio-gallery" => &["view:image"],
+            "global-draft-replaced" => &["toast:action", "toast:dismiss"],
+            "global-rail-safe" | "global-settings-empty" => &["global:settings"],
+            "global-page-return" => &["global:return", "view:compose_new"],
+            "global-rail-eight" | "global-rail-more" => &["global:plugin", "global:more", "global:settings"],
+            "global-rail-one" | "global-rail-three" => &["global:plugin", "global:settings"],
+            "global-settings-general" => &["ring0:set_theme", "ring0:set_glass", "ring0:toggle_notify_away"],
+            "global-settings-menu" => &["ring0:all_plugins"],
             _ => &[],
         };
         for (w, h) in VIEWPORTS {

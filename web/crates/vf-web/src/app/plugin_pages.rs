@@ -7,7 +7,7 @@ use vf_harness_proto::{events::{PluginViewPatch, ServiceHealthView}, expr::EvalC
 use super::VfWebApp;
 use crate::{
     inspector::RightStageMode,
-    state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone},
+    state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone, merge_receipts},
     view_renderer::{document, instance},
 };
 
@@ -94,16 +94,23 @@ impl PluginViewStore {
         slot.plugin_id = patch.plugin_id;
         slot.live_state.extend(patch.live_state);
         slot.records.extend(patch.records);
-        for (collection, entries) in patch.docs {
-            let newest = slot.docs.entry(collection).or_default();
-            for (name, doc) in entries {
-                if newest.get(&name).is_none_or(|old| old.rev < doc.rev) { newest.insert(name, doc); }
+        for (stored, collections) in [(&mut slot.docs, patch.docs), (&mut slot.user_docs, patch.user_docs)] {
+            for (collection, entries) in collections {
+                let newest = stored.entry(collection).or_default();
+                for (name, doc) in entries {
+                    if newest.get(&name).is_none_or(|old| old.rev < doc.rev) {
+                        newest.insert(name, doc);
+                    }
+                }
             }
         }
         slot.service_health = patch.service_health.or(slot.service_health.take());
         slot.receipt_appended.extend(patch.receipt_appended);
         let excess = slot.receipt_appended.len().saturating_sub(RECEIPT_PAGE);
         slot.receipt_appended.drain(..excess);
+        slot.media_receipts.extend(patch.media_receipts);
+        let excess = slot.media_receipts.len().saturating_sub(RECEIPT_PAGE);
+        slot.media_receipts.drain(..excess);
     }
 }
 
@@ -123,6 +130,11 @@ impl VfWebApp {
     }
 
     pub(super) fn active_plugin(&self) -> Option<&str> {
+        match &self.global.route {
+            Some(crate::global_stage::GlobalRoute::Page { plugin, .. }) => return Some(plugin),
+            Some(crate::global_stage::GlobalRoute::Settings { .. }) => return None,
+            None => {}
+        }
         match &self.right_stage {
             RightStageMode::PluginPanel { plugin_id, .. } => Some(plugin_id),
             _ => None,
@@ -154,7 +166,9 @@ impl VfWebApp {
     }
 
     pub(crate) fn prepare_plugin_frame(&mut self) {
-        let enabled: BTreeSet<_> = self.state.plugin_pages().map(|(plugin, _)| plugin.plugin_id.clone()).collect();
+        let enabled: BTreeSet<_> = self.state.plugin_pages().map(|(plugin, _)| plugin.plugin_id.clone())
+            .chain(self.state.global_plugins().filter(|p| self.state.plugin_enabled(&p.plugin_id)).map(|p| p.plugin_id.clone()))
+            .collect();
         self.state.plugin_view_data.retain(|id, _| enabled.contains(id));
         self.plugin_views.loading.retain(|id, _| enabled.contains(id));
         self.plugin_views.ready.retain(|id, _| enabled.contains(id));
@@ -208,15 +222,24 @@ impl VfWebApp {
                 self.restore_plugin_scroll();
             }
         }
-        let active = self.active_plugin().map(str::to_owned);
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active && self.global.route.is_some() { return; }
+        if matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Settings { .. })) { return; }
+        let active = self.active_plugin().filter(|plugin| self.state.plugin_enabled(plugin)).map(str::to_owned);
         if self.address_loading || self.state.connection != ConnectionStatus::Connected || active.is_none() {
             self.plugin_views.refreshed = None;
             return;
         }
         let id = active.unwrap();
         if self.plugin_views.refreshed.as_ref() == Some(&id) { return; }
+        let session = if self.global.route.is_some() {
+            if !self.global.catalog_loaded { return; }
+            String::new()
+        } else {
+            let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
+            session
+        };
         self.plugin_views.refreshed = Some(id.clone());
-        let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
         if self.plugin_views.loading(&id) || self.plugin_views.ready.contains_key(&id) { return; }
         let request = self.state.next_op_id();
         self.plugin_views.loading.insert(id.clone(), (request.clone(), Default::default()));
@@ -225,7 +248,7 @@ impl VfWebApp {
 
     pub(super) fn finish_plugin_frame(&mut self) {
         self.plugin_views.anchor = None;
-        if !self.page_frame.receipts { return; }
+        if self.global.route.is_some() || !self.page_frame.receipts { return; }
         let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
         let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
         let Some(page) = self.plugin_views.pages.get_mut(&plugin) else { return; };
@@ -313,16 +336,6 @@ impl VfWebApp {
             self.plugin_views.pending = Some((call, true));
         }
     }
-}
-
-fn merge_receipts(current: &mut Value, incoming: Value) {
-    let mut receipts = BTreeMap::new();
-    for receipt in incoming.as_array().into_iter().flatten().chain(current.as_array().into_iter().flatten()) {
-        if let (Some(ms), Some(node)) = (receipt["created_ms"].as_i64(), receipt["call_node_id"].as_i64()) {
-            receipts.insert((ms, node), receipt.clone());
-        }
-    }
-    *current = Value::Array(receipts.into_values().rev().collect());
 }
 
 #[cfg(test)]
@@ -425,6 +438,36 @@ mod tests {
         assert_eq!(app.state.plugin_view_data["home"]["live_state"]["lamp"], 50);
         app.dispatch_ui_event(crate::app::UiEvent::ComposerFocus { focused: true });
         assert!(app.page_interaction.focus.is_none());
+    }
+
+    #[test]
+    fn buffered_documents_keep_their_scope_and_newest_revision() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: "studio".into(),
+            origin: vf_harness_proto::ext::Origin::UserGlobal,
+            ..Default::default()
+        });
+        let docs = |rev, value| {
+            BTreeMap::from([("recipes".into(), BTreeMap::from([("catalog".into(),
+                vf_harness_proto::ext::PluginDocument { rev, value: json!(value) },
+            )]))])
+        };
+        let mut buffered = PluginViewPatch {
+            plugin_id: "studio".into(),
+            user_docs: docs(4, "portrait"),
+            ..Default::default()
+        };
+        PluginViewStore::merge_patch(&mut buffered, PluginViewPatch {
+            plugin_id: "studio".into(),
+            docs: docs(8, "workspace recipe"),
+            user_docs: docs(3, "previous portrait"),
+            ..Default::default()
+        });
+        app.state.apply_plugin_view_patch(buffered);
+        let state = &app.state.plugin_view_data["studio"];
+        assert_eq!(state["user_docs"]["recipes"]["catalog"]["value"], "portrait");
+        assert_eq!(state["workspace_docs"]["recipes"]["catalog"]["value"], "workspace recipe");
     }
 
     #[test]

@@ -401,6 +401,7 @@ pub(crate) fn render_right_stage(
                 service = Some(vf_harness_proto::events::ServiceHealthView::Starting);
             }
             let page = crate::view_renderer::Page {
+                global: false, invokes_available: true, compose_new_session: false,
                 state: &app.state, interaction: &app.page_interaction, plugin: plugin_id, view, param, offline,
                 offline_since_ms: app.plugin_views.last_update(plugin_id).or(app.plugin_offline_since_ms),
                 local_ms: app.local_clock_ms, service, stage: maximized, obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
