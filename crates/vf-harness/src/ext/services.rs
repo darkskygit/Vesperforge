@@ -578,6 +578,7 @@ impl Service {
                 };
                 if !allowed { return Err(denied()); }
             }
+            "receipts.list" | "receipts.lookup" => {},
             "vf.image.catalog" | "vf.image.plan" | "blobs.pin"
                 if self.capabilities.tasks.iter().any(|task| task == "vf.image") => {}
             _ => return Err(denied()),

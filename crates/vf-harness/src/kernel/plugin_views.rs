@@ -17,6 +17,7 @@ use crate::ext::services::{Caller, NetHttpResponse, ServiceHealth, ServiceHostCa
 use crate::ext::{BoxFuture, ToolCtx};
 use crate::sandbox::RunPolicy;
 
+use super::plugin_receipts::ReceiptSelector;
 use super::plugin_store::RecordQuota;
 use super::{Inner, KernelError, SessionKernel, actions, db, lock, tree};
 
@@ -36,6 +37,16 @@ impl ServiceCallbacks {
 
 fn rpc(error: impl std::fmt::Display) -> RpcError {
     RpcError { code: -32000, message: error.to_string(), data: None }
+}
+
+fn invalid_params(error: impl std::fmt::Display) -> RpcError {
+    RpcError { code: -32602, message: error.to_string(), data: None }
+}
+
+#[derive(Deserialize)]
+struct ReceiptLookup {
+    ordinal: Option<u64>,
+    blob_hash: Option<String>,
 }
 
 fn decode<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, RpcError> {
@@ -136,6 +147,27 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                         patch_document(patch, scope.is_none(), collection, name, &doc);
                     });
                     Ok(json!(doc))
+                }
+                "receipts.list" => {
+                    let mut query: ReceiptQuery = serde_json::from_value(params).map_err(invalid_params)?;
+                    query.limit = query.limit.clamp(1, 64);
+                    let receipts = kernel.workspace_plugin_receipts(&key.plugin_id, &query, root).map_err(rpc)?;
+                    Ok(json!({"receipts": receipts}))
+                }
+                "receipts.lookup" => {
+                    let query: ReceiptLookup = serde_json::from_value(params).map_err(invalid_params)?;
+                    let selector = match (query.ordinal, query.blob_hash) {
+                        (Some(ordinal), None) => ReceiptSelector::Ordinal(ordinal),
+                        (None, Some(hash)) => ReceiptSelector::BlobHash(super::blob::parse_hash(&hash).map_err(invalid_params)?),
+                        _ => return Err(invalid_params("provide exactly one of ordinal or blob_hash")),
+                    };
+                    let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, selector).map_err(rpc)?;
+                    Ok(match found {
+                        Some((receipt, attachment)) => json!({
+                            "found": true, "receipt": receipt, "meta": attachment.meta, "attachment": attachment,
+                        }),
+                        None => json!({"found": false}),
+                    })
                 }
                 "vf.image.catalog" => {
                     let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;

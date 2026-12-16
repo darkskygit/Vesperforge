@@ -837,6 +837,103 @@ async fn bridge_rpc(app: &axum::Router, method: &str, params: Value) -> Value {
     serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn worker_receipt_queries_are_paginated_and_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let workspace = root.join("workspace");
+    let other_workspace = root.join("other-workspace");
+    let manifest = BRIDGE_MANIFEST.replace("user = [\"subjects\", \"recipes\"]", "workspace = [\"recipes\"]")
+        .replace("docs.user.recipes", "docs.workspace.recipes");
+    for (workspace, id) in [(&workspace, "bridge"), (&workspace, "other"), (&other_workspace, "bridge")] {
+        let path = PathBuf::from(".vf/plugins").join(id);
+        let target = workspace.join(&path);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("plugin.toml"), manifest.replace("bridge", id)).unwrap();
+        std::fs::write(target.join("worker.js"), BRIDGE_WORKER.replace("bridge", id)).unwrap();
+        let preview = PluginPreview::read(workspace, &path).unwrap();
+        trust.grant(workspace, id, &preview.content_hash).unwrap();
+    }
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+    let other_addr = kernel.open(other_workspace, HostInjection::default()).await.unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    for key in ["first", "second"] {
+        kernel.dispatch(KernelCommand::RunPluginTool {
+            addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+            args: json!({"key":key,"count":1}), summary: "Generate fixture image".into(),
+        }).await.unwrap();
+        next_done(&mut events).await;
+    }
+
+    let call = |session: &str, plugin: &str, method: &str, params: Value| {
+        let uri = format!("/v1/sessions/{session}/plugins/{plugin}/ui-call");
+        let args = json!({"tool":format!("{plugin}.rpc"),"op_id":"","args":{"method":method,"params":params}});
+        let app = &app;
+        async move {
+            let (status, reply) = host_request(app, "POST", &uri, args).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(reply["is_error"], false, "{reply}");
+            serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
+        }
+    };
+    let own = |method, params| call(&addr.session, "bridge", method, params);
+
+    let first = own("receipts.list", json!({"with_attachments":true,"limit":1})).await;
+    assert_eq!(first["receipts"].as_array().unwrap().len(), 1);
+    let newest = &first["receipts"][0];
+    assert_eq!(newest["attachments"][0]["meta"]["ordinal"], 2);
+    let next = own("receipts.list", json!({
+        "with_attachments": true, "limit": 1, "before_ms": newest["created_ms"], "before_node_id": newest["call_node_id"],
+    })).await;
+    assert_eq!(next["receipts"].as_array().unwrap().len(), 1);
+    let oldest = &next["receipts"][0];
+    assert_eq!(oldest["attachments"][0]["meta"]["ordinal"], 1);
+    let hash = newest["attachments"][0]["blob_hash"].as_str().unwrap();
+
+    for (selector, receipt) in [(json!({"ordinal":1}), oldest), (json!({"blob_hash":hash}), newest)] {
+        let found = own("receipts.lookup", selector).await;
+        assert_eq!(found, json!({
+            "found": true, "receipt": receipt, "attachment": receipt["attachments"][0],
+            "meta": receipt["attachments"][0]["meta"],
+        }));
+    }
+    assert_eq!(own("blobs.pin", json!({"blob_hash":hash,"pinned":true})).await["pinned"], true);
+    let pinned = own("receipts.lookup", json!({"ordinal":1})).await;
+    assert_eq!(pinned["attachment"]["pinned"], true);
+    assert_eq!(pinned["receipt"]["attachments"][0]["pinned"], true);
+    assert_eq!(pinned["meta"], oldest["attachments"][0]["meta"]);
+    assert_eq!(own("receipts.list", json!({"pinned_only":true})).await["receipts"].as_array().unwrap().len(), 2);
+
+    for params in [json!({}), json!({"ordinal":1,"blob_hash":hash})] {
+        assert_eq!(own("receipts.lookup", params).await["code"], -32602);
+    }
+    for (session, plugin) in [(&addr.session, "other"), (&other_addr.session, "bridge")] {
+        for mut selector in [json!({"ordinal":1}), json!({"blob_hash":hash})] {
+            selector["plugin_id"] = json!("bridge");
+            selector["scope_root"] = json!(workspace);
+            assert_eq!(call(session, plugin, "receipts.lookup", selector).await, json!({"found":false}));
+        }
+        assert_eq!(call(session, plugin, "receipts.list", json!({
+            "with_attachments": true, "plugin_id": "bridge", "scope_root": workspace,
+        })).await, json!({"receipts":[]}));
+    }
+    kernel.shutdown().await;
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
+}
+
 #[test]
 fn project_manifests_cannot_declare_or_link_user_documents_or_bind_settings() {
     use vf_harness::ext::manifest::Manifest;

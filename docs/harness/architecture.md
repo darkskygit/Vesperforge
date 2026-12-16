@@ -654,6 +654,8 @@ go to sessions in that workspace. Global updates go to every active session stre
 patches carry changed keys and revisions. Global document patches use `user_docs` and carry
 a null value at the deletion revision. Media receipts and pin changes use the `media_receipts`
 patch field. UI audit receipts use `receipt_appended`.
+Workers page their own history with `receipts.list`, using the receipt cursor and optional media or pin filters.
+`receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its frozen metadata and current pin state. Both calls use the worker's plugin and workspace scope.
 
 Under `/v1/sessions/{session}/plugins/{plugin}`, `view-state`, `receipts` and `ui-call`
 address a workspace plugin. Under `/v1/plugins/{plugin}`, the same routes address an installed

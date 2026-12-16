@@ -321,8 +321,7 @@ pub(crate) fn topbar(
         button_w,
     );
     let menu = crate::topbar::host_menu_button(scene.viewport_width(), touch);
-    scene.fill_rect(bar, pal.bg1, 0.0);
-    ui::block_hits(scene, bar, "topbar:bg");
+    ui::surface::bar_backdrop(scene, pal, bar);
     ui::icon_button(
         scene,
         pal,
@@ -471,8 +470,7 @@ pub(crate) fn topbar(
     );
     let tab_head = if phone && !tabs.is_empty() {
         let rect = Rect::new(bar.x, bar.bottom(), bar.w, 44.0);
-        scene.fill_rect(rect, pal.bg1, 0.0);
-        ui::block_hits(scene, rect, "topbar:bg");
+        ui::surface::bar_backdrop(scene, pal, rect);
         rect
     } else {
         bar
@@ -838,7 +836,7 @@ fn plugins(
             .values()
             .filter(|p| p.origin == Origin::Project)
             .collect();
-        let title = format!("This workspace · {}", app.workspace_identity().0);
+        let title = format!("This workspace  {}", app.workspace_identity().0);
         plugin_group(
             app,
             scene,
@@ -914,9 +912,9 @@ fn plugin_group(
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join("  ·  ");
+            .join("  ");
         if !metadata.is_empty() {
-            metadata.push_str("  ·  ");
+            metadata.push_str("  ");
         }
         let measure_meta =
             |label: &str| measure.measure_width(label, TypeRole::Ui.metrics().size, false);

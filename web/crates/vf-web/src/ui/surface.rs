@@ -5,6 +5,11 @@ use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
 use crate::tokens::{Palette2026, R_CARD, R_CHIP, R_DECK, R_DECK_BTN, RectExt};
 
+pub(crate) fn bar_backdrop(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    scene.fill_rect(rect, pal.bg1, 0.0);
+    super::block_hits(scene, rect, "topbar:bg");
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScrimPlateSpec {
     pub color: String,
