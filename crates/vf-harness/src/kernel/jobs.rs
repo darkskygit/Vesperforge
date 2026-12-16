@@ -240,7 +240,10 @@ pub(super) struct JobEntry {
 
 impl JobEntry {
     fn view(&self) -> JobView {
-        let state = lock(&self.state);
+        self.view_with_state(&lock(&self.state))
+    }
+
+    fn view_with_state(&self, state: &JobMutableState) -> JobView {
         JobView {
             job_id: self.job_id.clone(),
             branch_id: self.branch_id.clone(),
@@ -313,6 +316,35 @@ impl Default for JobManager {
             entries: Mutex::new(HashMap::new()),
             pending_wakes: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+impl JobManager {
+    fn finish(&self, addr: &SessionAddr, entry: &JobEntry, tail_summary: Vec<String>) -> bool {
+        // Publish the wake before a waiter can fall back to the stored exit. A waiter
+        // with a live entry can either mark the exit observed or remove the queued wake.
+        let mut entries = lock(&self.entries);
+        let state = lock(&entry.state);
+        if entries.remove(&entry.job_id).is_none() || state.observed_exit {
+            return false;
+        }
+        let JobStatus::Exited { exit_code } = state.status else {
+            return false;
+        };
+        let reason = match exit_code {
+            Some(code) => format!("exited {code}"),
+            None => "terminated by signal".to_owned(),
+        };
+        lock(&self.pending_wakes).entry(addr.clone()).or_default().push_back(PendingWake {
+            meta: JobWakeMeta {
+                job_id: entry.job_id.clone(),
+                call_node_id: entry.call_node_id,
+                command: entry.command.clone(),
+                reason,
+            },
+            tail_summary,
+        });
+        true
     }
 }
 
@@ -901,30 +933,14 @@ impl SessionKernel {
                     )?;
                     Ok(vec![env])
                 });
-                lock(&kernel.inner.jobs.entries).remove(&task_entry.job_id);
+                let queued = kernel.inner.jobs.finish(&task_addr, &task_entry, wake_summary);
                 if let Ok(envs) = updated {
                     kernel.emit(envs);
                 }
                 task_entry.reaped_notify.notify_waiters();
 
-                // A `job_wait` that saw the exit during persistence already took the result.
-                let should_wake = matches!(final_status, JobStatus::Exited { .. })
-                    && !lock(&task_entry.state).observed_exit;
-                if should_wake {
-                    let reason = match exit_code {
-                        Some(code) => format!("exited {code}"),
-                        None => "terminated by signal".to_owned(),
-                    };
-                    let wake = PendingWake {
-                        meta: JobWakeMeta {
-                            job_id: task_entry.job_id.clone(),
-                            call_node_id: task_entry.call_node_id,
-                            command: task_entry.command.clone(),
-                            reason,
-                        },
-                        tail_summary: wake_summary,
-                    };
-                    kernel.deliver_job_wakes(task_addr, vec![wake]);
+                if queued {
+                    kernel.drain_pending_job_wake(&task_addr);
                 }
             } else {
                 task_entry.reaped_notify.notify_waiters();
@@ -977,7 +993,8 @@ impl SessionKernel {
                     parsed.job_id
                 ))));
             };
-            self.remove_pending_wake(addr, &view.job_id);
+            let job_addr = SessionAddr { session: addr.session.clone(), branch: view.branch_id.clone() };
+            self.remove_pending_wake(&job_addr, &view.job_id);
             let matched = parsed
                 .until_output
                 .as_deref()
@@ -1010,62 +1027,33 @@ impl SessionKernel {
         let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
         tokio::pin!(deadline);
 
-        let (matched, timed_out, observed_exit) = loop {
-            let (is_running, has_match) = {
+        let mut timed_out = false;
+        let (view, matched) = loop {
+            {
                 let mut state = lock(&entry.state);
-                let is_running = matches!(state.status, JobStatus::Running);
-                let has_match = parsed
-                    .until_output
-                    .as_deref()
+                let exited = !matches!(state.status, JobStatus::Running);
+                let matched = parsed.until_output.as_deref()
                     .is_some_and(|pat| state.tail.contains_pattern(pat));
-                if !is_running {
-                    state.observed_exit = true;
+                if exited || matched || timed_out {
+                    state.observed_exit |= exited;
+                    timed_out = timed_out && !exited && !matched;
+                    break (entry.view_with_state(&state), matched);
                 }
-                (is_running, has_match)
-            };
-            if !is_running {
-                break (has_match, false, true);
-            }
-            if has_match {
-                break (true, false, false);
             }
             tokio::select! {
                 biased;
                 () = wait_cancelled(cancel) => return Ok(None),
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        let mut state = lock(&entry.state);
-                        let is_running = matches!(state.status, JobStatus::Running);
-                        if !is_running {
-                            state.observed_exit = true;
-                        }
-                        let has_match = parsed
-                            .until_output
-                            .as_deref()
-                            .is_some_and(|pat| state.tail.contains_pattern(pat));
-                        break (has_match, false, !is_running);
-                    }
-                }
-                () = &mut deadline => {
-                    let mut state = lock(&entry.state);
-                    let is_running = matches!(state.status, JobStatus::Running);
-                    if !is_running {
-                        state.observed_exit = true;
-                    }
-                    let has_match = parsed
-                        .until_output
-                        .as_deref()
-                        .is_some_and(|pat| state.tail.contains_pattern(pat));
-                    break (has_match, !has_match && is_running, !is_running);
-                }
+                // The sender belongs to `entry`, which stays live throughout the wait.
+                _ = rx.changed() => (),
+                () = &mut deadline => timed_out = true,
             }
         };
 
-        if observed_exit {
-            self.remove_pending_wake(addr, &entry.job_id);
+        if !matches!(view.status, JobStatus::Running) {
+            let job_addr = SessionAddr { session: addr.session.clone(), branch: view.branch_id.clone() };
+            self.remove_pending_wake(&job_addr, &view.job_id);
         }
 
-        let view = entry.view();
         Ok(Some(ToolOutput::ok(
             serde_json::to_string(&json!({
                 "job_id": view.job_id,
@@ -1138,13 +1126,13 @@ impl SessionKernel {
                 session: entry.session_uid.clone(),
                 branch: entry.branch_id.clone(),
             };
-            self.remove_pending_wake(&addr, &entry.job_id);
             let notified = entry.reaped_notify.notified();
             if self.inner.shutdown_token.is_cancelled() {
                 entry.request_graceful_stop();
             } else {
                 entry.request_stop();
             }
+            self.remove_pending_wake(&addr, &entry.job_id);
             if !lock(&entry.state).reaped {
                 let _ = tokio::time::timeout(STOP_REAP_GRACE, notified).await;
             }
@@ -1293,39 +1281,32 @@ impl SessionKernel {
         lock(&self.inner.jobs.pending_wakes).remove(addr);
     }
 
-    /// Commits one or more `NodeKind::User` wake inputs with `node.meta.job_wake` in a single turn
-    /// if the branch is idle, or queues them for when the active run finishes.
-    fn deliver_job_wakes(&self, addr: SessionAddr, wakes: Vec<PendingWake>) {
-        if wakes.is_empty() {
+    /// Commits queued job wake inputs in a single turn once the branch is idle.
+    pub(super) fn drain_pending_job_wake(&self, addr: &SessionAddr) {
+        if !lock(&self.inner.jobs.pending_wakes).contains_key(addr) {
             return;
         }
         let opened = self.write(|tx| {
             let Ok(s) = tree::session(tx, &addr.session) else {
+                self.clear_pending_job_wakes(addr);
                 return Ok((Vec::new(), None));
             };
             if s.archived || team::run_policy(tx, s.id)?.is_some_and(|preset| preset.access == SandboxMode::ReadOnly)
                 || tx.query_row("SELECT EXISTS (SELECT 1 FROM member WHERE session_id = ?1 AND status = 'exited')",
                     [s.id], |row| row.get::<_, bool>(0))?
+                || self.plan_mode(tx, s.id)?
             {
+                self.clear_pending_job_wakes(addr);
                 return Ok((Vec::new(), None));
             }
-            if self.plan_mode(tx, s.id)? {
-                return Ok((Vec::new(), None));
-            }
+            // Keep the queue visible to job_wait while any run can consume it.
             if super::active_run(tx, s.id, &addr.branch)?.is_some() {
-                let mut queue = lock(&self.inner.jobs.pending_wakes);
-                let branch_q = queue.entry(addr.clone()).or_default();
-                for wake in wakes {
-                    if !branch_q
-                        .iter()
-                        .any(|existing| existing.meta.job_id == wake.meta.job_id)
-                    {
-                        branch_q.push_back(wake);
-                    }
-                }
                 return Ok((Vec::new(), None));
             }
-            let Ok(b) = tree::branch(tx, s.id, &addr) else {
+            let Some(wakes) = lock(&self.inner.jobs.pending_wakes).remove(addr) else {
+                return Ok((Vec::new(), None));
+            };
+            let Ok(b) = tree::branch(tx, s.id, addr) else {
                 return Ok((Vec::new(), None));
             };
             let path = tree::path(tx, &addr.session, b.head)?;
@@ -1370,7 +1351,7 @@ impl SessionKernel {
             let (start, _, _) = self.open_turn_in_tx(
                 tx,
                 &s,
-                &addr,
+                addr,
                 &b,
                 inputs,
                 &attachments,
@@ -1385,24 +1366,11 @@ impl SessionKernel {
         if let Ok((envs, start)) = opened {
             self.emit(envs);
             if let Some(start) = start {
-                self.start_driver(addr, start);
+                self.start_driver(addr.clone(), start);
             }
         }
     }
 
-    /// Drains all queued job wakeups for `addr` and delivers them in a single turn.
-    pub(super) fn drain_pending_job_wake(&self, addr: &SessionAddr) {
-        let queued: Vec<PendingWake> = {
-            let mut wakes = lock(&self.inner.jobs.pending_wakes);
-            wakes
-                .remove(addr)
-                .map(|q| q.into_iter().collect())
-                .unwrap_or_default()
-        };
-        if !queued.is_empty() {
-            self.deliver_job_wakes(addr.clone(), queued);
-        }
-    }
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -1573,12 +1541,13 @@ mod tests {
             Ok(call)
         }).unwrap();
         let mut stream = kernel.subscribe(&addr, crate::kernel::Cursor::Live).unwrap();
-        kernel.deliver_job_wakes(addr.clone(), vec![PendingWake {
+        lock(&kernel.inner.jobs.pending_wakes).entry(addr.clone()).or_default().push_back(PendingWake {
             meta: JobWakeMeta {
                 job_id: "job_fixture".into(), call_node_id, command: "fixture".into(), reason: "exited 0".into(),
             },
             tail_summary: Vec::new(),
-        }]);
+        });
+        kernel.drain_pending_job_wake(&addr);
         let mut restarted = false;
         loop {
             match stream.next().await.unwrap().ev {
@@ -1601,7 +1570,22 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn job_wait_reads_final_state_while_reaper_persists() {
+    async fn job_exit_only_wakes_if_the_result_was_not_consumed() {
+        for order in [WaitOrder::BeforeWake, WaitOrder::AfterQueue, WaitOrder::Unobserved] {
+            check_job_exit_wake(order).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum WaitOrder {
+        BeforeWake,
+        AfterQueue,
+        Unobserved,
+    }
+
+    #[cfg(unix)]
+    async fn check_job_exit_wake(order: WaitOrder) {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
@@ -1616,6 +1600,7 @@ mod tests {
             tx.execute("INSERT INTO node (session_id, kind, body, created_ms)
                 VALUES (?1, 'tool_call', '', 0)", [session])?;
             let call = tx.last_insert_rowid();
+            tx.execute("UPDATE branch SET head_node_id = ?1 WHERE session_id = ?2", params![call, session])?;
             tx.execute(
                 "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
                  VALUES (?1, 'main', ?2, 1, 'running', 0, ?3)",
@@ -1660,16 +1645,21 @@ mod tests {
             changed.changed().await.unwrap();
         }
 
-        assert!(lock(&kernel.inner.jobs.entries).contains_key(&job_id));
-        let (_cancel_tx, mut cancel) = watch::channel(false);
-        let waited = kernel
-            .tool_job_wait(&addr, &start, &json!({"job_id": job_id}), &mut cancel)
-            .await
-            .unwrap()
-            .unwrap();
-        let waited: Value = serde_json::from_str(&waited.content).unwrap();
-        assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
-        assert_eq!(waited["tail_lines"], json!(["ready"]));
+        let wait = || async {
+            let (_cancel_tx, mut cancel) = watch::channel(false);
+            let waited = kernel
+                .tool_job_wait(&addr, &start, &json!({"job_id": job_id}), &mut cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            let waited: Value = serde_json::from_str(&waited.content).unwrap();
+            assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
+            assert_eq!(waited["tail_lines"], json!(["ready"]));
+        };
+        if matches!(order, WaitOrder::BeforeWake) {
+            assert!(lock(&kernel.inner.jobs.entries).contains_key(&job_id));
+            wait().await;
+        }
 
         release_tx.send(()).unwrap();
         holder.join().unwrap();
@@ -1678,6 +1668,29 @@ mod tests {
         let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Exited { exit_code: Some(0) });
         assert_eq!(jobs[0].tail_lines, vec!["ready".to_owned()]);
+
+        let queued = || lock(&kernel.inner.jobs.pending_wakes).get(&addr)
+            .map_or(0, VecDeque::len);
+        assert_eq!(queued(), usize::from(!matches!(order, WaitOrder::BeforeWake)), "{order:?}");
+        if matches!(order, WaitOrder::AfterQueue) {
+            wait().await;
+            assert_eq!(queued(), 0);
+        }
+        kernel.write(|tx| {
+            tx.execute("UPDATE run SET status = 'done' WHERE id = ?1", [run_id])?;
+            Ok(())
+        }).unwrap();
+        kernel.drain_pending_job_wake(&addr);
+        kernel.drain_pending_job_wake(&addr);
+        let wake_nodes = kernel.with_db(|conn| {
+            let branch = tree::branch(conn, session_id, &addr)?;
+            Ok(tree::path(conn, &addr.session, branch.head)?.into_iter()
+                .filter(|node| node.meta.as_ref().and_then(|meta| meta.get("job_wake"))
+                    .is_some_and(|wake| wake["job_id"] == job_id))
+                .count())
+        }).unwrap();
+        assert_eq!(wake_nodes, usize::from(matches!(order, WaitOrder::Unobserved)), "{order:?}");
+        kernel.shutdown().await;
     }
 }
 

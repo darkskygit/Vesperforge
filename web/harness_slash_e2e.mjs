@@ -347,6 +347,12 @@ command = "audit"
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
 
+  async function clickSettled(description, expression) {
+    // The Pulse animation can move the Deck and its slash menu between CDP events.
+    const target = await visible(description, `slashFixture.frame?.next_timer_ms == null && (${expression})`);
+    await click(target.rect);
+  }
+
   async function turn(count) {
     await visible(`completed turn ${count}`, `slashFixture.events.filter(event =>
       event.type === "run_state" && event.phase === "done").length === ${count}`);
@@ -404,13 +410,11 @@ command = "audit"
   await confirmExpansion(0);
 
   await type("/aud");
-  await click((await visible("clickable project command", hit("/audit"))).rect);
+  await clickSettled("settled project command", hit("/audit"));
   await confirmExpansion(1);
 
   await type("/audit");
-  const send = await visible("Composer Send", `slashFixture.frame.scene.hit_regions.find(
-    item => item.action === "composer:send")`);
-  await click(send.rect);
+  await clickSettled("settled Composer Send", hitId("composer:send"));
   await confirmExpansion(2);
 
   const modifiers = await evaluate( '(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent)) ? 5 : 3' );
