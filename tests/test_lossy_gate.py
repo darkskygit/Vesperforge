@@ -186,6 +186,21 @@ class PlanClassTest(unittest.TestCase):
             wide.append(row)
         self.assertTrue(gate.receipt(plan, "C", wide, catalog=offline)["pass"])
 
+        oversized_teacher = [r | {"max_verify_rows": 33} if r["op"] == "teacher" else r for r in wide]
+        result = gate.receipt(plan, "C", oversized_teacher, catalog=offline)
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["summary"]["dsv41_verify_nax_exercised"]["missing"], ["t"])
+
+        for op in ("session_prefix", "session_batch", "session_prefix_batch"):
+            row = {"op": op, "id": op, "width": 32, "max_verify_rows": 32, "dsv41_verify_nax_hits": 4}
+            with self.subTest(op=op):
+                self.assertTrue(gate.receipt(plan, "C", [*wide, row], catalog=offline)["pass"])
+                for bogus in ({"width": 4}, {"width": True}, {"max_verify_rows": 33},
+                              {"width": 33, "max_verify_rows": 33}, {"dsv41_verify_nax_hits": 0}):
+                    result = gate.receipt(plan, "C", [*wide, row | bogus], catalog=offline)
+                    self.assertFalse(result["pass"])
+                    self.assertEqual(result["summary"]["dsv41_verify_nax_exercised"]["missing"], [op])
+
         # Positive: W=16 cohort verify reaching R=32 also passes.
         cohort = []
         for r in suite_records():
@@ -193,8 +208,18 @@ class PlanClassTest(unittest.TestCase):
             if row["op"] == "width":
                 row["widths"] = [16]
                 row["first_divergence_by_width"] = {"16": [None] * 16}
+            else:
+                row["width"] = 16
             cohort.append(row)
         self.assertTrue(gate.receipt(plan, "C", cohort, catalog=offline)["pass"])
+        malformed = next(r.copy() for r in cohort if r["op"] == "teacher")
+        del malformed["width"]
+        for bad in ({}, {"width": 33}, {"widths": [16, 33]}):
+            with self.subTest(bad=bad):
+                rows = [malformed | bad if r["op"] == "teacher" else r for r in cohort]
+                result = gate.receipt(plan, "C", rows, catalog=offline)
+                self.assertFalse(result["pass"])
+                self.assertEqual(result["summary"]["dsv41_verify_nax_exercised"]["missing"], ["t"])
 
         # Unknown plan bits must be rejected even with an explicit --class override.
         old_catalog = {
@@ -842,6 +867,27 @@ class SuiteAndCliTest(unittest.TestCase):
             for response in ([], [second], [second | {"steps": 64}], [second | {"widths": [2]}]):
                 with self.subTest(response=response), patch.object(gate, "run_probes", return_value=[first] + response):
                     self.assertEqual(run_gate(args), 0 if response == [second] else 1)
+
+    def test_dsv41_run_requests_and_checks_wide_widths(self):
+        offline = gate.load_plans(None)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({"width": [{"prompt_ids": [1]}, {"prompt_ids": [2], "widths": [2]}]}))
+            out = tmp / "receipt.json"
+            args = ["run", "--binary", "B", "--model", "M", "--plan", "C_DS41_VERIFY_NAX",
+                    "--suite", str(suite), "--stages", "width", "--out", str(out)]
+            for override, expected in (([], [(32,), (2, 32)]), (["--widths", "32"], [(32,), (32,)])):
+                rows = [width_record("width", widths, id=f"width-{i}", steps=256,
+                                     max_verify_rows=32, dsv41_verify_nax_hits=4)
+                        for i, widths in enumerate(expected)]
+                with patch.object(gate, "load_plans", return_value=offline):
+                    with patch.object(gate, "run_probes", return_value=rows) as run:
+                        self.assertEqual(gate.main(args + override), 0)
+                        self.assertEqual([tuple(p["widths"]) for p in run.call_args.args[3]], expected)
+                    with patch.object(gate, "run_probes", return_value=[rows[0], width_record(
+                            "width", (2,), id="width-1", steps=256, max_verify_rows=32, dsv41_verify_nax_hits=4)]):
+                        self.assertEqual(gate.main(args + override), 1)
 
     def test_nax_width_and_mtp_reject_zero_hits_and_distinct_lane_divergence(self):
         for op in ("width", "mtp"):

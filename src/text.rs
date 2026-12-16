@@ -3890,6 +3890,19 @@ impl TextModel {
         self.decode_batch_readout(lanes, None, None, None).map(|(tokens, _)| tokens)
     }
 
+    /// Decode a DeepSeek batch and capture lane zero's full logits in its score slot.
+    pub fn decode_dsv41_batch_capture(
+        &self, lanes: &mut [(&mut TextSession<'_>, u32)], slot: i32,
+    ) -> Result<Vec<u32>, TextError> {
+        if self.kind != ModelKind::DeepSeek41 || lanes.is_empty() {
+            return Err(TextError::other("batch score capture needs DeepSeek decode lanes".into()));
+        }
+        lanes[0].0.capture_scores(slot)?;
+        let result = self.decode_batch_greedy(lanes);
+        let _ = lanes[0].0.capture_scores(-1);
+        result
+    }
+
     /// Verify lossless copy or DSpark drafts across ready DeepSeek or Inkling 2 sessions.
     pub fn decode_copy_batch(
         &self,
@@ -5405,10 +5418,7 @@ impl TextSession<'_> {
             let next = self.decode_greedy(token)?;
             self.capture_scores(-1)?;
             self.commit(step)?;
-            let mut stats = DualStats::default();
-            native_call(|err, cap| unsafe {
-                vf_text_session_compare(self.native.as_ptr(), target.unwrap_or(u32::MAX), &mut stats, err, cap)
-            })?;
+            let stats = self.compare_decode_captures(target)?;
             Ok((next, stats))
         })();
         if result.is_err() {
@@ -5422,6 +5432,15 @@ impl TextSession<'_> {
         self.plan = previous;
         self.guard_nax_width = previous_guard;
         result
+    }
+
+    /// Compare and release the exact and candidate score slots on this session.
+    pub fn compare_decode_captures(&mut self, target: Option<u32>) -> Result<DualStats, TextError> {
+        let mut stats = DualStats::default();
+        native_call(|err, cap| unsafe {
+            vf_text_session_compare(self.native.as_ptr(), target.unwrap_or(u32::MAX), &mut stats, err, cap)
+        })?;
+        Ok(stats)
     }
 
     /// Feed more tokens into a ready session (a follow-up turn or a probe question) in
@@ -8271,6 +8290,16 @@ pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
     unsafe { vf_dsv41_nax_sparse_prefill_calls() }
 }
 
+/// Read the current thread's DeepSeek segmented MoE and WOA8 verify NAX launches.
+pub fn dsv41_verify_nax_hits() -> u64 {
+    unsafe { vf_dsv41_verify_nax_hits() }
+}
+
+/// Reset the current thread's DeepSeek verify NAX launch counters.
+pub fn reset_dsv41_verify_nax_hits() {
+    unsafe { vf_dsv41_reset_verify_nax_hits() }
+}
+
 /// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
 pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
     let mut counts = [0; 4];
@@ -8293,6 +8322,8 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 }
 
 unsafe extern "C" {
+    fn vf_dsv41_verify_nax_hits() -> u64;
+    fn vf_dsv41_reset_verify_nax_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;

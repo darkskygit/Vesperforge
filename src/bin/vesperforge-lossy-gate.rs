@@ -1,7 +1,8 @@
 //! Same-process exact/candidate probes for `tools/lossy_gate.py`.
 //!
 //! usage: vesperforge-lossy-gate --list-plans
-//!    or: vesperforge-lossy-gate --model PATH --plan BITS [--glm-sparse-nax] [--mlx-cache-gib N] [--wired-gib N]
+//!    or: vesperforge-lossy-gate --model PATH --plan BITS [--widths N[,N]] [--glm-sparse-nax]
+//!        [--mlx-cache-gib N] [--wired-gib N]
 //!
 //! Reads one JSON probe per stdin line and writes one JSON result per stdout line:
 //! - `rollback`: Stage-0. Decode N steps with the candidate plan, roll back, decode again;
@@ -34,9 +35,11 @@ use vesperforge::{
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
-    text::{MTP_VERIFY_ROWS, TextModel, TextSession, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
-        nax_verify_sdpa_calls_by_width},
+    text::{DualStats, MTP_VERIFY_ROWS, SavepointId, TextModel, TextSession, dsv41_verify_nax_hits,
+        nax_verify_qmv_calls_by_width as nax_verify_calls_by_width, nax_verify_sdpa_calls_by_width},
 };
+
+const DEEPSEEK_WIDE_ROWS: usize = Plan::DSV41_VERIFY_NAX_MIN_ROWS;
 
 #[derive(Deserialize)]
 struct Question {
@@ -68,11 +71,11 @@ fn default_mtp_steps() -> usize {
     64
 }
 
-fn validate_widths(widths: &[usize]) -> Result<()> {
+fn validate_widths(widths: &[usize], max: usize) -> Result<()> {
     if widths.is_empty() || widths.iter().enumerate().any(|(i, width)| {
-        !(1..=4).contains(width) || widths[..i].contains(width)
+        !(1..=max).contains(width) || widths[..i].contains(width)
     }) {
-        return Err("probe widths must be unique integers from 1 to 4".into());
+        return Err(format!("probe widths must be unique integers from 1 to {max}").into());
     }
     Ok(())
 }
@@ -123,8 +126,7 @@ enum Probe {
         prompt_ids: Vec<u32>,
         #[serde(default = "default_steps")]
         steps: usize,
-        #[serde(default = "default_widths")]
-        widths: Vec<usize>,
+        widths: Option<Vec<usize>>,
     },
     Mtp {
         id: String,
@@ -268,9 +270,89 @@ struct Gate {
     draft: Option<(DFlash2Manifest, DraftQuant, TargetArchSpec)>,
     rows: usize,
     verify_steps: Cell<u64>,
+    max_verify_rows: Cell<usize>,
+}
+
+struct WideCohort<'a> {
+    sessions: Vec<TextSession<'a>>,
+    seeds: Vec<u32>,
+}
+
+impl WideCohort<'_> {
+    fn set_plan(&mut self, plan: Plan) -> Result<()> {
+        for session in &mut self.sessions {
+            session.set_plan(plan)?;
+        }
+        Ok(())
+    }
+
+    fn savepoints(&mut self) -> Result<Vec<SavepointId>> {
+        self.sessions.iter_mut().map(|session| Ok(session.savepoint()?)).collect()
+    }
+
+    fn rollback(&mut self, marks: &[SavepointId]) -> Result<()> {
+        for (session, &mark) in self.sessions.iter_mut().zip(marks) {
+            session.rollback(mark)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, marks: &[SavepointId]) -> Result<()> {
+        for (session, &mark) in self.sessions.iter_mut().zip(marks) {
+            session.commit(mark)?;
+        }
+        Ok(())
+    }
 }
 
 impl Gate {
+    fn dsv41_wide(&self) -> bool {
+        self.plan.contains(Plan::C_DS41_VERIFY_NAX)
+    }
+
+    fn batch_decode(
+        &self, lanes: &mut [(&mut TextSession<'_>, u32)], health: Option<&mut [VfHealth]>,
+        capture: Option<i32>,
+    ) -> Result<Vec<u32>> {
+        let model = self.model()?;
+        let result = if let Some(slot) = capture {
+            model.decode_dsv41_batch_capture(lanes, slot)
+        } else if let Some(health) = health {
+            model.decode_batch_observed(lanes, None, health)
+        } else {
+            model.decode_batch_greedy(lanes)
+        }?;
+        self.max_verify_rows.set(self.max_verify_rows.get().max(lanes.len()));
+        Ok(result)
+    }
+
+    fn wide_cohort<'a>(
+        &'a self, prompts: &[(&[u32], usize)], plan: Plan, capture: Option<i32>,
+    ) -> Result<WideCohort<'a>> {
+        let mut cohort = WideCohort {
+            sessions: Vec::with_capacity(DEEPSEEK_WIDE_ROWS),
+            seeds: Vec::with_capacity(DEEPSEEK_WIDE_ROWS),
+        };
+        for (lane, &(prompt, context)) in prompts.iter().cycle().take(DEEPSEEK_WIDE_ROWS).enumerate() {
+            let mut session = self.session(context, plan)?;
+            let seed = match capture.filter(|_| lane == 0) {
+                Some(slot) => session.prefill_capture(prompt, slot)?,
+                None => session.prefill(prompt)?.token_id,
+            };
+            cohort.seeds.push(seed);
+            cohort.sessions.push(session);
+        }
+        Ok(cohort)
+    }
+
+    fn wide_decode(
+        &self, cohort: &mut WideCohort<'_>, tokens: &[u32], health: Option<&mut [VfHealth]>,
+        capture: Option<i32>,
+    ) -> Result<Vec<u32>> {
+        let mut lanes: Vec<_> = cohort.sessions.iter_mut().zip(tokens.iter().copied().cycle()).collect();
+        self.batch_decode(&mut lanes, health, capture)
+    }
+
     fn dflash_qmv(&self) -> bool {
         self.draft.is_some() && self.plan.contains(Plan::C_VERIFY_NAX_QMV)
     }
@@ -290,13 +372,18 @@ impl Gate {
             return Ok(m);
         }
         let checkpoint = load_policy::Checkpoint::probe(&self.model_path);
-        let mut loaded = if self.sparse_nax {
+        let mut loaded = if self.dsv41_wide() && checkpoint.deepseek41 {
+            TextModel::load_deepseek41_with_mtp(&self.model_path, DEEPSEEK_WIDE_ROWS, None, Some(false))?
+        } else if self.sparse_nax {
             TextModel::load_glm_sparse_nax(&self.model_path)?
         } else if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
             checkpoint.load_with_family_wired_budget(&self.model_path, limit)?
         } else {
             TextModel::load(&self.model_path)?
         };
+        if self.dsv41_wide() && loaded.kind() != ModelKind::DeepSeek41 {
+            return Err("DeepSeek verify NAX probes require a DeepSeek-V4.1 model".into());
+        }
         if let Some((manifest, quant, target)) = &self.draft {
             if self.plan.contains(Plan::C_VERIFY_NAX_SDPA) && !loaded.has_nax_sdpa() {
                 return Err("DFlash2 NAX SDPA probes require a NAX GPU".into());
@@ -413,6 +500,29 @@ impl Gate {
         if steps == 0 {
             return Err("rollback needs at least one step".into());
         }
+        if self.dsv41_wide() {
+            let mut cohort = self.wide_cohort(&[(prompt, probe_context(prompt, steps)?)], self.plan, None)?;
+            let marks = cohort.savepoints()?;
+            let run = |cohort: &mut WideCohort<'_>| -> Result<Vec<_>> {
+                let mut tokens = cohort.seeds.clone();
+                let mut trace = Vec::with_capacity(steps);
+                for _ in 0..steps {
+                    let mut health = [VfHealth::default(); DEEPSEEK_WIDE_ROWS];
+                    tokens = self.wide_decode(cohort, &tokens, Some(&mut health), None)?;
+                    trace.push(tokens.iter().zip(health).map(|(&token, h)| {
+                        (token, h.top1_logit.to_bits(), h.margin.to_bits(), h.lse.to_bits(), h.finite)
+                    }).collect::<Vec<_>>());
+                }
+                Ok(trace)
+            };
+            let first = run(&mut cohort)?;
+            cohort.rollback(&marks)?;
+            let second = run(&mut cohort)?;
+            cohort.commit(&marks)?;
+            let mismatches = first.iter().flatten().zip(second.iter().flatten())
+                .filter(|(a, b)| a != b).count();
+            return Ok(json!({"id": id, "op": "rollback", "steps": steps, "bit_mismatches": mismatches}));
+        }
         let mut session = self.session(prompt.len() + steps + 1, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
         let frontier = session.savepoint()?;
@@ -440,10 +550,57 @@ impl Gate {
         !self.plan.for_prefill().is_exact()
     }
 
+    fn wide_teacher_stats<'a>(
+        &'a self, prompt: &[u32], ctx: usize, cohort: &mut WideCohort<'a>, targets: &[u32],
+        seed_target: Option<u32>,
+    ) -> Result<Vec<DualStats>> {
+        let mut stats = Vec::with_capacity(targets.len() - 1 + usize::from(seed_target.is_some()));
+        if self.prefill_differs() {
+            let mut exact = self.wide_cohort(&[(prompt, ctx)], Plan::EXACT, seed_target.map(|_| 0))?;
+            if let Some(target) = seed_target {
+                stats.push(TextSession::compare_captured(
+                    &mut exact.sessions[0], &mut cohort.sessions[0], Some(target),
+                )?);
+            }
+            for pair in targets.windows(2) {
+                self.wide_decode(&mut exact, &pair[..1], None, Some(0))?;
+                self.wide_decode(cohort, &pair[..1], None, Some(1))?;
+                stats.push(TextSession::compare_captured(
+                    &mut exact.sessions[0], &mut cohort.sessions[0], Some(pair[1]),
+                )?);
+            }
+        } else {
+            // Keep the exact frontier after each comparison. Each tick owns one turn mark.
+            for pair in targets.windows(2) {
+                let marks = cohort.savepoints()?;
+                cohort.set_plan(self.plan)?;
+                self.wide_decode(cohort, &pair[..1], None, Some(1))?;
+                cohort.rollback(&marks)?;
+                cohort.set_plan(Plan::EXACT)?;
+                self.wide_decode(cohort, &pair[..1], None, Some(0))?;
+                cohort.commit(&marks)?;
+                stats.push(cohort.sessions[0].compare_decode_captures(Some(pair[1]))?);
+            }
+        }
+        Ok(stats)
+    }
+
     fn teacher(&self, id: &str, prompt: &[u32], targets: &[u32]) -> Result<Value> {
         let requested_transitions =
             teacher_transitions(targets.len(), self.draft.is_some().then_some(self.rows))?;
         let ctx = prompt.len() + targets.len() + 1;
+        if self.dsv41_wide() {
+            let seed_target = self.prefill_differs().then_some(targets[0]);
+            let seed_steps = usize::from(seed_target.is_some());
+            let mut cohort = self.wide_cohort(&[(prompt, ctx)], self.plan, seed_target.map(|_| 1))?;
+            let first_depth = prompt.len().saturating_sub(seed_steps);
+            let steps: Vec<_> = self.wide_teacher_stats(prompt, ctx, &mut cohort, targets, seed_target)?
+                .into_iter().enumerate().map(|(index, stats)| {
+                    json!({"depth": first_depth + index, "stats": stats})
+                }).collect();
+            return Ok(json!({"id": id, "op": "teacher", "steps": steps,
+                "requested_transitions": requested_transitions, "evaluated_transitions": steps.len() - seed_steps}));
+        }
         if self.prefill_differs() {
             let mut exact = self.session(ctx, Plan::EXACT)?;
             let mut cand = self.session(ctx, self.plan)?;
@@ -498,6 +655,21 @@ impl Gate {
         }
         let ctx = prompt.len() + 2 * steps + 2;
         let track_state = self.model()?.has_recurrent_state();
+        if self.dsv41_wide() {
+            let mut cohort = self.wide_cohort(&[(prompt, ctx)], self.plan, None)?;
+            let marks = cohort.savepoints()?;
+            let mut tokens = cohort.seeds.clone();
+            let mut trajectory = vec![tokens[0]];
+            for _ in 0..steps {
+                tokens = self.wide_decode(&mut cohort, &tokens, None, None)?;
+                trajectory.push(tokens[0]);
+            }
+            cohort.rollback(&marks)?;
+            cohort.commit(&marks)?;
+            let records = self.wide_teacher_stats(prompt, ctx, &mut cohort, &trajectory, None)?;
+            return Ok(json!({"id": id, "op": "fr256", "has_recurrent_state": false,
+                "steps": records, "states": [], "trajectory": trajectory}));
+        }
         if self.prefill_differs() {
             let mut cand = self.session(ctx, self.plan)?;
             let seed = cand.prefill(prompt)?.token_id;
@@ -633,11 +805,7 @@ impl Gate {
                 (session, trace.tokens.last().copied().unwrap_or(trace.seed))
             }).collect();
             let mut health = vec![VfHealth::default(); inputs.len()];
-            let next = if observed {
-                self.model()?.decode_batch_observed(&mut inputs, None, &mut health)?
-            } else {
-                self.model()?.decode_batch_greedy(&mut inputs)?
-            };
+            let next = self.batch_decode(&mut inputs, observed.then_some(health.as_mut_slice()), None)?;
             if next.len() != active.len() {
                 return Err("width probe returned the wrong number of decode lanes".into());
             }
@@ -658,7 +826,11 @@ impl Gate {
         if steps == 0 {
             return Err("width needs at least one step".into());
         }
-        validate_widths(widths)?;
+        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        validate_widths(widths, max_width)?;
+        if self.dsv41_wide() && !widths.contains(&DEEPSEEK_WIDE_ROWS) {
+            return Err(format!("DeepSeek verify NAX width probes require width {DEEPSEEK_WIDE_ROWS}").into());
+        }
         if !widths.iter().any(|&width| width >= 2) {
             return Err("width needs at least one batch width of two or greater".into());
         }
@@ -733,11 +905,13 @@ impl Gate {
         } else {
             let reference = self.width_trajectories(&[(prompt, steps)])?.remove(0);
             for &width in widths {
-                let before = nax_verify_calls_by_width()[width];
-                let sdpa_before = nax_verify_sdpa_calls_by_width()[width];
+                let qmv_calls = || nax_verify_calls_by_width().get(width).copied().unwrap_or_default();
+                let sdpa_calls = || nax_verify_sdpa_calls_by_width().get(width).copied().unwrap_or_default();
+                let before = qmv_calls();
+                let sdpa_before = sdpa_calls();
                 let traces = self.width_trajectories(&vec![(prompt, steps); width])?;
-                let hits = nax_verify_calls_by_width()[width] - before;
-                let sdpa_hits = nax_verify_sdpa_calls_by_width()[width] - sdpa_before;
+                let hits = qmv_calls() - before;
+                let sdpa_hits = sdpa_calls() - sdpa_before;
                 calls_by_width.insert(width.to_string(), json!(hits));
                 sdpa_calls_by_width.insert(width.to_string(), json!(sdpa_hits));
                 seeds_equal &= traces.iter().all(|trace| trace.seed == reference.seed);
@@ -867,7 +1041,10 @@ impl Gate {
         if steps < 2 {
             return Err("mtp needs at least two steps".into());
         }
-        validate_widths(widths)?;
+        validate_widths(widths, 4)?;
+        if self.dsv41_wide() {
+            return Err("native MTP probes do not support the DeepSeek verify NAX plan".into());
+        }
         if self.draft.is_some() {
             return Err("mtp probes require the native draft head without --draft-model".into());
         }
@@ -938,6 +1115,23 @@ impl Gate {
 
     fn needles(&self, id: &str, prompt: &[u32], questions: &[Question]) -> Result<Value> {
         let longest = questions.iter().map(|q| q.ids.len() + q.answer.len()).max().unwrap_or(0);
+        if self.dsv41_wide() {
+            let mut cohort = self.wide_cohort(&[(prompt, probe_context(prompt, longest)?)], self.plan, None)?;
+            let marks = cohort.savepoints()?;
+            let mut hits = Vec::with_capacity(questions.len());
+            for question in questions {
+                let mut tokens = self.wide_extend(&mut cohort, &[&question.ids])?;
+                let mut generated = vec![tokens[0]];
+                while generated.len() < question.answer.len() {
+                    tokens = self.wide_decode(&mut cohort, &tokens, None, None)?;
+                    generated.push(tokens[0]);
+                }
+                hits.push(generated == question.answer);
+                cohort.rollback(&marks)?;
+            }
+            cohort.commit(&marks)?;
+            return Ok(json!({"id": id, "op": "needles", "hits": hits}));
+        }
         let mut session = self.session(prompt.len() + longest + 1, self.plan)?;
         session.prefill(prompt)?;
         let frontier = session.savepoint()?;
@@ -958,6 +1152,55 @@ impl Gate {
         }
         session.commit(frontier)?;
         Ok(json!({"id": id, "op": "needles", "hits": hits}))
+    }
+
+    fn wide_extend(&self, cohort: &mut WideCohort<'_>, suffixes: &[&[u32]]) -> Result<Vec<u32>> {
+        // Decode the final prompt token in the cohort so the first answer token
+        // also tests the wide route when the generation ends immediately.
+        let mut tokens = Vec::with_capacity(DEEPSEEK_WIDE_ROWS);
+        for (session, suffix) in cohort.sessions.iter_mut().zip(suffixes.iter().cycle()) {
+            let (&last, prefix) = suffix.split_last().ok_or("wide decode needs a nonempty prompt suffix")?;
+            if !prefix.is_empty() {
+                session.extend_greedy(prefix)?;
+            }
+            tokens.push(last);
+        }
+        self.wide_decode(cohort, &tokens, None, None)
+    }
+
+    fn wide_responses(
+        &self, prompts: &[(&[u32], usize)], suffixes: &[Vec<&[u32]>], max_tokens: usize, plan: Plan,
+    ) -> Result<Vec<Vec<String>>> {
+        let chat = self.chat.as_ref().ok_or("wide session probes require tokenizer.json")?;
+        let mut cohort = self.wide_cohort(prompts, plan, None)?;
+        let marks = cohort.savepoints()?;
+        let rounds = suffixes.iter().map(Vec::len).max().unwrap_or(0);
+        let mut responses = Vec::with_capacity(rounds);
+        for round in 0..rounds {
+            let suffixes: Vec<_> = suffixes.iter().map(|items| items[round % items.len()]).collect();
+            let mut tokens = self.wide_extend(&mut cohort, &suffixes)?;
+            let mut eos = vec![false; prompts.len()];
+            let mut output = vec![Vec::new(); prompts.len()];
+            for step in 0..max_tokens {
+                for (i, ids) in output.iter_mut().enumerate() {
+                    eos[i] |= chat.eos_token_ids.contains(&tokens[i]);
+                    if !eos[i] {
+                        ids.push(tokens[i]);
+                    }
+                }
+                if step + 1 == max_tokens || eos.iter().all(|&done| done) {
+                    break;
+                }
+                tokens = self.wide_decode(&mut cohort, &tokens, None, None)?;
+            }
+            let texts = output.iter().map(|ids| {
+                chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into())
+            }).collect::<Result<Vec<_>>>()?;
+            responses.push(texts);
+            cohort.rollback(&marks)?;
+        }
+        cohort.commit(&marks)?;
+        Ok(responses)
     }
 
     fn session_prefix(
@@ -996,6 +1239,16 @@ impl Gate {
             lcp = 1;
         }
         let shared = &full_prompts[0][..lcp];
+        if self.dsv41_wide() {
+            let prompts = [(shared, max_len + max_tokens + 4)];
+            let suffixes = [full_prompts.iter().map(|ids| &ids[lcp..]).collect()];
+            let exact = self.wide_responses(&prompts, &suffixes, max_tokens, Plan::EXACT)?;
+            let candidate = self.wide_responses(&prompts, &suffixes, max_tokens, self.plan)?;
+            let results: Vec<_> = questions.iter().zip(exact.iter().zip(&candidate)).map(|(q, (ex, ca))| {
+                json!({"question_id": q.question_id, "exact_response": ex[0], "candidate_response": ca[0]})
+            }).collect();
+            return Ok(json!({"id": id, "op": "session_prefix", "shared_tokens": lcp, "results": results}));
+        }
         let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32, candidate: bool| -> Result<String> {
             if candidate && self.draft.is_some() {
                 let ids = self.draft_generate(&mut [(sess, seed, self.rows)], max_tokens, &chat.eos_token_ids)?;
@@ -1084,13 +1337,32 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_batch requires a model directory with tokenizer.json")?;
-        if !(1..=4).contains(&items.len()) {
-            return Err("session_batch requires 1 to 4 items".into());
+        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        if !(1..=max_width).contains(&items.len()) {
+            return Err(format!("session_batch requires 1 to {max_width} items").into());
         }
         let mut prompt_ids = Vec::with_capacity(items.len());
         for item in items {
             let (_, ids) = chat.prompt(&item.prompt, None, 0, thinking).map_err(|e| e.to_string())?;
             prompt_ids.push(ids);
+        }
+        if self.dsv41_wide() {
+            let mut prompts = Vec::with_capacity(items.len());
+            let mut suffixes = Vec::with_capacity(items.len());
+            for ids in &prompt_ids {
+                if ids.len() < 2 {
+                    return Err("wide session_batch prompt is too short".into());
+                }
+                let (prefix, last) = ids.split_at(ids.len() - 1);
+                prompts.push((prefix, probe_context(ids, max_tokens)?));
+                suffixes.push(vec![last]);
+            }
+            let exact = self.wide_responses(&prompts, &suffixes, max_tokens, Plan::EXACT)?;
+            let candidate = self.wide_responses(&prompts, &suffixes, max_tokens, self.plan)?;
+            let results: Vec<_> = items.iter().zip(exact[0].iter().zip(&candidate[0])).map(|(item, (ex, ca))| {
+                json!({"question_id": item.question_id, "exact_response": ex, "candidate_response": ca})
+            }).collect();
+            return Ok(json!({"id": id, "op": "session_batch", "width": DEEPSEEK_WIDE_ROWS, "results": results}));
         }
 
         let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
@@ -1221,8 +1493,9 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_prefix_batch requires tokenizer.json")?;
-        if !(1..=4).contains(&lanes.len()) || lanes.iter().any(|l| l.questions.is_empty()) {
-            return Err("session_prefix_batch requires 1 to 4 non-empty prefix lanes".into());
+        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        if !(1..=max_width).contains(&lanes.len()) || lanes.iter().any(|l| l.questions.is_empty()) {
+            return Err(format!("session_prefix_batch requires 1 to {max_width} non-empty prefix lanes").into());
         }
         let n = lanes.len();
         let mut shared_prefixes: Vec<Vec<u32>> = Vec::with_capacity(n);
@@ -1255,6 +1528,25 @@ impl Gate {
             lane_max_lens.push(max_len);
             suffixes.push(full_prompts.iter().map(|ids| ids[lcp..].to_vec()).collect());
             max_rounds = max_rounds.max(lane.questions.len());
+        }
+
+        if self.dsv41_wide() {
+            let prompts = shared_prefixes.iter().zip(lane_max_lens).map(|(prefix, max_len)| {
+                (prefix.as_slice(), max_len + max_tokens + 4)
+            }).collect::<Vec<_>>();
+            let suffixes: Vec<_> = suffixes.iter().map(|rounds| rounds.iter().map(Vec::as_slice).collect()).collect();
+            let exact = self.wide_responses(&prompts, &suffixes, max_tokens, Plan::EXACT)?;
+            let candidate = self.wide_responses(&prompts, &suffixes, max_tokens, self.plan)?;
+            let mut results = Vec::new();
+            for round in 0..max_rounds {
+                for (i, lane) in lanes.iter().enumerate() {
+                    if let Some(q) = lane.questions.get(round) {
+                        results.push(json!({"question_id": q.question_id,
+                            "exact_response": exact[round][i], "candidate_response": candidate[round][i]}));
+                    }
+                }
+            }
+            return Ok(json!({"id": id, "op": "session_prefix_batch", "width": DEEPSEEK_WIDE_ROWS, "results": results}));
         }
 
         let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
@@ -1446,9 +1738,13 @@ fn plan_catalog() -> Value {
 }
 
 fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
+    run_with_io(args, io::stdin().lock(), io::stdout().lock())
+}
+
+fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut output: impl Write) -> Result<()> {
     let args: Vec<String> = args.into_iter().collect();
     if args == ["--list-plans"] {
-        println!("{}", plan_catalog());
+        writeln!(output, "{}", plan_catalog())?;
         return Ok(());
     }
     let mut model = None;
@@ -1456,6 +1752,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut draft_path = None;
     let mut quant = DraftQuant::Q4;
     let mut rows = None;
+    let mut width_defaults = None;
     let mut sparse_nax = false;
     let mut cache_gib = 4_u64;
     let mut wired_gib: Option<u64> = None;
@@ -1478,6 +1775,10 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 });
             }
             "--draft-model" => draft_path = Some(PathBuf::from(iter.next().ok_or("--draft-model requires a path")?)),
+            "--widths" => {
+                let widths = iter.next().ok_or("--widths requires a comma-separated list")?;
+                width_defaults = Some(widths.split(',').map(str::parse).collect::<std::result::Result<Vec<_>, _>>()?);
+            }
             "--draft-quant" => quant = iter.next().ok_or("--draft-quant requires a value")?.parse()?,
             "--dflash-block-rows" => rows = Some(iter.next().ok_or("--dflash-block-rows requires a value")?.parse()?),
             "--glm-sparse-nax" => sparse_nax = true,
@@ -1523,8 +1824,16 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let arbiter = vesperforge::governor::WiredLimitArbiter::global();
     let _wired = wired_limit.filter(|_| !checkpoint.manages_wired_budget())
         .map(|requested| arbiter.wired_lease(requested)).transpose()?;
+    let wide_verify = plan.contains(Plan::C_DS41_VERIFY_NAX);
     let _deepseek_wired = (wired_limit.is_none() && checkpoint.deepseek41)
-        .then(|| load_policy::configure_deepseek41_wired(&model, 1)).transpose()?;
+        .then(|| {
+            if wide_verify {
+                let cohorts = if plan.for_prefill().is_exact() { 1 } else { 2 };
+                load_policy::configure_deepseek41_wired_with_mtp(&model, DEEPSEEK_WIDE_ROWS * cohorts, Some(false))
+            } else {
+                load_policy::configure_deepseek41_wired(&model, 1)
+            }
+        }).transpose()?;
     let _cache = arbiter.cache_lease(cache_gib << 30)?;
     let chat_opt = chat::Chat::load(&model).ok();
     let mut gate = Gate {
@@ -1537,9 +1846,12 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         draft,
         rows: rows.unwrap_or(0),
         verify_steps: Cell::new(0),
+        max_verify_rows: Cell::new(0),
     };
-    let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
+    let width_defaults = width_defaults.unwrap_or_else(|| {
+        if gate.dsv41_wide() { vec![DEEPSEEK_WIDE_ROWS] } else { default_widths() }
+    });
+    for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -1549,6 +1861,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             Ok(probe) => {
                 let op = probe.op_name();
                 gate.verify_steps.set(0);
+                gate.max_verify_rows.set(0);
+                let ds41_before = (gate.dsv41_wide() && op != "encode").then(dsv41_verify_nax_hits);
                 let started = Instant::now();
                 let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
                     .then(nax_verify_sdpa_calls_by_width);
@@ -1566,7 +1880,9 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                             row
                         }))
                     }
-                    Probe::Width { id, prompt_ids, steps, widths } => (id, gate.width(id, prompt_ids, *steps, widths)),
+                    Probe::Width { id, prompt_ids, steps, widths } => {
+                        (id, gate.width(id, prompt_ids, *steps, widths.as_deref().unwrap_or(&width_defaults)))
+                    }
                     Probe::Mtp { id, prompt_ids, steps, widths } => (id, gate.mtp(id, prompt_ids, *steps, widths)),
                     Probe::Needles { id, prompt_ids, questions } => (id, gate.needles(id, prompt_ids, questions)),
                     Probe::SessionPrefix { id, prefix, questions, thinking, max_tokens } => {
@@ -1586,6 +1902,10 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                     eprintln!("lossy-gate probe {id} wall={:.2}s", started.elapsed().as_secs_f64());
                 }
                 result.and_then(|mut row| {
+                    if let Some(before) = ds41_before {
+                        row["dsv41_verify_nax_hits"] = json!(dsv41_verify_nax_hits().wrapping_sub(before));
+                        row["max_verify_rows"] = json!(gate.max_verify_rows.get());
+                    }
                     if gate.draft.is_some() && !matches!(probe, Probe::Encode { .. }) {
                         let steps = gate.verify_steps.get();
                         if steps == 0 { return Err("probe did not exercise DFlash2 verification".into()); }
@@ -1626,6 +1946,11 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/deepseek41.rs"]
+#[allow(dead_code)]
+mod deepseek_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -1683,6 +2008,7 @@ mod tests {
             draft: None,
             rows: 0,
             verify_steps: Cell::new(0),
+            max_verify_rows: Cell::new(0),
         };
         assert_eq!(gate.rollback("r", &[1], 0).unwrap_err().to_string(), "rollback needs at least one step");
         assert_eq!(gate.width("w", &[1], 0, &[1, 2]).unwrap_err().to_string(), "width needs at least one step");
@@ -1703,16 +2029,106 @@ mod tests {
     #[test]
     fn width_and_mtp_probe_defaults_preserve_legacy_widths() {
         let width = serde_json::from_str::<Probe>(r#"{"op":"width","id":"w","prompt_ids":[1]}"#).unwrap();
-        assert!(matches!(width, Probe::Width { steps: 256, widths, .. } if widths == [1, 2]));
+        assert!(matches!(width, Probe::Width { steps: 256, widths: None, .. }));
+        assert_eq!(default_widths(), [1, 2]);
         let mtp = serde_json::from_str::<Probe>(r#"{"op":"mtp","id":"m","prompt_ids":[1]}"#).unwrap();
         assert!(matches!(mtp, Probe::Mtp { steps: 64, widths, .. } if widths == [1, 2, 4]));
-        assert!(validate_widths(&[1, 2, 3, 4]).is_ok());
+        assert!(validate_widths(&[1, 2, 3, 4], 4).is_ok());
+        assert!(validate_widths(&[32], DEEPSEEK_WIDE_ROWS).is_ok());
         for bad in [&[][..], &[0], &[5], &[2, 2]] {
-            assert!(validate_widths(bad).is_err());
+            assert!(validate_widths(bad, 4).is_err());
         }
         assert_eq!(first_divergence(&[1, 2], &[1, 2]), None);
         assert_eq!(first_divergence(&[1, 2], &[1, 3]), Some(1));
         assert_eq!(first_divergence(&[1, 2], &[1]), Some(1));
+    }
+
+    #[test]
+    fn deepseek_mini4_wide_probes_report_real_verify_hits() {
+        let (fixture, _) = deepseek_fixture::Fixture::new();
+        let has_nax = TextModel::load(&fixture.0).unwrap().has_dsv41_verify_nax();
+        let prompt: Vec<u32> = (16..52).collect();
+        let targets: Vec<u32> = (60..79).collect();
+        let questions = json!([
+            {"question_id": "a", "question": "token40 token41"},
+            {"question_id": "b", "question": "token42 token43"},
+        ]);
+        let probes = [
+            json!({"id": "e", "op": "encode", "text": "token19", "raw": true}),
+            json!({"id": "r", "op": "rollback", "prompt_ids": prompt, "steps": 18}),
+            json!({"id": "t", "op": "teacher", "prompt_ids": prompt, "targets": targets}),
+            json!({"id": "f", "op": "fr256", "prompt_ids": prompt, "steps": 18}),
+            json!({"id": "w", "op": "width", "prompt_ids": prompt, "steps": 2}),
+            json!({"id": "n", "op": "needles", "prompt_ids": prompt, "questions": [
+                {"ids": [43], "answer": [1]}, {"ids": [44, 45], "answer": [1, 2]},
+            ]}),
+            json!({"id": "p", "op": "session_prefix", "prefix": "token32 token33",
+                "questions": questions, "max_tokens": 18}),
+            json!({"id": "b", "op": "session_batch", "items": [
+                {"question_id": "a", "prompt": "token34 token35"},
+                {"question_id": "b", "prompt": "token36 token37"},
+            ], "max_tokens": 18}),
+            json!({"id": "pb", "op": "session_prefix_batch", "lanes": [
+                {"prefix": "token32 token33", "questions": questions},
+                {"prefix": "token36 token37", "questions": [questions[0].clone()]},
+            ], "max_tokens": 18}),
+        ];
+        let input: String = probes.iter().map(|row| format!("{row}\n")).collect();
+        let mut output = Vec::new();
+        vesperforge::text::reset_dsv41_verify_nax_hits();
+        run_with_io(
+            ["--model", fixture.0.to_str().unwrap(), "--plan", "C_DS41_VERIFY_NAX", "--widths", "32"]
+                .map(str::to_owned),
+            input.as_bytes(),
+            &mut output,
+        ).unwrap();
+        let receipts: Vec<Value> = output.as_slice().lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+        assert_eq!(receipts.len(), probes.len());
+        for (probe, row) in probes.iter().zip(&receipts) {
+            println!("wide fixture receipt {row}");
+            assert_eq!(row["id"], probe["id"], "{row}");
+            assert!(row.get("error").is_none(), "{row}");
+            if row["op"] == "encode" {
+                assert!(row.get("max_verify_rows").is_none(), "{row}");
+                continue;
+            }
+            assert_eq!(row["max_verify_rows"], DEEPSEEK_WIDE_ROWS, "{row}");
+            assert_eq!(row["dsv41_verify_nax_hits"].as_u64().unwrap() > 0, has_nax, "{row}");
+        }
+        assert_eq!(receipts[1]["bit_mismatches"], 0);
+        assert_eq!(receipts[2]["evaluated_transitions"], 18);
+        assert_eq!(receipts[3]["steps"].as_array().unwrap().len(), 18);
+        assert_eq!(receipts[4]["widths"], json!([32]));
+        assert_eq!(receipts[6]["results"].as_array().unwrap().len(), 2);
+        assert_eq!(receipts[8]["results"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn deepseek_wide_teacher_scores_the_prefill_seed_for_combined_plans() {
+        let (fixture, _) = deepseek_fixture::Fixture::new();
+        let plan = (Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_PREFILL).bits().to_string();
+        let prompt: Vec<u32> = (16..52).collect();
+        let teacher = json!({"id": "t", "op": "teacher", "prompt_ids": prompt, "targets": [60, 61, 62]});
+        let fr256 = json!({"id": "f", "op": "fr256", "prompt_ids": prompt, "steps": 2});
+        let mut output = Vec::new();
+        run_with_io(
+            ["--model", fixture.0.to_str().unwrap(), "--plan", &plan].map(str::to_owned),
+            format!("{teacher}\n{fr256}\n").as_bytes(),
+            &mut output,
+        ).unwrap();
+        let rows: Vec<Value> = output.as_slice().lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+        let scores = rows[0]["steps"].as_array().unwrap_or_else(|| panic!("{}", rows[0]));
+        assert_eq!(scores.len(), 3);
+        assert_eq!(scores[0]["depth"], prompt.len() - 1);
+        assert_eq!(scores[1]["depth"], prompt.len());
+        assert!(scores[0]["stats"]["nll_exact"].as_f64().is_some_and(f64::is_finite));
+        assert!(scores[0]["stats"]["nll_cand"].as_f64().is_some_and(f64::is_finite));
+        assert_eq!(rows[0]["requested_transitions"], 2);
+        assert_eq!(rows[0]["evaluated_transitions"], 2);
+        assert_eq!(rows[0]["max_verify_rows"], 32);
+        assert_eq!(rows[1]["steps"].as_array().unwrap_or_else(|| panic!("{}", rows[1])).len(), 2);
     }
 
     #[test]

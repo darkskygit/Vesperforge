@@ -2,6 +2,7 @@
 #include "inkling2.hpp"
 #include "ernie55.hpp"
 #include "deepseek41.hpp"
+#include "deepseek41_block.hpp"
 #include "deepseek41_calib.hpp"
 #include "deepseek41_quant.hpp"
 #include "dsv41_prefill_seg.hpp"
@@ -2894,6 +2895,11 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
                                decode_plan, scores, maintain_dspark);
+    auto& first = *lanes.front().session;
+    if (first.capture_slot >= 0) {
+        first.captured[static_cast<size_t>(first.capture_slot)] =
+            mx::slice(scores, {0, 0}, {1, model.deepseek->config.vocab_size});
+    }
     dsv41::profile_decode_readout(*sessions.front(), [&] {
         read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                           model.deepseek->config.vocab_size, "DeepSeek", sample);
@@ -7958,6 +7964,15 @@ extern "C" void vf_dsv41_dspark_stats(const void* session_handle, uint64_t* out)
 
 extern "C" uint64_t vf_dsv41_nax_sparse_prefill_calls() noexcept {
     return vf::dsv41::nax_sparse_prefill_calls().load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t vf_dsv41_verify_nax_hits() noexcept {
+    return vf::dsv41::verify_nax_seg_calls + vf::dsv41::woa8_qmm_calls;
+}
+
+extern "C" void vf_dsv41_reset_verify_nax_hits() noexcept {
+    vf::dsv41::verify_nax_seg_calls = 0;
+    vf::dsv41::woa8_qmm_calls = 0;
 }
 
 extern "C" void vf_dsv41_indexer_shard_stats(uint64_t* out) noexcept {

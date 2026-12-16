@@ -49,6 +49,7 @@ STAGES = ("rollback", "teacher", "fr256", "width", "needles")
 GATE_STAGES = STAGES + ("mtp",)
 PROBES = GATE_STAGES + ("session_prefix", "session_batch", "session_prefix_batch")
 DFLASH_QMV_WIDE_PROBES = frozenset({"width", "mtp", "session_batch", "session_prefix_batch"})
+DSV41_WIDE_ROWS = 32
 
 
 def load_plans(binary):
@@ -442,7 +443,7 @@ def summarize_fr256(record):
 def summarize_width(records, mtp=False, require_nax=False, require_nax_sdpa=False, dflash_sdpa=False,
                     allow_wide=False):
     require_observed = require_nax or require_nax_sdpa
-    max_w = 32 if allow_wide else 4
+    max_w = DSV41_WIDE_ROWS if allow_wide else 4
     divergent, invalid, unexercised = [], [], []
     distinct_divergent, nax_unexercised, nax_sdpa_unexercised, bit_inconsistent = [], [], [], []
     for record in records:
@@ -566,41 +567,31 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
         def _ds41_wide_hit(rec):
             hits = rec.get("dsv41_verify_nax_hits")
             max_rows = rec.get("max_verify_rows")
-            if not (isinstance(hits, int) and not isinstance(hits, bool) and hits > 0
-                    and isinstance(max_rows, int) and not isinstance(max_rows, bool) and max_rows >= 32):
+            if not (type(hits) is int and hits > 0
+                    and type(max_rows) is int and max_rows >= DSV41_WIDE_ROWS):
                 return False
-            cohort_verify = rec.get("cohort_verify") is True
             op = rec.get("op")
-            has_width = "width" in rec
-            has_widths = "widths" in rec
-            width = rec.get("width")
-            widths = rec.get("widths")
             max_width = None
-            if op in ("width", "mtp"):
-                if has_width:
+            if "width" in rec:
+                width = rec["width"]
+                if ("widths" in rec or op in ("width", "mtp")
+                        or type(width) is not int or not 1 <= width <= DSV41_WIDE_ROWS):
                     return False
+                max_width = width
+            elif "widths" in rec:
+                widths = rec["widths"]
                 if not (isinstance(widths, list) and widths
-                        and all(isinstance(w, int) and not isinstance(w, bool) and w > 0 for w in widths)):
+                        and all(type(w) is int and 1 <= w <= DSV41_WIDE_ROWS for w in widths)):
                     return False
                 max_width = max(widths)
-            else:
-                if has_width and has_widths:
-                    return False
-                if isinstance(width, int) and not isinstance(width, bool) and width > 0:
-                    max_width = width
-                elif (isinstance(widths, list) and widths
-                      and all(isinstance(w, int) and not isinstance(w, bool) and w > 0 for w in widths)):
-                    max_width = max(widths)
-            if max_width is not None:
-                if cohort_verify:
-                    max_possible = 16 if max_width <= 4 else min(128, max_width * 6)
-                else:
-                    max_possible = max_width
-                if max_rows > max_possible:
-                    return False
-            elif not cohort_verify and op in ("session_batch", "session_prefix_batch"):
+            elif op in ("width", "mtp", "session_batch", "session_prefix_batch"):
                 return False
-            return True
+            if rec.get("cohort_verify") is True:
+                if max_width is None:
+                    return False
+                max_possible = 16 if max_width <= 4 else min(128, max_width * 6)
+                return max_rows <= max_possible
+            return max_rows == DSV41_WIDE_ROWS and max_width in (None, DSV41_WIDE_ROWS)
         summary["dsv41_verify_nax_exercised"] = {
             "probes": len(probes),
             "missing": [r.get("id") for r in probes if not _ds41_wide_hit(r)],
@@ -660,7 +651,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
         checks.append(check(
             "dsv41_verify_nax_missing_wide_hit_evidence",
             exercise,
-            {"min_hits": 1, "min_verify_rows": 32},
+            {"min_hits": 1, "min_verify_rows": DSV41_WIDE_ROWS},
             exercise["probes"] > 0 and not exercise["missing"],
         ))
     if "rollback" in required:
@@ -778,6 +769,20 @@ def probes_from_suite(suite):
     return lines
 
 
+def configure_width_probes(probes, widths, ds41_verify_nax):
+    for probe in probes:
+        if probe["op"] != "width":
+            continue
+        if widths is not None:
+            probe["widths"] = widths
+        elif ds41_verify_nax:
+            requested = probe.get("widths", [DSV41_WIDE_ROWS])
+            if isinstance(requested, list) and requested and DSV41_WIDE_ROWS not in requested:
+                probe["widths"] = [*requested, DSV41_WIDE_ROWS]
+            elif "widths" not in probe:
+                probe["widths"] = requested
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -874,6 +879,7 @@ def main(argv=None):
     run.add_argument("--glm-sparse-nax", action="store_true")
     run.add_argument("--wired-gib", type=int)
     run.add_argument("--mlx-cache-gib", type=int)
+    run.add_argument("--widths", help="override width probe widths with a comma-separated list")
     args = parser.parse_args(argv)
 
     required = tuple(s for s in args.stages.split(",") if s)
@@ -896,6 +902,16 @@ def main(argv=None):
             parser.error(str(error))
         if "mtp" not in required:
             probes = [probe for probe in probes if probe["op"] != "mtp"]
+        ds41_verify_nax = bool(plan & catalog["plans"].get("C_DS41_VERIFY_NAX", 0))
+        widths = None
+        if args.widths is not None:
+            try:
+                widths = [int(width) for width in args.widths.split(",")]
+            except ValueError:
+                parser.error("--widths requires a comma-separated list of integers")
+            if ds41_verify_nax and DSV41_WIDE_ROWS not in widths:
+                parser.error(f"DeepSeek verify NAX width probes require width {DSV41_WIDE_ROWS}")
+        configure_width_probes(probes, widths, ds41_verify_nax)
         if args.draft_model is not None and plan & catalog["plans"]["C_VERIFY_NAX_QMV"]:
             if args.dflash_block_rows not in (None, 8) or args.draft_quant != "q4":
                 parser.error("DFlash2 NAX projection requires eight verify rows and --draft-quant q4")
