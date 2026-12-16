@@ -902,7 +902,10 @@ inline GateSelection moe_route(const Array& logits,
     const uint8_t text_row = 0;
     Array rows = has_mask ? Array(image_rows.data(), {n}, mx::uint8) : Array(&text_row, {1}, mx::uint8);
     const std::array<float, 2> pvals{cfg.gate_temp, cfg.route_scale};
-    auto out = kernel({mx::contiguous(logits), mx::contiguous(bias), mx::contiguous(bias_vl), rows,
+    const auto contiguous = [](const Array& a) {
+        return a.status() != Array::unscheduled && a.flags().row_contiguous ? a : mx::contiguous(a);
+    };
+    auto out = kernel({contiguous(logits), contiguous(bias), contiguous(bias_vl), rows,
                        Array(pvals.data(), {2}, mx::float32)},
                       {{n, topk}, {n, topk}}, {mx::uint32, mx::float32},
                       {32, n, 1}, {32, 1, 1},
@@ -915,7 +918,7 @@ inline GateSelection moe_route(const Array& logits,
 // Each SIMD group loads one expert's weights for four rows. Keep the FP32
 // MLX GEMV order within each row: four chained FMAs per lane per 128 inputs,
 // then shuffle-down offsets 16, 8, 4, 2 and 1.
-inline Array moe_gate_four_row_logits(const Array& x, const Array& wt) {
+inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
     constexpr int simd_width = 32;
     constexpr int experts_per_group = 4;
     constexpr int rows_per_group = 4;
@@ -928,11 +931,13 @@ inline Array moe_gate_four_row_logits(const Array& x, const Array& wt) {
         const uint row_group = threadgroup_position_in_grid.y;
         const uint row = row_group * 4u;
         const uint active = TAIL != 0 && row_group + 1u == threadgroups_per_grid.y ? uint(TAIL) : 4u;
-        const auto matrix = (const device packed_float4*)w + size_t(expert) * (K / 4);
+        const size_t matrix_base = size_t(expert) * (K / 4);
         const auto input = (const device packed_bfloat4*)x + size_t(row) * (K / 4);
         float acc[4] = {};
         for (uint j = lane; j < K / 4; j += 32u) {
-            const float4 weight = float4(matrix[j]);
+            const float4 weight = W_BF16
+                ? float4(((const device packed_bfloat4*)w)[matrix_base + j])
+                : float4(((const device packed_float4*)w)[matrix_base + j]);
             #pragma unroll
             for (uint r = 0; r < 4u; ++r) {
                 if (r < active) {
@@ -956,11 +961,12 @@ inline Array moe_gate_four_row_logits(const Array& x, const Array& wt) {
         }
         )metal");
     const int rows = x.shape(0);
-    const int experts = wt.shape(1);
-    return kernel({x, mx::transpose(wt)}, {{rows, experts}}, {mx::float32},
+    const int experts = w.shape(0);
+    return kernel({x, w}, {{rows, experts}}, {mx::float32},
                   {simd_width * experts, (rows + rows_per_group - 1) / rows_per_group, 1},
                   {simd_width * experts_per_group, 1, 1},
-                  {{"K", x.shape(1)}, {"E", experts}, {"TAIL", rows % rows_per_group}},
+                  {{"K", x.shape(1)}, {"E", experts}, {"TAIL", rows % rows_per_group},
+                   {"W_BF16", w.dtype() == mx::bfloat16}},
                   std::nullopt, false, {})[0];
 }
 
@@ -969,24 +975,34 @@ inline Array moe_gate_cohort_logits(const Array& x,
                                     const Weights& weights,
                                     const std::string& gate_prefix,
                                     bool exact_lanes) {
-    const auto wt = linear_f32_weight_t(weights, gate_prefix);
-    if (exact_lanes && x.shape(0) > 0 && lane_lengths.size() == static_cast<size_t>(x.shape(0)) &&
+    // Single-lane decode uses the unbatched MLX matvec as its reference.
+    if ((exact_lanes || x.shape(0) == 1) && x.shape(0) > 0 &&
+        lane_lengths.size() == static_cast<size_t>(x.shape(0)) &&
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; })) {
-        if (mx::default_device() == mx::Device::gpu && x.dtype() == mx::bfloat16 &&
-            x.shape(0) >= 16 && x.shape(1) == 5120 && wt.shape(0) == 5120 && wt.shape(1) == 384) {
+        if (mx::default_device() == mx::Device::gpu && x.dtype() == mx::bfloat16 && x.shape(1) == 5120) {
             // A dense transpose can send the stock projection to a different reduction tree.
             const bool row_contiguous = x.status() == Array::unscheduled
                 ? std::string_view(x.primitive().name()) == "CustomKernel" : x.flags().row_contiguous;
-            const auto& w = weights.get(gate_prefix + ".weight");
-            // Row-major weights and dequantization use the same stock GEMV tree.
-            if (row_contiguous && (weights.has(gate_prefix + ".scales") ||
-                                   (w.status() != Array::unscheduled && w.flags().row_contiguous))) {
-                return moe_gate_four_row_logits(x, wt);
+            if (row_contiguous) {
+                const auto& w = weights.get(gate_prefix + ".weight");
+                const bool quantized = weights.has(gate_prefix + ".scales");
+                const bool packed_rows = w.status() != Array::unscheduled && w.flags().row_contiguous;
+                if (!quantized && packed_rows && w.dtype() == mx::bfloat16 &&
+                    w.ndim() == 2 && w.shape(0) == 384 && w.shape(1) == 5120) {
+                    return moe_gate_four_row_logits(x, w);
+                }
+                if (x.shape(0) >= 16 && (quantized || packed_rows)) {
+                    const auto wt = linear_f32_weight_t(weights, gate_prefix);
+                    if (wt.shape(0) == 5120 && wt.shape(1) == 384) {
+                        return moe_gate_four_row_logits(x, mx::transpose(wt));
+                    }
+                    return linear_f32_rows(mx::astype(x, mx::float32), wt, true);
+                }
             }
         }
-        // Preserve the stock batched projection for other layouts.
-        return linear_f32_rows(mx::astype(x, mx::float32), wt, true);
+        return linear_f32_quant_aware(x, weights, gate_prefix, exact_lanes);
     }
+    const auto wt = linear_f32_weight_t(weights, gate_prefix);
     const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     std::vector<Array> parts;
     int offset = 0;

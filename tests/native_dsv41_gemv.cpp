@@ -243,7 +243,7 @@ void test_router_four_row_parity() {
             auto x = make_rand_bf16({width, hidden}, 206 + width);
             mx::eval(x);
             const std::string label = "router layout=" + std::to_string(layout) + " W=" + std::to_string(width);
-            check(x, width >= 16 && layout != 2, label);
+            check(x, layout == 1 || (width >= 16 && layout == 0), label);
         }
     }
 

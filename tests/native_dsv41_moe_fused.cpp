@@ -104,6 +104,68 @@ array make_distinct_lanes_bf16(int lanes, int cols, uint64_t seed) {
     return mx::contiguous(mx::concatenate(std::move(rows), 0));
 }
 
+void test_bf16_router_parity() {
+    namespace ds = vf::dsv41;
+    const auto cfg = ds::Config::production_40();
+    const int hidden = cfg.hidden_size;
+    const int experts = cfg.moe_experts;
+    vf::Weights weights;
+    const auto w = make_sb_bf16({experts, hidden}, 211);
+    const auto bias = mx::astype(make_sb_bf16({experts}, 212), mx::float32);
+    const auto bias_vl = mx::astype(make_sb_bf16({experts}, 213), mx::float32);
+    mx::eval(w, bias);
+    weights.tensors.emplace("gate.weight", w);
+    weights.tensors.emplace("gate.bias", bias);
+    weights.tensors.emplace("gate.bias_vl", bias_vl);
+
+    const auto require_same_bits = [](const array& got, const array& ref, const std::string& label) {
+        const auto a = mx::contiguous(got);
+        const auto b = mx::contiguous(ref);
+        mx::eval(a, b);
+        require_true(a.dtype() == b.dtype() && a.shape() == b.shape(), label + " metadata");
+        require_true(std::memcmp(a.data<char>(), b.data<char>(), a.nbytes()) == 0, label + " bits");
+    };
+
+    for (int width : {1, 2, 4, 15, 16, 17, 32}) {
+        const bool exact_lanes = width > 1;
+        const std::vector<int> lanes(width, 1);
+        const std::vector<uint8_t> image{1};
+        std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
+        std::vector<uint8_t> image_rows(width, 0);
+        for (int row = 0; row < width; row += 3) {
+            masks[row] = &image;
+            image_rows[row] = 1;
+        }
+
+        const auto check = [&](const array& x, bool direct, const std::string& layout) {
+            const auto label = "BF16 router W=" + std::to_string(width) + " " + layout;
+            auto logits = ds::moe_gate_cohort_logits(x, lanes, weights, "gate", exact_lanes);
+            require_true((std::string_view(logits.primitive().name()) == "CustomKernel") == direct,
+                         label + " projection dispatch");
+            auto got = ds::moe_gate_cohort(x, lanes, masks, weights, "gate", cfg, exact_lanes);
+            auto ref_logits = ds::linear_f32_quant_aware(x, weights, "gate", exact_lanes);
+            auto ref = ds::moe_route_stock(ref_logits, image_rows, weights, "gate", cfg);
+            require_same_bits(logits, ref_logits, label + " logits");
+            require_same_bits(got.indices, ref.indices, label + " expert IDs");
+            require_same_bits(got.weights, ref.weights, label + " route weights");
+        };
+
+        auto x = make_distinct_lanes_bf16(width, hidden, 214);
+        mx::eval(x);
+        check(x, true, "row-major");
+        const int hc = cfg.hc_mult;
+        auto normalized = ds::hc_pre_norm(make_sb_bf16({width, hc, hidden}, 215),
+                                          mx::full({width, hc}, array(0.25f)),
+                                          mx::ones({hidden}, mx::bfloat16), cfg.norm_eps);
+        check(normalized, true, "lazy hc_pre_norm");
+        auto transposed = mx::transpose(make_sb_bf16({hidden, width}, 216));
+        check(transposed, false, "lazy transpose");
+        mx::eval(transposed);
+        check(transposed, width == 1, "evaluated transpose");
+    }
+    std::puts("PASS [bf16_router_parity]: logits, expert IDs and route weights match bit for bit");
+}
+
 // Deterministic exhaustive packed words cycling all 2-bit codes (0..3) and
 // 3-bit codes (0..7) at every bit offset including bits 30..31.
 array make_exhaustive_packed(int experts, int rows, int cols, int bits) {
@@ -855,6 +917,7 @@ int main(int argc, char** argv) {
             run_cold_dram_bench();
             return 0;
         }
+        test_bf16_router_parity();
         run_exhaustive_codes_and_guards();
         // Keep production matrix dimensions for each expert while bounding local memory.
         const int experts = full_experts ? 384 : 16 * 6;
