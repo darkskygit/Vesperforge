@@ -3279,11 +3279,11 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
 
 // Decode sparse attention split into two dispatches that keep every rounding step of the
 // single-row MQA8 kernel. Pass 1 runs one threadgroup per (lane, slot tile) for all heads. It
-// decodes each row once, writes the BF16 row and the two simdgroup halves of every QK dot with
-// the MQA8 thread layout. Pass 2 runs one threadgroup per (lane, head group, output slice),
-// replays the online softmax over the 64-slot blocks in slot order and accumulates PV for its
-// slice only. Independent per-block PV partial sums are never merged, because rescaling and
-// adding them changes the FP32 rounding order.
+// decodes each row once, writes the BF16 row and the single-float QK dot products with the MQA8
+// thread layout. Pass 2 runs one threadgroup per (lane, head group, output slice), replays the
+// online softmax over the 64-slot blocks in slot order and accumulates PV for its slice only.
+// Independent per-block PV partial sums are never merged, because rescaling and adding them
+// changes the FP32 rounding order.
 struct SparseAttnLane {
     Array q;            // [1, H, D] bf16
     Array swa_src;      // [swa_rows, swa_stride] uint8
@@ -3350,7 +3350,7 @@ inline constexpr const char* kSparseSplitQkBody = R"metal(
             const uint sg = (d_tid >> 5);
             const uint lane = thread_index_in_simdgroup;
 
-            threadgroup bfloat kv_tile[8][HEAD_DIM];
+            alignas(8) threadgroup bfloat kv_tile[8][HEAD_DIM];
             threadgroup float dots_stage[NUM_HEADS][16];
 
             const int sub = int(tile) * QK_TILE;
@@ -3367,7 +3367,7 @@ inline constexpr const char* kSparseSplitQkBody = R"metal(
                 const device bfloat* q_ptr = q + size_t(hg * 8u + w) * HEAD_DIM + d_base;
                 if ((D_PER_T % 4) == 0) {
                     for (uint v = 0u; v < uint(D_PER_T) / 4u; ++v) {
-                        const bfloat4 q4 = ((const device bfloat4*)q_ptr)[v];
+                        const bfloat4 q4 = bfloat4(((const device packed_bfloat4*)q_ptr)[v]);
                         q_reg[hg][v * 4u + 0u] = q4.x;
                         q_reg[hg][v * 4u + 1u] = q4.y;
                         q_reg[hg][v * 4u + 2u] = q4.z;
@@ -3568,12 +3568,13 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
             const uint sg = (j >> 5);
             const uint lane = thread_index_in_simdgroup;
             constexpr uint DPT = uint(PV_SLICE) / 64u;
+            constexpr uint V_ROWS = (PV_SLICE == 512) ? 8u : 16u;
 
-            // Overlap blk_p_f32 and the 16-row v_tile so H_PER_T=4 stays under 16 KiB TG SRAM
-            // and fits 2 threadgroups per core.
-            threadgroup union {
+            // Overlap blk_p_f32 and v_tile so H_PER_T=4 with PV_SLICE=512 stays at 12.38 KiB
+            // TG SRAM (< 16 KiB) and fits 2 threadgroups per core.
+            alignas(16) threadgroup union {
                 float blk_p_f32[8 * H_PER_T][64];
-                bfloat v_tile[16][PV_SLICE];
+                bfloat v_tile[V_ROWS][PV_SLICE];
             } smem;
             threadgroup float sg_max[8 * H_PER_T][2];
             threadgroup bfloat blk_p_bf16[8 * H_PER_T][64];
@@ -3599,11 +3600,12 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
 
             const size_t head_dot_stride = size_t(score_stride);
             const device float* dots_base = scores + (size_t(vf_lane) * NUM_HEADS + h_base) * head_dot_stride;
-            // 16 rows x PV_SLICE bfloats across 512 threads: one simdgroup per row, coalesced.
-            const uint load_r = tid >> 5;
-            const uint load_c = (tid & 31u) * (uint(PV_SLICE) / 32u);
+            // V_ROWS x PV_SLICE bfloats across 512 threads, coalesced per row.
+            const uint load_r = (V_ROWS == 8u) ? (tid >> 6) : (tid >> 5);
+            const uint load_c = (V_ROWS == 8u) ? ((tid & 63u) * 8u) : ((tid & 31u) * (uint(PV_SLICE) / 32u));
             const device bfloat* kv_lane =
                 kv + size_t(vf_lane) * size_t(score_stride) * HEAD_DIM + ds * uint(PV_SLICE) + load_c;
+            uint4 v_next4 = uint4(0u);
             uint2 v_next2 = uint2(0u, 0u);
             uint v_next1 = 0u;
             float dot_next[H_PER_T];
@@ -3612,7 +3614,9 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
             }
             if (first < total_slots) {
                 const device bfloat* vsrc = kv_lane + size_t(first + int(load_r)) * HEAD_DIM;
-                if (PV_SLICE == 128) {
+                if (PV_SLICE >= 256) {
+                    v_next4 = ((const device uint4*)vsrc)[0];
+                } else if (PV_SLICE == 128) {
                     v_next2 = ((const device uint2*)vsrc)[0];
                 } else {
                     v_next1 = ((const device uint*)vsrc)[0];
@@ -3676,24 +3680,30 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                for (int sb = 0; sb < blk_n; sb += 16) {
-                    const int sb_n = min(16, blk_n - sb);
+                for (int sb = 0; sb < blk_n; sb += int(V_ROWS)) {
+                    const int sb_n = min(int(V_ROWS), blk_n - sb);
                     threadgroup bfloat* vdst = &smem.v_tile[load_r][load_c];
-                    if (PV_SLICE == 128) {
+                    if (PV_SLICE >= 256) {
+                        ((threadgroup uint4*)vdst)[0] = v_next4;
+                    } else if (PV_SLICE == 128) {
                         ((threadgroup uint2*)vdst)[0] = v_next2;
                     } else {
                         ((threadgroup uint*)vdst)[0] = v_next1;
                     }
-                    if (sb + 16 < blk_n) {
-                        const device bfloat* vsrc = kv_lane + size_t(blk + sb + 16 + int(load_r)) * HEAD_DIM;
-                        if (PV_SLICE == 128) {
+                    if (sb + int(V_ROWS) < blk_n) {
+                        const device bfloat* vsrc = kv_lane + size_t(blk + sb + int(V_ROWS) + int(load_r)) * HEAD_DIM;
+                        if (PV_SLICE >= 256) {
+                            v_next4 = ((const device uint4*)vsrc)[0];
+                        } else if (PV_SLICE == 128) {
                             v_next2 = ((const device uint2*)vsrc)[0];
                         } else {
                             v_next1 = ((const device uint*)vsrc)[0];
                         }
                     } else if (blk + 64 < total_slots) {
                         const device bfloat* vsrc = kv_lane + size_t(blk + 64 + int(load_r)) * HEAD_DIM;
-                        if (PV_SLICE == 128) {
+                        if (PV_SLICE >= 256) {
+                            v_next4 = ((const device uint4*)vsrc)[0];
+                        } else if (PV_SLICE == 128) {
                             v_next2 = ((const device uint2*)vsrc)[0];
                         } else {
                             v_next1 = ((const device uint*)vsrc)[0];
@@ -3703,8 +3713,20 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
 
                     for (int r = 0; r < sb_n; ++r) {
                         float v_val[DPT];
-                        for (uint i = 0u; i < DPT; ++i) {
-                            v_val[i] = float(smem.v_tile[r][j * DPT + i]);
+                        if ((DPT % 4u) == 0u) {
+                            const threadgroup bfloat4* vr4 =
+                                (const threadgroup bfloat4*)(&smem.v_tile[r][j * DPT]);
+                            for (uint v = 0u; v < DPT / 4u; ++v) {
+                                const float4 f4 = float4(vr4[v]);
+                                v_val[v * 4u + 0u] = f4.x;
+                                v_val[v * 4u + 1u] = f4.y;
+                                v_val[v * 4u + 2u] = f4.z;
+                                v_val[v * 4u + 3u] = f4.w;
+                            }
+                        } else {
+                            for (uint i = 0u; i < DPT; ++i) {
+                                v_val[i] = float(smem.v_tile[r][j * DPT + i]);
+                            }
                         }
                         for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
                             const float p_b = float(blk_p_bf16[w * uint(H_PER_T) + hh][sb + r]);
@@ -3728,32 +3750,35 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (FUSE_INV_ROPE != 0 && DPT == 2u) {
-                const uint pair_in_head = ds * (uint(PV_SLICE) / 2u) + j;
+            if (FUSE_INV_ROPE != 0 && DPT >= 2u) {
+                const uint d_start = ds * uint(PV_SLICE) + j * DPT;
                 const uint nope_pairs = uint(NOPE_DIM) / 2u;
-                if (pair_in_head >= nope_pairs) {
-                    const uint rp = pair_in_head - nope_pairs;
-                    const float angle = float(start_pos) * inv_freqs[rp];
-                    const float c = cos(angle);
-                    const float s = -sin(angle);
-                    for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                        const float total = denom[w * uint(H_PER_T) + hh];
-                        device bfloat* o_ptr = out + (size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM +
-                                               ds * uint(PV_SLICE) + j * 2u;
-                        const bfloat b0 = bfloat(acc[hh][0] / total);
-                        const bfloat b1 = bfloat(acc[hh][1] / total);
-                        const float re = float(b0);
-                        const float im = float(b1);
-                        o_ptr[0] = bfloat(re * c - im * s);
-                        o_ptr[1] = bfloat(re * s + im * c);
-                    }
-                } else {
-                    for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                        const float total = denom[w * uint(H_PER_T) + hh];
-                        device bfloat* o_ptr = out + (size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM +
-                                               ds * uint(PV_SLICE) + j * 2u;
-                        o_ptr[0] = bfloat(acc[hh][0] / total);
-                        o_ptr[1] = bfloat(acc[hh][1] / total);
+                for (uint p = 0u; p < DPT / 2u; ++p) {
+                    const uint pair_in_head = (d_start >> 1) + p;
+                    if (pair_in_head >= nope_pairs) {
+                        const uint rp = pair_in_head - nope_pairs;
+                        const float angle = float(start_pos) * inv_freqs[rp];
+                        const float c = cos(angle);
+                        const float s = -sin(angle);
+                        for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
+                            const float total = denom[w * uint(H_PER_T) + hh];
+                            device bfloat* o_ptr = out + (size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM +
+                                                   d_start + p * 2u;
+                            const bfloat b0 = bfloat(acc[hh][p * 2u] / total);
+                            const bfloat b1 = bfloat(acc[hh][p * 2u + 1u] / total);
+                            const float re = float(b0);
+                            const float im = float(b1);
+                            o_ptr[0] = bfloat(re * c - im * s);
+                            o_ptr[1] = bfloat(re * s + im * c);
+                        }
+                    } else {
+                        for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
+                            const float total = denom[w * uint(H_PER_T) + hh];
+                            device bfloat* o_ptr = out + (size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM +
+                                                   d_start + p * 2u;
+                            o_ptr[0] = bfloat(acc[hh][p * 2u] / total);
+                            o_ptr[1] = bfloat(acc[hh][p * 2u + 1u] / total);
+                        }
                     }
                 }
             } else if (FUSE_INV_ROPE != 0 && DPT == 1u) {
@@ -3942,11 +3967,43 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
     // cohorts reuse Q in registers across up to 64 slots.
     const int qk_tile = (total_lanes <= 1) ? 8 : (total_lanes <= 7) ? 16 : (total_lanes <= 16) ? 32 : 64;
 
+    // Count the minimum number of chunks required by the lane and KV-buffer limits, then balance
+    // lanes evenly across chunks (ceil(remaining_lanes / remaining_chunks)).
+    int min_chunks = 0;
+    {
+        size_t p = 0;
+        while (p < lanes.size()) {
+            std::unordered_map<std::uintptr_t, int32_t> swa_seen;
+            std::unordered_map<std::uintptr_t, int32_t> glob_seen;
+            size_t e = p;
+            while (e < lanes.size() && (e - p) < static_cast<size_t>(kSparseSplitMaxLanes)) {
+                const auto sid = lanes[e].swa_src.id();
+                const auto gid = lanes[e].global_main.id();
+                const int add_s = swa_seen.count(sid) ? 0 : 1;
+                const int add_g = glob_seen.count(gid) ? 0 : 1;
+                if (static_cast<int>(swa_seen.size() + glob_seen.size()) + add_s + add_g >
+                    kSparseSplitMaxUniqueKvBuffers) {
+                    break;
+                }
+                swa_seen.emplace(sid, 0);
+                glob_seen.emplace(gid, 0);
+                ++e;
+            }
+            ++min_chunks;
+            p = e;
+        }
+    }
+
     std::vector<SparseSplitQkChunk> chunks;
     size_t i = 0;
     while (i < lanes.size()) {
         // Deduplicate swa_src and global_main by array identity so cohort verification rows
         // belonging to the same session share one buffer binding each.
+        const int rem_chunks = std::max(1, min_chunks - static_cast<int>(chunks.size()));
+        const size_t rem_lanes = lanes.size() - i;
+        const size_t target_lanes = std::min(
+            static_cast<size_t>(kSparseSplitMaxLanes),
+            (rem_lanes + static_cast<size_t>(rem_chunks) - 1u) / static_cast<size_t>(rem_chunks));
         std::vector<Array> uniq_swa;
         std::vector<Array> uniq_global;
         std::vector<int32_t> lane_swa_idx;
@@ -3954,7 +4011,7 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
         std::unordered_map<std::uintptr_t, int32_t> swa_map;
         std::unordered_map<std::uintptr_t, int32_t> global_map;
         size_t end = i;
-        while (end < lanes.size() && (end - i) < static_cast<size_t>(kSparseSplitMaxLanes)) {
+        while (end < lanes.size() && (end - i) < target_lanes) {
             const auto swa_id = lanes[end].swa_src.id();
             const auto glob_id = lanes[end].global_main.id();
             const int add_swa = swa_map.count(swa_id) ? 0 : 1;
@@ -4098,9 +4155,16 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
     if (chunks.empty()) throw std::invalid_argument("sparse_attn_split_pv_chunks requires chunks");
     int total_lanes = 0;
     for (const auto& c : chunks) total_lanes += c.lanes;
-    // Pass 2 uses 128-channel slices (2 channels per thread) and up to 4 heads per thread
-    // (32 heads/TG) for W>=8 so each threadgroup reuses V while keeping TG SRAM under 16 KiB.
-    const int pv_slice = (head_dim % 128) == 0 ? 128 : 64;
+    // Pass 2 widens PV_SLICE with batch width (128 for W<4, 256 for 4<=W<16, 512 for W>=16)
+    // so wide batches read scores once per head while keeping TG SRAM under 16 KiB.
+    int pv_slice = (head_dim % 128) == 0 ? 128 : 64;
+    if (wide_pv) {
+        if (total_lanes >= 16 && (head_dim % 512) == 0) {
+            pv_slice = 512;
+        } else if (total_lanes >= 4 && (head_dim % 256) == 0) {
+            pv_slice = 256;
+        }
+    }
     const int h_per_t = !wide_pv ? 1
                         : (total_lanes >= 8 && (num_heads % 32) == 0) ? 4
                         : ((num_heads % 16) == 0) ? 2 : 1;
