@@ -14,7 +14,7 @@ function source(start, end) {
   return boot.slice(first, last);
 }
 
-test("the stage and input share the visual viewport through keyboard and zoom changes", () => {
+function viewportBrowser({ innerHeight = 844, height = innerHeight, onScheduleRender } = {}) {
   function target() {
     const listeners = new Map();
     return {
@@ -23,10 +23,10 @@ test("the stage and input share the visual viewport through keyboard and zoom ch
       fire: (type, event) => listeners.get(type)(event),
     };
   }
-  const viewport = Object.assign(target(), { width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1 });
+  const viewport = Object.assign(target(), { width: 390, height, offsetLeft: 0, offsetTop: 0, scale: 1 });
   const resets = [];
   const window = Object.assign(target(), {
-    visualViewport: viewport, innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
+    visualViewport: viewport, innerWidth: 390, innerHeight, devicePixelRatio: 2,
     clearTimeout() {}, scrollTo: (...xy) => resets.push(xy),
   });
   const stage = target();
@@ -35,6 +35,7 @@ test("the stage and input share the visual viewport through keyboard and zoom ch
   const events = [];
   const renders = [];
   let pendingFrame = false;
+  let paintCount = 0;
   const context = vm.createContext({
     window, stage, canvas, overlayCanvas,
     ctx: {}, octx: {}, overlayWarmed: true, overlayPainted: false, macKeyboard: false,
@@ -46,8 +47,12 @@ test("the stage and input share the visual viewport through keyboard and zoom ch
     reducedTransparencyQuery: target(), textarea: target(), ephemeralInput: target(), ephemeralTextarea: target(),
     updateInputModality() {}, leavePage() {}, flushDrafts() {},
     performance: { now: () => 0 }, localClock: () => ({ localMs: 0, offsetMs: 0 }),
-    syncAwayIcon() {}, syncDomAnchors() {}, syncPlates() {}, paintLayer() {},
-    scheduleRender() { pendingFrame = true; },
+    syncAwayIcon() {}, syncDomAnchors() {}, syncPlates() {},
+    paintLayer() { paintCount += 1; },
+    scheduleRender() {
+      pendingFrame = true;
+      onScheduleRender?.();
+    },
     dispatchAndExecute: (event) => events.push(event),
     client: {
       set_now_ms() {}, set_local_clock_ms() {}, take_turn_detail_request() {},
@@ -65,6 +70,23 @@ test("the stage and input share the visual viewport through keyboard and zoom ch
     source("function wireDomListeners(", "let attachmentInput"),
     "wireDomListeners();",
   ].join("\n"), context);
+
+  return {
+    context, window, viewport, stage, canvas, overlayCanvas, events, renders, resets,
+    get pendingFrame() { return pendingFrame; },
+    get paintCount() { return paintCount; },
+    renderFrame() {
+      pendingFrame = false;
+      context.renderFrame();
+    },
+  };
+}
+
+test("the stage and input share the visual viewport through keyboard and zoom changes", () => {
+  let pendingFrame = false;
+  const { context, window, viewport, stage, canvas, overlayCanvas, events, renders, resets } = viewportBrowser({
+    onScheduleRender() { pendingFrame = true; },
+  });
 
   function check(native, change, expected) {
     if (native) Object.assign(viewport, native);
@@ -109,6 +131,123 @@ test("the stage and input share the visual viewport through keyboard and zoom ch
   window.innerHeight = 900;
   check(null, "resize", [390, 900, 0, 0]);
   assert.deepEqual(resets, [[0, 0], [0, 0], [0, 0], [0, 0]]);
+});
+
+test("window scroll clamps synchronously before the visual viewport scrolls", () => {
+  const browser = viewportBrowser({ innerHeight: 714, height: 384 });
+  const { window, stage, resets } = browser;
+  window.scrollY = 330;
+  window.fire("scroll");
+
+  assert.deepEqual(resets, [[0, 0]]);
+  assert.equal(browser.pendingFrame, true);
+  browser.renderFrame();
+  assert.deepEqual(stage.style, { width: "390px", height: "384px", transform: "" });
+});
+
+test("blur restores the stage before viewport resize and refocus fits the keyboard again", async () => {
+  const browser = viewportBrowser({ innerHeight: 714, height: 384 });
+  const { context: { document, textarea }, canvas, viewport, stage, renders } = browser;
+  document.activeElement = textarea;
+  viewport.offsetTop = 100;
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [390, 384, 2]);
+
+  document.activeElement = canvas;
+  textarea.fire("blur");
+  await turn();
+  assert.equal(browser.pendingFrame, true);
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [390, 714, 2]);
+  assert.equal(stage.style.transform, "");
+
+  const paintsAfterBlur = browser.paintCount;
+  viewport.height = 714;
+  viewport.offsetTop = 0;
+  viewport.fire("resize");
+  browser.renderFrame();
+  assert.equal(stage.style.height, "714px");
+  assert.equal(browser.paintCount, paintsAfterBlur);
+
+  document.activeElement = textarea;
+  textarea.fire("focus");
+  viewport.height = 384;
+  viewport.fire("resize");
+  browser.renderFrame();
+  document.activeElement = canvas;
+  textarea.fire("blur");
+  await turn();
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [390, 714, 2]);
+
+  document.activeElement = textarea;
+  textarea.fire("focus");
+  assert.equal(browser.pendingFrame, true);
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [390, 384, 2]);
+});
+
+test("focus moving between text inputs keeps the keyboard viewport", async () => {
+  const browser = viewportBrowser({ innerHeight: 714, height: 384 });
+  const { context: { document, textarea, ephemeralInput }, renders } = browser;
+  document.activeElement = textarea;
+  browser.renderFrame();
+
+  textarea.fire("blur");
+  document.activeElement = ephemeralInput;
+  ephemeralInput.fire("focus");
+  await turn();
+  assert.equal(browser.pendingFrame, false);
+  browser.renderFrame();
+  assert.deepEqual(renders, [[390, 384, 2], [390, 384, 2]]);
+});
+
+test("a canvas press keeps hit coordinates through keyboard blur until release", async () => {
+  for (const [pointerType, start, end] of [
+    ["touch", "touch_start", "touch_end"],
+    ["mouse", "pointer_down", "pointer_up"],
+  ]) {
+    const browser = viewportBrowser({ innerHeight: 714, height: 384 });
+    const { context: { document, textarea }, canvas, window, events, renders } = browser;
+    document.activeElement = textarea;
+    browser.renderFrame();
+
+    const press = { clientX: 355, clientY: 352, pointerType, pointerId: 1, button: 0, timeStamp: 0 };
+    canvas.fire("pointerdown", press);
+    document.activeElement = canvas;
+    textarea.fire("blur");
+    await turn();
+    assert.equal(browser.pendingFrame, false, pointerType);
+    browser.renderFrame();
+    assert.deepEqual(renders.at(-1), [390, 384, 2], pointerType);
+
+    window.fire("pointerup", press);
+    assert.deepEqual(events.filter(({ type }) => type === start || type === end)
+      .map(({ type, x, y }) => [type, x, y]), [[start, 355, 352], [end, 355, 352]]);
+    assert.equal(browser.pendingFrame, true, pointerType);
+    browser.renderFrame();
+    assert.deepEqual(renders.at(-1), [390, 714, 2], pointerType);
+  }
+});
+
+test("pinch zoom returning close to one aligns the stage with the visual viewport", () => {
+  const browser = viewportBrowser({ innerHeight: 714 });
+  const { window, viewport, stage, renders, resets } = browser;
+  Object.assign(viewport, { scale: 1.5, width: 260, height: 310, offsetLeft: 4.5, offsetTop: 112.25 });
+  window.scrollY = 120;
+  viewport.fire("resize");
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [390, 714, 2]);
+  assert.deepEqual(resets, []);
+
+  Object.assign(viewport, { scale: 1.0002, width: 389.75, height: 713.5, offsetLeft: 0.25, offsetTop: 0.5 });
+  viewport.fire("resize");
+  assert.deepEqual(resets, [[0, 0]]);
+  browser.renderFrame();
+  assert.deepEqual(renders.at(-1), [389.75, 713.5, 2]);
+  assert.deepEqual(stage.style, {
+    width: "389.75px", height: "713.5px", transform: "translate3d(0.25px, 0.5px, 0)",
+  });
 });
 
 function browser(fetchResponse, onUiEvent = () => []) {

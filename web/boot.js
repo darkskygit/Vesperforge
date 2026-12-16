@@ -44,6 +44,7 @@ let focusComposer = null;
 let draftTimer = null;
 let inputModality = "";
 let stageViewport = { width: 0, height: 0, left: 0, top: 0 };
+let keyboardClosing = false;
 let lastDpr = window.devicePixelRatio || 1;
 let reconnectSeconds = 1;
 let imeComposing = false;
@@ -146,10 +147,22 @@ function updateInputModality() {
 }
 
 function syncViewport() {
+  // Holds the stage size steady during a press so a focus change cannot shift a hit target.
+  if ((touchPointer !== null || mousePointer !== null) &&
+      stageViewport.width > 0 && stageViewport.height > 0) {
+    return stageViewport;
+  }
   const viewport = window.visualViewport;
-  const { width, height, offsetLeft: left, offsetTop: top } = viewport?.scale === 1
-    ? viewport
-    : { width: window.innerWidth, height: window.innerHeight, offsetLeft: 0, offsetTop: 0 };
+  const unzoomed = isUnzoomed(viewport);
+  const closing = unzoomed && keyboardClosing && !isKeyboardTargetFocused();
+  const width = unzoomed ? viewport.width : window.innerWidth;
+  const height = !unzoomed
+    ? window.innerHeight
+    : closing
+      ? Math.max(viewport.height, window.innerHeight)
+      : viewport.height;
+  const left = unzoomed ? viewport.offsetLeft : 0;
+  const top = unzoomed && !closing ? viewport.offsetTop : 0;
   if (width !== stageViewport.width || height !== stageViewport.height ||
       left !== stageViewport.left || top !== stageViewport.top) {
     stageViewport = { width, height, left, top };
@@ -158,6 +171,20 @@ function syncViewport() {
     stage.style.transform = left || top ? `translate3d(${left}px, ${top}px, 0)` : "";
   }
   return stageViewport;
+}
+
+function isKeyboardTargetFocused() {
+  const active = document.activeElement;
+  return Boolean(active) && (
+    active === textarea ||
+    active === ephemeralInput ||
+    active === ephemeralTextarea ||
+    active.tagName === "IFRAME"
+  );
+}
+
+function isUnzoomed(viewport) {
+  return Boolean(viewport) && Math.abs(viewport.scale - 1) < 0.01;
 }
 
 // Icon outlines on a 16 px grid as [stroke, fill] SVG path data. The ids match `IconId` in vf-gpui.
@@ -3110,6 +3137,7 @@ const CLICK_SLOP_PX = 4;
 const CLICK_INTERVAL_MS = 500;
 let lastPress = { t: -Infinity, x: 0, y: 0, count: 0 };
 let touchPointer = null;
+let mousePointer = null;
 
 // Click count of a press: 2 selects a word, 3 a line. Counted here because pointer events do
 // not carry it in every engine.
@@ -3146,14 +3174,50 @@ function copyCanvasSelection() {
 }
 
 function wireDomListeners() {
-  window.addEventListener("resize", scheduleRender);
+  function clampWindowScroll() {
+    if (!window.visualViewport || isUnzoomed(window.visualViewport)) {
+      window.scrollTo(0, 0);
+    }
+  }
+  function viewportChanged() {
+    const activeViewport = window.visualViewport;
+    if (keyboardClosing && (!activeViewport || !isUnzoomed(activeViewport) ||
+        activeViewport.height >= window.innerHeight - 1)) {
+      keyboardClosing = false;
+    }
+    clampWindowScroll();
+    scheduleRender();
+  }
+  function noteInputFocus() {
+    if (keyboardClosing) {
+      keyboardClosing = false;
+      scheduleRender();
+    }
+  }
+  // Restores the full window height as soon as text focus leaves while the visual viewport lags.
+  function noteInputBlur() {
+    Promise.resolve().then(() => {
+      if (isKeyboardTargetFocused()) return;
+      const activeViewport = window.visualViewport;
+      if (isUnzoomed(activeViewport) && activeViewport.height < window.innerHeight - 1) {
+        keyboardClosing = true;
+        if (touchPointer === null && mousePointer === null) viewportChanged();
+      }
+    });
+  }
+  window.addEventListener("resize", () => {
+    if (!window.visualViewport) keyboardClosing = false;
+    scheduleRender();
+  });
+  window.addEventListener("scroll", () => {
+    if (window.scrollX || window.scrollY) {
+      clampWindowScroll();
+      scheduleRender();
+    }
+  }, { passive: true });
   coarseQuery.addEventListener("change", updateInputModality);
   hoverQuery.addEventListener("change", updateInputModality);
   const viewport = window.visualViewport;
-  function viewportChanged() {
-    if (viewport.scale === 1) window.scrollTo(0, 0);
-    scheduleRender();
-  }
   viewport?.addEventListener("resize", viewportChanged);
   viewport?.addEventListener("scroll", viewportChanged);
   document.fonts.addEventListener("loadingdone", () => {
@@ -3162,6 +3226,8 @@ function wireDomListeners() {
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      touchPointer = null;
+      mousePointer = null;
       cancelFrame();
       flushDrafts();
     }
@@ -3219,24 +3285,37 @@ function wireDomListeners() {
       dispatchAndExecute({ type: "touch_start", ...fields, clicks: clickCount(ev, fields) });
       return;
     }
+    if (ev.button === 0 && mousePointer === null) mousePointer = ev.pointerId;
     dispatchAndExecute({
       type: "pointer_down", ...fields, button: ev.button, clicks: clickCount(ev, fields),
       touch: ev.pointerType === "touch",
     });
   });
+  function finishViewportHold() {
+    if (keyboardClosing && touchPointer === null && mousePointer === null && !isKeyboardTargetFocused()) {
+      viewportChanged();
+    }
+  }
   function endPointer(ev, cancelled) {
     if (ev.pointerType === "touch") {
       if (touchPointer !== ev.pointerId) return;
+      const fields = pointerFields(ev);
+      dispatchAndExecute({ type: "touch_end", ...fields, cancelled });
       touchPointer = null;
-      dispatchAndExecute({ type: "touch_end", ...pointerFields(ev), cancelled });
+      finishViewportHold();
     } else {
-      dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
+      const fields = pointerFields(ev);
+      dispatchAndExecute({ type: "pointer_up", ...fields });
+      if (mousePointer === ev.pointerId) {
+        mousePointer = null;
+        finishViewportHold();
+      }
     }
   }
   window.addEventListener("pointerup", (ev) => endPointer(ev, false));
   canvas.addEventListener("pointercancel", (ev) => endPointer(ev, true));
   canvas.addEventListener("lostpointercapture", (ev) => {
-    if (touchPointer === ev.pointerId) endPointer(ev, true);
+    if (touchPointer === ev.pointerId || mousePointer === ev.pointerId) endPointer(ev, true);
   });
   canvas.addEventListener("pointerleave", () => {
     dispatchAndExecute({ type: "pointer_leave" });
@@ -3279,6 +3358,7 @@ function wireDomListeners() {
 
   for (const field of [ephemeralInput, ephemeralTextarea]) {
     field.addEventListener("focus", () => {
+      noteInputFocus();
       dispatchAndExecute({ type: "clear_text_selection" });
     });
     field.addEventListener("input", () => {
@@ -3292,6 +3372,7 @@ function wireDomListeners() {
       InputAnchorPool.ephemeralEvent("ephemeral_input", { text: field.value });
     });
     field.addEventListener("blur", () => {
+      noteInputBlur();
       if (InputAnchorPool.ephemeralPurpose === "session-title") InputAnchorPool.finishRename(true);
       else if (field === InputAnchorPool.ephemeralNode) InputAnchorPool.ephemeralEvent("ephemeral_blur");
     });
@@ -3337,9 +3418,11 @@ function wireDomListeners() {
   }
 
   textarea.addEventListener("focus", () => {
+    noteInputFocus();
     dispatchAndExecute({ type: "composer_focus", focused: true });
   });
   textarea.addEventListener("blur", () => {
+    noteInputBlur();
     dispatchAndExecute({ type: "composer_focus", focused: false });
   });
   textarea.addEventListener("compositionstart", () => {
