@@ -5517,20 +5517,22 @@ void test_verify_readout() {
 }  // namespace
 
 void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
-    std::printf("[prefill-chunk] Checking VESPERFORGE_DSV41_PREFILL_CHUNK, 2048/4096 0-ULP, cone wrap, and W=4 ragged cohorts...\n");
-    // 1. Verify production default (2048) and VESPERFORGE_DSV41_PREFILL_CHUNK overrides.
+    constexpr char override_name[] = "VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS";
+    std::printf("[prefill-chunk] Checking %s, 2048/4096 0-ULP, cone wrap, and W=4 ragged cohorts...\n",
+                override_name);
+    // Verify the production default and environment overrides.
     {
-        const char* prev_raw = std::getenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+        const char* prev_raw = std::getenv(override_name);
         const std::optional<std::string> prev = prev_raw ? std::optional<std::string>(prev_raw) : std::nullopt;
         const auto restore = [&]() {
             if (prev) {
-                setenv("VESPERFORGE_DSV41_PREFILL_CHUNK", prev->c_str(), 1);
+                setenv(override_name, prev->c_str(), 1);
             } else {
-                unsetenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+                unsetenv(override_name);
             }
         };
         try {
-            unsetenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+            unsetenv(override_name);
             require_true(Config::production_40().prefill_chunk_rows == 2048,
                          "production default prefill_chunk_rows must be 2048");
             require_true(Config::mini_4().prefill_chunk_rows == 256,
@@ -5543,9 +5545,9 @@ void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
                      {"", 2048},
                      {" 1024", 2048},
                  }}) {
-                setenv("VESPERFORGE_DSV41_PREFILL_CHUNK", val, 1);
+                setenv(override_name, val, 1);
                 require_true(Config::production_40().prefill_chunk_rows == expected,
-                             std::string("VESPERFORGE_DSV41_PREFILL_CHUNK=") + val + " mismatch");
+                             std::string(override_name) + "=" + val + " mismatch");
                 require_true(Config::mini_4().prefill_chunk_rows == 256,
                              std::string("mini_4 prefill_chunk_rows must remain 256 under override ") + val);
             }

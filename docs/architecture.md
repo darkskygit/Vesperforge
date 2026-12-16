@@ -124,7 +124,7 @@ DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
 take up to four lanes and size their chunk width once at load time from the
 configured concurrency: 2,048-token chunks for one or two streams, and
 1,024-token chunks for three to 32 streams (up to 4,096 rows per cohort).
-`VESPERFORGE_DSV41_PREFILL_CHUNK=1024|2048|4096` overrides that chunk size
+`VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS=1024|2048|4096` overrides that chunk size
 and allows up to 16,384 rows per cohort. The device budget counts
 each decode lane's KV state and at most four lanes of deferred Cone state.
 If another cohort needs that space, prefill replays earlier deferred chunks

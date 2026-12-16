@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message, tungstenite::client::IntoClientRequest};
 use vesperforge::{
+    deepseek41_loader::deepseek41_prefill_chunk_for_streams,
     dialect::{
         AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
         ToolCallItem, ToolDef, canonical_tools,
@@ -1291,19 +1292,10 @@ fn production_deepseek_lane_budget(cone: bool, streams: usize) -> LaneBudget {
 fn four_deepseek_cones_require_their_wired_memory() {
     use vf_serve::governor::AdmissionDeny;
 
-    let env_chunk = std::env::var("VESPERFORGE_DSV41_PREFILL_CHUNK").ok();
-    for streams in [1, 2, 3, 4, 8, 32] {
+    for streams in [1, 2, 3, 4, 16, 32] {
         let stock = production_deepseek_lane_budget(false, streams).memory(8192).unwrap();
         let cone = production_deepseek_lane_budget(true, streams).memory(8192).unwrap();
-        let expected_chunk = match env_chunk.as_deref() {
-            Some("1024") => 1024,
-            Some("2048") => 2048,
-            Some("4096") => 4096,
-            _ if streams <= 2 => 2048,
-            _ => 1024,
-        };
-        assert_eq!(vesperforge::text::deepseek41_prefill_chunk_for_streams(streams), expected_chunk);
-        let expected_cone_delta = match expected_chunk {
+        let expected_cone_delta = match deepseek41_prefill_chunk_for_streams(streams) {
             1024 => 151_283_392,
             4096 => 277_161_664,
             _ => 193_242_816,
@@ -1364,8 +1356,8 @@ fn deepseek41_two_phase_load_reuses_preflight_streams_for_budget_and_model_parit
         let resolved = native.resolved_device_streams(start_lanes);
         assert_eq!(resolved, preflight_lanes, "preflight={preflight_lanes} start={start_lanes}");
 
-        let preflight_chunk = vesperforge::text::deepseek41_prefill_chunk_for_streams(preflight_lanes);
-        let start_chunk = vesperforge::text::deepseek41_prefill_chunk_for_streams(resolved);
+        let preflight_chunk = deepseek41_prefill_chunk_for_streams(preflight_lanes);
+        let start_chunk = deepseek41_prefill_chunk_for_streams(resolved);
         assert_eq!(start_chunk, preflight_chunk);
 
         let preflight_mem = vesperforge::load_policy::deepseek41_lane_memory(&prod_cfg, true, preflight_lanes);

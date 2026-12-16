@@ -259,8 +259,9 @@ to four prefilling lanes, even when more lanes decode. On the production
 checkpoint, the default chunk width is 2,048 tokens for one or two streams
 (193,242,816 bytes, or 184.29 MiB, per ring) and 1,024 tokens for three to
 32 streams (151,283,392 bytes, or 144.28 MiB, per ring). Set
-`VESPERFORGE_DSV41_PREFILL_CHUNK=1024|2048|4096` to override the chunk width,
-or `VESPERFORGE_DSV41_CONE=0` to disable decoder-cone replay.
+`VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS=1024|2048|4096` to override the chunk
+width.
+Set `VESPERFORGE_DSV41_CONE=0` to disable decoder-cone replay.
 
 The host peak includes the old slab that can coexist with its replacement
 during lease growth and the cold Engram read and lookahead buffers for each

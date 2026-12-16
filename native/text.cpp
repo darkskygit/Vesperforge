@@ -6404,6 +6404,10 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
     });
 }
 
+uint32_t vf_dsv41_prefill_chunk_rows(size_t max_streams) noexcept {
+    return static_cast<uint32_t>(vf::dsv41::prefill_chunk_rows_for_streams(max_streams));
+}
+
 int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
                        bool cone, int32_t image_token, int32_t prefill_chunk_rows,
                        void** output, char* error, size_t capacity) noexcept {

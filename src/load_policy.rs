@@ -767,11 +767,7 @@ fn deepseek41_lane_memory_with_chunk(
         * u64::from(geometry.swa_row_bytes) * u64::from(geometry.num_layers);
     let pending_bytes = ratio2_owners * kv_heads * head * 2 * 4;
     let slab_row_bytes = u64::from(geometry.slab_row_bytes);
-    let prefill_rows = if geometry.num_layers == 40 {
-        prefill_chunk.unwrap_or_else(|| crate::text::deepseek41_prefill_chunk_for_streams(streams) as u64)
-    } else {
-        u64::from(geometry.prefill_chunk_rows)
-    };
+    let prefill_rows = prefill_chunk.unwrap_or_else(|| geometry.prefill_rows_for_streams(streams) as u64);
     let cone_bytes = if cone {
         (u64::from(geometry.cone_tail_rows) + prefill_rows) * hc * (hidden * 2 + 4)
     } else {
@@ -2086,37 +2082,39 @@ mod tests {
         }
     }
 
+    fn deepseek41_test_config(layers: usize) -> DeepSeek41Config {
+        serde_json::from_value(serde_json::json!({
+            "model_type": "deepseek_v4_1",
+            "num_hidden_layers": layers,
+            "vocab_size": if layers == 4 { 256 } else { 129280 },
+            "max_position_embeddings": if layers == 4 { 2048 } else { 1048576 },
+            "index_n_heads": if layers == 4 { 4 } else { 32 },
+            "engram_vocab_size": if layers == 4 { 256 } else { 16_000_000 },
+            "engram_compressed_vocab_size": if layers == 4 { 64 } else { 129280 },
+            "engram_num_embeddings": [64, 64],
+            "engram_layer_ids": if layers == 4 { serde_json::json!([0, 1]) } else { serde_json::json!([1, 14]) },
+            "engram_head_dim": 256,
+            "engram_n_heads": 8,
+            "engram_max_ngram_size": 4,
+            "engram_pad_token_id": 2,
+            "compress_ratios": if layers == 4 { vec![0, 2, 1, 1] } else { vec![0; 40] },
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": if layers == 4 { 4.0 } else { 16.0 },
+                "original_max_position_embeddings": if layers == 4 { 64 } else { 65536 },
+                "beta_fast": 32,
+                "beta_slow": 1
+            }
+        })).unwrap()
+    }
+
     #[test]
     fn deepseek41_lane_memory_matches_execution_geometry() {
-        let make_cfg = |layers: usize| -> crate::deepseek41_loader::DeepSeek41Config {
-            serde_json::from_value(serde_json::json!({
-                "model_type": "deepseek_v4_1",
-                "num_hidden_layers": layers,
-                "vocab_size": if layers == 4 { 256 } else { 129280 },
-                "max_position_embeddings": if layers == 4 { 2048 } else { 1048576 },
-                "index_n_heads": if layers == 4 { 4 } else { 32 },
-                "engram_vocab_size": if layers == 4 { 256 } else { 16_000_000 },
-                "engram_compressed_vocab_size": if layers == 4 { 64 } else { 129280 },
-                "engram_num_embeddings": [64, 64],
-                "engram_layer_ids": if layers == 4 { serde_json::json!([0, 1]) } else { serde_json::json!([1, 14]) },
-                "engram_head_dim": 256,
-                "engram_n_heads": 8,
-                "engram_max_ngram_size": 4,
-                "engram_pad_token_id": 2,
-                "compress_ratios": if layers == 4 { vec![0, 2, 1, 1] } else { vec![0; 40] },
-                "rope_scaling": {
-                    "rope_type": "yarn",
-                    "factor": if layers == 4 { 4.0 } else { 16.0 },
-                    "original_max_position_embeddings": if layers == 4 { 64 } else { 65536 },
-                    "beta_fast": 32,
-                    "beta_slow": 1
-                }
-            })).unwrap()
-        };
-        let mini = deepseek41_lane_memory(&make_cfg(4), false, 1);
+        let mini_cfg = deepseek41_test_config(4);
+        let mini = deepseek41_lane_memory(&mini_cfg, false, 1);
         assert_eq!(mini.per_token, 105);
         assert_eq!(mini.forward_workspace_peak_bytes(1), 6_280);
-        let prod_cfg = make_cfg(40);
+        let prod_cfg = deepseek41_test_config(40);
         let fp8 = EngramFormat::Fp8;
         let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, 1, Some(2048), fp8);
         assert_eq!(prod.per_token, 890);
@@ -2126,7 +2124,7 @@ mod tests {
         assert_eq!(prod.forward_workspace_peak_bytes(4096), 2048 * 579_584);
         let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, 1, Some(2048), fp8);
         assert_eq!(cone.base - prod.base, 193_242_816);
-        assert_eq!(deepseek41_lane_memory(&make_cfg(4), true, 4).base - mini.base, 146_784);
+        assert_eq!(deepseek41_lane_memory(&mini_cfg, true, 4).base - mini.base, 146_784);
         for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
@@ -2145,33 +2143,6 @@ mod tests {
                     "{format:?}"
                 );
             }
-        }
-        // Cover concurrency-selected defaults (respecting any active env override) across streams.
-        let env_chunk = std::env::var("VESPERFORGE_DSV41_PREFILL_CHUNK").ok();
-        for streams in [1, 2, 3, 4, 8, 32] {
-            let expected_chunk: u64 = match env_chunk.as_deref() {
-                Some("1024") => 1024,
-                Some("2048") => 2048,
-                Some("4096") => 4096,
-                _ if streams <= 2 => 2048,
-                _ => 1024,
-            };
-            let expected_cone = match expected_chunk {
-                1024 => 151_283_392,
-                4096 => 277_161_664,
-                _ => 193_242_816,
-            };
-            let plain = deepseek41_lane_memory_with_copy(&prod_cfg, false, true, streams);
-            let with_cone = deepseek41_lane_memory_with_copy(&prod_cfg, true, true, streams);
-            assert_eq!(with_cone.base - plain.base, expected_cone);
-            assert_eq!(with_cone.forward_workspace_peak_bytes(8192), expected_chunk * 579_584);
-            assert_eq!(
-                with_cone.batch_base_bytes(streams),
-                streams as u64 * plain.base + streams.min(4) as u64 * expected_cone,
-            );
-            // Mini 4-layer checkpoints stay at 256 regardless of stream count.
-            let mini_streams = deepseek41_lane_memory(&make_cfg(4), true, streams);
-            assert_eq!(mini_streams.base - mini.base, 146_784);
         }
         // Cover explicit 1024 / 2048 / 4096 chunk widths independent of host environment.
         for (override_chunk, expected_chunk, expected_cone_bytes) in [
@@ -2196,11 +2167,81 @@ mod tests {
         assert_eq!(scaled_host_reserve(64 * GIB), 8 * GIB);
         assert_eq!(scaled_host_reserve(48 * GIB), 8 * GIB);
         assert_eq!(scaled_host_reserve(8 * GIB), 2 * GIB);
-        let no_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, false, 4);
-        let with_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, true, 4);
+        let no_copy = deepseek41_lane_memory_with_copy(&prod_cfg, false, false, 4);
+        let with_copy = deepseek41_lane_memory_with_copy(&prod_cfg, false, true, 4);
         assert_eq!(no_copy.base, with_copy.base);
         assert_eq!(no_copy.copy_history_host_bytes(), 0);
         assert_eq!(with_copy.copy_history_host_bytes(), 1_572_864);
+    }
+
+    #[test]
+    fn deepseek41_prefill_policy_selects_chunk_and_memory_budget() {
+        const ROWS: &str = "VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS";
+        const EXPECTED: &str = "VF_TEST_DSV41_EXPECTED_PREFILL_ROWS";
+
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let expected = expected.parse::<u64>().unwrap();
+            let config = deepseek41_test_config(40);
+            let mini = deepseek41_test_config(4);
+            for (streams, default_rows) in [
+                (1, 2048), (2, 2048), (3, 1024), (4, 1024), (16, 1024), (32, 1024),
+            ] {
+                let rows = if expected == 0 { default_rows } else { expected };
+                assert_eq!(
+                    crate::deepseek41_loader::deepseek41_prefill_chunk_for_streams(streams) as u64,
+                    rows,
+                    "streams={streams}",
+                );
+                let actual = deepseek41_lane_memory(&config, true, streams);
+                assert_eq!(actual.prefill_rows, rows);
+                assert_eq!(actual.forward_workspace_peak_bytes(8192), rows * 579_584);
+                assert_eq!(deepseek41_lane_memory(&mini, true, streams).prefill_rows, 256);
+                if expected == 0 && streams >= 3 {
+                    let baseline = deepseek41_lane_memory_with_chunk(
+                        &config, true, true, streams, Some(2048), EngramFormat::Fp8,
+                    );
+                    let cohort = streams.min(crate::scheduler::MAX_PREFILL_LANES) as u64;
+                    assert_eq!(
+                        baseline.batch_base_bytes(streams) - actual.batch_base_bytes(streams),
+                        cohort * 41_959_424,
+                    );
+                    assert_eq!(
+                        baseline.forward_workspace_peak_bytes(8192) - actual.forward_workspace_peak_bytes(8192),
+                        1024 * 579_584,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Isolate environment overrides from other tests running in parallel.
+        for (rows, expected) in [
+            (None, "0"),
+            (Some("1024"), "1024"),
+            (Some("2048"), "2048"),
+            (Some("4096"), "4096"),
+            (Some("512"), "0"),
+            (Some(""), "0"),
+            (Some(" 1024"), "0"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "load_policy::tests::deepseek41_prefill_policy_selects_chunk_and_memory_budget",
+            ]).env(EXPECTED, expected);
+            if let Some(rows) = rows {
+                command.env(ROWS, rows);
+            } else {
+                command.env_remove(ROWS);
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "rows={rows:?}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 
     #[test]

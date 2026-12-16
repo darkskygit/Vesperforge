@@ -33,18 +33,14 @@ inline constexpr int kDefaultGlobalPageRows = 4096;
 inline constexpr int kDefaultRingSlack = 8;
 inline constexpr int MAX_SINGLE_VERIFY_ROWS = 16;
 inline constexpr int kEngramHistoryLen = 3;
-inline constexpr int kDefaultPrefillChunkRows = 2048;
-
-// VESPERFORGE_DSV41_PREFILL_CHUNK overrides the production prefill chunk width
-// for A/B runs (1024, 2048, or 4096, defaulting to 2048).
-inline int default_prefill_chunk_rows() {
-    const char* raw = std::getenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
-    if (!raw) return kDefaultPrefillChunkRows;
-    const std::string_view value(raw);
+// VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS selects 1024, 2048, or 4096 for production.
+inline int prefill_chunk_rows_for_streams(size_t max_streams) {
+    const char* raw = std::getenv("VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS");
+    const std::string_view value(raw ? raw : "");
     if (value == "1024") return 1024;
     if (value == "2048") return 2048;
     if (value == "4096") return 4096;
-    return kDefaultPrefillChunkRows;
+    return max_streams <= 2 ? 2048 : 1024;
 }
 
 struct Config {
@@ -103,7 +99,7 @@ struct Config {
     int global_page_rows = kDefaultGlobalPageRows;
     int swa_ring_size = window_size + MAX_SINGLE_VERIFY_ROWS;  // Zero-copy verify slack.
     int cone_rows = default_cone_rows();
-    int prefill_chunk_rows = default_prefill_chunk_rows();
+    int prefill_chunk_rows = prefill_chunk_rows_for_streams(1);
 
     int swa_main_group_size = 32;
     int global_kv_group_size = 16;

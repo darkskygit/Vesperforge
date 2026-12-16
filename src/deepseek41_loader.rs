@@ -64,7 +64,7 @@ pub(crate) struct DeepSeek41Geometry {
     pub candidate_topk_blocks: u32,
     pub candidate_block_size: u32,
     pub cone_tail_rows: u32,
-    pub prefill_chunk_rows: u32,
+    prefill_chunk_rows: u32,
     pub engram_cols: u32,
     pub engram_head_dim: u32,
     pub beta_fast: u32,
@@ -76,9 +76,25 @@ pub(crate) struct DeepSeek41Geometry {
 
 unsafe extern "C" {
     fn vf_dsv41_geometry(num_layers: i32, output: *mut DeepSeek41Geometry) -> bool;
+    fn vf_dsv41_prefill_chunk_rows(max_streams: usize) -> u32;
+}
+
+/// Production prefill uses 2048 rows for up to two streams and 1024 for three
+/// or more. `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS` can select 1024, 2048, or 4096.
+pub fn deepseek41_prefill_chunk_for_streams(max_streams: usize) -> usize {
+    // The native policy reads the process environment and takes no pointers.
+    unsafe { vf_dsv41_prefill_chunk_rows(max_streams) as usize }
 }
 
 impl DeepSeek41Geometry {
+    pub(crate) fn prefill_rows_for_streams(&self, max_streams: usize) -> usize {
+        if self.num_layers == 40 {
+            deepseek41_prefill_chunk_for_streams(max_streams)
+        } else {
+            self.prefill_chunk_rows as usize
+        }
+    }
+
     fn for_layers(num_layers: usize) -> Result<&'static Self, String> {
         use std::{mem::MaybeUninit, sync::OnceLock};
         static MINI: OnceLock<Option<DeepSeek41Geometry>> = OnceLock::new();
