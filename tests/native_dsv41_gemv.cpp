@@ -16,6 +16,7 @@
 
 #include "deepseek41.hpp"
 #include "deepseek41_attention.hpp"
+#include "deepseek41_block.hpp"
 #include "deepseek41_profile.hpp"
 #include "deepseek41_quant.hpp"
 #include "dsv41_bf16_gemv.hpp"
@@ -195,6 +196,77 @@ void require_zero_diff(const BitDiff& d, const std::string& label) {
                      label.c_str(), d.count, d.max_ulp, d.first_idx, d.first_a, d.first_b);
         throw std::runtime_error("0-ULP mismatch in " + label);
     }
+}
+
+void test_router_four_row_parity() {
+    namespace ds = vf::dsv41;
+    const auto cfg = ds::Config::production_40();
+    const int hidden = cfg.hidden_size;
+    const int experts = cfg.moe_experts;
+    vf::Weights gate;
+    gate.tensors.emplace("gate.bias", make_rand_bf16({experts}, 201));
+    gate.tensors.emplace("gate.bias_vl", make_rand_bf16({experts}, 202));
+    const auto check = [&](const array& x, bool expect_fused, const std::string& label) {
+        const int width = x.shape(0);
+        const std::vector<int> lanes(width, 1);
+        auto got = ds::moe_gate_cohort_logits(x, lanes, gate, "gate", true);
+        const bool fused = std::string_view(got.primitive().name()) == "CustomKernel";
+        if (fused != expect_fused) {
+            throw std::runtime_error(label + ": unexpected router projection dispatch");
+        }
+        auto ref = ds::linear_f32_rows(mx::astype(x, mx::float32),
+                                      ds::linear_f32_weight_t(gate, "gate"), true);
+        require_zero_diff(compare_f32(got, ref), label + " logits");
+        std::vector<uint8_t> images(width);
+        for (int row = 0; row < width; ++row) images[row] = row % 3 == 0;
+        auto got_route = ds::moe_route(got, images, gate, "gate", cfg);
+        auto ref_route = ds::moe_route(ref, images, gate, "gate", cfg);
+        mx::eval(got_route.indices, ref_route.indices);
+        if (std::memcmp(got_route.indices.data<uint32_t>(), ref_route.indices.data<uint32_t>(),
+                        ref_route.indices.nbytes()) != 0) {
+            throw std::runtime_error(label + ": expert IDs differ");
+        }
+        require_zero_diff(compare_f32(got_route.weights, ref_route.weights), label + " weights");
+    };
+
+    auto w_fp32 = mx::random::normal({experts, hidden}, mx::float32, 0.0f, 0.05f, mx::random::key(205));
+    for (int layout = 0; layout < 3; ++layout) {
+        auto w = layout == 1 ? make_rand_bf16({experts, hidden}, 203)
+            : layout == 2 ? mx::transpose(mx::random::normal({hidden, experts}, mx::float32, 0.0f, 0.05f,
+                                                             mx::random::key(204)))
+            : w_fp32;
+        mx::eval(w);
+        gate.tensors.insert_or_assign("gate.weight", w);
+        for (int width : {1, 4, 15, 16, 17, 18, 19, 32, 64, 129}) {
+            auto x = make_rand_bf16({width, hidden}, 206 + width);
+            mx::eval(x);
+            const std::string label = "router layout=" + std::to_string(layout) + " W=" + std::to_string(width);
+            check(x, width >= 16 && layout != 2, label);
+        }
+    }
+
+    constexpr int width = 16;
+    gate.tensors.insert_or_assign("gate.weight", w_fp32);
+    for (bool evaluated : {false, true}) {
+        auto x = mx::transpose(make_rand_bf16({hidden, width}, 340));
+        if (evaluated) mx::eval(x);
+        check(x, false, evaluated ? "materialized transposed router input" : "lazy transposed router input");
+    }
+    auto padded_x = make_rand_bf16({width, hidden + 1}, 341);
+    check(mx::slice(padded_x, {0, 1}, {width, hidden + 1}), false, "strided router input");
+
+    auto q = mx::quantize(make_rand_bf16({experts, hidden}, 342), 32, 8, "mxfp8");
+    mx::eval(q[0], q[1]);
+    gate.tensors.insert_or_assign("gate.weight", q[0]);
+    gate.tensors.emplace("gate.scales", q[1]);
+    gate.overrides.emplace("gate", vf::Quant{32, 8});
+    gate.modes.emplace("gate", vf::QuantMode::mxfp8);
+    const int hc = cfg.hc_mult;
+    auto x = ds::hc_pre_norm(make_rand_bf16({width, hc, hidden}, 343),
+                             mx::full({width, hc}, array(0.25f)),
+                             mx::ones({hidden}, mx::bfloat16), cfg.norm_eps);
+    check(x, true, "MXFP8 router weights with lazy hc_pre_norm input");
+    std::puts("PASS: four-row router logits, expert IDs and weights are bit-exact");
 }
 
 void test_bf16_head_parity() {
@@ -1747,6 +1819,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        test_router_four_row_parity();
         test_bf16_head_parity();
         test_bf16_woa_grouped_parity();
         test_mxfp8_special_codes_parity();

@@ -912,18 +912,82 @@ inline GateSelection moe_route(const Array& logits,
     return {std::move(out[0]), std::move(out[1])};
 }
 
+// Each SIMD group loads one expert's weights for four rows. Keep the FP32
+// MLX GEMV order within each row: four chained FMAs per lane per 128 inputs,
+// then shuffle-down offsets 16, 8, 4, 2 and 1.
+inline Array moe_gate_four_row_logits(const Array& x, const Array& wt) {
+    constexpr int simd_width = 32;
+    constexpr int experts_per_group = 4;
+    constexpr int rows_per_group = 4;
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_gate_four_row", {"x", "w"}, {"logits"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        const uint lane = thread_index_in_simdgroup;
+        const uint expert = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        const uint row_group = threadgroup_position_in_grid.y;
+        const uint row = row_group * 4u;
+        const uint active = TAIL != 0 && row_group + 1u == threadgroups_per_grid.y ? uint(TAIL) : 4u;
+        const auto matrix = (const device packed_float4*)w + size_t(expert) * (K / 4);
+        const auto input = (const device packed_bfloat4*)x + size_t(row) * (K / 4);
+        float acc[4] = {};
+        for (uint j = lane; j < K / 4; j += 32u) {
+            const float4 weight = float4(matrix[j]);
+            #pragma unroll
+            for (uint r = 0; r < 4u; ++r) {
+                if (r < active) {
+                    const float4 v = float4(input[size_t(r) * (K / 4) + j]);
+                    for (uint k = 0; k < 4u; ++k) {
+                        acc[r] = metal::fma(v[k], weight[k], acc[r]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            for (ushort delta = 16; delta != 0; delta >>= 1) {
+                acc[r] += simd_shuffle_down(acc[r], delta);
+            }
+        }
+        if (lane == 0u) {
+            for (uint r = 0; r < active; ++r) {
+                logits[size_t(row + r) * E + expert] = acc[r];
+            }
+        }
+        )metal");
+    const int rows = x.shape(0);
+    const int experts = wt.shape(1);
+    return kernel({x, mx::transpose(wt)}, {{rows, experts}}, {mx::float32},
+                  {simd_width * experts, (rows + rows_per_group - 1) / rows_per_group, 1},
+                  {simd_width * experts_per_group, 1, 1},
+                  {{"K", x.shape(1)}, {"E", experts}, {"TAIL", rows % rows_per_group}},
+                  std::nullopt, false, {})[0];
+}
+
 inline Array moe_gate_cohort_logits(const Array& x,
                                     const std::vector<int>& lane_lengths,
                                     const Weights& weights,
                                     const std::string& gate_prefix,
                                     bool exact_lanes) {
-    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     const auto wt = linear_f32_weight_t(weights, gate_prefix);
     if (exact_lanes && x.shape(0) > 0 && lane_lengths.size() == static_cast<size_t>(x.shape(0)) &&
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; })) {
-        // Each lane is still an M=1 matmul with its own reduction.
-        return linear_f32_rows(x_f32, wt, true);
+        if (mx::default_device() == mx::Device::gpu && x.dtype() == mx::bfloat16 &&
+            x.shape(0) >= 16 && x.shape(1) == 5120 && wt.shape(0) == 5120 && wt.shape(1) == 384) {
+            // A dense transpose can send the stock projection to a different reduction tree.
+            const bool row_contiguous = x.status() == Array::unscheduled
+                ? std::string_view(x.primitive().name()) == "CustomKernel" : x.flags().row_contiguous;
+            const auto& w = weights.get(gate_prefix + ".weight");
+            // Row-major weights and dequantization use the same stock GEMV tree.
+            if (row_contiguous && (weights.has(gate_prefix + ".scales") ||
+                                   (w.status() != Array::unscheduled && w.flags().row_contiguous))) {
+                return moe_gate_four_row_logits(x, wt);
+            }
+        }
+        // Preserve the stock batched projection for other layouts.
+        return linear_f32_rows(mx::astype(x, mx::float32), wt, true);
     }
+    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     std::vector<Array> parts;
     int offset = 0;
     for (const int len : lane_lengths) {
