@@ -110,6 +110,10 @@ function serveStatic(root, missing) {
 // Renders one scene on an already booted fixture tab, lazily creating each needed demo bitmap
 // once per tab and stepping the fixture clock past entry motion.
 async function renderSceneInTab(scene, dark, width, height, images) {
+  const lang = scene === "cjk-mixed-prose" ? "zh-CN" : "en-US";
+  document.documentElement.lang = lang;
+  document.getElementById("vf-measure").lang = lang;
+  window.__vfMeasureText?.(" ", 1, false, 100);
   const teamScene = scene === "team" || scene.startsWith("team-") ||
     ["at-team-members", "drawer-narrow-team", "drawer-narrow-peek", "peek-running"].includes(scene);
   // The Team snapshots use June 15, 2026. Keep elapsed time based on the fixture, too.
@@ -153,6 +157,24 @@ async function renderSceneInTab(scene, dark, width, height, images) {
     channel.port2.postMessage(null);
   });
   return true;
+}
+
+function mixedTextWidths() {
+  const sample = "直、骨、置：Qwen3.8。";
+  const canvas = document.getElementById("vf-measure");
+  const measure = canvas.getContext("2d");
+  const main = document.getElementById("vf-layer-content").getContext("2d");
+  main.save();
+  try {
+    return [[15, false, 400], [20, false, 600], [12, true, 400]].map(([size, mono, weight]) => {
+      const offscreen = window.__vfMeasureText(sample, size, mono, weight);
+      main.font = measure.font;
+      if ("letterSpacing" in main) main.letterSpacing = measure.letterSpacing;
+      return { size, mono, weight, offscreen, main: main.measureText(sample).width };
+    });
+  } finally {
+    main.restore();
+  }
 }
 
 async function main() {
@@ -277,6 +299,10 @@ async function main() {
         };
         await send("Runtime.enable");
         await send("Page.enable");
+        await send("Emulation.setLocaleOverride", { locale: "en-US" });
+        await send("Emulation.setUserAgentOverride", {
+          userAgent: version["User-Agent"], acceptLanguage: "en-US",
+        });
         const first = workerTasks[0];
         let curWidth = first.width;
         let curHeight = first.height;
@@ -290,12 +316,16 @@ async function main() {
         });
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
-        await send("Page.navigate", { url: `${origin}/?demo=${encodeURIComponent(first.scene)}&theme=${first.theme}` });
+        await send("Page.navigate", { url: `${origin}/?demo=active&theme=${first.theme}` });
         await until(
-          `${first.scene}: no fixture frame. Build the Web package with --features visual-fixture`,
-          () => evaluate("Boolean(window.__vfLastFrame && typeof window.__vfRenderFixture === 'function')").catch(() => false),
+          `${first.scene}: fixture did not boot. Build the Web package with --features visual-fixture`,
+          () => evaluate("typeof window.__vfRenderFixture === 'function'").catch(() => false),
           15_000,
         );
+        assert.deepEqual(await evaluate(`[document.documentElement.lang,
+          document.querySelector("body > canvas#vf-measure").lang,
+          getComputedStyle(document.getElementById("vf-measure")).display]`),
+        ["en-US", "en-US", "none"], "page and hidden canvas use the browser language at startup");
 
         for (let taskIdx = 0; taskIdx < workerTasks.length; taskIdx += 1) {
           const { scene, theme, width, height, orderIndex } = workerTasks[taskIdx];
@@ -317,6 +347,12 @@ async function main() {
           activeErrors = errors;
           const missedBefore = taskIdx === 0 ? bootMissed : missing.length;
           await evaluate(`(${renderSceneInTab.toString()})(${JSON.stringify(scene)}, ${theme === "dark"}, ${width}, ${height}, ${imagesJson})`);
+          const textWidths = scene === "cjk-mixed-prose"
+            ? await evaluate(`(${mixedTextWidths.toString()})()`) : null;
+          for (const { size, mono, weight, offscreen, main } of textWidths ?? []) {
+            assert(offscreen > 0, `${scene}: empty mixed-script measurement`);
+            assert.equal(offscreen, main, `${scene}: ${size}px ${mono ? "mono" : "sans"} ${weight}`);
+          }
           if (glassMode === "solid") await evaluate(`(async () => {
             (await import("/boot.js")).setGlassMode("solid");
             window.__vfRenderNow();
@@ -382,6 +418,7 @@ async function main() {
             await captureState("recipe-open");
           }
           const row = {
+            ...(textWidths && { textWidths }),
             scene, theme, width, height, file, bytes: png.length,
             consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore),
           };

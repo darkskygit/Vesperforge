@@ -472,6 +472,49 @@ fn slice_text(text: &str, range: Range<usize>) -> &str {
         .unwrap_or_else(|| unreachable!("line breaks use character boundaries"))
 }
 
+const NO_LINE_START: &str = "，。、；：？！）」』》】”’…—";
+const NO_LINE_END: &str = "（「『《【“‘";
+
+fn wrap_cjk(
+    raw: &str,
+    offset: usize,
+    limit: f32,
+    measure: &impl Fn(Range<usize>) -> f32,
+    lines: &mut Vec<Range<usize>>,
+) {
+    let mut start = 0;
+    let mut last_break = 0;
+    let mut previous = '\0';
+    let mut ascii_end = 0;
+    let mut split_word = false;
+    for (i, ch) in raw.char_indices().chain([(raw.len(), '\0')]) {
+        // Check the visible neighbors of a break even when spaces separate them.
+        if ch == ' ' {
+            continue;
+        }
+        let inside_word = i < ascii_end;
+        if ch.is_ascii_graphic() && !inside_word {
+            ascii_end = i + raw[i..].bytes().take_while(u8::is_ascii_graphic).count();
+            split_word = measure(offset + i..offset + ascii_end) > limit;
+        }
+        if i < raw.len()
+            && (inside_word && !split_word || NO_LINE_START.contains(ch) || NO_LINE_END.contains(previous))
+        {
+            previous = ch;
+            continue;
+        }
+        let end = start + raw[start..i].trim_end().len();
+        if last_break > start && measure(offset + start..offset + end) > limit {
+            let end = start + raw[start..last_break].trim_end().len();
+            lines.push(offset + start..offset + end);
+            start = last_break;
+        }
+        last_break = i;
+        previous = ch;
+    }
+    lines.push(offset + start..offset + start + raw[start..].trim_end().len());
+}
+
 // The ranges keep the original whitespace rules for plain text and let the caller
 // use the same word and character breaks with styled spans.
 fn wrap_ranges(text: &str, limit: f32, measure: impl Fn(Range<usize>) -> f32) -> Vec<Range<usize>> {
@@ -490,6 +533,10 @@ fn wrap_ranges(text: &str, limit: f32, measure: impl Fn(Range<usize>) -> f32) ->
             lines.push(start..line_end);
             continue;
         }
+        if raw.chars().any(is_wide) {
+            wrap_cjk(raw, start, limit, &measure, &mut lines);
+            continue;
+        }
         for token in raw.split_inclusive(' ') {
             let token_end = token_start + token.len();
             let next_start = token_start;
@@ -497,8 +544,8 @@ fn wrap_ranges(text: &str, limit: f32, measure: impl Fn(Range<usize>) -> f32) ->
             if measure(start..token_end) <= limit {
                 continue;
             }
-            // Text that breaks between characters, such as Chinese, fills the line it starts on.
-            // A word of other text moves to the next line whole when it fits there.
+            // Tokens containing emoji can fill the rest of the line. Other words move whole
+            // when they fit on the next line.
             let between_chars = token.chars().any(|ch| ch >= '\u{2E80}');
             if !between_chars {
                 if start < next_start {
@@ -541,6 +588,53 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit_wrap(text: &str, limit: usize) -> Vec<&str> {
+        wrap_ranges(text, limit as f32, |r| text[r].chars().count() as f32)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn mixed_text_keeps_ascii_words_whole_when_they_fit() {
+        for word in ["Qwen3.8", "HTTP2", "42", "test_v1-beta.2"] {
+            let text = format!("使用{word}模型");
+            assert_eq!(unit_wrap(&text, word.len()), ["使用", word, "模型"]);
+        }
+        assert_eq!(unit_wrap("使用Qwen3.8模型", 4), ["使用Qw", "en3.", "8模型"]);
+    }
+
+    #[test]
+    fn mixed_text_keeps_punctuation_with_its_visible_neighbor() {
+        for ch in "，。、；：？！）」』》】”’…—".chars() {
+            let text = format!("甲乙{ch}丙");
+            let pair = format!("乙{ch}");
+            assert_eq!(unit_wrap(&text, 2), ["甲", &pair, "丙"]);
+        }
+        for ch in "（「『《【“‘".chars() {
+            let text = format!("甲{ch}乙丙");
+            let pair = format!("{ch}乙");
+            assert_eq!(unit_wrap(&text, 2), ["甲", &pair, "丙"]);
+        }
+        assert_eq!(unit_wrap("甲乙 ，丙", 3), ["甲", "乙 ，", "丙"]);
+        assert_eq!(unit_wrap("甲（ 乙丙", 3), ["甲", "（ 乙", "丙"]);
+        assert_eq!(unit_wrap("甲（乙）。丙", 2), ["甲", "（乙）。", "丙"]);
+        assert_eq!(unit_wrap("甲乙……丙", 3), ["甲", "乙……", "丙"]);
+        assert_eq!(unit_wrap("甲乙——丙", 3), ["甲", "乙——", "丙"]);
+    }
+
+    #[test]
+    fn english_wrapping_keeps_word_space_and_forced_break_behavior() {
+        for (text, width, expected) in [
+            ("one two", 4, &["one", "two"][..]),
+            ("aa  bb \n\nxyz", 4, &["aa", "bb", "", "xyz"]),
+            ("go abcdefg", 4, &["go", "abcd", "efg"]),
+            ("abc ", 4, &["abc "]),
+        ] {
+            assert_eq!(unit_wrap(text, width), expected);
+        }
+    }
 
     #[test]
     fn type_scale_matches_design_steps() {

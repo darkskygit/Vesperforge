@@ -1006,7 +1006,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "changes-apply-header", "changes-bash-file", "changes-binary", "changes-file-key-hover",
     "changes-hunk-hover", "changes-hunk-key-hover", "changes-hunk-pending", "changes-line-hover",
     "changes-long-path", "changes-maximized", "changes-revert-conflict", "changes-revert-running",
-    "changes-revert-toast", "cmdk-error", "cmdk-messages", "cmdk-messages-indexing",
+    "changes-revert-toast", "cjk-mixed-prose", "cmdk-error", "cmdk-messages", "cmdk-messages-indexing",
     "cmdk-messages-only", "cmdk-messages-pinyin", "cmdk-messages-preview", "cmdk-prefix-at",
     "cmdk-prefix-slash", "cmdk-search-unavailable", "context", "ctx-popover-full",
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
@@ -1660,6 +1660,25 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         return demo;
     }
     if let Some(demo) = load_review_demo(name, mode) {
+        return demo;
+    }
+    if name == "cjk-mixed-prose" {
+        let mut demo = base(mode);
+        demo.state_name = name.to_owned();
+        demo.session_title = "简体中文排版检查".to_owned();
+        demo.pulse = None;
+        demo.branch_count = 1;
+        demo.changed_files.clear();
+        demo.turns.truncate(1);
+        let turn = &mut demo.turns[0];
+        turn.prompt = "怎样使用Qwen3.8模型检查简体中文的字形和标点？".to_owned();
+        turn.blocks = vec![TurnBlock::Prose(
+            "直、骨、置：Qwen3.8。\n\n\
+             先在相同的窗口宽度下使用Qwen3.8模型，再检查多行文字（包括引号和括号）。\n\n\
+             | 项目 | 检查内容 |\n| --- | --- |\n| 字形 | 直、骨、置 |\n| 标点 | 「正文」 |\n\n\
+             ```text\nmodel = Qwen3.8\nlocale = zh-CN # 简体中文\n```".to_owned(),
+        )];
+        turn.ends_ms.clear();
         return demo;
     }
     if name == "markdown-heading-code" {

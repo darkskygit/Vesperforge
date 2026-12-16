@@ -98,7 +98,13 @@ function canvasFont(size, mono, weight, italic) {
   return `${italic ? "italic " : ""}${weight} ${size}px ${mono ? MONO_FONT : SANS_FONT}`;
 }
 
-const measureCtx = document.createElement("canvas").getContext("2d");
+document.documentElement.lang = navigator.language || "en";
+const measureCanvas = document.createElement("canvas");
+measureCanvas.id = "vf-measure";
+measureCanvas.style.display = "none";
+measureCanvas.lang = document.documentElement.lang;
+document.body.append(measureCanvas);
+const measureCtx = measureCanvas.getContext("2d");
 let lastMeasureFont = "";
 let lastMeasureSpacing = "0px";
 

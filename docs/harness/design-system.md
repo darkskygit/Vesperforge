@@ -178,6 +178,8 @@ Theme type scale at the default `text-base` of 13 px. Every step scales by `text
 
 The web client can set a font scale from 1.0 to 1.5. It multiplies `text-base` after resolving theme tokens, so layout, wrapping and hit regions follow that scale.
 
+The browser language guides system font fallback for Han glyphs on both the drawing and measuring canvases. Mixed Chinese and English text may wrap between Han characters. Keep ASCII words and model names such as `Qwen3.8` whole when they fit. Keep `，。、；：？！）」』》】”’…—` with the preceding text and `（「『《【“‘` with the following text at soft breaks.
+
 The workbench uses weight 400 for body text and weight 500 for titles, names, the current item, prompt blocks and live readings. Markdown uses 600 for bold text, headings and table headers. The empty state workspace name also uses 600.
 
 A metadata row places short text items 12 px apart. A tooltip or other single text string uses two spaces between items.

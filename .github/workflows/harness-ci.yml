@@ -192,6 +192,10 @@ jobs:
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
 
+      - name: Install CJK fonts for Chromium
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk && fc-cache -fv
+
       - name: Run the browser checks
         if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
         env:
@@ -207,6 +211,15 @@ jobs:
             node web/harness_slash_e2e.mjs --web-dir web
             node tools/harness_interaction_e2e.mjs --web-dir web
           ); done
+
+      - name: Check mixed-script canvas measurements and fixtures
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+        run: |
+          cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --features visual-fixture --locked
+          wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
+          node tools/capture_visual_fixtures.mjs --scenes cjk-mixed-prose --out "$RUNNER_TEMP/cjk-fixtures"
 
   harness-macos:
     needs: changes
