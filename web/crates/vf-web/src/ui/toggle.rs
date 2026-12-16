@@ -3,7 +3,7 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
-use crate::tokens::{Palette2026, R_CHIP, TypeRole};
+use crate::tokens::{Palette2026, R_CHIP, TypeRole, pointer_size};
 
 use super::hit;
 
@@ -29,12 +29,21 @@ const SEG_PAD_X: f32 = 9.0;
 
 /// Width of a segmented control with `labels`.
 pub fn segmented_width(measurer: &dyn TextMeasurer, labels: &[&str]) -> f32 {
-    let tm = TypeRole::Meta.metrics();
+    segmented_width_for_pointer(measurer, labels, false)
+}
+
+pub(crate) fn segmented_width_for_pointer(measurer: &dyn TextMeasurer, labels: &[&str], touch: bool) -> f32 {
     4.0 + labels
         .iter()
         .take(4)
-        .map(|l| measurer.measure_weighted(l, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X)
+        .map(|label| segment_width(measurer, label, touch))
         .sum::<f32>()
+}
+
+fn segment_width(measurer: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
+    let tm = TypeRole::Meta.metrics();
+    let width = measurer.measure_weighted(label, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X;
+    pointer_size(width, touch)
 }
 
 /// A neutral segmented control whose right edge is `right` and center is `cy`. `selected` is
@@ -53,10 +62,27 @@ pub(crate) fn segmented(
     selected: f32,
     action: &str,
 ) {
+    segmented_for_pointer(scene, pal, surface, measurer, right, cy, segments, chosen, selected, action, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented_for_pointer(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    surface: ControlSurface,
+    measurer: &dyn TextMeasurer,
+    right: f32,
+    cy: f32,
+    segments: &[(&str, &str)],
+    chosen: usize,
+    selected: f32,
+    action: &str,
+    touch: bool,
+) {
     let tm = TypeRole::Meta.metrics();
     let segments = &segments[..segments.len().min(4)];
     let labels: Vec<&str> = segments.iter().map(|(l, _)| *l).collect();
-    let w = segmented_width(measurer, &labels);
+    let w = segmented_width_for_pointer(measurer, &labels, touch);
     let track = Rect::new(right - w, cy - SEG_H * 0.5, w, SEG_H);
     let well = match surface {
         ControlSurface::Paper => pal.page_segmented_well,
@@ -66,7 +92,7 @@ pub(crate) fn segmented(
     let mut cells = Vec::with_capacity(segments.len());
     let mut x = track.x + 2.0;
     for label in &labels {
-        let sw = measurer.measure_weighted(label, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X;
+        let sw = segment_width(measurer, label, touch);
         cells.push(Rect::new(x, track.y, sw, SEG_H));
         x += sw;
     }
@@ -101,7 +127,8 @@ pub(crate) fn segmented(
             false,
             None,
         );
-        hit(scene, *cell, action, *payload);
+        let hit_h = pointer_size(cell.h, touch);
+        hit(scene, Rect::new(cell.x, cy - hit_h * 0.5, cell.w, hit_h), action, *payload);
     }
 }
 

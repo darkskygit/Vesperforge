@@ -258,7 +258,7 @@ impl VfWebApp {
             };
             return true;
         }
-        if action == "diff:focus_line" {
+        if matches!(action, "diff:line" | "diff:focus_line") {
             if let Some((path, idx_s)) = payload.rsplit_once(':')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {

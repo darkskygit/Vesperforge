@@ -90,6 +90,7 @@ pub(crate) fn process_count(count: usize) -> String {
 use std::collections::BTreeSet;
 
 use serde_json::Value;
+use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
@@ -189,12 +190,13 @@ pub(crate) fn render(
     let layer = scene.layer();
     scene.set_layer(LayerId::Overlay);
     let vw = scene.viewport_width();
-    hit(
-        scene,
-        Rect::new(0.0, 0.0, vw, scene.viewport_height()),
-        "proc:close",
-        "",
-    );
+    scene.push_hit(HitRegion {
+        id: "proc:scrim".to_owned(),
+        rect: Rect::new(0.0, 0.0, vw, scene.viewport_height()),
+        cursor: CursorKind::Default,
+        action: "proc:close".to_owned(),
+        payload: String::new(),
+    });
     let (x, w) = if narrow {
         (8.0, vw - 16.0)
     } else {

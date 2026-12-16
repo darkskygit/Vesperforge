@@ -9,8 +9,8 @@ use vf_harness_proto::tree::NodeKind;
 
 use crate::app::VfWebApp;
 use crate::bridge::tree;
-use crate::ui::{ControlSurface, SWITCH_W, segmented, segmented_width, switch};
-use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, truncate_end};
+use crate::ui::{ControlSurface, SWITCH_W, segmented_for_pointer, segmented_width_for_pointer, switch};
+use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, match_label, match_spans};
 
 #[derive(Clone)]
@@ -74,7 +74,8 @@ pub(crate) fn render(
     let narrow = vw < NARROW_BREAKPOINT;
     let width = if narrow { vw } else { 720.0_f32.min((stage.w - 48.0).max(1.0)) };
     let stacked = narrow || width < 535.0;
-    let row_h = if narrow { 44.0 } else { 30.0 };
+    let touch = narrow || app.modality.coarse_pointer;
+    let row_h = pointer_size(30.0, touch);
     let header_h = if stacked { 88.0 } else { 48.0 };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
@@ -116,15 +117,11 @@ pub(crate) fn render(
     hit(scene, close, "nav:close", "button");
     let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
-    let tabs_w = segmented_width(&measurer, &tabs.map(|(label, _)| label));
+    let tabs_w = segmented_width_for_pointer(&measurer, &tabs.map(|(label, _)| label), touch);
     let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
     let surface = if narrow { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
-    let first_tab = scene.hit_count();
-    segmented(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
-        &tabs, panel.filter, panel.filter as f32, "nav:filter");
-    if narrow {
-        scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
-    }
+    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
+        &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
         let end = if stacked { close.x } else { tabs_right - tabs_w };
         let input_h = if narrow { 44.0 } else { 32.0 };
@@ -165,7 +162,7 @@ pub(crate) fn render(
         let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - scroll, width - 16.0, row_h);
         let cy = r.y + row_h / 2.0;
         let selected = selection == Some(i);
-        let hittable = !narrow || (r.y >= body.y && r.bottom() <= body.bottom());
+        let hittable = !touch || (r.y >= body.y && r.bottom() <= body.bottom());
         let payload = row.id.to_string();
         let hit_id = format!("nav:row:{payload}");
         let hover = if hittable { scene.motion(&hit_id).hover } else { 0.0 };
@@ -199,7 +196,7 @@ pub(crate) fn render(
                 Rect::new(nx - 6.0, cy - 6.0, 12.0, 12.0), color, ICON_STROKE);
         }
         if hittable && row.line == Some(row.id) && !flat {
-            let size = if narrow { 44.0 } else { 24.0 };
+            let size = pointer_size(24.0, touch);
             hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
         let mut right = r.right() - 8.0;

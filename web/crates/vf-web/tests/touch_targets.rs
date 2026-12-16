@@ -141,12 +141,14 @@ fn partial_occlusion_cover(
     None
 }
 
-// Docked Run Rail workspace group headers stay at 232x34 so the sidebar rhythm stays tight.
 fn is_named_touch_exception(target: &HitRegion, width: f32, height: f32) -> bool {
-    target.action == "sessions:toggle_group"
-        && target.id.starts_with("sessions:group:")
-        && width >= 200.0
-        && height >= 34.0
+    match (target.action.as_str(), target.payload.as_str()) {
+        ("sessions:toggle_group", _) | ("team:group", "retired" | "activity") => {
+            width >= 200.0 && height >= 34.0
+        }
+        ("diff:line", _) => width >= 160.0 && height >= 19.0,
+        _ => false,
+    }
 }
 
 fn assert_surface_blocks(regions: &[HitRegion], cover: usize, visible: Rect, target: &HitRegion) {
@@ -204,33 +206,34 @@ fn open_process_popover(app: &mut VfWebApp, w: f32, h: f32) {
 #[test]
 fn pg8_coarse_pointer_targets() {
     const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
-    // Ceilings follow viewport order. Lower each independently when more targets pass.
-    const SCENES: [(&str, [usize; 3]); 18] = [
-        ("active", [0, 0, 0]),
-        ("launchpad-resident", [0, 0, 0]),
-        ("approval-split-menu-bottom", [0, 0, 0]),
-        ("ask-card-focused", [0, 0, 0]),
-        ("hover-four-classes", [0, 0, 0]),
-        ("rail-menu-export", [0, 0, 0]),
-        ("slash-with-skills", [0, 0, 0]),
-        ("host-menu-plugins", [0, 0, 0]),
-        ("plugin-view-home-devices", [0, 0, 0]),
-        ("plugin-view-studio-recipe", [0, 0, 0]),
-        ("changes-apply-header", [17, 17, 17]),
-        ("drawer-narrow-details", [0, 0, 0]),
-        ("drawer-narrow-team", [2, 2, 2]),
-        ("tree-reply-heading", [1, 1, 5]),
-        ("cmdk-prefix-slash", [2, 2, 2]),
-        ("active-process-popover", [1, 0, 0]),
-        ("model-menu-3-states", [0, 0, 0]),
-        ("plugin-view-studio-gallery", [0, 0, 0]),
+    const SCENES: [&str; 20] = [
+        "active",
+        "launchpad-resident",
+        "approval-split-menu-bottom",
+        "ask-card-focused",
+        "hover-four-classes",
+        "rail-menu-export",
+        "slash-with-skills",
+        "host-menu-plugins",
+        "plugin-view-home-devices",
+        "plugin-view-studio-recipe",
+        "changes-apply-header",
+        "changes-line-selected",
+        "changes-file-actions",
+        "drawer-narrow-details",
+        "drawer-narrow-team",
+        "tree-reply-heading",
+        "cmdk-prefix-slash",
+        "active-process-popover",
+        "model-menu-3-states",
+        "plugin-view-studio-gallery",
     ];
     let mut regressions = Vec::new();
-    for (scene, ceilings) in SCENES {
-        let fixture = if scene == "active-process-popover" {
-            "active"
-        } else {
-            scene
+    for scene in SCENES {
+        let fixture = match scene {
+            "active-process-popover" => "active",
+            "changes-line-selected" | "changes-file-actions" => "changes-apply-header",
+            _ => scene,
         };
         let required_actions: &[&str] = match scene {
             "changes-apply-header" => &["worktree:apply", "worktree:copy_patch", "diff:toggle_file"],
@@ -243,10 +246,27 @@ fn pg8_coarse_pointer_targets() {
             "plugin-view-studio-gallery" => &["view:image"],
             _ => &[],
         };
-        for ((w, h), ceiling) in VIEWPORTS.into_iter().zip(ceilings) {
+        for (w, h) in VIEWPORTS {
             let mut app = touch_app(fixture);
             match scene {
                 "active-process-popover" => open_process_popover(&mut app, w, h),
+                "changes-line-selected" | "changes-file-actions" => {
+                    // A write lease disables revert. Exercise the idle Changes controls.
+                    app.state.active_runs.clear();
+                    let frame = app.render_frame(w, h, 2.0);
+                    let hits = &frame.scene.hit_regions;
+                    let target = if scene == "changes-line-selected" {
+                        Some(hits.iter().find(|hit| hit.id == "diff:line:src/net.rs:0")
+                            .expect("Changes must show its first diff line"))
+                    } else {
+                        hits.iter().find(|hit| hit.id == "diff:file_menu:src/net.rs")
+                    };
+                    if let Some(target) = target {
+                        let (x, y) = center(target.rect);
+                        assert_eq!(hit_test_touch(hits, x, y), Some(target));
+                        tap(&mut app, x, y);
+                    }
+                }
                 "model-menu-3-states" => {
                     let selected = &app.state.model_selection.as_ref().unwrap().model;
                     let model = app
@@ -262,6 +282,17 @@ fn pg8_coarse_pointer_targets() {
             let frame = app.render_frame(w, h, 2.0);
             let regions = &frame.scene.hit_regions;
             let viewport = Rect::new(0.0, 0.0, w, h);
+            let controls: &[&str] = match scene {
+                "changes-line-selected" => &["diff:mention_line:src/net.rs:41", "diff:revert_hunk:src/net.rs:0"],
+                "changes-file-actions" => &["diff:mention_file:src/net.rs", "diff:revert_file:src/net.rs"],
+                _ => &[],
+            };
+            for id in controls {
+                let hit = regions.iter().find(|hit| hit.id == *id && hit.cursor == CursorKind::Pointer)
+                    .unwrap_or_else(|| panic!("{scene} {w}×{h} is missing {id}"));
+                let (width, height) = effective_cross(regions, hit, hit.rect.intersect(viewport), viewport);
+                assert!(width >= 44.0 && height >= 44.0, "{scene} {w}×{h} {id} is {width}×{height}");
+            }
             for action in required_actions {
                 if !regions.iter().any(|hit| {
                     let visible = hit.rect.intersect(viewport);
@@ -353,10 +384,8 @@ fn pg8_coarse_pointer_targets() {
             eprintln!(
                 "pg8-total\t{scene}\t{w}×{h}\t{count}\t{total}\t{covered}\t{partially_occluded}\t{allowed}"
             );
-            if count > ceiling {
-                regressions.push(format!(
-                    "{scene} {w}×{h}: {count} violations exceed {ceiling}"
-                ));
+            if count > 0 {
+                regressions.push(format!("{scene} {w}×{h}: {count} undersized targets"));
             }
         }
     }
@@ -497,7 +526,11 @@ fn mouse_and_touch_resolve_fixture_scrims_to_the_same_action() {
     let mut sampled = std::collections::BTreeSet::new();
     for scene in vf_web::demo::DEMO_SCENES {
         for (w, h) in [(390.0, 844.0), (1440.0, 900.0)] {
-            let frame = touch_app(scene).render_frame(w, h, 2.0);
+            let mut app = touch_app(scene);
+            if *scene == "active" {
+                open_process_popover(&mut app, w, h);
+            }
+            let frame = app.render_frame(w, h, 2.0);
             let hits = &frame.scene.hit_regions;
             for scrim in hits.iter().filter(|hit| hit.id.ends_with(":scrim")) {
                 for dx in [0.02, 0.25, 0.5, 0.75, 0.98] {
@@ -532,7 +565,7 @@ fn mouse_and_touch_resolve_fixture_scrims_to_the_same_action() {
         }
     }
     assert!(
-        sampled.contains("palette:scrim") && sampled.contains("nav:scrim"),
+        ["palette:scrim", "nav:scrim", "proc:scrim"].iter().all(|id| sampled.contains(*id)),
         "{sampled:?}"
     );
 }

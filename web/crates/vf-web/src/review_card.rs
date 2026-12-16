@@ -260,19 +260,21 @@ pub fn draw_review_key(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     rect: Rect,
+    target: Option<Rect>,
     key: ReviewKey,
     can_cancel: bool,
     hovered: Option<&str>,
     now_ms: u64,
     reduced_motion: bool,
 ) {
+    let hit = |action| ButtonHit { target, ..ButtonHit::new(action, "") };
     match key {
         ReviewKey::Hidden => {}
         ReviewKey::Running => {
             let over = hovered == Some("review:cancel") || scene.motion("review:cancel").hover > 0.0;
             if can_cancel && over {
                 icon_button(scene, pal, rect, ButtonKind::Ghost.style(), IconId::Stop,
-                    ButtonHit::new("review:cancel", ""), ("Stop review", None));
+                    hit("review:cancel"), ("Stop review", None));
             } else {
                 let phase = if reduced_motion {
                     0.0
@@ -282,7 +284,7 @@ pub fn draw_review_key(
                 scene.spinner(rect.x + 14.0, rect.y + 14.0, 5.5, pal.accent, phase);
                 if can_cancel {
                     button_face(scene, pal, rect, ButtonKind::Ghost.style(),
-                        Some(ButtonHit::new("review:cancel", "").tip("Stop review", None)));
+                        Some(hit("review:cancel").tip("Stop review", None)));
                 } else {
                     inert_with_tooltip(scene, rect, "review:starting", "review:starting", "Review changes");
                 }
@@ -290,7 +292,7 @@ pub fn draw_review_key(
         }
         ReviewKey::Busy => {
             icon_button(scene, pal, rect, ButtonKind::Ghost.style().disabled(true), IconId::CheckCircle,
-                ButtonHit::new("review:busy", ""), ("Running", None));
+                hit("review:busy"), ("Running", None));
         }
         ReviewKey::Ready | ReviewKey::Clean | ReviewKey::Partial => {
             let label = if key == ReviewKey::Partial {
@@ -304,7 +306,7 @@ pub fn draw_review_key(
                 IconId::CheckCircle.into()
             };
             icon_button(scene, pal, rect, ButtonKind::Ghost.style(), icon,
-                ButtonHit::new("review:start", ""), (label, Some("r")));
+                hit("review:start"), (label, Some("r")));
         }
     }
 }

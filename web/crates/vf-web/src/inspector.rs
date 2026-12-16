@@ -7,7 +7,7 @@ use vf_gpui::text::TextMeasurer;
 
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
-    INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TypeRole, truncate_end,
+    INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, Keycaps, button, button_face, icon_button, block_hits, hit, hit_with_tooltip};
 
@@ -145,6 +145,7 @@ pub struct DiffCardRenderOpts<'a> {
     pub expanded: bool,
     pub full_expanded: bool,
     pub narrow: bool,
+    pub coarse_pointer: bool,
     pub scroll_x: f32,
     pub hovered_hit_id: Option<&'a str>,
     pub focused_line: Option<(&'a str, usize)>,
@@ -231,19 +232,25 @@ pub(crate) fn render_right_stage(
     let review_key = diff_state
         .review_key
         .filter(|k| changes_tab && *k != crate::review_card::ReviewKey::Hidden);
-    // A drawer under 480 px moves `Apply` and the copy key of a worktree into a 40 px sub-bar.
+    // Keep the worktree actions below the tabs when the header is narrow.
     let changes_subbar = changes_tab && diff_state.worktree_active && (diff_state.narrow || rect.w < 480.0);
-    let draw_key = |scene: &mut SceneBuilder, r: Rect, key: crate::review_card::ReviewKey| {
+    let draw_key = |scene: &mut SceneBuilder, right: f32, cy: f32, key: crate::review_card::ReviewKey| {
+        let size = pointer_size(28.0, touch_drawer);
+        let target = Rect::new(right - size, cy - size * 0.5, size, size);
+        let inset = (size - 28.0) * 0.5;
+        let face = target.inset(inset, inset);
         crate::review_card::draw_review_key(
             scene,
             pal,
-            r,
+            face,
+            touch_drawer.then_some(target),
             key,
             diff_state.review_can_cancel,
             diff_state.hovered_hit_id,
             now_ms,
             diff_state.reduced_motion,
         );
+        target.x
     };
 
     // Close button `[×]` (`44×44` hit target on narrow, `28×28` on desktop)
@@ -258,9 +265,7 @@ pub(crate) fn render_right_stage(
         }
         rx = close_hit.x - 4.0;
         if let Some(key) = review_key.filter(|_| !changes_subbar) {
-            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-            draw_key(scene, key_r, key);
-            rx = key_r.x - 4.0;
+            rx = draw_key(scene, rx, cy, key) - 4.0;
         }
     } else if touch_drawer {
         let close_hit = Rect::new(head.right() - 44.0, head.y + (head.h - 44.0) * 0.5, 44.0, 44.0);
@@ -275,9 +280,7 @@ pub(crate) fn render_right_stage(
         rx = max_hit.x - 4.0;
 
         if let Some(key) = review_key {
-            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-            draw_key(scene, key_r, key);
-            rx = key_r.x - 8.0;
+            rx = draw_key(scene, rx, cy, key) - 8.0;
         }
 
         if changes_tab && diff_state.worktree_active && !changes_subbar {
@@ -290,6 +293,7 @@ pub(crate) fn render_right_stage(
                 "worktree:apply",
                 "worktree:copy_patch",
                 "",
+                touch_drawer,
             );
         }
     } else {
@@ -306,9 +310,7 @@ pub(crate) fn render_right_stage(
         rx = max_rect.x - 8.0;
 
         if let Some(key) = review_key {
-            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-            draw_key(scene, key_r, key);
-            rx = key_r.x - 8.0;
+            rx = draw_key(scene, rx, cy, key) - 8.0;
         }
 
         // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (a drawer
@@ -323,6 +325,7 @@ pub(crate) fn render_right_stage(
                 "worktree:apply",
                 "worktree:copy_patch",
                 "",
+                touch_drawer,
             );
         }
     }
@@ -446,7 +449,7 @@ pub(crate) fn render_right_stage(
         RightStageMode::Team => {
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
-                    diff_state.narrow, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
+                    diff_state.narrow, diff_state.narrow || touch_drawer, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
             });
             scene.pop_clip();
             return metrics;
@@ -470,8 +473,8 @@ pub(crate) fn render_right_stage(
                 return metrics;
             }
             let changes_body = if changes_subbar {
-                let sub = Rect::new(body.x, body.y, body.w, 40.0);
-                let sy = sub.y + 20.0;
+                let sub = Rect::new(body.x, body.y, body.w, pointer_size(40.0, touch_drawer));
+                let sy = sub.y + sub.h * 0.5;
                 let total_add: usize = changes.iter().map(|f| f.added).sum();
                 let total_del: usize = changes.iter().map(|f| f.removed).sum();
                 let mono_tm = TypeRole::Mono.metrics();
@@ -512,9 +515,10 @@ pub(crate) fn render_right_stage(
                     "worktree:apply",
                     "worktree:copy_patch",
                     "",
+                    touch_drawer,
                 );
                 if let Some(key) = review_key.filter(|_| diff_state.narrow) {
-                    draw_key(scene, Rect::new(actions_x + 2.0 - 28.0, sy - 14.0, 28.0, 28.0), key);
+                    draw_key(scene, actions_x + 2.0, sy, key);
                 }
                 scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
                 Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0))
@@ -550,6 +554,7 @@ pub(crate) fn render_right_stage(
                     expanded,
                     full_expanded,
                     narrow: diff_state.narrow,
+                    coarse_pointer: touch_drawer,
                     scroll_x,
                     hovered_hit_id: diff_state.hovered_hit_id,
                     focused_line: diff_state.focused_line,
@@ -602,12 +607,15 @@ fn draw_apply_header_actions(
     apply_action: &str,
     copy_action: &str,
     payload: &str,
+    touch: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
     let apply_w = 10.0 + measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium) + 10.0;
-    let apply_r = Rect::new(rx - apply_w, cy - 11.0, apply_w, 22.0);
+    let apply_target_w = pointer_size(apply_w, touch);
+    let apply_r = Rect::new(rx - (apply_target_w + apply_w) * 0.5, cy - 11.0, apply_w, 22.0);
+    let apply_target = touch.then(|| Rect::new(rx - apply_target_w, cy - TOUCH_TARGET * 0.5, apply_target_w, TOUCH_TARGET));
     let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().compact(),
-        Some(ButtonHit::new(apply_action, payload)));
+        Some(ButtonHit { target: apply_target, ..ButtonHit::new(apply_action, payload) }));
     scene.text(
         apply_r.x + 10.0,
         cy - ui_tm.line_height * 0.5,
@@ -620,10 +628,12 @@ fn draw_apply_header_actions(
         false,
         None,
     );
-    let cp_r = Rect::new(apply_r.x - 6.0 - 28.0, cy - 14.0, 28.0, 28.0);
+    let copy_size = pointer_size(28.0, touch);
+    let copy = Rect::new(rx - apply_target_w - 6.0 - copy_size, cy - copy_size * 0.5, copy_size, copy_size);
+    let cp_r = copy.inset((copy_size - 28.0) * 0.5, (copy_size - 28.0) * 0.5);
     icon_button(scene, pal, cp_r, ButtonKind::Ghost.style(), IconId::Copy,
-        ButtonHit::new(copy_action, payload), ("Copy patch", None));
-    cp_r.x - 8.0
+        ButtonHit { target: touch.then_some(copy), ..ButtonHit::new(copy_action, payload) }, ("Copy patch", None));
+    copy.x - 8.0
 }
 
 fn render_member_peek_body(
@@ -685,6 +695,7 @@ fn render_member_peek_body(
             expanded,
             full_expanded,
             narrow: diff_state.narrow,
+            coarse_pointer: false,
             scroll_x,
             hovered_hit_id: diff_state.hovered_hit_id,
             focused_line: diff_state.focused_line,
@@ -813,7 +824,8 @@ pub(crate) fn render_diff_file_card_measured(
     opts: &DiffCardRenderOpts<'_>,
     review_tops: &mut Vec<(String, f32)>,
 ) -> (f32, f32) {
-    let head_h = if opts.historical && opts.narrow { 44.0 } else if opts.is_stream { 36.0 } else { 34.0 };
+    let touch = opts.coarse_pointer;
+    let head_h = if opts.is_stream { 36.0 } else { pointer_size(34.0, opts.narrow || touch) };
     let preview_limit = if !opts.expanded {
         0
     } else if opts.full_expanded {
@@ -862,7 +874,7 @@ pub(crate) fn render_diff_file_card_measured(
             .iter()
             .map(|l| if l.is_hunk_sep { 12.0 } else { 20.0 })
             .sum();
-        8.0 + rows_h + cards_h
+        pointer_size(8.0 + rows_h + cards_h, touch && !visible_lines.is_empty())
     };
     let remaining_lines = if !file.binary && opts.expanded {
         file.preview_lines.len().saturating_sub(shown_count)
@@ -902,14 +914,15 @@ pub(crate) fn render_diff_file_card_measured(
         None,
     );
 
-    // Right stats & reserved action slot (`22px` for collapsed narrow `···`, `46px` otherwise)
     let can_revert_file = opts.allow_revert && file.has_revert;
+    let action_w = pointer_size(22.0, touch);
+    let action_gap = 2.0;
     let slot_w = if opts.narrow && (opts.is_stream || !opts.file_action_menu_open) {
-        22.0
-    } else if can_revert_file || !opts.narrow {
-        46.0
+        action_w
+    } else if can_revert_file || (!opts.narrow && !touch) {
+        2.0 * action_w + action_gap
     } else {
-        22.0
+        action_w
     };
     let mut rx = card.right() - 8.0 - slot_w - 6.0;
     if file.binary {
@@ -1028,8 +1041,11 @@ pub(crate) fn render_diff_file_card_measured(
     scene.mark_hit_styled(&head_id);
     hit(scene, head_r, head_action, &file.path);
 
-    // Reserved 2x22 action slot: `@` mention + optional `Undo` revert (follows backend `can_revert`)
     let slot_rx = card.right() - 8.0;
+    let action_h = pointer_size(22.0, touch);
+    let action_rect = |right| Rect::new(right - action_w, cy - action_h * 0.5, action_w, action_h);
+    let face = |target: Rect| target.inset((action_w - 22.0) * 0.5, (action_h - 22.0) * 0.5);
+    let revert_target = action_rect(slot_rx);
     let mention_id = format!("diff:mention_file:{}", file.path);
     let revert_id = format!("diff:revert_file:{}", file.path);
     let menu_id = format!("diff:file_menu:{}", file.path);
@@ -1048,25 +1064,22 @@ pub(crate) fn render_diff_file_card_measured(
             || scene.motion(&revert_id).hover > 0.0);
 
     if opts.narrow && !opts.is_stream && can_revert_file && !opts.file_action_menu_open {
-        let menu_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
-        icon_button(scene, pal, menu_r, ButtonKind::Ghost.style().compact(), IconId::More,
-            ButtonHit::new("diff:file_menu", &file.path), ("File actions", None));
+        icon_button(scene, pal, face(revert_target), ButtonKind::Ghost.style().compact(), IconId::More,
+            ButtonHit { target: touch.then_some(revert_target), ..ButtonHit::new("diff:file_menu", &file.path) },
+            ("File actions", None));
     } else if !opts.historical && !(opts.is_stream && opts.narrow) {
         // On narrow viewports, a non-revertable file has only `@`, so show it directly without a 1-item `···` menu.
-        let show_actions = header_hovered
+        let show_actions = touch || header_hovered
             || opts.file_action_menu_open
             || file_pending_started.is_some()
             || (opts.narrow && !opts.is_stream && !can_revert_file);
-        let revert_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
-        let mention_x = if can_revert_file {
-            revert_r.x - 2.0 - 22.0
-        } else {
-            slot_rx - 22.0
-        };
-        let mention_r = Rect::new(mention_x, cy - 11.0, 22.0, 22.0);
+        let revert_r = face(revert_target);
+        let mention_target = if can_revert_file { action_rect(revert_target.x - action_gap) } else { revert_target };
+        let mention_r = face(mention_target);
         if show_actions {
             icon_button(scene, pal, mention_r, ButtonKind::Ghost.style().compact(), IconId::At,
-                ButtonHit::new("diff:mention_file", &file.path), ("Mention file", Some("@")));
+                ButtonHit { target: touch.then_some(mention_target), ..ButtonHit::new("diff:mention_file", &file.path) },
+                ("Mention file", Some("@")));
         } else {
             scene.set_hit_hover(&mention_id, HitHoverStyle::None);
             hit_with_tooltip(scene, mention_r, "diff:mention_file", &file.path, "Mention file", Some("@"));
@@ -1087,7 +1100,7 @@ pub(crate) fn render_diff_file_card_measured(
                 }
             } else if show_actions {
                 icon_button(scene, pal, revert_r, ButtonKind::Ghost.style().compact().disabled(opts.workspace_busy),
-                    IconId::Undo, ButtonHit::new("diff:revert_file", &file.path),
+                    IconId::Undo, ButtonHit { target: touch.then_some(revert_target), ..ButtonHit::new("diff:revert_file", &file.path) },
                     if opts.workspace_busy { ("Running", None) } else { ("Revert file", Some("z")) });
             } else if opts.workspace_busy {
                 crate::ui::inert_with_tooltip(scene, revert_r, &revert_id, &revert_id, "Running");
@@ -1155,6 +1168,9 @@ pub(crate) fn render_diff_file_card_measured(
             ly += h;
         }
         let mut cur_hunk_idx = 0usize;
+        let mut focused_hunk = None;
+        let touch_action_y = |center: f32| (center - TOUCH_TARGET * 0.5)
+            .clamp(code_rect.y, code_rect.y.max(code_rect.bottom() - TOUCH_TARGET));
         // `(hunk_idx, first_y, last_bottom, any_line_hovered_or_focused)`
         let mut hunk_spans: Vec<(usize, f32, f32, bool)> = Vec::new();
         for (idx, line) in visible_lines.iter().enumerate() {
@@ -1196,6 +1212,9 @@ pub(crate) fn render_diff_file_card_measured(
                     .line_no
                     .is_some_and(|no| opts.flash_line == Some((file.path.as_str(), no)));
 
+            if touch && is_focused {
+                focused_hunk = Some((cur_hunk_idx, ly + row_h * 0.5));
+            }
             if let Some(last) = hunk_spans.last_mut().filter(|s| s.0 == cur_hunk_idx) {
                 last.2 = ly + row_h;
                 last.3 |= is_hovered || is_focused;
@@ -1291,16 +1310,20 @@ pub(crate) fn render_diff_file_card_measured(
                     } else {
                         hit(scene, gutter, "diff:mention_line", format!("{}:{no}", file.path));
                     }
-                } else if opts.narrow {
+                } else if opts.narrow || touch {
                     scene.push_hit(HitRegion {
                         id: line_hit_id,
                         rect: row_r,
                         cursor: CursorKind::Pointer,
-                        action: "diff:focus_line".to_owned(),
+                        action: if touch { "diff:line" } else { "diff:focus_line" }.to_owned(),
                         payload: format!("{}:{idx}", file.path),
                     });
                     if is_focused {
-                        let gutter_r = Rect::new(code_rect.x, ly, num_col_w, row_h);
+                        let gutter_r = if touch {
+                            Rect::new(code_rect.x, touch_action_y(ly + row_h * 0.5), TOUCH_TARGET, TOUCH_TARGET)
+                        } else {
+                            Rect::new(code_rect.x, ly, num_col_w, row_h)
+                        };
                         hit(scene, gutter_r, "diff:mention_line", format!("{}:{no}", file.path));
                     }
                 } else {
@@ -1367,7 +1390,17 @@ pub(crate) fn render_diff_file_card_measured(
                     continue;
                 }
                 let hunk_btn_id = format!("diff:revert_hunk:{}:{hunk_idx}", file.path);
-                let hunk_btn_r = Rect::new(code_rect.right() - 8.0 - 22.0, first_y, 22.0, 22.0);
+                let selected_y = focused_hunk.filter(|&(index, _)| index == hunk_idx).map(|(_, center)| center);
+                let target = touch.then(|| Rect::new(
+                    code_rect.right() - 8.0 - TOUCH_TARGET,
+                    touch_action_y(selected_y.unwrap_or(first_y + 11.0)),
+                    TOUCH_TARGET,
+                    TOUCH_TARGET,
+                ));
+                let hunk_btn_r = target.map_or_else(
+                    || Rect::new(code_rect.right() - 8.0 - 22.0, first_y, 22.0, 22.0),
+                    face,
+                );
                 let hunk_pending_started = opts.pending_revert.and_then(|(p, h, started)| {
                     (p == file.path && h == Some(hunk_idx)).then_some(started)
                 });
@@ -1404,7 +1437,7 @@ pub(crate) fn render_diff_file_card_measured(
                         scene.spinner(r.x + r.w * 0.5, r.y + r.h * 0.5, 4.5, fg, phase);
                     } else {
                         icon_button(scene, pal, hunk_btn_r, style, IconId::Undo,
-                            ButtonHit::new("diff:revert_hunk", format!("{}:{hunk_idx}", file.path)),
+                            ButtonHit { target, ..ButtonHit::new("diff:revert_hunk", format!("{}:{hunk_idx}", file.path)) },
                             if style.disabled { ("Running", None) } else { ("Revert hunk", Some("z")) });
                     }
                 }

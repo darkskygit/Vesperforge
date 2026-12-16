@@ -654,6 +654,7 @@ pub(crate) fn render_omni_palette(
     scroll: f32,
     dom_input: bool,
     keys: Keycaps,
+    coarse_pointer: bool,
     now_ms: u64,
 ) -> (Rect, Rect, f32) {
     let warm_key = keys.chord("Alt+Enter");
@@ -669,6 +670,8 @@ pub(crate) fn render_omni_palette(
     let pal_y = PALETTE_TOP.min((vh * 0.14).max(24.0));
 
     // Compute dynamic height from grouped rows
+    let touch = vw < NARROW_BREAKPOINT || coarse_pointer;
+    let row_h = crate::tokens::pointer_size(36.0, touch);
     let rows = &list.rows;
     let mut body_h = 0.0_f32;
     let mut last_group: Option<PaletteGroup> = None;
@@ -677,7 +680,7 @@ pub(crate) fn render_omni_palette(
             body_h += 30.0;
             last_group = Some(row.group());
         }
-        body_h += 36.0;
+        body_h += row_h;
     }
     if rows.is_empty() {
         body_h = 48.0;
@@ -706,10 +709,16 @@ pub(crate) fn render_omni_palette(
     } else {
         scene.icon(IconId::X, Rect::new(esc_rect.x + (esc_w - 16.0) * 0.5, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     }
-    hit(scene, esc_rect, "palette:close", "");
+    let close = if touch {
+        let size = crate::tokens::TOUCH_TARGET;
+        Rect::new(esc_rect.x + (esc_rect.w - size) * 0.5, cy - size * 0.5, size, size)
+    } else {
+        esc_rect
+    };
+    hit(scene, close, "palette:close", "");
 
     let input_x = head.x + 41.0;
-    let input_rect = Rect::new(input_x, cy - 16.0, (esc_rect.x - 10.0 - input_x).max(60.0), 32.0);
+    let input_rect = Rect::new(input_x, cy - 16.0, (close.x - 10.0 - input_x).max(60.0), 32.0);
     crate::ui::input::search_field(scene, pal, measurer, input_rect, query, dom_input);
 
     // Results list
@@ -763,7 +772,7 @@ pub(crate) fn render_omni_palette(
                 y += 30.0;
                 last_g = Some(group);
             }
-            let row = Rect::new(rect.x + 6.0, y, rect.w - 12.0, 36.0);
+            let row = Rect::new(rect.x + 6.0, y, rect.w - 12.0, row_h);
             let is_sel = idx == selected;
             let hit_id = format!("palette:row:{idx}");
             let motion = scene.motion(&hit_id);
@@ -786,7 +795,7 @@ pub(crate) fn render_omni_palette(
                 action: prow.action().to_owned(),
                 payload: prow.payload(),
             });
-            y += 36.0;
+            y += row_h;
         }
     }
     scene.pop_clip();

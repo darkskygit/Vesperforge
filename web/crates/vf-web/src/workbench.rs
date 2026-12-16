@@ -1027,7 +1027,7 @@ pub fn render_workbench_frame(
         let (input_rect, scroll_rect, max_scroll) = motion.paint(&mut scene, |scene| render_omni_palette(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             vw, vh, &mut plates, query, list, *sel, app.palette_scroll,
-            app.native_text_input(), keys, app.now_ms,
+            app.native_text_input(), keys, app.modality.coarse_pointer, app.now_ms,
         ));
         motion.plates(&mut plates, first, dpr);
         if app.native_text_input() {

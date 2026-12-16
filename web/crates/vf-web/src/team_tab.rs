@@ -21,6 +21,7 @@ pub(crate) fn render(
     body: Rect,
     scroll: f32,
     narrow: bool,
+    touch: bool,
     now_ms: u64,
     wall_ms: i64,
     clock_offset_ms: i64,
@@ -127,19 +128,20 @@ pub(crate) fn render(
         .iter()
         .filter(|m| m.status == "exited")
         .collect();
+    let group_h = if touch { 34.0 } else { 28.0 };
     if !retired.is_empty() {
         group(
             scene,
             pal,
             measure,
-            Rect::new(x, y, width, 28.0),
+            Rect::new(x, y, width, group_h),
             "Retired",
             "retired",
             retired.len(),
             team.retired_open,
             false,
         );
-        y += 28.0;
+        y += group_h;
         if team.retired_open {
             for member in retired {
                 let Some(card) = build_agent(team, &member.session, None) else {
@@ -169,14 +171,14 @@ pub(crate) fn render(
             scene,
             pal,
             measure,
-            Rect::new(x, y, width, 28.0),
+            Rect::new(x, y, width, group_h),
             "Activity",
             "activity",
             team.snapshot.activity.len(),
             team.activity_open,
             !team.activity_open && team.activity_read < team.snapshot.activity.len(),
         );
-        y += 28.0;
+        y += group_h;
         if team.activity_open {
             for post in &team.snapshot.activity {
                 let row = Rect::new(x, y, width, 30.0);
@@ -307,6 +309,7 @@ fn group(
     unread: bool,
 ) {
     let x = row.x + 21.0;
+    let cy = row.y + row.h * 0.5;
     if scene.motion(&format!("team:group:{id}")).hover > 0.0 || open {
         scene.icon(
             if open {
@@ -314,14 +317,14 @@ fn group(
             } else {
                 IconId::ChevRight
             },
-            Rect::new(row.x + 4.0, row.y + 8.0, 12.0, 12.0),
+            Rect::new(row.x + 4.0, cy - 6.0, 12.0, 12.0),
             pal.fg3,
             ICON_STROKE,
         );
     }
     label(
         scene,
-        Rect::new(x, row.y + 6.0, row.w - 21.0, 16.0),
+        Rect::new(x, cy - 8.0, row.w - 21.0, 16.0),
         title,
         pal.fg3,
         TypeRole::Meta.metrics().size,
@@ -332,7 +335,7 @@ fn group(
     let count = count.to_string();
     label(
         scene,
-        Rect::new(count_x, row.y + 6.0, 32.0, 16.0),
+        Rect::new(count_x, cy - 8.0, 32.0, 16.0),
         &count,
         pal.fg3,
         TypeRole::Meta.metrics().size,
@@ -341,7 +344,7 @@ fn group(
     );
     if unread {
         let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 7.0;
-        scene.fill_rect(Rect::new(dot_x, row.y + 11.0, 6.0, 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
+        scene.fill_rect(Rect::new(dot_x, cy - 3.0, 6.0, 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
     }
     hit(scene, row, "team:group", id);
 }
