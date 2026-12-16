@@ -642,16 +642,18 @@ Both reads require session access and a trusted, enabled plugin.
 
 The `ui-call` endpoint uses the same session authentication. Writes and device calls require
 a live session and are available to solo sessions and team leads. They use an operation ID
-in the plugin audit database. A tool with `confirm = true` or a matching device confirmation
-rule returns 409 before dispatch. The client can confirm and resubmit the frozen operation.
+in the plugin audit database. The `confirm = true` flag asks for confirmation only when
+a view triggers `ui-call`. The host returns 409 for that flag or a matching device rule
+before dispatch. The client can confirm and resubmit the frozen operation.
 A `costly` tool returns 422 before dispatch. The caller starts that tool through a session turn.
 Invoke arguments can use `object("field", $local.value)` to assemble an object from bindings.
 Object keys must be distinct strings. The expression limits bound the number of arguments,
 nesting depth and evaluation steps.
 
 Copy either reference plugin from `plugins/` into `.vf/plugins/` in a workspace, then open
-the workspace and approve its contents. Image Studio edits recipes with document revisions,
-composes a generation prompt and displays completed job images. Home Assistant simulates
+the workspace and approve its contents. Image Studio lists, creates, edits and deletes recipes from chat or its Recipes page.
+It checks document revisions inside the worker. It also composes a generation prompt and
+displays completed job images. Home Assistant simulates
 household devices in a persistent service. It publishes state and records, and demonstrates
 the lock confirmation and service reset paths with its local devices.
 

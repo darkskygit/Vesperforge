@@ -1,0 +1,1580 @@
+{
+  "overlays": {
+    "gallery": {
+      "recent_receipts": [
+        {
+          "attachments": [
+            {
+              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+            }
+          ],
+          "call_node_id": 5,
+          "created_ms": 50
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+            }
+          ],
+          "call_node_id": 4,
+          "created_ms": 49
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+            }
+          ],
+          "call_node_id": 3,
+          "created_ms": 48
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+            }
+          ],
+          "call_node_id": 2,
+          "created_ms": 47
+        },
+        {
+          "attachments": [
+            {
+              "blob_hash": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+            }
+          ],
+          "call_node_id": 1,
+          "created_ms": 46
+        }
+      ]
+    },
+    "gallery_empty": {
+      "recent_receipts": []
+    },
+    "isolated": {
+      "service_health": {
+        "crash_count": 5,
+        "reason": "service exited",
+        "span_s": 21,
+        "state": "quarantined",
+        "stderr": ""
+      }
+    },
+    "offline": {
+      "service_health": {
+        "state": "starting"
+      }
+    },
+    "recipes_empty": {
+      "workspace_docs": {
+        "recipes": {
+          "catalog": {
+            "rev": 2,
+            "value": []
+          }
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "capabilities": [
+        "tools",
+        "views",
+        "state",
+        "services",
+        "records"
+      ],
+      "commands": [],
+      "content_hash": "95eaad93540de11ebe62a1f7fc75d82b76077f22c1b7d58797e0c6ad6e5b4141",
+      "disabled": false,
+      "keybindings": [],
+      "needs_trust": false,
+      "origin": "project",
+      "permissions": [
+        {
+          "detail": "service.js in the background after its first use",
+          "risk": "elevated",
+          "verb": "Runs"
+        },
+        {
+          "detail": "devices with ha.set_device, asks every time for lock",
+          "risk": "high",
+          "verb": "Controls"
+        },
+        {
+          "detail": "branch and session state",
+          "risk": "plain",
+          "verb": "Stores"
+        },
+        {
+          "detail": "events for 7 days, up to 2 MB",
+          "risk": "plain",
+          "verb": "Records"
+        },
+        {
+          "detail": "page",
+          "risk": "plain",
+          "verb": "Renders"
+        }
+      ],
+      "plugin_id": "home-assistant",
+      "previous_trust": null,
+      "sandbox_summary": "Runs in a JS worker inside the OS sandbox. Read only. Network off. 64 MiB memory, 1 MiB stack, 2 s per call.",
+      "service_health": {
+        "state": "running"
+      },
+      "tier": "B",
+      "title": "Home Assistant",
+      "views": [
+        {
+          "data": {
+            "devices": "state.devices"
+          },
+          "id": "devices",
+          "kind": "spec",
+          "spec": {
+            "sections": [
+              {
+                "actions": [],
+                "children": [
+                  {
+                    "empty": "No devices connected",
+                    "group_by": "$item.room",
+                    "key": "$item.id",
+                    "kind": "list",
+                    "layout": "rows",
+                    "source": "$doc.devices",
+                    "template": {
+                      "action": {
+                        "kind": "open",
+                        "target": {
+                          "id": "device",
+                          "kind": "page",
+                          "param": "{$item.id}"
+                        }
+                      },
+                      "image": null,
+                      "kind": "item",
+                      "leading": "{$item.icon}",
+                      "progress": null,
+                      "status": null,
+                      "subtitle": "{$item.readout}",
+                      "title": "{$item.name}",
+                      "trailing": {
+                        "kind": "toggle",
+                        "on_change": {
+                          "args": "object(\"entity_id\", $item.id, \"on\", $local.value)",
+                          "kind": "invoke",
+                          "tool": "ha.set_device"
+                        },
+                        "value": "$item.on"
+                      }
+                    }
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "Devices"
+        },
+        {
+          "data": {
+            "events": "records.events"
+          },
+          "id": "events",
+          "kind": "spec",
+          "spec": {
+            "sections": [
+              {
+                "actions": [],
+                "children": [
+                  {
+                    "empty": "No events",
+                    "key": "$item.id",
+                    "kind": "list",
+                    "layout": "rows",
+                    "source": "$doc.events",
+                    "template": {
+                      "action": null,
+                      "image": null,
+                      "kind": "item",
+                      "leading": "{$item.payload.icon}",
+                      "progress": null,
+                      "status": null,
+                      "subtitle": "{$item.payload.room}",
+                      "title": "{$item.payload.name}",
+                      "trailing": null,
+                      "value": "{$item.payload.readout}"
+                    }
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "Events"
+        },
+        {
+          "data": {
+            "devices": "state.devices"
+          },
+          "id": "device",
+          "kind": "spec",
+          "param": "entity",
+          "spec": {
+            "sections": [
+              {
+                "actions": [
+                  {
+                    "action": {
+                      "args": "object(\"entity_id\", $doc.entity, \"on\", !filter($doc.devices, $item.id == $doc.entity)[0].on)",
+                      "kind": "invoke",
+                      "tool": "ha.set_device"
+                    },
+                    "kind": "button",
+                    "label": "{filter($doc.devices, $item.id == $doc.entity)[0].verb}",
+                    "primary": true
+                  }
+                ],
+                "children": [
+                  {
+                    "action": null,
+                    "image": null,
+                    "kind": "item",
+                    "progress": null,
+                    "status": null,
+                    "subtitle": null,
+                    "title": "{$doc.entity}",
+                    "trailing": null,
+                    "value": "{filter($doc.devices, $item.id == $doc.entity)[0].readout}"
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "{filter($doc.devices, $item.id == $doc.entity)[0].name}"
+        }
+      ]
+    },
+    {
+      "capabilities": [
+        "tools",
+        "views",
+        "services",
+        "documents",
+        "backend tasks"
+      ],
+      "commands": [],
+      "content_hash": "efdb3a90295f71d411ebf4dfb294846c3f9335e8864478643ec55b80452726aa",
+      "disabled": false,
+      "keybindings": [],
+      "needs_trust": false,
+      "origin": "project",
+      "permissions": [
+        {
+          "detail": "worker.js in the background after its first use",
+          "risk": "elevated",
+          "verb": "Runs"
+        },
+        {
+          "detail": "studio.list_recipes",
+          "risk": "plain",
+          "verb": "Adds"
+        },
+        {
+          "detail": "studio.create_recipe",
+          "risk": "plain",
+          "verb": "Adds"
+        },
+        {
+          "detail": "studio.edit_recipe",
+          "risk": "plain",
+          "verb": "Adds"
+        },
+        {
+          "detail": "studio.delete_recipe",
+          "risk": "plain",
+          "verb": "Adds"
+        },
+        {
+          "detail": "studio.generate",
+          "risk": "plain",
+          "verb": "Adds"
+        },
+        {
+          "detail": "the local image service",
+          "risk": "high",
+          "verb": "Uses"
+        },
+        {
+          "detail": "page",
+          "risk": "plain",
+          "verb": "Renders"
+        }
+      ],
+      "plugin_id": "image-studio",
+      "previous_trust": null,
+      "sandbox_summary": "Runs in a JS worker inside the OS sandbox. Read only. Network off. 64 MiB memory, 1 MiB stack, 2 s per call.",
+      "service_health": {
+        "state": "running"
+      },
+      "tier": "B",
+      "title": "Image Studio",
+      "views": [
+        {
+          "data": {
+            "recipes": "docs.workspace.recipes"
+          },
+          "id": "recipes",
+          "kind": "spec",
+          "spec": {
+            "sections": [
+              {
+                "actions": [],
+                "children": [
+                  {
+                    "control": {
+                      "kind": "input",
+                      "multiline": false,
+                      "on_submit": {
+                        "args": "object(\"name\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.create_recipe"
+                      },
+                      "placeholder": "Name",
+                      "value": "\"\""
+                    },
+                    "kind": "field",
+                    "label": "New recipe"
+                  },
+                  {
+                    "empty": "No recipes yet",
+                    "key": "$item.id",
+                    "kind": "list",
+                    "layout": "rows",
+                    "source": "$doc.recipes.catalog.value",
+                    "template": {
+                      "action": {
+                        "kind": "open",
+                        "target": {
+                          "id": "recipe",
+                          "kind": "page",
+                          "param": "{$item.id}"
+                        }
+                      },
+                      "image": null,
+                      "kind": "item",
+                      "leading": "image",
+                      "progress": null,
+                      "status": null,
+                      "subtitle": "{$item.prompt}",
+                      "title": "{$item.name}",
+                      "trailing": null
+                    }
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "Recipes"
+        },
+        {
+          "data": {
+            "receipts": "receipts"
+          },
+          "id": "gallery",
+          "kind": "spec",
+          "spec": {
+            "sections": [
+              {
+                "actions": [],
+                "children": [
+                  {
+                    "empty": "Generate an image to start your gallery",
+                    "key": "$item.call_node_id",
+                    "kind": "list",
+                    "layout": "tiles",
+                    "source": "filter($doc.receipts, len($item.attachments) > 0)",
+                    "template": {
+                      "action": null,
+                      "image": "{$item.attachments[0].blob_hash}",
+                      "kind": "item",
+                      "progress": null,
+                      "status": null,
+                      "subtitle": null,
+                      "title": "Image {$item.call_node_id}",
+                      "trailing": null
+                    }
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "Gallery"
+        },
+        {
+          "data": {
+            "recipes": "docs.workspace.recipes"
+          },
+          "id": "recipe",
+          "kind": "spec",
+          "param": "recipe_id",
+          "spec": {
+            "sections": [
+              {
+                "actions": [
+                  {
+                    "action": {
+                      "args": "object(\"id\", $doc.recipe_id)",
+                      "kind": "invoke",
+                      "tool": "studio.delete_recipe"
+                    },
+                    "kind": "button",
+                    "label": "Delete",
+                    "primary": false
+                  },
+                  {
+                    "action": {
+                      "kind": "compose",
+                      "text": "Use studio.generate to generate this image with guidance {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance}: {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt}"
+                    },
+                    "kind": "button",
+                    "label": "Generate",
+                    "primary": true
+                  }
+                ],
+                "children": [
+                  {
+                    "control": {
+                      "kind": "input",
+                      "multiline": false,
+                      "on_submit": {
+                        "args": "object(\"id\", $doc.recipe_id, \"name\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.edit_recipe"
+                      },
+                      "placeholder": "Recipe name",
+                      "value": "filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name"
+                    },
+                    "kind": "field",
+                    "label": "Name"
+                  },
+                  {
+                    "control": {
+                      "kind": "input",
+                      "multiline": true,
+                      "on_submit": {
+                        "args": "object(\"id\", $doc.recipe_id, \"prompt\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.edit_recipe"
+                      },
+                      "placeholder": "Describe the image",
+                      "value": "filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt"
+                    },
+                    "kind": "field",
+                    "label": "Prompt"
+                  },
+                  {
+                    "control": {
+                      "kind": "number",
+                      "max": 15.0,
+                      "min": 1.0,
+                      "on_change": {
+                        "args": "object(\"id\", $doc.recipe_id, \"guidance\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.edit_recipe"
+                      },
+                      "step": 0.5,
+                      "value": "filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance"
+                    },
+                    "kind": "field",
+                    "label": "Guidance"
+                  }
+                ],
+                "collapsible": false,
+                "kind": "section",
+                "title": null
+              }
+            ]
+          },
+          "title": "{filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name}"
+        }
+      ]
+    }
+  ],
+  "view_state": {
+    "home-assistant": {
+      "active_tasks": [],
+      "live_state": {
+        "devices": [
+          {
+            "icon": "lock",
+            "id": "lock.front_door",
+            "name": "Front Door",
+            "on": true,
+            "readout": "Locked",
+            "room": "Entrance",
+            "verb": "Unlock"
+          },
+          {
+            "icon": "sun",
+            "id": "light.hall",
+            "name": "Hall Light",
+            "on": false,
+            "readout": "Off",
+            "room": "Entrance",
+            "verb": "Turn on"
+          },
+          {
+            "icon": "sun",
+            "id": "light.floor",
+            "name": "Floor Lamp",
+            "on": true,
+            "readout": "On",
+            "room": "Living Room",
+            "verb": "Turn off"
+          },
+          {
+            "icon": "power",
+            "id": "switch.fan",
+            "name": "Ceiling Fan",
+            "on": false,
+            "readout": "Off",
+            "room": "Living Room",
+            "verb": "Turn on"
+          },
+          {
+            "icon": "sun",
+            "id": "light.counter",
+            "name": "Counter Lights",
+            "on": true,
+            "readout": "On",
+            "room": "Kitchen",
+            "verb": "Turn off"
+          }
+        ]
+      },
+      "plugin_id": "home-assistant",
+      "recent_receipts": [],
+      "recent_records": {
+        "events": [
+          {
+            "entity_id": "switch.fan",
+            "id": 64,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444740000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 63,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102444680000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 62,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444620000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 61,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102444560000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 60,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102444500000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 59,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444440000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 58,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102444380000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 57,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444320000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 56,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102444260000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 55,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102444200000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 54,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444140000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 53,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102444080000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 52,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102444020000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 51,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102443960000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 50,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443900000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 49,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443840000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 48,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443780000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 47,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443720000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 46,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102443660000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 45,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443600000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 44,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443540000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 43,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443480000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 42,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443420000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 41,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102443360000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 40,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443300000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 39,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443240000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 38,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443180000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 37,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102443120000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 36,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102443060000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 35,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102443000000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 34,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442940000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 33,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442880000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 32,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442820000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 31,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102442760000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 30,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442700000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 29,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442640000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 28,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442580000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 27,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442520000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 26,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102442460000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 25,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442400000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 24,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442340000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 23,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442280000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 22,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442220000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 21,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102442160000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 20,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102442100000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 19,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102442040000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 18,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441980000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 17,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441920000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 16,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102441860000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 15,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441800000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 14,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441740000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 13,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441680000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 12,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441620000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 11,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102441560000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 10,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441500000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 9,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441440000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 8,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441380000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 7,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441320000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 6,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102441260000
+          },
+          {
+            "entity_id": "light.counter",
+            "id": 5,
+            "payload": {
+              "icon": "sun",
+              "id": "light.counter",
+              "name": "Counter Lights",
+              "on": true,
+              "readout": "On",
+              "room": "Kitchen",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441200000
+          },
+          {
+            "entity_id": "switch.fan",
+            "id": 4,
+            "payload": {
+              "icon": "power",
+              "id": "switch.fan",
+              "name": "Ceiling Fan",
+              "on": false,
+              "readout": "Off",
+              "room": "Living Room",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441140000
+          },
+          {
+            "entity_id": "light.floor",
+            "id": 3,
+            "payload": {
+              "icon": "sun",
+              "id": "light.floor",
+              "name": "Floor Lamp",
+              "on": true,
+              "readout": "On",
+              "room": "Living Room",
+              "verb": "Turn off"
+            },
+            "stream": "events",
+            "ts_ms": 4102441080000
+          },
+          {
+            "entity_id": "light.hall",
+            "id": 2,
+            "payload": {
+              "icon": "sun",
+              "id": "light.hall",
+              "name": "Hall Light",
+              "on": false,
+              "readout": "Off",
+              "room": "Entrance",
+              "verb": "Turn on"
+            },
+            "stream": "events",
+            "ts_ms": 4102441020000
+          },
+          {
+            "entity_id": "lock.front_door",
+            "id": 1,
+            "payload": {
+              "icon": "lock",
+              "id": "lock.front_door",
+              "name": "Front Door",
+              "on": true,
+              "readout": "Locked",
+              "room": "Entrance",
+              "verb": "Unlock"
+            },
+            "stream": "events",
+            "ts_ms": 4102440960000
+          }
+        ]
+      },
+      "recent_ui_calls": [],
+      "rev": 4,
+      "service_health": {
+        "state": "running"
+      },
+      "workspace_docs": {}
+    },
+    "image-studio": {
+      "active_tasks": [],
+      "live_state": {},
+      "plugin_id": "image-studio",
+      "recent_receipts": [],
+      "recent_records": {},
+      "recent_ui_calls": [],
+      "rev": 4,
+      "service_health": {
+        "state": "running"
+      },
+      "workspace_docs": {
+        "recipes": {
+          "catalog": {
+            "rev": 1,
+            "value": [
+              {
+                "guidance": 6,
+                "id": "portrait",
+                "name": "Portrait",
+                "prompt": "A studio portrait by a tall window\nSoft shadow, warm film grain"
+              },
+              {
+                "guidance": 5,
+                "id": "coast",
+                "name": "Coast",
+                "prompt": "An empty coast after rain\nLow clouds and a silver horizon"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

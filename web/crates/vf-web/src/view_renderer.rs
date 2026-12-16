@@ -602,6 +602,30 @@ mod tests {
     }
 
     #[test]
+    fn disabled_input_dims_its_placeholder_like_a_filled_field() {
+        use vf_gpui::scene::DrawCommand;
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"recipes","title":"Recipes","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"input","value":"\"\"","placeholder":"Empty name","on_submit":{"kind":"invoke","tool":"save"}},
+                {"kind":"input","value":"\"Filled name\"","on_submit":{"kind":"invoke","tool":"save"}}
+            ]}]}
+        })).unwrap();
+        let online = draw(&mut app, view.clone(), false);
+        let offline = draw(&mut app, view, true);
+        let color = |frame: &vf_gpui::scene::SceneFrame, label: &str| {
+            frame.commands.iter().find_map(|command| match command {
+                DrawCommand::Text { text, color, .. } if text == label => Some(color.clone()),
+                _ => None,
+            }).unwrap()
+        };
+        assert_ne!(color(&online, "Empty name"), color(&offline, "Empty name"));
+        assert_eq!(color(&offline, "Empty name"), color(&offline, "Filled name"));
+        assert!(online.hit_regions.iter().any(|hit| hit.action == "view:edit"));
+        assert!(!offline.hit_regions.iter().any(|hit| hit.action == "view:edit"));
+    }
+
+    #[test]
     fn keyed_list_actions_follow_records_when_groups_reorder() {
         let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
         let view: PluginView = serde_json::from_value(json!({

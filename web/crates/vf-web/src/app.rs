@@ -1319,10 +1319,6 @@ impl VfWebApp {
         } else if self.is_offline() {
             self.state.connection = crate::state::ConnectionStatus::Connected;
         }
-        if name.starts_with("plugin-view-") {
-            crate::demo::plugin_view_demo(self, name);
-            self.plugin_views.refreshed = self.active_plugin().map(str::to_owned);
-        }
         let demo_plugins = self
             .state
             .boundary
@@ -1414,7 +1410,7 @@ impl VfWebApp {
             self.panels.drawer_left_open = self.demo.rail_menu.is_some();
         }
         self.inspector_maximized = name == "changes-maximized";
-        self.plugin_views.full_stage = matches!(name, "plugin-view-full-stage" | "plugin-view-full-form" | "plugin-view-studio-gallery-full" | "plugin-view-studio-recipe");
+        self.plugin_views.full_stage = matches!(name, "plugin-view-full-stage" | "plugin-view-full-form" | "plugin-view-studio-gallery-full" | "plugin-view-studio-recipe" | "plugin-view-studio-recipe-confirm");
         self.hovered_hit_id = self.demo.hovered_hit.clone().or_else(|| {
             (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
         });
@@ -1444,6 +1440,10 @@ impl VfWebApp {
             self.state.toast_action = None;
         } else {
             self.state.toast = None;
+        }
+        if name.starts_with("plugin-view-") {
+            crate::demo::plugin_view_demo(self, name);
+            self.plugin_views.refreshed = self.active_plugin().map(str::to_owned);
         }
         self.irreversible_revert_dialog = self.demo.irreversible_revert_dialog.then(|| {
             crate::inspector::IrreversibleRevertDialog {

@@ -495,17 +495,48 @@ fn has_shell_sleep(code: &str) -> bool {
     idents(code).any(|word| matches!(word, "usleep" | "nanosleep"))
 }
 
-fn has_call(code: &str, name: &str) -> bool {
-    let bytes = code.as_bytes();
-    for (idx, _) in code.match_indices(name) {
-        let prev_ok = idx == 0
-            || !(bytes[idx - 1].is_ascii_alphanumeric()
-                || bytes[idx - 1] == b'_'
-                || bytes[idx - 1] == b'.');
-        let after = code[idx + name.len()..].trim_start();
-        if prev_ok && after.starts_with('(') {
-            return true;
+fn js_unquoted_chars(code: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut quote = None;
+    let mut escaped = false;
+    code.char_indices().filter(move |&(_, ch)| {
+        if let Some(delimiter) = quote {
+            if escaped { escaped = false; }
+            else if ch == '\\' { escaped = true; }
+            else if ch == delimiter { quote = None; }
+            false
+        } else if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            false
+        } else {
+            true
         }
+    })
+}
+
+fn has_call(code: &str, line_len: usize, name: &str) -> bool {
+    let ident = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$');
+    if !code[..line_len].contains(name) { return false; }
+    for (idx, _) in js_unquoted_chars(&code[..line_len]) {
+        let Some(after) = code[idx..].strip_prefix(name) else { continue; };
+        let after = after.trim_start();
+        let before = &code[..idx];
+        if !after.starts_with('(') || before.ends_with(ident) { continue; }
+        if idents(before.trim_end().trim_end_matches('*')).last() == Some("function") { continue; }
+        let mut depth = 0;
+        let close = js_unquoted_chars(after).find_map(|(idx, ch)| {
+            if ch == '(' { depth += 1; }
+            if ch == ')' {
+                depth -= 1;
+                if depth == 0 { return Some(idx); }
+            }
+            None
+        });
+        if close.is_some_and(|idx| after[idx + 1..].trim_start().starts_with('{'))
+            && !before.trim_end().ends_with('.')
+        {
+            continue;
+        }
+        return true;
     }
     false
 }
@@ -550,9 +581,13 @@ fn js_e2e_clock_waits(path: &Path, text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut current_fn: Option<String> = None;
     let mut brace_depth: i32 = 0;
-    for (idx, raw_line) in text.lines().enumerate() {
+    let lines: Vec<_> = text.lines().map(scan_js_line).collect();
+    let source = lines.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>().join("\n");
+    let mut rest = source.as_str();
+    for (idx, (code, brace_delta)) in lines.iter().enumerate() {
         let line_no = idx + 1;
-        let (code, brace_delta) = scan_js_line(raw_line);
+        let tail = rest;
+        rest = &rest[(code.len() + 1).min(rest.len())..];
         let trimmed = code.trim();
         if brace_depth == 0 {
             if let Some(name) = js_top_level_fn_name(trimmed) {
@@ -561,13 +596,13 @@ fn js_e2e_clock_waits(path: &Path, text: &str) -> Vec<String> {
                 current_fn = None;
             }
         }
-        if has_shell_sleep(&code) {
+        if has_shell_sleep(code) {
             found.push(format!(
                 "{}:{line_no}: shell sleep `{trimmed}`",
                 path.display()
             ));
         }
-        if has_call(&code, "setInterval") {
+        if has_call(tail, code.len(), "setInterval") {
             found.push(format!(
                 "{}:{line_no}: setInterval `{trimmed}`",
                 path.display()
@@ -577,7 +612,7 @@ fn js_e2e_clock_waits(path: &Path, text: &str) -> Vec<String> {
         let in_allowed = current_fn
             .as_deref()
             .is_some_and(|name| ALLOWED_JS_TIMER_HELPERS.contains(&name));
-        if !is_import && !in_allowed && (has_call(&code, "delay") || has_call(&code, "setTimeout"))
+        if !is_import && !in_allowed && (has_call(tail, code.len(), "delay") || has_call(tail, code.len(), "setTimeout"))
         {
             found.push(format!(
                 "{}:{line_no}: wall-clock wait outside allowed helpers `{trimmed}`",
@@ -585,34 +620,68 @@ fn js_e2e_clock_waits(path: &Path, text: &str) -> Vec<String> {
             ));
         }
         brace_depth = (brace_depth + brace_delta).max(0);
-        if brace_depth == 0 && brace_delta < 0 {
+        if brace_depth == 0 && *brace_delta < 0 {
             current_fn = None;
         }
     }
     found
 }
 
+fn js_test_scripts(dir: &Path, scripts: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_str().unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            if !matches!(name, "pkg" | "target" | "node_modules" | "fixtures" | "assets") {
+                js_test_scripts(&path, scripts);
+            }
+        } else if let Some((stem, "mjs" | "js")) = name.rsplit_once('.')
+            && (stem.starts_with("harness_") || stem.ends_with("_test") || stem.ends_with("_e2e")
+                || stem.ends_with(".test") || name == "capture_visual_fixtures.mjs")
+        {
+            scripts.push(path);
+        }
+    }
+}
+
 #[test]
 fn js_e2e_tests_never_wait_on_the_wall_clock() {
     let repo = root().join("../..");
-    let scripts = [
-        "tools/harness_web_e2e.mjs",
-        "tools/harness_interaction_e2e.mjs",
-        "tools/capture_visual_fixtures.mjs",
-        "web/harness_slash_e2e.mjs",
-    ];
+    let workflow = fs::read_to_string(repo.join(".github/workflows/harness-ci.yml")).unwrap();
+    let mut scripts = Vec::new();
+    for dir in ["tools", "web"] { js_test_scripts(&repo.join(dir), &mut scripts); }
+    scripts.sort();
+    assert!(scripts.len() >= 5);
     let mut found = Vec::new();
-    for rel in scripts {
-        let path = repo.join(rel);
+    for path in scripts {
+        let rel = path.strip_prefix(&repo).unwrap().to_str().unwrap();
+        if rel != "tools/capture_visual_fixtures.mjs" {
+            assert!(workflow.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some("node") && words.any(|word| word == rel)
+            }), "{rel} has no execution step in harness-ci.yml");
+        }
         let text = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         found.extend(js_e2e_clock_waits(&path, &text));
     }
     assert!(
         found.is_empty(),
-        "browser E2E scripts must not wait on the wall clock:\n{}",
+        "JavaScript tests must not wait on the wall clock:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn demo_loads_reference_plugins_from_canonical_fixture() {
+    let demo = fs::read_to_string(root().join("../../web/crates/vf-web/src/demo.rs")).unwrap();
+    let (body, _) = demo.split_once("fn reference_plugin_demo(").unwrap().1.split_once("\n}").unwrap();
+    assert!(body.contains("reference-plugins.json"));
+    for text in ["\"sections\"", "\"set_local\"", "studio.", "ha.", "Confirmation", "Invocation"] {
+        assert!(!body.contains(text), "reference plugin demo embeds {text}");
+    }
 }
 
 #[test]
@@ -628,15 +697,24 @@ async function stop(info) {
   if (!await Promise.race([info.finished, delay(2000, false, { ref: false })])) {}
 }
 
+function setTimeout(handler, ms) {}
+const clock = {
+  setTimeout(handler, ms) {},
+  setInterval(
+    handler = makeHandler(")"), ms
+  ) {},
+};
+
 async function testFlow() {
   await delay(200);
   await new Promise(resolve => setTimeout(resolve, 100));
   const timer = setInterval(() => {}, 50);
+  globalThis.setTimeout(() => {}, 50);
   run("sleep 5");
 }
 "#;
     let found = js_e2e_clock_waits(Path::new("fixture.mjs"), sample);
-    assert_eq!(found.len(), 4, "{found:#?}");
+    assert_eq!(found.len(), 5, "{found:#?}");
     assert!(found.iter().any(|item| item.contains("delay(200)")));
     assert!(found.iter().any(|item| item.contains("setTimeout(resolve, 100)")));
     assert!(found.iter().any(|item| item.contains("setInterval")));

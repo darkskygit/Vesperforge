@@ -12,7 +12,7 @@ impl VfWebApp {
         }
     }
 
-    pub(super) fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
+    pub(crate) fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
         self.note_motion_event();
         let session_uid = self
             .state

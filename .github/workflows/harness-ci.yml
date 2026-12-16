@@ -5,11 +5,10 @@ on:
     paths:
       - 'crates/vf-harness/**'
       - 'crates/vf-harness-proto/**'
+      - 'plugins/**'
       - 'web/**'
       - 'tools/capture_visual_fixtures.mjs'
-      - 'tools/harness_web_e2e.mjs'
-      - 'tools/harness_interaction_e2e.mjs'
-      - 'tools/harness_sse_test.mjs'
+      - 'tools/harness_*'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -18,20 +17,35 @@ on:
     paths:
       - 'crates/vf-harness/**'
       - 'crates/vf-harness-proto/**'
+      - 'plugins/**'
       - 'web/**'
       - 'tools/capture_visual_fixtures.mjs'
-      - 'tools/harness_web_e2e.mjs'
-      - 'tools/harness_interaction_e2e.mjs'
-      - 'tools/harness_sse_test.mjs'
+      - 'tools/harness_*'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Test suite
+        type: choice
+        options: [all, rust, browser, sse]
+        default: all
+      repeat:
+        description: Number of runs (1 to 20)
+        type: string
+        default: '1'
+      macos:
+        description: Run Rust harness tests on macOS
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: harness-ci-${{ github.ref }}
+  group: harness-ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -45,6 +59,7 @@ jobs:
     outputs:
       harness: ${{ steps.changes.outputs.harness }}
       macos: ${{ steps.changes.outputs.macos }}
+      repeat: ${{ steps.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +68,14 @@ jobs:
 
       - name: Detect changed paths
         id: changes
+        env:
+          REPEAT: ${{ inputs.repeat || '1' }}
         run: |
+          if [[ ! "$REPEAT" =~ ^([1-9]|1[0-9]|20)$ ]]; then
+            echo "::error::Repeat must be an integer from 1 to 20"
+            exit 1
+          fi
+          echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
           base=""
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base="${{ github.event.pull_request.base.sha }}"
@@ -66,14 +88,14 @@ jobs:
             exit 0
           fi
           changed=$(git -c core.quotepath=false diff --name-only "$base" HEAD)
-          matches() { printf '%s\n' "$changed" | grep -qE "$1"; }
+          matches() { grep -qE "$1" <<< "$changed"; }
           workspace='|Cargo\.toml$|Cargo\.lock$|web/assets/theme-tokens\.json$|web/assets/recovery-theme\.css$|\.github/workflows/harness-ci\.yml$'
-          if matches "^(crates/vf-harness/|crates/vf-harness-proto/${workspace})"; then
+          if matches "^(crates/vf-harness/|crates/vf-harness-proto/|plugins/${workspace})"; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
           else
             echo "harness=false" >> "$GITHUB_OUTPUT"
           fi
-          if matches "^(crates/vf-harness/|crates/vf-harness-proto/${workspace})"; then
+          if matches "^(crates/vf-harness/|crates/vf-harness-proto/|plugins/${workspace})"; then
             echo "macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -82,9 +104,10 @@ jobs:
   harness:
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      REPEAT: ${{ needs.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -106,30 +129,43 @@ jobs:
             web -> web/target
           shared-key: harness
 
-      - name: Test the harness
-        if: needs.changes.outputs.harness == 'true'
-        env:
-          VF_REQUIRE_OS_SANDBOX: '1'
-        run: cargo test -p vf-harness-proto -p vf-harness --locked
-
-      # The architecture test also holds the wall clock gate for the browser scripts.
       - name: Test the harness architecture
-        if: needs.changes.outputs.harness != 'true'
+        if: needs.changes.outputs.harness != 'true' || (inputs.suite != '' && inputs.suite != 'all' && inputs.suite != 'rust')
         run: cargo test -p vf-harness --test architecture --locked
 
-      - name: Build the harness binary
-        run: cargo build -p vf-harness --bin vesperforge-harness --locked
-
-      - name: Test the Web workspace
-        run: cargo test --manifest-path web/Cargo.toml --workspace --locked
-
-      - name: Test the Web visual fixtures
-        run: cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+      - name: Test the Rust workspaces
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'rust'
+        env:
+          VF_REQUIRE_OS_SANDBOX: '1'
+          TEST_HARNESS: ${{ needs.changes.outputs.harness }}
+        run: |
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfr.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            if [[ "$TEST_HARNESS" == "true" ]]; then
+              cargo test -p vf-harness-proto -p vf-harness --locked
+            fi
+            cargo test --manifest-path web/Cargo.toml --workspace --locked
+            cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+          ); done
 
       - name: Test the browser event transport
-        run: node --test tools/harness_sse_test.mjs
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'sse'
+        run: |
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfs.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            node --test tools/harness_sse_test.mjs
+          ); done
+
+      - name: Build the harness binary
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        run: cargo build -p vf-harness --bin vesperforge-harness --locked
 
       - name: Install wasm-bindgen from the Web lockfile version
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
         run: |
           version=$(python3 - <<'PY'
           import tomllib
@@ -151,28 +187,37 @@ jobs:
           echo "$RUNNER_TEMP/${archive%.tar.gz}" >> "$GITHUB_PATH"
 
       - name: Build the browser Wasm package
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
         run: |
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
 
       - name: Run the browser checks
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
         env:
           CHROME_BIN: /usr/bin/google-chrome
-          TMPDIR: /tmp
           VF_HARNESS_BIN: target/debug/vesperforge-harness
         run: |
           "$CHROME_BIN" --version
-          node tools/harness_web_e2e.mjs --web-dir web
-          node web/harness_slash_e2e.mjs --web-dir web
-          node tools/harness_interaction_e2e.mjs --web-dir web
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfb.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            node tools/harness_web_e2e.mjs --web-dir web
+            node web/harness_slash_e2e.mjs --web-dir web
+            node tools/harness_interaction_e2e.mjs --web-dir web
+          ); done
 
   harness-macos:
     needs: changes
-    if: needs.changes.outputs.macos == 'true'
+    if: >-
+      needs.changes.outputs.macos == 'true' &&
+      (github.event_name != 'workflow_dispatch' || (inputs.macos && (inputs.suite == 'all' || inputs.suite == 'rust')))
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      REPEAT: ${{ needs.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -188,4 +233,10 @@ jobs:
           shared-key: harness-macos
 
       - name: Test the harness
-        run: cargo test -p vf-harness-proto -p vf-harness --locked
+        run: |
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfm.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            cargo test -p vf-harness-proto -p vf-harness --locked
+          ); done

@@ -357,6 +357,12 @@ async function main() {
             assert(await evaluate('window.__vfLastFrame.scene.hit_regions.some(hit => hit.action === "view:menu_body")'));
             await captureState("choice-open");
           }
+          if (scene === "plugin-view-studio-recipes-offline") {
+            assert(await evaluate(`!window.__vfLastFrame.scene.hit_regions.some(
+              hit => hit.action === "view:edit")`), "An offline plugin must disable recipe edits");
+            await clickHit("view:button", 's0/1/key:"portrait"');
+            await captureState("recipe-open");
+          }
           const row = {
             scene, theme, width, height, file, bytes: png.length,
             consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore),

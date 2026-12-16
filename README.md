@@ -5,8 +5,7 @@ Native long-context, multimodal and multi-stream inference for Apple silicon.
 Vesperforge runs frontier MoE and dense language models, diffusion image
 generation and super-resolution natively on Apple unified memory. Install the
 prebuilt CLI with Homebrew. Start its OpenAI-compatible server with
-`vesperforge-serve --config serve.toml` in Homebrew v0.0.55, or
-`vesperforge serve --config serve.toml` from source and in v0.0.56 or later.
+`vesperforge serve --config serve.toml` in Homebrew v0.0.56 or later.
 
 <!-- benchmarks:hero -->
 On a single 256 GB Mac Studio, Vesperforge runs Qwen4-35B-A3B at 1M context.
@@ -592,8 +591,7 @@ preserving exact receptive-field halos and global SE statistics across tiles.
 
 ### Production serving daemon (`vesperforge serve`)
 
-With Homebrew v0.0.55, run `vesperforge-serve --config serve.toml`.
-With a source build or v0.0.56 or later, run `vesperforge serve --config serve.toml`.
+With Homebrew v0.0.56 or later, run `vesperforge serve --config serve.toml`.
 For a local source build, use the binary under `target/release`.
 
 ```sh

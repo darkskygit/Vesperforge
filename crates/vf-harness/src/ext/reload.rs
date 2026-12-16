@@ -753,9 +753,9 @@ async fn prepare(
                 let (description, parameters) = tool.presentation();
                 items.push(make(Item::Tool(Arc::new(ServiceTool(entry.clone(), ToolSpec {
                     name: tool.name().into(),
-                    description: description.unwrap_or_else(|| tool.name()).into(),
+                    description: description.expect("validated service tool description").into(),
                     parameters: super::canonicalize_json_keys(
-                        parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                        parameters.expect("validated service tool parameters").clone(),
                     ),
                     class: plugin_exec_class(tool.class()),
                 })))));

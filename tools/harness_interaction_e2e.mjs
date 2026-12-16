@@ -277,6 +277,9 @@ function modelServer(state) {
       const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("Use studio.generate") ? [
         { call: ["studio.generate", { prompt: "Reference portrait", guidance: 9 }] },
         { text: "The reference image is ready." },
+      ] : lastUser.includes("Save a recipe named Window Study") ? [
+        { call: ["studio.create_recipe", { name: "Window Study", prompt: "Morning light on the floor" }] },
+        { text: "Saved the Window Study recipe." },
       ] : lastUser.includes("DETAIL_RUN") ? [
         { think: Array.from({ length: 80 }, (_, i) => `Thought line ${i + 1}.`).join("\n"),
           call: ["bash", { command: "i=1; while [ \"$i\" -le 200 ]; do printf 'check line %03d\\n' \"$i\"; i=$((i+1)); done; exit 3" }] },
@@ -2519,7 +2522,7 @@ async function main() {
     await click("topbar:cmdk");
     await cdp.send("Input.insertText", { text: "Recipes" });
     await click("view:page", "image-studio/recipes");
-    const portrait = 's0/0/key:"portrait"';
+    const portrait = 's0/1/key:"portrait"';
     await click("view:button", portrait);
     await until("dynamic recipe title", () => hasText("Portrait"));
     await click("inspector:maximize");
@@ -2622,6 +2625,28 @@ with sqlite3.connect(sys.argv[1]) as db:
     await click("view:button", "s0/a0");
     await click("view:confirm");
     await until("confirmed recipe deletion", async () => !(await recipe()).value.some(entry => entry.id === "portrait"));
+    await until("recipe deletion returns to the list", () => hit("view:edit", "s0/0"));
+    await click("view:button", 's0/1/key:"coast"');
+    await click("view:button", "s0/a0");
+    await until("last recipe confirmation", () => hasText("Delete Coast?"));
+    await click("view:confirm");
+    await until("empty recipe list", () => hasText("No recipes yet"));
+    await click("view:edit", "s0/0");
+    await cdp.send("Input.insertText", { text: "Evening coast" });
+    await key("Enter", "Enter", 13);
+    await until("new recipe appears", () => hasText("Evening coast"));
+    check((await recipe()).value[0]?.prompt === "", "new recipe keeps the default empty prompt");
+    const viewReads = () => evaluate(`performance.getEntriesByType("resource").filter(entry =>
+      entry.name.endsWith("/plugins/image-studio/view-state")).length`);
+    const recipeRows = async () => (await hits())
+      .filter(({ action, payload }) => action === "view:button" && payload.startsWith("s0/1/key:"));
+    const rowsBeforeChat = (await recipeRows()).length;
+    const readsBeforeChat = await viewReads();
+    await sendPrompt("Save a recipe named Window Study");
+    await until("chat creates a recipe on the open page", async () =>
+      (await recipeRows()).length === rowsBeforeChat + 1 && await hasText("Window Study"));
+    await waitIdle(pluginSession, "the recipe tool turn ends");
+    check(await viewReads() === readsBeforeChat, "the open Recipes page gains the chat recipe without a reload");
     await pluginTab("home-assistant/devices");
     await until("room list", () => hasText("Front Door"));
     await shot("home-devices");

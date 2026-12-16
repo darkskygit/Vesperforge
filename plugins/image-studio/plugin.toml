@@ -8,8 +8,10 @@ entry = "worker.js"
 slots = ["page"]
 tasks = ["vf.image"]
 tools = [
-  { name = "studio.edit_recipe", class = "write" },
-  { name = "studio.delete_recipe", class = "write", confirm = true },
+  { name = "studio.list_recipes", class = "read", description = "List the saved image recipes with their ids, names, prompts and guidance values.", parameters = { type = "object", properties = {}, additionalProperties = false } },
+  { name = "studio.create_recipe", class = "write", description = "Save a new image recipe. Returns its id.", parameters = { type = "object", properties = { name = { type = "string", description = "A short name, at most 80 characters." }, prompt = { type = "string", description = "The image prompt, at most 2000 characters. Leave it out to fill it in later." }, guidance = { type = "number", minimum = 1, maximum = 15, description = "Defaults to 6." } }, required = ["name"], additionalProperties = false } },
+  { name = "studio.edit_recipe", class = "write", description = "Change the name, prompt or guidance of a saved recipe. Pass only the fields to change.", parameters = { type = "object", properties = { id = { type = "string" }, name = { type = "string" }, prompt = { type = "string" }, guidance = { type = "number", minimum = 1, maximum = 15 } }, required = ["id"], additionalProperties = false } },
+  { name = "studio.delete_recipe", class = "write", confirm = true, description = "Delete a saved recipe. This cannot be undone.", parameters = { type = "object", properties = { id = { type = "string" } }, required = ["id"], additionalProperties = false } },
   { name = "studio.generate", class = "write", costly = true, description = "Generate an image from a prompt and guidance value.", parameters = { type = "object", properties = { prompt = { type = "string" }, guidance = { type = "number" } }, required = ["prompt"] } },
 ]
 
@@ -28,7 +30,8 @@ data = { recipes = "docs.workspace.recipes" }
 [[view.spec.sections]]
 kind = "section"
 children = [
-  { kind = "list", source = '$doc.recipes.catalog.value', layout = "rows", key = '$item.id', empty = "No recipes", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.prompt}', leading = "image", action = { kind = "open", target = { kind = "page", id = "recipe", param = '{$item.id}' } } } },
+  { kind = "field", label = "New recipe", control = { kind = "input", value = '""', placeholder = "Name", on_submit = { kind = "invoke", tool = "studio.create_recipe", args = 'object("name", $local.value)' } } },
+  { kind = "list", source = '$doc.recipes.catalog.value', layout = "rows", key = '$item.id', empty = "No recipes yet", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.prompt}', leading = "image", action = { kind = "open", target = { kind = "page", id = "recipe", param = '{$item.id}' } } } },
 ]
 
 [[view]]
@@ -53,11 +56,11 @@ data = { recipes = "docs.workspace.recipes" }
 [[view.spec.sections]]
 kind = "section"
 actions = [
-  { kind = "button", label = "Delete", action = { kind = "invoke", tool = "studio.delete_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev)' } },
+  { kind = "button", label = "Delete", action = { kind = "invoke", tool = "studio.delete_recipe", args = 'object("id", $doc.recipe_id)' } },
   { kind = "button", label = "Generate", primary = true, action = { kind = "compose", text = 'Use studio.generate to generate this image with guidance {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance}: {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt}' } },
 ]
 children = [
-  { kind = "field", label = "Name", control = { kind = "input", value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name', placeholder = "Recipe name", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "name", "value", $local.value)' } } },
-  { kind = "field", label = "Prompt", control = { kind = "input", multiline = true, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt', placeholder = "Describe the image", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "prompt", "value", $local.value)' } } },
-  { kind = "field", label = "Guidance", control = { kind = "number", min = 1.0, max = 15.0, step = 0.5, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance', on_change = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "guidance", "value", $local.value)' } } },
+  { kind = "field", label = "Name", control = { kind = "input", value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name', placeholder = "Recipe name", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "name", $local.value)' } } },
+  { kind = "field", label = "Prompt", control = { kind = "input", multiline = true, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt', placeholder = "Describe the image", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "prompt", $local.value)' } } },
+  { kind = "field", label = "Guidance", control = { kind = "number", min = 1.0, max = 15.0, step = 0.5, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance', on_change = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "guidance", $local.value)' } } },
 ]

@@ -159,6 +159,18 @@ impl ValidatedManifest {
                 return Err(Diagnostic::new("/service", "declare the service once"));
             }
         }
+        for (i, tool) in capabilities.tools.iter().enumerate() {
+            let (description, parameters) = tool.presentation();
+            let object_schema = |schema: &Value| schema["type"] == "object";
+            if capabilities.service.is_some() {
+                if description.is_none_or(|text| text.trim().is_empty()) || !parameters.is_some_and(object_schema) {
+                    return Err(Diagnostic::new("/capabilities/tools",
+                        "service plugin tools require a description and an object parameters schema"));
+                }
+            } else if parameters.is_some_and(|schema| !object_schema(schema)) {
+                return Err(Diagnostic::new(format!("/capabilities/tools/{i}/parameters"), "expected an object schema"));
+            }
+        }
         if !capabilities.tasks.is_empty() && (argv.is_none() && entry.is_none() || capabilities.tools.is_empty()) {
             return Err(Diagnostic::new("/capabilities/tasks", "backend tasks require a process tool"));
         }
@@ -425,9 +437,6 @@ fn decode_tool(value: toml::Value, pointer: String) -> Result<PluginTool, Diagno
     }
     for domain in domains {
         check_name(&format!("{pointer}/confirm_domains"), domain)?;
-    }
-    if tool.presentation().1.is_some_and(|schema| schema["type"] != "object") {
-        return Err(Diagnostic::new(format!("{pointer}/parameters"), "expected an object schema"));
     }
     Ok(tool)
 }

@@ -30,23 +30,35 @@ workspace = ["recipes"]
 user = ["private"]
 [[capabilities.tools]]
 name = "ha_call_service"
+description = "Run the ha_call_service fixture."
+parameters = { type = "object", properties = {} }
 class = "actuate"
 confirm_domains = ["lock"]
 [[capabilities.tools]]
 name = "inspect"
+description = "Run the inspect fixture."
+parameters = { type = "object", properties = {} }
 class = "read"
 [[capabilities.tools]]
 name = "publish"
+description = "Run the publish fixture."
+parameters = { type = "object", properties = {} }
 class = "read"
 [[capabilities.tools]]
 name = "generate"
+description = "Run the generate fixture."
+parameters = { type = "object", properties = {} }
 class = "write"
 [[capabilities.tools]]
 name = "costly"
+description = "Run the costly fixture."
+parameters = { type = "object", properties = {} }
 class = "write"
 costly = true
 [[capabilities.tools]]
 name = "erase"
+description = "Run the erase fixture."
+parameters = { type = "object", properties = {} }
 class = "write"
 confirm = true
 "#;
@@ -441,4 +453,285 @@ async fn m5_waiting_job_stages_and_generation_only_receipt_ms() {
         drop(clock);
         assert!(clock_guard.await.unwrap().is_err());
     }
+}
+
+const STUDIO: &str = "image-studio";
+const HOME: &str = "home-assistant";
+
+async fn reference_kernel() -> (tempfile::TempDir, SessionKernel, SessionAddr) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("workspace");
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    for (id, entry) in [(STUDIO, "worker.js"), (HOME, "service.js")] {
+        let path = PathBuf::from(".vf/plugins").join(id);
+        let target = root.join(&path);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::copy(source.join(id).join("plugin.toml"), target.join("plugin.toml")).unwrap();
+        let mut script = std::fs::read_to_string(source.join(id).join(entry)).unwrap();
+        if id == HOME {
+            // Fix the worker clock only here. The seed stays inside record retention on every host.
+            script.insert_str(0, "Date.now = () => 4102444800000\n");
+        }
+        std::fs::write(target.join(entry), script).unwrap();
+        let preview = PluginPreview::read(&root, &path).unwrap();
+        trust.grant(&root, id, &preview.content_hash).unwrap();
+    }
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
+    (dir, kernel, addr)
+}
+
+fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>) {
+    use vf_harness_proto::expr::{EvalBudget, EvalContext, TemplateSegment, eval_expr, eval_parsed, parse_template};
+    use vf_harness_proto::view::view_text;
+
+    fn check(value: &Value, ctx: &EvalContext<'_>) {
+        let budget = EvalBudget::default();
+        match value {
+            Value::Object(object) if value["kind"] == "list" => {
+                for (key, value) in object {
+                    if !matches!(key.as_str(), "template" | "key" | "group_by") {
+                        check(value, ctx);
+                    }
+                }
+                let source = value["source"].as_str().unwrap();
+                let rows = eval_expr(source, ctx, &budget).unwrap();
+                for item in rows.as_array().unwrap() {
+                    let row = EvalContext { item: Some(item), ..*ctx };
+                    for key in ["key", "group_by", "template"] {
+                        check(&value[key], &row);
+                    }
+                }
+                if rows.as_array().unwrap().is_empty() {
+                    assert!(value["empty"].as_str().is_some_and(|text| !text.is_empty()));
+                }
+            }
+            Value::Object(object) => object.values().for_each(|value| check(value, ctx)),
+            Value::Array(items) => items.iter().for_each(|value| check(value, ctx)),
+            Value::String(text) if ["$doc.", "$item.", "$local."].iter().any(|root| text.contains(root)) => {
+                let present = |value: Value| {
+                    fn missing(value: &Value) -> bool {
+                        match value {
+                            Value::Null => true,
+                            Value::Object(items) => items.values().any(missing),
+                            Value::Array(items) => items.iter().any(missing),
+                            _ => false,
+                        }
+                    }
+                    assert!(!missing(&value), "{text}: {value} in {}", ctx.doc);
+                };
+                if text.contains('{') {
+                    let template = text.replace("${", "{");
+                    let template = template.replace('{', "${");
+                    for segment in parse_template(&template, &budget).unwrap() {
+                        if let TemplateSegment::Expr(expr) = segment {
+                            present(eval_parsed(&expr, ctx, &budget).unwrap());
+                        }
+                    }
+                    assert!(view_text(text, ctx).is_some(), "{text}");
+                } else {
+                    present(eval_expr(text, ctx, &budget).unwrap());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut doc = json!({});
+    for (alias, source) in view["data"].as_object().into_iter().flatten() {
+        let source = source.as_str().unwrap();
+        doc[alias] = match source.split_once('.') {
+            Some(("docs", key)) => data["workspace_docs"][key.strip_prefix("workspace.").unwrap()].clone(),
+            Some(("state", key)) => data["live_state"][key].clone(),
+            Some(("records", key)) => data["recent_records"][key].clone(),
+            _ if source == "receipts" => data["recent_receipts"].clone(),
+            _ => panic!("unknown fixture data source {source}"),
+        };
+    }
+    if let Some(param) = param { doc[view["param"].as_str().unwrap()] = json!(param); }
+    let ctx = EvalContext { doc: &doc, local: &json!({"value": 6}), item: None };
+    assert!(view_text(view["title"].as_str().unwrap(), &ctx).is_some());
+    check(&view["spec"], &ctx);
+}
+
+#[tokio::test]
+async fn reference_plugins_match_canonical_fixture_and_bindings() {
+    let (_dir, kernel, addr) = reference_kernel().await;
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let mut states = serde_json::Map::new();
+    for id in [STUDIO, HOME] {
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = kernel.plugin_view_state(&addr.session, id).await.unwrap();
+                let seeded = if id == STUDIO {
+                    state["workspace_docs"]["recipes"]["catalog"]["value"].as_array().is_some_and(|rows| rows.len() == 2)
+                } else {
+                    state["live_state"]["devices"].as_array().is_some_and(|rows| rows.len() == 5)
+                        && state["recent_records"]["events"].as_array().is_some_and(|rows| rows.len() == 64)
+                };
+                if seeded && state["service_health"]["state"] == "running" { break state; }
+                events.next().await.expect("reference plugin view event");
+            }
+        }).await.unwrap_or_else(|_| panic!("{id} did not publish its fixture state"));
+        states.insert(id.into(), state);
+    }
+    let mut plugins = kernel.snapshot(&addr).unwrap().plugins;
+    kernel.shutdown().await;
+    plugins.sort_by(|a, b| a["plugin_id"].as_str().cmp(&b["plugin_id"].as_str()));
+    assert_eq!(plugins.len(), 2);
+    let images: Vec<_> = ["a1", "b2", "c3", "d4", "e5"].into_iter().enumerate().map(|(i, hash)| {
+        json!({"call_node_id": 5 - i, "created_ms": 50 - i, "attachments": [{"blob_hash": hash.repeat(32)}]})
+    }).collect();
+    let overlays = json!({
+        "gallery": {"recent_receipts": images},
+        "gallery_empty": {"recent_receipts": []},
+        "recipes_empty": {"workspace_docs": {"recipes": {"catalog": {"rev": 2, "value": []}}}},
+        "offline": {"service_health": {"state": "starting"}},
+        "isolated": {"service_health": {"state":"quarantined", "crash_count":5, "span_s":21,
+            "reason":"service exited", "stderr":""}}
+    });
+    for plugin in &mut plugins {
+        let id = plugin["plugin_id"].as_str().unwrap();
+        for view in plugin["views"].as_array().unwrap() {
+            let param = match view["id"].as_str().unwrap() {
+                "recipe" => Some("portrait"),
+                "device" => Some("lock.front_door"),
+                _ => None,
+            };
+            let base = &states[id];
+            assert_reference_bindings(view, base, param);
+            let variants: &[&str] = match view["id"].as_str().unwrap() {
+                "gallery" => &["gallery", "gallery_empty"],
+                "recipes" => &["recipes_empty"],
+                "devices" | "events" | "device" => &["offline", "isolated"],
+                _ => &[],
+            };
+            for variant in variants {
+                let mut data = base.clone();
+                data.as_object_mut().unwrap().extend(overlays[variant].as_object().unwrap().clone());
+                assert_reference_bindings(view, &data, param);
+            }
+        }
+        // Keep the registration portable across workspaces.
+        let entry = plugin.as_object_mut().unwrap();
+        entry.remove("plugin_path");
+        entry.remove("manifest_path");
+    }
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&json!({
+        "plugins": plugins, "view_state": states, "overlays": overlays
+    })).unwrap());
+    let fixture = "reference-plugins.json";
+    if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
+        std::fs::write(PathBuf::from(dir).join(fixture), rendered).unwrap();
+    } else {
+        assert_eq!(rendered, include_str!("../../../web/fixtures/plugins/reference-plugins.json"), "{fixture}");
+    }
+}
+
+#[tokio::test]
+async fn image_studio_can_edit_and_rebuild_an_empty_catalog() {
+    use vf_harness::kernel::plugin_views::UiCall;
+    let (_dir, kernel, addr) = reference_kernel().await;
+    let call = |tool: &str, op: &str, args, confirmed| {
+        kernel.plugin_ui_call(addr.session.clone(), STUDIO.into(), UiCall {
+            tool: format!("studio.{tool}"), op_id: op.into(), args, confirmed,
+        })
+    };
+    let list = || async {
+        let reply = call("list_recipes", "", json!({}), false).await.unwrap();
+        assert_eq!(reply["is_error"], false);
+        serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(list().await.as_array().unwrap().len(), 2);
+    let created = call("create_recipe", "create", json!({"name":" Dusk "}), false).await.unwrap();
+    let rows = list().await;
+    let id = rows[0]["id"].as_str().unwrap();
+    assert_eq!(created["content"], format!("Saved recipe Dusk with id {id}"));
+    assert_eq!(rows[0], json!({"id":id,"name":"Dusk","prompt":"","guidance":6}));
+
+    let edited = call("edit_recipe", "edit", json!({"id":id,"prompt":"Light through the window"}), false).await.unwrap();
+    assert_eq!(edited["content"], "Saved recipe Dusk");
+    assert_eq!(list().await[0], json!({"id":id,"name":"Dusk","prompt":"Light through the window","guidance":6}));
+    let bad = call("edit_recipe", "invalid", json!({"id":id,"guidance":16}), false).await.unwrap();
+    assert_eq!(bad, json!({"is_error":true,"content":"Guidance must be a number from 1 to 15"}));
+    let unconfirmed = call("delete_recipe", "delete-dusk", json!({"id":id}), false).await.unwrap();
+    assert_eq!(unconfirmed["reason"], "this action cannot be undone");
+    for recipe in [id, "portrait", "coast"] {
+        let deleted = call("delete_recipe", &format!("delete-{recipe}"), json!({"id":recipe}), true).await.unwrap();
+        assert_eq!(deleted["is_error"], false);
+    }
+    assert_eq!(list().await, json!([]));
+    call("create_recipe", "rebuild", json!({"name":"Dusk"}), false).await.unwrap();
+    let rows = list().await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_ne!(rows[0]["id"], id);
+    kernel.shutdown().await;
+}
+
+#[test]
+fn image_studio_recipe_replies_match_their_contract() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = include_str!("../../../plugins/image-studio/worker.js");
+    let cases = [
+        ("list_recipes", json!({}), 0, "[]", false),
+        ("create_recipe", json!({"name":"Dusk"}), 0, "Saved recipe Dusk with id recipe-2", false),
+        ("edit_recipe", json!({"id":"recipe-2","prompt":"A quiet coast"}), 1, "Saved recipe Dusk", false),
+        ("delete_recipe", json!({"id":"recipe-2"}), 0, "Deleted recipe Dusk", false),
+        ("delete_recipe", json!({"id":"missing"}), 0, "No recipe has the id missing", true),
+        ("create_recipe", json!({"name":"  "}), 0, "A recipe name is required", true),
+        ("create_recipe", json!({"name":"x".repeat(81)}), 0, "A recipe name can have at most 80 characters", true),
+        ("create_recipe", json!({"name":"Dusk","prompt":"x".repeat(2001)}), 0, "A prompt can have at most 2000 characters", true),
+        ("create_recipe", json!({"name":"Dusk","guidance":16}), 0, "Guidance must be a number from 1 to 15", true),
+        ("edit_recipe", json!({"id":"saved"}), 0, "Pass a name, a prompt or a guidance value to change", true),
+        ("create_recipe", json!({"name":"Dusk"}), 2, "The recipes changed while saving. Try again.", true),
+        ("create_recipe", json!({"name":"Dusk"}), 0, "The catalog holds 100 recipes. Delete one first.", true),
+    ];
+    context.with(|ctx| {
+        ctx.eval::<(), _>(r#"
+            const exports = {}
+            const frames = []
+            const host = { send: frame => frames.push(JSON.parse(frame)) }
+            let catalog = { rev: 1, value: [] }
+            function invoke(tool, args, conflicts) {
+              exports.service({ id: 1, method: "tool.call", params: { name: "studio." + tool, args } })
+              while (frames.length > 0) {
+                const frame = frames.shift()
+                if (!frame.method) return JSON.stringify(frame.result)
+                if (frame.method === "docs.get") {
+                  exports.service({ id: frame.id, result: catalog })
+                } else if (frame.method === "docs.put") {
+                  if (frame.params.expected_rev !== catalog.rev) throw new Error("unexpected revision")
+                  if (conflicts > 0) {
+                    conflicts--
+                    catalog = { ...catalog, rev: catalog.rev + 1 }
+                    exports.service({ id: frame.id, error: { message: "plugin document revision changed" } })
+                  } else {
+                    catalog = { rev: catalog.rev + 1, value: frame.params.value }
+                    exports.service({ id: frame.id, result: catalog })
+                  }
+                } else throw new Error(frame.method)
+              }
+            }
+        "#).unwrap();
+        ctx.eval::<(), _>(script).unwrap();
+        for (tool, args, conflicts, content, is_error) in cases {
+            if args["id"] == "saved" {
+                ctx.eval::<(), _>(r#"catalog.value = [{ id: "saved", name: "Saved", prompt: "", guidance: 6 }]"#).unwrap();
+            }
+            if content == "The catalog holds 100 recipes. Delete one first." {
+                ctx.eval::<(), _>(r#"catalog.value = Array.from({ length: 100 }, (_, i) => ({ id: "saved-" + i }))"#).unwrap();
+            }
+            let rendered: String = ctx.eval(format!("invoke({tool:?}, {args}, {conflicts})")).unwrap();
+            let reply = serde_json::from_str::<Value>(&rendered).unwrap();
+            assert_eq!(reply, json!({"content":content,"is_error":is_error}), "{tool} {args}");
+        }
+    });
 }

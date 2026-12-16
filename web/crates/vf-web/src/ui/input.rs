@@ -81,8 +81,9 @@ pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measu
         };
         scene.push_anchor(DomAnchor::ephemeral_input(id, purpose, rect.inset(7.0, if multiline { 6.0 } else { 0.0 }), placeholder, text));
     } else {
-        scene.fill_rect(rect, pal.well, R_CHIP);
-        scene.stroke_rect(rect, pal.line2, 1.0, R_CHIP, false);
+        let opacity = if disabled { 0.55 } else { 1.0 };
+        scene.fill_rect(rect, pal.well.faded(opacity), R_CHIP);
+        scene.stroke_rect(rect, pal.line2.faded(opacity), 1.0, R_CHIP, false);
         let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
         let label = if text.is_empty() { placeholder } else { text };
         let w = (rect.w - 14.0).max(1.0);
@@ -93,7 +94,7 @@ pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measu
         let top = rect.y + if multiline { 6.0 } else { (rect.h - tm.line_height) * 0.5 };
         for (index, line) in lines.into_iter().take(limit).enumerate() {
             super::label(scene, rect.x + 7.0, top + index as f32 * tm.line_height,
-                line, if disabled || text.is_empty() { pal.fg3 } else { pal.fg1 },
+                line, if disabled { pal.fg3.faded(opacity) } else if text.is_empty() { pal.fg3 } else { pal.fg1 },
                 tm, FontWeight::Regular, w);
         }
     }

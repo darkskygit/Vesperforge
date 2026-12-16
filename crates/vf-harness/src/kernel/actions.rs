@@ -1482,10 +1482,14 @@ retention_days = 14
 max_mb = 32
 [[capabilities.tools]]
 name = "device_set"
+description = "Set a device."
+parameters = {{ type = "object", properties = {{}} }}
 class = "actuate"
 confirm_domains = ["lock", "alarm"]
 [[capabilities.tools]]
 name = "light_set"
+description = "Set a light."
+parameters = {{ type = "object", properties = {{}} }}
 class = "actuate"
 "#);
         let manifest = Manifest::parse(&source).unwrap();

@@ -457,6 +457,11 @@ pub fn validate_view_title(title: &str, parameterized: bool) -> Result<(), &'sta
 }
 
 impl PluginView {
+    pub fn has_resolved_param_title(&self, ctx: &EvalContext<'_>) -> bool {
+        self.param.is_none() || !self.title.contains('{')
+            || view_text(&self.title, ctx).is_some_and(|title| !title.trim().is_empty())
+    }
+
     pub fn resolved_title<'a>(&'a self, ctx: &EvalContext<'_>) -> std::borrow::Cow<'a, str> {
         if self.param.is_none() { return self.title.as_str().into(); }
         if let Some(title) = view_text(&self.title, ctx).filter(|s| !s.trim().is_empty()) {

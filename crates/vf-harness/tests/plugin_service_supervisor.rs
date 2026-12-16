@@ -39,8 +39,13 @@ autostart = true
 health_interval_ms = 60000
 [capabilities]
 state = true
-tools = ["inspect"]
+tools = [{ name = "inspect", class = "write", description = "Inspect the service.", parameters = { type = "object", properties = {} } }]
 "#;
+
+fn with_tools(tools: &str) -> String {
+    let (header, _) = MANIFEST.rsplit_once("\ntools = ").unwrap();
+    format!("{header}\n{tools}")
+}
 
 struct IdleModel;
 
@@ -147,7 +152,7 @@ async fn backoff_quarantine_reload_and_shutdown_leave_zero_orphans() {
     let (clock, hold_clock) = std::sync::mpsc::channel::<()>();
     let clock_guard = tokio::task::spawn_blocking(move || hold_clock.recv());
     let (signal, mut signals) = mpsc::unbounded_channel();
-    let manifest = MANIFEST.replace("tools = [\"inspect\"]", r#"
+    let manifest = with_tools(r#"
 tasks = ["vf.image"]
 sandbox = "workspace-write"
 [[capabilities.tools]]
@@ -158,6 +163,8 @@ parameters = { type = "object", properties = { job = { type = "string" } } }
 [[capabilities.tools]]
 name = "operate"
 class = "actuate"
+description = "Operate the device."
+parameters = { type = "object", properties = {} }
 confirm_domains = ["lock"]
 "#);
     let script = LIFECYCLE.replace("*'\"service.shutdown\"'*) exit 0 ;;", r#"
@@ -370,8 +377,10 @@ done
 "#;
 
 #[test]
-fn manifest_accepts_legacy_tools_and_rejects_unsafe_endpoints() {
-    let manifest = Manifest::parse(MANIFEST).unwrap();
+fn manifest_accepts_process_tool_names_and_rejects_unsafe_service_endpoints() {
+    let process = with_tools(r#"tools = ["inspect"]"#)
+        .replace("[service]\nautostart = true\nhealth_interval_ms = 60000\n", "");
+    let manifest = Manifest::parse(&process).unwrap();
     assert_eq!(manifest.capabilities.tools[0].name(), "inspect");
     assert_eq!(manifest.capabilities.tools[0].class(), vf_harness_proto::ext::PluginToolClass::Write);
     for endpoint in ["*.local:8123", "host:0", "host", "0.0.0.0:1", "[::]:1", "169.254.0.0/16:80", "[fe80::1]:80", "224.0.0.1:80", "64.0.0.0/2:80", "128.0.0.0/1:80", "[fc00::/6]:80"] {
@@ -388,13 +397,19 @@ fn manifest_accepts_legacy_tools_and_rejects_unsafe_endpoints() {
     }
     let reserved = format!("{MANIFEST}\n[capabilities.records]\nstreams = [\"_host.control\"]");
     assert_eq!(Manifest::parse(&reserved).unwrap_err().pointer, "/capabilities/records/streams");
-    let invalid = MANIFEST.replace("tools = [\"inspect\"]", r#"
-[[capabilities.tools]]
-name = "inspect"
-class = "read"
-parameters = { type = "array" }
-"#);
-    assert_eq!(Manifest::parse(&invalid).unwrap_err().pointer, "/capabilities/tools/0/parameters");
+    for tools in [
+        r#"tools = ["inspect"]"#,
+        r#"tools = [{ name = "inspect", class = "read", description = "Inspect." }]"#,
+        r#"tools = [{ name = "inspect", class = "read", description = "  ", parameters = { type = "object" } }]"#,
+        r#"tools = [{ name = "inspect", class = "read", description = "Inspect.", parameters = { type = "array" } }]"#,
+    ] {
+        let invalid = with_tools(tools);
+        for manifest in [invalid.clone(), invalid.replace("run = [\"./worker\"]", "entry = \"worker.js\"")] {
+            let error = Manifest::parse(&manifest).unwrap_err();
+            assert_eq!(error.pointer, "/capabilities/tools");
+            assert_eq!(error.message, "service plugin tools require a description and an object parameters schema");
+        }
+    }
     let js = MANIFEST.replace("run = [\"./worker\"]", "entry = \"worker.js\"");
     assert_eq!(Manifest::parse(&format!("{js}\n[capabilities.network]\nraw_sockets = true")).unwrap_err().pointer,
         "/capabilities/network/raw_sockets");

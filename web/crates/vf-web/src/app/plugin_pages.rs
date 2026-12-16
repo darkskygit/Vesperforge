@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vf_harness_proto::events::{PluginViewPatch, ServiceHealthView};
+use vf_harness_proto::{events::{PluginViewPatch, ServiceHealthView}, expr::EvalContext};
 
 use super::VfWebApp;
 use crate::{
     inspector::RightStageMode,
     state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone},
-    view_renderer::instance,
+    view_renderer::{document, instance},
 };
 
 const RECEIPT_PAGE: usize = 64;
@@ -153,7 +153,7 @@ impl VfWebApp {
         }
     }
 
-    pub(super) fn prepare_plugin_frame(&mut self) {
+    pub(crate) fn prepare_plugin_frame(&mut self) {
         let enabled: BTreeSet<_> = self.state.plugin_pages().map(|(plugin, _)| plugin.plugin_id.clone()).collect();
         self.state.plugin_view_data.retain(|id, _| enabled.contains(id));
         self.plugin_views.loading.retain(|id, _| enabled.contains(id));
@@ -184,6 +184,29 @@ impl VfWebApp {
             }
             for (_, patch) in buffered { self.state.apply_plugin_view_patch(patch); }
             for (id, (payload, replay)) in ready { self.apply_plugin_view_state(id, payload, replay); }
+        }
+        if let RightStageMode::PluginPanel { plugin_id, view_id, param: Some(param) } = &self.right_stage
+            && !self.plugin_views.loading(plugin_id) && !self.plugin_views.ready.contains_key(plugin_id)
+            && self.state.plugin_view_data.get(plugin_id).is_some_and(|data| data["plugin_id"] == *plugin_id)
+            && self.state.plugin_pages().find(|(p, view)| p.plugin_id == *plugin_id && view.id == *view_id)
+                .is_some_and(|(plugin, view)| {
+                    if self.state.boundary.record(plugin_id, &plugin.content_hash)
+                        .and_then(|record| record.service_health.as_ref()).is_some_and(|health| *health != ServiceHealthView::Running)
+                    {
+                        return false;
+                    }
+                    let doc = document(&self.state, plugin_id, view, Some(param));
+                    !view.has_resolved_param_title(&EvalContext { doc: &doc, local: &Value::Null, item: None })
+                })
+        {
+            let parent = self.plugin_views.parents.pop().or_else(|| self.state.plugin_pages()
+                .find(|(p, view)| p.plugin_id == *plugin_id && view.param.is_none())
+                .map(|(_, view)| RightStageMode::PluginPanel { plugin_id: plugin_id.clone(), view_id: view.id.clone(), param: None }));
+            if let Some(parent) = parent {
+                self.save_plugin_scroll();
+                self.right_stage = parent;
+                self.restore_plugin_scroll();
+            }
         }
         let active = self.active_plugin().map(str::to_owned);
         if self.address_loading || self.state.connection != ConnectionStatus::Connected || active.is_none() {
@@ -251,7 +274,16 @@ impl VfWebApp {
                     self.plugin_views.confirmation = Some(Confirmation { call, reason: reason.into(), confirm_focused: false });
                     intents.push(ClientIntent::BlurComposer);
                 } else if status != 200 || payload["is_error"] == true {
-                    self.state.toast = Some(ToastMessage { text: "Plugin action failed".into(), tone: ToastTone::Danger });
+                    let content = (payload["is_error"] == true).then(|| payload["content"].as_str()).flatten()
+                        .and_then(|text| text.lines().next()).map(str::trim).filter(|line| !line.is_empty());
+                    let text = if let Some(line) = content {
+                        format!("{}: {line}", call.plugin_title)
+                    } else {
+                        ["/error/message", "/message"].iter().find_map(|path| payload.pointer(path)
+                            .and_then(Value::as_str).filter(|text| !text.trim().is_empty()))
+                            .unwrap_or("Plugin action failed").into()
+                    };
+                    self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 }
             }
         }
@@ -316,6 +348,40 @@ mod tests {
         app.state.register_plugin_entry(registration);
         app.render_frame(1440.0, 900.0, 2.0);
         assert_eq!(app.right_stage, RightStageMode::Details);
+    }
+
+    #[test]
+    fn unresolved_record_waits_for_a_running_service_before_returning_to_the_list() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let registration = serde_json::from_value::<PluginRegistration>(json!({
+            "plugin_id":"home", "content_hash":"test", "origin":"project",
+            "views":[
+                {"id":"devices","title":"Devices","spec":{"sections":[{"kind":"section"}]}},
+                {"id":"device","title":"{$doc.device.name}","param":"id",
+                    "data":{"device":"state.device"},"spec":{"sections":[{"kind":"section"}]}},
+            ]
+        })).unwrap();
+        app.state.register_plugin_entry(registration);
+        let detail = RightStageMode::PluginPanel {
+            plugin_id: "home".into(), view_id: "device".into(), param: Some("lamp".into()),
+        };
+        app.right_stage = detail.clone();
+        app.state.plugin_view_data.insert("home".into(), json!({"plugin_id":"home","live_state":{}}));
+        for health in [
+            ServiceHealthView::Starting,
+            ServiceHealthView::Stopped,
+            ServiceHealthView::Quarantined { crash_count: 5, span_s: 20, reason: "crashed".into(), stderr: String::new() },
+            ServiceHealthView::Running,
+        ] {
+            let running = health == ServiceHealthView::Running;
+            app.queue_plugin_patch(PluginViewPatch { plugin_id: "home".into(), service_health: Some(health), ..Default::default() });
+            app.prepare_plugin_frame();
+            if running {
+                assert!(matches!(&app.right_stage, RightStageMode::PluginPanel { view_id, param: None, .. } if view_id == "devices"));
+            } else {
+                assert_eq!(app.right_stage, detail);
+            }
+        }
     }
 
     #[test]
