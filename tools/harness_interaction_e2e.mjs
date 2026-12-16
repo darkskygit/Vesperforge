@@ -129,11 +129,22 @@ function observeFrames(observeWasmEvents) {
     if (query === "(hover: hover)") Object.defineProperty(media, "matches", { value: true });
     return media;
   };
-  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "" };
+  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "", snapshotLoads: 0 };
   globalThis.vfObserved = observed;
   observeWasmEvents(({ ev }) => {
     if (ev.type === "exec_output_delta") observed.lastOutput = ev.chunk;
   });
+  // A branch snapshot resets the open session's state, so a step that starts before it lands races it.
+  if (location.pathname === "/") {
+    void import(new URL("/pkg/vf_web.js", location.href).href).then(({ WasmClient }) => {
+      const load = WasmClient.prototype.load_snapshot_json;
+      WasmClient.prototype.load_snapshot_json = function (raw) {
+        const out = load.call(this, raw);
+        observed.snapshotLoads += 1;
+        return out;
+      };
+    }, () => {});
+  }
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
@@ -507,6 +518,30 @@ async function main() {
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk, modifiers });
       await waitFrames();
     };
+    // The app times a double Escape with `performance.now()` against `ESCAPE_TWICE_MS` (400 ms).
+    // Pinning that clock puts each press inside or outside the window by construction, so CDP round
+    // trips on a loaded host cannot split a double press. Release keeps the clock monotonic.
+    const ESCAPE_TWICE_MS = 400;
+    const withPinnedClock = async body => {
+      await evaluate(`(() => {
+        const clock = window.vfPinnedClock = { at: Performance.prototype.now.call(performance) };
+        Object.defineProperty(performance, "now", { configurable: true, value: () => clock.at });
+      })()`);
+      try {
+        return await body(ms => evaluate(`window.vfPinnedClock.at += ${ms}`));
+      } finally {
+        await evaluate(`(() => {
+          const last = window.vfPinnedClock.at;
+          delete window.vfPinnedClock;
+          Object.defineProperty(performance, "now", { configurable: true, value: () => {
+            const now = Performance.prototype.now.call(performance);
+            if (now < last) return last;
+            delete performance.now;
+            return now;
+          } });
+        })()`);
+      }
+    };
     const waitIdleFrames = async label => {
       await until(`${label} settled`, async () => {
         const before = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
@@ -622,7 +657,10 @@ async function main() {
     await until("signed in", () => evaluate("document.querySelector('h1')?.textContent === 'Recovery'"));
     const codeSession = await api("/v1/sessions", { cwd: workspace });
     const failSession = await api("/v1/sessions", { cwd: workspace });
-    const open = addr => navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
+    const open = async addr => {
+      await navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
+      await until(`snapshot of ${addr.session}`, () => evaluate("vfObserved.snapshotLoads > 0"));
+    };
 
     const dragReplyAcrossCode = async () => {
       const points = await evaluate(`(() => {
@@ -1538,9 +1576,15 @@ async function main() {
     await until("last prompt in the tree", () => hit("nav:row", String(last.id)));
     await key("Escape", "Escape", 27);
     await until("tree closed", async () => !(await hit("nav:panel")));
-    await key("Escape", "Escape", 27);
-    assert(!(await hit("nav:panel")), "one Escape only leaves the composer");
-    await key("Escape", "Escape", 27);
+    await withPinnedClock(async advance => {
+      await key("Escape", "Escape", 27);
+      assert(!(await hit("nav:panel")), "one Escape only leaves the composer");
+      await advance(ESCAPE_TWICE_MS + 1);
+      await key("Escape", "Escape", 27);
+      assert(!(await hit("nav:panel")), "a second Escape after the window does not open the tree");
+      await advance(ESCAPE_TWICE_MS);
+      await key("Escape", "Escape", 27);
+    });
     await until("double Escape selects the last prompt", async () => await treeSearch() && await hasText("Leaves 1 turn"));
     await key("ArrowUp", "ArrowUp", 38);
     await until("rewind preview includes two turns and a file", async () =>
@@ -2380,8 +2424,12 @@ async function main() {
       el.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     await until("fs dirs completion list shown", () => hit("launchpad:ws_pick", "0"));
+    // The switch reloads the branch snapshot, which replaces the model catalog. The mocked catalog
+    // below goes in only after that reload has landed.
+    const snapshotLoads = await evaluate("vfObserved.snapshotLoads");
     await click("launchpad:ws_pick", "0");
     await until("workspace switched in place to libWeb", async () => (await listed(wsSession)).workspace === libWeb);
+    await until("the switched workspace snapshot is loaded", () => evaluate(`vfObserved.snapshotLoads > ${snapshotLoads}`));
 
     // Empty model catalog and unreachable engine states with visibility-driven auto-recovery.
     await evaluate(`(() => {
@@ -2527,8 +2575,10 @@ async function main() {
     check(await evaluate("vfObserved.frame?.title !== 'Solo control session'"),
       "the team topbar does not use the Solo title");
     await click("topbar:details");
-    await key("Escape", "Escape", 27);
-    await key("Escape", "Escape", 27);
+    await withPinnedClock(async () => {
+      await key("Escape", "Escape", 27);
+      await key("Escape", "Escape", 27);
+    });
     const treeShortcut = () => key("T", "KeyT", 84, (process.platform === "darwin" ? 4 : 2) | 8);
     await treeShortcut();
     const teamHitRegions = await hits();
@@ -2549,8 +2599,10 @@ async function main() {
     await until("read-only member snapshot loaded", () => evaluate(`vfObserved.frame &&
       performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === ${JSON.stringify(memberPath)} &&
       e.responseStatus === 200)`));
-    await key("Escape", "Escape", 27);
-    await key("Escape", "Escape", 27);
+    await withPinnedClock(async () => {
+      await key("Escape", "Escape", 27);
+      await key("Escape", "Escape", 27);
+    });
     await treeShortcut();
     check(!(await hits()).some(({ action }) => /^(?:nav:|branch:|turn:rewind$|topbar:branch$)/.test(action)),
       "read-only member has no tree actions after double Escape and Mod+Shift+T");
