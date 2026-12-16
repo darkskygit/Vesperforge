@@ -38,20 +38,32 @@ inline Array make_identity_pre_mix(int n_tokens, int hc_mult) {
     return mx::broadcast_to(one_hot, {n_tokens, hc_mult});
 }
 
+inline std::array<Array, 4> hc_sinkhorn_inputs(const Array& proj,
+                                               const Array& rsqrt_val,
+                                               const Array& hc_scale,
+                                               const Array& hc_base,
+                                               int n) {
+    auto as_f32 = [](const Array& x) { return x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32); };
+    return {mx::contiguous(as_f32(proj)),
+            mx::contiguous(mx::reshape(as_f32(rsqrt_val), {n})),
+            mx::contiguous(as_f32(hc_scale)),
+            mx::contiguous(as_f32(hc_base))};
+}
+
 // GPU Metal kernel for mHC split + Sinkhorn-20 matching official model.py:950-957 and kernel.py:426-460.
-inline HcMixes hc_split_sinkhorn(const Array& proj,
-                                 const Array& rsqrt_val,
-                                 const Array& hc_scale,
-                                 const Array& hc_base,
-                                 int n,
-                                 const Config& cfg) {
+inline HcMixes hc_split_sinkhorn_scalar(const Array& proj,
+                                        const Array& rsqrt_val,
+                                        const Array& hc_scale,
+                                        const Array& hc_base,
+                                        int n,
+                                        const Config& cfg) {
     const int hc = cfg.hc_mult;
     const int mix_hc = (2 + hc) * hc;
-    auto proj_c = mx::contiguous(proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32));
-    auto rsqrt_c = mx::contiguous(
-        mx::reshape(rsqrt_val.dtype() == mx::float32 ? rsqrt_val : mx::astype(rsqrt_val, mx::float32), {n}));
-    auto scale_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
-    auto base_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
+    if (n == 0) {
+        return {mx::zeros({n, hc}, mx::float32), mx::zeros({n, hc}, mx::float32),
+                mx::zeros({n, hc, hc}, mx::float32)};
+    }
+    const auto [proj_c, rsqrt_c, scale_f32, base_f32] = hc_sinkhorn_inputs(proj, rsqrt_val, hc_scale, hc_base, n);
 
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_hc_split_sinkhorn",
@@ -150,6 +162,113 @@ inline HcMixes hc_split_sinkhorn(const Array& proj,
     return {res[0], res[1], res[2]};
 }
 
+inline HcMixes hc_split_sinkhorn(const Array& proj,
+                                 const Array& rsqrt_val,
+                                 const Array& hc_scale,
+                                 const Array& hc_base,
+                                 int n,
+                                 const Config& cfg) {
+    const int hc = cfg.hc_mult;
+    const bool cpu = mx::default_device() == mx::Device::cpu;
+    if (n == 0 || (!cpu && hc != 4)) {
+        return hc_split_sinkhorn_scalar(proj, rsqrt_val, hc_scale, hc_base, n, cfg);
+    }
+    const auto [proj_c, rsqrt_c, scale_f32, base_f32] = hc_sinkhorn_inputs(proj, rsqrt_val, hc_scale, hc_base, n);
+
+    if (cpu) {
+        auto normalized = mx::multiply(proj_c, mx::reshape(rsqrt_c, {n, 1}));
+        auto affine = [&](int group, int begin, int end) {
+            return mx::add(mx::multiply(mx::slice(normalized, {0, begin}, {n, end}),
+                                        mx::slice(scale_f32, {group}, {group + 1})),
+                           mx::slice(base_f32, {begin}, {end}));
+        };
+        const Array one(1.0f);
+        const Array eps(cfg.hc_eps);
+        auto sigmoid = [&](const Array& x) {
+            return mx::divide(one, mx::add(one, mx::exp(mx::negative(x))));
+        };
+        auto pre = mx::add(sigmoid(affine(0, 0, hc)), eps);
+        auto post = mx::multiply(Array(2.0f), sigmoid(affine(1, hc, 2 * hc)));
+        auto comb = mx::reshape(affine(2, 2 * hc, (2 + hc) * hc), {n, hc, hc});
+        auto ordered_sum = [&](const Array& mat, int axis) {
+            const mx::Shape shape = axis == 1 ? mx::Shape{n, 1, hc} : mx::Shape{n, hc, 1};
+            auto sum = mx::zeros(shape, mx::float32);
+            for (int i = 0; i < hc; ++i) {
+                const mx::Shape lo = axis == 1 ? mx::Shape{0, i, 0} : mx::Shape{0, 0, i};
+                const mx::Shape hi = axis == 1 ? mx::Shape{n, i + 1, hc} : mx::Shape{n, hc, i + 1};
+                sum = mx::add(sum, mx::slice(mat, lo, hi));
+            }
+            return sum;
+        };
+        auto normalize = [&](const Array& mat, int axis) {
+            return mx::divide(mat, mx::add(ordered_sum(mat, axis), eps));
+        };
+        comb = mx::exp(mx::subtract(comb, mx::max(comb, 2, true)));
+        comb = mx::add(mx::divide(comb, ordered_sum(comb, 2)), eps);
+        comb = normalize(comb, 1);
+        for (int it = 1; it < cfg.hc_sinkhorn_iters; ++it) {
+            comb = normalize(normalize(comb, 2), 1);
+        }
+        return {pre, post, comb};
+    }
+
+    static const auto simd_kernel = vf::metal_kernel(
+        "vf_dsv41_hc_split_sinkhorn_simd",
+        {"proj", "rsqrt_val", "hc_scale", "hc_base", "eps_arr"},
+        {"pre_out", "post_out", "comb_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint t = threadgroup_position_in_grid.y;
+        const ushort lane = thread_index_in_simdgroup;
+        const ushort row = lane / 4;
+        const ushort col = lane % 4;
+        const ushort row_start = row * 4;
+        const float eps = eps_arr;
+        const float rs = rsqrt_val[t];
+        const auto m = proj + size_t(t) * 24;
+
+        if (lane < 4) {
+            const float vp = (m[lane] * rs) * hc_scale[0] + hc_base[lane];
+            pre_out[size_t(t) * 4 + lane] = (1.0f / (1.0f + exp(-vp))) + eps;
+            const float vq = (m[lane + 4] * rs) * hc_scale[1] + hc_base[lane + 4];
+            post_out[size_t(t) * 4 + lane] = 2.0f * (1.0f / (1.0f + exp(-vq)));
+        }
+
+        const ushort idx = lane + 8;
+        float v = (m[idx] * rs) * hc_scale[2] + hc_base[idx];
+        float rmax = simd_shuffle(v, row_start);
+        rmax = max(rmax, simd_shuffle(v, row_start + 1));
+        rmax = max(rmax, simd_shuffle(v, row_start + 2));
+        rmax = max(rmax, simd_shuffle(v, row_start + 3));
+        v = exp(v - rmax);
+        v = v / sinkhorn_sum4(v, row_start, 1) + eps;
+        v /= sinkhorn_sum4(v, col, 4) + eps;
+        for (int it = 1; it < ITERS; ++it) {
+            v /= sinkhorn_sum4(v, row_start, 1) + eps;
+            v /= sinkhorn_sum4(v, col, 4) + eps;
+        }
+        comb_out[size_t(t) * 16 + lane] = v;
+        )metal",
+        R"metal(
+        inline float sinkhorn_sum4(float v, ushort first, ushort stride) {
+            #pragma clang fp reassociate(off) contract(off)
+            float sum = 0.0f;
+            sum += simd_shuffle(v, first);
+            sum += simd_shuffle(v, first + stride);
+            sum += simd_shuffle(v, first + 2 * stride);
+            sum += simd_shuffle(v, first + 3 * stride);
+            return sum;
+        }
+        )metal");
+    // One 4x4 matrix per threadgroup so small decode batches can use multiple cores.
+    auto res = simd_kernel({proj_c, rsqrt_c, scale_f32, base_f32, Array(cfg.hc_eps, mx::float32)},
+                           {{n, hc}, {n, hc}, {n, hc, hc}},
+                           {mx::float32, mx::float32, mx::float32},
+                           {16, n, 1}, {16, 1, 1},
+                           {{"ITERS", cfg.hc_sinkhorn_iters}}, std::nullopt, false, {});
+    return {res[0], res[1], res[2]};
+}
+
 // Canonical stock MLX row-independent mHC projection + RMS norm + Sinkhorn-20.
 inline HcMixes hc_mixes_stock(const Array& x,
                               const Array& hc_fn,
@@ -181,7 +300,7 @@ inline HcMixes hc_mixes(const Array& x,
     const int dim = cfg.hidden_size;
     const int k_dim = hc * dim;
     const int mix_hc = (2 + hc) * hc;
-    if ((k_dim % 4096) != 0) {
+    if ((k_dim % 4096) != 0 || mx::default_device() == mx::Device::cpu || n == 0) {
         return hc_mixes_stock(x, hc_fn, hc_scale, hc_base, cfg);
     }
 

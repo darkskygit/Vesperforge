@@ -366,6 +366,85 @@ void test_hc_pre_norm_zero_ulp() {
     std::puts("hc_pre_norm: all BF16 output bits match");
 }
 
+void test_hc_mixes_zero_ulp() {
+    const Config cfg = Config::production_40();
+    const int hc = cfg.hc_mult;
+    const int dim = cfg.hidden_size;
+    const int mixes = (2 + hc) * hc;
+    const auto fn = synth_array({mixes, hc * dim}, mx::float32, 1101u, 0.1f);
+    const auto sc = synth_array({3}, mx::float32, 1102u, 0.4f);
+    const auto bs = synth_array({mixes}, mx::float32, 1103u, 0.2f);
+    const auto h = synth_array({128, hc, dim}, mx::bfloat16, 1104u, 0.5f);
+    const auto projections = synth_array({128, 2 * mixes}, mx::float32, 1107u, 24.0f);
+    const auto inv_norms = synth_array({128}, mx::float32, 1108u, 3.0f);
+    const auto strided_sc = mx::slice(synth_array({6}, mx::float32, 1109u, 0.4f), {1}, {6}, {2});
+    const auto strided_bs = mx::slice(synth_array({2 * mixes}, mx::float32, 1110u, 8.0f),
+                                      {1}, {2 * mixes}, {2});
+    auto check = [](const HcMixes& actual, const HcMixes& expected, const std::string& label) {
+        require_true(compare_exact_f32(actual.pre, expected.pre, label + " pre").equal &&
+                     compare_exact_f32(actual.post, expected.post, label + " post").equal &&
+                     compare_exact_f32(actual.comb, expected.comb, label + " comb").equal,
+                     "hc_mixes bit mismatch: " + label);
+    };
+    const auto check_sinkhorn = [&](const Array& proj, const Array& inv_norm,
+                                    const Array& scale, const Array& base, const Config& config,
+                                    const std::string& label) {
+        const int rows = proj.shape(0);
+        check(hc_split_sinkhorn(proj, inv_norm, scale, base, rows, config),
+              hc_split_sinkhorn_scalar(proj, inv_norm, scale, base, rows, config), label);
+    };
+    for (int rows : {0, 1, 2, 4, 7, 8, 15, 16, 31, 32, 64}) {
+        const auto x = mx::slice(h, {0, 0, 0}, {rows, hc, dim});
+        const auto label = "R=" + std::to_string(rows);
+        check_sinkhorn(mx::contiguous(mx::slice(projections, {0, 0}, {rows, mixes})),
+                       mx::slice(inv_norms, {0}, {rows}), sc, bs, cfg, label + " Sinkhorn contiguous");
+        check_sinkhorn(mx::slice(projections, {0, 1}, {2 * rows, 2 * mixes}, {2, 2}),
+                       mx::slice(inv_norms, {0}, {2 * rows}, {2}), strided_sc, strided_bs, cfg,
+                       label + " Sinkhorn strided");
+        const auto actual = hc_mixes(x, fn, sc, bs, cfg, true);
+        require_true(actual.pre.shape() == mx::Shape{rows, hc} &&
+                     actual.post.shape() == mx::Shape{rows, hc} &&
+                     actual.comb.shape() == mx::Shape{rows, hc, hc}, "hc_mixes output shape: " + label);
+        check(actual, hc_mixes_stock(x, fn, sc, bs, cfg), label);
+        if (rows == 0) continue;
+        const auto strided = mx::slice(h, {0, 0, 0}, {2 * rows, hc, dim}, {2, 1, 1});
+        check(hc_mixes(strided, fn, sc, bs, cfg, true),
+              hc_mixes_stock(mx::contiguous(strided), fn, sc, bs, cfg), label + " strided");
+    }
+
+    // A 96 KiB projection also exercises MLX's device input address space.
+    constexpr int wide_rows = 1024;
+    check_sinkhorn(synth_array({wide_rows, mixes}, mx::float32, 1111u, 24.0f),
+                   synth_array({wide_rows}, mx::float32, 1112u, 3.0f), sc, bs, cfg, "R=1024 Sinkhorn");
+
+    Config three_streams = cfg;
+    three_streams.hc_mult = 3;
+    const int three_mixes = (2 + three_streams.hc_mult) * three_streams.hc_mult;
+    check_sinkhorn(mx::slice(projections, {0, 0}, {4, three_mixes}),
+                   mx::slice(inv_norms, {0}, {4}), sc, mx::slice(bs, {0}, {three_mixes}),
+                   three_streams, "three-stream Sinkhorn fallback");
+
+    const auto gpu = mx::default_device();
+    mx::set_default_device(mx::Device::cpu);
+    try {
+        const auto cpu_h = synth_array({4, hc, dim}, mx::bfloat16, 1105u, 0.5f);
+        const auto cpu_x = mx::slice(cpu_h, {0, 0, 0}, {4, hc, dim}, {2, 1, 1});
+        auto cpu = hc_mixes(cpu_x, fn, sc, bs, cfg, true);
+        check(cpu, hc_mixes_stock(mx::contiguous(cpu_x), fn, sc, bs, cfg), "production CPU and strided");
+        mx::eval({cpu.pre, cpu.post, cpu.comb});
+
+        mx::set_default_device(gpu);
+        const auto metal = hc_mixes(cpu_x, fn, sc, bs, cfg, true);
+        require_true(mx::allclose(cpu.pre, metal.pre, 1e-5f, 1e-6f).item<bool>(), "CPU/GPU pre mix tolerance");
+        require_true(mx::allclose(cpu.post, metal.post, 1e-5f, 1e-6f).item<bool>(), "CPU/GPU post mix tolerance");
+        require_true(mx::allclose(cpu.comb, metal.comb, 1e-5f, 1e-6f).item<bool>(), "CPU/GPU comb mix tolerance");
+    } catch (...) {
+        mx::set_default_device(gpu);
+        throw;
+    }
+    std::puts("hc_mixes: scalar bit parity and CPU/GPU tolerance passed");
+}
+
 void bench_hc_pre_norm() {
     constexpr int calls = 81;
     constexpr int dim = 5120;
@@ -5951,6 +6030,7 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
+        test_hc_mixes_zero_ulp();
         test_rms_norm_zero_ulp();
         test_swiglu_clamped_zero_ulp();
         test_layer_rope_constants_zero_ulp();
