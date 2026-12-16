@@ -380,11 +380,13 @@ impl Generation {
 /// Mirrors `vf_dsv41_copy_batch_step` in `native/text.cpp`.
 fn dsv41_max_reachable_rows(width: usize, cohort_copy_enabled: bool) -> usize {
     if !cohort_copy_enabled || width < 2 {
-        width
-    } else if width <= 4 {
-        16
-    } else {
-        (width * 6).min(128)
+        return width;
+    }
+    match width {
+        2 => 12,
+        3 => 15,
+        4 => 16,
+        _ => (width * 6).min(128),
     }
 }
 
@@ -5692,19 +5694,20 @@ fn ernie55_batch_prompt_keeps_tool_mode_and_reasoning_tokens() {
 #[test]
 fn dsv41_verify_nax_narrow_plain_strips_while_wide_cohort_and_rows_admit() {
     let plan = Plan::C_DS41_VERIFY_NAX;
-    // Plain decode below 32 lanes and single-lane copy never mark lossy or emit bit 25.
-    for width in [1usize, 16, 31] {
+    // Plain decode below 16 lanes and single-lane copy stay exact.
+    for width in [1usize, 4, 15] {
         assert!(plan.for_active_decode_width(width, false).for_verify_rows(width).for_decode().is_exact());
     }
     assert!(plan.for_decode().without(Plan::C_DS41_VERIFY_NAX).is_exact());
-    // Cohort verify at W=16 with R=32 keeps bit 25 active when total rows reach 32.
-    assert_eq!(plan.for_decode().for_verify_rows(31), Plan::EXACT);
-    assert_eq!(plan.for_decode().for_verify_rows(32), plan);
-    assert_eq!(plan.for_active_decode_width(32, false).for_verify_rows(32), plan);
+    // Cohort verify admits 16 target rows even with four active lanes.
+    assert_eq!(plan.for_decode().for_verify_rows(15), Plan::EXACT);
+    assert_eq!(plan.for_decode().for_verify_rows(dsv41_max_reachable_rows(4, true)), plan);
+    assert_eq!(plan.for_active_decode_width(16, false).for_verify_rows(16), plan);
     // Non-NAX devices strip bit 25 at admission.
     assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, false), Plan::EXACT);
     assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, true), plan);
-    assert_eq!(dsv41_max_reachable_rows(2, true), 16);
+    assert_eq!(dsv41_max_reachable_rows(2, true), 12);
+    assert_eq!(dsv41_max_reachable_rows(3, true), 15);
     assert_eq!(dsv41_max_reachable_rows(4, true), 16);
     assert_eq!(dsv41_max_reachable_rows(16, true), 96);
     assert_eq!(dsv41_max_reachable_rows(16, false), 16);
@@ -5752,12 +5755,13 @@ fn dsv41_verify_nax_w2_hidden_reasoning_skips_frontier_and_receipt_bit() {
 
 #[cfg(test)]
 #[test]
-fn dsv41_verify_nax_w31_short_tail_keeps_frontier_and_w16_observe_margins_skips() {
+fn dsv41_verify_nax_frontier_tracks_reachable_rows() {
     let fixture = bailing_fixture::session_fixture("batch-dsv41-r4-frontier", false, false);
     let model = TextModel::load(fixture.root()).unwrap();
     let chat = Chat::load(fixture.root()).unwrap();
 
-    for (width, observe_margins, expect_frontier) in [(31usize, false, true), (16usize, true, false)] {
+    let observe_margins = true;
+    for (width, expect_frontier) in [(15usize, false), (16, true)] {
         let mut output = Vec::new();
         let mut run = Run {
             observer: &mut (),

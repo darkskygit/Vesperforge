@@ -3917,16 +3917,16 @@ mod tests {
     }
 
     #[test]
-    fn dsv41_verify_nax_plain_decode_strips_below_32_and_preserves_wide_cohorts() {
+    fn dsv41_verify_nax_plain_decode_activates_at_16_rows() {
         let plan = Plan::C_DS41_VERIFY_NAX;
-        assert_eq!(lossy_lanes(&[plan], &[false]), vec![false]);
-        assert_eq!(lossy_lanes(&vec![plan; 16], &vec![false; 16]), vec![false; 16]);
-        assert_eq!(lossy_lanes(&vec![plan; 31], &vec![false; 31]), vec![false; 31]);
-        assert_eq!(lossy_lanes(&vec![plan; 32], &vec![false; 32]), vec![true; 32]);
-        // Cohort verify at W=16 keeps bit 25 eligible so total_rows >= 32 can activate it.
+        for (width, lossy) in [(1, false), (15, false), (16, true), (31, true), (32, true)] {
+            assert_eq!(lossy_lanes(&vec![plan; width], &vec![false; width]), vec![lossy; width],
+                       "plain decode width {width}");
+        }
+        // Keep the plan on four lanes so cohort verification can activate it at 16 rows.
         assert_eq!(
-            precision::effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false),
-            vec![plan; 16],
+            precision::effective_decode_plans_with_nax_guard(&[plan; 4], |_| false),
+            vec![plan; 4],
         );
     }
 }

@@ -40,6 +40,7 @@ use vesperforge::{
 };
 
 const DEEPSEEK_WIDE_ROWS: usize = Plan::DSV41_VERIFY_NAX_MIN_ROWS;
+const DEEPSEEK_MAX_WIDE_ROWS: usize = 32;
 
 #[derive(Deserialize)]
 struct Question {
@@ -329,11 +330,12 @@ impl Gate {
     fn wide_cohort<'a>(
         &'a self, prompts: &[(&[u32], usize)], plan: Plan, capture: Option<i32>,
     ) -> Result<WideCohort<'a>> {
+        let width = prompts.len().max(DEEPSEEK_WIDE_ROWS);
         let mut cohort = WideCohort {
-            sessions: Vec::with_capacity(DEEPSEEK_WIDE_ROWS),
-            seeds: Vec::with_capacity(DEEPSEEK_WIDE_ROWS),
+            sessions: Vec::with_capacity(width),
+            seeds: Vec::with_capacity(width),
         };
-        for (lane, &(prompt, context)) in prompts.iter().cycle().take(DEEPSEEK_WIDE_ROWS).enumerate() {
+        for (lane, &(prompt, context)) in prompts.iter().cycle().take(width).enumerate() {
             let mut session = self.session(context, plan)?;
             let seed = match capture.filter(|_| lane == 0) {
                 Some(slot) => session.prefill_capture(prompt, slot)?,
@@ -373,7 +375,7 @@ impl Gate {
         }
         let checkpoint = load_policy::Checkpoint::probe(&self.model_path);
         let mut loaded = if self.dsv41_wide() && checkpoint.deepseek41 {
-            TextModel::load_deepseek41_with_mtp(&self.model_path, DEEPSEEK_WIDE_ROWS, None, Some(false))?
+            TextModel::load_deepseek41_with_mtp(&self.model_path, DEEPSEEK_MAX_WIDE_ROWS, None, Some(false))?
         } else if self.sparse_nax {
             TextModel::load_glm_sparse_nax(&self.model_path)?
         } else if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
@@ -826,10 +828,10 @@ impl Gate {
         if steps == 0 {
             return Err("width needs at least one step".into());
         }
-        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
         validate_widths(widths, max_width)?;
-        if self.dsv41_wide() && !widths.contains(&DEEPSEEK_WIDE_ROWS) {
-            return Err(format!("DeepSeek verify NAX width probes require width {DEEPSEEK_WIDE_ROWS}").into());
+        if self.dsv41_wide() && !widths.iter().any(|&width| width >= DEEPSEEK_WIDE_ROWS) {
+            return Err(format!("DeepSeek verify NAX probes require a width of at least {DEEPSEEK_WIDE_ROWS}").into());
         }
         if !widths.iter().any(|&width| width >= 2) {
             return Err("width needs at least one batch width of two or greater".into());
@@ -1157,7 +1159,7 @@ impl Gate {
     fn wide_extend(&self, cohort: &mut WideCohort<'_>, suffixes: &[&[u32]]) -> Result<Vec<u32>> {
         // Decode the final prompt token in the cohort so the first answer token
         // also tests the wide route when the generation ends immediately.
-        let mut tokens = Vec::with_capacity(DEEPSEEK_WIDE_ROWS);
+        let mut tokens = Vec::with_capacity(cohort.sessions.len());
         for (session, suffix) in cohort.sessions.iter_mut().zip(suffixes.iter().cycle()) {
             let (&last, prefix) = suffix.split_last().ok_or("wide decode needs a nonempty prompt suffix")?;
             if !prefix.is_empty() {
@@ -1337,7 +1339,7 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_batch requires a model directory with tokenizer.json")?;
-        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
         if !(1..=max_width).contains(&items.len()) {
             return Err(format!("session_batch requires 1 to {max_width} items").into());
         }
@@ -1362,7 +1364,7 @@ impl Gate {
             let results: Vec<_> = items.iter().zip(exact[0].iter().zip(&candidate[0])).map(|(item, (ex, ca))| {
                 json!({"question_id": item.question_id, "exact_response": ex, "candidate_response": ca})
             }).collect();
-            return Ok(json!({"id": id, "op": "session_batch", "width": DEEPSEEK_WIDE_ROWS, "results": results}));
+            return Ok(json!({"id": id, "op": "session_batch", "width": items.len().max(DEEPSEEK_WIDE_ROWS), "results": results}));
         }
 
         let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
@@ -1493,7 +1495,7 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_prefix_batch requires tokenizer.json")?;
-        let max_width = if self.dsv41_wide() { DEEPSEEK_WIDE_ROWS } else { 4 };
+        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
         if !(1..=max_width).contains(&lanes.len()) || lanes.iter().any(|l| l.questions.is_empty()) {
             return Err(format!("session_prefix_batch requires 1 to {max_width} non-empty prefix lanes").into());
         }
@@ -1546,7 +1548,7 @@ impl Gate {
                     }
                 }
             }
-            return Ok(json!({"id": id, "op": "session_prefix_batch", "width": DEEPSEEK_WIDE_ROWS, "results": results}));
+            return Ok(json!({"id": id, "op": "session_prefix_batch", "width": n.max(DEEPSEEK_WIDE_ROWS), "results": results}));
         }
 
         let decode_wide = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan, candidate: bool| -> Result<Vec<String>> {
@@ -1829,7 +1831,7 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
         .then(|| {
             if wide_verify {
                 let cohorts = if plan.for_prefill().is_exact() { 1 } else { 2 };
-                load_policy::configure_deepseek41_wired_with_mtp(&model, DEEPSEEK_WIDE_ROWS * cohorts, Some(false))
+                load_policy::configure_deepseek41_wired_with_mtp(&model, DEEPSEEK_MAX_WIDE_ROWS * cohorts, Some(false))
             } else {
                 load_policy::configure_deepseek41_wired(&model, 1)
             }
@@ -2034,7 +2036,10 @@ mod tests {
         let mtp = serde_json::from_str::<Probe>(r#"{"op":"mtp","id":"m","prompt_ids":[1]}"#).unwrap();
         assert!(matches!(mtp, Probe::Mtp { steps: 64, widths, .. } if widths == [1, 2, 4]));
         assert!(validate_widths(&[1, 2, 3, 4], 4).is_ok());
-        assert!(validate_widths(&[32], DEEPSEEK_WIDE_ROWS).is_ok());
+        for width in [16, 32] {
+            assert!(validate_widths(&[1, width], DEEPSEEK_MAX_WIDE_ROWS).is_ok());
+        }
+        assert!(validate_widths(&[1, 33], DEEPSEEK_MAX_WIDE_ROWS).is_err());
         for bad in [&[][..], &[0], &[5], &[2, 2]] {
             assert!(validate_widths(bad, 4).is_err());
         }
@@ -2077,7 +2082,7 @@ mod tests {
         let mut output = Vec::new();
         vesperforge::text::reset_dsv41_verify_nax_hits();
         run_with_io(
-            ["--model", fixture.0.to_str().unwrap(), "--plan", "C_DS41_VERIFY_NAX", "--widths", "32"]
+            ["--model", fixture.0.to_str().unwrap(), "--plan", "C_DS41_VERIFY_NAX", "--widths", "1,32"]
                 .map(str::to_owned),
             input.as_bytes(),
             &mut output,
@@ -2093,13 +2098,14 @@ mod tests {
                 assert!(row.get("max_verify_rows").is_none(), "{row}");
                 continue;
             }
-            assert_eq!(row["max_verify_rows"], DEEPSEEK_WIDE_ROWS, "{row}");
+            let expected_rows = if row["op"] == "width" { DEEPSEEK_MAX_WIDE_ROWS } else { DEEPSEEK_WIDE_ROWS };
+            assert_eq!(row["max_verify_rows"], expected_rows, "{row}");
             assert_eq!(row["dsv41_verify_nax_hits"].as_u64().unwrap() > 0, has_nax, "{row}");
         }
         assert_eq!(receipts[1]["bit_mismatches"], 0);
         assert_eq!(receipts[2]["evaluated_transitions"], 18);
         assert_eq!(receipts[3]["steps"].as_array().unwrap().len(), 18);
-        assert_eq!(receipts[4]["widths"], json!([32]));
+        assert_eq!(receipts[4]["widths"], json!([1, 32]));
         assert_eq!(receipts[6]["results"].as_array().unwrap().len(), 2);
         assert_eq!(receipts[8]["results"].as_array().unwrap().len(), 3);
     }
@@ -2127,7 +2133,7 @@ mod tests {
         assert!(scores[0]["stats"]["nll_cand"].as_f64().is_some_and(f64::is_finite));
         assert_eq!(rows[0]["requested_transitions"], 2);
         assert_eq!(rows[0]["evaluated_transitions"], 2);
-        assert_eq!(rows[0]["max_verify_rows"], 32);
+        assert_eq!(rows[0]["max_verify_rows"], DEEPSEEK_WIDE_ROWS);
         assert_eq!(rows[1]["steps"].as_array().unwrap_or_else(|| panic!("{}", rows[1])).len(), 2);
     }
 

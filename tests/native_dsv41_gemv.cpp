@@ -669,8 +669,8 @@ void test_woa8_dispatch_full_range_parity() {
             }
         }
 
-        // Verify exact_lanes=false across M in {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}.
-        for (int m : {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}) {
+        // Verify prefill routing at 16 and around the 32-row threshold.
+        for (int m : {1, 2, 3, 4, 5, 15, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}) {
             auto x_gmk = make_rand_bf16({groups, m, k}, 9700u + static_cast<uint64_t>(m));
             auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
             mx::eval(x_gmk);

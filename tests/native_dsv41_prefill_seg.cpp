@@ -346,18 +346,18 @@ void check_verify_nax_routed() {
                 } else {
                     weights.oqh.reset();
                 }
-                // R < 32 must stay 0-ULP identical to exact.
+                // R < 16 must stay 0-ULP identical to exact.
                 {
-                    const auto x16 = tokens(16, w_hidden);
-                    const auto sel16 = routing(16, test_experts, true, topk);
-                    const auto exact = dsv::moe_forward_routed(x16, sel16, weights, ffn, cfg, true, 1, nullptr, false);
+                    const auto x15 = tokens(15, w_hidden);
+                    const auto sel15 = routing(15, test_experts, true, topk);
+                    const auto exact = dsv::moe_forward_routed(x15, sel15, weights, ffn, cfg, true, 1, nullptr, false);
                     const auto before_seg = dsv::verify_nax_seg_calls;
-                    const auto cand = dsv::moe_forward_routed(x16, sel16, weights, ffn, cfg, true, 1, nullptr, true);
+                    const auto cand = dsv::moe_forward_routed(x15, sel15, weights, ffn, cfg, true, 1, nullptr, true);
                     require(dsv::verify_nax_seg_calls == before_seg,
-                            "C_DS41_VERIFY_NAX seg_nax fired below 32 rows");
-                    require(same(cand, exact), "C_DS41_VERIFY_NAX changed output below 32 rows");
+                            "C_DS41_VERIFY_NAX seg_nax fired below 16 rows");
+                    require(same(cand, exact), "C_DS41_VERIFY_NAX changed output below 16 rows");
                 }
-                for (const int rows : {32, 64, 128}) {
+                for (const int rows : {16, 32, 64, 128}) {
                     const auto x = tokens(rows, w_hidden);
                     const auto sel = routing(rows, test_experts, true, topk);
                     const auto exact = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, false);
@@ -369,7 +369,7 @@ void check_verify_nax_routed() {
                     require(after_fused == before_fused, "C_DS41_VERIFY_NAX did not route through seg_nax");
                     require(dsv::verify_nax_seg_calls == before_seg + 1,
                             "C_DS41_VERIFY_NAX did not record a seg_nax hit");
-                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows == 32 ? 1 : 0),
+                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows <= 32 ? 1 : 0),
                             "C_DS41_VERIFY_NAX selected the wrong route map path");
                     if (rows == 32) {
                         setenv(route_maps_env, "0", 1);

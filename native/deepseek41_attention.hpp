@@ -4293,6 +4293,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
     const int total_n = o_all.shape(0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
         return use_verify_nax ? weights.linear(in, attn_prefix + ".wo_b", false)
                               : decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes);
@@ -4325,7 +4326,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         if (auto b_opt = weights.biases(attn_prefix + ".wo_a")) {
             b_g = mx::reshape(*b_opt, {cfg.o_groups, cfg.o_lora_rank, b_opt->shape(-1)});
         }
-        if (exact_lanes) {
+        if (exact_woa_lanes) {
             std::optional<Array> b_exp;
             if (b_g) b_exp = mx::expand_dims(*b_g, 1);
             o_proj = mx::squeeze(
@@ -4339,13 +4340,13 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         }
     } else {
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
-        if (exact_lanes) {
+        if (exact_woa_lanes) {
             if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
                 return project_wo_b(*shared);
             }
         }
         auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
-        o_proj = exact_lanes
+        o_proj = exact_woa_lanes
                      ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2),
                                               mx::expand_dims(mx::transpose(woa, {0, 2, 1}), 1)), 2)
                      : mx::matmul(o_g, mx::transpose(woa, {0, 2, 1}));

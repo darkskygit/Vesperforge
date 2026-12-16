@@ -8079,7 +8079,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         const auto* sampled = vf::sampled_readout;
-        // Single-lane copy verification never reaches 32 rows.
+        // Keep single-lane copy verification on the exact target path.
         const auto target_plan = effective_plan & ~vf::precision::c_ds41_verify_nax;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());

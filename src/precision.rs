@@ -239,7 +239,7 @@ impl Plan {
     }
 
     /// Minimum target row count required to activate `C_DS41_VERIFY_NAX`.
-    pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 32;
+    pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 16;
 
     /// Strip `C_DS41_VERIFY_NAX` when the target row count is below its activation threshold.
     pub const fn for_verify_rows(self, rows: usize) -> Self {
@@ -532,7 +532,7 @@ pub fn effective_decode_plans_with_nax_guard(
 }
 
 /// Normalize plain-decode plans (one row per active lane), stripping `C_DS41_VERIFY_NAX`
-/// below 32 lanes while leaving cohort verification free to reach 32 or more rows at smaller widths.
+/// below 16 lanes. A cohort can reach 16 verify rows with fewer active lanes.
 pub fn effective_plain_decode_plans(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
@@ -1063,16 +1063,17 @@ mod tests {
         assert_eq!(plan.for_decode(), plan);
         assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
         assert_eq!(plan.for_verify_rows(1), Plan::EXACT);
-        assert_eq!(plan.for_verify_rows(31), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(15), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(16), plan);
         assert_eq!(plan.for_verify_rows(32), plan);
         assert_eq!(plan.for_verify_rows(128), plan);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), plan);
-        // Plain decode strips bit 25 below W=32, and cohort verify (W=16, R>=32) keeps it eligible.
+        // Plain decode and cohort verification use the same target row threshold.
         assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![Plan::EXACT]);
-        assert_eq!(effective_plain_decode_plans(&vec![plan; 31], |_| false), vec![Plan::EXACT; 31]);
-        assert_eq!(effective_plain_decode_plans(&vec![plan; 32], |_| false), vec![plan; 32]);
+        assert_eq!(effective_plain_decode_plans(&[plan; 15], |_| false), vec![Plan::EXACT; 15]);
+        assert_eq!(effective_plain_decode_plans(&[plan; 16], |_| false), vec![plan; 16]);
         assert_eq!(effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false), vec![plan; 16]);
         assert_eq!(parse_candidate_plan_override(Some("C_DS41_VERIFY_NAX")), Ok(Some(plan)));
         assert_eq!(parse_candidate_plan_override(Some("0x2000000")), Ok(Some(plan)));

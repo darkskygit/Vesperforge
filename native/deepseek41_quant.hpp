@@ -52,7 +52,8 @@ inline mlx::core::array woa8_stock_bf16_reference(const mlx::core::array& o_wgn,
                        {total_n, o_groups * o_lora_rank}, stream);
 }
 
-inline constexpr int kVerifyNaxMinRows = 32;
+inline constexpr int kVerifyNaxMinRows = 16;
+inline constexpr int kWoa8PrefillMinRows = 32;
 inline thread_local uint64_t woa8_qmm_calls = 0;
 
 inline bool verify_nax_active(vf::precision::Plan plan, int rows) {
@@ -87,8 +88,9 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
     const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
 
-    // Tier 2: native MLX mxfp8 quantized_matmul for M >= 32 prefill or explicit NAX verify when admitted.
-    if ((!exact_lanes || allow_verify_nax) && total_n >= kVerifyNaxMinRows &&
+    // Tier 2: native MLX MXFP8 QMM for prefill or explicitly admitted NAX verify.
+    if (((!exact_lanes && total_n >= kWoa8PrefillMinRows) ||
+         (allow_verify_nax && total_n >= kVerifyNaxMinRows)) &&
         policy.allow_mxfp8_prefill && mx::default_device() == mx::Device::gpu &&
         mx::metal::is_nax_available()) {
         auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
@@ -177,7 +179,7 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
     Woa8Policy policy{};
     policy.allow_mxfp8_prefill =
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
-        matches(32, false, Woa8Policy{true}) &&
+        matches(kWoa8PrefillMinRows, false, Woa8Policy{true}) &&
         matches(65, false, Woa8Policy{true}) &&
         matches(256, false, Woa8Policy{true});
 
