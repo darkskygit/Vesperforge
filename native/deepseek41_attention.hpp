@@ -3550,10 +3550,9 @@ inline constexpr const char* kSparseSplitQkBody = R"metal(
                 const uint flush_r = tid & 7u;
                 if (int(flush_r) < step_n) {
                     for (uint h = tid >> 3; h < uint(NUM_HEADS); h += 64u) {
-                        device float2* dst2 = (device float2*)(scores +
-                            ((size_t(vf_lane) * NUM_HEADS + h) * size_t(score_stride) +
-                             size_t(step_base + int(flush_r))) * 2u);
-                        dst2[0] = float2(dots_stage[h][flush_r * 2u], dots_stage[h][flush_r * 2u + 1u]);
+                        scores[(size_t(vf_lane) * NUM_HEADS + h) * size_t(score_stride) +
+                               size_t(step_base + int(flush_r))] =
+                            dots_stage[h][flush_r * 2u] + dots_stage[h][flush_r * 2u + 1u];
                     }
                 }
             }
@@ -3598,7 +3597,7 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                 first += 64;
             }
 
-            const size_t head_dot_stride = size_t(score_stride) * 2u;
+            const size_t head_dot_stride = size_t(score_stride);
             const device float* dots_base = scores + (size_t(vf_lane) * NUM_HEADS + h_base) * head_dot_stride;
             // 16 rows x PV_SLICE bfloats across 512 threads: one simdgroup per row, coalesced.
             const uint load_r = tid >> 5;
@@ -3607,11 +3606,9 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                 kv + size_t(vf_lane) * size_t(score_stride) * HEAD_DIM + ds * uint(PV_SLICE) + load_c;
             uint2 v_next2 = uint2(0u, 0u);
             uint v_next1 = 0u;
-            float dot0_next[H_PER_T];
-            float dot1_next[H_PER_T];
+            float dot_next[H_PER_T];
             for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                dot0_next[hh] = 0.0f;
-                dot1_next[hh] = 0.0f;
+                dot_next[hh] = 0.0f;
             }
             if (first < total_slots) {
                 const device bfloat* vsrc = kv_lane + size_t(first + int(load_r)) * HEAD_DIM;
@@ -3622,30 +3619,26 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                 }
                 for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
                     const device float* dots = dots_base + size_t(hh) * head_dot_stride;
-                    dot0_next[hh] = dots[size_t(first + int(j)) * 2u];
-                    dot1_next[hh] = dots[size_t(first + int(j)) * 2u + 1u];
+                    dot_next[hh] = dots[size_t(first + int(j))];
                 }
             }
 
             for (int blk = first; blk < total_slots; blk += 64) {
                 const int blk_n = min(64, total_slots - blk);
-                float dot0[H_PER_T];
-                float dot1[H_PER_T];
+                float dot[H_PER_T];
                 for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                    dot0[hh] = dot0_next[hh];
-                    dot1[hh] = dot1_next[hh];
+                    dot[hh] = dot_next[hh];
                 }
                 if (blk + 64 < total_slots) {
                     for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
                         const device float* dots = dots_base + size_t(hh) * head_dot_stride;
-                        dot0_next[hh] = dots[size_t(blk + 64 + int(j)) * 2u];
-                        dot1_next[hh] = dots[size_t(blk + 64 + int(j)) * 2u + 1u];
+                        dot_next[hh] = dots[size_t(blk + 64 + int(j))];
                     }
                 }
 
                 float score_j[H_PER_T];
                 for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                    score_j[hh] = (int(j) < blk_n) ? ((dot0[hh] + dot1[hh]) * sm_scale) : -INFINITY;
+                    score_j[hh] = (int(j) < blk_n) ? (dot[hh] * sm_scale) : -INFINITY;
                     const float local_max = simd_max(score_j[hh]);
                     if (lane == 0u) sg_max[w * uint(H_PER_T) + hh][sg] = local_max;
                 }
@@ -4086,7 +4079,7 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
         for (const auto& glob : uniq_global) qk_inputs.push_back(mx::contiguous(glob));
         qk_inputs.push_back(params);
         auto qk = sparse_split_qk_kernel(static_cast<int>(uniq_swa.size()), static_cast<int>(uniq_global.size()))(
-            qk_inputs, {{n, num_heads, score_stride, 2}, {n, score_stride, head_dim}}, {mx::float32, mx::bfloat16},
+            qk_inputs, {{n, num_heads, score_stride}, {n, score_stride, head_dim}}, {mx::float32, mx::bfloat16},
             {static_cast<uint32_t>(score_stride / qk_tile) * 512u, 1u, static_cast<uint32_t>(n)},
             {512u, 1u, 1u}, qk_tmpl, std::nullopt, false, {});
         chunks.push_back(SparseSplitQkChunk{std::move(qk[0]), std::move(qk[1]), std::move(params), n});

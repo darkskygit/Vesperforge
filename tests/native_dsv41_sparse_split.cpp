@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -501,6 +502,136 @@ void test_fused_inv_rope_and_zero_copy() {
         }
     }
     std::puts("[split] fused inverse RoPE and zero-copy Q/TopK (W=1..32, SWA-only/short/full) are 0-ULP");
+}
+
+// Verify single-float QK score storage (shape [n, H, score_stride]), QK two-half cancellation,
+// 2B-offset unaligned Q, tail blocks, expired SWA prefix, and NaN-poisoned Metal allocator pool
+// across W=1/13/14/32 at strict 0-ULP against MQA8 and per-head kernels.
+void test_qk_float1_and_nan_pool() {
+    const Geometry g = kProduction;
+    const int rope_dim = 64;
+    const Array inv_freqs = rope::inv_freqs_array(
+        rope::compute_inv_freqs(rope_dim, 10000.0f, 0, 1.0f, 32, 1));
+    const Array sink = synth_array({g.num_heads}, mx::float32, 4811u, 0.4f);
+
+    // 1. QK two-half cancellation: channel 0 (sg=0) and channel 256 (sg=1) carry +/-2^24 and +1
+    // so half0 + half1 exercises FP32 rounding and exact cancellation at 0 ULP.
+    {
+        const int stride = g.head_dim + g.head_dim / g.swa_gs;
+        const int pos = 300;
+        const int origin = pos - g.window + 1;
+        std::vector<uint8_t> bytes(static_cast<size_t>(g.ring * stride), 0);
+        for (int r = 0; r < g.ring; ++r) {
+            for (int s = 0; s < g.head_dim / g.swa_gs; ++s) {
+                bytes[static_cast<size_t>(r * stride + g.head_dim + s)] = 127;
+            }
+        }
+        auto put = [&](int slot, int ch, uint8_t fp8, uint8_t scale) {
+            const int row = (origin + slot) % g.ring;
+            bytes[static_cast<size_t>(row * stride + ch)] = fp8;
+            bytes[static_cast<size_t>(row * stride + g.head_dim + ch / g.swa_gs)] = scale;
+        };
+        // Slot 0: half0 = +2^24, half1 = -2^24 -> 0
+        put(0, 0, 0x38, 151);
+        put(0, 256, 0xB8, 151);
+        // Slot 1: half0 = +2^24, half1 = +1 -> rounds to +2^24
+        put(1, 0, 0x38, 151);
+        put(1, 256, 0x38, 127);
+        // Slot 64: half0 = -2^24, half1 = +2^24 -> 0
+        put(64, 0, 0xB8, 151);
+        put(64, 256, 0x38, 151);
+        Array ring(bytes.begin(), {g.ring, stride}, mx::uint8);
+        std::vector<float> q_vals(static_cast<size_t>(g.num_heads * g.head_dim), 0.0f);
+        for (int h = 0; h < g.num_heads; ++h) {
+            q_vals[static_cast<size_t>(h * g.head_dim + 0)] = 1.0f;
+            q_vals[static_cast<size_t>(h * g.head_dim + 256)] = 1.0f;
+        }
+        Array q = mx::astype(Array(q_vals.begin(), {1, g.num_heads, g.head_dim}, mx::float32), mx::bfloat16);
+        const LaneData d{q, ring, quant::pack_fp4_e4m3_gpu(mx::zeros({1, g.head_dim}, mx::bfloat16), g.global_gs)};
+        const auto lane = make_lane(d, mx::full({1, 1}, -1, mx::int32), pos, 0, false, g);
+        const auto chunks = sparse_attn_split_qk_chunks({&lane, 1}, g.swa_gs, g.global_gs);
+        require_true(chunks.size() == 1 && chunks[0].scores.ndim() == 3 &&
+                         chunks[0].scores.dtype() == mx::float32 &&
+                         chunks[0].scores.shape(0) == 1 &&
+                         chunks[0].scores.shape(1) == g.num_heads &&
+                         chunks[0].scores.shape(2) == 128,
+                     "single-float QK score buffer must have 3D shape [n, H, score_stride]");
+        const auto out = sparse_attn_split_pv_chunks(chunks, sink, g.num_heads, g.head_dim, true);
+        require_lane_parity(lane, out, sink, g, "QK two-half cancellation float1");
+    }
+
+    // 2. Poison Metal allocator pool with NaN buffers matching score and KV output shapes,
+    // then run tail blocks, expired SWA prefix, 2B-offset unaligned Q, and W=1/13/14/32.
+    for (int width : {1, 13, 14, 32}) {
+        const int pool_rows = 256;
+        const int topk_k = 65;  // Non-64-aligned tail block (total_slots = 128 + 65 = 193, score_stride = 256).
+        const int score_stride = 256;
+        {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const int chunk_n = std::min(width, 13);
+            std::vector<Array> poison;
+            for (int k = 0; k < 6; ++k) {
+                poison.push_back(mx::full({chunk_n, g.num_heads, score_stride}, qnan, mx::float32));
+                poison.push_back(mx::full({chunk_n, score_stride, g.head_dim}, qnan, mx::bfloat16));
+            }
+            mx::eval(poison);
+            mx::synchronize();
+        }
+
+        std::vector<LaneData> data;
+        std::vector<SparseAttnLane> lanes;
+        std::vector<int32_t> pos_vec;
+        std::vector<Array> topk_rows;
+        data.reserve(static_cast<size_t>(width));
+        lanes.reserve(static_cast<size_t>(width));
+        pos_vec.reserve(static_cast<size_t>(width));
+        topk_rows.reserve(static_cast<size_t>(width));
+
+        // 2B-offset row-contiguous q_batched slice.
+        const int q_elems = width * g.num_heads * g.head_dim;
+        const Array q_raw = synth_array({q_elems + 1}, mx::bfloat16, 4820u + static_cast<uint32_t>(width), 0.4f);
+        mx::eval(q_raw);
+        const Array q_2b = mx::reshape(mx::slice(q_raw, {1}, {q_elems + 1}), {width, g.num_heads, g.head_dim});
+        mx::eval(q_2b);
+        require_true(q_2b.flags().row_contiguous && q_2b.offset() == 2, "expected 2B-offset q_batched");
+
+        for (int i = 0; i < width; ++i) {
+            data.push_back(make_lane_data(g, pool_rows, 4840u + static_cast<uint32_t>(width * 37 + i)));
+            const int pos = 511 - i * 3;
+            pos_vec.push_back(pos);
+            // Mix fully expired SWA prefix (live_swa=0), partial prefix (live_swa=1, 63), and full SWA.
+            const int live_swa = (i % 4 == 0) ? 0 : (i % 4 == 1) ? 1 : (i % 4 == 2) ? 63 : g.window;
+            const int valid_start = pos + 1 - live_swa;
+            Array tk = make_topk(topk_k, pool_rows, i * 19 + width);
+            topk_rows.push_back(tk);
+            auto lane = make_lane(data[static_cast<size_t>(i)], tk, pos, valid_start, true, g);
+            lane.q = mx::slice(q_2b, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim});
+            lanes.push_back(std::move(lane));
+        }
+        const Array pos_arr(pos_vec.data(), {width}, mx::int32);
+        const Array topk_batched = (width == 1) ? topk_rows[0] : mx::contiguous(mx::concatenate(topk_rows, 0));
+
+        const auto chunks_f1 = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs, &q_2b, &topk_batched);
+        for (const auto& c : chunks_f1) {
+            require_true(c.scores.ndim() == 3 && c.scores.dtype() == mx::float32,
+                         "chunk scores must be 3D float32");
+        }
+        const auto out_wide = sparse_attn_split_pv_chunks(chunks_f1, sink, g.num_heads, g.head_dim, true);
+        const auto out_narrow = sparse_attn_split_pv_chunks(chunks_f1, sink, g.num_heads, g.head_dim, false);
+        require_equal_bits(out_narrow, out_wide, "NaN-pool W=" + std::to_string(width) + " narrow vs wide");
+
+        const auto out_rope = sparse_attn_split_pv_chunks(chunks_f1, sink, g.num_heads, g.head_dim, true,
+                                                          &inv_freqs, rope_dim);
+        const auto ref_rope = rope::apply_partial_traditional_gpu(out_wide, inv_freqs, pos_arr, rope_dim, true);
+        require_equal_bits(ref_rope, out_rope, "NaN-pool W=" + std::to_string(width) + " fused inv_rope");
+
+        for (int r : {0, width / 2, width - 1}) {
+            require_lane_parity(lanes[static_cast<size_t>(r)],
+                                mx::slice(out_wide, {r, 0, 0}, {r + 1, g.num_heads, g.head_dim}), sink, g,
+                                "NaN-pool W=" + std::to_string(width) + " lane " + std::to_string(r));
+        }
+    }
+    std::puts("[split] single-float scores, QK cancellation, 2B-offset Q, expired prefix, tail block and NaN pool are 0-ULP");
 }
 
 // Decode timing on production geometry. Each layer feeds the previous output in as Q, so the
@@ -1708,6 +1839,7 @@ int main(int argc, char** argv) {
         test_single_lane_table();
         test_ragged_lanes();
         test_fused_inv_rope_and_zero_copy();
+        test_qk_float1_and_nan_pool();
         test_swa_write_cohort_zero_ulp();
         std::printf("ALL DSV41 SPARSE SPLIT CASES PASSED\n");
         return 0;
