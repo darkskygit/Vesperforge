@@ -55,8 +55,8 @@ pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rec
 fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
     leading: Option<IconId>, arrow: bool, accented: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
     let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
-    let fg = if accented { pal.accent } else if placeholder { pal.fg3 } else { pal.fg2 };
-    scene.fill_rect(r, if accented { pal.accent.faded(0.10) } else { pal.sel }, R_CHIP);
+    let fg = if placeholder { pal.fg3 } else if arrow { pal.fg1 } else if accented { pal.accent } else { pal.fg2 };
+    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if accented { pal.accent.faded(0.10) } else { pal.sel }, R_CHIP);
     let mut x = r.x + 4.0;
     let mut right = r.right() - 4.0;
     if let Some(icon) = leading {
@@ -65,7 +65,7 @@ fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text:
     }
     if arrow {
         right -= 12.0;
-        scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), fg, ICON_STROKE);
+        scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), if accented { pal.fg1 } else { pal.fg3 }, ICON_STROKE);
         right -= 4.0;
     }
     super::label(scene, x, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Regular, (right - x).max(0.0));

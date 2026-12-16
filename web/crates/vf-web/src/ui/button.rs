@@ -229,6 +229,13 @@ pub fn icon_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, styl
     }
 }
 
+pub(crate) fn options_button(scene: &mut SceneBuilder, pal: &Palette2026, face: Rect, hit: ButtonHit<'_>, enabled: bool) {
+    let hover = if enabled { scene.motion(&hit_id(&hit)).hover } else { 0.0 };
+    let style = ButtonKind::Ghost.style().compact().disabled(!enabled);
+    let (face, _) = button_face(scene, pal, face, style, Some(hit.tip("Options", None)));
+    scene.icon(IconId::ChevDown, icon_rect(face, style.size), pal.fg1.mix(pal.fg3, hover), ICON_STROKE);
+}
+
 pub fn split_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle, main: ButtonHit<'_>, split: ButtonHit<'_>) -> (Rect, Color) {
     let r = button_height(rect, style.size);
     let fg = button_fill(scene, pal, r, style);

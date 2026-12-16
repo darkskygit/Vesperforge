@@ -54,6 +54,15 @@ pub(crate) fn number_track(rect: Rect) -> Rect {
     Rect::new(rect.x + 6.0, rect.y + (rect.h - 6.0) * 0.5, (rect.w - 66.0).max(1.0), 6.0)
 }
 
+pub(crate) fn slider_track(rect: Rect) -> Rect {
+    Rect::new(rect.x + 6.0, rect.y + (rect.h - 6.0) * 0.5, rect.w - 12.0, 6.0)
+}
+
+pub(crate) fn slider(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, fraction: f32, enabled: bool) {
+    track_fill(scene, pal, track, fraction, enabled);
+    track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
+}
+
 pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, fraction: f32,
     value: &str, id: &str, enabled: bool, focused: bool) {
     let track = number_track(rect);
@@ -69,6 +78,26 @@ pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Re
     track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
 }
 
+const MULTILINE_LINE_H: f32 = 22.0;
+
+fn input_metrics(mono: bool) -> vf_gpui::text::TypeMetrics {
+    if mono { TypeRole::Mono.metrics() } else { TypeRole::Ui.metrics() }
+}
+
+fn input_lines<'a>(measure: &'a dyn TextMeasurer, text: &'a str, width: f32, mono: bool)
+    -> impl Iterator<Item = String> + 'a {
+    let tm = input_metrics(mono);
+    text.split('\n').flat_map(move |line| {
+        if line.is_empty() { vec![String::new()] }
+        else { measure.wrap_lines(line, (width - 14.0).max(1.0), tm.size, mono) }
+    })
+}
+
+pub(crate) fn multiline_height(measure: &dyn TextMeasurer, text: &str, width: f32, mono: bool) -> f32 {
+    let lines = input_lines(measure, text, width, mono).take(8).count().max(2);
+    12.0 + MULTILINE_LINE_H * lines as f32
+}
+
 pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect, id: &str,
     text: &str, placeholder: &str, focused: bool, disabled: bool, mono: bool, multiline: bool) {
     if focused {
@@ -82,20 +111,49 @@ pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measu
         scene.push_anchor(DomAnchor::ephemeral_input(id, purpose, rect.inset(7.0, if multiline { 6.0 } else { 0.0 }), placeholder, text));
     } else {
         let opacity = if disabled { 0.55 } else { 1.0 };
-        scene.fill_rect(rect, pal.well.faded(opacity), R_CHIP);
-        scene.stroke_rect(rect, pal.line2.faded(opacity), 1.0, R_CHIP, false);
-        let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
+        let hit = format!("view:edit:{id}");
+        let motion = scene.motion(&hit);
+        let progress = motion.hover.max(motion.press);
+        let alpha = f32::from(pal.page_segmented_well.a) * (1.0 - progress) + f32::from(pal.sel.a) * progress;
+        let fill = vf_gpui::theme::Color { a: alpha.round() as u8, ..pal.sel.mix(pal.page_segmented_well, progress) };
+        scene.fill_rect(rect, fill.faded(opacity), R_CHIP);
+        scene.mark_hit_styled(&hit);
+        let tm = input_metrics(mono);
         let label = if text.is_empty() { placeholder } else { text };
         let w = (rect.w - 14.0).max(1.0);
         let lines = if multiline {
-            label.lines().flat_map(|line| measure.wrap_lines(line, w, tm.size, mono)).collect::<Vec<_>>()
+            input_lines(measure, label, rect.w, mono).take(8).collect::<Vec<_>>()
         } else { vec![label.to_owned()] };
-        let limit = if multiline { ((rect.h - 12.0) / tm.line_height).max(1.0) as usize } else { 1 };
+        let limit = if multiline { ((rect.h - 12.0) / MULTILINE_LINE_H).max(1.0) as usize } else { 1 };
         let top = rect.y + if multiline { 6.0 } else { (rect.h - tm.line_height) * 0.5 };
         for (index, line) in lines.into_iter().take(limit).enumerate() {
-            super::label(scene, rect.x + 7.0, top + index as f32 * tm.line_height,
+            super::label(scene, rect.x + 7.0, top + index as f32 * MULTILINE_LINE_H,
                 line, if disabled { pal.fg3.faded(opacity) } else if text.is_empty() { pal.fg3 } else { pal.fg1 },
                 tm, FontWeight::Regular, w);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::{input::ControlMotion, scene::DrawCommand, text::CachedTextMeasurer};
+
+    #[test]
+    fn workbench_input_keeps_translucent_recess_tokens_at_rest_and_on_hover() {
+        for pal in [Palette2026::light(), Palette2026::dark()] {
+            for (hover, expected) in [(0.0, pal.page_segmented_well), (1.0, pal.sel)] {
+                let mut scene = SceneBuilder::new(150.0, 60.0, 1.0);
+                scene.set_interaction([("view:edit:field".into(), ControlMotion { hover, press: 0.0 })].into());
+                let rect = Rect::new(10.0, 10.0, 130.0, 28.0);
+                page_text_field(&mut scene, &pal, &CachedTextMeasurer::new(), rect, "field",
+                    "Value", "", false, false, false, false);
+                let frame = scene.finish();
+                assert!(matches!(&frame.commands[0], DrawCommand::FillRect { rect: face, color, .. }
+                    if *face == rect && color == &expected.to_css()));
+                assert!(!frame.commands.iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRect { .. })));
+            }
         }
     }
 }
