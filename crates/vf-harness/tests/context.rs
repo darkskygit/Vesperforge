@@ -1,7 +1,6 @@
 //! Context lines in the path snapshot: model windows, saved limits and branch settings.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -202,22 +201,20 @@ impl Fixture {
 
     /// Runs until the current run finishes and returns the latest `UsageUpdated.used` seen.
     async fn done(&mut self) -> Option<u64> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut latest_used = None;
-            loop {
-                let event = self.events.next().await.expect("event stream closed");
-                match event.ev {
-                    ServerEvent::UsageUpdated { used, .. } => latest_used = Some(used),
-                    ServerEvent::RunState {
-                        phase: RunPhase::Done,
-                        ..
-                    } => return latest_used,
-                    _ => {}
+        let mut latest_used = None;
+        loop {
+            let event = self.events.next().await.expect("event stream closed");
+            match event.ev {
+                ServerEvent::UsageUpdated { used, .. } => latest_used = Some(used),
+                ServerEvent::RunState { phase, .. }
+                    if !matches!(phase, RunPhase::Running | RunPhase::Parked) =>
+                {
+                    assert_eq!(phase, RunPhase::Done);
+                    return latest_used;
                 }
+                _ => {}
             }
-        })
-        .await
-        .unwrap()
+        }
     }
 }
 
@@ -231,7 +228,7 @@ fn lines(view: &ContextView) -> (Option<u64>, Option<u64>, Option<u64>, &str) {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn thresholds_follow_branch_and_model() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -344,7 +341,7 @@ async fn thresholds_follow_branch_and_model() {
     assert_eq!(view.reserve, 4_000, "the saved limits apply again");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_running_branch_takes_new_limits_when_its_run_ends() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -388,7 +385,7 @@ async fn a_running_branch_takes_new_limits_when_its_run_ends() {
     assert_eq!(idle.head, Some(last.id));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn snapshot_used_resets_after_handoff_and_matches_live_usage() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();

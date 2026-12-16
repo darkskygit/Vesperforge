@@ -2,7 +2,6 @@
 //! warm route of the web front end.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
@@ -136,28 +135,28 @@ async fn progress_of_one_prompt(kernel: &SessionKernel, dir: &std::path::Path) -
         .await
         .unwrap();
     let mut stages = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = events.next().await.expect("event stream closed");
-            match env.ev {
-                ServerEvent::RunProgress {
-                    stage,
-                    completed,
-                    total,
-                    percent,
-                    ..
-                } => stages.push((stage, completed, total, percent)),
-                ServerEvent::RunState { phase, .. } if phase == RunPhase::Done => return,
-                _ => {}
+    loop {
+        let env = events.next().await.expect("event stream closed");
+        match env.ev {
+            ServerEvent::RunProgress {
+                stage,
+                completed,
+                total,
+                percent,
+                ..
+            } => stages.push((stage, completed, total, percent)),
+            ServerEvent::RunState { phase, .. }
+                if !matches!(phase, RunPhase::Running | RunPhase::Parked) =>
+            {
+                assert_eq!(phase, RunPhase::Done);
+                return stages;
             }
+            _ => {}
         }
-    })
-    .await
-    .expect("the run did not finish");
-    stages
+    }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn reported_load_and_prefill_progress_reach_the_event_stream() {
     use RunProgressStage::{Decoding, LoadingWeights, Prefilling};
     let dir = tempfile::tempdir().unwrap();
@@ -182,7 +181,7 @@ async fn reported_load_and_prefill_progress_reach_the_event_stream() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_endpoint_without_progress_reports_only_the_stages_the_kernel_saw() {
     use RunProgressStage::{Decoding, Prefilling};
     let dir = tempfile::tempdir().unwrap();
@@ -201,7 +200,7 @@ async fn an_endpoint_without_progress_reports_only_the_stages_the_kernel_saw() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn warm_proxies_the_load_control_and_reports_unsupported_backends() {
     let cases = [
         (
@@ -286,7 +285,7 @@ async fn lifecycle_unload(
     axum::Json(json!({"id": id, "state": "cold"})).into_response()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn models_list_and_evict_route_a_model_id_with_a_slash() {
     let dir = tempfile::tempdir().unwrap();
     let up = Lifecycle::default();

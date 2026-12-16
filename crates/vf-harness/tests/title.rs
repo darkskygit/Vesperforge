@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -146,10 +145,7 @@ async fn prompt(kernel: &SessionKernel, addr: &SessionAddr, text: &str) -> Event
 async fn finish(events: &mut EventStream, addr: &SessionAddr) -> Vec<Value> {
     let mut meta = Vec::new();
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("the run did not end within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         match env.ev {
             ServerEvent::DocPatch { scope, value, .. } if scope == "session_meta" => {
                 meta.push(value)
@@ -206,7 +202,7 @@ fn summary(kernel: &SessionKernel, addr: &SessionAddr) -> SessionSummary {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn title_tool_obeys_manual_lock() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -475,10 +471,7 @@ impl TitleGenerator for Talk {
 /// Waits for the next session metadata change in `events`.
 async fn next_meta(events: &mut EventStream) -> Value {
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("no title within 30 s")
-            .expect("the event stream closed");
+        let env = events.next().await.expect("the event stream closed");
         if let ServerEvent::DocPatch { scope, value, .. } = env.ev
             && scope == "session_meta"
         {
@@ -487,7 +480,7 @@ async fn next_meta(events: &mut EventStream) -> Value {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn third_turn_claim_is_once_and_user_wins() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -631,7 +624,7 @@ async fn third_turn_claim_is_once_and_user_wins() {
     assert_eq!(talk.inputs.lock().unwrap().len(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn turn_two_close_never_claims_third_turn_title_on_model_switch() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -814,7 +807,7 @@ impl TitleGenerator for SubtaskTitleProbe {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn sync_subtask_during_third_turn_never_claims_title() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

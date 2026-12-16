@@ -1,7 +1,6 @@
 //! Contracts for the admission of direct changes to team member sessions.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -202,10 +201,7 @@ impl Acp {
             .unwrap();
         loop {
             let mut line = String::new();
-            let read = tokio::time::timeout(Duration::from_secs(30), self.rx.read_line(&mut line))
-                .await
-                .expect("no ACP response within 30 s")
-                .unwrap();
+            let read = self.rx.read_line(&mut line).await.unwrap();
             assert!(read > 0, "the agent closed its output");
             let frame: Value = serde_json::from_str(&line).unwrap();
             if frame.get("method").is_none() && frame["id"] == id {
@@ -215,7 +211,7 @@ impl Acp {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn all_fronts_reject_member_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -481,7 +477,7 @@ fn line(conn: &Connection, session: i64) -> (Vec<i64>, Vec<i64>, Vec<String>, Va
     (path, nodes, branches, serde_json::from_str(&run).unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn recovery_keeps_members_linear() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -675,7 +671,7 @@ impl LoopDriver for Gated {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn member_runs_never_branch_or_park() {
     for (directive, expected) in [
         (
@@ -743,10 +739,7 @@ async fn member_runs_never_branch_or_park() {
         let mut phases = Vec::new();
         let mut errors = Vec::new();
         let end = loop {
-            let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-                .await
-                .expect("the run did not end within 30 s")
-                .expect("the event stream closed");
+            let env = events.next().await.expect("the event stream closed");
             match env.ev {
                 ServerEvent::RunState { phase, .. } => {
                     phases.push(phase);

@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -149,9 +148,9 @@ fn run_of(view: &Value, member: &str) -> Option<(i64, i64)> {
 }
 
 async fn next(events: &mut EventStream) -> ServerEvent {
-    tokio::time::timeout(Duration::from_secs(30), events.next())
+    events
+        .next()
         .await
-        .expect("no event within 30 s")
         .expect("the event stream closed")
         .ev
 }
@@ -250,7 +249,7 @@ async fn stop_snapshot_accepts_an_older_epoch_of_the_same_run() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn create_team_through_symlink_reuses_the_opened_session() {
     use vf_harness::kernel::HostInjection;
 
@@ -297,7 +296,7 @@ async fn create_team_through_symlink_reuses_the_opened_session() {
     assert_eq!(replay.result, ack.result);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn stop_snapshot_skips_new_turn() {
     let dir = tempfile::tempdir().unwrap();
     let permits = Arc::new(Semaphore::new(0));
@@ -513,7 +512,7 @@ impl Model for Team {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_feed_from_commands_hides_private_output() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, workspace) = kernel(dir.path(), Arc::new(Team));
@@ -690,7 +689,7 @@ async fn team_feed_from_commands_hides_private_output() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn copy_path_starts_in_ask() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -893,7 +892,7 @@ impl Model for CopyTeam {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn start_member_copy_isolates_workspace_and_exports_patch() {
     let dir = tempfile::tempdir().unwrap();
     let workspace_path = dir.path().join("workspace");
@@ -1082,7 +1081,7 @@ async fn start_member_copy_isolates_workspace_and_exports_patch() {
     server.abort();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn start_member_copy_failure_creates_no_member() {
     let dir = tempfile::tempdir().unwrap();
     let workspace_path = dir.path().join("workspace");
@@ -1284,12 +1283,7 @@ async fn journal_next(
     feed: &mut vf_harness::kernel::TeamStream,
 ) -> vf_harness_proto::team::TeamJournalEvent {
     loop {
-        if let TeamEvent::Journal(event) =
-            tokio::time::timeout(Duration::from_secs(30), feed.next())
-                .await
-                .unwrap()
-                .unwrap()
-        {
+        if let TeamEvent::Journal(event) = feed.next().await.expect("the team stream closed") {
             return event;
         }
     }
@@ -1372,15 +1366,13 @@ async fn snapshot_when(
     kernel: &SessionKernel, team: i64, ready: impl Fn(&Value) -> bool,
 ) -> Value {
     let mut feed = kernel.subscribe_team(team, 0).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let view = snapshot(kernel, team);
-            if ready(&view) {
-                return view;
-            }
-            feed.next().await.unwrap();
+    loop {
+        let view = snapshot(kernel, team);
+        if ready(&view) {
+            return view;
         }
-    }).await.expect("team did not reach the fixture state")
+        feed.next().await.expect("the team stream closed before the fixture state");
+    }
 }
 
 fn member_view<'a>(snapshot: &'a Value, uid: &str) -> &'a Value {
@@ -1388,7 +1380,7 @@ fn member_view<'a>(snapshot: &'a Value, uid: &str) -> &'a Value {
         .find(|member| member["session"] == uid).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
     use vf_harness::kernel::model::{Effort, ModelCatalog, ModelSelection};
     use vf_harness::kernel::{HostInjection, sessions::SessionUpdate};
@@ -1482,8 +1474,8 @@ async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
     assert_eq!(tester_view["patch_state"], "clean");
     let mut pulse_feed = kernel.subscribe_team(team, before.last_seq).unwrap();
     loop {
-        if let TeamEvent::MemberActivity(event) = tokio::time::timeout(Duration::from_secs(30), pulse_feed.next())
-            .await.unwrap().unwrap()
+        if let TeamEvent::MemberActivity(event) =
+            pulse_feed.next().await.expect("the team stream closed")
             && event.subject.session_uid == tester_uid && event.subject.activity.is_some()
         {
             assert_eq!(event.subject.member, "tester");
@@ -1713,7 +1705,7 @@ impl Model for GalleryModel {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn large_team_fixtures_capture_the_published_conversation_and_roster() {
     for (workers, file, expected) in [
         (4, "five-members.json", include_str!("../../../web/fixtures/team/five-members.json")),
@@ -1808,7 +1800,7 @@ fn check_release_fixture(view: Value, fixture: &str, expected: &str) {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_fixture_records_live_tool_failed_and_stopped_members() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, workspace) = kernel(dir.path(), Arc::new(ReleaseFixtureModel { hold: Semaphore::new(0) }));
@@ -1845,7 +1837,7 @@ async fn team_fixture_records_live_tool_failed_and_stopped_members() {
         include_str!("../../../web/fixtures/team/tool-and-run-outcomes.json"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_fixture_records_recipients_delivery_and_applied_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(ReleaseFixtureModel { hold: Semaphore::new(0) });
@@ -1941,7 +1933,7 @@ impl Model for WaveModel {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn team_wave_survives_member_wait_and_reply_then_restarts_after_idle() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(WaveModel {

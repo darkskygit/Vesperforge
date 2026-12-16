@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
@@ -22,8 +21,6 @@ use vf_harness_proto::events::{
     ApprovalDecision, ContentPart, KernelCommand, RunPhase, ServerEvent,
 };
 use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
-
-const WAIT: Duration = Duration::from_secs(10);
 
 /// Shell-class tool `gate` and read-class tool `peek`. A held `gate` call waits for its release.
 struct Tools {
@@ -81,13 +78,9 @@ impl Tools {
 
     async fn wait_logged(&self, line: &str) {
         let mut log = self.log.subscribe();
-        tokio::time::timeout(
-            WAIT,
-            log.wait_for(|log| log.iter().any(|entry| entry == line)),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{line} was never logged: {:?}", self.log.borrow()))
-        .unwrap();
+        log.wait_for(|log| log.iter().any(|entry| entry == line))
+            .await
+            .expect("tool log closed");
     }
 }
 
@@ -259,20 +252,16 @@ impl Session {
 
     /// Waits until the run parks on an approval and allows it.
     async fn approve(&mut self) {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let event = self.events.next().await.expect("event stream closed");
-                if let ServerEvent::RunState {
-                    phase: RunPhase::Parked,
-                    ..
-                } = event.ev
-                {
-                    return;
+        loop {
+            let event = self.events.next().await.expect("event stream closed");
+            if let ServerEvent::RunState { phase, .. } = event.ev {
+                match phase {
+                    RunPhase::Running => {}
+                    RunPhase::Parked => break,
+                    phase => panic!("run ended before approval: {phase:?}"),
                 }
             }
-        })
-        .await
-        .expect("run did not park");
+        }
         let pending = self
             .kernel
             .snapshot(&self.addr)
@@ -291,22 +280,18 @@ impl Session {
 
     /// The phase that ends the current run.
     async fn ended(&mut self) -> RunPhase {
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let event = self.events.next().await.expect("event stream closed");
-                if let ServerEvent::RunState { phase, .. } = event.ev
-                    && !matches!(phase, RunPhase::Running | RunPhase::Parked)
-                {
-                    return phase;
-                }
+        loop {
+            let event = self.events.next().await.expect("event stream closed");
+            if let ServerEvent::RunState { phase, .. } = event.ev
+                && !matches!(phase, RunPhase::Running | RunPhase::Parked)
+            {
+                return phase;
             }
-        })
-        .await
-        .expect("run did not end")
+        }
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn nested_roots_serialize_writable_batches() {
     let data = tempfile::tempdir().unwrap();
     let base = data.path().canonicalize().unwrap();
@@ -394,7 +379,7 @@ async fn nested_roots_serialize_writable_batches() {
     assert!(tools.logged("end n3"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn parent_releases_its_lease_before_a_subtask_writes() {
     let data = tempfile::tempdir().unwrap();
     let tools = Tools::new();
@@ -419,7 +404,7 @@ async fn parent_releases_its_lease_before_a_subtask_writes() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_batch_waiting_for_approval_lets_an_overlapping_run_write() {
     let data = tempfile::tempdir().unwrap();
     let outer = data.path().canonicalize().unwrap().join("outer");

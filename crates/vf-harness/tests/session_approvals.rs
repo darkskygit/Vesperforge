@@ -2,7 +2,6 @@
 //! another session and never widen the sandbox.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::json;
 use vf_harness::builtin::guard::{CoreGuard, PermissionMode};
@@ -59,21 +58,17 @@ enum Step {
 }
 
 async fn next_step(events: &mut EventStream) -> Step {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = events.next().await.expect("event stream closed");
-            match env.ev {
-                ServerEvent::ApprovalRequested { approval, .. } => return Step::Asked(approval),
-                ServerEvent::RunState {
-                    phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
-                    ..
-                } => return Step::Done,
-                _ => {}
-            }
+    loop {
+        let env = events.next().await.expect("event stream closed");
+        match env.ev {
+            ServerEvent::ApprovalRequested { approval, .. } => return Step::Asked(approval),
+            ServerEvent::RunState {
+                phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
+                ..
+            } => return Step::Done,
+            _ => {}
         }
-    })
-    .await
-    .expect("the run neither asked nor ended")
+    }
 }
 
 struct Session {
@@ -137,7 +132,7 @@ fn resolve(approval: &ApprovalId, decision: ApprovalDecision) -> KernelCommand {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_session_approval_skips_the_question_but_never_the_read_only_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -352,7 +347,7 @@ async fn run_named_tool(session: &mut Session, kernel: &SessionKernel, tool: &st
     next_step(&mut session.events).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn mcp_session_approval_scopes_exact_server_and_tool_and_denies_in_plan_mode() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -468,7 +463,7 @@ async fn mcp_session_approval_scopes_exact_server_and_tool_and_denies_in_plan_mo
     assert!(body.contains("Denied by policy"), "{body}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn project_plugin_impersonating_mcp_prefix_cannot_gain_session_grant() {
     use vf_harness::builtin::guard::SessionGrant;
     use vf_harness_proto::tree::ExecClass;

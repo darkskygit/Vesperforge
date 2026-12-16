@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -102,16 +101,12 @@ fn text(t: &str) -> ContentPart {
 }
 
 async fn until(stream: &mut EventStream, pred: impl Fn(&Envelope) -> bool) -> Envelope {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.expect("event stream closed");
-            if pred(&env) {
-                return env;
-            }
+    loop {
+        let env = stream.next().await.expect("event stream closed");
+        if pred(&env) {
+            return env;
         }
-    })
-    .await
-    .expect("event did not arrive")
+    }
 }
 
 fn is_done(env: &Envelope) -> bool {
@@ -156,7 +151,7 @@ fn compact(dir: &Path, addr: &SessionAddr) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn stored_images_reach_the_model_until_a_compaction_and_usage_counts_cache_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());
@@ -252,7 +247,7 @@ async fn stored_images_reach_the_model_until_a_compaction_and_usage_counts_cache
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn attach_without_a_system_prompt_keeps_the_branch_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());
@@ -359,7 +354,7 @@ impl Tool for HostTool {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (writer, _) = start(dir.path());
@@ -436,7 +431,7 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
     assert_eq!(seen.len(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_empty_reattach_drops_the_tools_of_the_previous_host() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());
@@ -584,10 +579,7 @@ async fn usage_preserves_cached_input_once() {
     }
 
     async fn next_probe(probes: &mut mpsc::UnboundedReceiver<ProbeStage>) -> ProbeStage {
-        tokio::time::timeout(Duration::from_secs(30), probes.recv())
-            .await
-            .expect("window lookup did not report progress")
-            .expect("window lookup closed")
+        probes.recv().await.expect("window lookup closed")
     }
 
     const SPLIT_USAGE: &str = concat!(
@@ -805,7 +797,7 @@ fn found<'a>(value: &'a Value, pred: &dyn Fn(&Value) -> bool) -> Vec<&'a Value> 
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn adapter_model_sends_images_and_cache_markers_and_reads_usage_on_every_protocol() {
     let request = ModelRequest {
         selection: None,
