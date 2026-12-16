@@ -230,11 +230,11 @@ private:
     uint64_t next_id_ = 0;
 };
 
-inline uint64_t savepoint(dsv41::Session& state, const dsv41::Model& model) {
+inline uint64_t savepoint(dsv41::Session& state, const dsv41::Model& model, bool single_step) {
     if (state.cone.active) {
         dsv41::flush_cone_tail(model, state, precision::exact);
     }
-    return state.active_turn ? state.save_step_mark() : state.save_turn_mark();
+    return (single_step || state.active_turn) ? state.save_step_mark() : state.save_turn_mark();
 }
 
 inline void rollback(dsv41::Session& state, uint64_t id) {

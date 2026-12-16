@@ -846,6 +846,7 @@ public:
         if (length_ - valid_start_ > ring_size_) {
             valid_start_ = length_ - ring_size_;
         }
+        high_water_ = std::max(high_water_, length_);
     }
 
     Array ring_array() const {
@@ -879,8 +880,33 @@ public:
             throw std::logic_error("DSpark ring COW rollback past current length");
         }
         length_ = mark.length;
+        high_water_ = length_;
         valid_start_ = mark.valid_start;
         page_ = mark.page;
+    }
+
+    DsparkRingMark capture_step(int cursor) const {
+        // Resuming a ring behind the trunk can advance it beyond the rollback slack.
+        return {length_, valid_start_, length_ < cursor ? page_ : nullptr};
+    }
+
+    void restore_step(const DsparkRingMark& mark) {
+        if (mark.page) {
+            restore_cow(mark);
+            return;
+        }
+        if (mark.length < 0 || mark.length > length_) {
+            throw std::logic_error("DSpark ring step rollback past current length");
+        }
+        if (high_water_ - mark.length > ring_size_ - window_size_) {
+            throw std::logic_error("DSpark ring zero-copy rollback exceeds ring slack");
+        }
+        const int oldest = mark.valid_start < mark.length
+            ? std::max({mark.valid_start, valid_start_ <= mark.length ? valid_start_ : 0, high_water_ - ring_size_})
+            : mark.valid_start;
+        length_ = mark.length;
+        high_water_ = length_;
+        valid_start_ = oldest;
     }
 
     void truncate_zero_copy(int new_length) {
@@ -891,6 +917,7 @@ public:
             throw std::logic_error("DSpark ring zero-copy rollback exceeds ring slack");
         }
         length_ = new_length;
+        high_water_ = length_;
         if (valid_start_ > length_) {
             valid_start_ = length_;
         }
@@ -898,6 +925,7 @@ public:
 
     void set_length_unchecked(int new_length) {
         length_ = new_length;
+        high_water_ = length_;
         if (valid_start_ > length_) {
             valid_start_ = length_;
         }
@@ -908,6 +936,7 @@ private:
     int window_size_ = 128;
     int head_dim_ = 512;
     int length_ = 0;
+    int high_water_ = 0;
     int valid_start_ = 0;
     std::shared_ptr<DsparkRingPage> page_;
 };
@@ -1037,13 +1066,13 @@ struct TurnMark {
     bool multimodal = false;
 };
 
-// Inner step savepoint (zero-copy rollback within RING slack, with GPU ratio-2 odd tape).
+// Step savepoint within SWA slack, with GPU ratio-2 odd tape.
 struct StepMark {
     uint64_t id = 0;
     int start_cursor = 0;
     std::vector<int> global_lengths;
     std::vector<int> swa_lengths;
-    std::vector<int> dspark_lengths;
+    std::vector<DsparkRingMark> dspark_marks;
     std::vector<Ratio2Pending> ratio2_mark0;
     std::vector<std::vector<Ratio2TapeEntry>> ratio2_tape;
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
@@ -1170,6 +1199,9 @@ struct Session {
         if (active_turn.has_value()) {
             throw std::logic_error("turn mark already active");
         }
+        if (active_step.has_value()) {
+            throw std::logic_error("cannot save a turn mark inside a step");
+        }
         if (cone.active) {
             throw std::logic_error("cannot save turn mark while cone midpoint buffer is active");
         }
@@ -1246,9 +1278,9 @@ struct Session {
         for (const auto& ring : swa_rings) {
             mark.swa_lengths.push_back(ring.length());
         }
-        mark.dspark_lengths.reserve(dspark_rings.size());
+        mark.dspark_marks.reserve(dspark_rings.size());
         for (const auto& ring : dspark_rings) {
-            mark.dspark_lengths.push_back(ring.length());
+            mark.dspark_marks.push_back(ring.capture_step(cursor));
         }
         mark.ratio2_mark0 = ratio2_pending;
         mark.ratio2_tape.resize(global_pools.size());
@@ -1333,7 +1365,9 @@ struct Session {
             swa_rings[l].truncate_zero_copy(new_cursor);
         }
         for (size_t s = 0; s < dspark_rings.size(); ++s) {
-            if (dspark_rings[s].length() > new_cursor) {
+            if (accepted_tokens == 0) {
+                dspark_rings[s].restore_step(mark.dspark_marks[s]);
+            } else if (dspark_rings[s].length() > new_cursor) {
                 dspark_rings[s].truncate_zero_copy(new_cursor);
             }
         }

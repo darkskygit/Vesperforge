@@ -593,7 +593,7 @@ void test_draft_shortlist_sessions(void* model) {
     prefill(opaque, prompt_a);
     CHECK(session.flash_mtp->shortlist.tier() == DraftTier::a, "prefill did not seed the prompt tier");
     uint64_t mark = 0;
-    ok(vf_text_session_savepoint(opaque, &mark, error_buffer, sizeof(error_buffer)), "shortlist savepoint");
+    ok(vf_text_session_savepoint(opaque, false, &mark, error_buffer, sizeof(error_buffer)), "shortlist savepoint");
     const uint32_t token = shortlist_a;
     const auto pos = make_positions(static_cast<int>(prompt_a.size()), 1);
     uint32_t next = 0;

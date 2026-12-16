@@ -605,12 +605,12 @@ struct Session {
         return mark;
     }
 
-    uint64_t savepoint() {
+    uint64_t savepoint(bool single_step) {
         if (ernie55) return ernie55_savepoints.push(ernie55->capture_mark());
         if (inkling2) return inkling2->savepoint();
         if (bailing) return bailing_savepoints.push(*bailing);
         if (deepseek) {
-            return transaction::savepoint(*deepseek, *model.deepseek);
+            return transaction::savepoint(*deepseek, *model.deepseek, single_step);
         }
         return savepoints.push(capture_trunk());
     }
@@ -7330,12 +7330,13 @@ uint64_t vf_text_session_prefill_cohort_id(const void* handle) noexcept {
     return session.deepseek ? vf::dsv41::cone_cohort_id(*session.deepseek) : 0;
 }
 
-int vf_text_session_savepoint(void* handle, uint64_t* id, char* error, size_t capacity) noexcept {
+int vf_text_session_savepoint(void* handle, bool single_step, uint64_t* id,
+                              char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !id) {
             throw std::invalid_argument("invalid session savepoint arguments");
         }
-        *id = static_cast<vf::Session*>(handle)->savepoint();
+        *id = static_cast<vf::Session*>(handle)->savepoint(single_step);
     });
 }
 

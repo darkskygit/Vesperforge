@@ -1351,7 +1351,7 @@ impl<'m> ModelDevice<'m> {
 /// Session operations of a lossy decode step. Tests drive the step logic with a fake.
 trait StepSession {
     type Savepoint: Copy;
-    fn savepoint(&mut self) -> Result<Self::Savepoint, TextError>;
+    fn step_savepoint(&mut self) -> Result<Self::Savepoint, TextError>;
     fn rollback(&mut self, savepoint: Self::Savepoint) -> Result<(), TextError>;
     fn commit(&mut self, savepoint: Self::Savepoint) -> Result<(), TextError>;
     /// Switch to the exact plan at the step frontier and decode `input` with it.
@@ -1361,8 +1361,8 @@ trait StepSession {
 impl StepSession for TextSession<'_> {
     type Savepoint = SavepointId;
 
-    fn savepoint(&mut self) -> Result<SavepointId, TextError> {
-        TextSession::savepoint(self)
+    fn step_savepoint(&mut self) -> Result<SavepointId, TextError> {
+        TextSession::step_savepoint(self)
     }
 
     fn rollback(&mut self, savepoint: SavepointId) -> Result<(), TextError> {
@@ -1407,7 +1407,7 @@ fn step_savepoints<S: StepSession + ?Sized>(
         let mut replan = false;
         for (&lane, lossy) in live.iter().zip(lossy_lanes(&live_plans, &live_guards)) {
             if lossy {
-                match sessions[lane].savepoint() {
+                match sessions[lane].step_savepoint() {
                     Ok(savepoint) => savepoints[lane] = Some(savepoint),
                     Err(error) => {
                         failed[lane] = Some(error);
@@ -3329,8 +3329,8 @@ mod tests {
     impl StepSession for StepFake {
         type Savepoint = u8;
 
-        fn savepoint(&mut self) -> Result<u8, TextError> {
-            self.calls.push("savepoint");
+        fn step_savepoint(&mut self) -> Result<u8, TextError> {
+            self.calls.push("step_savepoint");
             if self.fail_savepoint { Err(TextError::other("savepoint failed".into())) } else { Ok(0) }
         }
 
@@ -3367,9 +3367,9 @@ mod tests {
         for lane in [0, 2] {
             assert_eq!(settle_decode_step(&mut lanes[lane], 5, 7, true, savepoints[lane]).unwrap(), 7);
             // The first plan releases its savepoint before the lanes are planned again.
-            assert_eq!(lanes[lane].calls, ["savepoint", "commit", "savepoint", "commit"]);
+            assert_eq!(lanes[lane].calls, ["step_savepoint", "commit", "step_savepoint", "commit"]);
         }
-        assert_eq!(lanes[1].calls, ["savepoint"]);
+        assert_eq!(lanes[1].calls, ["step_savepoint"]);
 
         // A guarded lane left alone decodes exact, so it keeps no savepoint and never replays.
         let mut lanes = [StepFake::default(), failing()];
@@ -3378,7 +3378,7 @@ mod tests {
         assert_eq!(failed, [None, Some("savepoint failed".to_owned())]);
         let error = settle_decode_step(&mut lanes[0], 5, 7, false, None).unwrap_err();
         assert_eq!(error.to_string(), "the lane produced non-finite logits");
-        assert_eq!(lanes[0].calls, ["savepoint", "commit"]);
+        assert_eq!(lanes[0].calls, ["step_savepoint", "commit"]);
     }
 
     #[test]

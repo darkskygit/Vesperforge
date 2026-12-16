@@ -5259,6 +5259,15 @@ impl TextSession<'_> {
     /// Record a savepoint of a ready session. Append-only caches record lengths only and
     /// overwritten states keep their current handles, so no cache bytes are copied.
     pub fn savepoint(&mut self) -> Result<SavepointId, TextError> {
+        self.begin_savepoint(false)
+    }
+
+    /// Record a savepoint for one decode row, using DeepSeek's rollback slack.
+    pub(crate) fn step_savepoint(&mut self) -> Result<SavepointId, TextError> {
+        self.begin_savepoint(true)
+    }
+
+    fn begin_savepoint(&mut self, single_step: bool) -> Result<SavepointId, TextError> {
         if !self.ready || self.pending_prefill.is_some() {
             return Err(TextError::other("a savepoint needs a ready session".into()));
         }
@@ -5267,7 +5276,7 @@ impl TextSession<'_> {
         }
         let mut id = 0;
         native_call(|err, cap| unsafe {
-            vf_text_session_savepoint(self.native.as_ptr(), &mut id, err, cap)
+            vf_text_session_savepoint(self.native.as_ptr(), single_step, &mut id, err, cap)
         })?;
         let id = SavepointId(id);
         self.savepoints.push(Savepoint { id, consumed: self.consumed, next_position: self.next_position });
@@ -8752,7 +8761,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_text_session_snapshot_abort(importer: *mut c_void);
     fn vf_text_session_savepoint(
-        session: *mut c_void, id: *mut u64, error: *mut c_char, capacity: usize,
+        session: *mut c_void, single_step: bool, id: *mut u64, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_rollback(session: *mut c_void, id: u64, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_session_commit(session: *mut c_void, id: u64, error: *mut c_char, capacity: usize) -> i32;
@@ -11919,6 +11928,48 @@ mod tests {
             assert!(lane_b.ready);
             assert_eq!(lane_b.consumed, 12);
             assert_eq!(lane_b.next_position, 12);
+        }
+    }
+
+    #[test]
+    fn deepseek41_step_savepoint_replays_from_the_same_frontier() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let model = TextModel::load_deepseek41(&fixture.0, 1, None).unwrap();
+        let prompt: Vec<u32> = (0..145).map(|i| 3 + (i * 7) % 200).collect();
+        let mut exact = model.session(256).unwrap();
+        exact.set_plan(Plan::EXACT).unwrap();
+        let input = exact.prefill(&prompt).unwrap().token_id;
+        let expected = exact.decode(input).unwrap();
+
+        for nested in [false, true] {
+            let mut session = model.session(256).unwrap();
+            session.set_plan(Plan::EXACT).unwrap();
+            session.prefill(&prompt).unwrap();
+            let turn = nested.then(|| session.savepoint().unwrap());
+            let step = session.step_savepoint().unwrap();
+            assert_eq!(session.savepoint_depth(), if nested { 2 } else { 1 });
+            if !nested {
+                assert!(session.step_savepoint().is_err());
+                assert!(session.savepoint().is_err());
+            }
+            session.decode((input + 1) % model.vocab_size() as u32).unwrap();
+            session.rollback(step).unwrap();
+            assert_eq!(session.consumed(), prompt.len());
+            assert_eq!(session.next_position, prompt.len() as i32);
+            session.commit(step).unwrap();
+            assert_eq!(session.savepoint_depth(), usize::from(nested));
+
+            let replayed = session.decode(input).unwrap();
+            assert_eq!(replayed.token_id, expected.token_id);
+            assert_eq!(
+                replayed.logits.iter().map(|logit| logit.to_bits()).collect::<Vec<_>>(),
+                expected.logits.iter().map(|logit| logit.to_bits()).collect::<Vec<_>>(),
+            );
+            if let Some(turn) = turn {
+                session.rollback(turn).unwrap();
+                assert_eq!(session.consumed(), prompt.len());
+                session.commit(turn).unwrap();
+            }
         }
     }
 

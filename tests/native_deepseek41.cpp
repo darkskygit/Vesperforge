@@ -13,6 +13,7 @@
 #include "flash_mtp.hpp"
 #include "sampling_readout.hpp"
 #include "session_snapshot.hpp"
+#include "session_transaction.hpp"
 #include "text_readout.hpp"
 #include "weights_fixture.hpp"
 
@@ -2343,6 +2344,61 @@ void test_gate_b_mini_ced_parity() {
 // ============================================================================
 void test_gate_c_transactions_and_cow() {
     std::printf("[Gate C] Nested TurnMark COW past RING=136, ratio-2 odd/even boundaries, 4-lane lifecycle...\n");
+
+    // DSpark can lag the trunk after an untracked decode. Rollback must restore its own frontier.
+    for (const auto& [length, cursor] : std::array{std::pair{0, 10}, std::pair{6, 10}, std::pair{8, 8}}) {
+        DsparkRing ring(8, 4, 32);
+        ring.write_rows_gpu(0, mx::ones({length, 32}, mx::bfloat16));
+        const auto mark = ring.capture_step(cursor);
+        require_true(static_cast<bool>(mark.page) == (length < cursor),
+                     "a DSpark ring behind the trunk needs a COW page");
+        ring.write_rows_gpu(cursor, mx::zeros({1, 32}, mx::bfloat16));
+        ring.restore_step(mark);
+        require_true(ring.length() == length, "DSpark step rollback must restore its saved length");
+        const int valid_start = ring.valid_start();
+        ring.restore_step(mark);
+        require_true(ring.valid_start() == valid_start, "repeated rollback must preserve the DSpark frontier");
+        require_true(compare_exact_bf16(ring.read_window_gpu(length),
+                                      mx::ones({std::min(length, 4), 32}, mx::bfloat16),
+                                      "DSpark step rollback").equal,
+                     "DSpark step rollback must restore live history rows");
+    }
+
+    {
+        DsparkRing ring(16, 8, 32);
+        const auto history = mx::reshape(mx::arange(0, 8 * 32, 1, mx::float32), {8, 32});
+        ring.write_rows_gpu(0, history);
+        const auto mark = ring.capture_step(8);
+        require_true(!mark.page, "aligned DSpark step must keep its page exclusive");
+        const auto next = mx::full({1, 32}, Array(512.0f), mx::bfloat16);
+        ring.write_rows_gpu(9, next);
+        for (int i = 0; i < 2; ++i) {
+            ring.restore_step(mark);
+            require_true(ring.length() == 8 && ring.valid_start() == 0,
+                         "DSpark gap rollback must restore the saved frontier");
+            require_true(compare_exact_bf16(ring.read_window_gpu(8), history, "DSpark gap rollback").equal,
+                         "DSpark gap rollback must keep untouched history");
+        }
+        ring.write_rows_gpu(8, next);
+        const auto expected = mx::concatenate({mx::slice(history, {1, 0}, {8, 32}),
+                                               mx::astype(next, mx::float32)}, 0);
+        require_true(compare_exact_bf16(ring.read_window_gpu(9), expected, "DSpark decode after gap rollback").equal,
+                     "DSpark append after gap rollback must retain a full history window");
+    }
+
+    {
+        DsparkRing ring(16, 8, 32);
+        ring.write_rows_gpu(0, mx::ones({16, 32}, mx::bfloat16));
+        const auto mark = ring.capture_step(16);
+        ring.write_rows_gpu(16, mx::zeros({9, 32}, mx::bfloat16));
+        bool rejected = false;
+        try {
+            ring.restore_step(mark);
+        } catch (const std::logic_error&) {
+            rejected = true;
+        }
+        require_true(rejected && ring.length() == 25, "DSpark step must reject rollback beyond ring slack");
+    }
 
     // 1. Nested TurnMark crossing RING=136 overwrite COW verification
     {
@@ -5889,12 +5945,21 @@ void test_verify_nax_wide_decode_and_rollback() {
         std::vector<Session*> exact_p, cand_p;
         std::vector<uint64_t> marks;
         std::vector<int32_t> toks;
+        std::vector<const SwaRingPage*> pages;
         for (int i = 0; i < width; ++i) {
             exact_s.emplace_back(cfg);
             cand_s.emplace_back(cfg);
             restore(exact_s.back(), i);
             restore(cand_s.back(), i);
-            marks.push_back(cand_s.back().save_turn_mark());
+            for (const auto& ring : cand_s.back().swa_rings) {
+                mx::eval(ring.ring_array());
+                pages.push_back(ring.page_identity(0));
+            }
+            mx::synchronize();
+            marks.push_back(vf::transaction::savepoint(cand_s.back(), model, true));
+            for (const auto& ring : cand_s.back().swa_rings) {
+                require_true(ring.is_donatable_exclusive(), "a single-step savepoint must allow SWA donation");
+            }
             exact_p.push_back(&exact_s.back());
             cand_p.push_back(&cand_s.back());
             toks.push_back((31 + i * 7) % cfg.vocab_size);
@@ -5924,14 +5989,21 @@ void test_verify_nax_wide_decode_and_rollback() {
         }
 
         // Roll back the candidate cohort to the saved frontier and replay with EXACT at 0 ULP.
+        size_t page = 0;
         for (int i = 0; i < width; ++i) {
-            cand_s[i].rollback_turn(marks[i]);
-            cand_s[i].commit_turn(marks[i]);
+            for (const auto& ring : cand_s[i].swa_rings) {
+                require_true(ring.page_identity(0) == pages[page++], "single-step decode copied an SWA page");
+            }
+            vf::transaction::rollback(cand_s[i], marks[i]);
+            vf::transaction::commit(cand_s[i], marks[i]);
+            require_true(export_anchor(cand_s[i], identity) == anchors[i % anchors.size()],
+                         "single-step rollback must restore the saved frontier bit for bit");
         }
         Array replay_lg(0.0f);
         forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::exact, replay_lg);
         require_true(compare_exact_f32(exact_lg, replay_lg, "verify_nax R=16 rollback replay").equal,
                      "SessionTransaction rollback from C_DS41_VERIFY_NAX to EXACT must be 0 ULP");
+        std::puts("  [VerifyNAX] W=16 SWA pages stayed exclusive and rollback state and replay logits matched at 0 ULP");
     }
 
     // 3. R = 16, 32, 64, 128 cohort verify tolerance + rollback to EXACT (0 ULP).
