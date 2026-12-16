@@ -1,5 +1,7 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
@@ -386,6 +388,24 @@ pub struct StreamFold {
     /// above it that changes height moves the scroll offset by the same amount.
     anchor: Option<(PieceKey, f32)>,
     piece_tops: Vec<(PieceKey, f32)>,
+    turn_layouts: Rc<BTreeMap<i64, TurnLayoutEntry>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TurnLayoutEntry {
+    turn: StreamTurn,
+    key: TurnLayoutKey,
+    height: f32,
+    first_card_off: Option<f32>,
+    piece_offs: Vec<(i64, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TurnLayoutKey {
+    width: u32,
+    revision: u64,
+    flags: (bool, bool),
+    expanded: u64,
 }
 
 impl Default for StreamFold {
@@ -427,6 +447,7 @@ impl Default for StreamFold {
             reduced_motion: false,
             anchor: None,
             piece_tops: Vec::new(),
+            turn_layouts: Rc::default(),
         }
     }
 }
@@ -719,6 +740,7 @@ pub fn render_work_stream(
     read_only: bool,
     keys: Keycaps,
     collect_selection: bool,
+    selected_turns: Option<(i64, i64)>,
 ) -> StreamLayout {
     turn_tops.clear();
     fold.newest_turn = turns.last().map(|t| t.node_id);
@@ -727,6 +749,12 @@ pub fn render_work_stream(
     fold.pause_collapse.set_reduced_motion(fold.reduced_motion);
     fold.pause_collapse.begin_frame();
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
+    let overscan = 240.0;
+    let prose_w = axis_w.min(PROSE_MAX_W);
+    let revision = measurer.measurement_revision();
+    let mut expanded = DefaultHasher::new();
+    fold.expanded_previews.hash(&mut expanded);
+    let expanded = expanded.finish();
     scene.push_clip(stage);
     if collect_selection {
         scene.begin_selectable_text();
@@ -791,8 +819,56 @@ pub fn render_work_stream(
     for (t_idx, turn) in turns.iter().enumerate() {
         let _ = anchor_piece!((turn.node_id, -1));
         let mut turn_top = y;
-        turn_tops.push((turn.node_id, turn_top - start_y));
+        let top = turn_top - start_y;
+        let first_piece = fold.piece_tops.len();
+        turn_tops.push((turn.node_id, top));
+        let node_offset = if turn.wake.is_some() { 14.0 } else if turn.hide_prompt { 16.0 } else { 22.0 };
+        let spine = |top, bottom, first_card_top| TurnSpineInfo {
+            t_idx, top, bottom, node_cy: top + node_offset, first_card_top,
+            is_fork: turn.is_fork, is_live: turn.is_live, is_error: turn.is_error, is_approval: turn.is_approval,
+        };
+        let layout_key = (!turn.is_live
+            && hovered_turn != Some(turn.node_id)
+            && !turn_menu.is_some_and(|menu| menu.turn == turn.node_id)
+            && !fold.relay_in.contains_key(&turn.node_id)
+            && !(fold.newest_turn == Some(turn.node_id) && fold.receipt_in.is_some())
+            && !fold.anims.keys().any(|anim| match *anim {
+                FoldKey::Work(id, _) => id == turn.node_id,
+                FoldKey::Step(id) => turn.blocks.iter().any(|b| step_id(b) == Some(id)),
+                _ => false,
+            })
+            && !turn.cards().any(|card| !matches!(card, StreamCard::Diff { .. } | StreamCard::ErrorRecovery { .. } | StreamCard::Command { job: None, running: false, .. })))
+            .then(|| {
+                let mut rows = DefaultHasher::new();
+                expanded.hash(&mut rows);
+                for key in fold.work.range((turn.node_id, 0)..=(turn.node_id, usize::MAX)) {
+                    key.hash(&mut rows);
+                }
+                for id in turn.blocks.iter().filter_map(step_id) {
+                    fold.steps.contains(&id).hash(&mut rows);
+                }
+                TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only), expanded: rows.finish() }
+            });
+        let cached = layout_key.and_then(|key| fold.turn_layouts.get(&turn.node_id)
+            .filter(|entry| entry.key == key && entry.turn == *turn));
+        let outside = cached.is_some_and(|entry| y + entry.height < stage.y - overscan || y > stage.bottom() + overscan)
+            && !anchor.is_some_and(|(piece, _)| piece.0 == turn.node_id);
+        let keep_selection = selected_turns.is_some_and(|(lo, hi)| (lo..=hi).contains(&turn.node_id));
+        if let Some(entry) = cached.filter(|_| outside && !keep_selection) {
+            fold.piece_tops.extend(entry.piece_offs.iter().map(|&(piece, offset)| ((turn.node_id, piece), top + offset)));
+            let bottom = y + entry.height;
+            spine_infos.push(spine(y, bottom, entry.first_card_off.map(|off| y + off)));
+            for b in &turn.blocks {
+                if let TurnBlock::Prose(text) = b {
+                    crate::prose::keep_stream_layout(text, prose_w, revision);
+                }
+            }
+            y = bottom + crate::layout_row::TURN_GAP_Y;
+            continue;
+        }
 
+        // Scene rollback keeps the captured text spans for a range that crosses the window.
+        let selection_only = outside.then(|| scene.checkpoint());
         scene.set_selectable_owner(turn.node_id, 0);
         // 1. Prompt block. Hidden for `Implement` turns where the Plan row stands in as proxy.
         let prompt_bottom = if turn.hide_prompt {
@@ -844,7 +920,7 @@ pub fn render_work_stream(
             prev = Some(next);
             g
         };
-        let prose_w = axis_w.min(PROSE_MAX_W);
+        let was_cached = cached.is_some();
         for (p_idx, piece) in layout_turn(turn).into_iter().enumerate() {
             let shift = anchor_piece!((turn.node_id, p_idx as i64));
             turn_top -= shift;
@@ -950,18 +1026,18 @@ pub fn render_work_stream(
             y = render_receipt(scene, pal, measurer, receipt, turn.node_id, axis_x, y + RECEIPT_GAP, axis_w, narrow, alpha);
         }
 
-        let turn_bottom = y;
-        spine_infos.push(TurnSpineInfo {
-            t_idx,
-            top: turn_top,
-            bottom: turn_bottom,
-            node_cy: turn_top + if turn.wake.is_some() { 14.0 } else if turn.hide_prompt { 16.0 } else { 22.0 },
-            first_card_top,
-            is_fork: turn.is_fork,
-            is_live: turn.is_live,
-            is_error: turn.is_error,
-            is_approval: turn.is_approval,
-        });
+        if let Some(checkpoint) = selection_only {
+            scene.rollback(checkpoint);
+        }
+        spine_infos.push(spine(turn_top, y, first_card_top));
+        if let Some(key) = layout_key.filter(|_| !was_cached) {
+            let top = turn_top - start_y;
+            let entry = TurnLayoutEntry {
+                turn: turn.clone(), key, height: y - turn_top, first_card_off: first_card_top.map(|card| card - turn_top),
+                piece_offs: fold.piece_tops.iter().skip(first_piece).map(|&((_, piece), y)| (piece, y - top)).collect(),
+            };
+            Rc::make_mut(&mut fold.turn_layouts).insert(turn.node_id, entry);
+        }
 
         y += crate::layout_row::TURN_GAP_Y;
     }
@@ -969,6 +1045,7 @@ pub fn render_work_stream(
     // Draw continuous causal spine, turn nodes, and end marks (3.5px visual gap around nodes)
     let spine_x = axis_x - if narrow { 16.0 } else { SPINE_OFFSET_X };
     let node_cx = spine_x + 1.0;
+    let spine_view = stage.y - 24.0..=stage.bottom() + 24.0;
     for (idx, info) in spine_infos.iter().enumerate().filter(|_| !read_only) {
         let next_node_cy = spine_infos.get(idx + 1).map(|n| n.node_cy);
         let spine_start = info.node_cy + if info.is_fork { 9.0 } else { 8.5 };
@@ -987,7 +1064,7 @@ pub fn render_work_stream(
             info.bottom - 4.0
         };
         let spine_h = (spine_end - spine_start).max(0.0);
-        if spine_h > 0.0 {
+        if spine_h > 0.0 && spine_start <= *spine_view.end() && spine_end >= *spine_view.start() {
             let spine_col = if (info.is_live || info.is_approval) && !info.is_error {
                 pal.accent
             } else {
@@ -1002,7 +1079,8 @@ pub fn render_work_stream(
 
         // Turn node (circle or rotated 45deg fork diamond)
         let node_cy = info.node_cy;
-        if info.is_fork {
+        let node_visible = spine_view.contains(&node_cy);
+        if node_visible && info.is_fork {
             let r = 5.5;
             let d = PathData::new()
                 .move_to(node_cx, node_cy - r)
@@ -1011,22 +1089,23 @@ pub fn render_work_stream(
                 .line_to(node_cx - r, node_cy)
                 .close();
             scene.path(&d, pal.fg1, None);
-        } else {
+        } else if node_visible {
             scene.fill_rect(Rect::new(node_cx - 6.0, node_cy - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
             scene.fill_rect(Rect::new(node_cx - 4.5, node_cy - 4.5, 9.0, 9.0), pal.fg1, crate::tokens::capsule_radius(9.0));
+
         }
 
         // End mark (priority: error > approval > live spinner)
+        let card_y = info.first_card_top.unwrap_or(info.top + 52.0);
+        let ey = if info.is_error { card_y + 18.0 } else if info.is_approval { card_y + 22.0 } else { info.bottom - 10.5 };
+        if !spine_view.contains(&ey) { continue; }
         if info.is_error {
-            let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 18.0;
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             scene.icon(IconId::X, Rect::new(node_cx - 7.0, ey - 7.0, 14.0, 14.0), pal.red, ICON_STROKE);
         } else if info.is_approval {
-            let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 22.0;
             scene.fill_rect(Rect::new(node_cx - 6.0, ey - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
             scene.fill_rect(Rect::new(node_cx - 3.5, ey - 3.5, 7.0, 7.0), pal.amber_dot, crate::tokens::capsule_radius(7.0));
         } else if info.is_live && !fold.waiting_job {
-            let ey = info.bottom - 10.5;
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             scene.spinner(node_cx, ey, 5.5, pal.accent, phase);
@@ -1777,6 +1856,14 @@ impl StreamFold {
             *held = (tool, arg, now_ms);
         }
         Some((held.0.clone(), held.1.clone()))
+    }
+}
+
+fn step_id(block: &TurnBlock) -> Option<i64> {
+    match block {
+        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => Some(*node_id),
+        TurnBlock::Tool(step) => Some(step.node_id),
+        _ => None,
     }
 }
 
@@ -3441,7 +3528,7 @@ mod tests {
         let mut scene = SceneBuilder::new(1280.0, 400.0, 1.0);
         let mut tops = Vec::new();
         let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
-        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default(), false);
+        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default(), false, None);
         (layout, tops, scene.finish())
     }
 
@@ -3470,7 +3557,7 @@ mod tests {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         render_work_stream(
             &mut scene, &pal, &Fixed, stage, 0.0, &[turn], None, None, &mut fold,
-            &mut Vec::new(), 0, false, 100.0, false, false, Keycaps::default(), true,
+            &mut Vec::new(), 0, false, 100.0, false, false, Keycaps::default(), true, None,
         );
         let mut selection = vf_gpui::selection::SelectionIndex::new();
         selection.set_spans(scene.take_selectable_text());

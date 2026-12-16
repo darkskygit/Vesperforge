@@ -17,7 +17,7 @@ use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, TextRun, TypeMetrics, wrap_text_runs};
 use vf_gpui::theme::Color;
 
-use crate::syntax::{highlight_line, lang_from_path, syntax_color};
+use crate::syntax::{SyntaxKind, highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
 use crate::ui::hit;
 
@@ -80,12 +80,21 @@ struct Span {
     text: String,
     dx: f32,
     width: f32,
+    text_width: f32,
+    trimmed_width: f32,
     size: f32,
     mono: bool,
     weight: FontWeight,
     style: Style,
     role: Role,
     link: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CodeSegment {
+    text: String,
+    width: f32,
+    kind: SyntaxKind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +119,8 @@ enum Item {
     Code {
         rect: Rect,
         lang: String,
-        lines: Vec<String>,
+        source: String,
+        segments: Vec<Vec<CodeSegment>>,
     },
     Check {
         rect: Rect,
@@ -715,6 +725,14 @@ impl Ctx<'_> {
                         text: m.run.text.to_owned(),
                         dx,
                         width: m.width,
+                        text_width: if style.code {
+                            self.measurer.measure_width(m.run.text, m.run.metrics.size, true)
+                        } else { m.width },
+                        trimmed_width: if style.code || (!style.strike && link.is_none()) {
+                            m.width
+                        } else {
+                            self.measurer.measure_weighted(m.run.text.trim_end(), m.run.metrics.size, m.run.metrics.mono, m.run.weight)
+                        },
                         size: m.run.metrics.size,
                         mono: m.run.metrics.mono,
                         weight: m.run.weight,
@@ -802,6 +820,8 @@ impl Ctx<'_> {
                                     text: n.clone(),
                                     dx: 0.0,
                                     width: w,
+                                    text_width: w,
+                                    trimmed_width: w,
                                     size: body.size,
                                     mono: false,
                                     weight: FontWeight::Regular,
@@ -835,10 +855,16 @@ impl Ctx<'_> {
                 }
                 Block::Code { lang, lines } => {
                     let h = CODE_HEAD_H + CODE_PAD_Y + (lines.len().max(1) as f32) * CODE_LINE_H;
+                    let language = lang_from_path(&format!("x.{lang}"));
+                    let segments = lines.iter().map(|line| {
+                        highlight_line(language, line).into_iter().filter_map(|span| {
+                            let text = line.get(span.start..span.end).filter(|text| !text.is_empty())?;
+                            let width = self.measurer.measure_width(text, TypeRole::Mono.metrics().size, true);
+                            Some(CodeSegment { text: text.to_owned(), width, kind: span.kind })
+                        }).collect()
+                    }).collect();
                     self.out.items.push(Item::Code {
-                        rect: Rect::new(x, y, width, h),
-                        lang: lang.clone(),
-                        lines: lines.clone(),
+                        rect: Rect::new(x, y, width, h), lang: lang.clone(), source: lines.join("\n"), segments,
                     });
                     self.out.caret = None;
                     y += h;
@@ -1089,28 +1115,55 @@ fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface)
     ctx.out
 }
 
+type LayoutKey = (u64, u32, u64, Surface);
+type Layouts = HashMap<LayoutKey, Rc<ProseLayout>>;
+const LAYOUT_GENERATION_CAPACITY: usize = 512;
+
 thread_local! {
-    /// Layouts by text, width, measurement revision and surface. Layout measures every break candidate,
-    /// so a frame that repaints only a hover reuses the layout of every reply.
-    static LAYOUTS: RefCell<HashMap<(u64, u32, u64, Surface), Rc<ProseLayout>>> = RefCell::new(HashMap::new());
+    static LAYOUTS: RefCell<(Layouts, Layouts)> = RefCell::new(Default::default());
+}
+
+fn layout_key(text: &str, width: f32, revision: u64, surface: Surface) -> LayoutKey {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), width.to_bits(), revision, surface)
+}
+
+fn insert_layout(hot: &mut Layouts, cold: &mut Layouts, key: LayoutKey, value: Rc<ProseLayout>) {
+    if hot.len() >= LAYOUT_GENERATION_CAPACITY {
+        *cold = std::mem::take(hot);
+    }
+    hot.insert(key, value);
+}
+
+fn promote_layout(key: LayoutKey) -> Option<Rc<ProseLayout>> {
+    LAYOUTS.with_borrow_mut(|(hot, cold)| {
+        if let Some(found) = hot.get(&key) {
+            return Some(Rc::clone(found));
+        }
+        let found = cold.remove(&key)?;
+        insert_layout(hot, cold, key, Rc::clone(&found));
+        Some(found)
+    })
+}
+
+pub(crate) fn keep_stream_layout(text: &str, width: f32, revision: u64) {
+    promote_layout(layout_key(text, width, revision, Surface::Stream));
 }
 
 pub(crate) fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> Rc<ProseLayout> {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    let key = (hasher.finish(), width.to_bits(), measurer.measurement_revision(), surface);
-    LAYOUTS.with(|cache| {
-        if let Some(found) = cache.borrow().get(&key) {
-            return Rc::clone(found);
-        }
+    let key = layout_key(text, width, measurer.measurement_revision(), surface);
+    promote_layout(key).unwrap_or_else(|| {
         let built = Rc::new(layout(measurer, text, width, surface));
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, Rc::clone(&built));
+        LAYOUTS.with_borrow_mut(|(hot, cold)| insert_layout(hot, cold, key, Rc::clone(&built)));
         built
     })
+}
+
+struct LayoutWidth(f32);
+
+impl TextMeasurer for LayoutWidth {
+    fn measure_weighted(&self, _: &str, _: f32, _: bool, _: FontWeight) -> f32 { self.0 }
 }
 
 /// Paints a reply at `(x, y)` and returns its bottom. `caret` is the streaming caret alpha.
@@ -1127,7 +1180,7 @@ pub(crate) fn render(
     surface: Surface,
 ) -> f32 {
     let layout = cached_layout(measurer, text, width, surface);
-    paint(scene, pal, measurer, &layout, x, y);
+    paint(scene, pal, &layout, x, y);
     if let Some(alpha) = caret {
         let line_height = TypeRole::Prose.metrics().line_height;
         let (cx, cy, h) = layout
@@ -1138,7 +1191,7 @@ pub(crate) fn render(
     y + layout.height
 }
 
-fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, layout: &ProseLayout, ox: f32, oy: f32) {
+fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: f32, oy: f32) {
     let mono = TypeRole::Mono.metrics();
     for item in &layout.items {
         match item {
@@ -1163,7 +1216,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                 let ly = y + oy;
                 if spans.is_empty() {
                     scene.record_selectable_text(
-                        Rect::new(lx, ly, 0.0, *h), "", measurer, TypeRole::Prose.metrics(), FontWeight::Regular,
+                        Rect::new(lx, ly, 0.0, *h), "", &LayoutWidth(0.0), TypeRole::Prose.metrics(), FontWeight::Regular,
                     );
                 }
                 for span in spans {
@@ -1178,8 +1231,8 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                     };
                     let metrics = TypeMetrics { size: span.size, line_height: *h, mono: span.mono };
                     scene.selectable_text(Rect::new(sx + offset, ly, 0.0, *h), &span.text, ink,
-                        measurer, metrics, weight, span.style.italic && !span.style.code, None);
-                    let text_w = if span.style.code { span.width } else { measurer.measure_weighted(span.text.trim_end(), span.size, span.mono, span.weight) };
+                        &LayoutWidth(span.text_width), metrics, weight, span.style.italic && !span.style.code, None);
+                    let text_w = span.trimmed_width;
                     if span.style.strike {
                         let sy = ly + h * 0.5 + 0.5;
                         scene.line(sx, sy, sx + text_w, sy, color, 1.0);
@@ -1192,7 +1245,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                 }
                 scene.selectable_break(start, after.clone());
             }
-            Item::Code { rect, lang, lines } => {
+            Item::Code { rect, lang, source, segments } => {
                 let card = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
                 scene.fill_rect(card, pal.well, R_CHIP);
                 scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
@@ -1202,25 +1255,21 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                 }
                 let copy = Rect::new(card.right() - 30.0, card.y + 3.0, 24.0, 20.0);
                 scene.icon(IconId::Copy, Rect::new(copy.x + 5.0, copy.y + 3.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-                hit(scene, copy, "prose:copy_code", lines.join("\n"));
+                hit(scene, copy, "prose:copy_code", source.as_str());
                 scene.push_clip(Rect::new(card.x + 1.0, card.y + CODE_HEAD_H, card.w - 2.0, card.h - CODE_HEAD_H - 1.0));
-                let lang_id = lang_from_path(&format!("x.{lang}"));
-                for (idx, line) in lines.iter().enumerate() {
+                for (idx, line) in segments.iter().enumerate() {
                     let ly = card.y + CODE_HEAD_H + (idx as f32) * CODE_LINE_H;
                     let mut tx = card.x + 12.0;
                     let start = scene.selectable_len();
-                    for span in highlight_line(lang_id, line) {
-                        let seg = line.get(span.start..span.end).unwrap_or("");
-                        if !seg.is_empty() {
-                            scene.selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), seg,
-                                syntax_color(span.kind, pal), measurer, mono, FontWeight::Regular, false, None);
-                            tx += measurer.measure_width(seg, mono.size, true);
-                        }
+                    for seg in line {
+                        scene.selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), &seg.text,
+                            syntax_color(seg.kind, pal), &LayoutWidth(seg.width), mono, FontWeight::Regular, false, None);
+                        tx += seg.width;
                     }
                     if line.is_empty() {
-                        scene.record_selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), "", measurer, mono, FontWeight::Regular);
+                        scene.record_selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), "", &LayoutWidth(0.0), mono, FontWeight::Regular);
                     }
-                    scene.selectable_break(start, if idx + 1 == lines.len() { SpanBreak::Block } else { SpanBreak::Line });
+                    scene.selectable_break(start, if idx + 1 == segments.len() { SpanBreak::Block } else { SpanBreak::Line });
                 }
                 scene.pop_clip();
             }
@@ -1236,7 +1285,7 @@ fn visible_text(layout: &ProseLayout) -> Vec<String> {
         .iter()
         .filter_map(|item| match item {
             Item::Text { spans, .. } => Some(spans.iter().map(|s| s.text.as_str()).collect::<String>()),
-            Item::Code { lines, .. } => Some(lines.join("\n")),
+            Item::Code { source, .. } => Some(source.clone()),
             _ => None,
         })
         .collect()

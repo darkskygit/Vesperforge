@@ -1,8 +1,16 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use serde_json::json;
 use vf_gpui::input::CursorKind;
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::text::{CachedTextMeasurer, TextMeasurer};
 use vf_gpui::theme::ThemeMode;
 use vf_web::app::{RenderedAppFrame, UiEvent, VfWebApp};
 use vf_web::state::{InputModality, PathSnapshot};
+use vf_web::stream::{StreamFold, StreamLayout, StreamTurn, TurnBlock, render_work_stream};
+use vf_web::tokens::Palette2026;
+use vf_web::ui::Keycaps;
 
 fn load(app: &mut VfWebApp, session: &str, turns: i64) {
     let nodes: Vec<_> = (1..=turns * 2)
@@ -385,4 +393,266 @@ fn pg6_scroll_router_line_mode_axis_lock_and_touch_drag() {
     assert_eq!(app.diff_scroll_x.get("src/check.rs"), Some(&124.0));
     assert_eq!(app.diff_scroll_y, 0.0);
 
+}
+
+fn rich_reply(turn: i64) -> String {
+    use std::fmt::Write;
+    let mut reply = format!(
+        "Review marker {turn:03}. The checks passed with `LayoutKey` unchanged.\n\nThe result is ready for the next pass."
+    );
+    if turn % 3 == 1 {
+        reply.push_str("\n\n```rust\n");
+        for line in 1..=18 {
+            writeln!(reply, "    check_layout({line});").unwrap();
+        }
+        reply.push_str("```");
+    }
+    if turn % 10 == 0 {
+        reply.push_str("\n\n| Stage | Input | Status |\n| --- | --- | --- |\n| Read | Source | Done |\n| Parse | Input | Done |\n| Check | Output | Done |\n| Save | Report | Done |");
+    }
+    reply
+}
+
+fn rich_stream_snapshot(session: &str, turns: i64) -> serde_json::Value {
+    let mut nodes = Vec::new();
+    let mut push = |kind, body: String, meta: serde_json::Value, call: Option<i64>| {
+        let id = nodes.len() as i64 + 1;
+        nodes.push(json!({
+            "id": id, "session_uid": session, "parent_id": (id > 1).then_some(id - 1),
+            "kind": kind, "body": body, "created_ms": id * 250, "gen_id": (id - 1) / 8 + 1,
+            "call_node_id": call, "meta": meta,
+        }));
+        id
+    };
+    for turn in 1..=turns {
+        push("user", format!("Inspect the layout for review {turn:03}."), json!(null), None);
+        for (tool, args, result) in [
+            ("bash", json!({"cmd": "cargo check"}), "Checking layout\nFinished checking"),
+            ("read", json!({"path": "src/layout.rs"}), "LayoutKey { width, revision }"),
+            ("read", json!({"path": "src/stream.rs"}), "Keep the visible text anchored."),
+        ] {
+            let call = push("tool_call", String::new(), json!({"tool": tool, "args": args}), None);
+            push(
+                "tool_result",
+                result.to_owned(),
+                json!({"tool": tool, "status": "done", "is_error": false, "duration_ms": 25}),
+                Some(call),
+            );
+        }
+        push("assistant", rich_reply(turn), json!(null), None);
+    }
+    json!({
+        "addr": {"session": session, "branch": "main"},
+        "head": turns * 8, "rev": 1, "last_seq": 1, "title": "Layout review", "nodes": nodes,
+    })
+}
+
+fn rich_stream_app(snapshot: serde_json::Value, turns: i64) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(serde_json::from_value(snapshot).unwrap());
+    for turn in (5..=turns).step_by(5) {
+        let prompt = (turn - 1) * 8 + 1;
+        app.fold.work.insert((prompt, 0));
+        app.fold.steps.insert(prompt + 1);
+    }
+    app
+}
+
+fn wheel(app: &mut VfWebApp, delta_y: f32) {
+    app.dispatch_ui_event(UiEvent::Wheel {
+        x: 650.0, y: 400.0, delta_x: 0.0, delta_y, delta_mode: 0,
+    });
+}
+
+fn stream_event(app: &mut VfWebApp, event: serde_json::Value) {
+    let seq = if event["type"] == "run_state" { 2 } else { 0 };
+    app.ingest_server_event(serde_json::from_value(json!({"seq": seq, "event": event})).unwrap());
+}
+
+fn start_stream(app: &mut VfWebApp, reply: &str) {
+    stream_event(app, json!({
+        "type": "run_state", "session_uid": "stream", "branch_id": "main",
+        "run_id": 7, "epoch": 1, "phase": "running",
+    }));
+    stream_delta(app, reply);
+}
+
+fn stream_delta(app: &mut VfWebApp, delta: &str) {
+    stream_event(app, json!({
+        "type": "token_delta", "session_uid": "stream", "branch_id": "main",
+        "run_id": 7, "epoch": 1, "delta": delta,
+    }));
+}
+
+fn streaming_snapshot(mut snapshot: serde_json::Value, turns: i64) -> serde_json::Value {
+    snapshot["nodes"].as_array_mut().unwrap().pop();
+    snapshot["head"] = json!(turns * 8 - 1);
+    snapshot
+}
+
+type WidthKey = (String, u32, bool, u16);
+
+#[derive(Default)]
+struct CountingMeasurer {
+    inner: CachedTextMeasurer,
+    widths: RefCell<HashMap<WidthKey, f32>>,
+    new_widths: Cell<usize>,
+    history_reflows: Cell<usize>,
+}
+
+impl TextMeasurer for CountingMeasurer {
+    fn measure_weighted(&self, text: &str, size: f32, mono: bool, weight: FontWeight) -> f32 {
+        if text.starts_with("Review marker ") && !text.starts_with("Review marker 200.") {
+            self.history_reflows.set(self.history_reflows.get() + 1);
+        }
+        *self.widths.borrow_mut().entry((text.to_owned(), size.to_bits(), mono, weight as u16))
+            .or_insert_with(|| {
+                self.new_widths.set(self.new_widths.get() + 1);
+                self.inner.measure_weighted(text, size, mono, weight)
+            })
+    }
+}
+
+const LONG_STAGE: Rect = Rect::new(0.0, 60.0, 1440.0, 840.0);
+const LONG_BOTTOM_PAD: f32 = 120.0;
+
+fn measure_stream(
+    fold: &mut StreamFold,
+    turns: &[StreamTurn],
+    measure: &CountingMeasurer,
+    offset: f32,
+    now: u64,
+) -> (StreamLayout, Vec<(i64, f32)>) {
+    let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+    let mut tops = Vec::new();
+    let layout = render_work_stream(
+        &mut scene, &Palette2026::for_mode(ThemeMode::Light), measure, LONG_STAGE, offset,
+        turns, None, None, fold, &mut tops, now, false, LONG_BOTTOM_PAD, offset > 0.0,
+        false, Keycaps::default(), true, None,
+    );
+    (layout, tops)
+}
+
+#[test]
+fn pg7_long_stream_200_turn_draw_and_measure_budget() {
+    const MAX_DRAW_CALLS: usize = 400;
+    let app = |turns| rich_stream_app(rich_stream_snapshot("stream", turns), turns);
+    let mut short = app(20);
+    let mut long = app(200);
+    for app in [&mut short, &mut long] {
+        frame(app, 1_000);
+        frame(app, 1_016);
+    }
+    for step in 0..10 {
+        wheel(&mut short, -180.0);
+        wheel(&mut long, -180.0);
+        let now = 1_032 + step * 16;
+        let short_calls = frame(&mut short, now).scene.commands.len();
+        let long_calls = frame(&mut long, now).scene.commands.len();
+        assert!(long_calls <= MAX_DRAW_CALLS && long_calls <= short_calls * 6 / 5,
+            "wheel step {step}: {long_calls} commands in 200 turns, {short_calls} in 20");
+    }
+
+    let measure = CountingMeasurer::default();
+    let turns = vf_web::bridge::build_stream_turns(&long.state, 0);
+    let mut fold = long.fold.clone();
+    let (full, _) = measure_stream(&mut fold, &turns, &measure, 0.0, 2_000);
+    let tail = full.total_h - LONG_STAGE.h;
+    let right_before_tail = tail - 10.0 * 180.0;
+    for step in 0..=10 {
+        measure_stream(&mut fold, &turns, &measure, tail - step as f32 * 180.0, 2_016);
+    }
+    measure.new_widths.set(0);
+    for step in 1..=10 {
+        let offset = if step <= 5 {
+            right_before_tail + step as f32 * 180.0
+        } else {
+            right_before_tail + (10 - step) as f32 * 180.0
+        };
+        measure_stream(&mut fold, &turns, &measure, offset, 2_032 + step * 16);
+    }
+    assert_eq!(measure.new_widths.get(), 0, "steady wheel measures a new width");
+
+    let snapshot = streaming_snapshot(rich_stream_snapshot("stream", 200), 200);
+    let mut running = rich_stream_app(snapshot, 200);
+    let reply = format!("{}\n\nDraft continuation ", rich_reply(200));
+    start_stream(&mut running, &reply);
+    let mut turns = vf_web::bridge::build_stream_turns(&running.state, 0);
+    let final_index = turns.len() - 1;
+    for now in 0..521 {
+        let Some(TurnBlock::Prose(text)) = turns[final_index].blocks.last_mut() else {
+            panic!("missing live prose");
+        };
+        text.push('.');
+        measure_stream(&mut fold, &turns, &measure, tail, 3_000 + now);
+    }
+    stream_delta(&mut running, &".".repeat(521));
+    frame(&mut running, 4_000);
+    frame(&mut running, 4_016);
+    for i in 0..30 {
+        let delta = " word";
+        stream_delta(&mut running, delta);
+        let rendered = frame(&mut running, 4_032 + i * 16);
+        assert!(rendered.scene.commands.len() <= MAX_DRAW_CALLS, "stream delta {i}");
+        let Some(TurnBlock::Prose(text)) = turns[final_index].blocks.last_mut() else {
+            panic!("missing live prose");
+        };
+        text.push_str(delta);
+        measure.history_reflows.set(0);
+        measure_stream(&mut fold, &turns, &measure, tail, 4_032 + i * 16);
+        assert_eq!(measure.history_reflows.get(), 0, "stream delta {i} reflowed history");
+    }
+    assert_cross_screen_drag(&mut long);
+}
+
+fn assert_cross_screen_drag(app: &mut VfWebApp) {
+    let origin_id = (192 - 1) * 8 + 1;
+    let (_, origin_top) = *app.turn_tops.iter().find(|(turn, _)| *turn == origin_id).unwrap();
+    wheel(app, origin_top - 140.0 - app.transcript_scroll.scroll_y);
+    frame(app, 6_000);
+    let origin = app.selection.spans().iter()
+        .find(|span| span.owner.0 == origin_id && span.text.starts_with("Review marker 192."))
+        .expect("turn 192 starts in the viewport");
+    let x = origin.rect.x + 1.0;
+    let y = origin.rect.y + origin.rect.h * 0.5;
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    let (x, y) = (x + 360.0, 899.0);
+    app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+    let mut reached_end = false;
+    for tick in 1..300 {
+        frame(app, 6_000 + tick * 16);
+        if app.selection.selected_text().contains("Review marker 200.") {
+            reached_end = true;
+            break;
+        }
+    }
+    app.dispatch_ui_event(UiEvent::PointerUp { x, y });
+    assert!(reached_end);
+    assert!(app.selection.has_selection());
+    let selected = app.selection.selected_text();
+    assert!(selected.contains("Review marker 192."));
+    assert!(selected.contains("Review marker 200."));
+}
+
+#[test]
+fn windowed_stream_keeps_piece_offsets_and_sticky_prompt() {
+    let app = rich_stream_app(rich_stream_snapshot("offsets", 200), 200);
+    let turns = vf_web::bridge::build_stream_turns(&app.state, 0);
+    let measure = CountingMeasurer::default();
+    let mut windowed = app.fold.clone();
+    let (full, _) = measure_stream(&mut windowed, &turns, &measure, 0.0, 1_000);
+    let offset = full.total_h - 1_120.0;
+    // Warm the anchor at this position before comparing the skipped turn offsets.
+    measure_stream(&mut windowed, &turns, &measure, offset, 1_016);
+    let (hit, hit_tops) = measure_stream(&mut windowed, &turns, &measure, offset, 1_032);
+    let mut cold = app.fold;
+    let (miss, miss_tops) = measure_stream(&mut cold, &turns, &measure, offset, 1_032);
+    assert_eq!(hit, miss);
+    assert_eq!(hit_tops, miss_tops);
+    for turn in &turns {
+        for piece in -1..3 {
+            assert_eq!(windowed.piece_span((turn.node_id, piece)), cold.piece_span((turn.node_id, piece)));
+        }
+    }
 }

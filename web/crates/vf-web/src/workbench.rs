@@ -46,6 +46,7 @@ struct StreamPaintKey {
     dpr: f32,
     measurement_revision: u64,
     hovered_turn: Option<i64>,
+    selected_turns: Option<(i64, i64)>,
     turn_menu: Option<crate::stream::TurnMenuMotion>,
     read_only: bool,
     keys: Keycaps,
@@ -746,11 +747,9 @@ pub fn render_workbench_frame(
         });
         let btw_room = btw_layout.map_or(0.0, |layout| layout.rect.h + crate::btw_card::BTW_GAP);
         let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0 + btw_room;
-        if app.transcript_scroll.follow_tail
-            && let Some(previous) = app.last_transcript_metrics.first()
-        {
-            app.transcript_scroll.scroll_y =
-                (previous.height - app.stream_bottom_pad + bottom_pad - stage.h).max(0.0);
+        if app.transcript_scroll.follow_tail && !app.last_transcript_metrics.is_empty() {
+            let previous: f32 = app.last_transcript_metrics.iter().map(|item| item.height).sum();
+            app.transcript_scroll.scroll_y = (previous - app.stream_bottom_pad + bottom_pad - stage.h).max(0.0);
         }
         app.stream_bottom_pad = bottom_pad;
         let effective_scroll_y = app.transcript_scroll.scroll_y;
@@ -804,6 +803,7 @@ pub fn render_workbench_frame(
                 measurement_revision: measurer.measurement_revision(),
                 // The viewer covers the stream and its hover actions.
                 hovered_turn: app.hovered_turn.filter(|_| !app.viewer.is_open()),
+                selected_turns: selection_enabled.then(|| app.selection.selected_owner_turns()).flatten(),
                 turn_menu,
                 read_only: app.state.is_read_only_member(),
                 keys,
@@ -820,7 +820,7 @@ pub fn render_workbench_frame(
                 let mut draw = |stream: &mut SceneBuilder, scroll_y| render_work_stream(
                     stream, &pal, &measurer, stage, scroll_y, &key.turns,
                     key.hovered_turn, key.turn_menu, &mut app.fold, &mut app.turn_tops,
-                    app.now_ms, narrow, bottom_pad, anchoring, key.read_only, keys, true,
+                    app.now_ms, narrow, bottom_pad, anchoring, key.read_only, keys, true, key.selected_turns,
                 );
                 let mut layout = draw(&mut stream, effective_scroll_y);
                 // A live arrival can change content height as the deck moves. Use the measured
@@ -866,10 +866,20 @@ pub fn render_workbench_frame(
             }
         }
         app.last_transcript_viewport_h = stage.h;
-        app.last_transcript_metrics = vec![vf_gpui::virtual_list::VirtualItemMetrics {
-            id: "stream".to_owned(),
-            height: total_h,
-        }];
+        use vf_gpui::virtual_list::VirtualItemMetrics;
+        if has_team || app.turn_tops.is_empty() {
+            app.last_transcript_metrics = vec![VirtualItemMetrics { id: "stream".to_owned(), height: total_h }];
+        } else {
+            // The piece anchor has already moved the scroll offset, so reconcile only clamps it.
+            app.transcript_scroll.anchor_id = None;
+            let mut top = 0.0;
+            app.last_transcript_metrics = app.turn_tops.iter().enumerate().map(|(index, (id, _))| {
+                let bottom = app.turn_tops.get(index + 1).map_or(total_h, |(_, next)| next + 16.0);
+                let height = bottom - top;
+                top = bottom;
+                VirtualItemMetrics { id: id.to_string(), height }
+            }).collect();
+        }
         // Keep the newest step in view while the reader follows the tail. A changed offset
         // paints once more at the new position.
         let before = app.transcript_scroll.scroll_y;

@@ -298,6 +298,14 @@ impl SelectionIndex {
         self.range
     }
 
+    /// Bounds of the turn owners needed to keep the current selection and its drag origin.
+    pub fn selected_owner_turns(&self) -> Option<(i64, i64)> {
+        let SelectionRange { anchor, focus } = self.range?;
+        [Some(anchor), Some(focus), self.origin.map(|(a, _)| a), self.origin.map(|(_, b)| b)]
+            .into_iter().flatten().filter_map(|pos| self.spans.get(pos.span).map(|span| span.owner.0))
+            .fold(None, |bounds, id| Some(bounds.map_or((id, id), |(lo, hi): (i64, i64)| (lo.min(id), hi.max(id)))))
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging
     }
