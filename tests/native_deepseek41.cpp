@@ -149,6 +149,153 @@ Array synth_array(const mx::Shape& shape, mx::Dtype dtype, uint32_t seed, float 
     return dtype == mx::float32 ? f32 : mx::astype(f32, dtype);
 }
 
+void test_hc_pre_norm_zero_ulp() {
+    constexpr int dim = 5120;
+    const float production_eps = Config::production_40().norm_eps;
+    auto check_bits = [](const Array& actual, const Array& expected, const std::string& label) {
+        require_true(actual.dtype() == expected.dtype() && actual.shape() == expected.shape(),
+                     "hc_pre_norm dtype or shape mismatch: " + label);
+        if (actual.size() == 0) {
+            mx::eval({actual, expected});
+            return;
+        }
+        require_true(compare_exact_bf16(actual, expected, label).equal, "hc_pre_norm bit mismatch: " + label);
+    };
+    auto check = [&](const Array& h, const Array& pre, const Array& weight, float eps, const std::string& label) {
+        const auto fused = hc_pre_norm(h, pre, weight, eps);
+        check_bits(fused, rms_norm(hc_pre(h, pre), weight, eps), label + " old path");
+        check_bits(fused, rms_norm(hc_pre_stock(h, pre), weight, eps), label + " stock");
+    };
+    const auto gpu = mx::default_device();
+    for (const int rows : {1, 2, 4, 15, 16, 31, 32, 64}) {
+        auto random_h = synth_array({rows, 4, dim}, mx::bfloat16, 715u, 2.0f);
+        auto random_pre = synth_array({rows, 4}, mx::float32, 716u, 1.0f);
+        auto random_weight = synth_array({dim}, mx::float32, 717u, 2.0f);
+
+        // A unit term and a half-BF16-ULP term, plus large opposite terms.
+        // Adjacent columns straddle the midpoint in the pre-mix.
+        std::vector<float> stress_h(static_cast<size_t>(rows) * 4 * dim);
+        for (int row = 0; row < rows; ++row) {
+            const size_t base = static_cast<size_t>(row) * 4 * dim;
+            for (int col = 0; col < dim; ++col) {
+                const float sign = (row + col) % 2 ? -1.0f : 1.0f;
+                stress_h[base + col] = (col % 7 == 0) ? 0x1p20f * sign : 0.0f;
+                stress_h[base + dim + col] = -stress_h[base + col];
+                stress_h[base + 2 * dim + col] = sign;
+                stress_h[base + 3 * dim + col] = (1.0f + (col % 3 - 1) * 0x1p-7f) * sign;
+            }
+        }
+        auto stress = Array(stress_h.data(), {rows, 4, dim}, mx::bfloat16);
+        auto midpoint_pre = mx::broadcast_to(Array({1.0f, 1.0f, 1.0f, 0x1p-8f}), {rows, 4});
+        auto zeros = mx::zeros({rows, 4, dim}, mx::bfloat16);
+        auto extremes = synth_array({rows, 4, dim}, mx::bfloat16, 718u, 0x1p63f);
+        auto tiny = synth_array({rows, 4, dim}, mx::bfloat16, 719u, 0x1p-70f);
+        // The three unit-scale mix coefficients put the mean square near 1e-20.
+        auto near_eps = synth_array({rows, 4, dim}, mx::bfloat16, 724u, 1e-10f);
+        for (const auto pre_type : {mx::bfloat16, mx::float32}) {
+            for (const auto weight_type : {mx::bfloat16, mx::float32}) {
+                auto pre = mx::astype(random_pre, pre_type);
+                auto weight = mx::astype(random_weight, weight_type);
+                auto midpoint = mx::astype(midpoint_pre, pre_type);
+                const std::string label = "R=" + std::to_string(rows) +
+                    (pre_type == mx::bfloat16 ? " BF16 pre" : " FP32 pre") +
+                    (weight_type == mx::bfloat16 ? " BF16 weight" : " FP32 weight");
+                for (const auto& [eps, variant] : {std::pair{1e-6f, " eps=1e-6"},
+                                                    std::pair{production_eps, " production eps"}}) {
+                    const auto case_label = label + variant;
+                    check(random_h, pre, weight, eps, case_label + " random");
+                    check(stress, midpoint, weight, eps, case_label + " midpoint and cancellation");
+                    check(zeros, pre, weight, eps, case_label + " zero");
+                    check(extremes, pre, weight, eps, case_label + " large");
+                    check(tiny, pre, weight, eps, case_label + " tiny");
+                }
+                check(near_eps, midpoint, weight, production_eps, label + " mean square near production eps");
+            }
+        }
+    }
+    check(synth_array({2, 4, 32}, mx::bfloat16, 720u, 1.0f),
+          synth_array({2, 4}, mx::float32, 721u, 1.0f),
+          mx::ones({32}, mx::bfloat16), production_eps, "hidden size fallback");
+    const auto weight = synth_array({dim}, mx::bfloat16, 725u, 1.0f);
+    check(mx::zeros({0, 4, dim}, mx::bfloat16), mx::zeros({0, 4}, mx::float32),
+          weight, production_eps, "empty rows fallback");
+    check(synth_array({2, 3, dim}, mx::bfloat16, 726u, 1.0f),
+          synth_array({2, 3}, mx::float32, 727u, 1.0f), weight, production_eps, "three streams fallback");
+    check(mx::slice(synth_array({8, 4, 2 * dim}, mx::bfloat16, 728u, 1.0f),
+                    {1, 0, 1}, {8, 4, 2 * dim}, {2, 1, 2}),
+          mx::slice(synth_array({8, 4}, mx::float32, 729u, 1.0f), {1, 0}, {8, 4}, {2, 1}),
+          mx::slice(synth_array({2 * dim}, mx::bfloat16, 730u, 1.0f), mx::Shape{1}, {2 * dim}, {2}),
+          production_eps, "strided views");
+    check(mx::transpose(synth_array({4, dim, 4}, mx::bfloat16, 731u, 1.0f), {0, 2, 1}),
+          mx::transpose(synth_array({4, 4}, mx::bfloat16, 732u, 1.0f), {1, 0}),
+          weight, production_eps, "transposed views");
+
+    mx::set_default_device(mx::Device::cpu);
+    const auto cpu_h = synth_array({2, 4, dim}, mx::bfloat16, 722u, 1.0f);
+    const auto cpu_pre = synth_array({2, 4}, mx::float32, 723u, 1.0f);
+    const auto cpu_weight = mx::ones({dim}, mx::bfloat16);
+    const auto cpu_stock = hc_pre_stock(cpu_h, cpu_pre);
+    check_bits(hc_pre(cpu_h, cpu_pre), cpu_stock, "CPU pre-mix fallback");
+    check_bits(hc_pre_norm(cpu_h, cpu_pre, cpu_weight, production_eps),
+               rms_norm(cpu_stock, cpu_weight, production_eps), "CPU pre-mix and RMSNorm fallback");
+    mx::set_default_device(gpu);
+    std::puts("hc_pre_norm: all BF16 output bits match");
+}
+
+void bench_hc_pre_norm() {
+    constexpr int calls = 81;
+    constexpr int dim = 5120;
+    constexpr float eps = 1e-6f;
+    constexpr int pairs = 10;
+    for (const int rows : {1, 4, 16, 32}) {
+        std::vector<Array> inputs, mixes, weights;
+        for (int i = 0; i < calls; ++i) {
+            inputs.push_back(synth_array({rows, 4, dim}, mx::bfloat16, 724u + i, 1.0f));
+            mixes.push_back(synth_array({rows, 4}, mx::float32, 805u + i, 0.5f));
+            weights.push_back(synth_array({dim}, mx::bfloat16, 886u + i, 1.0f));
+        }
+        mx::eval(inputs);
+        mx::eval(mixes);
+        mx::eval(weights);
+
+        auto measure = [&](bool fused) {
+            std::vector<Array> outputs;
+            outputs.reserve(calls);
+            mx::synchronize();
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < calls; ++i) {
+                outputs.push_back(fused ? hc_pre_norm(inputs[i], mixes[i], weights[i], eps)
+                                        : rms_norm(hc_pre(inputs[i], mixes[i]), weights[i], eps));
+            }
+            mx::eval(outputs);
+            mx::synchronize();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        };
+        for (int i = 0; i < 3; ++i) {
+            measure(false);
+            measure(true);
+        }
+        std::array<double, pairs> stock_ms, fused_ms;
+        for (int i = 0; i < pairs; ++i) {
+            if (i % 2 == 0) {
+                stock_ms[i] = measure(false);
+                fused_ms[i] = measure(true);
+            } else {
+                fused_ms[i] = measure(true);
+                stock_ms[i] = measure(false);
+            }
+            std::printf("R=%d %s sample=%d stock=%.4f fused=%.4f ms/81 calls\n",
+                        rows, i % 2 == 0 ? "AB" : "BA", i + 1, stock_ms[i], fused_ms[i]);
+        }
+        std::sort(stock_ms.begin(), stock_ms.end());
+        std::sort(fused_ms.begin(), fused_ms.end());
+        const double stock = (stock_ms[pairs / 2 - 1] + stock_ms[pairs / 2]) * 0.5;
+        const double fused = (fused_ms[pairs / 2 - 1] + fused_ms[pairs / 2]) * 0.5;
+        std::printf("R=%d median stock=%.4f fused=%.4f ms/81 calls\n", rows, stock, fused);
+    }
+}
+
 // Build a deterministic synthetic 4-layer mini DeepSeek-V4.1 model (CED 2+2 topology).
 Model build_mini_model(const Config& cfg, uint32_t seed = 42u) {
     Weights w;
@@ -5455,6 +5602,10 @@ void test_verify_nax_wide_decode_and_rollback() {
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-hc-pre-norm") {
+            bench_hc_pre_norm();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-mqa8") {
             test_single_row_mqa8(true);
             return 0;
@@ -5484,6 +5635,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        test_hc_pre_norm_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
         test_sharded_indexer_cone_replay();

@@ -247,8 +247,7 @@ Array final_readout(const Model& model,
                     const Array& final_pre_mix,
                     bool exact_lanes) {
     const Config& cfg = model.config;
-    auto collapsed = hc_pre(h, final_pre_mix);
-    auto normed = rms_norm(collapsed, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
+    auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
     auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes);
     auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
@@ -418,8 +417,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     auto attn_mix = hc_mixes(h, model.weights.get(lp + ".hc_attn_fn"),
                              model.weights.get(lp + ".hc_attn_scale"),
                              model.weights.get(lp + ".hc_attn_base"), cfg, exact_lanes);
-    auto x_attn = rms_norm(hc_pre(h, pre_mix_in),
-                           model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+    auto x_attn = hc_pre_norm(h, pre_mix_in,
+                              model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
 
     profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";
@@ -1169,7 +1168,7 @@ void forward_prefill_cohort(const Model& model,
         }
 
         const std::string lp = model.layer_key(mid);
-        auto x_norm = rms_norm(hc_pre(h, pre_mix), model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+        auto x_norm = hc_pre_norm(h, pre_mix, model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
         const int owner = cfg.kv_source_index(mid);
         std::vector<ConeCohort::LaneChunk> chunk;
         std::vector<Array> roots;

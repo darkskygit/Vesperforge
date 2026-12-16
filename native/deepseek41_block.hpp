@@ -380,7 +380,8 @@ inline Array hc_pre_stock(const Array& x, const Array& pre_mix) {
 }
 
 inline Array hc_pre(const Array& x, const Array& pre_mix) {
-    if (x.dtype() != mx::bfloat16 || pre_mix.dtype() != mx::float32 ||
+    if (mx::default_device() != mx::Device::gpu ||
+        x.dtype() != mx::bfloat16 || pre_mix.dtype() != mx::float32 ||
         x.ndim() != 3 || pre_mix.ndim() != 2 || x.shape(0) <= 0) {
         return hc_pre_stock(x, pre_mix);
     }
@@ -413,6 +414,81 @@ inline Array hc_pre(const Array& x, const Array& pre_mix) {
                   {gx, static_cast<uint32_t>(n), 1u}, {256u, 1u, 1u},
                   {{"HC", hc}, {"DIM", dim}},
                   std::nullopt, false, {})[0];
+}
+
+inline Array hc_pre_norm(const Array& h, const Array& pre, const Array& weight, float eps) {
+    constexpr int hc = 4;
+    constexpr int dim = 5120;
+    constexpr int threads = 1024;
+    if (h.dtype() != mx::bfloat16 || h.ndim() != 3 || h.shape(0) <= 0 ||
+        h.shape(1) != hc || h.shape(2) != dim || mx::default_device() != mx::Device::gpu ||
+        (pre.dtype() != mx::bfloat16 && pre.dtype() != mx::float32) ||
+        pre.ndim() != 2 || pre.shape(0) != h.shape(0) || pre.shape(1) != hc ||
+        (weight.dtype() != mx::bfloat16 && weight.dtype() != mx::float32) ||
+        weight.ndim() != 1 || weight.shape(0) != dim) {
+        return rms_norm(hc_pre(h, pre), weight, eps);
+    }
+
+    // Match hc_pre's BF16 rounding and MLX's FP32 row reduction before applying the weight.
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_hc_pre_norm", {"h", "pre", "weight", "eps"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const size_t row = threadgroup_position_in_grid.y;
+        const size_t h_base = row * HC * DIM;
+        const uint col = tid * 4u;
+        const uint stride = THREADS * 4u;
+        const bool has_tail = col + stride < DIM;
+        float values[4];
+        float tail[4];
+
+        for (uint i = 0; i < 4u; ++i) {
+            float mixed = 0.0f;
+            float mixed_tail = 0.0f;
+            for (uint j = 0; j < HC; ++j) {
+                const float mix = float(pre[row * HC + j]);
+                const size_t offset = h_base + j * DIM + col + i;
+                mixed += mix * float(h[offset]);
+                if (has_tail) mixed_tail += mix * float(h[offset + stride]);
+            }
+            values[i] = float(bfloat(mixed));
+            tail[i] = float(bfloat(mixed_tail));
+        }
+
+        float sum = 0.0f;
+        for (uint i = 0; i < 4u; ++i) sum += values[i] * values[i];
+        if (has_tail) {
+            for (uint i = 0; i < 4u; ++i) sum += tail[i] * tail[i];
+        }
+
+        threadgroup float partials[32];
+        threadgroup float inv_rms;
+        const float group_sum = simd_sum(sum);
+        if (lane == 0u) partials[group] = group_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0u) {
+            const float row_sum = simd_sum(partials[lane]);
+            if (lane == 0u) inv_rms = metal::precise::rsqrt(row_sum * (1.0f / float(DIM)) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const size_t out_base = row * DIM + col;
+        for (uint i = 0; i < 4u; ++i) {
+            const float normed = values[i] * inv_rms;
+            out[out_base + i] = bfloat(normed * float(weight[col + i]));
+            if (has_tail) {
+                const float normed_tail = tail[i] * inv_rms;
+                out[out_base + stride + i] = bfloat(normed_tail * float(weight[col + stride + i]));
+            }
+        }
+        )metal");
+    const int rows = h.shape(0);
+    return kernel({h, pre, weight, Array(eps, mx::float32)}, {{rows, dim}}, {mx::bfloat16},
+                  {threads, rows, 1}, {threads, 1, 1},
+                  {{"HC", hc}, {"DIM", dim}, {"THREADS", threads}}, std::nullopt, false, {})[0];
 }
 
 inline Array hc_post_stock(const Array& x, const Array& residual, const Array& post, const Array& comb) {
@@ -1169,7 +1245,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     auto ffn_mix = hc_mixes(h, weights.get(lp + ".hc_ffn_fn"),
                             weights.get(lp + ".hc_ffn_scale"),
                             weights.get(lp + ".hc_ffn_base"), cfg, exact_lanes);
-    auto x_ffn = rms_norm(hc_pre(h, attn_pre), weights.get(lp + ".ffn_norm.weight"), cfg.norm_eps);
+    auto x_ffn = hc_pre_norm(h, attn_pre, weights.get(lp + ".ffn_norm.weight"), cfg.norm_eps);
 
     profile_materialize(x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb);
     auto combined = moe_gate_cohort(x_ffn, lane_lengths, lane_image_masks, weights,
