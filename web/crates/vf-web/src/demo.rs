@@ -3540,7 +3540,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         state: &app.state, interaction: &app.page_interaction, plugin, view, param,
         offline: false, offline_since_ms: None, local_ms: app.local_clock_ms, service: None,
         stage: app.plugin_views.full_stage, anchor: None, busy_action: None,
-        obscured: false, narrow: false, now_ms: app.now_ms,
+        obscured: false, narrow: false, coarse: false, now_ms: app.now_ms,
     };
     let body = Rect::new(0.0, 0.0, 680.0, 800.0);
     let mut scratch = SceneBuilder::new(body.w, body.h, 2.0);
@@ -3560,12 +3560,12 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
 pub(crate) fn render_deck_showcase_frame(
     app: &mut crate::app::VfWebApp, width: f32, height: f32, dpr: f32,
 ) -> crate::app::RenderedAppFrame {
-    use crate::tokens::{NARROW_BREAKPOINT, TOPBAR_H, TOPBAR_H_NARROW};
+    use crate::tokens::NARROW_BREAKPOINT;
     app.rail_open_override = Some(false);
     let mut frame = crate::workbench::render_workbench_frame(app, width, height, dpr);
     let (width, height) = (frame.scene.width, frame.scene.height);
     let narrow = width < NARROW_BREAKPOINT;
-    let top = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    let top = crate::topbar::height(width, app.modality.coarse_pointer);
     let stage = Rect::new(0.0, top, width, height - top);
     let mut scene = SceneBuilder::new(width, height, dpr);
     let pal = Palette2026::for_mode(app.mode);

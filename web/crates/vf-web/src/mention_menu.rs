@@ -380,11 +380,11 @@ pub(crate) fn render_mention_popup(
     is_at_mode: bool,
     deck_rect: Rect,
     topbar_h: f32,
+    touch: bool,
+    scroll: &mut f32,
+    reveal_selected: bool,
     plates: &mut crate::ui::surface::Plates,
-) {
-    if items.is_empty() {
-        return;
-    }
+) -> (Rect, f32) {
     let max_rows = if is_at_mode { 8 } else { 16 };
     let entries = &items[..items.len().min(max_rows)];
     let mut categories = Vec::new();
@@ -394,26 +394,36 @@ pub(crate) fn render_mention_popup(
         }
     }
     let show_headers = is_at_mode && categories.len() > 1;
-    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
+    let row_h = crate::menu::menu_row_height(touch);
     let header_h = 22.0;
-    let available = scene.viewport_height() - topbar_h - 8.0;
-    let header_room = if show_headers { categories.len() as f32 * header_h } else { 0.0 };
-    let capacity = (((available - 8.0 - header_room) / row_h) as usize).clamp(1, entries.len());
-    let start = selected.saturating_add(1).min(entries.len()).saturating_sub(capacity);
-    let visible = &entries[start..(start + capacity).min(entries.len())];
-    let mut header_count = 0_usize;
-    if show_headers {
-        let mut last_cat = None;
-        for item in visible {
-            if item.category != MentionCategory::Diff && last_cat != Some(item.category) {
-                header_count += 1;
-                last_cat = Some(item.category);
-            }
+    let mut offset = 4.0;
+    let mut last_cat = None;
+    let rows: Vec<_> = entries.iter().map(|item| {
+        let header = show_headers && item.category != MentionCategory::Diff && last_cat != Some(item.category);
+        if header {
+            offset += header_h;
+            last_cat = Some(item.category);
         }
+        let y = offset;
+        offset += row_h;
+        (item, y, header)
+    }).collect();
+    let content_h = offset + 4.0;
+    let max_h = (deck_rect.y - topbar_h - 14.0).max(row_h + 8.0);
+    let mh = content_h.min(max_h);
+    // Slash items have equal heights. Start with complete rows when the menu needs to scroll.
+    let mh = if !is_at_mode && content_h > mh {
+        8.0 + ((mh - 8.0) / row_h).floor() * row_h
+    } else {
+        mh
+    };
+    let max_scroll = (content_h - mh).max(0.0);
+    if reveal_selected && let Some((_, y, _)) = rows.get(selected) {
+        *scroll = scroll.max(y + row_h + 4.0 - mh).min(y - 4.0);
     }
+    *scroll = scroll.clamp(0.0, max_scroll);
 
     let mw = deck_rect.w.min(420.0).max(240.0);
-    let mh = 8.0 + (visible.len() as f32) * row_h + (header_count as f32) * header_h;
     let mr = Rect::new(
         deck_rect.x,
         (deck_rect.y - 4.0 - mh).max(topbar_h + 8.0),
@@ -423,25 +433,22 @@ pub(crate) fn render_mention_popup(
 
     float(scene, pal, mr, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, mr, "composer:slash_menu");
+    if max_scroll > 0.0 {
+        scene.push_clip(mr.inset(0.0, 4.0));
+    }
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let mut y = mr.y + 4.0;
-    let mut last_cat = None;
 
-    for (idx, item) in visible.iter().enumerate() {
-        if show_headers
-            && item.category != MentionCategory::Diff
-            && last_cat != Some(item.category)
-        {
-            crate::menu::menu_header(scene, pal, Rect::new(mr.x + 4.0, y, mr.w - 8.0, header_h), item.category.label());
-            y += header_h;
-            last_cat = Some(item.category);
+    for (idx, (item, offset, header)) in rows.into_iter().enumerate() {
+        let y = mr.y + offset - *scroll;
+        if header {
+            crate::menu::menu_header(scene, pal, Rect::new(mr.x + 4.0, y - header_h, mr.w - 8.0, header_h), item.category.label());
         }
         let rr = Rect::new(mr.x + 4.0, y, mr.w - 8.0, row_h);
         let rcy = rr.y + row_h * 0.5;
         let id = format!("{}:{}", item.action, item.payload);
-        crate::menu::menu_row(scene, pal, rr, &id, idx + start == selected, scene.motion(&id).hover);
+        crate::menu::menu_row(scene, pal, rr, &id, idx == selected, scene.motion(&id).hover);
         let icon = match item.kind {
             MentionKind::Diff => IconId::Diff,
             MentionKind::Dir => IconId::Folder,
@@ -541,6 +548,9 @@ pub(crate) fn render_mention_popup(
             }
         }
         hit(scene, rr, item.action, item.payload.clone());
-        y += row_h;
     }
+    if max_scroll > 0.0 {
+        scene.pop_clip();
+    }
+    (mr, max_scroll)
 }

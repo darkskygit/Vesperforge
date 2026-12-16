@@ -58,7 +58,7 @@ pub fn render_plan_row(
     copied_turn: Option<i64>,
     read_only: bool,
     now_ms: u64,
-    narrow: bool,
+    prompt_menu: bool,
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
     let payload = data.node_id.to_string();
@@ -104,18 +104,18 @@ pub fn render_plan_row(
 
     // Reserve right action slot when this row acts as the hidden `Implement` turn prompt proxy.
     let has_proxy = data.proxy_turn_node.is_some() && !read_only;
-    let narrow_menu = turn_menu.filter(|menu| narrow && !read_only && data.proxy_turn_node == Some(menu.turn));
+    let proxy_menu = turn_menu.filter(|menu| prompt_menu && !read_only && data.proxy_turn_node == Some(menu.turn));
     let show_proxy_actions = data.proxy_turn_node.is_some_and(|turn_id| {
         !read_only
-            && if narrow {
-                narrow_menu.is_some_and(|menu| menu.surface.open)
+            && if prompt_menu {
+                proxy_menu.is_some_and(|menu| menu.surface.open)
             } else {
                 hovered_turn == Some(turn_id) || motion.hover > 0.01
             }
     });
     if show_proxy_actions {
-        rx -= if narrow { 98.0 } else { 76.0 };
-    } else if has_proxy && narrow {
+        rx -= if prompt_menu { 98.0 } else { 76.0 };
+    } else if has_proxy && prompt_menu {
         rx -= 26.0;
     }
 
@@ -177,7 +177,7 @@ pub fn render_plan_row(
         let mut ax = axis_x + axis_w - 22.0;
         let ay = cy - 11.0;
 
-        if narrow {
+        if prompt_menu {
             let more_r = Rect::new(ax, ay, 22.0, 22.0);
             scene.icon(
                 IconId::More,
@@ -232,7 +232,7 @@ pub fn render_plan_row(
             scene.set_hit_hover(&format!("turn:copy:{tid}"), HitHoverStyle::Neutral { radius: R_CHIP });
             hit_with_tooltip(scene, copy_r, "turn:copy", tid, "Copy", None);
         };
-        if let Some(menu) = narrow_menu {
+        if let Some(menu) = proxy_menu {
             menu.surface.paint(scene, paint_actions);
         } else if show_proxy_actions {
             paint_actions(scene);

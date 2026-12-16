@@ -10,7 +10,7 @@ pub const MENU_PAD: f32 = 4.0;
 pub const MENU_ROW_H: f32 = 30.0;
 
 pub(crate) fn menu_row_height(touch: bool) -> f32 {
-    if touch { 44.0 } else { MENU_ROW_H }
+    crate::tokens::pointer_size(MENU_ROW_H, touch)
 }
 
 /// A separator takes 4 px above, 1 px of line and 4 px below.

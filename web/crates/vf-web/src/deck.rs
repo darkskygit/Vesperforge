@@ -589,6 +589,7 @@ pub(crate) fn render_deck_overlays(
     let deck = overlays.menu.filter(|_| !blocked).and_then(|(kind, rect)| {
         vm.menu.as_ref().filter(|menu| kind == menu.kind).map(|menu| Snapshot::Deck(rect, menu.clone()))
     });
+    let touch = app.modality.coarse_pointer || scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
     let switching = context.is_some() || model.is_some() || deck.is_some();
     let previous = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -611,9 +612,9 @@ pub(crate) fn render_deck_overlays(
                     render_context_popover(scene, pal, &measurer, *anchor, popover, plates);
                 }
                 Snapshot::Model(anchor, menu) => {
-                    return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll, plates));
+                    return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll, touch, plates));
                 }
-                Snapshot::Deck(anchor, menu) => render_deck_menu(scene, pal, &measurer, *anchor, menu, plates),
+                Snapshot::Deck(anchor, menu) => render_deck_menu(scene, pal, &measurer, *anchor, menu, touch, plates),
                 _ => unreachable!(),
             }
             None

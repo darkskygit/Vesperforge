@@ -314,6 +314,7 @@ pub struct DeferredSplitMenu {
     pub approval_id: String,
     pub rule: vf_harness_proto::events::SessionRuleView,
     pub narrow: bool,
+    pub touch: bool,
 }
 
 /// Which rows of the stream the reader opened, and the motion of the stream. Kept in memory only.
@@ -385,6 +386,7 @@ pub struct StreamFold {
     newest_turn: Option<i64>,
     pub reduced_motion: bool,
     pub(crate) coarse_pointer: bool,
+    pub(crate) prompt_menu: bool,
     /// The piece at the top edge of the viewport last frame and its content offset. Content
     /// above it that changes height moves the scroll offset by the same amount.
     anchor: Option<(PieceKey, f32)>,
@@ -405,7 +407,7 @@ struct TurnLayoutEntry {
 struct TurnLayoutKey {
     width: u32,
     revision: u64,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, bool, bool),
     expanded: u64,
 }
 
@@ -447,6 +449,7 @@ impl Default for StreamFold {
             newest_turn: None,
             reduced_motion: false,
             coarse_pointer: false,
+            prompt_menu: false,
             anchor: None,
             piece_tops: Vec::new(),
             turn_layouts: Rc::default(),
@@ -825,7 +828,9 @@ pub fn render_work_stream(
         let top = turn_top - start_y;
         let first_piece = fold.piece_tops.len();
         turn_tops.push((turn.node_id, top));
-        let node_offset = if turn.wake.is_some() { 14.0 } else if turn.hide_prompt { 16.0 } else { 22.0 };
+        let node_offset = if turn.wake.is_some() {
+            crate::tokens::pointer_size(28.0, fold.coarse_pointer) * 0.5
+        } else if turn.hide_prompt { 16.0 } else { 22.0 };
         let spine = |top, bottom, first_card_top| TurnSpineInfo {
             t_idx, top, bottom, node_cy: top + node_offset, first_card_top,
             is_fork: turn.is_fork, is_live: turn.is_live, is_error: turn.is_error, is_approval: turn.is_approval,
@@ -850,7 +855,7 @@ pub fn render_work_stream(
                 for id in turn.blocks.iter().filter_map(step_id) {
                     fold.steps.contains(&id).hash(&mut rows);
                 }
-                TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only, fold.coarse_pointer), expanded: rows.finish() }
+                TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only, fold.coarse_pointer, fold.prompt_menu), expanded: rows.finish() }
             });
         let cached = layout_key.and_then(|key| fold.turn_layouts.get(&turn.node_id)
             .filter(|entry| entry.key == key && entry.turn == *turn));
@@ -885,7 +890,8 @@ pub fn render_work_stream(
             }
             let pb = if let Some(wake) = &turn.wake {
                 render_wake_row(scene, pal, measurer, turn.node_id, wake, axis_x, turn_top,
-                    axis_w, hovered_turn == Some(turn.node_id), narrow, read_only)
+                    axis_w, hovered_turn == Some(turn.node_id), narrow, fold.coarse_pointer,
+                    narrow || fold.prompt_menu, read_only)
             } else { render_prompt_block(
                 scene,
                 pal,
@@ -897,6 +903,8 @@ pub fn render_work_stream(
                 hovered_turn == Some(turn.node_id),
                 turn_menu.filter(|menu| menu.turn == turn.node_id),
                 narrow,
+                fold.coarse_pointer,
+                narrow || fold.prompt_menu,
                 fold.copy_check(turn.node_id, now_ms),
                 read_only,
                 fold.inspected_turn == Some(turn.node_id),
@@ -1275,6 +1283,8 @@ fn render_prompt_block(
     is_hovered: bool,
     menu: Option<TurnMenuMotion>,
     narrow: bool,
+    coarse: bool,
+    prompt_menu: bool,
     copied: Option<f32>,
     read_only: bool,
     inspected: bool,
@@ -1287,11 +1297,13 @@ fn render_prompt_block(
     // Right aux cluster width
     let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
     let label_w = measurer.measure_width(&label, TypeRole::mono_meta().size, true);
-    let sib_size: f32 = if narrow { 44.0 } else { 22.0 };
+    let sib_size = crate::tokens::pointer_size(22.0, narrow || coarse);
     let count_w = (label_w + 10.0).max(sib_size);
     let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
-    let branch_footer = scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT && sib_w > 0.0;
-    let aux_w = if branch_footer { 44.0 } else if narrow { if sib_w > 0.0 { sib_w + 44.0 } else { 26.0 } } else { sib_w };
+    let more_w = if prompt_menu { if narrow && sib_w == 0.0 { 26.0 } else { 44.0 } } else { 0.0 };
+    let branch_footer = sib_w > 0.0 && (scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT
+        || (prompt_menu && w - pad_l - pad_r - sib_w - more_w - 12.0 < 120.0));
+    let aux_w = more_w + if branch_footer { 0.0 } else { sib_w };
 
     let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
     let lines: Vec<_> = wrap_text_lines_with_breaks(
@@ -1301,7 +1313,7 @@ fn render_prompt_block(
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
-    let extra_h = if narrow { menu.map_or(0.0, |menu| 44.0 * menu.surface.alpha) } else { 0.0 };
+    let extra_h = menu.map_or(0.0, |menu| 44.0 * menu.surface.alpha);
     let box_h = pad_v * 2.0 + text_h + att_h + extra_h + if branch_footer { sib_size } else { 0.0 };
     let card = Rect::new(x, y, w, box_h);
 
@@ -1363,8 +1375,8 @@ fn render_prompt_block(
         scene.stroke_rect(r, pal.line, 1.0, R_CHIP, false);
     }
 
-    // Right aux: sibling switcher + hover action cluster (or `···` on narrow)
-    let mut rx = card.right() - if narrow { 44.0 } else { pad_r };
+    // The menu button and sibling switcher use adjacent touch targets.
+    let mut rx = card.right() - if prompt_menu { 44.0 } else { pad_r };
     if !read_only && turn.sibling_total > 1 {
         let meta_tm = TypeRole::mono_meta();
         let size = sib_size;
@@ -1388,10 +1400,18 @@ fn render_prompt_block(
         rx = prev_r.x - 4.0;
     }
 
-    if narrow {
+    if prompt_menu {
         let mr = Rect::new(card.right() - 33.0, card.y + 11.0, 22.0, 22.0);
-        scene.icon(IconId::More, Rect::new(mr.x + 4.0, mr.y + 4.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-        hit(scene, Rect::new(card.right() - 44.0, card.y, 44.0, 44.0), "turn:more_menu", turn.node_id.to_string());
+        let target = Rect::new(card.right() - 44.0, card.y, 44.0, 44.0);
+        if menu.is_some_and(|menu| menu.surface.open) {
+            let style = ButtonStyle { selected: true, ..ButtonKind::Ghost.style().compact() };
+            icon_button(scene, pal, mr, style, IconId::More,
+                ButtonHit { target: Some(target), ..ButtonHit::new("turn:more_menu", turn.node_id.to_string()) },
+                ("Prompt actions", None));
+        } else {
+            scene.icon(IconId::More, Rect::new(mr.x + 4.0, mr.y + 4.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
+            hit(scene, target, "turn:more_menu", turn.node_id.to_string());
+        }
     }
     let mut paint_actions = |scene: &mut SceneBuilder| {
         // A read-only view keeps only copy, which changes nothing.
@@ -1402,11 +1422,11 @@ fn render_prompt_block(
             (IconId::Branch, "nav:show", "Show in tree"),
         ];
         for (i, (ic, act, name)) in acts.into_iter().take(if read_only { 2 } else { 4 }).enumerate() {
-            let ar = if narrow {
+            let ar = if prompt_menu {
                 Rect::new(card.right() - 44.0 * (i + 1) as f32 + 11.0, card.bottom() - 33.0, 22.0, 22.0)
             } else { Rect::new(rx - 22.0, ty, 22.0, 22.0) };
             let keycap = match act { "turn:rewind" => Some("z"), "turn:details" => Some("i"), _ => None };
-            let target = if narrow { Rect::new(ar.x - 11.0, ar.y - 11.0, 44.0, 44.0) } else { ar };
+            let target = if prompt_menu { Rect::new(ar.x - 11.0, ar.y - 11.0, 44.0, 44.0) } else { ar };
             let key = ButtonHit { target: Some(target), ..ButtonHit::new(act, turn.node_id.to_string()) };
             let style = ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() };
             let icon = match copied.filter(|_| act == "turn:copy") {
@@ -1417,7 +1437,7 @@ fn render_prompt_block(
             rx = ar.x - 2.0;
         }
     };
-    if narrow {
+    if prompt_menu {
         if let Some(menu) = menu {
             let animating = menu.surface.alpha < 1.0;
             if animating { scene.push_clip(card); }
@@ -1443,11 +1463,13 @@ fn render_wake_row(
     w: f32,
     hovered: bool,
     narrow: bool,
+    coarse: bool,
+    prompt_menu: bool,
     read_only: bool,
 ) -> f32 {
     use crate::perm_rules::truncate_middle;
-    let row = Rect::new(x, y, w, 28.0);
-    let cy = y + 14.0;
+    let row = Rect::new(x, y, w, crate::tokens::pointer_size(28.0, coarse));
+    let cy = row.y + row.h * 0.5;
     scene.push_hit(HitRegion {
         id: format!("turn:hover:{node_id}"),
         rect: row,
@@ -1457,8 +1479,10 @@ fn render_wake_row(
     });
     hit_styled(scene, row, "proc:wake", wake.call_node_id.to_string(), HitHoverStyle::Solid { radius: 6.0 });
     scene.icon(IconId::Terminal, Rect::new(x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-    let actions = (hovered || narrow) && !read_only;
-    let content_w = (w - 36.0 - if actions { 54.0 } else { 0.0 }).max(0.0);
+    let actions = (hovered || prompt_menu) && !read_only;
+    let touch = narrow || coarse;
+    let action_w = if touch { 92.0 } else { 54.0 };
+    let content_w = (w - 36.0 - if actions { action_w } else { 0.0 }).max(0.0);
     let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let reason = truncate_end(measurer, &wake.reason, meta_tm.size, false, content_w * 0.52);
@@ -1475,9 +1499,11 @@ fn render_wake_row(
             (IconId::Undo, "turn:rewind", "Rewind"),
             (IconId::Branch, "nav:show", "Show in tree"),
         ].into_iter().enumerate() {
-            let rect = Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0);
+            let target = Rect::new(row.right() - 88.0 + 44.0 * idx as f32, cy - 22.0, 44.0, 44.0);
+            let rect = if touch { target.inset(10.0, 10.0) }
+                else { Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0) };
             icon_button(scene, pal, rect, ButtonKind::Ghost.style().compact(), icon,
-                ButtonHit::new(action, node_id.to_string()), (label, None));
+                ButtonHit { target: touch.then_some(target), ..ButtonHit::new(action, node_id.to_string()) }, (label, None));
         }
     }
     row.bottom()
@@ -2957,7 +2983,8 @@ fn render_stream_card(
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
                     let label_max_w = (menu_w - 46.0 - kbd2_w).max(60.0);
                     let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
-                    let row_h = crate::menu::menu_row_height(narrow);
+                    let touch = narrow || fold.coarse_pointer;
+                    let row_h = crate::menu::menu_row_height(touch);
                     let row1_h = (rule_lines as f32 * mono_tm.line_height + 10.0).max(row_h);
                     let menu_h = 8.0 + row_h + row1_h;
                     let bottom = scene.viewport_height() - 8.0;
@@ -2978,6 +3005,7 @@ fn render_stream_card(
                         approval_id: approval_id.clone(),
                         rule: rule.clone(),
                         narrow,
+                        touch,
                     });
                 }
             }
@@ -3064,7 +3092,7 @@ fn render_stream_card(
                     copied_turn,
                     fold.frame_read_only,
                     now_ms,
-                    narrow,
+                    narrow || fold.prompt_menu,
                 )
             }
         }
@@ -3278,7 +3306,7 @@ pub(crate) fn render_deferred_split_menu(
     let session_key = keys.chord("Mod+Shift+Enter");
     let show_keycap = !keys.hide_shortcuts && !menu.narrow;
     let kbd2_w = if !show_keycap { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
-    let row_h = crate::menu::menu_row_height(menu.narrow);
+    let row_h = crate::menu::menu_row_height(menu.touch);
 
     let prev_layer = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);

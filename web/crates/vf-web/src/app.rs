@@ -784,6 +784,8 @@ pub struct VfWebApp {
     pub model_poll_in_flight: bool,
     pub mention_open: bool,
     pub mention_selected: usize,
+    pub(crate) mention_menu_scroll: f32,
+    mention_menu_key: Option<(bool, String, usize)>,
     pub last_files_query_sent: Option<String>,
     pub expanded_diffs: BTreeSet<String>,
     pub collapsed_diffs: BTreeSet<String>,
@@ -1099,6 +1101,8 @@ impl VfWebApp {
             model_poll_in_flight: false,
             mention_open: false,
             mention_selected: 0,
+            mention_menu_scroll: 0.0,
+            mention_menu_key: None,
             last_files_query_sent: None,
             expanded_diffs: BTreeSet::new(),
             collapsed_diffs: BTreeSet::new(),
@@ -3771,6 +3775,22 @@ impl VfWebApp {
         self.scroll_router_regions.push(scroll_region(id, rect, axes, offset, max, modal));
     }
 
+    pub(crate) fn sync_mention_menu_scroll(&mut self, key: Option<(bool, String, usize)>) -> bool {
+        let same_query = match (&self.mention_menu_key, &key) {
+            (Some((old_at, old_query, _)), Some((at, query, _))) => old_at == at && old_query == query,
+            _ => false,
+        };
+        if !same_query {
+            self.mention_menu_scroll = 0.0;
+        }
+        let reveal = self.mention_menu_key != key;
+        if reveal && self.scroll_motion.as_ref().is_some_and(|motion| motion.id.as_str() == "mention_menu") {
+            self.scroll_motion = None;
+        }
+        self.mention_menu_key = key;
+        reveal
+    }
+
     pub(crate) fn register_right_scroll(&mut self, rect: Rect, modal: bool) {
         let offset = if self.turn_detail_target().is_some() { self.turn_detail.scroll } else { self.diff_scroll_y };
         self.register_scroll("right_stage", rect, ScrollAxes::Vertical, offset, self.right_stage_metrics.max_scroll_y, modal);
@@ -3808,13 +3828,6 @@ impl VfWebApp {
                 }
             }
             self.scroll_router_regions.splice(position + 1..position + 1, content);
-        }
-        if self.composer.slash_menu_open && let Some(session) = &self.state.session {
-            let branch = self.state.active_branch_id().unwrap_or("main");
-            let draft = self.composer.draft_for(&session.uid, branch);
-            let max = self.composer.filtered_slash_commands(&draft.text).len().saturating_sub(1) as f32;
-            self.register_scroll("slash", rect_of("composer:slash_menu"), ScrollAxes::Vertical,
-                self.composer.slash_selected as f32, max, false);
         }
         let attachments = self.tray_attachments.borrow();
         let rect = rect_of("tray:attachments");
@@ -3868,7 +3881,7 @@ impl VfWebApp {
             if motion.horizontal { r.offset_x = target as f32; } else { r.offset_y = target as f32; }
         }
         let Some(delta) = self.scroll_router.route(&regions, wheel) else { return };
-        if direct || delta.id.as_str() == "slash" {
+        if direct {
             self.scroll_motion = None;
             self.apply_scroll(&delta.id, delta.dx, delta.dy);
         } else {
@@ -3941,12 +3954,7 @@ impl VfWebApp {
             "plugin_choice" => self.page_interaction.menu_scroll = y,
             "plugin_tabs" => self.plugin_views.overflow_scroll = y,
             "palette" => self.palette_scroll = y,
-            "slash" => {
-                if let Some(session) = &self.state.session {
-                    let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
-                    self.composer.scroll_slash(&session.uid, &branch, dy);
-                }
-            }
+            "mention_menu" => self.mention_menu_scroll = y,
             "tree_nav" => if let Some(panel) = &mut self.tree_nav.open { panel.scroll = y; },
             "host_menu" => self.popover_scroll_y = y,
             "model_menu" => self.model_menu_scroll = y,

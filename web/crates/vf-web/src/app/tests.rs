@@ -2294,6 +2294,118 @@ fn phone_topbar_keeps_full_access_and_process_touch_targets() {
 }
 
 #[test]
+fn tablet_topbar_danger_and_process_targets_accept_taps_in_all_four_corners() {
+    use vf_harness_proto::jobs::{JobStatus, JobView};
+
+    let mut app = rich_app(false);
+    app.set_reduced_motion(true);
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+    app.state.apply_job_update(JobView {
+        job_id: "job_3".into(), branch_id: "main".into(), call_node_id: 3,
+        command: "cargo watch".into(), started_ms: 1, ended_ms: None,
+        status: JobStatus::Running, tail_lines: Vec::new(),
+    });
+    for (w, h) in [(1024.0, 768.0), (768.0, 1024.0)] {
+        let frame = app.render_frame(w, h, 2.0);
+        let hits = &frame.scene.hit_regions;
+        for action in ["topbar:danger_badge", "proc:toggle"] {
+            let hit = hits.iter().find(|hit| hit.action == action).unwrap();
+            let r = hit.rect;
+            assert!(r.w >= 44.0 && r.h == 44.0, "{action} at {w}: {r:?}");
+            for x in [r.x + 0.5, r.right() - 0.5] {
+                for y in [r.y + 0.5, r.bottom() - 0.5] {
+                    assert_eq!(hit_test_touch(hits, x, y), Some(hit), "{action} at {w}, point {x}, {y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tablet_job_wake_actions_are_reachable_without_hover() {
+    let mut app = rich_app(false);
+    app.set_reduced_motion(true);
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+    app.state.nodes.get_mut(&6).unwrap().meta = Some(json!({"job_wake": {
+        "job_id": "job_3", "call_node_id": 3, "command": "cargo watch", "reason": "Task finished",
+    }}));
+    app.transcript_scroll.follow_tail = false;
+    let frame = app.render_frame(1024.0, 768.0, 2.0);
+    let hits = &frame.scene.hit_regions;
+    assert!(hits.iter().any(|hit| hit.action == "proc:wake" && hit.payload == "3"));
+    let [rewind, tree] = ["turn:rewind", "nav:show"].map(|action| {
+        hits.iter().find(|hit| hit.action == action && hit.payload == "6").unwrap()
+    });
+    for hit in [rewind, tree] {
+        let r = hit.rect;
+        assert_eq!((r.w, r.h), (44.0, 44.0));
+        assert_eq!(hit_test_touch(hits, r.x + 22.0, r.y + 22.0), Some(hit));
+    }
+    assert_eq!(rewind.rect.right(), tree.rect.x);
+    assert_eq!(rewind.rect.y, tree.rect.y);
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn touch_slash_menu_stays_above_deck_and_scrolls_to_the_last_skill() {
+    for (w, h) in [(1024.0, 768.0), (390.0, 844.0)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+        app.load_demo_state("slash-with-skills");
+        app.native_text_input = true;
+        let assert_layout = |frame: &RenderedAppFrame, deck: Rect| {
+            let menu = frame.scene.hit_regions.iter().find(|hit| hit.id == "composer:slash_menu").unwrap().rect;
+            assert!(menu.y >= 52.0 && menu.bottom() <= deck.y - 4.0, "{w}: {menu:?} vs {deck:?}");
+            let composer = frame.scene.dom_anchors.iter().find(|anchor| anchor.id == "vf-composer").unwrap();
+            assert!(!composer.inert);
+            menu
+        };
+        let before = app.render_frame(w, h, 2.0);
+        let deck = app.last_deck_rect.unwrap();
+        let menu = assert_layout(&before, deck);
+        if w == 1024.0 {
+            assert!(before.scene.hit_regions.iter().all(|hit| hit.payload != "/audit "));
+            let x = menu.x + menu.w * 0.5;
+            let y = menu.bottom() - 20.0;
+            app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+            app.dispatch_ui_event(UiEvent::TouchMove { x, y: y - 80.0 });
+            app.dispatch_ui_event(UiEvent::TouchEnd { x, y: y - 80.0, cancelled: false });
+            let after = app.render_frame(w, h, 2.0);
+            let menu = assert_layout(&after, app.last_deck_rect.unwrap());
+            let hits = &after.scene.hit_regions;
+            let skill = hits.iter().find(|hit| hit.action == "mention:select_skill" && hit.payload == "/audit ").unwrap();
+            let r = skill.rect;
+            assert_eq!(r.h, 44.0);
+            assert!(r.y >= menu.y && r.bottom() <= menu.bottom());
+            assert_eq!(hit_test_touch(hits, r.x + r.w * 0.5, r.y + r.h * 0.5), Some(skill));
+
+            for key in ["ArrowDown", "ArrowUp", "ArrowUp"] {
+                app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+                    key: key.into(), shift: false, key_code: 0, is_composing: false,
+                    modified: false, inner: false,
+                });
+                app.render_frame(w, h, 2.0);
+                if app.composer.slash_selected == 0 {
+                    assert_eq!(app.mention_menu_scroll, 0.0);
+                }
+            }
+            assert_eq!(app.composer.slash_selected, 13);
+            assert!(app.mention_menu_scroll > 0.0);
+        }
+        app.composer.add_attachment("s-demo", "main", DraftAttachment {
+            id: "draft-file".into(), name: "example.txt".into(), mime: "text/plain".into(),
+            byte_len: 10, state: AttachmentUploadState::Ready { recipe_hash: "cd".repeat(32) },
+            size: None, preview: None,
+        });
+        let taller = app.render_frame(w, h, 2.0);
+        let tall_deck = app.last_deck_rect.unwrap();
+        assert!(tall_deck.h > deck.h);
+        assert_layout(&taller, tall_deck);
+    }
+}
+
+#[test]
 fn process_events_update_the_rail_and_schedule_only_the_next_second() {
     use vf_harness_proto::events::ServerEvent;
     use vf_harness_proto::jobs::{JobStatus, JobView};
@@ -6443,7 +6555,7 @@ fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
     for (vw, vh) in [(1440.0, 900.0), (390.0, 844.0)] {
         app.host_menu_open = false;
         let closed = app.render_frame(vw, vh, 1.0);
-        let button = crate::topbar::host_menu_button(vw);
+        let button = crate::topbar::host_menu_button(vw, false);
         let top = closed
             .scene
             .hit_regions

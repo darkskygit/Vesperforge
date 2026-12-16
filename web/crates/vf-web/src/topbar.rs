@@ -6,7 +6,7 @@ use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
 use crate::state::{ClientState, PermissionMode};
 use crate::tokens::{
     NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TOUCH_TARGET, TypeRole,
-    truncate_end,
+    pointer_size, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, chip, icon_button};
 use crate::ui::{Keycaps, block_hits, hit, hit_with_tooltip};
@@ -22,15 +22,20 @@ pub struct TopbarChanges {
     pub reviewing: Option<u16>,
 }
 
-/// The topbar's `···` host menu button at the right end of a viewport `viewport_w` wide.
-pub fn host_menu_button(viewport_w: f32) -> Rect {
+pub(crate) fn height(viewport_w: f32, coarse: bool) -> f32 {
+    if coarse || viewport_w < NARROW_BREAKPOINT { TOPBAR_H_NARROW } else { TOPBAR_H }
+}
+
+/// The topbar's `···` host menu button at the right end of the viewport.
+pub fn host_menu_button(viewport_w: f32, coarse: bool) -> Rect {
     if viewport_w < PHONE_BREAKPOINT {
         return Rect::new(viewport_w - 8.0 - TOUCH_TARGET, 0.0, TOUCH_TARGET, TOUCH_TARGET);
     }
     let narrow = viewport_w < NARROW_BREAKPOINT;
-    let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    let h = height(viewport_w, coarse);
     let right = viewport_w - if narrow { 8.0 } else { 10.0 };
-    Rect::new(right - 28.0, h * 0.5 - 14.0, 28.0, 28.0)
+    let size = pointer_size(28.0, coarse);
+    Rect::new(right - size, (h - size) * 0.5, size, size)
 }
 
 /// Draws the `···` host menu button with its hit region. A security dialog's scrim lies under
@@ -41,7 +46,7 @@ pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_r
         ("Host menu", None));
 }
 
-/// Renders the solid `40px` (`44px` narrow) Ring 0 Topbar matching `r2-fable-unified.md` §1.3 & §4.1.
+/// Renders the solid Ring 0 topbar.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_topbar(
     scene: &mut SceneBuilder,
@@ -64,14 +69,18 @@ pub(crate) fn render_topbar(
     tree_open: bool,
     rect: Rect,
     viewport_w: f32,
+    coarse: bool,
     keys: Keycaps,
 ) -> (Rect, Option<Rect>) {
     let narrow = viewport_w < NARROW_BREAKPOINT;
-    let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
-    let bar = Rect::new(rect.x, rect.y, rect.w, h);
+    let bar = Rect::new(rect.x, rect.y, rect.w, height(viewport_w, coarse));
     let phone = viewport_w < PHONE_BREAKPOINT;
-    let button_size = if phone { TOUCH_TARGET } else { 28.0 };
+    let tablet_touch = coarse && !phone;
+    let button_size = pointer_size(28.0, phone || coarse);
     let button_gap = if phone { 0.0 } else { 4.0 };
+    let hit_rect = |face: Rect| {
+        if tablet_touch { Rect::new(face.x, bar.y, face.w, bar.h) } else { face }
+    };
 
     scene.fill_rect(bar, pal.bg1, 0.0);
     scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, 1.0);
@@ -92,7 +101,7 @@ pub(crate) fn render_topbar(
 
     // 2. Right-side anchors first so we know max width for breadcrumb
     // `···` host menu
-    let menu_rect = host_menu_button(viewport_w);
+    let menu_rect = host_menu_button(viewport_w, coarse);
     draw_host_menu_button(scene, pal, menu_rect);
     let mut rx = menu_rect.x - button_gap;
 
@@ -106,19 +115,20 @@ pub(crate) fn render_topbar(
     if !phone {
         let cmdk_key = keys.chord("Mod+K");
         let show_keycap = !keys.hide_shortcuts && !narrow;
-        let cmdk_w = if !show_keycap {
+        let cmdk_w = pointer_size(if !show_keycap {
             34.0
         } else {
             9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
-        };
+        }, tablet_touch);
         let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
         crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
-        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
+        let search_x = if show_keycap { cmdk_rect.x + 10.0 } else { cmdk_rect.x + (cmdk_w - 14.0) * 0.5 };
+        draw_search_icon(scene, Rect::new(search_x, cy - 7.0, 14.0, 14.0), pal.fg2);
         if show_keycap {
             let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
             scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
         }
-        hit(scene, cmdk_rect, "topbar:cmdk", "");
+        hit(scene, hit_rect(cmdk_rect), "topbar:cmdk", "");
         rx = cmdk_rect.x - 4.0;
     }
 
@@ -140,26 +150,29 @@ pub(crate) fn render_topbar(
         } else {
             IconId::Warning
         };
+        let danger_slot = phone || (narrow && tablet_touch);
         let dw = if narrow {
             28.0
         } else {
-            8.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0
+            pointer_size(8.0 + ICON_BOX_16 + CHIP_GAP
+                + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0,
+                tablet_touch)
         };
-        let d_rect = Rect::new(rx - if phone { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
+        let d_rect = Rect::new(rx - if danger_slot { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
         chip::chip(scene, pal, d_rect, if narrow { "" } else { danger_label },
             Some(danger_icon), chip::ChipTone::Warning);
         if !narrow {
-            hit(scene, d_rect, "topbar:danger_badge", "");
+            hit(scene, hit_rect(d_rect), "topbar:danger_badge", "");
         } else {
-            hit_with_tooltip(scene, if phone { slot(rx) } else { d_rect }, "topbar:danger_badge", "", danger_label, None);
+            hit_with_tooltip(scene, if danger_slot { slot(rx) } else { d_rect }, "topbar:danger_badge", "", danger_label, None);
         }
-        rx = if phone { slot(rx).x } else { d_rect.x - 4.0 };
+        rx = if danger_slot { slot(rx).x } else { d_rect.x } - button_gap;
     }
 
     let compact_process = phone && process_opacity > 0.0;
     let process_label = process_count.to_string();
-    let process_width = 18.0 + ICON_BOX_16 + CHIP_GAP
-        + measurer.measure_width(&process_label, mono_tm.size, true);
+    let process_width = pointer_size(18.0 + ICON_BOX_16 + CHIP_GAP
+        + measurer.measure_width(&process_label, mono_tm.size, true), tablet_touch);
     let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
     let narrow_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
 
@@ -191,6 +204,7 @@ pub(crate) fn render_topbar(
                 + measurer.measure_width(&del_str, mono_tm.size, true)
                 + 10.0
         };
+        let cw = pointer_size(cw, tablet_touch);
         let c_rect = Rect::new(rx - cw, cy - CHIP_H * 0.5, cw, CHIP_H);
         crate::ui::chip::chip_frame(scene, pal, c_rect, "topbar:changes", changes_open);
         let mut cx = c_rect.x + 9.0;
@@ -246,7 +260,7 @@ pub(crate) fn render_topbar(
                 );
             }
         }
-        hit(scene, c_rect, "topbar:changes", "");
+        hit(scene, hit_rect(c_rect), "topbar:changes", "");
         rx = c_rect.x - 4.0;
     }
 
@@ -268,7 +282,7 @@ pub(crate) fn render_topbar(
             &process_label, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         scene.pop_layer();
         if has_processes {
-            hit_with_tooltip(scene, chip, "proc:toggle", "", crate::proc_popover::process_count(process_count), None);
+            hit_with_tooltip(scene, hit_rect(chip), "proc:toggle", "", crate::proc_popover::process_count(process_count), None);
         }
         rx = chip.x - 4.0;
         Some(chip)
@@ -292,12 +306,17 @@ pub(crate) fn render_topbar(
     } else {
         0.0
     };
+    let branch_chip_w = if tablet_touch && branch_chip_w > 0.0 {
+        branch_chip_w.clamp(TOUCH_TARGET, (rx - lx - 7.0 - TOUCH_TARGET).max(TOUCH_TARGET))
+    } else {
+        branch_chip_w
+    };
 
     // 4. Breadcrumb `workspace / [branch] / title ▾`
     let narrow_processes = narrow && process_reserved > 0.0;
     let max_crumb_w = if phone {
         (rx - lx).max(0.0)
-    } else if narrow_processes {
+    } else if narrow_processes || tablet_touch {
         (rx - lx - branch_chip_w - if branch_count > 1 { 7.0 } else { 0.0 }).max(0.0)
     } else {
         (rx - lx - branch_chip_w - 12.0).max(80.0)
@@ -325,11 +344,12 @@ pub(crate) fn render_topbar(
     let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
     let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
     let archive_w = if archived { 16.0 } else { 0.0 };
-    let title_floor = if phone || narrow_processes { 0.0 } else { 40.0 };
+    let title_floor = if phone || narrow_processes || tablet_touch { 0.0 } else { 40.0 };
     let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
-    let crumb_w = (6.0 + ws_w + wt_w + archive_w + team_icon_w + title_w + chev_w + 6.0).min(max_crumb_w);
+    let crumb_w = pointer_size(6.0 + ws_w + wt_w + archive_w + team_icon_w + title_w + chev_w + 6.0,
+        tablet_touch).min(max_crumb_w);
     let crumb_rect = if phone { Rect::new(lx, bar.y, max_crumb_w, bar.h) }
         else { Rect::new(lx, cy - 14.0, crumb_w, 28.0) };
     let crumb_motion = scene.motion("topbar:crumb");
@@ -445,7 +465,7 @@ pub(crate) fn render_topbar(
             ICON_STROKE,
         );
     }
-    hit(scene, crumb_rect, "topbar:crumb", "");
+    hit(scene, hit_rect(crumb_rect), "topbar:crumb", "");
     if let Some(icon) = archive_icon {
         scene.mark_hit_styled("topbar:crumb:archived");
         hit_with_tooltip(scene, icon, "topbar:crumb", "archived", "Archived", None);
@@ -464,10 +484,16 @@ pub(crate) fn render_topbar(
         );
         bx += 22.0;
         if !narrow {
+            let name = if tablet_touch {
+                let count_w = measurer.measure_width(&branch_count.to_string(), mono_tm.size, true);
+                truncate_end(measurer, branch_name, mono_tm.size, true, (b_rect.w - 46.0 - count_w).max(0.0))
+            } else {
+                branch_name.to_owned()
+            };
             scene.text(
                 bx,
                 cy - mono_tm.line_height * 0.5,
-                branch_name,
+                &name,
                 pal.fg2,
                 mono_tm.size,
                 mono_tm.line_height,
@@ -476,7 +502,7 @@ pub(crate) fn render_topbar(
                 false,
                 None,
             );
-            bx += measurer.measure_width(branch_name, mono_tm.size, true) + 6.0;
+            bx += measurer.measure_width(&name, mono_tm.size, true) + 6.0;
         }
         if !branch_compact {
             scene.text(
@@ -494,7 +520,7 @@ pub(crate) fn render_topbar(
         }
         scene.push_hit(vf_gpui::input::HitRegion {
             id: "topbar:branch".to_owned(),
-            rect: b_rect,
+            rect: hit_rect(b_rect),
             cursor: vf_gpui::input::CursorKind::Pointer,
             action: "topbar:branch".to_owned(),
             payload: branch_id.to_owned(),

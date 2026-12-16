@@ -244,9 +244,9 @@ pub(crate) fn plugin_notice(scene: &mut SceneBuilder, pal: &Palette2026, measure
 }
 
 pub(crate) fn choice_menu(scene: &mut SceneBuilder, pal: &Palette2026, plates: &mut super::surface::Plates,
-    body: Rect, anchor: Rect, options: &[(&str, &str)], narrow: bool, scroll: f32,
+    body: Rect, anchor: Rect, options: &[(&str, &str)], touch: bool, scroll: f32,
     selected: impl Fn(usize) -> bool) -> (Rect, f32) {
-    let row_h = super::menu::menu_row_height(narrow);
+    let row_h = super::menu::menu_row_height(touch);
     let w = anchor.w.max(160.0).min((body.w - 16.0).max(1.0));
     let content_h = 8.0 + row_h * options.len() as f32;
     let h = content_h.min(body.h);

@@ -911,11 +911,19 @@ async function main() {
       return ${slashPopover.rect.y + slashPopover.rect.h} <= composer.getBoundingClientRect().top &&
         composer.style.pointerEvents === "auto";
     })()`), "slash completion above the composer keeps textarea pointer input");
-    // A short viewport forces the unfiltered slash list down over the composer.
+    // A short viewport gives the slash list a scrollport above the Deck.
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 452, deviceScaleFactor: 2, mobile: false });
-    await until("slash completion in the short viewport", () => evaluate(
-      'vfObserved.frame?.scene.height === 452 && document.getElementById("vf-composer").style.pointerEvents === "none"'));
-    check(Boolean(await hit("composer:run_slash", "/btw")), "slash completion stays open after resizing");
+    await until("slash completion above the Deck in the short viewport", () => evaluate(`(() => {
+      const scene = vfObserved.frame?.scene;
+      const menu = scene?.hit_regions.find(h => h.id === "composer:slash_menu")?.rect;
+      const deck = scene?.hit_regions.find(h => h.id === "deck:bg")?.rect;
+      const composer = document.getElementById("vf-composer");
+      return scene?.height === 452 && menu && deck && composer &&
+        menu.y + menu.h <= deck.y - 4 &&
+        menu.y + menu.h <= composer.getBoundingClientRect().top &&
+        getComputedStyle(composer).pointerEvents === "auto";
+    })()`));
+    check(Boolean(await hit("composer:run_slash", "/tree")), "slash completion stays open after resizing");
     check(await evaluate('document.activeElement?.id === "vf-composer"'), "slash completion keeps the composer focused");
     await cdp.send("Input.imeSetComposition", { text: "b", selectionStart: 1, selectionEnd: 1 });
     await until("composing slash query", () => evaluate(`document.activeElement?.id === "vf-composer" &&
@@ -927,11 +935,15 @@ async function main() {
       "IME input filters slash completion without leaving the composer");
     await key("Backspace", "Backspace", 8);
     await until("unfiltered slash completion", () => hit("composer:run_slash", "/tree"));
-    await shot("slash-completion-over-composer");
-    await click("composer:run_slash", "/btw", true);
+    check(!(await hit("composer:run_slash", "/btw")), "the unfiltered slash list clips rows below its scrollport");
+    const [slashX, slashY] = center(await hit("composer:slash_menu"));
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: slashX, y: slashY, deltaX: 0, deltaY: 452 });
+    await until("scrolling reveals the full /btw row", async () => (await hit("composer:run_slash", "/btw"))?.rect.h === 30);
+    await shot("slash-completion-scrolled");
+    await click("composer:run_slash", "/btw");
     check(await evaluate(`document.activeElement?.id === "vf-composer" &&
       document.activeElement.value === "/btw " && getComputedStyle(document.activeElement).pointerEvents === "auto"`),
-      "clicking slash completion inserts the command and restores composer pointer input");
+      "clicking slash completion inserts the command and keeps composer pointer input");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await replaceDraft("");
     const railBefore = Boolean(await hit("sessions:new"));

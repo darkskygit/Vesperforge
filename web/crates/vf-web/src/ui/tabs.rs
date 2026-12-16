@@ -123,10 +123,10 @@ pub(crate) fn pages(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn T
 }
 
 pub(crate) fn overflow_menu(scene: &mut SceneBuilder, pal: &Palette2026, overflow: Overflow,
-    scroll: f32, narrow: bool, plates: &mut surface::Plates) -> (Rect, f32) {
+    scroll: f32, touch: bool, plates: &mut surface::Plates) -> (Rect, f32) {
     let Overflow { head, anchor, entries } = overflow;
     let groups = entries.chunk_by(|left, right| left.plugin == right.plugin);
-    let row_h = menu::menu_row_height(narrow);
+    let row_h = menu::menu_row_height(touch);
     let content_h = 8.0 + groups.clone().count() as f32 * 22.0 + entries.len() as f32 * row_h;
     let w = 232.0_f32.min(head.w - 16.0);
     let h = content_h.min((scene.viewport_height() - head.bottom() - 8.0).max(0.0));

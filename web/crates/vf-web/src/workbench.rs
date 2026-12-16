@@ -30,7 +30,7 @@ use crate::ring0::render_host_menu;
 use crate::rollback::render_rollback;
 use crate::tokens::{
     INSPECTOR_DEFAULT_W, INSPECTOR_MAX_W, INSPECTOR_MIN_W, NARROW_BREAKPOINT, Palette2026,
-    RAIL_WIDTH, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
+    RAIL_WIDTH, RectExt, TypeRole,
 };
 use crate::topbar::render_topbar;
 use crate::ui::Keycaps;
@@ -210,8 +210,11 @@ pub fn render_workbench_frame(
     let keys = Keycaps::new(app.key_router.control_is_mod()).with_hover(app.modality.can_hover);
     let narrow = vw < NARROW_BREAKPOINT;
     let coarse = app.modality.coarse_pointer;
+    let touch = narrow || coarse;
+    let prompt_menu = touch || !app.modality.can_hover;
     app.fold.coarse_pointer = coarse;
-    let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    app.fold.prompt_menu = prompt_menu;
+    let topbar_h = crate::topbar::height(vw, coarse);
 
     let has_team = app.team.is_some();
     let current_uid_owned = app.active_rail_uid().map(ToOwned::to_owned);
@@ -326,7 +329,7 @@ pub fn render_workbench_frame(
         .as_ref()
         .is_some_and(|r| r.status == vf_harness_proto::review::ReviewStatus::Running);
 
-    // Anchor 2: Solid Ring 0 Topbar (`40px` / `44px` narrow)
+    // Anchor 2: Solid Ring 0 Topbar
     let active_branch_id_str = app.state.active_branch_id().unwrap_or("main");
     let process_opacity = app.processes.update_chip(process_count, app.now_ms, app.reduced_motion);
     let (topbar_rect, process_anchor) = render_topbar(
@@ -350,6 +353,7 @@ pub fn render_workbench_frame(
         app.tree_nav.is_visible(),
         Rect::new(left_w, 0.0, vw - left_w, topbar_h),
         vw,
+        coarse,
         keys,
     );
 
@@ -477,7 +481,7 @@ pub fn render_workbench_frame(
                 &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
                 app.now_ms, plugin_full || changes_maximized, &diff_state, plates, &mut page_frame);
             if let Some(menu) = page_frame.overflow.take() {
-                overflow_scroll = Some(crate::ui::tabs::overflow_menu(scene, &pal, menu, app.plugin_views.overflow_scroll, narrow, plates));
+                overflow_scroll = Some(crate::ui::tabs::overflow_menu(scene, &pal, menu, app.plugin_views.overflow_scroll, touch, plates));
             }
             metrics
         });
@@ -739,7 +743,7 @@ pub fn render_workbench_frame(
             app.sync_presence(PresenceKey::FirstPrompt, None, true, SpringSpec::OVERLAY);
         }
 
-        let turn_menu_blocked = app.has_modal_overlay() || app.viewer.is_open() || !narrow;
+        let turn_menu_blocked = app.has_modal_overlay() || app.viewer.is_open() || !prompt_menu;
         let turn_menu = app.turn_menu.filter(|_| !turn_menu_blocked).map(PresenceSnapshot::Turn);
         app.sync_presence(PresenceKey::TurnMenu, turn_menu, turn_menu_blocked, SpringSpec::OVERLAY);
         let turn_menu = app.presence.get(&PresenceKey::TurnMenu).and_then(|entry| match entry.snapshot {
@@ -1049,7 +1053,7 @@ pub fn render_workbench_frame(
         let (rect, max) = motion.paint(&mut scene, |scene| crate::proc_popover::render(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             *anchor, topbar_rect.bottom(), &rows.iter().collect::<Vec<_>>(), *selected,
-            app.interaction.hovered_id(), app.job_wall_ms(), narrow, app.processes.scroll_y, &mut plates,
+            app.interaction.hovered_id(), app.job_wall_ms(), narrow, touch, app.processes.scroll_y, &mut plates,
         ));
         if motion.open { app.register_scroll("processes", motion.rect(rect), ScrollAxes::Vertical, app.processes.scroll_y, max, true); }
     }
@@ -1066,7 +1070,7 @@ pub fn render_workbench_frame(
 
     // Ring 0: the host menu and, over a security dialog's scrim, its button are drawn after
     // every dialog, so Safe mode and Recovery stay reachable.
-    let host_button = crate::topbar::host_menu_button(vw);
+    let host_button = crate::topbar::host_menu_button(vw, coarse);
     if security_dialog_open {
         let prev = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -1143,6 +1147,7 @@ pub fn render_workbench_frame(
     let layer_before_popover = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let mention_blocked = security_dialog_open || palette_open || app.tree_nav.is_visible();
+    let mut mention_key = None;
     let mention_snapshot = active_deck_rect.filter(|_| !mention_blocked).and_then(|rect| {
         let draft = if let Some(tkey) = app.active_team_draft_key() {
             app.composer.draft_for(&tkey, "main")
@@ -1156,19 +1161,28 @@ pub fn render_workbench_frame(
         } else if app.composer.slash_menu_open {
             (crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.team.is_some()), false, app.composer.slash_selected)
         } else { return None };
+        if items.is_empty() { return None; }
         let selected = selected.min(items.len().saturating_sub(1));
-        (!items.is_empty()).then_some(PresenceSnapshot::Mention(rect, at, items, selected))
+        mention_key = Some((at, draft.text, selected));
+        Some(PresenceSnapshot::Mention(rect, at, items, selected))
     });
+    let reveal_selected = app.sync_mention_menu_scroll(mention_key);
     app.sync_presence(PresenceKey::MentionMenu, mention_snapshot, mention_blocked, SpringSpec::OVERLAY);
     if let Some(entry) = app.presence.get(&PresenceKey::MentionMenu)
         && let PresenceSnapshot::Mention(rect, at, items, selected) = entry.snapshot
     {
-        SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false, &scene).paint(&mut scene, |scene| {
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false, &scene);
+        let (menu_rect, max_scroll) = motion.paint(&mut scene, |scene| {
             crate::mention_menu::render_mention_popup(
                 scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                items, *selected, *at, *rect, topbar_h, &mut plates,
-            );
+                items, *selected, *at, *rect, topbar_h, touch, &mut app.mention_menu_scroll,
+                reveal_selected, &mut plates,
+            )
         });
+        if motion.open {
+            app.register_scroll("mention_menu", motion.rect(menu_rect), ScrollAxes::Vertical,
+                app.mention_menu_scroll, max_scroll, true);
+        }
     }
     scene.set_layer(layer_before_popover);
 
@@ -1563,7 +1577,7 @@ fn paint_rail(
         && let PresenceSnapshot::RowMenu(uid, row, bounds, archived) = entry.snapshot
     {
         SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false, scene).paint(scene, |scene| {
-            crate::rail::render_row_menu(scene, pal, uid, *row, *bounds, *archived, plates);
+            crate::rail::render_row_menu(scene, pal, uid, *row, *bounds, *archived, narrow || app.modality.coarse_pointer, plates);
         });
     }
     scene.set_layer(prev);

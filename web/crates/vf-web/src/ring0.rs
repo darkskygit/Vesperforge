@@ -617,8 +617,8 @@ fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {
 
 /// Height of the rows above the plugin list, with the padding at both ends.
 fn host_menu_rows_height(state: &ClientState, coarse: bool) -> f32 {
-    use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_SEP_H};
-    let row_h = crate::tokens::pointer_size(MENU_ROW_H, coarse);
+    use crate::menu::{MENU_PAD, MENU_SEP_H, menu_row_height};
+    let row_h = menu_row_height(coarse);
     let mut h = 2.0 * MENU_PAD + 5.0 * row_h + MENU_SEP_H;
     if connection_issue(state).is_some() {
         h += MENU_SEP_H + row_h;
@@ -644,13 +644,13 @@ fn render_menu_rows(
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
 ) {
-    use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_TEXT_X, menu_row_hover, menu_separator, row_right};
+    use crate::menu::{MENU_PAD, MENU_TEXT_X, menu_row_height, menu_row_hover, menu_separator, row_right};
     use crate::ui::{segmented, switch};
     use crate::state::{GlassPreference, ThemePreference};
 
     let ui = crate::tokens::TypeRole::Ui.metrics();
     let meta = crate::tokens::TypeRole::Meta.metrics();
-    let row_h = crate::tokens::pointer_size(MENU_ROW_H, coarse);
+    let row_h = menu_row_height(coarse);
     let row_at = |y: f32| Rect::new(rect.x + MENU_PAD, y, rect.w - 2.0 * MENU_PAD, row_h);
     let label = |scene: &mut SceneBuilder, row: Rect, text: &str, color: Color| {
         scene.text(

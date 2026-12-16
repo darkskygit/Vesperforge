@@ -312,10 +312,11 @@ pub(crate) fn render_row_menu(
     row: Rect,
     bounds: Rect,
     archived: bool,
+    touch: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
-    let item_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
+    let item_h = crate::menu::menu_row_height(touch);
     let w = 184.0_f32.min(bounds.w - 12.0);
     let items: &[_] = if archived {
         &[

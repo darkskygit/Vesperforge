@@ -96,6 +96,7 @@ pub(crate) fn render_model_menu(
     anchor: Rect,
     menu: &ModelMenu,
     scroll: f32,
+    touch: bool,
     plates: &mut crate::ui::surface::Plates,
 ) -> (Rect, f32) {
     let ui_tm = TypeRole::Ui.metrics();
@@ -127,7 +128,7 @@ pub(crate) fn render_model_menu(
     let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true) + 8.0);
     let w = (44.0 + widest_name + 12.0 + right_cols + 8.0).max(footer_w + 8.0).clamp(180.0, 360.0);
     let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
-    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
+    let row_h = crate::menu::menu_row_height(touch);
     let h = 8.0 + row_h * n.max(1) as f32;
     // The menu stays inside the window, so on a phone it shifts left of its chip.
     let w = w.min(scene.viewport_width() - 16.0);
@@ -228,12 +229,12 @@ pub(crate) fn render_deck_menu(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     menu: &DeckMenu,
+    touch: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
-    // A narrow screen is a touch screen, so each row is a finger tall.
-    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
+    let row_h = crate::menu::menu_row_height(touch);
     let widest = menu
         .items
         .iter()

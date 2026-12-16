@@ -179,6 +179,7 @@ pub(crate) fn render(
     hovered_id: Option<&str>,
     wall_ms: u64,
     narrow: bool,
+    touch: bool,
     scroll: f32,
     plates: &mut crate::ui::surface::Plates,
 ) -> (Rect, f32) {
@@ -199,7 +200,7 @@ pub(crate) fn render(
     } else {
         ((anchor.right() - 320.0).max(8.0), 320.0)
     };
-    let row_h = menu_row_height(narrow);
+    let row_h = menu_row_height(touch);
     let all = rows.len() > 1;
     let footer = if all { MENU_SEP_H + row_h } else { 0.0 };
     let y = if narrow {
@@ -228,13 +229,13 @@ pub(crate) fn render(
         hit(scene, row, "proc:locate", &job.job_id);
         crate::ui::status::status_dot(scene, pal, row.x + 8.0, cy, crate::ui::status::StatusDot::Active);
         let mut right = row.right() - 8.0;
-        if narrow || hovered {
-            let size = if narrow { row_h } else { 24.0 };
+        if touch || hovered {
+            let size = if touch { row_h } else { 24.0 };
             let stop = Rect::new(right - size, cy - size * 0.5, size, size);
             stop_button(scene, pal, stop, "proc:stop", &job.job_id);
             right = stop.x - 6.0;
         }
-        if narrow || !hovered {
+        if touch || !hovered {
             let elapsed = elapsed_text(elapsed_ms(job, wall_ms));
             let ew = measurer.measure_width(&elapsed, meta.size, true);
             scene.text(

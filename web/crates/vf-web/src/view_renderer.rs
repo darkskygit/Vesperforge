@@ -121,6 +121,7 @@ pub(crate) struct Page<'a> {
     pub busy_action: Option<(&'a str, &'a str)>,
     pub obscured: bool,
     pub narrow: bool,
+    pub coarse: bool,
     pub now_ms: u64,
 }
 
@@ -195,7 +196,7 @@ impl Page<'_> {
         if let Some((rect, rows)) = draw.menu.take() {
             let segments: Vec<_> = rows.iter().map(|(label, key, _)| (label.as_str(), key.as_str())).collect();
             draw.frame.choice_scroll = Some(ui::row::choice_menu(draw.scene, pal, draw.plates, body, rect, &segments,
-                self.narrow, self.interaction.menu_scroll, |i| rows[i].2));
+                self.narrow || self.coarse, self.interaction.menu_scroll, |i| rows[i].2));
         }
         (y + scroll - body.bottom()).max(0.0)
     }
@@ -566,7 +567,7 @@ mod tests {
         let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
         Page {
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
-            param: None, offline, offline_since_ms: None, obscured: false, narrow: true, now_ms: 0,
+            param: None, offline, offline_since_ms: None, obscured: false, narrow: true, coarse: false, now_ms: 0,
             local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
         }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 44.0, 390.0, 800.0),
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);

@@ -91,16 +91,16 @@ fn pg8_coarse_pointer_targets() {
     // Each scenario has its own ceiling at phone and tablet size. Only lower
     // these ceilings when more targets pass, so one scene cannot mask another.
     const SCENES: [(&str, usize, usize); 10] = [
-        ("active", 0, 12),
-        ("launchpad-resident", 0, 8),
-        ("approval-split-menu-bottom", 0, 8),
-        ("ask-card-focused", 0, 12),
-        ("hover-four-classes", 0, 1),
-        ("rail-menu-export", 0, 17),
-        ("slash-with-skills", 0, 22),
-        ("host-menu-plugins", 0, 9),
-        ("plugin-view-home-devices", 0, 25),
-        ("plugin-view-studio-recipe", 0, 20),
+        ("active", 0, 2),
+        ("launchpad-resident", 0, 2),
+        ("approval-split-menu-bottom", 0, 3),
+        ("ask-card-focused", 0, 7),
+        ("hover-four-classes", 0, 0),
+        ("rail-menu-export", 0, 0),
+        ("slash-with-skills", 0, 2),
+        ("host-menu-plugins", 0, 2),
+        ("plugin-view-home-devices", 0, 16),
+        ("plugin-view-studio-recipe", 0, 13),
     ];
     let mut regressions = Vec::new();
     for (scene, phone, tablet) in SCENES {
@@ -186,6 +186,59 @@ fn tap(app: &mut VfWebApp, x: f32, y: f32) {
         })
         .is_empty()
     );
+}
+
+#[test]
+fn tablet_session_menu_rows_are_44_pixels_tall() {
+    let frame = touch_app("rail-menu-export").render_frame(1024.0, 768.0, 2.0);
+    let hits = &frame.scene.hit_regions;
+    for action in ["sessions:rename", "sessions:copy_md", "sessions:export_md", "sessions:archive"] {
+        let row = hits.iter().find(|hit| hit.action == action).unwrap();
+        assert_eq!(row.rect.h, 44.0, "{action}");
+        let (x, y) = center(row.rect);
+        assert_eq!(hit_test_touch(hits, x, y), Some(row));
+    }
+}
+
+#[test]
+fn tablet_prompt_menu_opens_rewind_and_show_in_tree_on_tap() {
+    let mut app = touch_app("active");
+    let frame = app.render_frame(1024.0, 768.0, 2.0);
+    let hits = &frame.scene.hit_regions;
+    let more = hits.iter().rev().find(|hit| hit.action == "turn:more_menu").unwrap();
+    assert_eq!((more.rect.w, more.rect.h), (44.0, 44.0));
+    assert!(hits.iter().all(|hit| !matches!(hit.action.as_str(), "turn:rewind" | "nav:show")));
+    let (x, y) = center(more.rect);
+    assert_eq!(hit_test_touch(hits, x, y), Some(more));
+    tap(&mut app, x, y);
+
+    let open = app.render_frame(1024.0, 768.0, 2.0);
+    let hits = &open.scene.hit_regions;
+    for action in ["turn:rewind", "nav:show"] {
+        let button = hits.iter().find(|hit| hit.action == action && hit.payload == more.payload).unwrap();
+        assert_eq!((button.rect.w, button.rect.h), (44.0, 44.0));
+        let (x, y) = center(button.rect);
+        assert_eq!(hit_test_touch(hits, x, y), Some(button));
+    }
+}
+
+#[test]
+fn tablet_sibling_switcher_has_three_separate_44_pixel_targets() {
+    let frame = touch_app("active").render_frame(1024.0, 768.0, 2.0);
+    let hits = &frame.scene.hit_regions;
+    let [prev, count, next] = ["branch:prev_sibling", "nav:fork", "branch:next_sibling"]
+        .map(|action| hits.iter().find(|hit| hit.action == action).unwrap());
+    assert_eq!(prev.payload, count.payload);
+    assert_eq!(count.payload, next.payload);
+    for button in [prev, count, next] {
+        assert_eq!((button.rect.w, button.rect.h), (44.0, 44.0));
+        let (x, y) = center(button.rect);
+        assert_eq!(hit_test_touch(hits, x, y), Some(button));
+    }
+    assert_eq!(prev.rect.x + prev.rect.w, count.rect.x);
+    assert_eq!(count.rect.x + count.rect.w, next.rect.x);
+    assert_eq!(prev.rect.y, count.rect.y);
+    assert_eq!(count.rect.y, next.rect.y);
 }
 
 fn phone_point(regions: &[HitRegion], action: Option<&str>) -> (f32, f32) {

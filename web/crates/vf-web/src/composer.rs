@@ -447,16 +447,6 @@ impl ComposerState {
         entry.expanded_slash = false;
     }
 
-    pub(crate) fn scroll_slash(&mut self, session_uid: &str, branch_id: &str, delta: f32) {
-        let text = self.draft_for(session_uid, branch_id).text;
-        let last = self.filtered_slash_commands(&text).len().saturating_sub(1);
-        if delta < 0.0 {
-            self.slash_selected = self.slash_selected.saturating_sub(1);
-        } else if delta > 0.0 {
-            self.slash_selected = (self.slash_selected + 1).min(last);
-        }
-    }
-
     pub fn add_attachment(&mut self, session_uid: &str, branch_id: &str, att: DraftAttachment) {
         let entry = self
             .drafts
