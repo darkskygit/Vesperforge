@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use serde_json::{Value, json};
-use vf_gpui::{anchor::DomAnchor, layout::Rect, scene::{IconId, SceneBuilder}, text::TextMeasurer};
+use vf_gpui::{anchor::DomAnchor, layout::Rect, scene::{FontWeight, IconId, SceneBuilder}, text::TextMeasurer};
 use vf_harness_proto::{
     events::ServiceHealthView,
     expr::{EvalBudget, EvalContext, eval_expr},
@@ -432,7 +432,7 @@ impl Draw<'_, '_> {
                     let title_w = if split { bar_w } else { (right - x).max(0.0) };
                     let bar = Rect::new(x, y, title_w, if split { ui::row::SECTION_BAR_HEIGHT } else { action_h });
                     let main = ui::row::section_summary(self.scene, self.pal, self.measure, bar, &summary, modified);
-                    ui::row::section_bar(self.scene, self.pal, main, &title, collapsible.then_some((id.as_str(), closed)), touch);
+                    ui::row::section_bar(self.scene, self.pal, main, rect, &title, collapsible.then_some((id.as_str(), closed)), touch);
                     y = actions_y + (action_h + 8.0).max(ui::row::SECTION_BAR_STRIDE);
                 }
                 if !closed {
@@ -625,6 +625,23 @@ impl Draw<'_, '_> {
             ViewNode::Notice(notice) => {
                 let height = self.notice_row(notice, Rect { y: rect.y + 6.0, ..rect }, id, item);
                 if height > 0.0 { height + 12.0 } else { 0.0 }
+            }
+            ViewNode::Text { label, value, .. } => {
+                let value = self.value(value, item);
+                let Some(value) = value.as_str().filter(|value| !value.trim().is_empty()) else { return 0.0; };
+                let mut y = rect.y;
+                if let Some(label) = label {
+                    let label = self.text(label, item);
+                    let tm = TypeRole::Meta.metrics();
+                    ui::label(self.scene, rect.x, y, &label, self.pal.fg3, tm, FontWeight::Medium, rect.w);
+                    y += tm.line_height + 4.0;
+                }
+                let tm = TypeRole::Prose.metrics();
+                for line in self.measure.wrap_lines(value, rect.w, tm.size, tm.mono) {
+                    ui::label(self.scene, rect.x, y, &line, self.pal.fg2, tm, FontWeight::Regular, rect.w);
+                    y += tm.line_height;
+                }
+                y - rect.y
             }
             ViewNode::Caption { label, value, badge, action, indent, .. } => {
                 let (indented, depth) = self.indent(rect, indent.as_deref(), item);
@@ -1064,6 +1081,31 @@ mod tests {
     }
 
     #[test]
+    fn readonly_text_wraps_full_words_and_long_unspaced_text_at_body_line_height() {
+        let english = "Window reflections, falling rain, soft film grain, silver highlights, and a muted evening palette";
+        let cjk = "晚雨拍打窗户墙上闪着微光城市天际线渐渐笼罩在薄雾中".repeat(3);
+        let unspaced = "unbroken".repeat(16);
+        let value = format!("{english}\n{cjk}\n{unspaced}");
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"text","title":"Prompt","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"text","label":"Final prompt","value":json!(value).to_string()}
+            ]}]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let frame = draw(&mut app, view, false);
+        let tm = TypeRole::Prose.metrics();
+        let lines: Vec<_> = frame.commands.iter().filter_map(|command| match command {
+            DrawCommand::Text { text, y, size, .. } if *size == tm.size => Some((text.as_str(), *y)),
+            _ => None,
+        }).collect();
+        let split = lines.iter().position(|(line, _)| line.starts_with('晚')).unwrap();
+        assert!(split > 1);
+        assert_eq!(lines[..split].iter().map(|(word, _)| *word).collect::<Vec<_>>().join(" "), english);
+        assert_eq!(lines[split..].iter().map(|(part, _)| *part).collect::<String>(), format!("{cjk}{unspaced}"));
+        assert!(lines.windows(2).all(|pair| pair[1].1 - pair[0].1 == tm.line_height));
+    }
+
+    #[test]
     fn dropdown_fits_measured_selection_and_short_choices_stay_inline() {
         let selected = "Character / Mira / Outfit / Winter coat / Hat";
         let view: PluginView = serde_json::from_value(json!({
@@ -1123,6 +1165,9 @@ mod tests {
                     anchor.visible && matches!(&anchor.kind, DomAnchorKind::EphemeralInput { .. }));
                 assert_eq!(inputs.next().unwrap().id, "search/s0/2");
                 assert!(inputs.next().is_none());
+                app.dispatch_ui_event(UiEvent::EphemeralBlur { id: "search/s0/2".into(), purpose: "plugin-field".into() });
+                assert!(!app.page_interaction.menu_search_focused);
+                assert_eq!(app.page_interaction.menu.as_deref(), Some(target));
                 app.close_transient_menus("global:settings");
                 assert!(!app.page_interaction.menu_search_focused);
                 app.handle_hit_action("view:menu", target, &mut Vec::new());

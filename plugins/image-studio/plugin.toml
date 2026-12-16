@@ -38,7 +38,7 @@ data = { workbench = "state.workbench", media = "receipts.media" }
 [view.spec.footer]
 summary = "{$doc.workbench.summary}"
 detail = "{$doc.workbench.detail}"
-issue_action = { kind = "button", label = "Show notes", action = { kind = "open", target = { kind = "page", id = "issues", param = "footer" } }, when = "$doc.workbench.primary_issue != null" }
+issue_action = { kind = "button", label = "Show notes", action = { kind = "open", target = { kind = "page", id = "issues", param = "footer" } }, when = "$doc.workbench.show_notes" }
 primary = { kind = "button", label = "{$doc.workbench.generate_label}", action = { kind = "run", tool = "studio.generate", args = "object(\"from_workbench\", true)", summary = "Generate · {$doc.workbench.recipe_name}" }, primary = true, when = "$doc.workbench.ready" }
 
 [[view.spec.sidebar]]
@@ -94,7 +94,7 @@ children = [
   { kind = "list", source = "$local.build ? filter($doc.workbench.issues, $item.severity == \"warning\") : null", key = "$item.message", templates = [{ kind = "notice", text = "{$item.message}", tone = "warning", actions = [{ kind = "button", label = "{$item.action.label}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $item.action.file, \"value\", $item.action.value)" }, when = "$item.action.op == \"set_adapter\"" }, { kind = "button", label = "{$item.action.label}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"disable_adapters\")" }, when = "$item.action.op == \"disable_adapters\"" }, { kind = "button", label = "{$item.action.label}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", $item.action.field)" }, when = "$item.action.op == \"reset_param\"" }] }] },
   { kind = "list", source = "$local.build ? $doc.workbench.build : null", key = "$item.key", templates = [{ kind = "caption", label = "{$item.label}", value = "{$item.text}", badge = "pinned", indent = "$item.depth", when = "$item.pinned && !$item.deduped" }, { kind = "caption", label = "{$item.label}", value = "{$item.text}", indent = "$item.depth", when = "!$item.pinned && !$item.deduped" }, { kind = "caption", label = "{$item.label}", value = "{$item.text}", badge = "duplicate", indent = "$item.depth", when = "$item.deduped" }] },
   { kind = "field", label = "Negative prompt", control = { kind = "input", value = "$doc.workbench.draft.run_negative", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"negative\", \"value\", $local.value)" }, placeholder = "What to avoid", multiline = true, on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"negative\", \"value\", $local.value)" } }, when = "$local.build == true && $doc.workbench.controls.supports_negative" },
-  { kind = "caption", label = "Final prompt", value = "{$doc.workbench.positive}", when = "$local.build == true && $doc.workbench.positive != null" },
+  { kind = "text", label = "Final prompt", value = "$doc.workbench.positive", when = "$local.build == true && $doc.workbench.positive != null" },
 ]
 actions = [
   { kind = "button", label = "{$local.build ? \"Hide\" : \"Show\"}", action = { kind = "set_local", key = "build", value = "!$local.build" } },
@@ -251,7 +251,7 @@ kind = "section"
 title = "{$doc.change.title}"
 when = "$doc.change.title != null"
 children = [
-  { kind = "list", source = "$doc.change.lines", template = { kind = "item", title = "{$item}" } },
+  { kind = "text", value = "$doc.change.content" },
 ]
 
 [[view.spec.sections]]
@@ -300,7 +300,8 @@ children = [
   { kind = "list", source = "$doc.detail.asset.prompt_sets == null ? null : filter($doc.detail.asset.prompt_sets, $item.id == $local.group)", key = "$item.id", templates = [{ kind = "field", label = "Negative words", control = { kind = "input", value = "$item.negative", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"edit_group\", \"path\", $item.id, \"value\", object(\"negative\", $local.value))" }, multiline = true } }] },
   { kind = "field", label = "Default word groups", control = { kind = "choice", value = "$doc.detail.asset.default_sets", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_group_defaults\", \"value\", $local.value)" }, options_source = "$doc.detail.groups", multiple = true }, when = "$doc.detail.target == \"adapter\"" },
   { kind = "field", label = "New word group", control = { kind = "input", value = "\"\"", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"new_group\", \"value\", $local.value)" }, placeholder = "Group name" }, when = "$doc.detail.target == \"adapter\"" },
-  { kind = "notice", text = "Review deletion", tone = "warning", detail = "{$doc.preview.content}", when = "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\"", actions = [{ kind = "button", label = "Delete…", action = { kind = "invoke", tool = "studio.delete", args = "object(\"target\", $doc.preview.target, \"path\", $doc.preview.path)" } }] },
+  { kind = "notice", text = "Review deletion", tone = "warning", when = "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\"", actions = [{ kind = "button", label = "Delete…", action = { kind = "invoke", tool = "studio.delete", args = "object(\"target\", $doc.preview.target, \"path\", $doc.preview.path)" } }] },
+  { kind = "text", value = "$doc.preview.content", when = "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\"" },
 ]
 when = "$doc.detail.target != null"
 actions = [
@@ -363,7 +364,7 @@ children = [
 kind = "section"
 when = "$doc.preview.route == $doc.asset"
 children = [
-  { kind = "list", source = "$doc.preview.lines", template = { kind = "item", title = "{$item}" } },
+  { kind = "text", value = "$doc.preview.content" },
 ]
 actions = [
   { kind = "button", label = "Delete…", action = { kind = "invoke", tool = "studio.delete", args = "object(\"target\", $doc.preview.target, \"path\", $doc.preview.path)" } },
@@ -492,8 +493,7 @@ kind = "section"
 title = "Positive prompt"
 when = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt != null && (filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt != \"\""
 children = [
-  { kind = "list", source = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.prompt_rows", template = { kind = "item", title = "{$item}" } },
-  { kind = "caption", label = "", value = "{(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt}", when = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.prompt_rows == null" },
+  { kind = "text", value = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt" },
 ]
 
 [[view.spec.sections]]
@@ -501,8 +501,7 @@ kind = "section"
 title = "Negative prompt"
 when = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt != null && (filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt != \"\""
 children = [
-  { kind = "list", source = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.negative_rows", template = { kind = "item", title = "{$item}" } },
-  { kind = "caption", label = "", value = "{(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt}", when = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.negative_rows == null" },
+  { kind = "text", value = "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt" },
 ]
 
 [[view.spec.sections]]

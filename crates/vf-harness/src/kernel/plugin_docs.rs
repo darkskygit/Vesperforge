@@ -32,7 +32,7 @@ pub(super) fn validate_name(name: &str) -> Result<(), KernelError> {
     Err(KernelError::Invalid("invalid plugin document name".into()))
 }
 
-fn subdir(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
+pub(super) fn subdir(dir: &File, name: &CStr, create: bool) -> io::Result<File> {
     if create && unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {

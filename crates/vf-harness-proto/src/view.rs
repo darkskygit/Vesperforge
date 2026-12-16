@@ -202,6 +202,13 @@ pub enum ViewNode {
         when: Option<String>,
     },
     Notice(ViewNotice),
+    Text {
+        value: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
     Caption {
         label: String,
         value: String,
@@ -272,7 +279,7 @@ impl ViewNode {
     pub fn when(&self) -> Option<&str> {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
-            | Self::Caption { when, .. } | Self::Button { when, .. } => when.as_deref(),
+            | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
         }
@@ -285,6 +292,7 @@ impl ViewNode {
             Self::Item { .. } => "item",
             Self::Field { .. } => "field",
             Self::Notice(_) => "notice",
+            Self::Text { .. } => "text",
             Self::Caption { .. } => "caption",
             Self::Image { .. } => "image",
             Self::Toggle { .. } => "toggle",
@@ -330,7 +338,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
     }
     for (i, node) in spec.sidebar.iter().enumerate() {
         check_node(node, &format!("/sidebar/{i}"),
-            &["section", "list", "item", "field", "image", "input", "notice", "caption"],
+            &["section", "list", "item", "field", "image", "input", "notice", "text", "caption"],
             1, &mut counts, &tools)?;
     }
     if let Some(footer) = &spec.footer {
@@ -406,7 +414,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls(actions, &format!("{path}/actions"), &["button", "choice", "toggle"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
-                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "caption"], counts)?;
+                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption"], counts)?;
             }
         }
         ViewNode::List { source, key, empty, group_by, layout, template, templates } => {
@@ -465,6 +473,10 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             }
         }
         ViewNode::Notice(notice) => check_notice(notice, path, depth, counts, tools)?,
+        ViewNode::Text { label, value, .. } => {
+            text(label.as_deref(), "label")?;
+            binding(value, "value")?;
+        }
         ViewNode::Caption { label, value, badge, action: click, indent, .. } => {
             text(Some(label), "label")?;
             text(Some(value), "value")?;

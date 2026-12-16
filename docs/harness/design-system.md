@@ -270,7 +270,8 @@ Maximizing a plugin page fills the stage between the top bar and the Command Dec
 the Pulse Bar visible. It takes effect in one frame. Escape restores the split view and
 then closes it. Pages with tiles fill the available width and their form controls use at most
 680 px. Other pages use a centered column up to 680 px. On narrow screens Compose closes
-the drawer before focusing the draft.
+the drawer before focusing the draft. Read-only `text` blocks wrap to the column width
+with prose line spacing. A choice menu may cover its trigger when neither side can fit an option.
 
 The 28 px service notice shows startup, lost updates, restarts or isolation. During isolation
 the notice offers Reset. Offline and unavailable services disable tool controls. Live patches

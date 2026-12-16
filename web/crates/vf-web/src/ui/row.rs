@@ -199,13 +199,21 @@ pub(crate) fn page_control_target(rect: Rect, touch: bool) -> Rect {
     Rect::new(rect.x + (rect.w - w) * 0.5, y, w, h)
 }
 
-pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, title: &str, fold: Option<(&str, bool)>, touch: bool) {
+pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, clip: Rect,
+    title: &str, fold: Option<(&str, bool)>, touch: bool) {
     if let Some((key, closed)) = fold {
         let face = Rect::new(rect.x - 4.0, rect.y, 22.0, rect.h);
         let icon = if closed { IconId::ChevRight } else { IconId::ChevDown };
         let target = touch.then(|| page_control_target(Rect::new(face.x, face.y, pointer_size(face.w, touch), face.h), touch));
-        icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon,
-            ButtonHit { target, ..ButtonHit::new("view:fold", key) }, (title, None));
+        let draw_icon = |scene: &mut SceneBuilder| {
+            icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon,
+                ButtonHit { target, ..ButtonHit::new("view:fold", key) }, (title, None));
+        };
+        if target.is_some_and(|target| target.intersect(clip).h < target.h) {
+            scene.with_hits_inert(draw_icon);
+        } else {
+            draw_icon(scene);
+        }
         section_header(scene, pal, Rect::new(face.right() + 4.0, rect.y, (rect.w - 26.0).max(0.0), rect.h), title);
     } else {
         section_header(scene, pal, rect, title);
@@ -216,10 +224,10 @@ pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, meas
     rect: Rect, name: &str, control_w: f32, stretch: bool, narrow: bool, mark_target: f32) -> (Rect, Rect) {
     let tm = TypeRole::Ui.metrics();
     let label_w = measure.measure_width(name, tm.size, false);
-    let stack = (narrow && stretch) || field_row_stacks(rect.w, label_w + 12.0, control_w);
+    let reserved = if mark_target > 0.0 { 6.0 + mark_target * 0.5 } else { 0.0 };
+    let stack = (narrow && stretch) || field_row_stacks(rect.w, label_w + 12.0_f32.max(reserved + 4.0), control_w);
     let row_h = if stack { tm.line_height.max(mark_target) } else { rect.h };
     let y = rect.y + (row_h - tm.line_height) * 0.5;
-    let reserved = if mark_target > 0.0 { 6.0 + mark_target * 0.5 } else { 0.0 };
     let max_label_w = (rect.w - reserved).max(0.0);
     let shortened;
     let (shown, shown_w) = if mark_target > 0.0 && label_w > max_label_w {
@@ -287,7 +295,12 @@ pub(crate) struct ChoiceMenuLayout {
 pub(crate) fn choice_menu_layout(body: Rect, anchor: Rect, count: usize, search: bool,
     footer: bool, touch: bool, scroll: f32) -> ChoiceMenuLayout {
     let row_h = super::menu::menu_row_height(touch);
+    // Keep room for an option even when the whole body cannot fit all the chrome.
+    let edge = ((body.h - row_h - 8.0) * 0.5).clamp(0.0, 8.0);
+    let full_h = (body.h - 2.0 * edge).max(row_h + 8.0);
+    let search = search && full_h >= 12.0 + 2.0 * row_h;
     let search_h = if search { row_h + 4.0 } else { 0.0 };
+    let footer = footer && full_h >= 12.0 + search_h + 2.0 * row_h;
     let footer_h = if footer { row_h + 4.0 } else { 0.0 };
     let min_w = if footer { 200.0 } else { 160.0 };
     let w = anchor.w.max(min_w).min((body.w - 16.0).max(1.0));
@@ -297,14 +310,19 @@ pub(crate) fn choice_menu_layout(body: Rect, anchor: Rect, count: usize, search:
     let above = (anchor.y - body.y - 8.0).max(0.0);
     let down = below >= fixed_h + 4.0 * row_h || above < fixed_h + row_h && below > above;
     let available = if down { below } else { above };
-    let h = if available >= fixed_h + row_h {
-        available.min(fixed_h + content_h.min(10.0 * row_h))
-    } else { 0.0 };
-    let rows_h = (h - fixed_h).max(0.0);
+    let overlap = available < fixed_h + row_h;
+    let h = (if overlap { full_h } else { available }).min(fixed_h + content_h.min(10.0 * row_h));
+    let rows_h = h - fixed_h;
     let max_scroll = content_h - rows_h;
+    let scroll = if touch && rows_h < 2.0 * row_h { (scroll / row_h).round() * row_h } else { scroll };
     let scroll = scroll.clamp(0.0, max_scroll.max(0.0));
     let x = (anchor.right() - w).clamp(body.x + 8.0, (body.right() - w - 8.0).max(body.x + 8.0));
-    let y = if down { anchor.bottom() } else { anchor.y - h };
+    let y = match (overlap, down) {
+        (false, true) => anchor.bottom(),
+        (false, false) => anchor.y - h,
+        (true, true) => body.bottom() - edge - h,
+        (true, false) => body.y + edge,
+    };
     let bounds = Rect::new(x, y, w, h);
     let rows = Rect::new(x + 4.0, y + 4.0 + search_h, w - 8.0, rows_h);
     let first = (scroll / row_h).floor() as usize;
@@ -448,6 +466,24 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_menu_overlaps_its_trigger_when_neither_side_fits() {
+        for (height, anchor_y, down) in [(246.0, 100.0, true), (320.0, 146.0, false)] {
+            let body = Rect::new(0.0, 0.0, 390.0, height);
+            let anchor = Rect::new(230.0, anchor_y, 120.0, 44.0);
+            let layout = choice_menu_layout(body, anchor, 2, true, true, true, 12.0);
+            assert!(layout.bounds.intersect(anchor).h > 0.0, "{height}");
+            assert!(layout.rows.h >= layout.row_h, "{height}");
+            if down {
+                assert_eq!(layout.bounds.bottom(), body.bottom() - 8.0);
+            } else {
+                assert_eq!(layout.bounds.y, body.y + 8.0);
+            }
+            assert!(layout.search.is_some() && layout.footer.is_some());
+            assert!(!layout.visible.is_empty());
+        }
+    }
 
     #[test]
     fn choice_menu_stays_on_one_side_with_edge_spacing_and_ten_rows_at_most() {

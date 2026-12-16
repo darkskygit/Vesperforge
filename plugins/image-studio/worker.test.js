@@ -48,6 +48,7 @@ function reset() {
   fixture.pins = {}
   fixture.conflict = false
   fixture.rejectRecords = false
+  fixture.planIssues = null
   fixture.countBatches = 0
   selectedDetail = null
   selectedChange = false
@@ -112,6 +113,7 @@ function mock(method, params) {
   }
   if (method === "vf.image.catalog") return fixture.catalog
   if (method === "vf.image.plan") {
+    if (fixture.planIssues) return { valid: false, issues: fixture.planIssues }
     const request = params.request
     if (request.steps === 99) return { valid: false, issues: [{ severity: "error", pointer: "/steps", message: "Steps out of range" }] }
     if (request.model === "image-b" && request.loras?.length) {
@@ -263,9 +265,27 @@ test("classic service initializes without seeding fixed asset kinds", () => {
   exports.service({ id: 0, method: "service.init" })
   eq(drain()[0], { ok: true })
   eq(fixture.state.workbench.recipe_name, "Untitled")
+  eq(fixture.state.workbench.summary, "Enter a prompt or choose a slot with words")
+  eq(fixture.state.workbench.show_notes, false)
+  eq(fixture.state.workbench.ready, false)
   eq(fixture.state.workbench.slot_rows[0].row_kind, "prompt")
   eq(fixture.state.library.slots, [])
   assert(fixture.calls.every(frame => frame.method !== "docs.batch"))
+})
+test("the footer shows the only blocker verbatim and counts multiple blockers", () => {
+  reset()
+  wb("prompt", { value: "Wet pavement" })
+  const blockers = [
+    { severity: "error", pointer: "/steps", message: "Steps out of range" },
+    { severity: "error", pointer: "/cfg", message: "CFG out of range" },
+  ]
+  for (const [size, summary] of [[1, "Steps out of range"], [2, "2 problems"]]) {
+    fixture.planIssues = blockers.slice(0, size)
+    wb("refresh")
+    eq(fixture.state.workbench.summary, summary)
+    eq(fixture.state.workbench.show_notes, true)
+    eq(fixture.state.workbench.ready, false)
+  }
 })
 test("four layers, placement, top-level clauses and multi selection follow definition order", () => {
   composition()
@@ -415,7 +435,7 @@ test("History reports display paths, human field names and both original words",
   assert(!result.content.includes('scene=market') && !result.content.includes('"warm'))
   eq(fixture.state.changes[0].caller, "Agent")
   wb("open_change", {value:fixture.state.changes[0].id})
-  assert(fixture.state.change.lines.includes("- Positive words · night market"))
+  assert(fixture.state.change.content.split("\n").includes("- Positive words · night market"))
   wb("edit_prefix", {target:"recipe",id:"portraits",value:{negative:"glare"}})
   eq(fixture.state.changes[0].caller, "You")
   eq(fixture.collections.recipes.portraits.value.prefix, {positive:"photo",negative:"glare"})
@@ -476,8 +496,12 @@ test("deletion previews history, resets defaults, cascades private slots and und
   receiptFrom(snapshot)
   const preview = ok("read",{section:"delete_preview",path:"Character / Mira"})
   assert(preview.content.includes("Private slot") && preview.content.includes("1 historical images") && preview.content.includes("Undo available"))
+  wb("delete_preview", { target: "item", path: "scene=market" })
+  eq(fixture.state.delete_preview.target, "item")
   bad("delete",{target:"slot",path:"scene"},/still mounted/)
+  eq(fixture.state.delete_preview.target, "item")
   const out = ok("delete",{target:"item",path:"scene=market"})
+  eq(fixture.state.delete_preview, {})
   eq(fixture.collections.recipes.portraits.value.defaults.scene,[])
   const last = fixture.records[fixture.records.length-1]
   eq(out.content,last.payload.diff_lines.join("\n"))

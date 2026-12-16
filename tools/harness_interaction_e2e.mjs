@@ -448,9 +448,7 @@ async function main() {
     await mkdir(workspace);
     await writeFile(join(workspace, "fixture.txt"), "before\n");
     const studioHome = join(tmp, "home");
-    const studioInstall = join(studioHome, "plugins", "image-studio");
-    await mkdir(join(studioHome, "plugins"), { recursive: true });
-    await cp(new URL("../plugins/image-studio", import.meta.url), studioInstall, { recursive: true });
+    await mkdir(studioHome);
     const token = "fictional-interaction-fixture";
     server = launch(harnessBin, [
       "serve", "--listen", "127.0.0.1:0", "--base-url", model, "--model", "mock-1", "--protocol", "chat",
@@ -2575,7 +2573,17 @@ async function main() {
     assert(entry?.needs_trust, "Missing Home Assistant");
     await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: "trust-home-assistant",
       view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: "home-assistant", content_hash: entry.content_hash } });
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await open(pluginSession);
+    const builtinStudio = (await api("/v1/settings")).global_plugins.find(entry => entry.plugin_id === "image-studio");
+    assert(builtinStudio?.enabled && builtinStudio.origin === "user_global" && /^[a-f0-9]{64}$/.test(builtinStudio.content_hash),
+      "Image Studio is listed in Settings with an empty plugin home");
+    await until("desktop sidebar opens", () => hit("sessions:new"));
+    await click("global:plugin", "image-studio");
+    await until("built-in Image Studio opens to Untitled without installation", () => hasText("Untitled"));
+    await until("Untitled shows the next step in the footer", () => hasText("Enter a prompt or choose a slot with words"));
+    check(!(await hit("view:button", "footer/issue")) && !(await hit("view:button", "footer/primary")),
+      "An empty prompt shows guidance and hides Show notes and Generate");
     state.studioReady = true;
     const studio = "/v1/plugins/image-studio";
     let studioOp = 0;
@@ -2596,9 +2604,6 @@ async function main() {
     } });
     await studioTool("workbench", { op: "switch", value: "portrait" });
     await studioTool("workbench", { op: "prompt", value: "Window light" });
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-    if (!await hit("global:plugin", "image-studio")) await click("topbar:sidebar");
-    await click("global:plugin", "image-studio");
     await until("global Create page shows the composed recipe", () => hasText("Portrait"));
     await until("Generate becomes available after planning", () => hit("view:button", "footer/primary"));
     await shot("studio-create");
@@ -2675,6 +2680,7 @@ async function main() {
     await studioTool("workbench", { op: "delete_preview", target: "recipe", path: "portrait" });
     await studioTool("delete", { target: "recipe", path: "portrait" }, true);
     await until("recipe deletion is reflected in Library", () => hasText("No recipes yet"));
+    assert.deepEqual((await api(`${studio}/view-state`)).live_state.delete_preview, {});
     const deleted = (await api(`${studio}/view-state`)).recent_records.changes.find(row => row.payload.type === "change");
     await studioTool("save", { target: "undo", change_id: deleted.id });
     await until("Undo restores the recipe", () => hasText("Portrait"));

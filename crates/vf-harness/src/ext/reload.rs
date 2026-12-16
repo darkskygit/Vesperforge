@@ -619,8 +619,9 @@ impl Registry {
         self.global_layer().plugins.get(&None).into_iter().flat_map(|plugins| plugins.keys().cloned()).collect()
     }
 
-    pub(crate) fn global_plugin_hash(&self, id: &str) -> Option<String> {
-        Some(self.global_layer().plugins.get(&None)?.get(id)?.gate.hash.clone())
+    pub(crate) fn global_plugin_matches(&self, id: &str, content: &PluginContent) -> bool {
+        self.global_layer().plugins.get(&None).and_then(|plugins| plugins.get(id))
+            .is_some_and(|plugin| plugin.gate.hash == content.hash && plugin.gate.directory == content.directory)
     }
 
     pub(crate) fn global_plugin_health(&self, id: &str) -> Option<Health> {

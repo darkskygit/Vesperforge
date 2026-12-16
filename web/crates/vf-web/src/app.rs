@@ -5124,9 +5124,14 @@ impl VfWebApp {
                 }
             }
             UiEvent::EphemeralBlur { id, purpose } => {
-                if purpose.starts_with("plugin-field") && self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
-                    self.commit_page_edit(false, &mut intents);
-                    self.page_interaction.focus = None;
+                if purpose.starts_with("plugin-field") {
+                    if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
+                        self.commit_page_edit(false, &mut intents);
+                        self.page_interaction.focus = None;
+                    } else if self.page_interaction.menu.as_deref().is_some_and(|menu| id.strip_prefix("search/") == Some(menu)) {
+                        self.page_interaction.menu_search_focused = false;
+                        self.needs_rerender = true;
+                    }
                 }
             }
             UiEvent::SessionsLoaded { page, now_ms } => {

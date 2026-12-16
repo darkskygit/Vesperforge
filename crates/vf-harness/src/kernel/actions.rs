@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::ffi::CStr;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::SystemTime;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -21,6 +22,39 @@ use crate::ext::decl::CliTemplateArg;
 use crate::ext::manifest::Manifest;
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
 use crate::ext::trust::{PluginContent, surface_mime};
+
+const BUILTIN_GLOBAL_PLUGINS: &[(&CStr, &[(&CStr, &str)])] = &[(
+    c"image-studio",
+    &[
+        (c"plugin.toml", include_str!("../../../../plugins/image-studio/plugin.toml")),
+        (c"worker.js", include_str!("../../../../plugins/image-studio/worker.js")),
+    ],
+)];
+
+fn builtin_subdir(dir: &fs::File, name: &CStr) -> io::Result<fs::File> {
+    use super::plugin_docs::subdir;
+    match subdir(dir, name, false) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => subdir(dir, name, true),
+        result => result,
+    }
+}
+
+fn release_builtin_file(dir: &fs::File, name: &CStr, content: &str) -> io::Result<()> {
+    use super::memory;
+    match memory::open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) if file.metadata()?.is_file() => {
+            let mut current = Vec::new();
+            file.take(content.len() as u64 + 1).read_to_end(&mut current)?;
+            if current == content.as_bytes() {
+                return Ok(());
+            }
+        }
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "built-in plugin file is not a regular file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) => {}
+        Err(err) => return Err(err),
+    }
+    memory::atomic_write_private_at(dir, name, content)
+}
 
 pub(super) struct GlobalPlugin {
     enabled: bool,
@@ -591,6 +625,11 @@ impl SessionKernel {
         self.inner.plugin_host.network.protect_model(url).await;
     }
 
+    /// Include the shipped plugins when discovering global installations.
+    pub fn enable_builtin_plugins(&self) {
+        self.inner.builtin_plugins.store(true, Ordering::Release);
+    }
+
     /// Load installed global plugins once before the host accepts plugin requests.
     pub async fn ensure_global_plugins(&self) -> Result<(), KernelError> {
         let mut plugins = self.inner.global_plugins.lock().await;
@@ -610,38 +649,52 @@ impl SessionKernel {
         -> Result<BTreeMap<String, GlobalPlugin>, KernelError>
     {
         let mut plugins = BTreeMap::new();
-        let Some(home) = &self.inner.vesperforge_home else { return Ok(plugins); };
-        let directory = home.join("plugins");
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => Some(entries),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
         let mut installed = BTreeMap::new();
-        for entry in entries.into_iter().flatten() {
-            let entry = entry?;
-            let Ok(id) = entry.file_name().into_string() else { continue; };
-            if entry.file_type()?.is_dir() && entry.path().join("plugin.toml").exists()
-                && super::plugin_docs::validate_name(&id).is_ok()
-            {
-                installed.insert(id, entry.path());
+        if self.inner.builtin_plugins.load(Ordering::Acquire) {
+            let data_dir = self.data_dir()?;
+            let data = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&data_dir)?;
+            let builtins = builtin_subdir(&data, c"builtin-plugins")?;
+            for &(id, files) in BUILTIN_GLOBAL_PLUGINS {
+                let dir = builtin_subdir(&builtins, id)?;
+                for &(name, content) in files {
+                    release_builtin_file(&dir, name, content)?;
+                }
+                let id = id.to_str().expect("built-in plugin id is UTF-8");
+                installed.insert(id.to_owned(), (data_dir.clone(), data_dir.join("builtin-plugins").join(id)));
+            }
+        }
+        if let Some(home) = &self.inner.vesperforge_home {
+            match fs::read_dir(home.join("plugins")) {
+                Ok(entries) => for entry in entries {
+                    let entry = entry?;
+                    let Ok(id) = entry.file_name().into_string() else { continue; };
+                    if entry.file_type()?.is_dir() && entry.path().join("plugin.toml").exists()
+                        && super::plugin_docs::validate_name(&id).is_ok()
+                    {
+                        let path = Path::new("plugins").join(&id);
+                        installed.insert(id, (home.clone(), path));
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         let registry = &self.inner.registry;
         if registry.set_global_plugin_ids(installed.keys().cloned().collect()) {
             self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
         }
-        for (id, path) in installed {
+        for (id, (root, path)) in installed {
             let enabled = self.inner.plugin_store.plugin_enabled(&id)?;
             let mut entry = GlobalPlugin { enabled, manifest: None, content_hash: None, diagnostic: None };
-            match PluginContent::read_from(home, &path, Origin::UserGlobal, &mut |_, _| {}) {
+            match PluginContent::read_from(&root, &path, Origin::UserGlobal, &mut |_, _| {}) {
                 Ok(content) if content.validated.manifest.id == id => {
                     if !enabled {
                         self.stop_global_plugin(&id).await;
-                    } else if reload == Some(&id) || registry.global_plugin_hash(&id).as_deref() != Some(content.hash.as_str())
+                    } else if reload == Some(&id) || !registry.global_plugin_matches(&id, &content)
                     {
                         let host = &self.inner.plugin_host;
-                        match registry.reload_candidate(host, home, &path, ReloadAuthorization::Global { id: &id }).await {
+                        match registry.reload_candidate(host, &root, &path, ReloadAuthorization::Global { id: &id }).await {
                             Ok(loaded) => entry.content_hash = Some(loaded.content_hash),
                             Err(rollback) => entry.diagnostic = Some(rollback.diagnostic),
                         }

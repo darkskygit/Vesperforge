@@ -12,6 +12,13 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+#[test]
+fn craft_ratchet_boot_js_lines() {
+    const MAX_BOOT_JS_LINES: usize = 4_013;
+    let lines = include_str!("../../../web/boot.js").lines().count();
+    assert!(lines <= MAX_BOOT_JS_LINES, "web/boot.js has {lines} lines, limit is {MAX_BOOT_JS_LINES}");
+}
+
 fn rust_files(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

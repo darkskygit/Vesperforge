@@ -641,7 +641,7 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
                     }
                     let field_path = format!("{path}/{key}");
                     let expr = matches!(key.as_str(), "args" | "source" | "options_source" | "indent" | "modified" | "progress")
-                        || key == "value" && matches!(kind, "choice" | "toggle" | "input" | "number" | "set_local");
+                        || key == "value" && matches!(kind, "choice" | "toggle" | "input" | "number" | "set_local" | "text");
                     if let Some(text) = value.as_str().filter(|_| expr) {
                         eval(text, ctx, &field_path);
                     } else {
@@ -796,6 +796,10 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
             && live["library"].is_object()
             && live["changes"].as_array().is_some_and(Vec::is_empty)
     }).await;
+    let untitled = &gallery_empty["live_state"]["workbench"];
+    assert_eq!(untitled["summary"], "Enter a prompt or choose a slot with words");
+    assert_eq!(untitled["show_notes"], false);
+    assert_eq!(untitled["ready"], false);
     let mut serial = 0;
     studio_call(&kernel, &mut serial, "save", json!({"target":"adapter","path":"film","adapter":{
         "file":"fixture.safetensors","label":"Portrait studies","default_scale":0.75,"default_sets":["film"],
@@ -920,6 +924,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let blocked = studio_view(&kernel, &mut events, |state|
         state["live_state"]["workbench"]["primary_issue"]["pointer"] == "/steps"
     ).await;
+    assert_eq!(blocked["live_state"]["workbench"]["summary"], "This model accepts at most 50 steps");
+    assert_eq!(blocked["live_state"]["workbench"]["show_notes"], true);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"reset_param","field":"steps"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"mode","value":"compare"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_target","value":"Hat"})).await;
@@ -987,9 +993,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open_change","value":change_id})).await;
     let agent = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     assert_eq!(agent["live_state"]["change"]["title"], "Scene / Rainy café");
-    assert_eq!(agent["live_state"]["change"]["lines"], json!([
-        "- Positive words · window light", "+ Positive words · muted window light"
-    ]));
+    assert_eq!(agent["live_state"]["change"]["content"],
+        "- Positive words · window light\n+ Positive words · muted window light");
 
     let docs = kernel.plugin_documents(STUDIO, None).unwrap();
     for i in 0..65 {
@@ -1215,6 +1220,146 @@ async fn host_request(app: &axum::Router, method: &str, uri: &str, body: Value) 
     let status = response.status();
     let body = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
     (status, if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() })
+}
+
+const BUILTIN_STUDIO_VIEW: &str = "/v1/plugins/image-studio/view-state";
+
+async fn builtin_studio_settings(app: &axum::Router) -> Value {
+    let (status, settings) = host_request(app, "GET", "/v1/settings", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let plugins = settings["global_plugins"].as_array().unwrap();
+    assert_eq!(plugins.len(), 1, "{plugins:?}");
+    assert_eq!(plugins[0]["plugin_id"], STUDIO);
+    assert_eq!(plugins[0]["origin"], "user_global");
+    plugins[0].clone()
+}
+
+async fn assert_builtin_studio_running(app: &axum::Router, registry: &Registry) {
+    use vf_harness::ext::services::ServiceHealth;
+    assert_eq!(host_request(app, "GET", BUILTIN_STUDIO_VIEW, Value::Null).await.0, StatusCode::OK);
+    let mut health = registry.global_service_health(STUDIO).unwrap();
+    {
+        let state = health.wait_for(|state| matches!(state,
+            ServiceHealth::Running { .. } | ServiceHealth::Backoff { .. } | ServiceHealth::Quarantined { .. }
+        )).await.unwrap();
+        assert!(matches!(*state, ServiceHealth::Running { .. }), "{state:?}");
+    }
+    let (status, state) = host_request(app, "GET", BUILTIN_STUDIO_VIEW, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["service_health"]["state"], "running", "{state}");
+}
+
+#[tokio::test]
+async fn builtin_image_studio_loads_and_respects_installation_precedence() {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const CHILD: &str = "VF_TEST_BUILTIN_STUDIO";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        for with_home in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "builtin_image_studio_loads_and_respects_installation_precedence", "--nocapture"])
+                .env(CHILD, dir.path()).env_remove("HOME").env_remove("VESPERFORGE_HOME");
+            if with_home {
+                let home = dir.path().join("home");
+                fs::create_dir(&home).unwrap();
+                command.env("VESPERFORGE_HOME", home);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    };
+    let root = root.canonicalize().unwrap();
+    let home = std::env::var_os("VESPERFORGE_HOME").map(PathBuf::from);
+    let data = root.join("data");
+    let start = || {
+        fs::create_dir_all(&data).unwrap();
+        let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+        let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+        let registry = Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess)));
+        let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+            data_dir: data.clone(), model: Arc::new(Scripted::default()), registry: registry.clone(),
+            streams: None, log_poll: None,
+        }, Arc::new(host)).unwrap();
+        kernel.enable_builtin_plugins();
+        let app = vf_harness::front::web::router(kernel.clone());
+        (kernel, app, registry)
+    };
+    let (kernel, app, registry) = start();
+    assert!(kernel.list_sessions(&Default::default()).unwrap().sessions.is_empty());
+    let builtin = builtin_studio_settings(&app).await;
+    assert_eq!(builtin["enabled"], true, "{builtin}");
+    let hash = builtin["content_hash"].as_str().unwrap();
+    assert!(hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_builtin_studio_running(&app, &registry).await;
+
+    let dir = data.join("builtin-plugins/image-studio");
+    let worker = dir.join("worker.js");
+    let stamp = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        (meta.ino(), meta.modified().unwrap())
+    };
+    let manifest_stamp = stamp(&dir.join("plugin.toml"));
+    let worker_stamp = stamp(&worker);
+    let mut health = registry.global_service_health(STUDIO).unwrap();
+    drop(health.borrow_and_update());
+    for _ in 0..2 {
+        assert_eq!(builtin_studio_settings(&app).await["content_hash"], hash);
+    }
+    assert_eq!(stamp(&dir.join("plugin.toml")), manifest_stamp);
+    assert_eq!(stamp(&worker), worker_stamp);
+    assert!(!health.has_changed().unwrap(), "settings restarted the built-in service");
+    assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":STUDIO,"enabled":false})).await.0,
+        StatusCode::NO_CONTENT);
+    assert_eq!(host_request(&app, "GET", BUILTIN_STUDIO_VIEW, Value::Null).await.0, StatusCode::NOT_FOUND);
+    kernel.shutdown().await;
+    drop((app, kernel, registry));
+
+    let stale = fs::File::open(&worker).unwrap();
+    fs::write(&worker, "old release").unwrap();
+    let (kernel, app, registry) = start();
+    kernel.ensure_global_plugins().await.unwrap();
+    assert_eq!(builtin_studio_settings(&app).await["enabled"], false);
+    assert_ne!(stamp(&worker).0, stale.metadata().unwrap().ino(), "replacement must be atomic");
+    assert_eq!(fs::read_to_string(&worker).unwrap(), include_str!("../../../plugins/image-studio/worker.js"));
+    assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":STUDIO,"enabled":true})).await.0,
+        StatusCode::NO_CONTENT);
+    assert_builtin_studio_running(&app, &registry).await;
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/image-studio/reload", Value::Null).await.0, StatusCode::OK);
+    assert_builtin_studio_running(&app, &registry).await;
+
+    if let Some(home) = home {
+        assert!(!home.join("plugins").exists());
+        let user = home.join("plugins/image-studio");
+        fs::create_dir_all(&user).unwrap();
+        fs::copy(dir.join("plugin.toml"), user.join("plugin.toml")).unwrap();
+        let script = format!("// local version\n{}", fs::read_to_string(&worker).unwrap());
+        fs::write(user.join("worker.js"), &script).unwrap();
+        let user_plugin = builtin_studio_settings(&app).await;
+        assert_ne!(user_plugin["content_hash"], hash);
+        assert_builtin_studio_running(&app, &registry).await;
+        assert_eq!(fs::read_to_string(user.join("worker.js")).unwrap(), script);
+        fs::copy(&worker, user.join("worker.js")).unwrap();
+        assert_eq!(builtin_studio_settings(&app).await["content_hash"], hash);
+        assert_builtin_studio_running(&app, &registry).await;
+        fs::remove_dir_all(&user).unwrap();
+        assert_eq!(builtin_studio_settings(&app).await["content_hash"], hash);
+        assert_builtin_studio_running(&app, &registry).await;
+    }
+    let workspace = root.join("workspace");
+    let shadow_dir = workspace.join(".vf/plugins/image-studio");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::write(shadow_dir.join("plugin.toml"), "id = \"image-studio\"\nversion = \"1\"\n").unwrap();
+    let addr = kernel.open(workspace, HostInjection::default()).await.unwrap();
+    kernel.refresh_workspace_plugins(&addr).await.unwrap();
+    let shadow = kernel.snapshot(&addr).unwrap().plugins.into_iter().find(|plugin| plugin["plugin_id"] == STUDIO).unwrap();
+    assert_eq!(shadow["id_conflict"], true);
+    assert_eq!(shadow["disabled"], true);
+    assert_eq!(shadow["diagnostic"]["pointer"], "/id");
+    kernel.shutdown().await;
 }
 
 async fn bridge_rpc(app: &axum::Router, method: &str, params: Value) -> Value {

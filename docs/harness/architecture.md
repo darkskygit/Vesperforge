@@ -401,8 +401,9 @@ The browser renders `ViewSpec` with the shared bounded expression evaluator. Eac
 sections, with at most six levels and 2,000 nodes. A drilldown title can use document or local
 bindings. Missing bindings fall back to the static text, then to the view ID. User-global pages
 can bind their declared user document collections. Local edits and folded sections stay in browser
-memory. Sections, fields, items, buttons, notices and captions can gate their layout with a boolean
-`when` expression. Sections can show a folded summary and a read-only modified marker.
+memory. Sections, fields, items, buttons, notices, captions and text blocks can gate their
+layout with a boolean `when` expression. A `text` block wraps the string from its `value` binding within the
+column and can show a `label` above it. Sections can show a folded summary and a read-only modified marker.
 A field can show a notice, a modified marker with an optional reset action, and indentation up
 to three levels. Notices can also appear as rows with a tone, text, detail and buttons.
 
@@ -709,8 +710,9 @@ Invoke arguments can use `object("field", $local.value)` to assemble an object f
 Object keys must be distinct strings. The expression limits bound the number of arguments,
 nesting depth and evaluation steps.
 
-Install Image Studio by copying `plugins/image-studio/` into
-`$VESPERFORGE_HOME/plugins/image-studio/`. Open it from the global plugin rail.
+Open the built-in Image Studio from the global plugin rail. The harness stages its
+files in the data directory. A copy in `$VESPERFORGE_HOME/plugins/image-studio/`
+takes precedence. Remove that copy to return to the built-in version.
 Create combines the active recipe with the workbench draft, previews the image job,
 and runs it directly through the host. Library edits recipes, reusable slots and
 adapter word groups. It records changes for undo. Gallery shows images across

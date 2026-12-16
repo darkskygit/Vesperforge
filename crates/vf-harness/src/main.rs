@@ -412,6 +412,7 @@ impl Args {
         );
         match kernel {
             Ok(kernel) => {
+                kernel.enable_builtin_plugins();
                 if let Some(endpoint) = model_endpoint {
                     kernel.protect_plugin_model_endpoint(&endpoint).await;
                 }

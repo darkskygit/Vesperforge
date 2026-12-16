@@ -241,6 +241,15 @@ def check_assets(address, stage):
     check_recovery(address)
 
 
+def check_builtin_studio(address):
+    _, body = request(address, "/v1/settings")
+    plugins = json.loads(body)["global_plugins"]
+    check(any(row["plugin_id"] == "image-studio" and row["origin"] == "user_global"
+              and row["enabled"] and len(row["content_hash"] or "") == 64 for row in plugins),
+          f"relocated harness did not load Image Studio: {plugins}")
+    print("PASS relocated harness loads built-in Image Studio")
+
+
 def check_directory(address, directory, cwd):
     _, body = request(address, "/")
     check(body == b"explicit fixture", "explicit web directory lost precedence")
@@ -312,6 +321,7 @@ def main():
         (cwd / "web/index.html").write_text("untrusted cwd fixture", encoding="utf-8")
         with serve(binary, cwd, data, env, "embedded") as address:
             check_assets(address, args.web_stage)
+            check_builtin_studio(address)
         print("PASS embedded shell ignores cwd/web and Recovery remains available")
 
         directory = cwd / "explicit"

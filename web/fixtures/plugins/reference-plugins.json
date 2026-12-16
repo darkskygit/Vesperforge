@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "e2276ac1204a386547088dc351c8bd97e6b2c9db8ec9c543f99a57d99b5370a7",
+      "content_hash": "e6d3d8007bfd3f571ead08ab7b6516c17d22cf7dec3a06935f4cfec7f111900d",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -570,7 +570,7 @@
                   "kind": "button",
                   "label": "Show notes",
                   "primary": false,
-                  "when": "$doc.workbench.primary_issue != null"
+                  "when": "$doc.workbench.show_notes"
                 },
                 "primary": {
                   "action": {
@@ -1292,12 +1292,9 @@
                       "when": "$local.build == true && $doc.workbench.controls.supports_negative"
                     },
                     {
-                      "action": null,
-                      "badge": null,
-                      "indent": null,
-                      "kind": "caption",
+                      "kind": "text",
                       "label": "Final prompt",
-                      "value": "{$doc.workbench.positive}",
+                      "value": "$doc.workbench.positive",
                       "when": "$local.build == true && $doc.workbench.positive != null"
                     }
                   ],
@@ -2012,18 +2009,8 @@
                   "actions": [],
                   "children": [
                     {
-                      "kind": "list",
-                      "layout": "rows",
-                      "source": "$doc.change.lines",
-                      "template": {
-                        "action": null,
-                        "image": null,
-                        "kind": "item",
-                        "progress": null,
-                        "status": null,
-                        "subtitle": null,
-                        "title": "{$item}"
-                      }
+                      "kind": "text",
+                      "value": "$doc.change.content"
                     }
                   ],
                   "collapsible": false,
@@ -2916,10 +2903,15 @@
                           "primary": false
                         }
                       ],
-                      "detail": "{$doc.preview.content}",
+                      "detail": null,
                       "kind": "notice",
                       "text": "Review deletion",
                       "tone": "warning",
+                      "when": "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\""
+                    },
+                    {
+                      "kind": "text",
+                      "value": "$doc.preview.content",
                       "when": "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\""
                     }
                   ],
@@ -3494,18 +3486,8 @@
                   ],
                   "children": [
                     {
-                      "kind": "list",
-                      "layout": "rows",
-                      "source": "$doc.preview.lines",
-                      "template": {
-                        "action": null,
-                        "image": null,
-                        "kind": "item",
-                        "progress": null,
-                        "status": null,
-                        "subtitle": null,
-                        "title": "{$item}"
-                      }
+                      "kind": "text",
+                      "value": "$doc.preview.content"
                     }
                   ],
                   "collapsible": false,
@@ -4050,27 +4032,8 @@
                   "actions": [],
                   "children": [
                     {
-                      "kind": "list",
-                      "layout": "rows",
-                      "source": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.prompt_rows",
-                      "template": {
-                        "action": null,
-                        "image": null,
-                        "kind": "item",
-                        "progress": null,
-                        "status": null,
-                        "subtitle": null,
-                        "title": "{$item}"
-                      }
-                    },
-                    {
-                      "action": null,
-                      "badge": null,
-                      "indent": null,
-                      "kind": "caption",
-                      "label": "",
-                      "value": "{(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt}",
-                      "when": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.prompt_rows == null"
+                      "kind": "text",
+                      "value": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.prompt"
                     }
                   ],
                   "collapsible": false,
@@ -4082,27 +4045,8 @@
                   "actions": [],
                   "children": [
                     {
-                      "kind": "list",
-                      "layout": "rows",
-                      "source": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.negative_rows",
-                      "template": {
-                        "action": null,
-                        "image": null,
-                        "kind": "item",
-                        "progress": null,
-                        "status": null,
-                        "subtitle": null,
-                        "title": "{$item}"
-                      }
-                    },
-                    {
-                      "action": null,
-                      "badge": null,
-                      "indent": null,
-                      "kind": "caption",
-                      "label": "",
-                      "value": "{(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt}",
-                      "when": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.negative_rows == null"
+                      "kind": "text",
+                      "value": "(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request.negative_prompt"
                     }
                   ],
                   "collapsible": false,
@@ -4180,9 +4124,6 @@
                     }
                   },
                   "group": "Hat × 2 · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {
                     "seed": 8208
                   },
@@ -4378,13 +4319,6 @@
                       "slot_rev": 2
                     }
                   ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, coarse wool coat, burgundy ber",
-                    "et, gold embroidery, holding a book, ",
-                    "window light"
-                  ],
                   "recipe_id": "pinned",
                   "recipe_name": "Pinned Portrait",
                   "recipe_rev": 1,
@@ -4446,9 +4380,6 @@
                     }
                   },
                   "group": "Hat × 2 · seed 8208",
-                  "negative_rows": [
-                    "flat light, beret"
-                  ],
                   "param_overrides": {
                     "seed": 8208
                   },
@@ -4618,12 +4549,6 @@
                       "slot_rev": 2
                     }
                   ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, coarse wool coat, holding a bo",
-                    "ok, window light"
-                  ],
                   "recipe_id": "pinned",
                   "recipe_name": "Pinned Portrait",
                   "recipe_rev": 1,
@@ -4688,9 +4613,6 @@
                     "scale": 2
                   },
                   "group": "Upscale #1 ×2",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -4883,14 +4805,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -4965,9 +4879,6 @@
                     }
                   },
                   "group": "Replay #1 · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -5160,14 +5071,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -5248,9 +5151,6 @@
                     }
                   },
                   "group": "Winter Portraits · 1 image · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": null,
                   "picks": [
@@ -5443,14 +5343,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -5656,6 +5548,7 @@
               "value": "-untitled"
             }
           ],
+          "show_notes": false,
           "slot_rows": [
             {
               "depth": 0,
@@ -5663,7 +5556,7 @@
               "row_kind": "prompt"
             }
           ],
-          "summary": "1 problem",
+          "summary": "Enter a prompt or choose a slot with words",
           "vary_options": [],
           "vary_targets": [
             {
@@ -5711,9 +5604,6 @@
                     "scale": 2
                   },
                   "group": "Upscale #1 ×2",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -5906,14 +5796,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -5969,9 +5851,6 @@
                     }
                   },
                   "group": "Replay #1 · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -6164,14 +6043,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -6234,9 +6105,6 @@
                     }
                   },
                   "group": "Winter Portraits · 1 image · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": null,
                   "picks": [
@@ -6429,14 +6297,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -6846,6 +6706,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": true,
           "slot_rows": [
             {
               "allow_none": true,
@@ -7025,7 +6886,7 @@
               "varies": false
             }
           ],
-          "summary": "1 problem",
+          "summary": "This model accepts at most 50 steps",
           "vary_options": [],
           "vary_targets": [
             {
@@ -7422,6 +7283,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": false,
           "slot_rows": [
             {
               "allow_none": true,
@@ -7707,9 +7569,6 @@
                     }
                   },
                   "group": "Hat × 2 · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {
                     "seed": 8208
                   },
@@ -7905,13 +7764,6 @@
                       "slot_rev": 2
                     }
                   ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, coarse wool coat, burgundy ber",
-                    "et, gold embroidery, holding a book, ",
-                    "window light"
-                  ],
                   "recipe_id": "pinned",
                   "recipe_name": "Pinned Portrait",
                   "recipe_rev": 1,
@@ -7973,9 +7825,6 @@
                     }
                   },
                   "group": "Hat × 2 · seed 8208",
-                  "negative_rows": [
-                    "flat light, beret"
-                  ],
                   "param_overrides": {
                     "seed": 8208
                   },
@@ -8145,12 +7994,6 @@
                       "slot_rev": 2
                     }
                   ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, coarse wool coat, holding a bo",
-                    "ok, window light"
-                  ],
                   "recipe_id": "pinned",
                   "recipe_name": "Pinned Portrait",
                   "recipe_rev": 1,
@@ -8215,9 +8058,6 @@
                     "scale": 2
                   },
                   "group": "Upscale #1 ×2",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -8410,14 +8250,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -8492,9 +8324,6 @@
                     }
                   },
                   "group": "Replay #1 · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
                   "picks": [
@@ -8687,14 +8516,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -8775,9 +8596,6 @@
                     }
                   },
                   "group": "Winter Portraits · 1 image · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": null,
                   "picks": [
@@ -8970,14 +8788,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",
@@ -9328,6 +9138,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": true,
           "slot_rows": [
             {
               "allow_none": false,
@@ -9578,9 +9389,6 @@
                 }
               },
               "group": "Winter Portraits · 1 image · seed 8208",
-              "negative_rows": [
-                "flat light"
-              ],
               "param_overrides": {},
               "parent_blob_hash": null,
               "picks": [
@@ -9774,14 +9582,6 @@
                   "slot_rev": 1
                 }
               ],
-              "prompt_rows": [
-                "editorial portrait, warm colour grade",
-                ", soft film grain, silver hair, amber",
-                " eyes, wool coat, burgundy beret, gol",
-                "d embroidery, holding a book, Seated ",
-                "by a rain-streaked window, paper lant",
-                "erns"
-              ],
               "recipe_id": "portraits",
               "recipe_name": "Winter Portraits",
               "recipe_rev": 1,
@@ -9837,9 +9637,6 @@
               }
             },
             "group": "Winter Portraits · 1 image · seed 8208",
-            "negative_rows": [
-              "flat light"
-            ],
             "param_overrides": {},
             "parent_blob_hash": null,
             "picks": [
@@ -10032,14 +9829,6 @@
                 "slot_label": "Scene",
                 "slot_rev": 1
               }
-            ],
-            "prompt_rows": [
-              "editorial portrait, warm colour grade",
-              ", soft film grain, silver hair, amber",
-              " eyes, wool coat, burgundy beret, gol",
-              "d embroidery, holding a book, Seated ",
-              "by a rain-streaked window, paper lant",
-              "erns"
             ],
             "recipe_id": "portraits",
             "recipe_name": "Winter Portraits",
@@ -10812,10 +10601,7 @@
     "studio_library_agent": {
       "live_state": {
         "change": {
-          "lines": [
-            "- Positive words · window light",
-            "+ Positive words · muted window light"
-          ],
+          "content": "- Positive words · window light\n+ Positive words · muted window light",
           "title": "Scene / Rainy café"
         },
         "changes": [
@@ -11235,11 +11021,6 @@
         ],
         "delete_preview": {
           "content": "- Winter Portraits\n5 historical images unchanged\nUndo available",
-          "lines": [
-            "- Winter Portraits",
-            "5 historical images unchanged",
-            "Undo available"
-          ],
           "path": "portraits",
           "route": "recipe:portraits",
           "target": "recipe"
@@ -12421,6 +12202,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": false,
           "slot_rows": [
             {
               "allow_none": true,
@@ -12832,6 +12614,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": false,
           "slot_rows": [
             {
               "allow_none": true,
@@ -13427,6 +13210,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": true,
           "slot_rows": [
             {
               "allow_none": true,
@@ -15477,6 +15261,7 @@
               "value": "portraits"
             }
           ],
+          "show_notes": false,
           "slot_rows": [
             {
               "allow_none": true,
@@ -15764,9 +15549,6 @@
                     }
                   },
                   "group": "Winter Portraits · 1 image · seed 8208",
-                  "negative_rows": [
-                    "flat light"
-                  ],
                   "param_overrides": {},
                   "parent_blob_hash": null,
                   "picks": [
@@ -15959,14 +15741,6 @@
                       "slot_label": "Scene",
                       "slot_rev": 1
                     }
-                  ],
-                  "prompt_rows": [
-                    "editorial portrait, warm colour grade",
-                    ", soft film grain, silver hair, amber",
-                    " eyes, wool coat, burgundy beret, gol",
-                    "d embroidery, holding a book, Seated ",
-                    "by a rain-streaked window, paper lant",
-                    "erns"
                   ],
                   "recipe_id": "portraits",
                   "recipe_name": "Winter Portraits",

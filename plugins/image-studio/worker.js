@@ -1,3 +1,5 @@
+const EMPTY_PROMPT_MESSAGE = "Enter a prompt or choose a slot with words"
+
 // Selection, request compilation, provenance and transaction preflight use plain values.
 const {
   MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
@@ -7,7 +9,7 @@ const {
   splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
   normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
   checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
-  SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage, promptRows,
+  SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage,
 } = (() => {
   const MAX_SLOT_DEPTH = 4
   const MAX_IMAGES = 16
@@ -414,7 +416,7 @@ const {
       loras: [...adapterMap.values()].filter(row => row.enabled && row.scale !== 0).map(row => ({ path: row.file, scale: row.scale })),
     }
     if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
-    if (!request.prompt && !options.allowEmpty) issues.push(issue("Enter a prompt or choose a slot with words", "/prompt", "error"))
+    if (!request.prompt && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
     return { request, model, params, active, slot_rows: slotRows, adapters: [...adapterMap.values()], build, picks, issues }
   }
 
@@ -643,25 +645,6 @@ const {
       return `${"  ".repeat(row.depth + 1)}${row.slot_label} · ${row.items.map(item => item.label).join(", ") || "None"}${tag}`
     })].join("\n")
   }
-  function promptRows(text) {
-    return (text ?? "").split("\n").flatMap(line => {
-      const rows = []
-      let fragment = ""
-      let width = 0
-      for (const character of line) {
-        const size = character.codePointAt(0) < 256 ? 1 : 2
-        if (width + size > 37) {
-          rows.push(fragment)
-          fragment = ""
-          width = 0
-        }
-        fragment += character
-        width += size
-      }
-      if (fragment) rows.push(fragment)
-      return rows
-    })
-  }
   function makeImageItem(data, recipe, draft, resolved, request, label, derivation) {
     return {
       request, label, provenance: {
@@ -669,7 +652,6 @@ const {
         picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
         param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
         frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
-        prompt_rows: promptRows(request.prompt), negative_rows: promptRows(request.negative_prompt),
         cell_label: label ?? null,
       },
     }
@@ -842,7 +824,7 @@ const {
     splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
     normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
     checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
-    SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage, promptRows,
+    SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage,
   }
 })()
 
@@ -1717,10 +1699,12 @@ function* workbenchProjection(data, catalog) {
   const varyOptions = resolved.active.find(slot => slot.key === selectedTarget)?.options
     ?? (selectedTarget === "model" ? models(catalog).map(model => choice(model.id))
       : selectedTarget === "sampler" ? controls.sampler_options : [])
-  const notes = issues.filter(note => note.severity !== "error").length
-  const blocked = issues.filter(note => note.severity === "error").length
+  const blockers = issues.filter(note => note.severity === "error")
+  const blocked = blockers.length
+  const notes = issues.length - blocked
+  const showNotes = issues.length > 1 || issues.length === 1 && blockers[0]?.message !== EMPTY_PROMPT_MESSAGE
   const effective = report.reports[0]?.effective
-  const summary = blocked ? `${blocked} ${blocked === 1 ? "problem" : "problems"}`
+  const summary = blocked === 1 ? blockers[0].message : blocked > 1 ? `${blocked} problems`
     : `${length} ${length === 1 ? "image" : "images"}${notes ? ` · ${notes} ${notes === 1 ? "note" : "notes"}` : ""}`
   const detail = [
     effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : null,
@@ -1751,13 +1735,13 @@ function* workbenchProjection(data, catalog) {
     slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
       ...row, key: `word-${index}`, label: row.channel === "negative" ? `Avoid · ${row.label}` : row.label,
     })),
-    positive: resolved.request.prompt?.slice(0, 16000), negative: resolved.request.negative_prompt?.slice(0, 16000),
+    positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
     vary_text: draft.vary?.values?.join(", ") ?? "",
     compare_summary: draft.vary?.values?.length
       ? `${draft.vary.values.length} images${selectedTarget !== "seed" ? ` · seed ${resolved.request.seed ?? draft.compare_seed}` : ""}` : "",
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
-    summary, detail, issues, ready: report.valid && !catalog.error, length,
+    summary, detail, issues, show_notes: showNotes, ready: report.valid && !catalog.error, length,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
   }
 }
@@ -2058,13 +2042,13 @@ function* editWorkbench(data, args, caller) {
   if (caller !== "ui") fail("Workbench actions are available from Image Studio")
   if (args.op === "open_change") {
     const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
-    const lines = (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).flatMap(promptRows)
+    const content = (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).join("\n")
     if (selectedDetail) {
       selectedDetail = null
       yield rpc("state.publish", { entity_id: "detail", state: {} })
     }
     selectedChange = true
-    yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, lines: lines.slice(0, 256) } })
+    yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
     return { content: payload.path }
   }
   if (args.op === "open") return yield* detail(data, args.value)
@@ -2209,7 +2193,7 @@ function* editWorkbench(data, args, caller) {
       const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target })
       yield rpc("state.publish", { entity_id: "delete_preview", state: {
         path: args.path, target: args.target, route: `${args.target}:${args.path}`,
-        content: result.content, lines: promptRows(result.content).slice(0, 256),
+        content: result.content,
       } })
       return result
     }
@@ -2333,7 +2317,9 @@ function* toolCall(name, args, caller) {
     case "studio.delete": {
       const mutation = new Mutation(data)
       const change = deleteAsset(mutation, args)
-      return yield* commit(mutation, change, caller)
+      const result = yield* commit(mutation, change, caller)
+      yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
+      return result
     }
     case "studio.plan":
     case "studio.generate": return yield* generateOrPlan(data, yield* imageCatalog(), args, name === "studio.plan")
