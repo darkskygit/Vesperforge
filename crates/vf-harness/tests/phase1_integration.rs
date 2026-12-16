@@ -108,7 +108,7 @@ impl Harness {
         let mut host = PluginHost::new(trust.clone(), SandboxPolicy::read_only())
             .with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
         if let Some(timeout) = handshake_timeout {
-            host = host.with_timeout(timeout).with_handshake_timeout(timeout);
+            host = host.with_handshake_timeout(timeout);
         }
         let host = Arc::new(host);
         let kernel = SessionKernel::start_with_plugin_host(
@@ -941,7 +941,7 @@ async fn a_failed_or_cancelled_trust_does_not_persist_an_entry() {
     assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn short_handshake_timeout_rejects_stalled_worker_without_persisting_trust() {
     if !require_native() {
         return;
@@ -949,12 +949,26 @@ async fn short_handshake_timeout_rejects_stalled_worker_without_persisting_trust
     let workspace = tempfile::tempdir().unwrap();
     let directory = plugin(workspace.path());
     let worker = workspace.path().join(&directory).join("worker");
-    fs::write(&worker, "#!/bin/sh\nkill -STOP $$\n").unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(workspace.path().join("handshake-release"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The host closes stdin after initialize. Hold the reply pipe open on a separate FIFO.
+    fs::write(&worker, "#!/bin/sh\nIFS= read -r request || exit 1\nIFS= read -r release < handshake-release\n")
+        .unwrap();
     let h = Harness::with_handshake_timeout(workspace, None, Some(Duration::from_millis(80))).await;
     let preview = PluginPreview::read(h.workspace.path(), &directory).unwrap();
     let id = &preview.manifest.id;
     let input = json!({"plugin_id": id, "content_hash": preview.content_hash});
-    assert!(h.action(&h.addr, "trust_plugin", input).await.is_err());
+    let error = h.action(&h.addr, "trust_plugin", input).await.unwrap_err();
+    assert!(
+        matches!(&error, KernelError::HostActionFailed(message)
+            if message.contains("plugin handshake exceeded its budget")),
+        "{error}"
+    );
     assert!(
         !h.trust
             .is_trusted(h.workspace.path(), id, &preview.content_hash)

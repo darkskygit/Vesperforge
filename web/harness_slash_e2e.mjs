@@ -193,11 +193,20 @@ command = "audit"
     globalThis.slashFixture = { frame: null, events: [], forkReplies: [] };
     (${observeWasmEvents.toString()})(({ ev }) => slashFixture.events.push(ev));
     const requestFrame = window.requestAnimationFrame.bind(window);
-    let vsync = null;
-    window.requestAnimationFrame = callback => requestFrame(timestamp => {
-      vsync = timestamp;
-      try { callback(timestamp); } finally { vsync = null; }
-    });
+    let pendingFrame = null;
+    let activeFrame = null;
+    window.requestAnimationFrame = callback => {
+      if (pendingFrame === null) {
+        // A native callback marks the start of the batch. Frame timestamps can repeat.
+        pendingFrame = { renders: 0 };
+        requestFrame(() => { pendingFrame = null; });
+      }
+      const frame = pendingFrame;
+      return requestFrame(timestamp => {
+        activeFrame = frame;
+        try { callback(timestamp); } finally { activeFrame = null; }
+      });
+    };
     const fixtureParse = JSON.parse;
     JSON.parse = function (...args) {
       const out = fixtureParse.apply(this, args);
@@ -209,11 +218,12 @@ command = "audit"
           overlay: out.overlay_unchanged && previous ? previous.overlay : out.scene.overlay,
         } };
         slashFixture.sequence = (slashFixture.sequence ?? 0) + 1;
-        if (slashFixture.lastVsync !== vsync) slashFixture.passes = 0;
-        slashFixture.lastVsync = vsync;
-        slashFixture.passes += 1;
-        slashFixture.maxPasses = Math.max(slashFixture.maxPasses ?? 0, slashFixture.passes);
-        if (vsync === null) slashFixture.outsideVsync = true;
+        if (activeFrame === null) {
+          slashFixture.outsideVsync = true;
+        } else {
+          activeFrame.renders += 1;
+          slashFixture.maxPasses = Math.max(slashFixture.maxPasses ?? 0, activeFrame.renders);
+        }
         if (slashFixture.frame.scene.overlay.some(item => item.op === "text" && item.text === "/recovery")) {
           slashFixture.firstRecoveryFrame ??= slashFixture.frame;
         }
@@ -427,12 +437,25 @@ command = "audit"
   await visible("built-in tree command", hit("/tree"));
   assert.equal(await evaluate(`[...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item =>
     item.op === "text" && item.text.includes("Shadowed tree"))`), false);
+  // Queue invalidations in one browser task and observe the frame that consumes them.
+  const passes = await evaluate(`new Promise(resolve => {
+    const before = slashFixture.sequence;
+    for (let i = 0; i < 3; i++) window.dispatchEvent(new Event("resize"));
+    requestAnimationFrame(() => {
+      const resizeRenders = slashFixture.sequence - before;
+      requestAnimationFrame(() => resolve({
+        resizeRenders,
+        outsideVsync: slashFixture.outsideVsync ?? false,
+        maxPasses: slashFixture.maxPasses,
+      }));
+    });
+  })`);
+  assert.deepEqual(passes, { resizeRenders: 1, outsideVsync: false, maxPasses: 1 },
+    "Expected one render per VSync");
+
   // The synchronous width hook must fit real glyphs on the first frame and subsequent frames.
-  const beforeResize = await evaluate("slashFixture.sequence");
-  await evaluate('window.dispatchEvent(new Event("resize"))');
   await visible("unclipped command names on the first and subsequent frame", `(() => {
-    if (!slashFixture.firstRecoveryFrame || slashFixture.sequence <= ${beforeResize}) return false;
-    if (slashFixture.outsideVsync || slashFixture.maxPasses !== 1) throw new Error("Expected one render per VSync");
+    if (!slashFixture.firstRecoveryFrame) return false;
     const ctx = document.getElementById("vf-layer-content").getContext("2d");
     const whole = frame => {
       const clips = [];

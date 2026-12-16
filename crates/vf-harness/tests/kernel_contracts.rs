@@ -443,7 +443,7 @@ async fn replay_checks_generation_completeness_session_and_each_identity_compone
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn revert_and_fork_add_no_turn_no_tool_and_no_node() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -539,7 +539,7 @@ async fn revert_and_fork_add_no_turn_no_tool_and_no_node() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn late_parallel_result_lands_on_old_branch_only() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -633,7 +633,7 @@ async fn late_parallel_result_lands_on_old_branch_only() {
     assert_eq!(h.model.count(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
     let dir = tempfile::tempdir().unwrap();
     let live = start(dir.path(), ToolDecision::Allow);
@@ -785,7 +785,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn steer_is_idempotent_consumed_at_step_boundary_and_unapplied_on_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -915,7 +915,7 @@ async fn steer_is_idempotent_consumed_at_step_boundary_and_unapplied_on_cancel()
     assert_eq!(h.gate.runs(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::AskHuman);
@@ -1005,7 +1005,7 @@ async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn progress_names_each_stage_the_kernel_saw_and_no_counts_it_was_not_told() {
     use RunProgressStage::{Decoding, Prefilling, RunningTool};
     let dir = tempfile::tempdir().unwrap();
@@ -1105,7 +1105,7 @@ fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     run("other", "running").unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -1233,7 +1233,7 @@ async fn first_turn(h: &Harness, main: &SessionAddr, events: &mut EventStream) -
     (user, snap.rev)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn resolve_from_another_process_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let owner = start(dir.path(), ToolDecision::AskHuman);
@@ -1291,7 +1291,7 @@ async fn resolve_from_another_process_is_refused() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn move_head_closes_a_parked_turn_and_frees_the_branch() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::AskHuman);
@@ -1387,7 +1387,7 @@ async fn move_head_closes_a_parked_turn_and_frees_the_branch() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn move_head_fences_a_running_turn_and_keeps_its_late_result_off_the_branch() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -1454,7 +1454,7 @@ async fn move_head_fences_a_running_turn_and_keeps_its_late_result_off_the_branc
     assert_eq!(h.gate.runs(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn reused_op_id_with_another_request_conflicts_and_a_retry_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -1515,7 +1515,7 @@ async fn reused_op_id_with_another_request_conflicts_and_a_retry_is_idempotent()
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn snapshot_last_seq_resumes_the_stream_without_replaying_history() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path(), ToolDecision::Allow);
@@ -1570,12 +1570,12 @@ async fn snapshot_last_seq_resumes_the_stream_without_replaying_history() {
     assert_eq!(first.seq, Some(u64::try_from(oldest).unwrap()));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn subscription_receives_commits_of_another_process() {
     let dir = tempfile::tempdir().unwrap();
     let poll = Some(Duration::from_millis(15));
     let reader = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), poll);
-    let writer = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), poll);
+    let writer = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), None);
     let main = reader
         .kernel
         .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
@@ -1593,7 +1593,8 @@ async fn subscription_receives_commits_of_another_process() {
         })
         .await
         .unwrap();
-    let env = until(&mut events, |e| e.seq == ack.seq).await;
+    let env = events.next().await.expect("reader must replay the peer's commit");
+    assert_eq!(env.seq, ack.seq);
     assert_eq!(
         committed(&env, NodeKind::Config, "k"),
         ack.node,

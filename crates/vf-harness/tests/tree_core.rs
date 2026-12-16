@@ -110,7 +110,7 @@ impl Model for BlockingModel {
         let entered = self.entered.clone();
         let release = self.release.clone();
         Box::pin(async move {
-            entered.notify_waiters();
+            entered.notify_one();
             release.notified().await;
             Ok(ModelTurn {
                 provider: "test".to_owned(),
@@ -227,7 +227,7 @@ fn legacy_generation_table_migrates_losslessly() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_detail_rebuilds_diffs() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -499,7 +499,7 @@ async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_det
     assert_eq!(raw_body, read_call.output);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -975,7 +975,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
     server.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn navigate_tree_rejects_active_run_with_run_active() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1034,11 +1034,11 @@ async fn navigate_tree_rejects_active_run_with_run_active() {
         .unwrap_err();
     assert_eq!(err.code(), "run_active");
 
-    release.notify_waiters();
+    release.notify_one();
     wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn navigate_restore_files_rejects_symlink_escape_and_preserves_unavailable_image() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1197,7 +1197,7 @@ async fn navigate_restore_files_rejects_symlink_escape_and_preserves_unavailable
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1223,7 +1223,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
                 let entered = self.entered.clone();
                 let release = self.release.clone();
                 return Box::pin(async move {
-                    entered.notify_waiters();
+                    entered.notify_one();
                     release.notified().await;
                     Ok(ModelTurn {
                         provider: "local".to_owned(),
@@ -1365,7 +1365,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
     }).unwrap();
     let prompt_ack = kernel.dispatch(prompt("p3")).await.unwrap();
     assert!(prompt_ack.run.is_some());
-    summary_release.notify_waiters();
+    summary_release.notify_one();
     wait_run_done(&kernel, &addr, prompt_ack.run.unwrap()).await;
 
     let final_snap = kernel.snapshot(&addr).unwrap();
@@ -1381,7 +1381,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1406,7 +1406,7 @@ async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
                 let entered = self.entered.clone();
                 let release = self.release.clone();
                 return Box::pin(async move {
-                    entered.notify_waiters();
+                    entered.notify_one();
                     release.notified().await;
                     sink(Delta::Reasoning("thinking".to_owned()));
                     sink(Delta::Text("Abandoned branch summary".to_owned()));
@@ -1512,7 +1512,7 @@ async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
     let active_run = kernel.snapshot(&addr).unwrap().run.unwrap();
     assert_eq!(active_run.id, summary_run_id);
     assert!(active_run.started_ms > 0);
-    summary_release.notify_waiters();
+    summary_release.notify_one();
 
     let mut stages = Vec::new();
     let mut saw_summary_node = false;
@@ -1562,7 +1562,7 @@ fn set_generation_duration(store: &std::path::Path, gen_id: i64) {
     assert_eq!(conn.execute("UPDATE generation SET duration_ms = 1000 WHERE id = ?1", [gen_id]).unwrap(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn nested_branches_pair_siblings_and_truncation_keeps_active_path() {
     let store = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
@@ -1687,52 +1687,39 @@ async fn nested_branches_pair_siblings_and_truncation_keeps_active_path() {
         }
     }
 
-    // Also verify TreeUpdated events carry incremental updated_siblings and turn_summary.
-    let mut stream = kernel.subscribe(&b2_addr, Cursor::After(0)).unwrap();
-    let mut saw_tree_siblings = false;
-    let mut saw_tree_summary = false;
-    let mut main_stream = kernel.subscribe(&main_addr, Cursor::After(0)).unwrap();
-    while let Ok(Some(env)) =
-        tokio::time::timeout(std::time::Duration::from_millis(50), main_stream.next()).await
-    {
-        if let ServerEvent::TreeUpdated { turn_summary, .. } = env.ev
-            && turn_summary.is_some()
-        {
-            saw_tree_summary = true;
-            break;
-        }
-    }
-    while let Ok(Some(env)) =
-        tokio::time::timeout(std::time::Duration::from_millis(50), stream.next()).await
-    {
-        if let ServerEvent::TreeUpdated {
-            updated_siblings,
-            turn_summary,
-            ..
-        } = env.ev
-        {
-            if !updated_siblings.is_empty() {
-                saw_tree_siblings = true;
+    // Both runs have ended. The committed cursor bounds each replay.
+    let branches = [
+        (&main_addr, main_snap.last_seq, false),
+        (&b2_addr, kernel.snapshot(&b2_addr).unwrap().last_seq, true),
+    ];
+    for (addr, last_seq, expect_siblings) in branches {
+        let mut stream = kernel.subscribe(addr, Cursor::After(0)).unwrap();
+        let mut saw_summary = false;
+        let mut saw_siblings = false;
+        loop {
+            let env = stream.next().await.expect("branch replay ended before its cursor");
+            if let ServerEvent::TreeUpdated {
+                updated_siblings,
+                turn_summary,
+                ..
+            } = env.ev
+            {
+                saw_summary |= turn_summary.is_some();
+                saw_siblings |= !updated_siblings.is_empty();
             }
-            if turn_summary.is_some() {
-                saw_tree_summary = true;
+            if env.seq.is_some_and(|seq| seq >= last_seq) {
+                assert_eq!(env.seq, Some(last_seq), "branch replay skipped its cursor");
+                break;
             }
         }
-        if saw_tree_siblings && saw_tree_summary {
-            break;
+        assert!(saw_summary, "{} did not emit a completed turn summary", addr.branch);
+        if expect_siblings {
+            assert!(saw_siblings, "{} did not emit sibling updates", addr.branch);
         }
     }
-    assert!(
-        saw_tree_summary,
-        "run completion must emit TreeUpdated with turn_summary"
-    );
-    assert!(
-        saw_tree_siblings,
-        "fork/prompt/move must emit TreeUpdated with updated_siblings"
-    );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn oversized_tool_result_is_capped_in_detail_and_complete_on_the_raw_route() {
     use vf_harness::ext::{Contribution, Item, Origin, Tool, ToolCtx, ToolOutput, ToolSpec};
     use vf_harness_proto::tree::{ExecClass, TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES};
