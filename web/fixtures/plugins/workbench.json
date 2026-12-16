@@ -1,0 +1,411 @@
+{
+  "plugin": {
+    "capabilities": [
+      "tools",
+      "views",
+      "services",
+      "documents"
+    ],
+    "commands": [],
+    "content_hash": "81a0e803bde9a80c5f032ec8d4321b1d145def072bae1b2cc375998e19e96951",
+    "disabled": false,
+    "keybindings": [],
+    "needs_trust": false,
+    "origin": "project",
+    "permissions": [
+      {
+        "detail": "./worker in the background after its first use",
+        "risk": "high",
+        "verb": "Runs"
+      },
+      {
+        "detail": "costly",
+        "risk": "plain",
+        "verb": "Adds"
+      },
+      {
+        "detail": "page",
+        "risk": "plain",
+        "verb": "Renders"
+      }
+    ],
+    "plugin_id": "fixture.panel",
+    "previous_trust": null,
+    "sandbox_summary": "Runs inside the OS sandbox. Read only. Network off.",
+    "service_health": {
+      "state": "running"
+    },
+    "tier": "C1",
+    "title": "Audio tools",
+    "views": [
+      {
+        "data": {
+          "review": "docs.workspace.review"
+        },
+        "id": "review",
+        "kind": "spec",
+        "spec": {
+          "footer": {
+            "detail": "4 min 38 sec",
+            "issue_action": null,
+            "primary": {
+              "action": {
+                "args": {},
+                "kind": "run",
+                "summary": "Analyze three audio tracks",
+                "tool": "costly"
+              },
+              "kind": "button",
+              "label": "Analyze",
+              "primary": true
+            },
+            "secondary": [
+              {
+                "action": {
+                  "key": "saved",
+                  "kind": "set_local",
+                  "value": "true"
+                },
+                "kind": "button",
+                "label": "Save",
+                "primary": false
+              }
+            ],
+            "summary": "3 tracks"
+          },
+          "sections": [
+            {
+              "actions": [],
+              "children": [
+                {
+                  "action": null,
+                  "image": null,
+                  "kind": "item",
+                  "progress": null,
+                  "status": "busy",
+                  "subtitle": "Speech",
+                  "title": "Opening interview",
+                  "value": "02:18"
+                },
+                {
+                  "action": null,
+                  "image": null,
+                  "kind": "item",
+                  "progress": null,
+                  "status": null,
+                  "subtitle": "Room tone",
+                  "title": "Station ambience",
+                  "value": "00:34"
+                },
+                {
+                  "action": null,
+                  "image": null,
+                  "kind": "item",
+                  "progress": null,
+                  "status": null,
+                  "subtitle": "Speech",
+                  "title": "Closing interview",
+                  "value": "01:46"
+                }
+              ],
+              "collapsible": false,
+              "kind": "section",
+              "title": "Tracks"
+            }
+          ],
+          "sidebar": [
+            {
+              "actions": [],
+              "children": [
+                {
+                  "control": {
+                    "clearable": true,
+                    "footer_actions": [
+                      {
+                        "action": {
+                          "key": "add_source",
+                          "kind": "set_local",
+                          "value": "true"
+                        },
+                        "kind": "button",
+                        "label": "Add source",
+                        "primary": false
+                      }
+                    ],
+                    "kind": "choice",
+                    "multiple": false,
+                    "on_change": {
+                      "key": "source",
+                      "kind": "set_local",
+                      "value": null
+                    },
+                    "options_source": "$doc.review.setup.value.sources",
+                    "placeholder": "Studio mix",
+                    "value": "$local.source == null ? \"studio\" : $local.source"
+                  },
+                  "kind": "field",
+                  "label": "Source"
+                },
+                {
+                  "key": "$item.id",
+                  "kind": "list",
+                  "layout": "rows",
+                  "source": "$doc.review.setup.value.rows",
+                  "templates": [
+                    {
+                      "action": null,
+                      "badge": "{$item.badge}",
+                      "indent": "$item.depth",
+                      "kind": "caption",
+                      "label": "{$item.label}",
+                      "value": "{$item.value}",
+                      "when": "$item.kind == \"caption\""
+                    },
+                    {
+                      "control": {
+                        "kind": "choice",
+                        "multiple": false,
+                        "on_change": {
+                          "key": "mode",
+                          "kind": "set_local",
+                          "value": null
+                        },
+                        "options": [
+                          {
+                            "label": "Mono",
+                            "value": "mono"
+                          },
+                          {
+                            "badge": "default",
+                            "label": "Stereo",
+                            "value": "stereo"
+                          }
+                        ],
+                        "value": "$local.mode == null ? $item.value : $local.mode"
+                      },
+                      "indent": "$item.depth",
+                      "kind": "field",
+                      "label": "{$item.label}",
+                      "when": "$item.kind == \"mode\""
+                    },
+                    {
+                      "control": {
+                        "footer_actions": [
+                          {
+                            "action": {
+                              "key": "channel_settings",
+                              "kind": "set_local",
+                              "value": "$item.id"
+                            },
+                            "kind": "button",
+                            "label": "Channel settings",
+                            "primary": false
+                          }
+                        ],
+                        "kind": "choice",
+                        "multiple": true,
+                        "on_change": {
+                          "key": "channels",
+                          "kind": "set_local",
+                          "value": null
+                        },
+                        "options": [
+                          {
+                            "label": "L",
+                            "value": "l"
+                          },
+                          {
+                            "label": "R",
+                            "value": "r"
+                          }
+                        ],
+                        "value": "$local.channels == null ? $item.value : $local.channels"
+                      },
+                      "indent": "$item.depth",
+                      "kind": "field",
+                      "label": "{$item.label}",
+                      "modified": "$item.modified",
+                      "notice": {
+                        "actions": [],
+                        "detail": "This mix leaves the recording intact.",
+                        "text": "Preview only",
+                        "tone": "info",
+                        "when": "$item.notice == true"
+                      },
+                      "on_reset": {
+                        "key": "reset",
+                        "kind": "set_local",
+                        "value": "$item.id"
+                      },
+                      "when": "$item.kind == \"field\""
+                    },
+                    {
+                      "actions": [
+                        {
+                          "action": {
+                            "key": "use_original",
+                            "kind": "set_local",
+                            "value": "true"
+                          },
+                          "kind": "button",
+                          "label": "Use original",
+                          "primary": false
+                        }
+                      ],
+                      "detail": "Use the original recording for this pass.",
+                      "kind": "notice",
+                      "text": "Room tone is missing",
+                      "tone": "warning",
+                      "when": "$item.kind == \"notice\" && !$local.use_original"
+                    }
+                  ]
+                }
+              ],
+              "collapsible": true,
+              "kind": "section",
+              "modified": "true",
+              "summary": "Speech and room tone",
+              "title": "Review setup"
+            }
+          ]
+        },
+        "title": "Review tracks"
+      }
+    ]
+  },
+  "view_state": {
+    "active_tasks": [],
+    "live_state": {},
+    "plugin_id": "fixture.panel",
+    "recent_receipts": [],
+    "recent_records": {},
+    "recent_ui_calls": [],
+    "rev": 3,
+    "service_health": {
+      "state": "running"
+    },
+    "workspace_docs": {
+      "review": {
+        "setup": {
+          "rev": 1,
+          "value": {
+            "rows": [
+              {
+                "badge": "pinned",
+                "depth": 0,
+                "id": "speech",
+                "kind": "caption",
+                "label": "Speech",
+                "value": "Interview tracks"
+              },
+              {
+                "depth": 1,
+                "id": "room",
+                "kind": "caption",
+                "label": "Room tone",
+                "value": "Ambience"
+              },
+              {
+                "depth": 1,
+                "id": "mode",
+                "kind": "mode",
+                "label": "Mix",
+                "value": "stereo"
+              },
+              {
+                "depth": 2,
+                "id": "source",
+                "kind": "caption",
+                "label": "Recording",
+                "value": "Stereo"
+              },
+              {
+                "depth": 2,
+                "id": "channels",
+                "kind": "field",
+                "label": "Channels",
+                "modified": true,
+                "value": [
+                  "l"
+                ]
+              },
+              {
+                "depth": 2,
+                "id": "monitor",
+                "kind": "field",
+                "label": "Monitor",
+                "modified": false,
+                "value": [
+                  "l",
+                  "r"
+                ]
+              },
+              {
+                "depth": 3,
+                "id": "preview",
+                "kind": "field",
+                "label": "Reference channel balance for the headphone preview",
+                "notice": true,
+                "value": [
+                  "r"
+                ]
+              },
+              {
+                "depth": 3,
+                "id": "missing",
+                "kind": "notice"
+              }
+            ],
+            "sources": [
+              {
+                "badge": "default",
+                "label": "Studio mix",
+                "value": "studio"
+              },
+              {
+                "badge": "shared",
+                "label": "Broadcast",
+                "value": "1"
+              },
+              {
+                "badge": null,
+                "label": "Field recorder",
+                "value": "2"
+              },
+              {
+                "badge": null,
+                "label": "Guest microphone",
+                "value": "3"
+              },
+              {
+                "badge": null,
+                "label": "Interview mix",
+                "value": "4"
+              },
+              {
+                "badge": null,
+                "label": "Music bed",
+                "value": "5"
+              },
+              {
+                "badge": null,
+                "label": "Room recording",
+                "value": "6"
+              },
+              {
+                "badge": null,
+                "label": "Telephone",
+                "value": "7"
+              },
+              {
+                "badge": null,
+                "label": "Web stream",
+                "value": "8"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

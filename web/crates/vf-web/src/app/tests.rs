@@ -66,6 +66,7 @@ fn seed_queue(app: &mut VfWebApp, n: usize) {
             id: format!("q-{i}"),
             text: format!("follow up {i}"),
             attachments: Vec::new(),
+            plugin_run: None,
         })
         .collect();
 }
@@ -516,7 +517,7 @@ fn a_short_queued_run_that_ends_before_its_ack_still_sends_the_next_item() {
         head_node_id: Some(9),
         op_id: "op-q".to_owned(),
     };
-    let item = crate::composer::QueuedMessage { id: "q-x".to_owned(), text: "earlier".to_owned(), attachments: Vec::new() };
+    let item = crate::composer::QueuedMessage { id: "q-x".to_owned(), text: "earlier".to_owned(), attachments: Vec::new(), plugin_run: None, };
     app.composer.begin_pending_queued_send("rich", "main", target, item);
     app.state.mark_run_terminal(77);
     app.handle_prompt_response("op-q", true, false, None, Some(77));
@@ -6184,7 +6185,7 @@ fn message_search_waits_for_the_query_and_a_hit_jumps_and_washes() {
     let mut intents = Vec::new();
     app.handle_hit_action("topbar:cmdk", "", &mut intents);
     app.now_ms = 1_000;
-    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "fn a".to_owned() });
+    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "fn a".to_owned(), is_composing: false, });
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(!frame.intents.iter().any(|i| matches!(i, ClientIntent::SearchMessages { .. })), "the search waits 120 ms");
     assert_eq!(app.compute_next_timer_ms(), Some(crate::palette::MESSAGE_SEARCH_DEBOUNCE_MS));
@@ -6309,7 +6310,7 @@ fn the_selected_row_stays_put_when_an_answer_adds_rows_above_it() {
     let mut app = rich_app(false);
     app.handle_hit_action("topbar:cmdk", "", &mut Vec::new());
     app.now_ms = 1_000;
-    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "al".to_owned() });
+    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "al".to_owned(), is_composing: false, });
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     app.now_ms += 200;
     let frame = app.render_frame(1440.0, 900.0, 1.0);
@@ -7219,7 +7220,7 @@ fn launchpad_workspace_editor_lists_recent_completes_and_guards_non_selectable()
     let intents = app.dispatch_ui_event(UiEvent::EphemeralInput {
         id: "vf-ws-edit".to_owned(),
         purpose: "workspace".to_owned(),
-        text: "~/.v".to_owned(),
+        text: "~/.v".to_owned(), is_composing: false,
     });
     assert_eq!(
         intents,
@@ -9585,7 +9586,7 @@ fn plugin_fields_submit_only_changed_text_or_numbers() {
         action: ViewAction::SetLocal { key: "draft".into(), value: None },
         doc: std::sync::Arc::new(Value::Null), item: None, value: Value::Null,
         input: Some(InputKind::Text { multiline: false }),
-        plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None,
+        plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None, on_change: None, keep_menu_open: false,
     };
     let mut intents = Vec::new();
     app.page_interaction.edit = Some((action.clone(), String::new()));
@@ -9598,7 +9599,7 @@ fn plugin_fields_submit_only_changed_text_or_numbers() {
 
     let number = ViewButtonAction {
         value: json!(7),
-        input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None }),
+        input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None, clearable: false }),
         ..action
     };
     for (enter, changed) in [(false, 8), (true, 9)] {

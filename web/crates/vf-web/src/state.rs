@@ -522,6 +522,12 @@ pub enum ClientIntent {
     SetGlobalPluginEnabled { plugin_id: String, enabled: bool },
     ReloadGlobalPlugin { plugin_id: String },
     ComposeNewSession { cwd: String, text: String, submit: bool },
+    OpenPluginRunSession { cwd: String, op: String },
+    RunPluginTool {
+        session_uid: String,
+        branch_id: String,
+        command: vf_harness_proto::events::KernelCommand,
+    },
     SessionTree { request: crate::bridge::tree::Request },
     SaveTreeSummary { enabled: bool },
     FocusComposer,
@@ -1352,7 +1358,9 @@ impl ClientIntent {
             | Self::AskBtw { .. }
             | Self::CancelBtw { .. }
             | Self::KeepBtw { .. }
-            | Self::SearchMessages { .. } => return serde_json::to_value(self),
+            | Self::SearchMessages { .. }
+            | Self::OpenPluginRunSession { .. }
+            | Self::RunPluginTool { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()
@@ -1766,9 +1774,15 @@ impl ClientState {
             self.terminal_runs.clear();
         }
         if !same_plugin_scope {
-            self.plugin_view_data.clear();
+            let globals: BTreeSet<_> = self.global_plugins().map(|plugin| plugin.plugin_id.clone()).collect();
+            self.plugin_view_data.retain(|plugin, data| {
+                if !globals.contains(plugin) { return false; }
+                if let Some(object) = data.as_object_mut() { object.remove("recent_ui_calls"); }
+                true
+            });
             self.plugin_registration_order.clear();
-            self.local_states.clear();
+            self.local_states.retain(|instance, _|
+                instance.split_once('/').is_some_and(|(plugin, _)| globals.contains(plugin)));
         }
         self.session = Some(snap.session);
         self.branches = snap
@@ -1972,12 +1986,13 @@ impl ClientState {
         }
         if !patch.media_receipts.is_empty() {
             let receipts = &mut data["recent_media_receipts"];
-            let mut updated = json!(patch.media_receipts);
-            merge_receipts(&mut updated, std::mem::take(receipts));
-            if let Value::Array(rows) = &mut updated {
-                rows.truncate(64);
-            }
-            *receipts = updated;
+            let mut by_call: BTreeMap<_, _> = std::mem::take(receipts).as_array().into_iter().flatten()
+                .filter_map(|row| Some((row["call_node_id"].as_i64()?, row.clone()))).collect();
+            by_call.extend(patch.media_receipts.into_iter().map(|receipt| (receipt.call_node_id, json!(receipt))));
+            let mut rows: Vec<_> = by_call.into_values().collect();
+            rows.sort_unstable_by_key(|row| std::cmp::Reverse((row["created_ms"].as_i64(), row["call_node_id"].as_i64())));
+            rows.truncate(64);
+            *receipts = Value::Array(rows);
         }
     }
 
@@ -4340,6 +4355,28 @@ pub fn format_fingerprint_16(hex: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn media_receipts_replace_the_same_call_and_preserve_ui_receipts() {
+        use vf_harness_proto::{events::PluginViewPatch, tree::PluginReceipt};
+        let mut state = ClientState::default();
+        state.register_plugin_entry(PluginRegistration { plugin_id: "audio".into(), ..Default::default() });
+        state.plugin_view_data.insert("audio".into(), json!({"recent_ui_calls":[{"call_node_id":17}]}));
+        let receipt = |call_node_id, created_ms, status: &str| PluginReceipt {
+            call_node_id, created_ms, status: status.into(), session_uid: "review".into(),
+            branch_id: "main".into(), tool_name: "analyze".into(), summary: Value::Null, attachments: Vec::new(),
+        };
+        for media_receipts in [vec![receipt(1, 1, "queued"), receipt(2, 3, "succeeded")],
+            vec![receipt(1, 2, "succeeded")]]
+        {
+            state.apply_plugin_view_patch(PluginViewPatch { plugin_id: "audio".into(), media_receipts, ..Default::default() });
+        }
+        let data = &state.plugin_view_data["audio"];
+        assert_eq!(data["recent_ui_calls"], json!([{"call_node_id":17}]));
+        assert_eq!(data["recent_media_receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(data["recent_media_receipts"][0]["call_node_id"], 2);
+        assert_eq!(data["recent_media_receipts"][1]["status"], "succeeded");
+    }
+
+    #[test]
     fn search_tools_infer_read_execution() {
         for tool in ["glob", "grep"] {
             assert_eq!(super::infer_exec_class(tool), super::ExecClass::Read);
@@ -4663,7 +4700,7 @@ mod tests {
         st.raw_toggles.insert(99);
         st.set_local_value("inst", "k", json!(1));
 
-        let invalid_spec = ViewSpec { sections: Vec::new() };
+        let invalid_spec = ViewSpec { sections: Vec::new(), sidebar: Vec::new(), footer: None };
 
         st.load_snapshot(SessionSnapshot {
             session: SessionMeta {

@@ -73,6 +73,7 @@ impl VfWebApp {
                 self.confirm_plugin_call(&mut intents);
             } else if key == "Escape" || (!repeat && !mod_primary && key == "Enter") {
                 self.plugin_views.confirmation = None;
+                self.plugin_views.run_after_edit = None;
             } else if !mod_primary && matches!(key.as_str(), "Tab" | "ArrowLeft" | "ArrowRight") {
                 confirm.confirm_focused = !confirm.confirm_focused;
             }
@@ -115,8 +116,9 @@ impl VfWebApp {
         if self.global.route.is_some() && !mod_primary && !ctrl && !alt && !shift && key == "Escape" {
             if let Some(surface) = self.top_escape_surface() {
                 surface.close(self);
-            } else if self.page_interaction.edit.take().is_some() || self.page_interaction.menu.take().is_some() {
+            } else if self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu() {
                 self.page_interaction.focus = None;
+                self.page_interaction.edit_due = None;
             } else if self.panels.drawer_left_open {
                 self.panels.drawer_left_open = false;
             } else if !prefer_text && !self.has_blocking_dialog() && !repeat {
@@ -845,9 +847,10 @@ impl VfWebApp {
         if let Some(surface) = self.top_escape_surface() {
             surface.close(self);
         } else if self.plugin_page_accepts_keys()
-            && (self.page_interaction.edit.take().is_some() || self.page_interaction.menu.take().is_some())
+            && (self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu())
         {
             self.page_interaction.focus = None;
+            self.page_interaction.edit_due = None;
             self.needs_rerender = true;
         } else if self.tree_nav.open.is_some() {
             self.close_tree();

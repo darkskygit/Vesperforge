@@ -1384,7 +1384,8 @@ fn render_small(
     let restore = restore_counts_text(dialog);
     let fields = [("Range", dialog.range_summary.clone()), ("Restore", restore), ("Conflicts", "none".to_owned())];
     let field_height = 24.0 + u;
-    let stacked = fields.iter().any(|(_, value)| crate::ui::row::field_row_stacks(ctx.measurer, inner, value));
+    let stacked = fields.iter().any(|(_, value)| crate::ui::row::field_row_stacks(
+        inner, crate::ui::row::FIELD_LABEL_W, ctx.measurer.measure_width(value, TypeRole::Ui.metrics().size, true)));
     let fields_height = fields.len() as f32 * (field_height + if stacked { TypeRole::Ui.metrics().line_height } else { 0.0 });
     let row_h = dialog.file_row_h;
     let rows = dialog.row_order();

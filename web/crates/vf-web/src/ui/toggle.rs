@@ -50,22 +50,6 @@ fn segment_width(measurer: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
 /// the index of the chosen segment, fractional while the thumb slides. Each segment is a hit
 /// region with `action` and its payload.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn segmented(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    surface: ControlSurface,
-    measurer: &dyn TextMeasurer,
-    right: f32,
-    cy: f32,
-    segments: &[(&str, &str)],
-    chosen: usize,
-    selected: f32,
-    action: &str,
-) {
-    segmented_for_pointer(scene, pal, surface, measurer, right, cy, segments, chosen, selected, action, false);
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn segmented_for_pointer(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -203,8 +187,8 @@ mod tests {
     fn page_segmented_track_contrasts_with_both_backgrounds() {
         for pal in [Palette2026::light(), Palette2026::dark()] {
             let mut scene = SceneBuilder::new(200.0, 50.0, 2.0);
-            segmented(&mut scene, &pal, ControlSurface::Paper, &CachedTextMeasurer::new(),
-                190.0, 25.0, &[("All", "all"), ("Active", "active")], 0, 0.0, "test");
+            segmented_for_pointer(&mut scene, &pal, ControlSurface::Paper, &CachedTextMeasurer::new(),
+                190.0, 25.0, &[("All", "all"), ("Active", "active")], 0, 0.0, "test", false);
             let well = pal.page_segmented_well;
             assert!(matches!(scene.finish().commands.first(), Some(DrawCommand::FillRect { rect, color, .. })
                 if rect.h == SEG_H && *color == well.to_css()));

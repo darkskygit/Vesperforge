@@ -156,10 +156,10 @@ pub(crate) fn list_row(
     }
 }
 
-const FIELD_LABEL_W: f32 = 96.0;
+pub(crate) const FIELD_LABEL_W: f32 = 96.0;
 
-pub(crate) fn field_row_stacks(measurer: &dyn TextMeasurer, width: f32, value: &str) -> bool {
-    FIELD_LABEL_W + measurer.measure_width(value, TypeRole::Ui.metrics().size, true) > width
+pub(crate) fn field_row_stacks(width: f32, label_w: f32, control_w: f32) -> bool {
+    label_w + control_w > width
 }
 
 pub(crate) fn field_row(
@@ -213,14 +213,28 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rec
 }
 
 pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, name: &str, control_w: f32, stretch: bool, narrow: bool) -> Rect {
+    rect: Rect, name: &str, control_w: f32, stretch: bool, narrow: bool, mark_target: f32) -> (Rect, Rect) {
     let tm = TypeRole::Ui.metrics();
     let label_w = measure.measure_width(name, tm.size, false);
-    let stack = (narrow && stretch) || label_w + 12.0 + control_w > rect.w;
-    let y = if stack { rect.y } else { rect.y + (rect.h - tm.line_height) * 0.5 };
-    label(scene, rect.x, y, name, pal.fg2, tm, FontWeight::Regular, rect.w);
-    if stack { Rect::new(rect.x, rect.y + tm.line_height + 4.0, if stretch { rect.w } else { control_w }, rect.h) }
-    else { Rect::new(rect.right() - control_w, rect.y, control_w, rect.h) }
+    let stack = (narrow && stretch) || field_row_stacks(rect.w, label_w + 12.0, control_w);
+    let row_h = if stack { tm.line_height.max(mark_target) } else { rect.h };
+    let y = rect.y + (row_h - tm.line_height) * 0.5;
+    let reserved = if mark_target > 0.0 { 6.0 + mark_target * 0.5 } else { 0.0 };
+    let max_label_w = (rect.w - reserved).max(0.0);
+    let shortened;
+    let (shown, shown_w) = if mark_target > 0.0 && label_w > max_label_w {
+        shortened = crate::perm_rules::truncate_middle(measure, name, tm.size, false, max_label_w);
+        (shortened.as_str(), measure.measure_width(&shortened, tm.size, false))
+    } else {
+        (name, label_w)
+    };
+    label(scene, rect.x, y, shown, pal.fg2, tm, FontWeight::Regular, max_label_w);
+    let control = if stack {
+        Rect::new(rect.x, rect.y + row_h + 4.0, if stretch { rect.w } else { control_w }, rect.h)
+    } else {
+        Rect::new(rect.right() - control_w, rect.y, control_w, rect.h)
+    };
+    (control, Rect::new(rect.x, y, shown_w.min(max_label_w), tm.line_height))
 }
 
 pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str) {
@@ -259,35 +273,208 @@ pub(crate) fn plugin_notice(scene: &mut SceneBuilder, pal: &Palette2026, measure
     scene.pop_clip();
 }
 
-pub(crate) fn choice_menu(scene: &mut SceneBuilder, pal: &Palette2026, plates: &mut super::surface::Plates,
-    body: Rect, anchor: Rect, options: &[(&str, &str)], touch: bool, scroll: f32,
-    selected: impl Fn(usize) -> bool) -> (Rect, f32) {
+pub(crate) struct ChoiceMenuLayout {
+    pub bounds: Rect,
+    pub search: Option<Rect>,
+    pub rows: Rect,
+    pub footer: Option<Rect>,
+    pub visible: std::ops::Range<usize>,
+    pub row_h: f32,
+    pub scroll: f32,
+    pub max_scroll: f32,
+}
+
+pub(crate) fn choice_menu_layout(body: Rect, anchor: Rect, count: usize, search: bool,
+    footer: bool, touch: bool, scroll: f32) -> ChoiceMenuLayout {
     let row_h = super::menu::menu_row_height(touch);
-    let w = anchor.w.max(160.0).min((body.w - 16.0).max(1.0));
-    let content_h = 8.0 + row_h * options.len() as f32;
-    let h = content_h.min(body.h);
-    let max_scroll = content_h - h;
-    let scroll = scroll.min(max_scroll);
+    let search_h = if search { row_h + 4.0 } else { 0.0 };
+    let footer_h = if footer { row_h + 4.0 } else { 0.0 };
+    let min_w = if footer { 200.0 } else { 160.0 };
+    let w = anchor.w.max(min_w).min((body.w - 16.0).max(1.0));
+    let content_h = row_h * count.max(1) as f32;
+    let fixed_h = 8.0 + search_h + footer_h;
+    let below = (body.bottom() - anchor.bottom() - 8.0).max(0.0);
+    let above = (anchor.y - body.y - 8.0).max(0.0);
+    let down = below >= fixed_h + 4.0 * row_h || above < fixed_h + row_h && below > above;
+    let available = if down { below } else { above };
+    let h = if available >= fixed_h + row_h {
+        available.min(fixed_h + content_h.min(10.0 * row_h))
+    } else { 0.0 };
+    let rows_h = (h - fixed_h).max(0.0);
+    let max_scroll = content_h - rows_h;
+    let scroll = scroll.clamp(0.0, max_scroll.max(0.0));
     let x = (anchor.right() - w).clamp(body.x + 8.0, (body.right() - w - 8.0).max(body.x + 8.0));
-    let y = if anchor.bottom() + h <= body.bottom() { anchor.bottom() }
-        else { (anchor.y - h).max(body.y) };
-    let rect = Rect::new(x, y, w, h);
-    let prev = scene.layer();
-    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    let y = if down { anchor.bottom() } else { anchor.y - h };
+    let bounds = Rect::new(x, y, w, h);
+    let rows = Rect::new(x + 4.0, y + 4.0 + search_h, w - 8.0, rows_h);
+    let first = (scroll / row_h).floor() as usize;
+    let end = (((scroll + rows_h) / row_h).ceil() as usize).min(count);
+    ChoiceMenuLayout {
+        bounds, rows, row_h, scroll, max_scroll,
+        search: (search && h > 0.0).then(|| Rect::new(rows.x, y + 4.0, rows.w, row_h)),
+        footer: (footer && h > 0.0).then(|| Rect::new(rows.x, rows.bottom() + 4.0, rows.w, row_h)),
+        visible: first.min(end)..end,
+    }
+}
+
+pub(crate) fn choice_menu_surface(scene: &mut SceneBuilder, pal: &Palette2026, plates: &mut super::surface::Plates, rect: Rect) {
     let depth = plates.float_depth(rect);
     super::surface::float(scene, pal, rect, super::surface::FloatKind::Menu, depth, plates);
-    scene.push_clip(rect);
     super::block_hits(scene, rect, "view:menu_body");
-    for (i, (title, key)) in options.iter().enumerate() {
-        let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * row_h - scroll, w - 8.0, row_h);
-        if row.intersect(rect).h <= 0.0 { continue; }
-        let id = format!("view:button:{key}");
-        super::menu::menu_row(scene, pal, row, &id, selected(i), scene.motion(&id).hover);
-        let tm = TypeRole::Ui.metrics();
-        label(scene, row.x + 8.0, row.y + (row.h - tm.line_height) * 0.5, *title, pal.fg1, tm, FontWeight::Regular, row.w - 16.0);
-        super::hit(scene, row, "view:button", *key);
+}
+
+pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, title: &str, badge: Option<&str>, key: Option<&str>, selected: bool) {
+    let id = key.map_or_else(String::new, |key| format!("view:button:{key}"));
+    super::menu::menu_row(scene, pal, rect, &id, selected, scene.motion(&id).hover);
+    let tm = TypeRole::Ui.metrics();
+    let meta = TypeRole::Meta.metrics();
+    let mut end = rect.right() - 8.0;
+    if selected {
+        end -= 18.0;
+        scene.icon(IconId::Check, Rect::new(end + 2.0, rect.y + (rect.h - 14.0) * 0.5, 14.0, 14.0), pal.fg2, ICON_STROKE);
     }
-    scene.pop_clip();
-    scene.set_layer(prev);
-    (rect, max_scroll)
+    if let Some(badge) = badge {
+        let w = measure.measure_width(badge, meta.size, false).min(rect.w * 0.4);
+        end -= w;
+        label(scene, end, rect.y + (rect.h - meta.line_height) * 0.5, badge, pal.fg3, meta, FontWeight::Regular, w);
+        end -= 6.0;
+    }
+    label(scene, rect.x + 8.0, rect.y + (rect.h - tm.line_height) * 0.5, title,
+        pal.fg1, tm, FontWeight::Regular, (end - rect.x - 8.0).max(0.0));
+    if let Some(key) = key { super::hit(scene, rect, "view:button", key); }
+}
+
+fn choice_pill_width(measure: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
+    pointer_size(measure.measure_width(label, TypeRole::Meta.metrics().size, false) + 18.0, touch)
+}
+
+pub(crate) fn choice_pills_width(measure: &dyn TextMeasurer, labels: &[&str], touch: bool) -> f32 {
+    labels.iter().map(|label| choice_pill_width(measure, label, touch) + 4.0).sum::<f32>() - 4.0
+}
+
+pub(crate) fn choice_pills(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, labels: &[(&str, &str)], touch: bool, action: &str, selected: impl Fn(usize) -> bool) {
+    let widths: Vec<_> = labels.iter().map(|(label, _)| choice_pill_width(measure, label, touch)).collect();
+    let mut x = rect.right() - widths.iter().sum::<f32>() - 4.0 * labels.len().saturating_sub(1) as f32;
+    let tm = TypeRole::Meta.metrics();
+    for (i, ((text, key), width)) in labels.iter().zip(widths).enumerate() {
+        let face = Rect::new(x, rect.y + (rect.h - 22.0) * 0.5, width, 22.0);
+        let (fill, ink) = if selected(i) { (pal.fg1, pal.bg1) } else { (pal.well, pal.fg2) };
+        scene.fill_rect(face, fill, R_CHIP);
+        let line = Rect::new(x + 4.0, face.y + (face.h - tm.line_height) * 0.5, width - 8.0, tm.line_height);
+        scene.label(line, *text, ink, tm.size, false, FontWeight::Regular, vf_gpui::scene::TextAlign::Center);
+        super::hit(scene, Rect::new(x, rect.y, width, rect.h), action, *key);
+        x += width + 4.0;
+    }
+}
+
+pub(crate) fn section_summary(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, summary: &str, modified: bool) -> Rect {
+    let tm = TypeRole::Meta.metrics();
+    let mut right = rect.right();
+    if modified {
+        right -= 12.0;
+        scene.dot(right + 5.0, rect.y + rect.h * 0.5, 3.0, pal.accent, 1.0, 0.0);
+    }
+    if !summary.is_empty() {
+        let w = measure.measure_width(summary, tm.size, false).min(rect.w * 0.55);
+        let text = truncate_end(measure, summary, tm.size, false, w);
+        right -= w;
+        section_header(scene, pal, Rect::new(right, rect.y, w, rect.h), &text);
+        right -= 8.0;
+    }
+    Rect { w: (right - rect.x).max(0.0), ..rect }
+}
+
+pub(crate) fn workbench_divider(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    scene.line(rect.x, rect.y, rect.x, rect.bottom(), pal.line, 1.0);
+}
+
+pub(crate) fn workbench_footer(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    scene.fill_rect(rect, pal.bg1, 0.0);
+    scene.line(rect.x, rect.y + 0.5, rect.right(), rect.y + 0.5, pal.line, 1.0);
+}
+
+pub(crate) fn workbench_copy(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, detail: &str) {
+    let tm = TypeRole::Ui.metrics();
+    let meta = TypeRole::Meta.metrics();
+    let detail_h = if detail.is_empty() { 0.0 } else { meta.line_height };
+    let y = rect.y + (rect.h - tm.line_height - detail_h) * 0.5;
+    label(scene, rect.x, y, text, pal.fg1, tm, FontWeight::Regular, rect.w);
+    if !detail.is_empty() {
+        label(scene, rect.x, y + tm.line_height, detail, pal.fg3, meta, FontWeight::Regular, rect.w);
+    }
+}
+
+pub(crate) fn workbench_notice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
+    tone: vf_harness_proto::view::NoticeTone) {
+    use vf_harness_proto::view::NoticeTone;
+    let (fill, line) = match tone {
+        NoticeTone::Info => (pal.well, pal.line),
+        NoticeTone::Warning => (pal.amber_bg, pal.amber_line),
+        NoticeTone::Error => (pal.red_bg, pal.red_line),
+    };
+    scene.fill_rect(rect, fill, R_CHIP);
+    scene.stroke_rect(rect, line, 1.0, R_CHIP, false);
+}
+
+pub(crate) fn workbench_indent(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, depth: u64) {
+    for i in 0..depth {
+        let x = rect.x + i as f32 * 14.0 + 5.0;
+        scene.line(x, rect.y, x, rect.bottom(), pal.line, 1.0);
+    }
+}
+
+pub(crate) fn workbench_modified(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, cy: f32, reset: Option<&str>) {
+    scene.dot(rect.x + rect.w * 0.5, cy, 3.0, pal.accent, 1.0, 0.0);
+    if let Some(reset) = reset {
+        super::hit_with_tooltip(scene, rect, "view:button", reset, "Reset", None);
+    }
+}
+
+pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, title: &str, value: &str, badge: &str) {
+    let tm = TypeRole::Meta.metrics();
+    let caption_w = measure.measure_width(title, tm.size, false).min(rect.w * 0.55);
+    let badge_w = measure.measure_width(badge, tm.size, false).min(rect.w * 0.25);
+    let y = rect.y + (rect.h - tm.line_height) * 0.5;
+    label(scene, rect.x, y, title, pal.fg3, tm, FontWeight::Medium, caption_w);
+    label(scene, rect.x + caption_w + 8.0, y, value, pal.fg2, tm, FontWeight::Regular,
+        (rect.w - caption_w - badge_w - 16.0).max(0.0));
+    label(scene, rect.right() - badge_w, y, badge, pal.fg3, tm, FontWeight::Regular, badge_w);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_menu_stays_on_one_side_with_edge_spacing_and_ten_rows_at_most() {
+        let body = Rect::new(40.0, 60.0, 380.0, 800.0);
+        for (y, touch, count, chrome, opens_down, limited_by_space) in [
+            (80.0, true, 20, true, true, false),
+            (812.0, true, 20, true, false, false),
+            (520.0, true, 20, true, true, true),
+            (560.0, true, 20, true, false, true),
+            (80.0, false, 3, false, true, false),
+        ] {
+            let anchor = Rect::new(255.0, y, 120.0, 44.0);
+            let layout = choice_menu_layout(body, anchor, count, chrome, chrome, touch, 12.0);
+            let bounds = layout.bounds;
+            assert_eq!(bounds.y >= anchor.bottom(), opens_down, "anchor y={y}");
+            assert_eq!(bounds.intersect(anchor).h, 0.0);
+            assert!(bounds.y >= body.y + 8.0 && bounds.bottom() <= body.bottom() - 8.0);
+            let fixed = 8.0 + if chrome { 2.0 * (layout.row_h + 4.0) } else { 0.0 };
+            let max_h = fixed + layout.row_h * count.min(10) as f32;
+            assert_eq!(bounds.h < max_h, limited_by_space, "anchor y={y}");
+            assert_eq!(layout.search.is_some(), chrome);
+            assert_eq!(layout.footer.is_some(), chrome);
+            if let (Some(search), Some(footer)) = (layout.search, layout.footer) {
+                assert!(search.bottom() <= layout.rows.y && layout.rows.bottom() <= footer.y);
+                assert!(footer.bottom() <= bounds.bottom() && footer.h == layout.row_h);
+            }
+            assert_eq!(layout.max_scroll, layout.row_h * count as f32 - layout.rows.h);
+        }
+    }
 }

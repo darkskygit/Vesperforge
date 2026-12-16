@@ -8,7 +8,7 @@ use super::VfWebApp;
 use crate::{
     inspector::RightStageMode,
     state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone, merge_receipts},
-    view_renderer::{document, instance},
+    view_renderer::{ViewButtonAction, document, instance},
 };
 
 const RECEIPT_PAGE: usize = 64;
@@ -70,10 +70,25 @@ pub(crate) struct PluginViewStore {
     pub overflow_scroll: f32,
     pub confirmation: Option<Confirmation>,
     pub pending: Option<(Invocation, bool)>,
+    pub coalesced_next: Option<Invocation>,
+    pub run_after_edit: Option<ViewButtonAction>,
     pub anchor: Option<(String, f32)>,
 }
 
 impl PluginViewStore {
+    pub(super) fn change_scope(&mut self, state: &crate::state::ClientState) {
+        let mut pages = std::mem::take(&mut self.pages);
+        let mut last_update = std::mem::take(&mut self.last_update);
+        let global = |id: &str| state.plugin_registrations.get(id)
+            .is_some_and(|plugin| plugin.origin == vf_harness_proto::ext::Origin::UserGlobal);
+        pages.retain(|plugin, page| {
+            page.request = None;
+            global(plugin)
+        });
+        last_update.retain(|plugin, _| global(plugin));
+        *self = Self { pages, last_update, ..Self::default() };
+    }
+
     pub(super) fn address_loading(&mut self) {
         self.loading.clear();
         self.ready.clear();
@@ -81,6 +96,8 @@ impl PluginViewStore {
         self.refreshed = None;
         self.confirmation = None;
         self.pending = None;
+        self.coalesced_next = None;
+        self.run_after_edit = None;
         self.overflow = false;
         for page in self.pages.values_mut() { page.request = None; }
     }
@@ -108,7 +125,14 @@ impl PluginViewStore {
         slot.receipt_appended.extend(patch.receipt_appended);
         let excess = slot.receipt_appended.len().saturating_sub(RECEIPT_PAGE);
         slot.receipt_appended.drain(..excess);
-        slot.media_receipts.extend(patch.media_receipts);
+        for receipt in patch.media_receipts {
+            if let Some(old) = slot.media_receipts.iter_mut().find(|old| old.call_node_id == receipt.call_node_id) {
+                *old = receipt;
+            } else {
+                slot.media_receipts.push(receipt);
+            }
+        }
+        slot.media_receipts.sort_unstable_by_key(|receipt| (receipt.created_ms, receipt.call_node_id));
         let excess = slot.media_receipts.len().saturating_sub(RECEIPT_PAGE);
         slot.media_receipts.drain(..excess);
     }
@@ -121,6 +145,7 @@ impl VfWebApp {
         }
         self.page_interaction = Default::default();
         self.plugin_views.anchor = None;
+        self.plugin_views.run_after_edit = None;
     }
 
     pub(super) fn restore_plugin_scroll(&mut self) {
@@ -142,8 +167,10 @@ impl VfWebApp {
     }
 
     fn plugin_patch_blocked(&self) -> bool {
-        self.page_interaction.edit.is_some()
-            || self.page_interaction.drag.is_some() || self.page_interaction.menu.is_some()
+        self.page_interaction.edit.as_ref().is_some_and(|(act, _)|
+            act.on_change.is_none() || self.page_interaction.edit_composing)
+            || self.page_interaction.drag.is_some()
+            || self.page_interaction.menu.is_some() && !self.page_frame.live_choice
             || self.plugin_views.overflow || self.plugin_views.confirmation.is_some()
     }
 
@@ -177,8 +204,12 @@ impl VfWebApp {
         if self.plugin_views.confirmation.as_ref().is_some_and(|c| !enabled.contains(&c.call.plugin)) {
             self.plugin_views.confirmation = None;
         }
-        if self.plugin_views.pending.as_ref().is_some_and(|(call, _)| !enabled.contains(&call.plugin)) {
+        if self.state.connection.is_offline()
+            || self.plugin_views.pending.as_ref().is_some_and(|(call, _)| !enabled.contains(&call.plugin))
+            || self.plugin_views.run_after_edit.as_ref().is_some_and(|run| !enabled.contains(&run.plugin_id))
+        {
             self.plugin_views.pending = None;
+            self.plugin_views.run_after_edit = None;
         }
         if let RightStageMode::PluginPanel { plugin_id, view_id, .. } = &self.right_stage
             && !self.state.plugin_pages().any(|(p, view)| &p.plugin_id == plugin_id && &view.id == view_id)
@@ -189,6 +220,11 @@ impl VfWebApp {
             self.diff_scroll_y = 0.0;
             self.plugin_views.parents.clear();
             self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
+        }
+        if self.plugin_views.coalesced_next.as_ref().is_some_and(|call| !enabled.contains(&call.plugin))
+            || self.state.connection.is_offline()
+        {
+            self.plugin_views.coalesced_next = None;
         }
         if !self.plugin_patch_blocked() {
             let ready = std::mem::take(&mut self.plugin_views.ready);
@@ -241,9 +277,14 @@ impl VfWebApp {
         };
         self.plugin_views.refreshed = Some(id.clone());
         if self.plugin_views.loading(&id) || self.plugin_views.ready.contains_key(&id) { return; }
+        let intent = self.request_plugin_view_state(session, id);
+        self.frame_intents.push(intent);
+    }
+
+    fn request_plugin_view_state(&mut self, session_uid: String, plugin_id: String) -> ClientIntent {
         let request = self.state.next_op_id();
-        self.plugin_views.loading.insert(id.clone(), (request.clone(), Default::default()));
-        self.frame_intents.push(ClientIntent::PluginViewState { session_uid: session, plugin_id: id, request });
+        self.plugin_views.loading.insert(plugin_id.clone(), (request.clone(), Default::default()));
+        ClientIntent::PluginViewState { session_uid, plugin_id, request }
     }
 
     pub(super) fn finish_plugin_frame(&mut self) {
@@ -271,7 +312,13 @@ impl VfWebApp {
             PluginRequest::ViewState => {
                 if self.plugin_views.loading.get(&plugin).is_none_or(|(id, _)| id != &request) { return; }
                 let (_, replay) = self.plugin_views.loading.remove(&plugin).unwrap();
-                if status != 200 || payload["plugin_id"].as_str() != Some(&plugin) { return; }
+                if status != 200 || payload["plugin_id"].as_str() != Some(&plugin) {
+                    if self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == plugin) {
+                        self.plugin_views.run_after_edit = None;
+                        self.page_run_error(Some("Could not read the saved settings".into()));
+                    }
+                    return;
+                }
                 self.plugin_views.ready.insert(plugin, (payload, replay));
             }
             PluginRequest::Receipts => {
@@ -290,6 +337,9 @@ impl VfWebApp {
             PluginRequest::UiCall => {
                 if self.plugin_views.pending.as_ref().is_none_or(|(call, _)| call.op != request) { return; }
                 let (call, confirmed) = self.plugin_views.pending.take().unwrap();
+                if status == 401 || status == 0 {
+                    self.plugin_views.coalesced_next = None;
+                }
                 if status == 409 && !confirmed && payload["code"] == "confirm_required"
                     && let Some(reason) = payload["reason"].as_str()
                 {
@@ -297,6 +347,7 @@ impl VfWebApp {
                     self.plugin_views.confirmation = Some(Confirmation { call, reason: reason.into(), confirm_focused: false });
                     intents.push(ClientIntent::BlurComposer);
                 } else if status != 200 || payload["is_error"] == true {
+                    self.plugin_views.run_after_edit = None;
                     let content = (payload["is_error"] == true).then(|| payload["content"].as_str()).flatten()
                         .and_then(|text| text.lines().next()).map(str::trim).filter(|line| !line.is_empty());
                     let text = if let Some(line) = content {
@@ -307,10 +358,31 @@ impl VfWebApp {
                             .unwrap_or("Plugin action failed").into()
                     };
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
+                } else {
+                    self.dispatch_coalesced_plugin_call(intents);
+                    if self.plugin_views.pending.is_none()
+                        && self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == call.plugin)
+                    {
+                        self.plugin_views.ready.remove(&call.plugin);
+                        intents.push(self.request_plugin_view_state(call.session, call.plugin));
+                    }
                 }
             }
         }
+        self.dispatch_coalesced_plugin_call(intents);
         self.needs_rerender = true;
+    }
+
+    pub(super) fn dispatch_coalesced_plugin_call(&mut self, intents: &mut Vec<ClientIntent>) {
+        if self.plugin_views.pending.is_some() || self.plugin_views.confirmation.is_some() { return; }
+        let Some(call) = self.plugin_views.coalesced_next.take() else { return; };
+        if self.state.connection == ConnectionStatus::Connected
+            && self.state.plugin_enabled(&call.plugin)
+            && (call.session.is_empty() || self.state.session.as_ref().is_some_and(|s| s.uid == call.session))
+        {
+            intents.push(call.intent(false));
+            self.plugin_views.pending = Some((call, false));
+        }
     }
 
     fn apply_plugin_view_state(&mut self, plugin: String, mut payload: Value, replay: PluginViewPatch) {
@@ -324,8 +396,30 @@ impl VfWebApp {
             self.state.boundary.service_health(&plugin, health);
         }
         *data = payload;
-        self.plugin_views.last_update.insert(plugin, self.local_clock_ms);
+        self.plugin_views.last_update.insert(plugin.clone(), self.local_clock_ms);
         self.state.apply_plugin_view_patch(replay);
+        if self.plugin_views.pending.is_none() && self.plugin_views.confirmation.is_none()
+            && self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == plugin)
+            && let Some(mut run) = self.plugin_views.run_after_edit.take()
+        {
+            let current = match &self.global.route {
+                Some(crate::global_stage::GlobalRoute::Page { plugin: active, view, param }) if *active == plugin =>
+                    Some((view, param)),
+                None => match &self.right_stage {
+                    RightStageMode::PluginPanel { plugin_id, view_id, param } if *plugin_id == plugin => Some((view_id, param)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((view_id, param)) = current && instance(&plugin, view_id, param.as_deref()) == run.instance_id
+                && let Some(view) = self.state.plugin_registrations[&plugin].views.iter().find(|view| view.id == *view_id)
+            {
+                run.doc = std::sync::Arc::new(document(&self.state, &plugin, view, param.as_deref()));
+                let mut intents = Vec::new();
+                self.activate_view_action(run, &mut intents);
+                self.frame_intents.extend(intents);
+            }
+        }
     }
 
     pub(super) fn confirm_plugin_call(&mut self, intents: &mut Vec<ClientIntent>) {

@@ -141,7 +141,7 @@ fn island_text() -> vf_gpui::text::TypeMetrics {
     type_metrics(ISLAND_TEXT_BASE, TypeStep::Base)
 }
 
-fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
+pub(crate) fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
     let tm = island_text();
     let text_w = if text.is_empty() {
         0.0

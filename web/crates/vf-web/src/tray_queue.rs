@@ -56,6 +56,7 @@ pub struct QueueRow {
     pub text: String,
     pub images: usize,
     pub editing: bool,
+    pub plugin_run: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +100,7 @@ pub fn rows_for(draft: &BranchDraft) -> Vec<QueueRow> {
         text: first_line(&s.text),
         images: 0,
         editing: false,
+        plugin_run: false,
     });
     let queued = draft.queued.iter().map(|q| QueueRow {
         key: format!("queued:{}", q.id),
@@ -111,6 +113,7 @@ pub fn rows_for(draft: &BranchDraft) -> Vec<QueueRow> {
         text: first_line(&q.text),
         images: q.attachments.len(),
         editing: draft.editing_queue_id.as_deref() == Some(q.id.as_str()),
+        plugin_run: q.plugin_run.is_some(),
     });
     sent.chain(queued).collect()
 }
@@ -447,7 +450,7 @@ fn draw_row(
     if row.kind == QueueRowKind::Sent || !show_slot {
         return;
     }
-    let first = if row.kind == QueueRowKind::Paused || !steerable {
+    let first = if row.kind == QueueRowKind::Paused || !steerable || row.plugin_run {
         ("composer:queue_send_now", "Send now")
     } else {
         ("composer:queue_steer", "Steer now")
@@ -459,6 +462,10 @@ fn draw_row(
     ];
     let mut kx = slot_left;
     for (icon, action, label) in keys {
+        if row.plugin_run && (action == "composer:queue_edit" || steerable && action == "composer:queue_send_now") {
+            kx += 22.0;
+            continue;
+        }
         let key = Rect::new(kx, cy - 11.0, 22.0, 22.0);
         icon_button(scene, pal, key, ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() },
             icon, ButtonHit::new(action, &row.id), (label, None));
@@ -478,6 +485,7 @@ mod tests {
                     id: format!("q-{i}"),
                     text: format!("follow up {i}\nsecond line"),
                     attachments: Vec::new(),
+                    plugin_run: None,
                 })
                 .collect(),
             sent_steers: (0..sent)

@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 
 use axum::{ServiceExt, body::{Body, to_bytes}, http::{Request, StatusCode}};
@@ -84,6 +84,7 @@ while IFS= read -r line; do
             case "$line" in *'"name":"ha_call_service"'*) count=$((count + 1));; esac
             reply "$id" "{\"content\":\"$count\"}"
             ;;
+        *'"name":"costly"'*) reply "$id" '{"content":"Audio review completed"}' ;;
         *'"name":"generate"'*)
             reply "$id" '{"content":"queued","task":{"service":"vf.image","idempotency_key":"fixture","endpoint_path":"/vf/v1/image-jobs","request":{}}}'
             ;;
@@ -95,6 +96,7 @@ done
 struct Scripted {
     stages: Mutex<VecDeque<Value>>,
     queued: u64,
+    model_calls: Arc<AtomicUsize>,
     offered: Arc<Mutex<Vec<String>>>,
     submitted: Arc<Mutex<Vec<Value>>>,
 }
@@ -149,6 +151,7 @@ impl Model for Scripted {
         -> BoxFuture<'a, Result<ModelTurn, ModelError>>
     {
         Box::pin(async move {
+            self.model_calls.fetch_add(1, Ordering::Relaxed);
             self.offered.lock().unwrap().clone_from(&req.tools.iter().map(|tool| tool.name.clone()).collect());
             let mut turn = ModelTurn { text: "done".into(), ..Default::default() };
             if let Some(Message::User { text, .. }) = req.messages.last()
@@ -185,10 +188,14 @@ impl Fixture {
     }
 
     async fn with_full_team(model: Scripted, full_team: bool) -> Self {
+        Self::with_manifest(model, full_team, MANIFEST).await
+    }
+
+    async fn with_manifest(model: Scripted, full_team: bool, manifest: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join(".vf")).unwrap();
-        std::fs::write(workspace.join(".vf/plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(workspace.join(".vf/plugin.toml"), manifest).unwrap();
         support::write_executable(&workspace.join(".vf/worker"), SERVICE, 0o700);
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
@@ -235,6 +242,70 @@ impl Fixture {
 
     fn count(&self, file: &str, sql: &str) -> i64 {
         rusqlite::Connection::open(self.data.join(file)).unwrap().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn workbench_snapshot_and_direct_run_share_the_manifest() {
+    let model = Scripted::default();
+    let model_calls = model.model_calls.clone();
+    let fixture = Fixture::with_manifest(model, false,
+        include_str!("../../../web/fixtures/plugins/workbench.toml")).await;
+    let workspace = fixture.kernel.session_workspace(&fixture.addr.session).unwrap();
+    let sources: Vec<_> = ["Studio mix", "Broadcast", "Field recorder", "Guest microphone", "Interview mix",
+        "Music bed", "Room recording", "Telephone", "Web stream"].into_iter().enumerate()
+        .map(|(i, label)| json!({"value": if i == 0 { "studio".into() } else { i.to_string() },
+            "label": label, "badge": match i { 0 => Some("default"), 1 => Some("shared"), _ => None }}))
+        .collect();
+    fixture.kernel.plugin_documents(ID, Some(&workspace)).unwrap().put("review", "setup", None, json!({
+        "sources": sources,
+        "rows": [
+            {"id":"speech","kind":"caption","label":"Speech","value":"Interview tracks","badge":"pinned","depth":0},
+            {"id":"room","kind":"caption","label":"Room tone","value":"Ambience","depth":1},
+            {"id":"mode","kind":"mode","label":"Mix","value":"stereo","depth":1},
+            {"id":"source","kind":"caption","label":"Recording","value":"Stereo","depth":2},
+            {"id":"channels","kind":"field","label":"Channels","value":["l"],"modified":true,"depth":2},
+            {"id":"monitor","kind":"field","label":"Monitor","value":["l","r"],"modified":false,"depth":2},
+            {"id":"preview","kind":"field","label":"Reference channel balance for the headphone preview","value":["r"],"depth":3,"notice":true},
+            {"id":"missing","kind":"notice","depth":3}
+        ]
+    })).unwrap();
+    let mut events = fixture.kernel.subscribe(&fixture.addr, Cursor::Live).unwrap();
+    let view_state = loop {
+        let (status, state) = fixture.request("GET", "view-state", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        if state["service_health"]["state"] == "running" { break state; }
+        assert!(events.next().await.is_some(), "workbench service must start");
+    };
+    let mut plugins = fixture.kernel.snapshot(&fixture.addr).unwrap().plugins;
+    assert_eq!(plugins.len(), 1);
+    let registration = plugins[0].as_object_mut().unwrap();
+    registration.remove("plugin_path");
+    registration.remove("manifest_path");
+    let footer = &registration["views"][0]["spec"]["footer"]["primary"]["action"];
+    assert_eq!(footer["kind"], "run");
+    fixture.kernel.dispatch(KernelCommand::RunPluginTool {
+        addr: fixture.addr.clone(), op: OpId("workbench-run".into()), plugin: ID.into(),
+        tool: footer["tool"].as_str().unwrap().into(),
+        args: footer["args"].clone(), summary: footer["summary"].as_str().unwrap().into(),
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase, .. } = events.next().await.unwrap().ev {
+            if phase == RunPhase::Done { break; }
+            assert!(matches!(phase, RunPhase::Running | RunPhase::Parked), "{phase:?}");
+        }
+    }
+    assert_eq!(model_calls.load(Ordering::Relaxed), 0);
+    assert!(fixture.kernel.snapshot(&fixture.addr).unwrap().nodes.iter().any(|node|
+        node.body.contains("Audio review completed")));
+    fixture.kernel.shutdown().await;
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&json!({
+        "plugin": plugins.remove(0), "view_state": view_state,
+    })).unwrap());
+    if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
+        std::fs::write(PathBuf::from(dir).join("workbench.json"), rendered).unwrap();
+    } else {
+        assert_eq!(rendered, include_str!("../../../web/fixtures/plugins/workbench.json"));
     }
 }
 

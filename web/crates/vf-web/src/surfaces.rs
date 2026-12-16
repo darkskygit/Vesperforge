@@ -185,7 +185,10 @@ impl SurfaceId {
         match self {
             Self::SecurityDialog => {}
             Self::ApprovalDialog => app.approval_dialog_open = false,
-            Self::PluginConfirmation => app.plugin_views.confirmation = None,
+            Self::PluginConfirmation => {
+                app.plugin_views.confirmation = None;
+                app.plugin_views.run_after_edit = None;
+            }
             Self::Rollback => app.close_rollback(),
             Self::IrreversibleRevertDialog => app.irreversible_revert_dialog = None,
             Self::ApplyDialog => app.apply_dialog = None,

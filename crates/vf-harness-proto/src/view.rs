@@ -37,6 +37,40 @@ pub struct PluginView {
 #[serde(deny_unknown_fields)]
 pub struct ViewSpec {
     pub sections: Vec<ViewNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar: Vec<ViewNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer: Option<ViewFooter>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFooter {
+    pub summary: String,
+    pub detail: Option<String>,
+    pub issue_action: Option<Box<ViewNode>>,
+    pub primary: Box<ViewNode>,
+    #[serde(default)]
+    pub secondary: Vec<ViewNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeTone {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewNotice {
+    pub tone: NoticeTone,
+    pub text: String,
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<ViewNode>,
+    pub when: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +104,17 @@ pub enum OpenTarget {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewAction {
     Invoke { tool: String, args: Option<String> },
+    Run { tool: String, args: RunArgs, summary: String },
     SetLocal { key: String, value: Option<String> },
     Open { target: OpenTarget },
     Compose { text: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RunArgs {
+    Object(serde_json::Map<String, Value>),
+    Expression(String),
 }
 
 impl ViewAction {
@@ -90,6 +132,8 @@ impl ViewAction {
 pub struct ChoiceOption {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +141,12 @@ pub struct ChoiceOption {
 pub enum ViewNode {
     Section {
         title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        modified: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
         #[serde(default)]
         collapsible: bool,
         #[serde(default)]
@@ -114,7 +164,10 @@ pub enum ViewNode {
         group_by: Option<String>,
         #[serde(default)]
         layout: ListLayout,
-        template: Box<ViewNode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        template: Option<Box<ViewNode>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        templates: Vec<ViewNode>,
     },
     Item {
         title: String,
@@ -129,11 +182,33 @@ pub enum ViewNode {
         #[serde(skip_serializing_if = "Option::is_none")]
         progress_text: Option<String>,
         action: Option<ViewAction>,
-        trailing: Option<Box<ViewNode>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<ViewNode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
     },
     Field {
         label: String,
         control: Box<ViewNode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notice: Option<ViewNotice>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        modified: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        on_reset: Option<ViewAction>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        indent: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
+    Notice(ViewNotice),
+    Caption {
+        label: String,
+        value: String,
+        badge: Option<String>,
+        action: Option<ViewAction>,
+        indent: Option<String>,
+        when: Option<String>,
     },
     Image {
         src: String,
@@ -151,6 +226,12 @@ pub enum ViewNode {
         options_source: Option<String>,
         #[serde(default)]
         multiple: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clearable: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        footer_actions: Vec<ViewNode>,
         on_change: ViewAction,
     },
     Number {
@@ -160,6 +241,10 @@ pub enum ViewNode {
         step: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clearable: bool,
         on_change: ViewAction,
     },
     Input {
@@ -170,22 +255,37 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mono: bool,
         on_submit: ViewAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        on_change: Option<ViewAction>,
     },
     Button {
         label: String,
         #[serde(default)]
         primary: bool,
         action: ViewAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
     },
 }
 
 impl ViewNode {
+    pub fn when(&self) -> Option<&str> {
+        match self {
+            Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
+            | Self::Caption { when, .. } | Self::Button { when, .. } => when.as_deref(),
+            Self::Notice(notice) => notice.when.as_deref(),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Self::Section { .. } => "section",
             Self::List { .. } => "list",
             Self::Item { .. } => "item",
             Self::Field { .. } => "field",
+            Self::Notice(_) => "notice",
+            Self::Caption { .. } => "caption",
             Self::Image { .. } => "image",
             Self::Toggle { .. } => "toggle",
             Self::Choice { .. } => "choice",
@@ -215,66 +315,124 @@ fn invalid(pointer: &str, message: impl ToString) -> ViewValidationError {
 }
 
 pub fn validate_view_spec(spec: &ViewSpec) -> Check {
-    check_view_tools(spec, |_| false)
+    check_view_tools(spec, |_| false, |_| true)
 }
 
-pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool) -> Check {
+pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
+    runnable: impl Fn(&str) -> bool) -> Check {
+    let tools = |name: &str| (costly(name), runnable(name));
     if spec.sections.is_empty() {
         return Err(invalid("/sections", "expected at least one section"));
     }
     let mut counts = (0, false);
     for (i, section) in spec.sections.iter().enumerate() {
-        check_node(section, &format!("/sections/{i}"), &["section"], 1, &mut counts, &costly)?;
+        check_node(section, &format!("/sections/{i}"), &["section"], 1, &mut counts, &tools)?;
+    }
+    for (i, node) in spec.sidebar.iter().enumerate() {
+        check_node(node, &format!("/sidebar/{i}"),
+            &["section", "list", "item", "field", "image", "input", "notice", "caption"],
+            1, &mut counts, &tools)?;
+    }
+    if let Some(footer) = &spec.footer {
+        check_text(Some(&footer.summary), "/footer/summary")?;
+        check_text(footer.detail.as_deref(), "/footer/detail")?;
+        for (field, control) in [("primary", Some(footer.primary.as_ref())),
+            ("issue_action", footer.issue_action.as_deref())]
+        {
+            if let Some(control) = control {
+                check_node(control, &format!("/footer/{field}"), &["button"], 1, &mut counts, &tools)?;
+            }
+        }
+        check_controls(&footer.secondary, "/footer/secondary", &["button"], 1, &mut counts, &tools)?;
     }
     Ok(())
 }
 
+const MAX_VIEW_DEPTH: usize = 6;
+
+fn check_text(value: Option<&str>, path: &str) -> Check {
+    value.map_or(Ok(()), |s| parts(s).map(|_| ()).map_err(|e| invalid(path, e)))
+}
+
+fn check_binding(value: &str, path: &str) -> Check {
+    parse_expr(value, &EvalBudget::default()).map(|_| ()).map_err(|err| invalid(path, err))
+}
+
+fn check_controls(controls: &[ViewNode], path: &str, allowed: &[&str], depth: usize,
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    if controls.len() > 3 {
+        return Err(invalid(path, "expected at most three actions"));
+    }
+    for (i, control) in controls.iter().enumerate() {
+        check_node(control, &format!("{path}/{i}"), allowed, depth, counts, tools)?;
+    }
+    Ok(())
+}
+
+fn check_notice(notice: &ViewNotice, path: &str, depth: usize,
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    check_text(Some(&notice.text), &format!("{path}/text"))?;
+    check_text(notice.detail.as_deref(), &format!("{path}/detail"))?;
+    if let Some(when) = &notice.when { check_binding(when, &format!("{path}/when"))?; }
+    check_controls(&notice.actions, &format!("{path}/actions"), &["button"], depth + 1, counts, tools)
+}
+
 fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
-    counts: &mut (usize, bool), costly: &impl Fn(&str) -> bool) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
     counts.0 += 1;
-    if depth > 4 || counts.0 > 2000 || !allowed.contains(&node.kind()) {
+    if depth > MAX_VIEW_DEPTH || counts.0 > 2000 || !allowed.contains(&node.kind()) {
         return Err(invalid(path, format!("{} is not allowed here", node.kind())));
     }
     let child = |node, suffix: &str, allowed: &[&str], counts: &mut (usize, bool)| {
-        check_node(node, &format!("{path}/{suffix}"), allowed, depth + 1, counts, costly)
+        check_node(node, &format!("{path}/{suffix}"), allowed, depth + 1, counts, tools)
     };
     let action = |action: &ViewAction, field: &str| {
-        check_action(action, &format!("{path}/{field}"), costly)
+        let path = format!("{path}/{field}");
+        if matches!(action, ViewAction::Run { .. })
+            && !(field == "action" && matches!(node, ViewNode::Button { .. } | ViewNode::Item { .. }))
+        {
+            return Err(invalid(&path, "run requires an explicit button or item click"));
+        }
+        check_action(action, &path, tools)
     };
-    let binding = |s: &str, field: &str| {
-        parse_expr(s, &EvalBudget::default())
-            .map(|_| ()).map_err(|err| invalid(&format!("{path}/{field}"), err))
-    };
-    let text = |s: Option<&str>, field: &str| {
-        s.map_or(Ok(()), |s| parts(s).map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e)))
-    };
+    let binding = |s: &str, field: &str| check_binding(s, &format!("{path}/{field}"));
+    let text = |s: Option<&str>, field: &str| check_text(s, &format!("{path}/{field}"));
+    if !matches!(node, ViewNode::Notice(_)) && let Some(when) = node.when() { binding(when, "when")?; }
     match node {
-        ViewNode::Section { title, actions, children, .. } => {
+        ViewNode::Section { title, summary, modified, actions, children, .. } => {
             text(title.as_deref(), "title")?;
-            if actions.len() > 3 {
-                return Err(invalid(&format!("{path}/actions"), "expected at most three actions"));
-            }
-            for (i, control) in actions.iter().enumerate() {
-                child(control, &format!("actions/{i}"), &["button", "choice", "toggle"], counts)?;
-            }
+            text(summary.as_deref(), "summary")?;
+            if let Some(modified) = modified { binding(modified, "modified")?; }
+            check_controls(actions, &format!("{path}/actions"), &["button", "choice", "toggle"],
+                depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
-                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input"], counts)?;
+                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "caption"], counts)?;
             }
         }
-        ViewNode::List { source, key, empty, group_by, template, .. } => {
+        ViewNode::List { source, key, empty, group_by, layout, template, templates } => {
             binding(source, "source")?;
             for (expr, name) in [(key, "key"), (group_by, "group_by")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
             text(empty.as_deref(), "empty")?;
-            child(template, "template", &["item"], counts)?;
-            if let ViewNode::Item { title, .. } = template.as_ref()
-                && !parts(title).is_ok_and(|p| p.iter().any(|s| matches!(s, TemplateSegment::Expr(_))))
-            {
-                return Err(invalid(&format!("{path}/template/title"), "expected a data binding"));
+            if template.is_none() && templates.is_empty() {
+                return Err(invalid(&format!("{path}/templates"), "expected a row template"));
+            }
+            if let Some(template) = template {
+                child(template, "template", &["item"], counts)?;
+                if let ViewNode::Item { title, .. } = template.as_ref()
+                    && !parts(title).is_ok_and(|p| p.iter().any(|s| matches!(s, TemplateSegment::Expr(_))))
+                {
+                    return Err(invalid(&format!("{path}/template/title"), "expected a data binding"));
+                }
+            }
+            let kinds: &[_] = if *layout == ListLayout::Tiles { &["item"] }
+                else { &["field", "item", "notice", "caption"] };
+            for (i, template) in templates.iter().enumerate() {
+                child(template, &format!("templates/{i}"), kinds, counts)?;
             }
         }
-        ViewNode::Item { title, subtitle, image, status, leading, value, progress, progress_text, action: click, trailing } => {
+        ViewNode::Item { title, subtitle, image, status, leading, value, progress, progress_text, action: click, actions, .. } => {
             for (value, field) in [(Some(title.as_str()), "title"), (subtitle.as_deref(), "subtitle"),
                 (image.as_deref(), "image"), (status.as_deref(), "status"), (leading.as_deref(), "leading"),
                 (value.as_deref(), "value"), (progress_text.as_deref(), "progress_text")] {
@@ -287,13 +445,32 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             }
             if let Some(value) = progress { binding(value, "progress")?; }
             if let Some(click) = click { action(click, "action")?; }
-            if let Some(control) = trailing {
-                child(control, "trailing", &["toggle", "number", "button", "choice"], counts)?;
-            }
+            check_controls(actions, &format!("{path}/actions"), &["toggle", "number", "button", "choice"],
+                depth + 1, counts, tools)?;
         }
-        ViewNode::Field { label, control } => {
+        ViewNode::Field { label, control, notice, modified, on_reset, indent, .. } => {
             text(Some(label), "label")?;
             child(control, "control", &["toggle", "choice", "number", "input", "button"], counts)?;
+            for (expr, name) in [(modified, "modified"), (indent, "indent")] {
+                if let Some(expr) = expr { binding(expr, name)?; }
+            }
+            if let Some(reset) = on_reset { action(reset, "on_reset")?; }
+            if let Some(notice) = notice {
+                counts.0 += 1;
+                let notice_path = format!("{path}/notice");
+                if depth == MAX_VIEW_DEPTH || counts.0 > 2000 {
+                    return Err(invalid(&notice_path, "notice is not allowed here"));
+                }
+                check_notice(notice, &notice_path, depth + 1, counts, tools)?;
+            }
+        }
+        ViewNode::Notice(notice) => check_notice(notice, path, depth, counts, tools)?,
+        ViewNode::Caption { label, value, badge, action: click, indent, .. } => {
+            text(Some(label), "label")?;
+            text(Some(value), "value")?;
+            text(badge.as_deref(), "badge")?;
+            if let Some(indent) = indent { binding(indent, "indent")?; }
+            if let Some(click) = click { action(click, "action")?; }
         }
         ViewNode::Image { src, aspect } => {
             text(Some(src), "src")?;
@@ -305,16 +482,18 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             binding(value, "value")?;
             action(on_change, "on_change")?;
         }
-        ViewNode::Choice { value, options, options_source, on_change, .. } => {
+        ViewNode::Choice { value, options, options_source, on_change, placeholder, footer_actions, .. } => {
             binding(value, "value")?;
             if let Some(source) = options_source {
                 binding(source, "options_source")?;
             } else if options.is_empty() {
                 return Err(invalid(&format!("{path}/options"), "expected at least one option"));
             }
+            text(placeholder.as_deref(), "placeholder")?;
+            check_controls(footer_actions, &format!("{path}/footer_actions"), &["button"], depth + 1, counts, tools)?;
             action(on_change, "on_change")?;
         }
-        ViewNode::Number { value, min, max, step, unit, on_change } => {
+        ViewNode::Number { value, min, max, step, unit, on_change, placeholder, .. } => {
             binding(value, "value")?;
             for (bound, name) in [(min, "min"), (max, "max"), (step, "step")] {
                 if bound.is_some_and(|n| !n.is_finite() || name == "step" && n <= 0.0) {
@@ -325,14 +504,16 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 return Err(invalid(&format!("{path}/max"), "expected max greater than min"));
             }
             text(unit.as_deref(), "unit")?;
+            text(placeholder.as_deref(), "placeholder")?;
             action(on_change, "on_change")?;
         }
-        ViewNode::Input { value, placeholder, on_submit, .. } => {
+        ViewNode::Input { value, placeholder, on_submit, on_change, .. } => {
             binding(value, "value")?;
             text(placeholder.as_deref(), "placeholder")?;
             action(on_submit, "on_submit")?;
+            if let Some(change) = on_change { action(change, "on_change")?; }
         }
-        ViewNode::Button { label, primary, action: click } => {
+        ViewNode::Button { label, primary, action: click, .. } => {
             text(Some(label), "label")?;
             if *primary && std::mem::replace(&mut counts.1, true) {
                 return Err(invalid(&format!("{path}/primary"), "only one primary button is allowed"));
@@ -343,17 +524,24 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     Ok(())
 }
 
-fn check_action(action: &ViewAction, path: &str, costly: &impl Fn(&str) -> bool) -> Check {
+fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool, bool)) -> Check {
     let expr = |value: &str, field: &str| parse_expr(value, &EvalBudget::default())
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
     let text = |value: &str, field: &str| parts(value)
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
     match action {
         ViewAction::Invoke { tool, args } => {
-            if tool.is_empty() || costly(tool) {
+            if tool.is_empty() || tools(tool).0 {
                 return Err(invalid(&format!("{path}/tool"), "expected a tool that can run from a page"));
             }
             args.as_deref().map_or(Ok(()), |s| expr(s, "args"))
+        }
+        ViewAction::Run { tool, args, summary } => {
+            if tool.trim().is_empty() || !tools(tool).1 {
+                return Err(invalid(&format!("{path}/tool"), "expected a costly tool that allows a direct run"));
+            }
+            if let RunArgs::Expression(args) = args { expr(args, "args")?; }
+            text(summary, "summary")
         }
         ViewAction::SetLocal { key, value } => {
             if key.trim().is_empty() { return Err(invalid(&format!("{path}/key"), "expected a local key")); }
@@ -478,6 +666,75 @@ impl PluginView {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn run_requires_an_explicit_click_and_an_eligible_tool() {
+        let run = json!({"kind":"run","tool":"analyze","args":{"mix":"studio"},"summary":"Analyze {name}"});
+        let spec = |children: Value, actions: Value| -> ViewSpec {
+            serde_json::from_value(json!({"sections":[{"kind":"section",
+                "children":children, "actions":actions}]})).unwrap()
+        };
+        let button = json!({"kind":"button","label":"Analyze","action":run});
+        let item = json!({"kind":"item","title":"Mix","action":run});
+        let valid = spec(json!([item]), json!([button]));
+        assert!(check_view_tools(&valid, |_| true, |name| name == "analyze").is_ok());
+        assert_eq!(check_view_tools(&valid, |_| true, |_| false).unwrap_err().pointer,
+            "/sections/0/actions/0/action/tool");
+        let encoded = serde_json::to_value(&valid).unwrap();
+        assert_eq!(encoded["sections"][0]["actions"][0]["action"], run);
+        for (node, suffix) in [
+            (json!({"kind":"input","value":"null","on_submit":run}), "on_submit"),
+            (json!({"kind":"input","value":"null","on_change":run,
+                "on_submit":{"kind":"set_local","key":"draft"}}), "on_change"),
+            (json!({"kind":"field","label":"Mix","control":{"kind":"number","value":"0","on_change":run}}), "control/on_change"),
+            (json!({"kind":"field","label":"Mix","on_reset":run,
+                "control":{"kind":"toggle","value":"true","on_change":{"kind":"set_local","key":"draft"}}}), "on_reset"),
+            (json!({"kind":"caption","label":"Mix","value":"Stereo","action":run}), "action"),
+        ] {
+            assert_eq!(validate_view_spec(&spec(json!([node]), json!([]))).unwrap_err().pointer,
+                format!("/sections/0/children/0/{suffix}"));
+        }
+    }
+
+    #[test]
+    fn validates_workbench_nodes_and_nested_bindings() {
+        let set = json!({"kind":"set_local","key":"selection"});
+        let button = json!({"kind":"button","label":"Reset","when":"true","action":set});
+        let mut wire = json!({
+            "sections":[{"kind":"section","when":"true","summary":"{name}","modified":"$doc.changed","children":[]}],
+            "sidebar":[{"kind":"list","source":"$doc.rows","templates":[
+                {"kind":"caption","label":"Track","value":"{$item.name}","indent":"$item.depth","when":"$item.caption"},
+                {"kind":"field","label":"Filter","indent":"$item.depth","modified":"true","on_reset":set,
+                    "notice":{"tone":"warning","text":"Missing source","when":"true","actions":[button]},
+                    "control":{"kind":"choice","value":"$item.selection","placeholder":"{$item.default}",
+                        "clearable":true,"options":[{"value":"shared","label":"Shared","badge":"shared"}],
+                        "footer_actions":[button],"on_change":set}},
+                {"kind":"notice","tone":"info","text":"Review","detail":"Ready","when":"false"}
+            ]}],
+            "footer":{"summary":"2 tracks","detail":"1 minute","primary":button,"issue_action":button,
+                "secondary":[button]}
+        });
+        let spec: ViewSpec = serde_json::from_value(wire.clone()).unwrap();
+        assert!(validate_view_spec(&spec).is_ok());
+        assert_eq!(serde_json::from_value::<ViewSpec>(serde_json::to_value(&spec).unwrap()).unwrap(), spec);
+        for (pointer, bad) in [
+            ("/sections/0/when", json!("(")),
+            ("/sidebar/0/source", json!("(")),
+            ("/sidebar/0/templates/0/indent", json!("(")),
+            ("/sidebar/0/templates/1/notice/when", json!("(")),
+            ("/sidebar/0/templates/1/control/placeholder", json!("{(")),
+            ("/sidebar/0/templates/1/control/footer_actions", json!([{"kind":"section"}])),
+            ("/footer/primary", json!({"kind":"section"})),
+        ] {
+            let slot = wire.pointer_mut(pointer).unwrap();
+            let original = std::mem::replace(slot, bad);
+            let spec: ViewSpec = serde_json::from_value(wire.clone()).unwrap();
+            assert!(validate_view_spec(&spec).unwrap_err().pointer.starts_with(pointer), "{pointer}");
+            *wire.pointer_mut(pointer).unwrap() = original;
+        }
+        let old_item = json!({"kind":"item","title":"Track","trailing":{"kind":"button","label":"Reset","action":set}});
+        assert!(serde_json::from_value::<ViewNode>(old_item).is_err());
+    }
 
     #[test]
     fn rejects_nodes_outside_the_page_matrix() {

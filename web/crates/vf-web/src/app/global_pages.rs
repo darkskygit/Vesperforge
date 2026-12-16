@@ -187,6 +187,8 @@ impl VfWebApp {
         if self.global.route == route {
             return;
         }
+        self.discard_opening_page_runs();
+        self.plugin_views.run_after_edit = None;
         if self.global.route.is_none() {
             self.global.origin = self.active_rail_uid().map(str::to_owned);
         }

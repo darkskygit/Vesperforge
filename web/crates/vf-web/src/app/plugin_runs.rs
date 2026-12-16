@@ -1,0 +1,448 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vf_harness_proto::{
+    events::KernelCommand,
+    tree::{OpId, SessionAddr},
+};
+
+use super::VfWebApp;
+use crate::state::{ClientIntent, ConnectionStatus, PermissionMode, ToastMessage, ToastTone};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PluginRunRequest {
+    pub op: String,
+    pub instance: String,
+    pub action: String,
+    pub plugin: String,
+    pub tool: String,
+    pub args: Value,
+    pub summary: String,
+}
+
+pub(super) enum PageRun {
+    Opening(PluginRunRequest),
+    Active { request: PluginRunRequest, addr: SessionAddr, id: Option<i64>, stop: bool, opened: bool },
+}
+
+impl VfWebApp {
+    fn page_session_addr(&self) -> Option<SessionAddr> {
+        let session = self.state.session.as_ref()?;
+        if session.uid.is_empty() || self.team.is_some()
+            || self.global.route.is_some() && self.global.origin.as_deref() != Some(session.uid.as_str())
+        {
+            return None;
+        }
+        Some(SessionAddr {
+            session: session.uid.clone(),
+            branch: self.state.active_branch_id()?.to_owned(),
+        })
+    }
+
+    fn page_run_addr(&self) -> Option<SessionAddr> {
+        let session = self.state.session.as_ref()?;
+        if session.archived || self.state.is_read_only_member()
+            || self.state.permissions.is_some_and(|p| p.mode == PermissionMode::Plan)
+            || self.global.route.is_some() && self.global_origin().is_none()
+        {
+            return None;
+        }
+        self.page_session_addr()
+    }
+
+    fn page_run_allowed(&self, plugin: &str) -> bool {
+        !self.address_loading && self.state.connection == ConnectionStatus::Connected
+            && self.state.plugin_enabled(plugin)
+    }
+
+    pub(crate) fn page_run_action(&self, instance: &str) -> Option<(&str, crate::view_renderer::PageRunPhase)> {
+        use crate::view_renderer::PageRunPhase;
+        if let Some(PageRun::Opening(run)) = self.page_runs.get(instance) {
+            return Some((run.action.as_str(), PageRunPhase::Opening));
+        }
+        let addr = self.page_session_addr()?;
+        if let Some(PageRun::Active { addr: active, request, .. }) = self.page_runs.get(instance)
+            && *active == addr
+        {
+            return Some((&request.action, PageRunPhase::Running));
+        }
+        let queued = self.composer.queued_plugin_run(&addr.session, &addr.branch, instance)?;
+        queued.plugin_run.as_ref().map(|run| (run.action.as_str(), PageRunPhase::Queued))
+    }
+
+    pub(super) fn start_page_run(&mut self, run: PluginRunRequest, intents: &mut Vec<ClientIntent>) {
+        if !self.page_run_allowed(&run.plugin) || self.page_run_action(&run.instance).is_some() {
+            return;
+        }
+        if let Some(addr) = self.page_run_addr() {
+            if self.state.active_runs.contains_key(&addr.branch)
+                || self.composer.has_pending_send_for(&addr.session, &addr.branch)
+                || self.sending_page_run(&addr.session, &addr.branch)
+            {
+                self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
+            } else if self.composer.front_queued(&addr.session, &addr.branch).is_some() {
+                self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
+                if let Some(next) = self.dispatch_next_queued(&addr.session, &addr.branch) { intents.push(next); }
+            } else {
+                intents.push(self.send_page_run(addr, run, false));
+            }
+        } else {
+            self.open_page_run_session(run, intents);
+        }
+        self.needs_rerender = true;
+    }
+
+    fn is_global_run_page(&self, instance: &str) -> bool {
+        matches!(&self.global.route, Some(crate::global_stage::GlobalRoute::Page { plugin, view, param })
+            if crate::view_renderer::instance(plugin, view, param.as_deref()) == instance)
+    }
+
+    fn open_page_run_session(&mut self, run: PluginRunRequest, intents: &mut Vec<ClientIntent>) -> bool {
+        if !self.is_global_run_page(&run.instance) || !self.global.catalog_loaded
+            || self.page_runs.values().any(|run| matches!(run, PageRun::Opening(_)))
+        {
+            return false;
+        }
+        let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
+        intents.push(ClientIntent::OpenPluginRunSession { cwd, op: run.op.clone() });
+        self.page_runs.insert(run.instance.clone(), PageRun::Opening(run));
+        true
+    }
+
+    fn send_page_run(&mut self, addr: SessionAddr, run: PluginRunRequest, opened: bool) -> ClientIntent {
+        let command = KernelCommand::RunPluginTool {
+            addr: addr.clone(), op: OpId(run.op.clone()), plugin: run.plugin.clone(),
+            tool: run.tool.clone(), args: run.args.clone(), summary: run.summary.clone(),
+        };
+        self.page_runs.insert(run.instance.clone(), PageRun::Active {
+            addr: addr.clone(), request: run, id: None, stop: false, opened,
+        });
+        ClientIntent::RunPluginTool { session_uid: addr.session, branch_id: addr.branch, command }
+    }
+
+    pub(super) fn sending_page_run(&self, session: &str, branch: &str) -> bool {
+        self.page_runs.values().any(|run| matches!(run, PageRun::Active { addr, id: None, .. }
+            if addr.session == session && addr.branch == branch))
+    }
+
+    pub(super) fn send_queued_page_run(&mut self, session: &str, branch: &str, run: PluginRunRequest) -> Option<ClientIntent> {
+        let addr = self.page_run_addr()?;
+        (addr.session == session && addr.branch == branch && self.page_run_allowed(&run.plugin))
+            .then(|| self.send_page_run(addr, run, false))
+    }
+
+    pub(super) fn settle_plugin_run_open(&mut self, op: &str, session: Option<&str>, message: Option<String>,
+        intents: &mut Vec<ClientIntent>) {
+        let Some(instance) = self.page_runs.iter().find_map(|(instance, run)|
+            matches!(run, PageRun::Opening(run) if run.op == op).then(|| instance.clone()))
+        else { return; };
+        let Some(PageRun::Opening(run)) = self.page_runs.remove(&instance) else { return; };
+        self.needs_rerender = true;
+        let Some(session) = session else {
+            self.page_run_error(message);
+            return;
+        };
+        if !self.is_global_run_page(&instance) || self.state.session.as_ref().is_none_or(|s| s.uid != session)
+        {
+            return;
+        }
+        self.global.origin = Some(session.to_owned());
+        if !self.page_run_allowed(&run.plugin) { return; }
+        let Some(addr) = self.page_run_addr() else {
+            self.page_run_error(None);
+            return;
+        };
+        let title: String = run.summary.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(36).collect();
+        if !title.is_empty() {
+            intents.push(ClientIntent::UpdateSession {
+                session_uid: session.into(), expected_meta_rev: self.state.session_meta_rev.unwrap_or(0),
+                title: Some(title), archived: None, cwd: None,
+            });
+        }
+        intents.push(self.send_page_run(addr, run, true));
+    }
+
+    pub(super) fn stop_page_run(&mut self, instance: &str, intents: &mut Vec<ClientIntent>) {
+        let Some(current) = self.page_session_addr() else { return; };
+        if let Some(queued) = self.composer.queued_plugin_run(&current.session, &current.branch, instance) {
+            let id = queued.id.clone();
+            self.composer.take_queued_by_id(&current.session, &current.branch, &id);
+            self.queue_tray.note_deleted(&id);
+        } else if let Some(PageRun::Active { addr, id, stop, .. }) = self.page_runs.get_mut(instance)
+            && *addr == current && !*stop
+        {
+            *stop = true;
+            if let Some(run_id) = *id {
+                intents.push(ClientIntent::StopRun { session_uid: addr.session.clone(), branch_id: addr.branch.clone(), run_id });
+            }
+        }
+        self.needs_rerender = true;
+    }
+
+    pub(super) fn settle_plugin_run_reply(&mut self, session: &str, op: &str, id: Option<i64>,
+        message: Option<String>, new_session_required: bool, intents: &mut Vec<ClientIntent>) {
+        let Some(instance) = self.page_runs.iter().find_map(|(instance, run)|
+            matches!(run, PageRun::Active { addr, request, .. } if addr.session == session && request.op == op)
+                .then(|| instance.clone()))
+        else { return; };
+        if let Some(run_id) = id.filter(|id| !self.state.terminal_runs.contains(id)) {
+            if let Some(PageRun::Active { addr, id: active_id, stop, .. }) = self.page_runs.get_mut(&instance) {
+                *active_id = Some(run_id);
+                if *stop {
+                    intents.push(ClientIntent::StopRun { session_uid: addr.session.clone(), branch_id: addr.branch.clone(), run_id });
+                }
+            }
+        } else if let Some(PageRun::Active { addr, request, opened, stop, .. }) = self.page_runs.remove(&instance) {
+            if id.is_none() {
+                let recovered = new_session_required && !opened && !stop && self.page_run_allowed(&request.plugin)
+                    && self.open_page_run_session(request, intents);
+                if !recovered && !stop { self.page_run_error(message); }
+            } else if let Some(next) = self.dispatch_next_queued(&addr.session, &addr.branch) {
+                intents.push(next);
+            }
+        }
+        self.needs_rerender = true;
+    }
+
+    pub(super) fn settle_page_run_closed(&mut self, session: &str, branch: &str, run_id: i64) {
+        self.page_runs.retain(|_, run| !matches!(run, PageRun::Active { addr, id: Some(id), .. }
+            if addr.session == session && addr.branch == branch && *id == run_id));
+    }
+
+    pub(super) fn discard_opening_page_runs(&mut self) {
+        self.page_runs.retain(|_, run| !matches!(run, PageRun::Opening(_)));
+    }
+
+    pub(super) fn reconcile_page_runs(&mut self) {
+        let Some(session) = self.state.session.as_ref() else { return; };
+        self.page_runs.retain(|_, run| match run {
+            PageRun::Opening(_) => true,
+            PageRun::Active { addr, id: Some(id), .. } if addr.session == session.uid => {
+                self.state.active_runs.get(&addr.branch).is_some_and(|run| run.run_id == *id)
+            }
+            PageRun::Active { .. } => false,
+        });
+    }
+
+    pub(super) fn page_run_error(&mut self, message: Option<String>) {
+        self.state.toast = Some(ToastMessage {
+            text: message.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| "Plugin action failed".into()),
+            tone: ToastTone::Danger,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{global_stage::GlobalRoute, state::PluginRegistration};
+    use serde_json::json;
+    use vf_harness_proto::{ext::Origin, tree::SessionMeta};
+
+    fn run() -> PluginRunRequest {
+        PluginRunRequest {
+            op: "analyze-1".into(), instance: "audio/review/".into(), action: "footer/primary".into(),
+            plugin: "audio".into(), tool: "analyze".into(), args: json!({"source":"studio"}),
+            summary: "Analyze audio".into(),
+        }
+    }
+
+    fn app() -> VfWebApp {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.connection = ConnectionStatus::Connected;
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: "audio".into(), origin: Origin::UserGlobal, ..Default::default()
+        });
+        app.global.catalog_loaded = true;
+        app.global.route = Some(GlobalRoute::Page { plugin: "audio".into(), view: "review".into(), param: None });
+        app
+    }
+
+    fn pin(app: &mut VfWebApp, uid: &str, archived: bool) {
+        app.state.session = Some(SessionMeta {
+            uid: uid.into(), title: "Review".into(), active_branch: "main".into(), archived,
+            created_ms: 0, workspace_root: ".".into(),
+        });
+        app.global.origin = Some(uid.into());
+    }
+
+    #[test]
+    fn missing_and_archived_origins_open_one_session_and_send_with_its_address() {
+        for archived in [false, true] {
+            let mut app = app();
+            if archived { pin(&mut app, "archived", true); }
+            let mut intents = Vec::new();
+            app.start_page_run(run(), &mut intents);
+            app.start_page_run(run(), &mut intents);
+            assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { .. }]));
+            intents.clear();
+            pin(&mut app, "fresh", false);
+            app.global.origin = None;
+            app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
+            assert_eq!(app.global_origin(), Some("fresh"));
+            assert!(matches!(intents.as_slice(), [
+                ClientIntent::UpdateSession { title: Some(title), .. },
+                ClientIntent::RunPluginTool { command: KernelCommand::RunPluginTool { addr, args, summary, .. }, .. },
+            ] if title == "Analyze audio" && addr.session == "fresh"
+                && args["source"] == "studio" && summary == "Analyze audio"));
+        }
+    }
+
+    #[test]
+    fn opening_a_run_session_preserves_global_view_data_and_sidebar_position() {
+        for archived in [false, true] {
+            let mut app = app();
+            if archived { pin(&mut app, "old", true); }
+            app.state.register_plugin_entry(PluginRegistration { plugin_id: "project".into(), ..Default::default() });
+            let live = json!({"live_state":{"mix":"studio"}});
+            app.state.plugin_view_data.insert("audio".into(), live.clone());
+            app.state.plugin_view_data.insert("project".into(), json!({"live_state":{"mix":"project"}}));
+            app.state.set_local_value("audio/review/", "mix", json!("studio"));
+            app.state.set_local_value("project/review/", "mix", json!("project"));
+            app.page_interaction.sidebar_scroll = 125.0;
+            let mut intents = Vec::new();
+            app.start_page_run(run(), &mut intents);
+            assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { .. }]));
+            app.begin_address_load();
+            app.load_snapshot(serde_json::from_value(json!({"session":{
+                "uid":"fresh","title":"","workspace_root":".","active_branch":"main","created_ms":0,"archived":false
+            }})).unwrap());
+            app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut Vec::new());
+            assert_eq!(app.global_origin(), Some("fresh"));
+            assert_eq!(app.page_interaction.sidebar_scroll, 125.0);
+            assert_eq!(app.state.plugin_view_data["audio"], live);
+            assert_eq!(app.state.local_states["audio/review/"]["mix"], "studio");
+            assert!(!app.state.plugin_view_data.contains_key("project"));
+            assert!(!app.state.local_states.contains_key("project/review/"));
+        }
+    }
+
+    fn editor_actions(submit: vf_harness_proto::view::ViewAction, binding: &str) -> (crate::view_renderer::ViewButtonAction, crate::view_renderer::ViewButtonAction) {
+        use crate::view_renderer::{InputKind, ViewButtonAction};
+        use vf_harness_proto::view::{RunArgs, ViewAction};
+        let field = ViewButtonAction {
+            id: "field".into(), plugin_id: "audio".into(), instance_id: "audio/review/".into(),
+            action: submit.clone(), doc: std::sync::Arc::new(json!({"mix":"old"})), item: None,
+            value: json!("old"), input: Some(InputKind::Text { multiline: false }),
+            plugin_title: "Audio".into(), target_title: "Review".into(), button_label: None,
+            on_change: Some(submit), keep_menu_open: false,
+        };
+        let run = ViewButtonAction {
+            id: "footer/primary".into(), input: None, on_change: None,
+            action: ViewAction::Run { tool: "analyze".into(),
+                args: RunArgs::Expression(format!("object(\"source\", {binding})")), summary: "Analyze".into() },
+            ..field.clone()
+        };
+        (field, run)
+    }
+
+    #[test]
+    fn button_click_commits_an_edit_before_evaluating_run_args() {
+        use crate::app::UiEvent;
+        use vf_harness_proto::view::ViewAction;
+        let mut app = app();
+        pin(&mut app, "review", false);
+        let (field, run) = editor_actions(ViewAction::SetLocal { key: "mix".into(), value: None }, "$local.mix");
+        app.page_frame.actions = vec![field, run];
+        app.handle_hit_action("view:edit", "field", &mut Vec::new());
+        app.dispatch_ui_event(UiEvent::EphemeralInput {
+            id: "field".into(), purpose: "plugin-field".into(), text: "new mix".into(), is_composing: false,
+        });
+        app.now_ms += 100;
+        let mut intents = Vec::new();
+        app.handle_hit_action("view:button", "footer/primary", &mut intents);
+        assert_eq!(app.state.local_states["audio/review/"]["mix"], "new mix");
+        assert!(matches!(intents.as_slice(), [
+            ClientIntent::RunPluginTool { command: KernelCommand::RunPluginTool { args, .. }, .. }
+        ] if args["source"] == "new mix"));
+        assert!(app.dispatch_ui_event(UiEvent::EphemeralBlur { id: "field".into(), purpose: "plugin-field".into() }).is_empty());
+        assert!(app.page_interaction.edit_due.is_none());
+    }
+
+    #[test]
+    fn run_waits_for_a_submitted_edit_to_refresh_the_view_document() {
+        use crate::app::UiEvent;
+        use crate::app::plugin_pages::PluginRequest;
+        use vf_harness_proto::view::ViewAction;
+        let mut app = app();
+        pin(&mut app, "review", false);
+        app.state.plugin_registrations.get_mut("audio").unwrap().views.push(
+            serde_json::from_value(json!({"id":"review","title":"Review","data":{"mix":"state.mix"},
+                "spec":{"sections":[{"kind":"section"}]}})).unwrap());
+        let (field, run) = editor_actions(
+            ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+        app.page_frame.actions = vec![field, run];
+        app.handle_hit_action("view:edit", "field", &mut Vec::new());
+        app.dispatch_ui_event(UiEvent::EphemeralInput {
+            id: "field".into(), purpose: "plugin-field".into(), text: "new mix".into(), is_composing: false,
+        });
+        let mut intents = Vec::new();
+        app.handle_hit_action("view:button", "footer/primary", &mut intents);
+        let [ClientIntent::PluginUiCall { op_id, args, .. }] = intents.as_slice() else { panic!("{intents:?}") };
+        assert_eq!(args["mix"], "new mix");
+        let reply = |kind, request: String, payload: Value| UiEvent::PluginReply {
+            kind, plugin_id: "audio".into(), request, status: 200, payload: payload.to_string(),
+        };
+        let intents = app.dispatch_ui_event(reply(PluginRequest::UiCall, op_id.clone(), json!({"is_error":false})));
+        let [ClientIntent::PluginViewState { request, .. }] = intents.as_slice() else { panic!("{intents:?}") };
+        assert!(app.dispatch_ui_event(reply(PluginRequest::ViewState, request.clone(),
+            json!({"plugin_id":"audio","live_state":{"mix":"new mix"}}))).is_empty());
+        app.prepare_plugin_frame();
+        assert!(app.frame_intents.iter().any(|intent| matches!(intent,
+            ClientIntent::RunPluginTool { command: KernelCommand::RunPluginTool { args, .. }, .. }
+            if args["source"] == "new mix")));
+    }
+
+    #[test]
+    fn stale_session_rejection_opens_at_most_one_replacement_session() {
+        let mut app = app();
+        pin(&mut app, "review", false);
+        app.start_page_run(run(), &mut Vec::new());
+        let mut intents = Vec::new();
+        app.settle_plugin_run_reply("review", "analyze-1", None, None, true, &mut intents);
+        app.settle_plugin_run_reply("review", "analyze-1", None, None, true, &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { .. }]));
+        pin(&mut app, "fresh", false);
+        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut Vec::new());
+        intents.clear();
+        app.settle_plugin_run_reply("fresh", "analyze-1", None, Some("Plan mode".into()), true, &mut intents);
+        assert!(intents.is_empty());
+        assert_eq!(app.state.toast.unwrap().text, "Plan mode");
+    }
+
+    #[test]
+    fn stop_waits_for_the_matching_run_ack_and_closes_with_the_run() {
+        let mut app = app();
+        pin(&mut app, "review", false);
+        let mut intents = Vec::new();
+        app.start_page_run(run(), &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::RunPluginTool { .. }]));
+        intents.clear();
+        app.stop_page_run("audio/review/", &mut intents);
+        app.settle_plugin_run_reply("other", "analyze-1", Some(1), None, false, &mut intents);
+        assert!(intents.is_empty());
+        app.settle_plugin_run_reply("review", "analyze-1", Some(2), None, false, &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::StopRun { session_uid, run_id: 2, .. }]
+            if session_uid == "review"));
+        app.settle_page_run_closed("review", "main", 2);
+        assert_eq!(app.page_run_action("audio/review/"), None);
+    }
+
+    #[test]
+    fn queued_tools_keep_their_arguments_and_take_the_normal_queue_slot() {
+        let mut app = app();
+        pin(&mut app, "review", false);
+        let addr = app.page_run_addr().unwrap();
+        let existing = PluginRunRequest { op: "previous".into(), instance: "audio/sources/".into(), ..run() };
+        let _ = app.send_page_run(addr, existing, false);
+        let mut intents = Vec::new();
+        app.start_page_run(run(), &mut intents);
+        assert!(intents.is_empty());
+        let queued = app.composer.front_queued("review", "main").unwrap();
+        assert_eq!(queued.plugin_run.as_ref(), Some(&run()));
+        app.settle_plugin_run_reply("review", "previous", Some(1), None, false, &mut intents);
+        app.settle_page_run_closed("review", "main", 1);
+        assert!(matches!(app.dispatch_next_queued("review", "main"),
+            Some(ClientIntent::RunPluginTool { command: KernelCommand::RunPluginTool { op, args, .. }, .. })
+                if op.0 == "analyze-1" && args["source"] == "studio"));
+    }
+}

@@ -46,6 +46,8 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) plugin_run: Option<crate::app::PluginRunRequest>,
 }
 
 /// Active fork-and-edit target loaded into the composer draft.
@@ -627,11 +629,23 @@ impl ComposerState {
                 id: id.clone(),
                 text,
                 attachments,
+                plugin_run: None,
             });
             id
         };
         self.slash_completed();
         Some(id)
+    }
+
+    pub(crate) fn enqueue_plugin_run(&mut self, session: &str, branch: &str, run: crate::app::PluginRunRequest) {
+        self.drafts.entry((session.into(), branch.into())).or_default().queued.push(QueuedMessage {
+            id: run.op.clone(), text: run.summary.clone(), attachments: Vec::new(), plugin_run: Some(run),
+        });
+    }
+
+    pub(crate) fn queued_plugin_run(&self, session: &str, branch: &str, instance: &str) -> Option<&QueuedMessage> {
+        self.drafts.get(&(session.into(), branch.into()))?.queued.iter()
+            .find(|message| message.plugin_run.as_ref().is_some_and(|run| run.instance == instance))
     }
 
     /// The item `take_front_queued` takes next, left in place.
@@ -699,7 +713,7 @@ impl ComposerState {
         else {
             return false;
         };
-        let Some(item) = entry.queued.iter().find(|q| q.id == id).cloned() else {
+        let Some(item) = entry.queued.iter().find(|q| q.id == id && q.plugin_run.is_none()).cloned() else {
             return false;
         };
         entry.text = item.text;

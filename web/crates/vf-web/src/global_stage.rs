@@ -156,16 +156,16 @@ pub(crate) fn render_rail(
         1.0,
     );
     let mut row = Rect::new(bounds.x + 6.0, top + 1.0, bounds.w - 12.0, row_h);
+    let safe_note_fits = state.safe_mode && plugins.iter().all(|entry| {
+        measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false)
+            + measure.measure_width("Off in Safe mode", TypeRole::mono_meta().size, true)
+            + 48.0 <= row.w
+    });
     let plugin_row = |scene: &mut SceneBuilder, row: Rect, entry: &PluginRegistration| {
         let selected =
             matches!(route, Some(GlobalRoute::Page { plugin, .. }) if plugin == &entry.plugin_id);
         let (status, health) = plugin_health(state, entry);
         let disabled = state.safe_mode || entry.disabled;
-        let safe_note_fits = state.safe_mode
-            && measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false)
-                + measure.measure_width(health, TypeRole::mono_meta().size, true)
-                + 48.0
-                <= row.w;
         rail_row(
             scene,
             pal,
@@ -378,7 +378,7 @@ pub(crate) fn topbar(
         right = search.x - 4.0;
     }
     if app.state.safe_mode {
-        let w = if phone { 28.0 } else { 92.0 };
+        let w = if phone { 28.0 } else { crate::ring0::pill_width(measure, "Safe mode", true) };
         ui::chip::chip(
             scene,
             pal,
@@ -389,7 +389,7 @@ pub(crate) fn topbar(
         );
         right -= w + 8.0;
     }
-    if let Some(issue) = crate::ring0::plugin_issue(&app.state) {
+    if !app.state.safe_mode && let Some(issue) = crate::ring0::plugin_issue(&app.state) {
         status_dot(
             scene,
             pal,
@@ -636,20 +636,16 @@ pub(crate) fn render_body(
                 coarse: app.modality.coarse_pointer,
                 now_ms: if app.reduced_motion { 0 } else { app.now_ms },
                 anchor: None,
-                busy_action: None,
+                busy_action: app.plugin_views.pending.as_ref().map(|(call, _)| (call.instance.as_str(), call.action.as_str())),
+                run_action: app.page_run_action(&crate::view_renderer::instance(plugin, view, param.as_deref())),
                 global: true,
                 invokes_available: app.global.catalog_loaded,
                 compose_new_session: app.global_origin().is_some(),
             };
-            page.render(
-                scene,
-                pal,
-                &measure,
-                body,
-                app.global.scroll,
-                plates,
-                &mut app.page_frame,
-            )
+            let mut frame = crate::view_renderer::PageFrame::default();
+            let max = page.render(scene, pal, &measure, body, app.global.scroll, plates, &mut frame);
+            app.page_frame = frame;
+            max
         }
     };
     app.global.scroll = app.global.scroll.min(max);

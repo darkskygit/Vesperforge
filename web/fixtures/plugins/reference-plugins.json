@@ -87,7 +87,7 @@
         "records"
       ],
       "commands": [],
-      "content_hash": "95eaad93540de11ebe62a1f7fc75d82b76077f22c1b7d58797e0c6ad6e5b4141",
+      "content_hash": "29034b0aa6f2502c610490884f8312751674aa756888755cf1680f776cd700de",
       "disabled": false,
       "keybindings": [],
       "needs_trust": false,
@@ -155,22 +155,24 @@
                           "param": "{$item.id}"
                         }
                       },
+                      "actions": [
+                        {
+                          "kind": "toggle",
+                          "on_change": {
+                            "args": "object(\"entity_id\", $item.id, \"on\", $local.value)",
+                            "kind": "invoke",
+                            "tool": "ha.set_device"
+                          },
+                          "value": "$item.on"
+                        }
+                      ],
                       "image": null,
                       "kind": "item",
                       "leading": "{$item.icon}",
                       "progress": null,
                       "status": null,
                       "subtitle": "{$item.readout}",
-                      "title": "{$item.name}",
-                      "trailing": {
-                        "kind": "toggle",
-                        "on_change": {
-                          "args": "object(\"entity_id\", $item.id, \"on\", $local.value)",
-                          "kind": "invoke",
-                          "tool": "ha.set_device"
-                        },
-                        "value": "$item.on"
-                      }
+                      "title": "{$item.name}"
                     }
                   }
                 ],
@@ -208,7 +210,6 @@
                       "status": null,
                       "subtitle": "{$item.payload.room}",
                       "title": "{$item.payload.name}",
-                      "trailing": null,
                       "value": "{$item.payload.readout}"
                     }
                   }
@@ -252,7 +253,6 @@
                     "status": null,
                     "subtitle": null,
                     "title": "{$doc.entity}",
-                    "trailing": null,
                     "value": "{filter($doc.devices, $item.id == $doc.entity)[0].readout}"
                   }
                 ],
@@ -378,8 +378,7 @@
                       "progress": null,
                       "status": null,
                       "subtitle": "{$item.prompt}",
-                      "title": "{$item.name}",
-                      "trailing": null
+                      "title": "{$item.name}"
                     }
                   }
                 ],
@@ -415,8 +414,7 @@
                       "progress": null,
                       "status": null,
                       "subtitle": null,
-                      "title": "Image {$item.call_node_id}",
-                      "trailing": null
+                      "title": "Image {$item.call_node_id}"
                     }
                   }
                 ],

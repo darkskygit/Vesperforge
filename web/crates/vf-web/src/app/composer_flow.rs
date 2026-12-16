@@ -517,6 +517,7 @@ impl VfWebApp {
     pub(super) fn dispatch_next_queued(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
         if self.is_offline()
             || self.composer.has_pending_send_for(session_uid, branch_id)
+            || self.sending_page_run(session_uid, branch_id)
             || composer_route(&self.state, branch_id) != ComposerRoute::Prompt
         {
             return None;
@@ -528,6 +529,9 @@ impl VfWebApp {
             return None;
         }
         let item = self.composer.take_front_queued(session_uid, branch_id)?;
+        if let Some(run) = item.plugin_run {
+            return self.send_queued_page_run(session_uid, branch_id, run);
+        }
         let target = SendTarget {
             kind: SubmitKind::Prompt,
             turn_key: self.state.next_turn_key(),
@@ -562,6 +566,7 @@ impl VfWebApp {
         if self.queued_blocked_by_modality(session_uid, branch_id, id) {
             return None;
         }
+        if self.composer.queued_by_id(session_uid, branch_id, id)?.plugin_run.is_some() { return None; }
         let turn_key = self.state.run_turn_key(branch_id)?.to_owned();
         let item = self
             .composer
@@ -598,6 +603,7 @@ impl VfWebApp {
     ) -> Option<ClientIntent> {
         if self.is_offline()
             || self.composer.has_pending_send_for(session_uid, branch_id)
+            || self.sending_page_run(session_uid, branch_id)
             || composer_route(&self.state, branch_id) != ComposerRoute::Prompt
             || self.queued_blocked_by_modality(session_uid, branch_id, id)
         {
@@ -608,6 +614,9 @@ impl VfWebApp {
             .take_queued_by_id(session_uid, branch_id, id)?;
         self.composer
             .set_queue_paused(session_uid, branch_id, false);
+        if let Some(run) = item.plugin_run {
+            return self.send_queued_page_run(session_uid, branch_id, run);
+        }
         let target = SendTarget {
             kind: SubmitKind::Prompt,
             turn_key: self.state.next_turn_key(),

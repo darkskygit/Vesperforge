@@ -408,6 +408,7 @@ pub(crate) fn render_right_stage(
                 coarse: app.modality.coarse_pointer,
                 now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
                 anchor: app.plugin_views.anchor.as_ref().map(|(key, _)| key.as_str()),
+                run_action: app.page_run_action(&crate::view_renderer::instance(plugin_id, &view.id, param.as_deref())),
                 busy_action: app.plugin_views.pending.as_ref()
                     .map(|(call, _)| (call.instance.as_str(), call.action.as_str())),
             };

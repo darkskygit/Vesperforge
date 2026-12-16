@@ -359,7 +359,9 @@ impl ValidatedManifest {
             }
             match (view.kind, &view.spec, &view.entrypoint) {
                 (ViewKind::Spec, Some(spec), None) => {
-                    check_view_tools(spec, |name| capabilities.tools.iter().any(|tool| tool.name() == name && tool.costly()))
+                    let tool = |name: &str| capabilities.tools.iter().find(|tool| tool.name() == name);
+                    check_view_tools(spec, |name| tool(name).is_some_and(|entry| entry.costly()),
+                        |name| tool(name).is_some_and(|entry| entry.costly() && !entry.confirm()))
                         .map_err(|err| Diagnostic::new(format!("{pointer}/spec{}", err.pointer), err))?;
                 }
                 (ViewKind::Canvas, None, Some(entry)) if valid_canvas_entry(entry) => {}

@@ -621,7 +621,11 @@ impl VfWebApp {
                 self.plugin_views.overflow_scroll = 0.0;
             }
             "view:overflow_body" | "view:confirm_body" => {}
-            "view:cancel" => self.plugin_views.confirmation = None,
+            "view:cancel" => {
+                self.plugin_views.confirmation = None;
+                self.plugin_views.run_after_edit = None;
+                self.dispatch_coalesced_plugin_call(intents);
+            }
             "view:confirm" => self.confirm_plugin_call(intents),
             "view:fold" => {
                 if let Some(crate::global_stage::GlobalRoute::Page { plugin, view, param }) = &self.global.route {
@@ -633,19 +637,37 @@ impl VfWebApp {
                 }
             }
             "view:menu" => {
-                let menu = &mut self.page_interaction.menu;
-                *menu = (menu.as_deref() != Some(payload)).then(|| payload.to_owned());
-                self.page_interaction.menu_scroll = 0.0;
+                self.commit_page_edit(false, intents);
+                let open = self.page_interaction.menu.as_deref() != Some(payload);
+                self.page_interaction.close_menu();
+                if open {
+                    self.page_interaction.menu = Some(payload.to_owned());
+                    self.page_interaction.menu_scroll = 0.0;
+                    self.page_interaction.menu_query.clear();
+                }
+            }
+            "view:menu_search" => {
+                if payload.strip_prefix("search/") == self.page_interaction.menu.as_deref() {
+                    self.page_interaction.menu_search_focused = true;
+                }
             }
             "view:menu_body" => {}
+            "view:stop" => self.stop_page_run(payload, intents),
             "view:edit" => {
+                if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == payload) {
+                    return true;
+                }
+                self.commit_page_edit(false, intents);
                 if let Some(act) = self.page_action(payload) {
-                    self.page_interaction.menu = None;
+                    self.page_interaction.close_menu();
                     let draft = if act.value.is_null() { String::new() } else {
                         act.value.as_str().map_or_else(|| act.value.to_string(), str::to_owned)
                     };
                     self.page_interaction.focus = Some(act.id.clone());
                     self.page_interaction.edit = Some((act, draft));
+                    self.page_interaction.edit_due = None;
+                    self.page_interaction.edit_composing = false;
+                    self.page_interaction.edit_synced = None;
                 }
             }
             "view:image" => {
@@ -656,9 +678,19 @@ impl VfWebApp {
                 }], 0, origin, self.now_ms);
             }
             "view:button" | "view:compose_new" => {
-                self.page_interaction.menu = None;
-                if let Some(button) = self.page_action(payload) {
-                    self.activate_view_action_in(button, action == "view:compose_new", intents);
+                self.commit_page_edit(false, intents);
+                let button = self.page_action(payload);
+                if !button.as_ref().is_some_and(|button| button.keep_menu_open) {
+                    self.page_interaction.close_menu();
+                }
+                if let Some(button) = button {
+                    let edit_pending = self.plugin_views.pending.as_ref().is_some_and(|(call, _)| call.instance == button.instance_id)
+                        || self.plugin_views.coalesced_next.as_ref().is_some_and(|call| call.instance == button.instance_id);
+                    if matches!(button.action, ViewAction::Run { .. }) && edit_pending {
+                        self.plugin_views.run_after_edit = Some(button);
+                    } else {
+                        self.activate_view_action_in(button, action == "view:compose_new", false, intents);
+                    }
                 }
             }
             "card:focus" => {
@@ -2158,31 +2190,67 @@ impl VfWebApp {
         self.panels.drawer_left_open = false;
     }
 
+    pub(super) fn sync_page_edit(&mut self) {
+        if self.page_interaction.edit_due.is_none_or(|due| self.now_ms < due) { return; }
+        self.page_interaction.edit_due = None;
+        let Some((action, draft)) = &self.page_interaction.edit else { return; };
+        let Some(change) = action.on_change.clone() else { return; };
+        let previous = self.page_interaction.edit_synced.as_deref().or_else(|| action.value.as_str()).unwrap_or_default();
+        if previous == draft { return; }
+        self.page_interaction.edit_synced = Some(draft.clone());
+        let mut call = action.clone();
+        call.value = json!(draft);
+        call.action = change;
+        if let Some(current) = self.page_action(&call.id) {
+            call.doc = current.doc;
+            call.item = current.item;
+        }
+        let mut intents = Vec::new();
+        self.activate_view_action_in(call, false, true, &mut intents);
+        self.frame_intents.extend(intents);
+        self.needs_rerender = true;
+    }
+
     pub(super) fn commit_page_edit(&mut self, enter: bool, intents: &mut Vec<ClientIntent>) {
         use crate::view_renderer::InputKind;
         if enter && self.page_interaction.edit.as_ref().is_some_and(|(action, _)| {
             matches!(action.input, Some(InputKind::Text { multiline: true }))
         }) { return; }
         let Some((mut action, draft)) = self.page_interaction.edit.take() else { return };
+        self.page_interaction.edit_due = None;
         self.page_interaction.focus = None;
         self.needs_rerender = true;
-        action.value = if let Some(kind @ InputKind::Number { .. }) = action.input {
-            let Some(value) = draft.parse::<f64>().ok().and_then(|n| kind.number(n)) else { return };
-            if Some(value) == action.value.as_f64() { return; }
-            json!(value)
+        let synced = self.page_interaction.edit_synced.take();
+        if std::mem::take(&mut self.page_interaction.edit_composing) { return; }
+        if let Some(current) = self.page_action(&action.id) {
+            action.doc = current.doc;
+            action.item = current.item;
+        }
+        action.value = if let Some(kind @ InputKind::Number { clearable, .. }) = action.input {
+            if clearable && draft.trim().is_empty() {
+                if action.value.is_null() { return; }
+                Value::Null
+            } else {
+                let Some(value) = draft.parse::<f64>().ok().and_then(|n| kind.number(n)) else { return };
+                if Some(value) == action.value.as_f64() { return; }
+                json!(value)
+            }
         } else {
-            if draft == action.value.as_str().unwrap_or_default() { return; }
+            let previous = if action.on_change.as_ref() == Some(&action.action) {
+                synced.as_deref().or_else(|| action.value.as_str())
+            } else { action.value.as_str() };
+            if draft == previous.unwrap_or_default() { return; }
             json!(draft)
         };
-        self.activate_view_action(action, intents);
+        self.activate_view_action_in(action, false, true, intents);
     }
 
     pub(crate) fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
-        self.activate_view_action_in(act, false, intents);
+        self.activate_view_action_in(act, false, false, intents);
     }
 
-    fn activate_view_action_in(&mut self, act: ViewButtonAction, new_session: bool, intents: &mut Vec<ClientIntent>) {
-        use vf_harness_proto::view::{OpenTarget, view_text, web_url};
+    fn activate_view_action_in(&mut self, act: ViewButtonAction, new_session: bool, coalesce: bool, intents: &mut Vec<ClientIntent>) {
+        use vf_harness_proto::view::{OpenTarget, RunArgs, view_text, web_url};
         let mut local = self.state.local_states.get(&act.instance_id).cloned().unwrap_or_else(|| json!({}));
         local["value"] = act.value.clone();
         let ctx = EvalContext { doc: &act.doc, local: &local, item: act.item.as_ref() };
@@ -2198,7 +2266,7 @@ impl VfWebApp {
             ViewAction::Invoke { tool, args } if (self.global.catalog_loaded && self.global.route.is_some()
                 || !session.is_empty() && !self.state.is_read_only_member())
                 && self.state.connection == crate::state::ConnectionStatus::Connected
-                && self.state.plugin_enabled(&act.plugin_id) && self.plugin_views.pending.is_none() => {
+                && self.state.plugin_enabled(&act.plugin_id) && (self.plugin_views.pending.is_none() || coalesce) => {
                 let args = match args {
                     Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
                     None => Some(json!({})),
@@ -2210,8 +2278,25 @@ impl VfWebApp {
                     let call = super::plugin_pages::Invocation { session, plugin_title: act.plugin_title,
                         plugin: act.plugin_id, op: self.state.next_op_id(), tool, args, label,
                         title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id };
-                    intents.push(call.intent(false));
-                    self.plugin_views.pending = Some((call, false));
+                    if self.plugin_views.pending.is_some() || (coalesce && self.plugin_views.confirmation.is_some()) {
+                        self.plugin_views.coalesced_next = Some(call);
+                    } else {
+                        intents.push(call.intent(false));
+                        self.plugin_views.pending = Some((call, false));
+                    }
+                }
+            }
+            ViewAction::Run { tool, args, summary } => {
+                let args = match args {
+                    RunArgs::Object(args) => Some(Value::Object(args)),
+                    RunArgs::Expression(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
+                };
+                let summary = view_text(&summary, &ctx);
+                if let Some((args, summary)) = args.filter(Value::is_object).zip(summary.filter(|s| !s.trim().is_empty())) {
+                    let op = self.state.next_op_id();
+                    self.start_page_run(super::PluginRunRequest {
+                        instance: act.instance_id, action: act.id, plugin: act.plugin_id, tool, args, summary, op,
+                    }, intents);
                 }
             }
             ViewAction::Invoke { .. } => {}

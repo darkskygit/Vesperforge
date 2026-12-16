@@ -606,6 +606,7 @@ fn queued(n: usize) -> Vec<QueuedMessage> {
         .map(|i| QueuedMessage {
             id: format!("q-{i}"),
             text: texts[i % texts.len()].to_owned(),
+            plugin_run: None,
             attachments: if i == 1 {
                 vec![DraftAttachment {
                     id: "a-1".to_owned(),
@@ -1018,7 +1019,10 @@ pub const DEMO_SCENES: &[&str] = &[
     "global-draft-replaced", "global-page-direct", "global-page-return", "global-rail-eight",
     "global-rail-more", "global-rail-one", "global-rail-safe", "global-rail-three",
     "global-settings-empty", "global-settings-general", "global-settings-menu",
-    "global-settings-plugins", "global-settings-plugins-direct",
+    "global-settings-plugins", "global-settings-plugins-direct", "global-workbench",
+    "global-workbench-folded", "global-workbench-menu", "global-workbench-multiselect",
+    "global-workbench-running", "global-workbench-search", "global-workbench-search-empty",
+    "global-workbench-single-select",
     "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
     "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
     "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
@@ -3423,8 +3427,8 @@ pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
                     "title":"{$item.title}","status":"{$item.status}","value":"{$item.readout}",
                     "progress":"$item.progress","progress_text":"{$item.steps}",
                     "action":{"kind":"open","target":{"kind":"url","href":"https://example.com/device/{$item.id}"}},
-                    "trailing":{"kind":"toggle","value":"$item.on",
-                        "on_change":{"kind":"invoke","tool":"set_device"}}}}
+                    "actions":[{"kind":"toggle","value":"$item.on",
+                        "on_change":{"kind":"invoke","tool":"set_device"}}]}}
             ]},
             {"kind":"section","title":"Display","children":[
                 {"kind":"field","label":"Show","control":{"kind":"choice","value":"$local.filter","options":[
@@ -3545,7 +3549,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         global: false, invokes_available: true, compose_new_session: false,
         state: &app.state, interaction: &app.page_interaction, plugin, view, param,
         offline: false, offline_since_ms: None, local_ms: app.local_clock_ms, service: None,
-        stage: app.plugin_views.full_stage, anchor: None, busy_action: None,
+        stage: app.plugin_views.full_stage, anchor: None, busy_action: None, run_action: None,
         obscured: false, narrow: false, coarse: false, now_ms: app.now_ms,
     };
     let body = Rect::new(0.0, 0.0, 680.0, 800.0);
@@ -3998,6 +4002,61 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
     use crate::global_stage::{GlobalRoute, SettingsTab};
     use crate::state::PluginRegistration;
     use vf_harness_proto::ext::{DocsSpec, PluginCapabilities, PluginTool, ServiceSpec};
+
+    if name.starts_with("global-workbench") {
+        let fixture: Value = serde_json::from_str(include_str!("../../../fixtures/plugins/workbench.json"))
+            .expect("workbench fixture");
+        let mut plugin: PluginRegistration = serde_json::from_value(fixture["plugin"].clone())
+            .expect("workbench registration");
+        plugin.origin = vf_harness_proto::ext::Origin::UserGlobal;
+        let id = plugin.plugin_id.clone();
+        let mut state = fixture["view_state"].clone();
+        state["user_docs"] = std::mem::take(&mut state["workspace_docs"]);
+        for view in &mut plugin.views {
+            for source in view.data.values_mut() {
+                if let Some(name) = source.strip_prefix("docs.workspace.") {
+                    *source = format!("docs.user.{name}");
+                }
+            }
+        }
+        let view = plugin.views.first().expect("workbench view").clone();
+        let plugin_title = plugin.title().to_owned();
+        app.state.register_plugin_entry(plugin);
+        app.state.plugin_view_data.insert(id.clone(), state);
+        app.global.catalog_loaded = true;
+        app.global.origin = app.active_rail_uid().map(str::to_owned);
+        app.global.route = Some(GlobalRoute::Page { plugin: id.clone(), view: view.id.clone(), param: None });
+        let instance = crate::view_renderer::instance(&id, &view.id, None);
+        match name {
+            "global-workbench-folded" => app.state.set_local_value(&instance, "side0", json!(true)),
+            "global-workbench-menu" | "global-workbench-search" | "global-workbench-search-empty" => {
+                app.page_interaction.menu = Some("side0/0".into());
+                app.page_interaction.menu_query = match name {
+                    "global-workbench-search" => "room".into(),
+                    "global-workbench-search-empty" => "vinyl".into(),
+                    _ => String::new(),
+                };
+            }
+            "global-workbench-multiselect" => app.page_interaction.menu = Some(r#"side0/1/key:"channels""#.into()),
+            "global-workbench-single-select" => app.page_interaction.menu = Some(r#"side0/1/key:"mode""#.into()),
+            "global-workbench-running" => {
+                let Some(vf_harness_proto::view::ViewNode::Button { action, .. }) =
+                    view.spec.as_ref().and_then(|spec| spec.footer.as_ref()).map(|footer| footer.primary.as_ref())
+                else { panic!("workbench footer run"); };
+                app.state.connection = crate::state::ConnectionStatus::Connected;
+                app.state.active_runs.clear();
+                let doc = std::sync::Arc::new(crate::view_renderer::document(&app.state, &id, &view, None));
+                app.activate_view_action(crate::view_renderer::ViewButtonAction {
+                    id: "footer/primary".into(), plugin_id: id, instance_id: instance,
+                    action: action.clone(), doc, item: None, value: Value::Null,
+                    input: None, on_change: None, keep_menu_open: false,
+                    plugin_title, target_title: view.title.clone(), button_label: None,
+                }, &mut Vec::new());
+            }
+            _ => {}
+        }
+        return;
+    }
 
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../fixtures/plugins/reference-plugins.json"

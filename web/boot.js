@@ -1965,6 +1965,45 @@ const newSession = {
   },
 };
 
+const openPluginRunSession = {
+  scope: "generation", method: "POST", url: () => "/v1/sessions", settleOnUnauthorized: true,
+  body: (intent) => ({ cwd: intent.cwd }),
+  async settle(intent, res, generation) {
+    const opened = res.data;
+    if (!res.ok || !opened?.session) {
+      return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op, session_uid: null,
+        message: responseMessage(res, "The session could not be created.") }, true, res.status !== 401);
+    }
+    const originRoute = globalRoute(new URL(window.location.href));
+    if (!originRoute || generation !== addressGeneration) {
+      return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op, session_uid: null,
+        message: "The plugin page was closed." });
+    }
+    const loading = loadBranchSnapshot(opened.session, opened.branch || "main");
+    const openedGeneration = addressGeneration;
+    const loaded = await loading;
+    if (openedGeneration !== addressGeneration) return;
+    if (loaded && window.history.state?.vfGlobal) {
+      // Closing the plugin should keep the new origin from the current URL.
+      window.history.replaceState({ ...window.history.state, vfGlobal: false }, "");
+    }
+    return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op,
+      session_uid: loaded ? opened.session : null, message: loaded ? null : "The session could not be loaded." });
+  },
+};
+
+const runPluginTool = {
+  scope: "branch", method: "POST", url: () => "/v1/commands", settleOnUnauthorized: true,
+  body: (intent) => intent.command,
+  settle(intent, res) {
+    const runId = res.ok ? res.data?.run : null;
+    return dispatchAndExecute({ type: "plugin_run_reply", session_uid: intent.session_uid, op: intent.command.op,
+      run_id: Number.isInteger(runId) ? runId : null,
+      new_session_required: res.status === 409 && ["session_archived", "team_session", "plan_mode"].includes(res.data?.code),
+      message: Number.isInteger(runId) ? null : responseMessage(res, "Plugin action failed") }, true, res.status !== 401);
+  },
+};
+
 const branchCommand = {
   scope: "branch", method: "POST", url: () => "/v1/commands",
   body: (i) => i.command, current: () => client.active_team_id() == null, settleOnUnauthorized: true,
@@ -2115,6 +2154,8 @@ const HTTP_INTENT_SPECS = {
     },
   },
   new_session: newSession,
+  open_plugin_run_session: openPluginRunSession,
+  run_plugin_tool: runPluginTool,
   new_team_launchpad: newSession,
   new_worktree_session: newSession,
   select_model: branchCommand,
@@ -3495,11 +3536,15 @@ function wireDomListeners() {
       noteInputFocus();
       dispatchAndExecute({ type: "clear_text_selection" });
     });
-    field.addEventListener("input", () => {
-      InputAnchorPool.ephemeralEvent("ephemeral_input", { text: field.value });
+    field.addEventListener("input", (ev) => {
+      InputAnchorPool.ephemeralEvent("ephemeral_input", {
+        text: field.value,
+        is_composing: ev.isComposing || InputAnchorPool.ephemeralComposing,
+      });
     });
     field.addEventListener("compositionstart", () => {
       InputAnchorPool.ephemeralComposing = true;
+      InputAnchorPool.ephemeralEvent("ephemeral_input", { text: field.value, is_composing: true });
     });
     field.addEventListener("compositionend", () => {
       InputAnchorPool.ephemeralComposing = false;

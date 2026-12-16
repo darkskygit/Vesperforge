@@ -274,8 +274,10 @@ the drawer before focusing the draft.
 
 The 28 px service notice shows startup, lost updates, restarts or isolation. During isolation
 the notice offers Reset. Offline and unavailable services disable tool controls. Live patches
-wait while the user edits, drags or uses a menu. Keyed rows retain their scroll position when
-updates apply. Receipt lists load older results within 120 px of the bottom. Record lists
+wait during manual editing, slider drags and single-select menus. Debounced fields and open
+multi-select menus can show the results of accepted changes. Clicking another control first
+commits the active editor. If a run depends on a saved edit, it waits for fresh view data.
+Keyed rows retain their scroll position when updates apply. Receipt lists load older results within 120 px of the bottom. Record lists
 show `Showing the latest 64` when they reach the display limit.
 
 A confirmed action opens a centered dialog with the action and its target as the title.
@@ -283,7 +285,25 @@ For controls without a button label, the title starts with `Change` and the acti
 The dialog includes the plugin name and the host reason. Cancel has initial focus and Escape
 also dismisses the dialog. The reversed button and `Mod+Enter` submit the original arguments.
 
-Plugins declare pages in the `page` slot. Each page renders in the Right Stage and has one scroll container. A 28 px offline notice sits below the page header in a recessed surface and stays fixed while the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`.
+Plugins declare pages in the `page` slot. A workbench can show a 420 px sidebar on desktop
+or a 360 px sidebar on tablet, with its own scroll region. Below 900 px the sidebar sits above
+the results in the same scroll region. A 56 px footer stays in view under the sidebar in
+the two-column layout and spans the page in the single-column layout. It shows the summary,
+optional detail and actions. A run in progress adds its status to the summary and offers Stop
+when it can be canceled.
+
+Flat list rows can show labels, settings, compact actions and notices. Each indentation level
+adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above
+it. A collapsed section shows a single truncated summary. A modified field shows a blue dot.
+The dot sits after the label without moving it or its control. When it resets the field, the
+dot uses a 20 px desktop target or a 44 px touch target. An unset number or choice shows
+its placeholder in muted text. Short choices fit as segments or inline pills, with an Options
+button when they have badges or menu actions. A choice menu opens beside its trigger with a
+scrolling list capped at ten rows. Search appears above eight options and starts unfocused on
+touch. Declared actions stay pinned below the scrolling rows.
+
+A 28 px offline notice sits below the page header in a recessed surface and stays fixed while
+the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`.
 
 ## 7. Primitive specifications
 
@@ -304,7 +324,9 @@ At 390 px the page uses 44 px control targets. Offline pages keep local changes,
 
 ### 7.1 Global pages
 
-The run rail ends in a fixed, divided list of user-installed plugin pages and Settings, with 16 px icons and rows of 32 px or 44 px for touch. Sort plugins by title. With five or more entries show three and a More row with the remaining count. Promote the active plugin into the third slot. Safe mode dims plugin entries. The list scrolls independently of the fixed rows.
+The run rail ends in a fixed, divided list of user-installed plugin pages and Settings, with 16 px icons and rows of 32 px or 44 px for touch. Sort plugins by title. With five or more entries show three and a More row with the remaining count. Promote the active plugin into the third slot. Safe mode dims plugin entries and uses the same status treatment for the entire plugin list.
+If one label cannot fit the Safe mode suffix, each entry shows the reason on hover and the
+top bar keeps the shield. The list scrolls independently of the fixed rows.
 
 A global page takes the central and right stage. Its topbar shows the sidebar key, page owner, top-level tabs, search and the host menu. Phones put search in the rail and tabs in a second 44 px row. Tabs use the page overflow menu when space is short. The return row below the topbar shows the originating session and its current run state. Click it, press Esc with no surface or text field active, or use browser Back to return to the same session, branch, scroll position and inspector. The session stream stays connected. An archived origin no longer appears. The page and session addresses can share a URL.
 

@@ -45,17 +45,17 @@ pub(crate) fn chip(
 pub(crate) fn value_chip(
     scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, accented: bool,
 ) {
-    chip_with_role(scene, pal, rect, text, None, false, accented, TypeRole::mono_meta());
+    chip_with_role(scene, pal, rect, text, None, false, accented, false, TypeRole::mono_meta());
 }
 
-pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool) {
-    chip_with_role(scene, pal, rect, text, None, true, open, TypeRole::Ui.metrics());
+pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool, placeholder: bool) {
+    chip_with_role(scene, pal, rect, text, None, true, open, placeholder, TypeRole::Ui.metrics());
 }
 
 fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
-    leading: Option<IconId>, arrow: bool, accented: bool, tm: vf_gpui::text::TypeMetrics) {
+    leading: Option<IconId>, arrow: bool, accented: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
     let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
-    let fg = if accented { pal.accent } else { pal.fg2 };
+    let fg = if accented { pal.accent } else if placeholder { pal.fg3 } else { pal.fg2 };
     scene.fill_rect(r, if accented { pal.accent.faded(0.10) } else { pal.sel }, R_CHIP);
     let mut x = r.x + 4.0;
     let mut right = r.right() - 4.0;

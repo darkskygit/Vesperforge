@@ -1,0 +1,90 @@
+id = "fixture.panel"
+title = "Audio tools"
+version = "1"
+run = ["./worker"]
+
+[service]
+autostart = false
+
+[capabilities]
+slots = ["page"]
+
+[capabilities.docs]
+workspace = ["review"]
+
+[[capabilities.tools]]
+name = "costly"
+description = "Analyze the audio review selection."
+parameters = { type = "object", properties = {} }
+class = "write"
+costly = true
+
+[[view]]
+id = "review"
+title = "Review tracks"
+data = { review = "docs.workspace.review" }
+
+[[view.spec.sidebar]]
+kind = "section"
+title = "Review setup"
+collapsible = true
+summary = "Speech and room tone"
+modified = "true"
+
+[[view.spec.sidebar.children]]
+kind = "field"
+label = "Source"
+control = { kind = "choice", value = '$local.source == null ? "studio" : $local.source', options_source = "$doc.review.setup.value.sources", clearable = true, placeholder = "Studio mix", on_change = { kind = "set_local", key = "source" }, footer_actions = [{kind = "button", label = "Add source", action = {kind = "set_local", key = "add_source", value = "true"}}] }
+
+[[view.spec.sidebar.children]]
+kind = "list"
+source = "$doc.review.setup.value.rows"
+key = "$item.id"
+
+[[view.spec.sidebar.children.templates]]
+kind = "caption"
+label = '{$item.label}'
+value = '{$item.value}'
+badge = '{$item.badge}'
+indent = '$item.depth'
+when = '$item.kind == "caption"'
+
+[[view.spec.sidebar.children.templates]]
+kind = "field"
+label = '{$item.label}'
+indent = '$item.depth'
+when = '$item.kind == "mode"'
+control = { kind = "choice", value = '$local.mode == null ? $item.value : $local.mode', options = [{value = "mono", label = "Mono"}, {value = "stereo", label = "Stereo", badge = "default"}], on_change = {kind = "set_local", key = "mode"} }
+
+[[view.spec.sidebar.children.templates]]
+kind = "field"
+label = '{$item.label}'
+indent = '$item.depth'
+when = '$item.kind == "field"'
+modified = '$item.modified'
+on_reset = { kind = "set_local", key = "reset", value = "$item.id" }
+control = { kind = "choice", value = '$local.channels == null ? $item.value : $local.channels', multiple = true, options = [{ value = "l", label = "L" }, { value = "r", label = "R" }], footer_actions = [{kind = "button", label = "Channel settings", action = {kind = "set_local", key = "channel_settings", value = "$item.id"}}], on_change = { kind = "set_local", key = "channels" } }
+notice = { tone = "info", text = "Preview only", detail = "This mix leaves the recording intact.", when = '$item.notice == true' }
+
+[[view.spec.sidebar.children.templates]]
+kind = "notice"
+tone = "warning"
+text = "Room tone is missing"
+detail = "Use the original recording for this pass."
+when = '$item.kind == "notice" && !$local.use_original'
+actions = [{ kind = "button", label = "Use original", action = { kind = "set_local", key = "use_original", value = "true" } }]
+
+[[view.spec.sections]]
+kind = "section"
+title = "Tracks"
+children = [
+  { kind = "item", title = "Opening interview", subtitle = "Speech", status = "busy", value = "02:18" },
+  { kind = "item", title = "Station ambience", subtitle = "Room tone", value = "00:34" },
+  { kind = "item", title = "Closing interview", subtitle = "Speech", value = "01:46" },
+]
+
+[view.spec.footer]
+summary = "3 tracks"
+detail = "4 min 38 sec"
+primary = { kind = "button", label = "Analyze", primary = true, action = { kind = "run", tool = "costly", args = {}, summary = "Analyze three audio tracks" } }
+secondary = [{ kind = "button", label = "Save", action = { kind = "set_local", key = "saved", value = "true" } }]

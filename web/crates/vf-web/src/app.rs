@@ -60,6 +60,8 @@ mod draft_flow;
 mod global_pages;
 mod keys;
 pub(crate) mod plugin_pages;
+pub(crate) use plugin_runs::PluginRunRequest;
+mod plugin_runs;
 mod team_flow;
 pub(crate) use team_flow::{ArchiveTeam, RetireMember};
 mod review;
@@ -232,10 +234,25 @@ pub enum UiEvent {
         #[serde(default)]
         delta_mode: u8,
     },
+    PluginRunOpened {
+        op: String,
+        session_uid: Option<String>,
+        message: Option<String>,
+    },
+    PluginRunReply {
+        session_uid: String,
+        op: String,
+        run_id: Option<i64>,
+        message: Option<String>,
+        #[serde(default)]
+        new_session_required: bool,
+    },
     EphemeralInput {
         id: String,
         purpose: String,
         text: String,
+        #[serde(default)]
+        is_composing: bool,
     },
     EphemeralKeyDown {
         id: String,
@@ -719,6 +736,7 @@ pub struct VfWebApp {
     draft_view: Option<(String, String)>,
     pub(crate) processes: crate::proc_popover::Processes,
     pub(crate) frame_intents: Vec<ClientIntent>,
+    page_runs: BTreeMap<String, plugin_runs::PageRun>,
     pub(crate) needs_rerender: bool,
     pub(crate) last_frame: Option<SceneFrame>,
     pub(crate) frame_dirty: FrameDirtyMask,
@@ -944,8 +962,8 @@ impl VfWebApp {
 
     /// Closes every surface a hit action does not keep open.
     pub(crate) fn close_transient_menus(&mut self, action: &str) {
-        if !matches!(action, "view:menu" | "view:menu_body") {
-            self.needs_rerender |= self.page_interaction.menu.take().is_some();
+        if !matches!(action, "view:menu" | "view:menu_body" | "view:menu_search" | "view:button") {
+            self.needs_rerender |= self.page_interaction.close_menu();
         }
         self.close_surfaces(|s| s.spec().dismiss == Dismiss::OtherAction && !s.keep_open_for_action(action));
     }
@@ -963,7 +981,7 @@ impl VfWebApp {
 
     /// Closes every menu and popover below a modal surface.
     pub(crate) fn close_transient_overlays(&mut self) {
-        self.needs_rerender |= self.page_interaction.menu.take().is_some();
+        self.needs_rerender |= self.page_interaction.close_menu();
         self.close_surfaces(|s| matches!(s.spec().dismiss, Dismiss::OtherAction | Dismiss::OutsidePress));
     }
 
@@ -1042,6 +1060,7 @@ impl VfWebApp {
             draft_view: None,
             processes: crate::proc_popover::Processes::default(),
             frame_intents: Vec::new(),
+            page_runs: BTreeMap::new(),
             needs_rerender: false,
             last_frame: None,
             frame_dirty: FrameDirtyMask::default(),
@@ -1651,6 +1670,7 @@ impl VfWebApp {
 
     pub(crate) fn tick_timers(&mut self) {
         self.activate_queued_rollback();
+        self.sync_page_edit();
         self.state.rollback_checking = self.rollback_pending.as_ref().and_then(|p| {
             (self.now_ms.saturating_sub(p.started_ms) >= 300)
                 .then_some(p.node_id)
@@ -1887,8 +1907,8 @@ impl VfWebApp {
         if self.state.session.as_ref().is_none_or(|session| {
             session.uid != snap.session.uid || session.workspace_root != snap.session.workspace_root
         }) {
-            self.plugin_views = Default::default();
-            self.page_interaction = Default::default();
+            self.plugin_views.change_scope(&self.state);
+            self.reset_page_interaction_for_address();
         }
         self.snap_motion();
         self.address_loading = false;
@@ -1905,6 +1925,7 @@ impl VfWebApp {
             }
         }
         self.state.load_snapshot(snap);
+        self.reconcile_page_runs();
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
         self.sync_project_declarations();
@@ -2698,8 +2719,9 @@ impl VfWebApp {
                 session_uid,
                 branch_id,
                 phase,
+                run_id,
                 ..
-            } => Some((session_uid.clone(), branch_id.clone(), *phase)),
+            } => Some((session_uid.clone(), branch_id.clone(), *phase, *run_id)),
             _ => None,
         };
         let injected_user_node = match &env.event {
@@ -2719,7 +2741,7 @@ impl VfWebApp {
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
         if branch_moved { self.drop_orphaned_viewer(); }
-        if self.page_frame.receipts && run_state_event.as_ref().is_some_and(|(session, branch, phase)|
+        if self.page_frame.receipts && run_state_event.as_ref().is_some_and(|(session, branch, phase, _)|
             *phase == RunPhase::Done && self.is_active_branch(session, branch))
         {
             self.plugin_views.refresh();
@@ -2748,9 +2770,12 @@ impl VfWebApp {
                 self.fold.relay_in.insert(node_id, start);
             }
         }
-        if let Some((sid, bid, phase)) = run_state_event
+        if let Some((sid, bid, phase, run_id)) = run_state_event
             && self.state.session.as_ref().is_some_and(|s| s.uid == sid)
         {
+            if !matches!(phase, RunPhase::Running | RunPhase::Parked) {
+                self.settle_page_run_closed(&sid, &bid, run_id);
+            }
             match phase {
                 RunPhase::Done => {
                     self.composer.clear_sent_steers(&sid, &bid);
@@ -3211,10 +3236,17 @@ impl VfWebApp {
         self.theme.replay_overrides_for_mode(mode);
     }
 
+    fn reset_page_interaction_for_address(&mut self) {
+        let sidebar_scroll = if matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Page { .. })) {
+            self.page_interaction.sidebar_scroll
+        } else { 0.0 };
+        self.page_interaction = crate::view_renderer::PageInteraction { sidebar_scroll, ..Default::default() };
+    }
+
     pub fn begin_address_load(&mut self) {
         self.reset_viewer();
         self.plugin_views.address_loading();
-        self.page_interaction = Default::default();
+        self.reset_page_interaction_for_address();
         self.snap_motion();
         self.last_escape_ms = None;
         self.close_turn_detail();
@@ -3549,6 +3581,7 @@ impl VfWebApp {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
         };
         if self.page_frame.busy && !self.reduced_motion { at(16); }
+        if let Some(due) = self.page_interaction.edit_due { at(due.saturating_sub(self.now_ms).max(1)); }
         if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
             at(50);
         }
@@ -3971,6 +4004,7 @@ impl VfWebApp {
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
+            "plugin_sidebar" => self.page_interaction.sidebar_scroll = y,
             "plugin_tabs" => self.plugin_views.overflow_scroll = y,
             "palette" => self.palette_scroll = y,
             "mention_menu" => self.mention_menu_scroll = y,
@@ -4021,14 +4055,15 @@ impl VfWebApp {
         focus
     }
 
-    fn start_page_slide(&mut self, x: f32, y: f32) -> bool {
+    fn start_page_slide(&mut self, x: f32, y: f32, intents: &mut Vec<ClientIntent>) -> bool {
         if self.has_modal_overlay() { return false; }
         let action = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y))
             .filter(|hit| hit.action == "view:slide")
             .and_then(|hit| self.page_action(&hit.payload));
         let Some(action) = action else { return false };
         let Some(value) = action.input.and_then(|input| input.at(x)) else { return false };
-        self.page_interaction.menu = None;
+        self.commit_page_edit(false, intents);
+        self.page_interaction.close_menu();
         self.page_interaction.focus = Some(action.id.clone());
         self.page_interaction.drag = Some((action, value));
         self.needs_rerender = true;
@@ -4269,11 +4304,11 @@ impl VfWebApp {
                 }
                 self.last_shift_down = shift;
                 let hit = self.pointer_hit(x, y, touch || !self.modality.can_hover).cloned();
-                if button == 0 && !touch && self.start_page_slide(x, y) { return intents; }
+                if button == 0 && !touch && self.start_page_slide(x, y, &mut intents) { return intents; }
                 if self.page_interaction.menu.is_some()
-                    && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:button"))
+                    && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:menu_search" | "view:button"))
                 {
-                    self.page_interaction.menu = None;
+                    self.page_interaction.close_menu();
                     self.needs_rerender = true;
                 }
                 if hit.as_ref().is_some_and(|region| region.action.is_empty()) {
@@ -4352,7 +4387,7 @@ impl VfWebApp {
             }
             UiEvent::TouchStart { x, y, clicks } => {
                 let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
-                if !self.viewer_pointer(&press) && !self.start_page_slide(x, y) {
+                if !self.viewer_pointer(&press) && !self.start_page_slide(x, y, &mut intents) {
                     self.touch_start(x, y, clicks);
                 }
             }
@@ -4919,14 +4954,27 @@ impl VfWebApp {
                     self.needs_rerender = true;
                 }
             }
+            UiEvent::PluginRunOpened { op, session_uid, message } => {
+                self.settle_plugin_run_open(&op, session_uid.as_deref(), message, &mut intents);
+            }
+            UiEvent::PluginRunReply { session_uid, op, run_id, message, new_session_required } => {
+                self.settle_plugin_run_reply(&session_uid, &op, run_id, message, new_session_required, &mut intents);
+            }
             UiEvent::EphemeralInput {
                 id,
                 purpose,
                 text,
+                is_composing,
             } => {
                 if purpose.starts_with("plugin-field") {
-                    if let Some((action, draft)) = &mut self.page_interaction.edit && action.id == id {
+                    if id.strip_prefix("search/").is_some_and(|menu| self.page_interaction.menu.as_deref() == Some(menu)) {
+                        self.page_interaction.menu_query = text;
+                        self.page_interaction.menu_scroll = 0.0;
+                    } else if let Some((action, draft)) = &mut self.page_interaction.edit && action.id == id {
                         *draft = text;
+                        self.page_interaction.edit_composing = is_composing;
+                        self.page_interaction.edit_due = (!is_composing && action.on_change.is_some())
+                            .then_some(self.now_ms.saturating_add(400));
                     }
                     self.needs_rerender = true;
                 } else if purpose.starts_with("tree-") {

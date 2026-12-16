@@ -4,7 +4,7 @@ use std::io::Write;
 
 use serde_json::{Map, Number, Value};
 
-const MAX_FUNCTION_ARGS: usize = 8;
+const MAX_FUNCTION_ARGS: usize = 16;
 
 /// Execution bounds enforced by both parser and evaluator to guarantee total termination.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1574,7 +1574,7 @@ fn eval_call(
             step_n(ops, keep, budget)?;
             Ok(Value::Array(arr.into_iter().take(keep).collect()))
         }
-        "filter" => {
+        "filter" | "flat_map" => {
             let [arr_expr, pred_expr] = args else {
                 return Err(EvalError::ArityMismatch {
                     name: name.to_owned(),
@@ -1603,9 +1603,25 @@ fn eval_call(
                     local: ctx.local,
                     item: Some(&item),
                 };
-                let keep = eval_inner(pred_expr, &item_ctx, budget, ops, depth + 1)?;
-                if is_truthy(&keep) {
-                    out.push(item);
+                let result = eval_inner(pred_expr, &item_ctx, budget, ops, depth + 1)?;
+                if name == "filter" {
+                    if is_truthy(&result) { out.push(item); }
+                    continue;
+                }
+                match result {
+                    Value::Array(mut values) => {
+                        step_n(ops, values.len(), budget)?;
+                        out.append(&mut values);
+                    }
+                    Value::Object(_) => out.push(result),
+                    Value::Null => {}
+                    other => return Err(EvalError::TypeMismatch {
+                        expected: "array, object, or null",
+                        found: type_name(&other),
+                    }),
+                }
+                if out.len() > budget.max_array_len {
+                    return Err(EvalError::ArrayLimitExceeded { len: out.len(), max: budget.max_array_len });
                 }
             }
             Ok(Value::Array(out))
@@ -2217,9 +2233,28 @@ mod tests {
         assert!(matches!(eval_expr(r#"object("id")"#, &ctx, &budget), Err(EvalError::ArityMismatch { .. })));
         assert!(matches!(eval_expr("object(3, true)", &ctx, &budget), Err(EvalError::TypeMismatch { .. })));
         assert_eq!(eval_expr(r#"object("id", 1, "id", 2)"#, &ctx, &budget), Err(EvalError::DuplicateObjectKey("id".into())));
-        assert!(parse_expr(r#"object("a", 1, "b", 2, "c", 3, "d", 4, "e", 5)"#, &budget).is_err());
+        assert!(parse_expr(r#"object("a", 1, "b", 2, "c", 3, "d", 4, "e", 5, "f", 6, "g", 7, "h", 8)"#, &budget).is_ok());
+        assert!(parse_expr(r#"object("a", 1, "b", 2, "c", 3, "d", 4, "e", 5, "f", 6, "g", 7, "h", 8, "i")"#, &budget).is_err());
         assert!(eval_expr(r#"object("id", $doc.id)"#, &ctx, &EvalBudget { max_ops: 2, ..budget }).is_err());
         assert!(eval_expr(r#"object("a", object("b", object()))"#, &ctx, &EvalBudget { max_depth: 2, ..budget }).is_err());
+    }
+
+    #[test]
+    fn flat_map_binds_each_item_and_flattens_one_level_in_order() {
+        let doc = json!({"rows": [{"parts":[{"track":1},[2]]},{"parts":{"track":3}},{"parts":null}]});
+        let ctx = EvalContext { doc: &doc, local: &Value::Null, item: None };
+        assert_eq!(eval_expr("flat_map($doc.rows, $item.parts)", &ctx, &EvalBudget::default()),
+            Ok(json!([{"track":1}, [2], {"track":3}])));
+    }
+
+    #[test]
+    fn flat_map_checks_shape_and_expansion_budget() {
+        let doc = json!({"rows":[[1,2], [3,4]]});
+        let ctx = EvalContext { doc: &doc, local: &Value::Null, item: None };
+        let budget = EvalBudget { max_array_len: 3, ..EvalBudget::default() };
+        assert_eq!(eval_expr("flat_map($doc.rows, $item)", &ctx, &budget),
+            Err(EvalError::ArrayLimitExceeded { len: 4, max: 3 }));
+        assert!(matches!(eval_expr("flat_map($doc.rows, 42)", &ctx, &budget), Err(EvalError::TypeMismatch { .. })));
     }
 
     #[test]

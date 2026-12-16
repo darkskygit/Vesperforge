@@ -501,6 +501,10 @@ pub fn render_workbench_frame(
             app.settle_turn_detail_draw(scene, &pal);
             app.settle_review_scroll();
             app.register_right_scroll(rect, narrow);
+            if let Some((sidebar, max)) = app.page_frame.sidebar_scroll {
+                app.page_interaction.sidebar_scroll = app.page_interaction.sidebar_scroll.min(max);
+                app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, true);
+            }
             if let Some((menu, max)) = app.page_frame.choice_scroll {
                 app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, narrow);
             }
@@ -545,6 +549,10 @@ pub fn render_workbench_frame(
                 app.plugin_views.overflow_scroll, touch, &mut plates);
             app.register_scroll("plugin_tabs", rect, ScrollAxes::Vertical,
                 app.plugin_views.overflow_scroll, max, true);
+        }
+        if let Some((sidebar, max)) = app.page_frame.sidebar_scroll {
+            app.page_interaction.sidebar_scroll = app.page_interaction.sidebar_scroll.min(max);
+            app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, true);
         }
         if let Some((rect, max)) = app.page_frame.choice_scroll {
             app.register_scroll("plugin_choice", rect, ScrollAxes::Vertical,

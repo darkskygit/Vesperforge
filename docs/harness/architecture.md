@@ -398,15 +398,25 @@ Browser commands and key bindings follow the published hash in the session snaps
 `DocPatch` events. Disabled or revoked registrations and Safe Mode suppress their contributions.
 
 The browser renders `ViewSpec` with the shared bounded expression evaluator. Each page contains
-sections, with at most four levels and 2,000 nodes. A drilldown title can use document or local
-bindings. Missing bindings fall back to the static text, then to the view ID. User document
-sources cannot be declared as page data. Local edits and folded sections stay in browser memory.
+sections, with at most six levels and 2,000 nodes. A drilldown title can use document or local
+bindings. Missing bindings fall back to the static text, then to the view ID. User-global pages
+can bind their declared user document collections. Local edits and folded sections stay in browser
+memory. Sections, fields, items, buttons, notices and captions can gate their layout with a boolean
+`when` expression. Sections can show a folded summary and a read-only modified marker.
+A field can show a notice, a modified marker with an optional reset action, and indentation up
+to three levels. Notices can also appear as rows with a tone, text, detail and buttons.
 
 A list can supply `key` as an expression over each item. Nonempty string and numeric keys
 keep row actions and editing attached to the same record across reordering. When a list
 declares `key`, it skips items with missing or duplicate keys. Otherwise it uses item
 positions. `group_by` evaluates a group title for each item and keeps groups in the order
-they first appear. `empty` supplies the message when the list has no rows.
+they first appear. `empty` supplies the message when the list has no rows. A flat list with
+`templates` renders the first visible field, item, notice or caption for each record. The original
+item `template` serves as the fallback when present. Each row can read the current `$item` and
+takes its own height. An item can place up to three compact controls beside its content.
+`flat_map(list, expr)` evaluates the expression for each item in order, expands arrays one
+level, appends objects and skips null. It enforces the same operation and collection budgets
+as other expressions.
 
 An item template that declares `leading` reserves an icon slot in every row. The slot stays
 blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.
@@ -422,16 +432,29 @@ blank when the icon name is empty or unknown. `leading` accepts these icon names
 Item templates can also bind `value` to a value aligned on the right and `progress_text` to a step count.
 
 A choice can declare static `options` or bind `options_source` to an array of objects with
-`value` and `label` strings. A number can display a `unit` while keeping its submitted value
-numeric. An input with `mono` uses the monospace face in the page and during native editing.
+`value` and `label` strings and an optional `badge`. Dropdown menus can pin buttons at the
+bottom. Choice and number controls accept templated placeholders and can submit null when
+cleared. A number can display a `unit` and submit a number. An input with `mono` uses the
+monospace face in the page and during native editing. Inputs with `on_change` sync at 400 ms
+after editing pauses, outside IME composition. An in-flight UI call keeps at most one newer
+edit to send after it settles.
+
+A workbench can add a scrollable `sidebar` and a fixed `footer` with summary text, detail
+and explicit buttons. A page can consume the `receipts.media` feed. Live media receipts
+update by call node ID and stay separate from plugin UI call receipts.
 
 A canvas page declares a relative `surfaces/*.html` entry. The manifest loader checks that the
 entry exists in the same content snapshot the sandbox can serve. The browser loads that entry
 through the session scoped surface route.
 
 View actions can invoke a declared tool, set local state, open a target or fill the composer.
-The browser sends tool calls to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`. Offline
-pages keep local actions available. Host actions carry the branch address, view revision and
+The browser sends invocations to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`.
+A button or item can also declare `kind = "run"` for a costly tool with `confirm = false`.
+The action carries literal object arguments or an expression that returns an object, plus a
+templated summary. The browser sends `RunPluginTool` to the active branch or adds it to the
+branch queue during existing work. On a global page with a missing, archived, team or Plan
+origin, the first run opens a regular session and pins it as the origin for subsequent runs.
+Offline pages keep local actions available. Host actions carry the branch address, view revision and
 operation ID to `POST /v1/commands`. The kernel checks for a prior receipt before rejecting a
 stale revision as `stale_view`. Stage layout settings refer to built in layouts. Older stored
 plugin layouts resolve to the default.

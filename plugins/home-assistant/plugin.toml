@@ -28,7 +28,7 @@ data = { devices = "state.devices" }
 [[view.spec.sections]]
 kind = "section"
 children = [
-  { kind = "list", source = '$doc.devices', layout = "rows", key = '$item.id', group_by = '$item.room', empty = "No devices connected", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.readout}', leading = '{$item.icon}', action = { kind = "open", target = { kind = "page", id = "device", param = '{$item.id}' } }, trailing = { kind = "toggle", value = '$item.on', on_change = { kind = "invoke", tool = "ha.set_device", args = 'object("entity_id", $item.id, "on", $local.value)' } } } },
+  { kind = "list", source = '$doc.devices', layout = "rows", key = '$item.id', group_by = '$item.room', empty = "No devices connected", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.readout}', leading = '{$item.icon}', action = { kind = "open", target = { kind = "page", id = "device", param = '{$item.id}' } }, actions = [{ kind = "toggle", value = '$item.on', on_change = { kind = "invoke", tool = "ha.set_device", args = 'object("entity_id", $item.id, "on", $local.value)' } }] } },
 ]
 
 [[view]]
