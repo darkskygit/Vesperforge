@@ -1,4 +1,15 @@
 // Run the classic scripts in one realm, with a host and exports supplied by the runner.
+if (typeof host === "undefined" && typeof require === "function") {
+  const { readFileSync } = require("node:fs")
+  const { join } = require("node:path")
+  const { runInThisContext } = require("node:vm")
+  Object.assign(globalThis, { host: {}, exports, print: console.log })
+  let seed = 97
+  Math.random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296
+  const filename = join(__dirname, "worker.js")
+  runInThisContext(readFileSync(filename, "utf8"), { filename })
+}
+
 const fixture = {
   collections: {},
   records: [],
@@ -303,6 +314,14 @@ test("the footer shows the only blocker verbatim and counts multiple blockers", 
     eq(fixture.state.workbench.show_notes, true)
     eq(fixture.state.workbench.ready, false)
   }
+})
+test("sampling summary fills omitted planner values from the active model", () => {
+  composition()
+  wb("refresh")
+  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4, euler")
+  fixture.planIssues = [{ severity: "error", pointer: "/steps", message: "Invalid options" }]
+  wb("refresh")
+  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4, euler")
 })
 test("four layers, placement, top-level clauses and multi selection follow definition order", () => {
   composition()

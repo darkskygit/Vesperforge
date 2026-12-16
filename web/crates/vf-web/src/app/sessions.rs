@@ -539,6 +539,13 @@ impl super::VfWebApp {
         let Some((session_uid, branch_id, node_id)) = crate::palette::parse_message_payload(payload) else {
             return;
         };
+        self.jump_to_node(session_uid, branch_id, node_id, intents);
+    }
+
+    pub(super) fn jump_to_node(&mut self, session_uid: String, branch_id: String, node_id: i64, intents: &mut Vec<ClientIntent>) {
+        if self.global.route.is_some() {
+            self.navigate_global(None, intents);
+        }
         self.snap_motion();
         let current_sid = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         let current_bid = self.state.active_branch_id().unwrap_or("main").to_owned();
@@ -724,19 +731,17 @@ impl super::VfWebApp {
     /// that folds into a work row or a step's narration opens that row first. `None` when the
     /// node is not on the branch.
     fn locate_piece(&mut self, node_id: i64) -> Option<(i64, i64)> {
-        use crate::stream::{StreamCard, TurnBlock, TurnPiece};
-        if self.state.jobs.values().any(|job| job.call_node_id == node_id) {
-            let turns = crate::bridge::build_stream_turns(&self.state, self.job_wall_ms());
-            for turn in &turns {
-                let Some(block) = turn.blocks.iter().position(|block| matches!(
-                    block, TurnBlock::Card(StreamCard::Command { call_node_id, .. }) if *call_node_id == node_id
-                )) else { continue };
-                if let Some(piece) = crate::stream::layout_turn(turn).iter().position(|piece| {
-                    matches!(piece, TurnPiece::Block(index) if *index == block)
-                }) {
-                    return Some((turn.node_id, piece as i64));
-                }
-            }
+        use crate::stream::{StreamCard, TurnBlock};
+        let turns = crate::bridge::build_stream_turns(&self.state, self.job_wall_ms());
+        for turn in &turns {
+            let Some(block) = turn.blocks.iter().position(|block| match block {
+                TurnBlock::Images(image) => image.call_node_id == node_id,
+                TurnBlock::Card(StreamCard::Command { call_node_id, .. }) => *call_node_id == node_id,
+                _ => false,
+            }).or_else(|| turn.blocks.iter().position(|block| {
+                matches!(block, TurnBlock::Tool(tool) if tool.node_id == node_id)
+            })) else { continue };
+            if let Some(key) = self.reveal_locate_block(turn, block) { return Some(key); }
         }
         #[derive(PartialEq)]
         enum Kind {
@@ -784,10 +789,14 @@ impl super::VfWebApp {
         }
         let (turn_id, block) = found?;
         let Some(bi) = block else { return Some((turn_id, -1)) };
-        let turns = crate::bridge::build_stream_turns(&self.state, self.job_wall_ms());
-        let st = turns.iter().find(|t| t.node_id == turn_id)?;
-        for (p, piece) in crate::stream::layout_turn(st).into_iter().enumerate() {
-            let key = (turn_id, p as i64);
+        let turn = turns.iter().find(|turn| turn.node_id == turn_id)?;
+        self.reveal_locate_block(turn, bi).or(Some((turn_id, -1)))
+    }
+
+    fn reveal_locate_block(&mut self, turn: &crate::stream::StreamTurn, bi: usize) -> Option<(i64, i64)> {
+        use crate::stream::{TurnBlock, TurnPiece};
+        for (p, piece) in crate::stream::layout_turn(turn).into_iter().enumerate() {
+            let key = (turn.node_id, p as i64);
             match piece {
                 TurnPiece::Block(b) | TurnPiece::Exposed(b) if b == bi => return Some(key),
                 TurnPiece::Step { idx, narration, tail, .. } => {
@@ -795,7 +804,7 @@ impl super::VfWebApp {
                         return Some(key);
                     }
                     if narration.contains(&bi) {
-                        let step = match st.blocks.get(idx) {
+                        let step = match turn.blocks.get(idx) {
                             Some(TurnBlock::Thought { node_id, .. }) => Some(*node_id),
                             Some(TurnBlock::Tool(t)) => Some(t.node_id),
                             _ => None,
@@ -807,13 +816,13 @@ impl super::VfWebApp {
                     }
                 }
                 TurnPiece::Work(seg) if seg.items.contains(&bi) || seg.tail == Some(bi) => {
-                    self.fold.work.insert((turn_id, seg.ordinal));
+                    self.fold.work.insert((turn.node_id, seg.ordinal));
                     return Some(key);
                 }
                 _ => {}
             }
         }
-        Some((turn_id, -1))
+        None
     }
 }
 

@@ -1035,10 +1035,11 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-empty", "plugin-view-full-form", "plugin-view-full-stage",
     "plugin-view-home-confirm", "plugin-view-home-devices", "plugin-view-home-events",
     "plugin-view-home-isolated", "plugin-view-home-starting", "plugin-view-offline",
-    "plugin-view-rows", "plugin-view-split", "plugin-view-studio-blocked", "plugin-view-studio-build",
+    "plugin-view-rows", "plugin-view-split", "plugin-view-studio-adapters-open",
+    "plugin-view-studio-blocked", "plugin-view-studio-build",
     "plugin-view-studio-compare", "plugin-view-studio-create", "plugin-view-studio-failure",
     "plugin-view-studio-fixed", "plugin-view-studio-gallery", "plugin-view-studio-gallery-empty",
-    "plugin-view-studio-gallery-full", "plugin-view-studio-image", "plugin-view-studio-issues",
+    "plugin-view-studio-gallery-full", "plugin-view-studio-gallery-selected", "plugin-view-studio-image", "plugin-view-studio-issues",
     "plugin-view-studio-library", "plugin-view-studio-library-adapter", "plugin-view-studio-library-agent",
     "plugin-view-studio-library-profile", "plugin-view-studio-library-recipe", "plugin-view-studio-library-single",
     "plugin-view-studio-library-slot", "plugin-view-studio-multi", "plugin-view-studio-parameters",
@@ -1075,6 +1076,10 @@ pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
     ("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", [1600, 1600]),
     ("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", [3840, 1080]),
     ("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", [1280, 720]),
+];
+
+const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 1] = [
+    ("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", [896, 1152]),
 ];
 
 const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
@@ -3524,7 +3529,8 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-gallery" | "plugin-view-studio-gallery-full" =>
             ("gallery", None, Some("gallery")),
         "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
-        "plugin-view-studio-image" => ("image", Some("a1".repeat(32)), Some("studio_image")),
+        "plugin-view-studio-gallery-selected" => ("gallery", None, Some("gallery_selected")),
+        "plugin-view-studio-image" => ("image", Some(STUDIO_DEMO_IMAGES[0].0.to_owned()), Some("studio_image")),
         _ => ("create", None, None),
     };
     let mut state = fixture["view_state"]["image-studio"].clone();
@@ -3545,7 +3551,9 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()));
     let instance = crate::view_renderer::instance("image-studio", view, None);
     if scene == "plugin-view-studio-build" {
-        app.state.set_local_value(&instance, "build", json!(true));
+        app.state.set_local_value(&instance, "side4", json!(true));
+    } else if scene == "plugin-view-studio-adapters-open" {
+        app.state.set_local_value(&instance, "side6", json!(true));
     } else if scene == "plugin-view-studio-slot-menu" {
         app.page_interaction.menu = Some(r#"side3/0/key:"character""#.into());
     }
@@ -4103,7 +4111,7 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
         app.global.route = Some(GlobalRoute::Page { plugin: id.clone(), view: view.id.clone(), param: None });
         let instance = crate::view_renderer::instance(&id, &view.id, None);
         match name {
-            "global-workbench-folded" => app.state.set_local_value(&instance, "side0", json!(true)),
+            "global-workbench-folded" => app.state.set_local_value(&instance, "side0", json!(false)),
             "global-workbench-menu" | "global-workbench-search" | "global-workbench-search-empty" => {
                 app.page_interaction.menu = Some("side0/0".into());
                 app.page_interaction.menu_query = match name {

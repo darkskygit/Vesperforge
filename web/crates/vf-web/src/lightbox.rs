@@ -470,14 +470,17 @@ impl ViewerState {
                 close
             };
             hit_with_tooltip(scene, close_hit, "viewer:close", "", "Close", Some("esc"));
+            let zoom = self.zoom.zip(self.geometry(self.index, false))
+                .map(|(zoom, geometry)| 100.0 * zoom * geometry.fit_scale / self.actual_scale());
             if self.items.len() > 1 {
-                viewer_navigation(scene, measurer, viewport, narrow, self.index + 1, self.items.len(), coarse || comparing, comparing);
+                viewer_navigation(scene, measurer, viewport, narrow, self.index + 1, self.items.len(), coarse || comparing, comparing, zoom.filter(|_| comparing));
             }
             if !comparing {
                 let tm = TypeRole::mono_meta();
                 let inset = if narrow { 12.0 } else { 16.0 };
                 let max_w = (viewport.w - inset * 2.0).max(40.0);
                 let mut parts = caption_parts(item);
+                if let Some(zoom) = zoom { parts.push(format!("{zoom:.0}%")); }
                 if !item.name.is_empty() {
                     let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true) + META_GAP).sum::<f32>();
                     let room = (max_w - suffix_w).max(24.0);

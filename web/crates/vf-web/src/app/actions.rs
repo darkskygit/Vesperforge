@@ -628,12 +628,14 @@ impl VfWebApp {
             }
             "view:confirm" => self.confirm_plugin_call(intents),
             "view:fold" => {
+                let default_open = !payload.starts_with("closed/");
+                let key = payload.strip_prefix("closed/").unwrap_or(payload);
                 if let Some(crate::global_stage::GlobalRoute::Page { plugin, view, param }) = &self.global.route {
                     let instance = crate::view_renderer::instance(plugin, view, param.as_deref());
-                    self.state.toggle_local_bool(&instance, payload, false);
+                    self.state.toggle_local_bool(&instance, key, default_open);
                 } else if let crate::inspector::RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
                     let instance = crate::view_renderer::instance(plugin_id, view_id, param.as_deref());
-                    self.state.toggle_local_bool(&instance, payload, false);
+                    self.state.toggle_local_bool(&instance, key, default_open);
                 }
             }
             "view:menu" => {
@@ -2331,12 +2333,32 @@ impl VfWebApp {
                         intents.push(ClientIntent::OpenTarget { target_kind: "url".into(), target });
                     }
                 }
-                OpenTarget::Node { id, .. } => {
+                OpenTarget::Node { id, session: target_session, branch } => {
                     if let Some(node) = view_text(&id, &ctx).and_then(|id| id.parse().ok()) {
-                        self.set_focused_node(Some(node));
+                        let target = |value: Option<String>| value.as_deref().and_then(|s| view_text(s, &ctx))
+                            .filter(|s| !s.trim().is_empty());
+                        let sid = target(target_session).unwrap_or_else(|| session.clone());
+                        let current_branch = self.state.active_branch_id().unwrap_or("main");
+                        let branch = target(branch).unwrap_or_else(|| if sid == session {
+                            current_branch.to_owned()
+                        } else {
+                            self.sessions.branch_of.get(&sid).cloned().unwrap_or_else(|| "main".into())
+                        });
+                        if self.global.route.is_none() && sid == session && branch == current_branch {
+                            self.set_focused_node(Some(node));
+                        } else if !sid.is_empty() {
+                            self.jump_to_node(sid, branch, node, intents);
+                        }
                     }
                 }
-                OpenTarget::Viewer { .. } => {}
+                OpenTarget::Viewer { hashes, labels, index, compare } => {
+                    let eval = |source| eval_expr(source, &ctx, &EvalBudget::default()).unwrap_or_default();
+                    let entries = eval(&hashes);
+                    let labels = labels.as_deref().map(eval).unwrap_or_default();
+                    let index = index.as_deref().map(eval).as_ref().and_then(Value::as_u64)
+                        .and_then(|index| usize::try_from(index).ok()).unwrap_or_default();
+                    self.open_plugin_viewer(&act.plugin_id, &act.id, &entries, &labels, index, compare);
+                }
                 OpenTarget::Blob { hash } => {
                     if let Some(hash) = view_text(&hash, &ctx) {
                         intents.push(ClientIntent::DownloadBlob { hash, file_name: "attachment".into() });

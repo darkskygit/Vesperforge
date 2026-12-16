@@ -1965,6 +1965,7 @@ impl ClientState {
         if !self.plugin_enabled(&patch.plugin_id) { return; }
         if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
         let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
+        if let Some(tasks) = patch.active_tasks { data["active_tasks"] = json!(tasks); }
         for (key, value) in patch.live_state { data["live_state"][key] = value; }
         for (key, value) in patch.records { data["recent_records"][key] = json!(value); }
         for (scope, collections) in [("workspace_docs", patch.docs), ("user_docs", patch.user_docs)] {

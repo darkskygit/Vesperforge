@@ -9578,6 +9578,77 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
 }
 
 #[test]
+fn plugin_node_targets_preserve_local_focus_and_checkout_cross_session_branches() {
+    for (global, session, branch) in [
+        (false, "", None), (false, "rich", Some("main")), (false, "rich", Some("alt")),
+        (true, "", None), (true, "rich", None), (true, "rich", Some("alt")),
+        (true, "other", None), (true, "other", Some("draft")), (false, "other", None),
+    ] {
+        let mut app = rich_app(false);
+        let mut intents = Vec::new();
+        app.global.route = global.then(|| crate::global_stage::GlobalRoute::Page {
+            plugin: "assets".into(), view: "index".into(), param: None,
+        });
+        let action = ViewButtonAction {
+            id: "s0/a0".into(), plugin_id: "assets".into(), instance_id: "assets/index/".into(),
+            action: serde_json::from_value(json!({"kind":"open","target":{
+                "kind":"node","id":"{$doc.node}","session":"{$doc.session}","branch":branch,
+            }})).unwrap(),
+            doc: std::sync::Arc::new(json!({"node":3,"session":session})), item: None, value: Value::Null,
+            input: None, plugin_title: "Assets".into(), target_title: "Index".into(),
+            button_label: None, on_change: None, keep_menu_open: false,
+        };
+        app.activate_view_action(action, &mut intents);
+        let session = if session.is_empty() { "rich" } else { session };
+        let branch = branch.unwrap_or("main");
+        let checkout = session != "rich" || branch != "main";
+        assert!(app.global.route.is_none());
+        if global {
+            assert!(matches!(intents.remove(0), ClientIntent::SetGlobalRoute { route: None }));
+        }
+        if checkout {
+            assert!(matches!(intents.as_slice(), [ClientIntent::CheckoutBranch { session_uid, branch_id }]
+                if session_uid == session && branch_id == branch));
+        } else {
+            assert!(intents.is_empty());
+        }
+        if global || checkout {
+            let locate = app.locate.unwrap();
+            assert_eq!((locate.session_uid.as_str(), locate.branch_id.as_str(), locate.node_id), (session, branch, 3));
+        } else {
+            assert_eq!(app.focused_node_id, Some(3));
+        }
+    }
+}
+
+#[test]
+fn plugin_viewer_uses_attachment_size_labels_and_cached_dimensions() {
+    let mut app = rich_app(false);
+    let hash = "ab".repeat(32);
+    let action = ViewButtonAction {
+        id: "s0/a0".into(), plugin_id: "assets".into(), instance_id: "assets/index/".into(),
+        action: serde_json::from_value(json!({"kind":"open","target":{
+            "kind":"viewer","hashes":"$doc.images","labels":"$doc.labels","index":"1","compare":true,
+        }})).unwrap(),
+        doc: std::sync::Arc::new(json!({"images":[hash,{"blob_hash":"bc".repeat(32),"width":320,"height":200,
+            "meta":{"ordinal":2,"provenance":{"cell_label":"Window"}}}],"labels":["Cached",""]})),
+        item: None, value: Value::Null, input: None, plugin_title: "Assets".into(),
+        target_title: "Index".into(), button_label: None, on_change: None, keep_menu_open: false,
+    };
+    app.activate_view_action(action, &mut Vec::new());
+    assert_eq!(app.viewer.compare, [0, 1]);
+    let item = app.viewer.current().unwrap();
+    assert_eq!(item.hash, "bc".repeat(32));
+    assert_eq!(item.name, "#2 / Window");
+    assert_eq!(item.size, Some([320, 200]));
+    app.viewer.step(-1);
+    let item = app.viewer.current().unwrap();
+    assert_eq!(item.hash, hash);
+    assert_eq!(item.name, "Cached");
+    assert_eq!(item.size, Some([10, 10]));
+}
+
+#[test]
 fn plugin_fields_submit_only_changed_text_or_numbers() {
     use crate::view_renderer::InputKind;
     let mut app = VfWebApp::new(ThemeMode::Light, false);

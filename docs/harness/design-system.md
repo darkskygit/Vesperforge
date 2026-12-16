@@ -290,8 +290,10 @@ Plugins declare pages in the `page` slot. A workbench can show a 420 px sidebar 
 or a 360 px sidebar on tablet, with its own scroll region. Below 900 px the sidebar sits above
 the results in the same scroll region. A 56 px footer stays in view under the sidebar in
 the two-column layout and spans the page in the single-column layout. It shows the summary,
-optional detail and actions. A run in progress adds its status to the summary and offers Stop
-when it can be canceled.
+optional detail and actions. Detail segments are 12 px apart. A run in progress adds its status
+to the summary when the page has no active task data. Stop stays available while the run can be canceled.
+Tile lists use an explicit aspect for cover. Without an explicit aspect they fit the full image
+when its aspect is outside 2:3 to 3:2.
 
 Flat list rows can show labels, settings, compact actions and notices. Each indentation level
 adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above

@@ -251,6 +251,8 @@ fn pg8_coarse_pointer_targets() {
         "active-process-popover",
         "model-menu-3-states",
         "plugin-view-studio-gallery",
+        "plugin-view-studio-gallery-selected",
+        "plugin-view-studio-adapters-open",
         "plugin-view-studio-image",
         "plugin-view-studio-library-single",
         "plugin-view-studio-library-agent",

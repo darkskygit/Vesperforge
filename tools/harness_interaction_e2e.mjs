@@ -2582,8 +2582,8 @@ async function main() {
     await click("global:plugin", "image-studio");
     await until("built-in Image Studio opens to Untitled without installation", () => hasText("Untitled"));
     await until("Untitled shows the next step in the footer", () => hasText("Enter a prompt or choose a slot with words"));
-    check(!(await hit("view:button", "footer/issue")) && !(await hit("view:button", "footer/primary")),
-      "An empty prompt shows guidance and hides Show notes and Generate");
+    check(await hasText("Generate") && !(await hit("view:button", "footer/issue")) && !(await hit("view:button", "footer/primary")),
+      "An empty prompt shows guidance and a disabled Generate button");
     state.studioReady = true;
     const studio = "/v1/plugins/image-studio";
     let studioOp = 0;

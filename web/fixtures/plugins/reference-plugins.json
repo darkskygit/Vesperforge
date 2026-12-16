@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "e01160de3ff857766afcb8ffda78b5f36bcc34dcbdfbc80eeba83a3c9ac210df",
+      "content_hash": "93005f4fe202d661f2df6d726216df5f581ff487025e4dbc6eac5298f4d6c173",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -1565,15 +1565,6 @@
                       "label": "Size"
                     },
                     {
-                      "action": null,
-                      "badge": null,
-                      "indent": null,
-                      "kind": "caption",
-                      "label": "",
-                      "value": "{$doc.workbench.controls.size}",
-                      "when": "$doc.workbench.controls.size != \"\""
-                    },
-                    {
                       "control": {
                         "clearable": true,
                         "kind": "number",
@@ -2770,7 +2761,7 @@
                         "value": "\"\""
                       },
                       "kind": "field",
-                      "label": "Add a shared slot",
+                      "label": "+ Add slot",
                       "when": "$doc.detail.target == \"recipe\" || $doc.detail.target == \"item\""
                     },
                     {
@@ -3947,7 +3938,7 @@
                     {
                       "empty": "No images",
                       "group_by": "$item.meta.provenance.recipe_name",
-                      "group_meta": "$item.meta.result.effective.model",
+                      "group_meta": "$item.meta.result.effective.model != null ? $item.meta.result.effective.model : ($item.meta.provenance.frozen_request.model != null ? $item.meta.provenance.frozen_request.model : ($item.meta.provenance.group_meta != null ? $item.meta.provenance.group_meta[1] : \"\"))",
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "tiles",
@@ -4010,7 +4001,7 @@
                     {
                       "empty": "No older images",
                       "group_by": "$item.meta.provenance.recipe_name",
-                      "group_meta": "$item.meta.result.effective.model",
+                      "group_meta": "$item.meta.result.effective.model != null ? $item.meta.result.effective.model : ($item.meta.provenance.frozen_request.model != null ? $item.meta.provenance.frozen_request.model : ($item.meta.provenance.group_meta != null ? $item.meta.provenance.group_meta[1] : \"\"))",
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "tiles",
@@ -4429,15 +4420,15 @@
                     {
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)) != null ? flat_map(($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)), ($item.meta.result.loras != null ? $item.meta.result.loras : $item.meta.provenance.frozen_request.loras)) : null",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)) != null ? flat_map(($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)), ($item.meta.provenance.frozen_request.loras != null && $item.meta.provenance.adapters != null ? $item.meta.provenance.adapters : ($item.meta.result.loras != null ? $item.meta.result.loras : $item.meta.provenance.frozen_request.loras))) : null",
                       "templates": [
                         {
                           "action": null,
                           "badge": null,
                           "indent": null,
                           "kind": "caption",
-                          "label": "{$item.name != null ? $item.name : $item.path}",
-                          "value": "× {$item.scale}",
+                          "label": "Adapters",
+                          "value": "{$item.name != null ? $item.name : $item.path} × {$item.scale}",
                           "when": null
                         }
                       ]
@@ -4550,11 +4541,18 @@
           "attachments": [
             {
               "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
-              "height": 3,
+              "height": 1080,
               "meta": {
                 "ordinal": 4,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "Beret",
                   "derivation": "compare",
                   "frozen_request": {
@@ -4806,15 +4804,22 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 3840
             },
             {
               "blob_hash": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
-              "height": 3,
+              "height": 720,
               "meta": {
                 "ordinal": 5,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "No hat",
                   "derivation": "compare",
                   "frozen_request": {
@@ -5040,7 +5045,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1280
             }
           ],
           "branch_id": "main",
@@ -5062,11 +5067,18 @@
           "attachments": [
             {
               "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-              "height": 3,
+              "height": 1600,
               "meta": {
                 "ordinal": 3,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "upscale",
                   "frozen_request": {
@@ -5079,7 +5091,7 @@
                     "2×"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -5295,7 +5307,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1600
             }
           ],
           "branch_id": "main",
@@ -5318,11 +5330,18 @@
           "attachments": [
             {
               "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-              "height": 3,
+              "height": 1920,
               "meta": {
                 "ordinal": 2,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "replay",
                   "frozen_request": {
@@ -5349,7 +5368,7 @@
                     "seed 8208"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -5571,7 +5590,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1080
             }
           ],
           "branch_id": "main",
@@ -5592,12 +5611,19 @@
         {
           "attachments": [
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -5847,7 +5873,7 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 896
             }
           ],
           "branch_id": "main",
@@ -5979,7 +6005,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "random",
             "selected": "",
             "size": "",
@@ -6099,11 +6125,18 @@
           "images": [
             {
               "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
-              "height": 3,
+              "height": 1080,
               "meta": {
                 "ordinal": 4,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "Beret",
                   "derivation": "compare",
                   "frozen_request": {
@@ -6360,15 +6393,22 @@
                 "call_node_id": 100,
                 "session_uid": "studio-fixture"
               },
-              "width": 2
+              "width": 3840
             },
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -6623,7 +6663,7 @@
                 "call_node_id": 99,
                 "session_uid": "studio-fixture"
               },
-              "width": 2
+              "width": 896
             }
           ],
           "kept": true,
@@ -6644,11 +6684,18 @@
           "attachments": [
             {
               "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
-              "height": 3,
+              "height": 1080,
               "meta": {
                 "ordinal": 4,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "Beret",
                   "derivation": "compare",
                   "frozen_request": {
@@ -6900,15 +6947,22 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 3840
             },
             {
               "blob_hash": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
-              "height": 3,
+              "height": 720,
               "meta": {
                 "ordinal": 5,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "No hat",
                   "derivation": "compare",
                   "frozen_request": {
@@ -7134,7 +7188,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1280
             }
           ],
           "branch_id": "main",
@@ -7156,11 +7210,18 @@
           "attachments": [
             {
               "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-              "height": 3,
+              "height": 1600,
               "meta": {
                 "ordinal": 3,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "upscale",
                   "frozen_request": {
@@ -7173,7 +7234,7 @@
                     "2×"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -7389,7 +7450,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1600
             }
           ],
           "branch_id": "main",
@@ -7412,11 +7473,18 @@
           "attachments": [
             {
               "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-              "height": 3,
+              "height": 1920,
               "meta": {
                 "ordinal": 2,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "replay",
                   "frozen_request": {
@@ -7443,7 +7511,7 @@
                     "seed 8208"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -7665,7 +7733,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1080
             }
           ],
           "branch_id": "main",
@@ -7686,12 +7754,19 @@
         {
           "attachments": [
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -7941,7 +8016,7 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 896
             }
           ],
           "branch_id": "main",
@@ -7967,11 +8042,18 @@
           "images": [
             {
               "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-              "height": 3,
+              "height": 1600,
               "meta": {
                 "ordinal": 3,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "upscale",
                   "frozen_request": {
@@ -7984,7 +8066,7 @@
                     "2×"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -8205,15 +8287,22 @@
                 "call_node_id": 100,
                 "session_uid": "studio-fixture"
               },
-              "width": 2
+              "width": 1600
             },
             {
               "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-              "height": 3,
+              "height": 1920,
               "meta": {
                 "ordinal": 2,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "replay",
                   "frozen_request": {
@@ -8240,7 +8329,7 @@
                     "seed 8208"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -8467,15 +8556,22 @@
                 "call_node_id": 99,
                 "session_uid": "studio-fixture"
               },
-              "width": 2
+              "width": 1080
             },
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -8730,7 +8826,7 @@
                 "call_node_id": 98,
                 "session_uid": "studio-fixture"
               },
-              "width": 2
+              "width": 896
             }
           ],
           "kept": false,
@@ -8744,7 +8840,7 @@
       "live_state": {
         "gallery_selection": {
           "hashes": [
-            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
             "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
           ],
           "labels": [
@@ -8764,11 +8860,18 @@
           "attachments": [
             {
               "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
-              "height": 3,
+              "height": 1080,
               "meta": {
                 "ordinal": 4,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "Beret",
                   "derivation": "compare",
                   "frozen_request": {
@@ -9020,15 +9123,22 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 3840
             },
             {
               "blob_hash": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
-              "height": 3,
+              "height": 720,
               "meta": {
                 "ordinal": 5,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "No hat",
                   "derivation": "compare",
                   "frozen_request": {
@@ -9254,7 +9364,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1280
             }
           ],
           "branch_id": "main",
@@ -9276,11 +9386,18 @@
           "attachments": [
             {
               "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-              "height": 3,
+              "height": 1600,
               "meta": {
                 "ordinal": 3,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "upscale",
                   "frozen_request": {
@@ -9293,7 +9410,7 @@
                     "2×"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -9509,7 +9626,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1600
             }
           ],
           "branch_id": "main",
@@ -9532,11 +9649,18 @@
           "attachments": [
             {
               "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-              "height": 3,
+              "height": 1920,
               "meta": {
                 "ordinal": 2,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "replay",
                   "frozen_request": {
@@ -9563,7 +9687,7 @@
                     "seed 8208"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -9785,7 +9909,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1080
             }
           ],
           "branch_id": "main",
@@ -9806,12 +9930,19 @@
         {
           "attachments": [
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -10061,7 +10192,7 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 896
             }
           ],
           "branch_id": "main",
@@ -10124,7 +10255,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Style · Analogue, Character · Mira, Outfit · Winter coat"
+              "source_summary": "Style / Analogue, Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -10373,7 +10504,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "99 steps, CFG 4, euler",
             "seed_mode": "fixed",
             "selected": "",
             "size": "",
@@ -10747,7 +10878,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Style · Analogue, Character · Mira, Outfit · Winter coat"
+              "source_summary": "Style / Analogue, Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -10995,7 +11126,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "fixed",
             "selected": "",
             "size": "896 × 1152",
@@ -11346,11 +11477,18 @@
           "attachments": [
             {
               "blob_hash": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
-              "height": 3,
+              "height": 1080,
               "meta": {
                 "ordinal": 4,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "Beret",
                   "derivation": "compare",
                   "frozen_request": {
@@ -11602,15 +11740,22 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 3840
             },
             {
               "blob_hash": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
-              "height": 3,
+              "height": 720,
               "meta": {
                 "ordinal": 5,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": "No hat",
                   "derivation": "compare",
                   "frozen_request": {
@@ -11836,7 +11981,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1280
             }
           ],
           "branch_id": "main",
@@ -11858,11 +12003,18 @@
           "attachments": [
             {
               "blob_hash": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-              "height": 3,
+              "height": 1600,
               "meta": {
                 "ordinal": 3,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "upscale",
                   "frozen_request": {
@@ -11875,7 +12027,7 @@
                     "2×"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -12091,7 +12243,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1600
             }
           ],
           "branch_id": "main",
@@ -12114,11 +12266,18 @@
           "attachments": [
             {
               "blob_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-              "height": 3,
+              "height": 1920,
               "meta": {
                 "ordinal": 2,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "replay",
                   "frozen_request": {
@@ -12145,7 +12304,7 @@
                     "seed 8208"
                   ],
                   "param_overrides": {},
-                  "parent_blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                  "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
                   "picks": [
                     {
                       "depth": 0,
@@ -12367,7 +12526,7 @@
               },
               "mime": "image/gif",
               "pinned": false,
-              "width": 2
+              "width": 1080
             }
           ],
           "branch_id": "main",
@@ -12388,12 +12547,19 @@
         {
           "attachments": [
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -12643,7 +12809,7 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 896
             }
           ],
           "branch_id": "main",
@@ -12706,7 +12872,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Character · Mira, Outfit · Winter coat"
+              "source_summary": "Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -12910,7 +13076,7 @@
                 "value": "pdd"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "8 steps, pdd",
             "seed_mode": "fixed",
             "selected": "",
             "size": "896 × 1152",
@@ -13234,13 +13400,20 @@
     "studio_image": {
       "live_state": {
         "image": {
-          "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-          "height": 3,
+          "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+          "height": 1152,
           "label": "#1",
           "meta": {
             "ordinal": 1,
             "provenance": {
               "adapter_overrides": {},
+              "adapters": [
+                {
+                  "name": "Portrait studies",
+                  "path": "fixture.safetensors",
+                  "scale": 0.85
+                }
+              ],
               "cell_label": null,
               "derivation": "single",
               "frozen_request": {
@@ -13493,6 +13666,13 @@
           "pinned": true,
           "provenance": {
             "adapter_overrides": {},
+            "adapters": [
+              {
+                "name": "Portrait studies",
+                "path": "fixture.safetensors",
+                "scale": 0.85
+              }
+            ],
             "cell_label": null,
             "derivation": "single",
             "frozen_request": {
@@ -13805,7 +13985,7 @@
             }
           ],
           "settings_available": true,
-          "width": 2
+          "width": 896
         }
       }
     },
@@ -16099,7 +16279,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "random",
             "selected": "",
             "size": "896 × 1152",
@@ -16306,7 +16486,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Style · Analogue, Character · Mira, Outfit · Winter coat"
+              "source_summary": "Style / Analogue, Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -16554,7 +16734,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "fixed",
             "selected": "",
             "size": "896 × 1152",
@@ -16910,7 +17090,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Style · Analogue, Character · Mira, Outfit · Winter coat"
+              "source_summary": "Style / Analogue, Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -17158,7 +17338,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "fixed",
             "selected": "image-model",
             "size": "896 × 1152",
@@ -19039,7 +19219,7 @@
               "file": "fixture.safetensors",
               "key": "fixture.safetensors:sources",
               "row_kind": "sources",
-              "source_summary": "Style · Analogue, Character · Mira, Outfit · Winter coat"
+              "source_summary": "Style / Analogue, Character / Mira, Outfit / Winter coat"
             },
             {
               "active_sets": [
@@ -19285,7 +19465,7 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "",
+            "sampling_summary": "24 steps, CFG 4, euler",
             "seed_mode": "fixed",
             "selected": "",
             "size": "896 × 1152",
@@ -19635,12 +19815,19 @@
         {
           "attachments": [
             {
-              "blob_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-              "height": 3,
+              "blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+              "height": 1152,
               "meta": {
                 "ordinal": 1,
                 "provenance": {
                   "adapter_overrides": {},
+                  "adapters": [
+                    {
+                      "name": "Portrait studies",
+                      "path": "fixture.safetensors",
+                      "scale": 0.85
+                    }
+                  ],
                   "cell_label": null,
                   "derivation": "single",
                   "frozen_request": {
@@ -19890,7 +20077,7 @@
               },
               "mime": "image/gif",
               "pinned": true,
-              "width": 2
+              "width": 896
             }
           ],
           "branch_id": "main",

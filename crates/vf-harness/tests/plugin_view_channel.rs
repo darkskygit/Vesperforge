@@ -1177,7 +1177,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         "new_recipe":true,"new_slot":true,"new_adapter":true,"rename":true,"save_recipe":true});
     let studio = &view_state[STUDIO];
     let views = &global["manifest"]["views"];
-    let image = "a1".repeat(32);
+    let image = "a0".repeat(32);
     assert_studio_bindings(views, studio, &local, &image);
     for (name, overlay) in overlays.as_object().unwrap() {
         let mut state = apply_reference_overlay(studio, overlay);
@@ -1226,7 +1226,7 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>) -> Value {
     state["recent_receipts"] = json!([]);
     state["active_tasks"] = json!([]);
     let mut serialized = state.to_string();
-    let colors = ["a1", "b2", "c3", "d4", "e5"];
+    let colors = ["a0", "b2", "c3", "d4", "e5"];
     for image in state["recent_media_receipts"].as_array().into_iter().flatten()
         .flat_map(|row| row["attachments"].as_array().into_iter().flatten()) {
         if let (Some(blob), Some(ordinal)) = (image["blob_hash"].as_str(), image["meta"]["ordinal"].as_u64()) {
@@ -1234,9 +1234,25 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>) -> Value {
         }
     }
     if let Some(hash) = hash {
-        serialized = serialized.replace(hash, &"a1".repeat(32));
+        serialized = serialized.replace(hash, &"a0".repeat(32));
     }
     let mut state: Value = serde_json::from_str(&serialized).unwrap();
+    fn demo_attachment_sizes(value: &mut Value) {
+        match value {
+            Value::Object(fields) if fields.contains_key("blob_hash") && fields.contains_key("width") => {
+                let dims = match fields["blob_hash"].as_str().and_then(|hash| hash.get(..2)) {
+                    Some("a0") => [896, 1152], Some("b2") => [1080, 1920], Some("c3") => [1600, 1600],
+                    Some("d4") => [3840, 1080], Some("e5") => [1280, 720], _ => return,
+                };
+                fields.insert("width".into(), json!(dims[0]));
+                fields.insert("height".into(), json!(dims[1]));
+            }
+            Value::Object(fields) => fields.values_mut().for_each(demo_attachment_sizes),
+            Value::Array(items) => items.iter_mut().for_each(demo_attachment_sizes),
+            _ => {}
+        }
+    }
+    demo_attachment_sizes(&mut state);
     if let Some(media) = state["recent_media_receipts"].as_array_mut() {
         for (index, receipt) in media.iter_mut().enumerate() {
             receipt["call_node_id"] = json!(100 - index);

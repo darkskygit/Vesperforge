@@ -122,6 +122,7 @@ impl PluginViewStore {
             }
         }
         slot.service_health = patch.service_health.or(slot.service_health.take());
+        if patch.active_tasks.is_some() { slot.active_tasks = patch.active_tasks; }
         slot.receipt_appended.extend(patch.receipt_appended);
         let excess = slot.receipt_appended.len().saturating_sub(RECEIPT_PAGE);
         slot.receipt_appended.drain(..excess);

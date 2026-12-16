@@ -5,7 +5,7 @@ use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::lightbox::{ViewerItem, truncate_middle_with};
-use crate::tokens::{Palette2026, R_CHIP, R_DECK, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM};
+use crate::tokens::{Palette2026, R_CHIP, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM};
 use crate::ui::{ButtonHit, ButtonKind, ControlSurface, hit::hit_id, hit_styled, icon_button, segmented_for_pointer, segmented_width_for_pointer};
 use crate::ui::surface::FloatDepth;
 
@@ -73,14 +73,15 @@ pub(crate) fn viewer_footer_top(viewport: Rect, narrow: bool, comparing: bool) -
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viewer_navigation(
     scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, viewport: Rect, narrow: bool,
-    position: usize, total: usize, show_arrows: bool, comparing: bool,
+    position: usize, total: usize, show_arrows: bool, comparing: bool, zoom: Option<f32>,
 ) {
     let white = Color::rgb(255, 255, 255);
     let size = TOUCH_TARGET;
     let tm = TypeRole::mono_meta();
     let y = viewer_footer_top(viewport, narrow, comparing);
     let x = viewport.x + viewport.w * 0.5;
-    let label = format!("{position} / {total}");
+    let mut label = format!("{position} / {total}");
+    if let Some(zoom) = zoom { label.push_str(&format!("  {zoom:.0}%")); }
     let center_w = (measurer.measure_width(&label, tm.size, true) + 20.0).max(size);
     const MODES: [(&str, &str); 2] = [("Single", "single"), ("Compare", "compare")];
     let mode_width = segmented_width_for_pointer(measurer, &["Single", "Compare"], true);
@@ -92,14 +93,15 @@ pub(crate) fn viewer_navigation(
     let style = ButtonKind::Ghost.style();
     if show_arrows {
         let center = Rect::new(left + size, y, center_w, size);
-        scene.fill_rect(Rect::new(left, y, center_w + size * 2.0, size), controls, R_DECK);
+        let h = super::toggle::SEG_H;
+        scene.fill_rect(Rect::new(left, y + (size - h) * 0.5, center_w + size * 2.0, h), controls, R_CHIP);
         scene.label(center, label, white, tm.size, true, FontWeight::Regular, TextAlign::Center);
         for (bx, icon, action, tip) in [
             (left, IconId::ChevLeft, "viewer:previous", "Previous image"),
             (center.right(), IconId::ChevRight, "viewer:next", "Next image"),
         ] {
             let button = Rect::new(bx, y, size, size);
-            icon_button(scene, &pal, button, style, icon,
+            icon_button(scene, &pal, button, style.compact(), icon,
                 ButtonHit { target: Some(button), ..ButtonHit::new(action, "") }, (tip, None));
         }
     }

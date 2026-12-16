@@ -648,12 +648,15 @@ const {
     })].join("\n")
   }
   function makeImageItem(data, recipe, draft, resolved, request, label, derivation) {
+    const adapters = request.loras?.map(adapter => ({
+      ...adapter, name: resolved.adapters.find(row => row.file === adapter.path)?.label ?? adapter.path,
+    }))
     return {
       request, label, provenance: {
         recipe_id: recipe.id, recipe_name: recipe.name, recipe_rev: data.recipes[recipe.id]?.rev ?? null,
         picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
         param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
-        frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
+        adapters, frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
         cell_label: label ?? null,
       },
     }
@@ -1768,6 +1771,9 @@ function modelControls(catalog, resolved, draft, effective) {
   const params = resolved.params
   const choice = value => ({ value, label: value })
   const configured = models(catalog)
+  const steps = effective?.steps ?? caps.steps?.fixed ?? params.steps ?? caps.steps?.default
+  const cfg = effective?.cfg ?? params.cfg ?? caps.cfg?.default
+  const sampler = effective?.sampler ?? params.sampler ?? caps.samplers?.[0]
   return {
     options: [{ value: "", label: "Default", badge: modelLabel(resolved.model) }, ...configured.map(model => ({ value: model.id, label: modelLabel(model) }))],
     upscale_options: [{ value: "", label: "Off" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: modelLabel(model) }))],
@@ -1775,8 +1781,8 @@ function modelControls(catalog, resolved, draft, effective) {
     size: effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : "",
     size_choice: (params.size_mode === "pixels" || (params.size_mode == null && (params.width != null || params.height != null))) ? "Custom" : params.aspect ?? "1:1",
     seed_mode: params.seed_policy === "fixed" || params.seed_policy !== "random" && params.seed != null ? "fixed" : "random",
-    sampling_summary: [effective?.steps != null ? `${effective.steps} steps` : null,
-      effective?.cfg != null ? `CFG ${effective.cfg}` : null, effective?.sampler].filter(Boolean).join("    "),
+    sampling_summary: [steps != null ? `${steps} steps` : null,
+      cfg != null ? `CFG ${cfg}` : null, sampler].filter(Boolean).join(", "),
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
     has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
@@ -1831,7 +1837,7 @@ function* workbenchProjection(data, catalog) {
     const { file, label, enabled, scale, modified, sources, prompt_sets, active_sets } = row
     const rows = [adapterRow(file, "controls", { label, enabled, scale, modified })]
     if (sources.length) rows.push(adapterRow(file, "sources", {
-      source_summary: sources.map(source => source.label).join(", "),
+      source_summary: sources.map(source => source.label.replaceAll(" · ", " / ")).join(", "),
     }))
     if (prompt_sets.length) rows.push(adapterRow(file, "words", {
       active_sets, set_options: prompt_sets.map(set => ({ value: set.id, label: set.label })),

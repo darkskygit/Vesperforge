@@ -5442,6 +5442,51 @@ impl VfWebApp {
     }
 
 
+    fn open_plugin_viewer(&mut self, plugin: &str, action: &str, entries: &Value, labels: &Value, index: usize, compare: bool) {
+        use crate::lightbox::ViewerItem;
+
+        fn dimensions(attachment: &Value) -> Option<[u32; 2]> {
+            let width = u32::try_from(attachment["width"].as_u64()?).ok()?;
+            let height = u32::try_from(attachment["height"].as_u64()?).ok()?;
+            (width > 0 && height > 0).then_some([width, height])
+        }
+
+        let receipts = self.state.plugin_view_data.get(plugin)
+            .and_then(|data| data["recent_media_receipts"].as_array());
+        let entries = entries.as_array().map_or_else(|| std::slice::from_ref(entries), Vec::as_slice);
+        let mut active = 0;
+        let items = entries.iter().enumerate().filter_map(|(slot, entry)| {
+            let hash = entry.as_str().or_else(|| entry["blob_hash"].as_str()).filter(|hash| !hash.is_empty())?;
+            let receipt = receipts.into_iter().flatten().flat_map(|receipt| receipt["attachments"].as_array().into_iter().flatten())
+                .find(|attachment| attachment["blob_hash"].as_str() == Some(hash));
+            let node_blob = || self.state.nodes.values().flat_map(|node| &node.blobs)
+                .find(|blob| blob.content_hash == hash);
+            let size = dimensions(entry).or_else(|| receipt.and_then(dimensions))
+                .or_else(|| node_blob().and_then(|blob| blob.image_size));
+            let label = labels.get(slot).and_then(Value::as_str).filter(|label| !label.trim().is_empty());
+            let name = label.map_or_else(|| {
+                let meta = entry.get("meta").or_else(|| receipt.and_then(|attachment| attachment.get("meta")));
+                let mut parts = Vec::new();
+                if let Some(ordinal) = meta.and_then(|meta| meta["ordinal"].as_u64()) {
+                    parts.push(format!("#{ordinal}"));
+                }
+                if let Some(cell) = meta.and_then(|meta| meta["cell_label"].as_str()
+                    .or_else(|| meta["provenance"]["cell_label"].as_str())).filter(|cell| !cell.is_empty())
+                {
+                    parts.push(cell.to_owned());
+                }
+                if parts.is_empty() { "Image".into() } else { parts.join(" / ") }
+            }, str::to_owned);
+            if slot < index { active += 1; }
+            Some(ViewerItem { hash: hash.to_owned(), name, size, byte_len: 0 })
+        }).take(16).collect::<Vec<_>>();
+        if items.is_empty() { return; }
+        let origin = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter().rev()
+            .find(|region| region.action == "view:button" && region.payload == action).map(|region| region.rect));
+        self.close_transient_menus("viewer:open");
+        self.viewer.open_compare(items, active, origin, self.now_ms, compare);
+    }
+
     /// Pointer input over the open viewer: a press on the image, its drag and the wheel.
     fn viewer_pointer(&mut self, event: &UiEvent) -> bool {
         if !self.viewer.is_open() {

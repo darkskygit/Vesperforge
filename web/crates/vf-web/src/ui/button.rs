@@ -229,6 +229,21 @@ pub fn icon_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, styl
     }
 }
 
+pub(crate) fn page_icon_button(scene: &mut SceneBuilder, pal: &Palette2026, face: Rect,
+    style: ButtonStyle, icon: Option<IconId>, hit: ButtonHit<'_>, tooltip: &str,
+) {
+    let style = style.compact();
+    let fg = button_fill(scene, pal, face, style);
+    let solid = matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed);
+    activate(scene, pal, face, style, hit.tip(tooltip, None), solid);
+    let glyph = icon_rect(face, style.size);
+    if let Some(icon) = icon {
+        scene.icon(icon, glyph, fg, ICON_STROKE);
+    } else {
+        scene.stroke_rect(glyph.inset(0.5, 0.5), fg, 1.0, R_CHIP / 3.0, false);
+    }
+}
+
 pub(crate) fn options_button(scene: &mut SceneBuilder, pal: &Palette2026, face: Rect, hit: ButtonHit<'_>, enabled: bool) {
     let hover = if enabled { scene.motion(&hit_id(&hit)).hover } else { 0.0 };
     let style = ButtonKind::Ghost.style().compact().disabled(!enabled);

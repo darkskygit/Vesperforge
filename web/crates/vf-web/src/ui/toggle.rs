@@ -24,7 +24,7 @@ impl ControlSurface {
     }
 }
 
-const SEG_H: f32 = 22.0;
+pub(super) const SEG_H: f32 = 22.0;
 const SEG_PAD_X: f32 = 9.0;
 
 /// Width of a segmented control with `labels`.

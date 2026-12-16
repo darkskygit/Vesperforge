@@ -1,5 +1,5 @@
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, pointer_size, truncate_end};
@@ -204,7 +204,8 @@ pub(crate) const fn options_width(touch: bool) -> f32 {
 }
 
 pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, title: &str, summary: &str, modified: bool, fold: Option<(&str, bool)>, hittable: bool, label_width: f32) {
+    rect: Rect, title: &str, summary: &str, modified: bool, title_emphasis: bool,
+    fold: Option<(&str, bool)>, hittable: bool, label_width: f32) {
     let mut right = rect.right();
     let cy = rect.y + rect.h * 0.5;
     if modified {
@@ -233,7 +234,27 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
         let summary = truncate_end(measure, summary, tm.size, false, width);
         label(scene, summary_x, y, summary, pal.fg3, tm, FontWeight::Regular, width);
     } else {
-        section_header(scene, pal, Rect { w: (right - rect.x).max(0.0), ..rect }, title);
+        let available = (right - rect.x).max(0.0);
+        let meta = TypeRole::Ui.metrics();
+        let summary_w = measure.measure_width(summary, meta.size, meta.mono)
+            .min(if title.is_empty() { available } else { available * 0.45 });
+        let title_w = (available - if summary_w > 0.0 { summary_w + 12.0 } else { 0.0 }).max(0.0);
+        if title_emphasis {
+            let tm = TypeRole::Title.metrics();
+            let (prefix, name) = title.rsplit_once(" / ").map_or((String::new(), title), |(prefix, name)| {
+                (format!("{prefix} / "), name)
+            });
+            let y = cy - tm.line_height * 0.5;
+            let prefix_w = measure.measure_width(&prefix, tm.size, false).min(title_w * 0.65);
+            label(scene, rect.x, y, &prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
+            label(scene, rect.x + prefix_w, y, name, pal.fg1, tm, FontWeight::Medium, title_w - prefix_w);
+        } else {
+            section_header(scene, pal, Rect { w: title_w, ..rect }, title);
+        }
+        if summary_w > 0.0 {
+            scene.label(Rect::new(right - summary_w, rect.y, summary_w, rect.h),
+                summary, pal.fg3, meta.size, meta.mono, FontWeight::Regular, TextAlign::Right);
+        }
     }
 }
 
@@ -244,13 +265,13 @@ pub(crate) fn field_control_column(rect: Rect, name: &str, label_width: f32, tou
 }
 
 pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, mut control: Rect, name: &str, depth: u64, mark_target: f32) -> (Rect, Rect) {
+    rect: Rect, mut control: Rect, name: &str, depth: u64, mark_target: f32, force_stack: bool) -> (Rect, Rect) {
     let tm = TypeRole::Ui.metrics();
     let x = rect.x + depth as f32 * 14.0;
     let label_w = measure.measure_width(name, tm.size, false);
     let reserved = if mark_target > 0.0 { 6.0 + mark_target * 0.5 } else { 0.0 };
     let available = (control.x - x - reserved.max(8.0)).max(0.0);
-    let stack = !name.is_empty() && label_w > available;
+    let stack = !name.is_empty() && (force_stack || label_w > available);
     let row_h = if stack { tm.line_height } else { rect.h };
     let max_width = if stack { (rect.right() - x - reserved).max(0.0) } else { available };
     let shown = truncate_end(measure, name, tm.size, false, max_width);
@@ -275,19 +296,50 @@ pub(crate) fn tile_columns(width: f32, count: usize) -> (usize, f32) {
         _ => capacity.clamp(1, count),
     };
     let width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
-    (columns, match count { 1 => width.min(360.0), 2 => width.min(280.0), _ => width })
+    (columns, if count == 1 { width.min(360.0) } else { width.min(280.0) })
 }
 
-pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, title: &str) {
+pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, title: &str, count: &str, meta: &str,
+) {
     let tm = TypeRole::Ui.metrics();
-    let y = rect.y + (rect.h - tm.line_height) * 0.5;
-    label(scene, rect.x, y, title, pal.fg1, tm, FontWeight::Medium, rect.w);
+    let mono = TypeRole::Mono.metrics();
+    let meta_w = measure.measure_width(meta, mono.size, true).min(rect.w * 0.5);
+    let left_w = (rect.w - if meta_w > 0.0 { meta_w + 12.0 } else { 0.0 }).max(0.0);
+    let count_w = measure.measure_width(count, mono.size, true).min(left_w);
+    let title_w = measure.measure_weighted(title, tm.size, false, FontWeight::Medium)
+        .min((left_w - if count_w > 0.0 { count_w + 12.0 } else { 0.0 }).max(0.0));
+    label(scene, rect.x, rect.y + (rect.h - tm.line_height) * 0.5,
+        title, pal.fg1, tm, FontWeight::Medium, title_w);
+    label(scene, rect.x + if title_w > 0.0 { title_w + 12.0 } else { 0.0 }, rect.y + (rect.h - mono.line_height) * 0.5,
+        count, pal.fg3, mono, FontWeight::Regular, count_w);
+    if meta_w > 0.0 {
+        scene.label(Rect::new(rect.right() - meta_w, rect.y, meta_w, rect.h), meta, pal.fg3, mono.size,
+            true, FontWeight::Regular, TextAlign::Right);
+    }
 }
 
-pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str) {
+pub(crate) fn workbench_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    scene.stroke_rect(rect.inset(0.5, 0.5), pal.line2, 1.0, R_CARD - 0.5, false);
+}
+
+pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, cover: bool, selected: bool) {
     scene.fill_rect(rect, pal.well, R_CARD);
-    scene.image_cover(hash, rect, R_CARD);
-    scene.stroke_rect(rect.inset(0.5, 0.5), pal.line, 1.0, R_CARD - 0.5, false);
+    if cover { scene.image_cover(hash, rect, R_CARD); }
+    else { scene.image_contain(hash, rect, R_CARD); }
+    let width = if selected { 2.0 } else { 1.0 };
+    scene.stroke_rect(rect.inset(width * 0.5, width * 0.5), if selected { pal.accent } else { pal.line },
+        width, R_CARD - width * 0.5, false);
+}
+
+pub(crate) fn tile_action_plate(scene: &mut SceneBuilder, face: Rect) {
+    scene.fill_rect(face, crate::tokens::VIEWER_SCRIM, R_CHIP);
+}
+
+pub(crate) fn tile_badge(scene: &mut SceneBuilder, image: Rect, icon: IconId) {
+    let badge = Rect::new(image.right() - 28.0, image.y + 4.0, 24.0, 24.0);
+    tile_action_plate(scene, badge);
+    scene.icon(icon, badge.inset(5.0, 5.0), vf_gpui::theme::Color::rgb(255, 255, 255), ICON_STROKE);
 }
 
 pub(crate) fn tile_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
@@ -457,6 +509,22 @@ pub(crate) fn workbench_copy(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
     }
 }
 
+pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, summary: &str, detail: &[String],
+) {
+    workbench_copy(scene, pal, rect, summary, detail.first().map_or("", String::as_str));
+    if detail.len() < 2 { return; }
+    let tm = TypeRole::Meta.metrics();
+    let y = rect.y + (rect.h + TypeRole::Ui.metrics().line_height - tm.line_height) * 0.5;
+    let mut x = rect.x + measure.measure_width(&detail[0], tm.size, tm.mono) + 12.0;
+    for part in &detail[1..] {
+        let room = rect.right() - x;
+        if room <= 0.0 { break; }
+        label(scene, x, y, part, pal.fg3, tm, FontWeight::Regular, room);
+        x += measure.measure_width(part, tm.size, tm.mono) + 12.0;
+    }
+}
+
 pub(crate) fn workbench_notice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
     tone: vf_harness_proto::view::NoticeTone) {
     use vf_harness_proto::view::NoticeTone;
@@ -484,19 +552,24 @@ pub(crate) fn workbench_modified(scene: &mut SceneBuilder, pal: &Palette2026, re
 }
 
 pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, label_x: f32, value_x: f32, title: &str, value: &str, badge: &str) {
+    rect: Rect, label_x: f32, value_x: f32, title: &str, value: &str, badge: &str, opens: bool) {
     let tm = TypeRole::Ui.metrics();
     let mono = TypeRole::mono_meta();
     let badge_w = measure.measure_width(badge, mono.size, true).min(rect.w * 0.25);
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
-    let label_w = (value_x - label_x - 12.0).max(0.0);
+    let right = rect.right() - if opens { 18.0 } else { 0.0 };
+    let gap = if badge_w > 0.0 { 8.0 } else { 0.0 };
+    let text_end = right - badge_w - gap;
+    let label_end = if value.is_empty() { text_end } else { value_x - 12.0 };
+    let label_w = (label_end - label_x).max(0.0);
     let title = truncate_end(measure, title, tm.size, false, label_w);
     label(scene, label_x, y, title, pal.fg3, tm, FontWeight::Regular, label_w);
-    let gap = if badge_w > 0.0 { 8.0 } else { 0.0 };
-    label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular,
-        (rect.right() - value_x - badge_w - gap).max(0.0));
-    label(scene, rect.right() - badge_w, y + tm.line_height - mono.line_height, badge,
+    label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular, (text_end - value_x).max(0.0));
+    label(scene, right - badge_w, y + tm.line_height - mono.line_height, badge,
         pal.fg3, mono, FontWeight::Regular, badge_w);
+    if opens {
+        scene.icon(IconId::ChevRight, Rect::new(right + 6.0, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
+    }
 }
 
 pub(crate) fn workbench_canvas(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {

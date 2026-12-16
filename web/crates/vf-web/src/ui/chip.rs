@@ -1,5 +1,6 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{CHIP_GAP, ICON_BOX_16};
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
@@ -48,8 +49,38 @@ pub(crate) fn value_chip(
     chip_with_role(scene, pal, rect, text, None, false, accented, false, TypeRole::mono_meta());
 }
 
+pub(crate) const CHOICE_CHROME_WIDTH: f32 = 24.0;
+
+pub(crate) fn choice_path_label(measure: &dyn TextMeasurer, text: &str, width: f32, lead: bool) -> String {
+    let size = TypeRole::Ui.metrics().size;
+    let chrome = if lead { 18.0 } else { CHOICE_CHROME_WIDTH };
+    let available = (width - chrome).max(0.0);
+    let weight = if lead { FontWeight::Medium } else { FontWeight::Regular };
+    let fits = |text: &str| measure.measure_weighted(text, size, false, weight) <= available;
+    if !text.contains(" / ") || fits(text) { return text.to_owned(); }
+    for (index, _) in text.match_indices(" / ") {
+        let tail = format!("…{}", &text[index..]);
+        if fits(&tail) { return tail; }
+    }
+    let last = text.rsplit(" / ").next().unwrap_or(text);
+    for (index, _) in last.char_indices() {
+        let tail = format!("…{}", &last[index..]);
+        if fits(&tail) { return tail; }
+    }
+    "…".into()
+}
+
 pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool, placeholder: bool) {
     chip_with_role(scene, pal, rect, text, None, true, open, placeholder, TypeRole::Ui.metrics());
+}
+
+pub(crate) fn section_choice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool, placeholder: bool) {
+    if open { scene.fill_rect(rect, pal.well, R_CHIP); }
+    let cy = rect.y + rect.h * 0.5;
+    let tm = TypeRole::Ui.metrics();
+    let ink = if placeholder { pal.fg3 } else { pal.fg1 };
+    super::label(scene, rect.x, cy - tm.line_height * 0.5, text, ink, tm, FontWeight::Medium, (rect.w - 18.0).max(0.0));
+    scene.icon(IconId::ChevDown, Rect::new(rect.right() - 14.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
 }
 
 fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
