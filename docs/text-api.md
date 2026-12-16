@@ -19,8 +19,8 @@ stored turn. Requests default to `store: true`, `parallel_tool_calls: true`,
 `tool_choice: "auto"`, `temperature: 0.0` (greedy, valid `0..=2`), `top_p: 1.0`
 (valid `[0, 1]`, with zero selecting greedy decoding) and optional `top_k`, with `max_output_tokens` bounded by
 `max_position_embeddings`. When `temperature > 0` and `seed` is omitted, the
-server chooses a random seed per request (supplying `seed` keeps sampling
-deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
+server chooses a nonzero random seed up to `2^53 - 1` per request (supplying
+`seed` keeps sampling deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
 Requests with `store: false` leave no durable response record. Instructions
 apply to the current request. When `model` is omitted, the server uses the
 configured `default_for = ["text"]` model or returns HTTP 400.

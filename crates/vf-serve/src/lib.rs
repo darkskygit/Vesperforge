@@ -707,11 +707,14 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     )
 }
 
+const MAX_JS_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+
 pub(crate) fn random_seed() -> u64 {
     loop {
         let (left, right) = uuid::Uuid::new_v4().as_u64_pair();
         // The UUID version and variant occupy disjoint bit positions in the two halves.
-        let seed = left ^ right;
+        // Mask to 53 bits so JSON clients and plugin receipts keep every seed exact.
+        let seed = (left ^ right) & MAX_JS_SAFE_INTEGER;
         if seed != 0 {
             return seed;
         }
@@ -862,6 +865,17 @@ mod tests {
         assert_ne!(worker, std::thread::current().id());
         app.begin_shutdown();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn random_seed_is_nonzero_and_js_safe() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1_000 {
+            let s = random_seed();
+            assert!((1..=MAX_JS_SAFE_INTEGER).contains(&s), "seed out of JS safe range: {s}");
+            seen.insert(s);
+        }
+        assert!(seen.len() > 1, "random_seed produced only a single distinct value");
     }
 
     #[test]
