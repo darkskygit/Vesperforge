@@ -16,14 +16,21 @@
 
 namespace vf::dsv41 {
 
-inline constexpr int kIndexerCohortMaxChunkLanes = 16;
+inline constexpr int kIndexerCohortMaxChunkLanes = 32;
 inline constexpr int kIndexerCohortMaxSlabs = 16;
 inline constexpr int kIndexerCohortBudgetElements = 16 * 65536;
+inline constexpr int kIndexerTopkMaxChunks = 4;
 
 inline Array make_host_zero_uint32_1x1() {
     auto buf = mx::allocator::malloc(sizeof(uint32_t));
     std::memset(buf.buffer().raw_ptr(), 0, sizeof(uint32_t));
     return Array(std::move(buf), {1, 1}, mx::uint32);
+}
+
+inline Array make_host_zero_int32_1x1() {
+    auto buf = mx::allocator::malloc(sizeof(int32_t));
+    std::memset(buf.buffer().raw_ptr(), 0, sizeof(int32_t));
+    return Array(std::move(buf), {1, 1}, mx::int32);
 }
 
 // Single-kernel fused partial traditional RoPE and 8-lane SIMD FP4 UE8M0 quant-dequant for
@@ -123,9 +130,9 @@ inline Array indexer_query_rope_fp4_gpu(const Array& x,
     return mx::reshape(std::move(out), cont.shape());
 }
 
-// Multi-slab ragged NAX indexer scorer for a chunk of C <= 16 single-row lanes.
-// Each lane keeps its own split-K NAX matmul order (matching q_len == 1 indexer_score_nax_gpu
-// bit for bit) and writes ~0ul sentinel keys past its own vis_len.
+// Multi-slab ragged NAX indexer scorer for a chunk of C <= 32 query rows sharing <= 16 slabs.
+// Four simdgroups share the unpacked key bank (10.75 KiB threadgroup memory) and keep each row's
+// split-K NAX matmul order (matching q_len == 1 indexer_score_nax_gpu bit for bit).
 template <bool StoreScores>
 inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     const Array& iq,                        // [W, 32, 128] bf16
@@ -157,6 +164,8 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
         constexpr int heads = 32;
         constexpr int bank_stride = dim + 8;
         constexpr int dot_stride = tile + 4;
+        constexpr int max_rows = 32;
+        constexpr int tg_threads = 128;
         const int c_lanes = params[0];
         const int max_kn = params[1];
         const int masked = params[2];
@@ -165,9 +174,11 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
         const int l = int(threadgroup_position_in_grid.y);
         if (l >= c_lanes) return;
         const int vis_len = params[6 + l];
-        const int slab_id = params[22 + l];
-        const int q_row = params[38 + l];
+        const int slab_id = params[6 + max_rows + l];
+        const int q_row = params[6 + 2 * max_rows + l];
+        const int sg = int(simdgroup_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
+        const int tid = int(thread_index_in_threadgroup);
         const int span_first = int(threadgroup_position_in_grid.x) * TILES * tile;
 
         const device uchar* index_k = slab0;
@@ -185,8 +196,9 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             const uint mag = m < 2u ? m * 0x3F000000u : ((126u + (m >> 1)) << 23) | ((m & 1u) << 22);
             return as_type<float>(((n & 8u) << 28) | mag);
         };
-        threadgroup bfloat bank[tile * bank_stride];
-        threadgroup bfloat reduced[heads][dot_stride];
+        alignas(16) threadgroup bfloat bank[tile * bank_stride];
+        alignas(16) threadgroup bfloat reduced[heads][dot_stride];
+        threadgroup uint tg_any_keep;
 
         using Extents = metal::dextents<int32_t, 2>;
         using Strides = metal::array<int32_t, 2>;
@@ -200,7 +212,7 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             const bool in_vis = g < vis_len;
             const bool in_out = g < max_kn;
             if (first >= vis_len) {
-                if (in_out) {
+                if (sg == 0 && in_out) {
                     const size_t out_idx = size_t(l) * max_kn + g;
                     DSV41_STORE_SCORE(out_idx, -INFINITY);
                     keys[out_idx] = ~0ul;
@@ -208,22 +220,28 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                 continue;
             }
 
-            bool keep = in_vis;
-            if (keep && masked != 0) {
-                const int b = g / block_size;
-                keep = ((cand_mask[size_t(l) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+            bool keep = false;
+            if (sg == 0) {
+                keep = in_vis;
+                if (keep && masked != 0) {
+                    const int b = g / block_size;
+                    keep = ((cand_mask[size_t(l) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+                }
+                const bool any_keep = simd_any(keep);
+                if (lane == 0) tg_any_keep = any_keep ? 1u : 0u;
             }
-            const bool any_keep = simd_any(keep);
-            if (!any_keep) {
-                if (in_out) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_any_keep == 0u) {
+                if (sg == 0 && in_out) {
                     const size_t out_idx = size_t(l) * max_kn + g;
                     DSV41_STORE_SCORE(out_idx, -INFINITY);
                     keys[out_idx] = in_vis ? dsv41_score_to_sort_key(-INFINITY, uint(g)) : ~0ul;
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;
             }
 
-            for (int i = lane; i < tile * (dim / 8); i += 32) {
+            for (int i = tid; i < tile * (dim / 8); i += tg_threads) {
                 const int col = i / (dim / 8);
                 const int word = i % (dim / 8);
                 bfloat4 lo = bfloat4(0);
@@ -249,56 +267,56 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                 dst[0] = lo;
                 dst[1] = hi;
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             DeviceTile query((device bfloat*)iq + size_t(q_row) * heads * dim, Extents(dim, heads), Strides{1, dim});
             SharedTile key_tile(bank, Extents(dim, tile), Strides{1, bank_stride});
             constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
                 heads, tile, half_dim, false, true, true,
                 mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-            auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
             using Left = decltype(query.template slice<half_dim, heads>(0, 0));
             using Right = decltype(key_tile.template slice<half_dim, tile>(0, 0));
+            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
             auto lo = op.template get_destination_cooperative_tensor<Left, Right, float>();
             auto hi = op.template get_destination_cooperative_tensor<Left, Right, float>();
             for (uint16_t i = 0; i < lo.get_capacity(); ++i) {
                 lo[i] = 0.0f;
                 hi[i] = 0.0f;
             }
-            a.load(query.template slice<half_dim, heads>(0, 0));
+            auto q_lo = query.template slice<half_dim, heads>(0, 0);
             auto key_lo = key_tile.template slice<half_dim, tile>(0, 0);
-            op.run(a, key_lo, lo);
-            a.load(query.template slice<half_dim, heads>(half_dim, 0));
+            op.run(q_lo, key_lo, lo);
+            auto q_hi = query.template slice<half_dim, heads>(half_dim, 0);
             auto key_hi = key_tile.template slice<half_dim, tile>(half_dim, 0);
-            op.run(a, key_hi, hi);
+            op.run(q_hi, key_hi, hi);
             auto dots = op.template get_destination_cooperative_tensor<Left, Right, bfloat>();
             for (uint16_t i = 0; i < lo.get_capacity(); ++i) dots[i] = bfloat(lo[i] + hi[i]);
             SharedTile target(&reduced[0][0], Extents(tile, heads), Strides{1, dot_stride});
             dots.store(target);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float sum = 0.0f;
-            if (keep) {
-                for (int h = 0; h < heads; ++h) {
-                    const float dot = float(reduced[h][lane]);
-                    const float relu = dot > 0.0f ? dot : 0.0f;
-                    sum += float(bfloat(relu * float(iw[q_row * heads + h])));
+            if (sg == 0) {
+                float sum = 0.0f;
+                if (keep) {
+                    for (int h = 0; h < heads; ++h) {
+                        const float dot = float(reduced[h][lane]);
+                        const float relu = dot > 0.0f ? dot : 0.0f;
+                        sum += float(bfloat(relu * float(iw[q_row * heads + h])));
+                    }
+                }
+                if (in_out) {
+                    const size_t out_idx = size_t(l) * max_kn + g;
+                    if (in_vis) {
+                        const float score = keep ? float(bfloat(sum)) : -INFINITY;
+                        DSV41_STORE_SCORE(out_idx, score);
+                        keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
+                    } else {
+                        DSV41_STORE_SCORE(out_idx, -INFINITY);
+                        keys[out_idx] = ~0ul;
+                    }
                 }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (in_out) {
-                const size_t out_idx = size_t(l) * max_kn + g;
-                if (in_vis) {
-                    const float score = keep ? float(bfloat(sum)) : -INFINITY;
-                    DSV41_STORE_SCORE(out_idx, score);
-                    keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
-                } else {
-                    DSV41_STORE_SCORE(out_idx, -INFINITY);
-                    keys[out_idx] = ~0ul;
-                }
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         )metal";
         return vf::metal_kernel(
@@ -312,7 +330,7 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                              : "\n#define DSV41_STORE_SCORE(i, x) ((void)0)\n"));
     }();
 
-    std::array<int32_t, 54> pvals{};
+    std::array<int32_t, 6 + 3 * kIndexerCohortMaxChunkLanes> pvals{};
     pvals[0] = c_lanes;
     pvals[1] = max_kn;
     pvals[2] = uses_cands ? 1 : 0;
@@ -321,12 +339,12 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     pvals[5] = idx_stride;
     for (int l = 0; l < c_lanes; ++l) {
         pvals[6 + l] = vis_lens[static_cast<size_t>(l)];
-        pvals[22 + l] = slab_ids[static_cast<size_t>(l)];
-        pvals[38 + l] = src_rows[static_cast<size_t>(l)];
+        pvals[6 + kIndexerCohortMaxChunkLanes + l] = slab_ids[static_cast<size_t>(l)];
+        pvals[6 + 2 * kIndexerCohortMaxChunkLanes + l] = src_rows[static_cast<size_t>(l)];
     }
     auto pbuf = mx::allocator::malloc(sizeof(pvals));
     std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
-    Array params(std::move(pbuf), {54}, mx::int32);
+    Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
 
     std::vector<Array> inputs;
     inputs.reserve(4 + kIndexerCohortMaxSlabs);
@@ -345,24 +363,29 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
                               : std::vector<mx::Dtype>{mx::uint64};
     return kernel(inputs, shapes, dtypes,
-                  {spans * 32, c_lanes, 1}, {32, 1, 1},
+                  {spans * 128, c_lanes, 1}, {128, 1, 1},
                   {{"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
                   std::nullopt, false, {});
 }
 
-// Single-kernel ragged two-pass 256-bin histogram Top-K with native ascending index output.
-// Produces [C, topk_k] int32 matching select_topk_gpu bit for bit for every lane, padding
-// lanes shorter than topk_k with -1 and replacing keys with (key >> 48) >= 0xFF80u by -1.
-inline Array indexer_topk_ragged_hist_gpu(const Array& keys,
-                                          std::span<const int32_t> vis_lens,
-                                          int topk_k) {
-    const int c_lanes = keys.shape(0);
-    const int max_kn = keys.shape(1);
-    assert(c_lanes == static_cast<int>(vis_lens.size()) && c_lanes > 0 && topk_k > 0);
+// Multi-chunk ragged two-pass 256-bin histogram Top-K with native ascending index output.
+// Launches one threadgroup per row across up to 4 score chunks in a single dispatch, matching
+// select_topk_gpu bit for bit for every row.
+inline Array indexer_topk_ragged_hist_chunks_gpu(std::span<const Array> keys_chunks,
+                                                 std::span<const int32_t> chunk_ids,
+                                                 std::span<const int32_t> local_rows,
+                                                 std::span<const int32_t> vis_lens,
+                                                 std::span<const int32_t> chunk_max_kns,
+                                                 int topk_k) {
+    const int total_rows = static_cast<int>(vis_lens.size());
+    assert(!keys_chunks.empty() && total_rows > 0 && topk_k > 0);
+    assert(static_cast<int>(chunk_ids.size()) == total_rows &&
+           static_cast<int>(local_rows.size()) == total_rows &&
+           static_cast<int>(chunk_max_kns.size()) == total_rows);
 
     static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_indexer_topk_ragged_hist",
-        {"keys", "vis_lens", "params"},
+        "vf_dsv41_indexer_topk_ragged_hist_chunks",
+        {"keys0", "keys1", "keys2", "keys3", "row_meta", "params"},
         {"out"},
         R"metal(
         constexpr uint bins = 256, simd_width = 32;
@@ -371,10 +394,16 @@ inline Array indexer_topk_ragged_hist_gpu(const Array& keys,
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint tid = sg * simd_width + lane;
-        const uint max_kn = uint(params[0]);
-        const uint topk_k = uint(params[1]);
-        const uint size = uint(vis_lens[row]);
-        const device ulong* row_keys = keys + size_t(row) * max_kn;
+        const uint chunk_id = uint(row_meta[row * 4u + 0u]);
+        const uint local_row = uint(row_meta[row * 4u + 1u]);
+        const uint size = uint(row_meta[row * 4u + 2u]);
+        const uint max_kn = uint(row_meta[row * 4u + 3u]);
+        const uint topk_k = uint(params[0]);
+        const device ulong* base_keys = keys0;
+        if (chunk_id == 1u) base_keys = keys1;
+        else if (chunk_id == 2u) base_keys = keys2;
+        else if (chunk_id == 3u) base_keys = keys3;
+        const device ulong* row_keys = base_keys + size_t(local_row) * max_kn;
         device int* dst = out + size_t(row) * topk_k;
 
         if (size <= topk_k) {
@@ -485,19 +514,72 @@ inline Array indexer_topk_ragged_hist_gpu(const Array& keys,
         }
         )metal");
 
-    auto vbuf = mx::allocator::malloc(vis_lens.size() * sizeof(int32_t));
-    std::memcpy(vbuf.buffer().raw_ptr(), vis_lens.data(), vis_lens.size() * sizeof(int32_t));
-    Array vis_arr(std::move(vbuf), {c_lanes}, mx::int32);
+    auto launch_group = [&](int chunk_base, int chunk_end, int row_begin, int row_end) -> Array {
+        const int g_rows = row_end - row_begin;
+        auto mbuf = mx::allocator::malloc(static_cast<size_t>(g_rows) * 4u * sizeof(int32_t));
+        auto* mptr = static_cast<int32_t*>(mbuf.buffer().raw_ptr());
+        for (int r = 0; r < g_rows; ++r) {
+            const size_t idx = static_cast<size_t>(row_begin + r);
+            mptr[r * 4 + 0] = chunk_ids[idx] - chunk_base;
+            mptr[r * 4 + 1] = local_rows[idx];
+            mptr[r * 4 + 2] = vis_lens[idx];
+            mptr[r * 4 + 3] = chunk_max_kns[idx];
+        }
+        Array row_meta(std::move(mbuf), {g_rows * 4}, mx::int32);
 
-    std::array<int32_t, 2> pvals{max_kn, topk_k};
-    auto pbuf = mx::allocator::malloc(sizeof(pvals));
-    std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
-    Array params(std::move(pbuf), {2}, mx::int32);
+        std::array<int32_t, 1> pvals{topk_k};
+        auto pbuf = mx::allocator::malloc(sizeof(pvals));
+        std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
+        Array params(std::move(pbuf), {1}, mx::int32);
 
-    return kernel({mx::contiguous(keys), std::move(vis_arr), std::move(params)},
-                  {{c_lanes, topk_k}}, {mx::int32},
-                  {c_lanes * indexer_select_threads, 1, 1}, {indexer_select_threads, 1, 1},
-                  {{"TG", indexer_select_threads}}, std::nullopt, false, {})[0];
+        std::vector<Array> inputs;
+        inputs.reserve(6);
+        for (int c = 0; c < kIndexerTopkMaxChunks; ++c) {
+            const int cid = (chunk_base + c < chunk_end) ? (chunk_base + c) : chunk_base;
+            inputs.push_back(mx::contiguous(keys_chunks[static_cast<size_t>(cid)]));
+        }
+        inputs.push_back(std::move(row_meta));
+        inputs.push_back(std::move(params));
+
+        return kernel(inputs, {{g_rows, topk_k}}, {mx::int32},
+                      {g_rows * indexer_select_threads, 1, 1}, {indexer_select_threads, 1, 1},
+                      {{"TG", indexer_select_threads}}, std::nullopt, false, {})[0];
+    };
+
+    const int num_chunks = static_cast<int>(keys_chunks.size());
+    if (num_chunks <= kIndexerTopkMaxChunks) {
+        return launch_group(0, num_chunks, 0, total_rows);
+    }
+
+    std::vector<Array> parts;
+    int row_begin = 0;
+    for (int c_base = 0; c_base < num_chunks; c_base += kIndexerTopkMaxChunks) {
+        const int c_end = std::min(c_base + kIndexerTopkMaxChunks, num_chunks);
+        int row_end = row_begin;
+        while (row_end < total_rows && chunk_ids[static_cast<size_t>(row_end)] < c_end) {
+            ++row_end;
+        }
+        if (row_end > row_begin) {
+            parts.push_back(launch_group(c_base, c_end, row_begin, row_end));
+            row_begin = row_end;
+        }
+    }
+    return (parts.size() == 1) ? std::move(parts[0]) : mx::concatenate(parts, 0);
+}
+
+// Single-chunk wrapper for ragged two-pass 256-bin histogram Top-K.
+inline Array indexer_topk_ragged_hist_gpu(const Array& keys,
+                                          std::span<const int32_t> vis_lens,
+                                          int topk_k) {
+    const int c_lanes = keys.shape(0);
+    const int max_kn = keys.shape(1);
+    assert(c_lanes == static_cast<int>(vis_lens.size()) && c_lanes > 0 && topk_k > 0);
+    std::vector<int32_t> chunk_ids(static_cast<size_t>(c_lanes), 0);
+    std::vector<int32_t> local_rows(static_cast<size_t>(c_lanes));
+    std::vector<int32_t> chunk_max_kns(static_cast<size_t>(c_lanes), max_kn);
+    for (int i = 0; i < c_lanes; ++i) local_rows[static_cast<size_t>(i)] = i;
+    const std::array<Array, 1> chunks{keys};
+    return indexer_topk_ragged_hist_chunks_gpu(chunks, chunk_ids, local_rows, vis_lens, chunk_max_kns, topk_k);
 }
 
 // Fast path for Layer-20 candidate bitmask when every lane has num_blocks <= candidate_topk_blocks.
@@ -783,34 +865,38 @@ inline std::pair<Array, Array> cohort_cand_mask_topk_gpu(const Array& scores,
     return {std::move(res[0]), std::move(res[1])};
 }
 
-// Batched multi-slab ragged NAX indexer + histogram Top-K for single-row decode cohorts.
-// Falls back to attention_select_globals_single_row_cohort when NAX is unavailable or stock
-// control is selected.
-inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
+// Batched multi-slab ragged NAX indexer + histogram Top-K for single-row and mixed multi-row
+// decode cohorts. Each expanded row keeps its own single-row split-K NAX order (0-ULP).
+inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
     const Array* iq_rot,
     const Array* iw,
     const std::vector<int>& starts,
+    const std::vector<int>& lengths,
     int layer,
     const std::vector<Session*>& sessions,
     std::vector<LaneSharedAttn>& shared_attns,
     bool shard_prefill,
     std::vector<Array>* profile_roots = nullptr) {
     const Config& cfg = sessions.front()->config;
+    const int width = static_cast<int>(sessions.size());
     const int ratio = cfg.compress_ratio(layer);
     const bool is_index_src = (ratio > 0 && cfg.is_index_source(layer));
-    if (!is_index_src || !iq_rot || !iw || stock_indexer_control() ||
-        !indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
+    const bool all_single = std::all_of(lengths.begin(), lengths.end(), [](int len) { return len == 1; });
+
+    int total_rows = 0;
+    std::vector<int> lane_row_offsets(static_cast<size_t>(width), 0);
+    for (int i = 0; i < width; ++i) {
+        lane_row_offsets[static_cast<size_t>(i)] = total_rows;
+        total_rows += lengths[static_cast<size_t>(i)];
+    }
+
+    if (all_single && (!is_index_src || !iq_rot || !iw || stock_indexer_control() ||
+                       !indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
+                                          cfg.index_k_group_size))) {
         return attention_select_globals_single_row_cohort(
             iq_rot, iw, starts, layer, sessions, shared_attns, shard_prefill, profile_roots);
     }
 
-    const int width = static_cast<int>(sessions.size());
-    const bool is_cand_src = (layer == cfg.candidate_source_layer);
-    const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
-    const int owner_idx = cfg.kv_source_index(layer);
-    const int idx_stride = cfg.packed_index_k_bytes_per_row();
-
-    std::vector<std::optional<std::tuple<Array, Array, bool>>> slots(static_cast<size_t>(width));
     std::optional<Array> shared_dummy_global;
     std::optional<Array> shared_dummy_topk;
     auto dummy_global_buf = [&]() -> const Array& {
@@ -826,54 +912,211 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
         return *shared_dummy_topk;
     };
 
-    struct EligibleLane {
+    if (ratio == 0) {
+        CohortGlobalSelection out;
+        out.lanes.reserve(static_cast<size_t>(total_rows));
+        for (int r = 0; r < total_rows; ++r) {
+            out.lanes.emplace_back(dummy_global_buf(), dummy_topk_buf(), false);
+        }
+        return out;
+    }
+
+    const int owner_idx = cfg.kv_source_index(layer);
+    if (!is_index_src) {
+        CohortGlobalSelection out;
+        out.lanes.reserve(static_cast<size_t>(total_rows));
+        for (int i = 0; i < width; ++i) {
+            const auto& session = *sessions[static_cast<size_t>(i)];
+            const auto& shared = shared_attns[static_cast<size_t>(i)];
+            const int len = lengths[static_cast<size_t>(i)];
+            const int max_vis = (starts[static_cast<size_t>(i)] + len) / ratio;
+            const Array shared_global_main =
+                (max_vis > 0) ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(max_vis)
+                              : dummy_global_buf();
+            for (int r = 0; r < len; ++r) {
+                const int vis_r = (starts[static_cast<size_t>(i)] + r + 1) / ratio;
+                bool has_global = false;
+                Array topk_arg = dummy_topk_buf();
+                if (len == 1) {
+                    has_global = (vis_r > 0 && shared.topk_idxs.has_value());
+                    if (has_global) topk_arg = *shared.topk_idxs;
+                } else {
+                    has_global = (vis_r > 0 && r < static_cast<int>(shared.topk_by_row.size()));
+                    if (has_global) topk_arg = shared.topk_by_row[static_cast<size_t>(r)];
+                }
+                Array global_main = has_global
+                                        ? ((vis_r == max_vis) ? shared_global_main
+                                                              : session.global_pools[static_cast<size_t>(owner_idx)].main_view(vis_r))
+                                        : dummy_global_buf();
+                out.lanes.emplace_back(std::move(global_main), std::move(topk_arg), has_global);
+            }
+        }
+        if (total_rows > 0 && width > 0 && shared_attns[0].topk_batched.has_value() &&
+            shared_attns[0].topk_batched->shape(0) == total_rows) {
+            const auto ref_id = shared_attns[0].topk_batched->id();
+            bool all_match = true;
+            for (int i = 0; i < width; ++i) {
+                const auto& shared = shared_attns[static_cast<size_t>(i)];
+                const int row0 = lane_row_offsets[static_cast<size_t>(i)];
+                if (!shared.topk_batched.has_value() || shared.topk_batched->id() != ref_id ||
+                    shared.topk_batched_row != row0) {
+                    all_match = false;
+                    break;
+                }
+                for (int r = 0; r < lengths[static_cast<size_t>(i)]; ++r) {
+                    if (!std::get<2>(out.lanes[static_cast<size_t>(row0 + r)])) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (!all_match) break;
+            }
+            if (all_match) out.batched_topk = *shared_attns[0].topk_batched;
+        }
+        return out;
+    }
+
+    const bool is_cand_src = (layer == cfg.candidate_source_layer);
+    const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
+    const int idx_stride = cfg.packed_index_k_bytes_per_row();
+    const bool nax_ok = iq_rot && iw && !stock_indexer_control() &&
+                        indexer_nax_route(iq_rot->dtype(), cfg.index_n_heads, cfg.index_head_dim,
+                                          cfg.index_k_group_size);
+
+    std::vector<std::optional<std::tuple<Array, Array, bool>>> slots(static_cast<size_t>(total_rows));
+
+    struct EligibleRow {
+        int row_idx = 0;
         int lane = 0;
+        int local_r = 0;
+        int lane_len = 1;
         int vis_len = 0;
         const GlobalKvSlab* slab = nullptr;
     };
-    std::vector<EligibleLane> eligible;
-    eligible.reserve(static_cast<size_t>(width));
+    std::vector<EligibleRow> eligible;
+    eligible.reserve(static_cast<size_t>(total_rows));
     int max_vis_eligible = 0;
 
     for (int i = 0; i < width; ++i) {
         const auto& session = *sessions[static_cast<size_t>(i)];
         auto& shared = shared_attns[static_cast<size_t>(i)];
-        const int start_pos = starts[static_cast<size_t>(i)];
-        const int max_vis_len = (start_pos + 1) / ratio;
+        const int len = lengths[static_cast<size_t>(i)];
+        const int row0 = lane_row_offsets[static_cast<size_t>(i)];
         const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
         const GlobalKvSlab* slab = pool.page_ptr(0);
 
-        const bool compact_cone = uses_cands && shared.cand_blocks && shared.cand_mask &&
-                                  use_compact_cone(cfg, max_vis_len);
-        const bool sharded = !is_cand_src && shard_prefill &&
-                             use_sharded_indexer(1, max_vis_len, cfg.index_topk);
-        const bool missing_cand = uses_cands && !shared.cand_mask.has_value();
-        const bool ok = cfg.index_topk > 0 && (!is_cand_src || cfg.candidate_topk_blocks > 0) &&
-                        max_vis_len >= 256 && slab != nullptr && !compact_cone && !sharded && !missing_cand;
-        if (ok) {
-            eligible.push_back({i, max_vis_len, slab});
-            max_vis_eligible = std::max(max_vis_eligible, max_vis_len);
-            continue;
+        if (len > 1) {
+            shared.topk_by_row.assign(static_cast<size_t>(len), dummy_topk_buf());
+            shared.topk_batched.reset();
+            shared.topk_batched_row = -1;
+            if (is_cand_src) {
+                shared.cand_by_row.assign(static_cast<size_t>(len), make_host_zero_uint32_1x1());
+                shared.cand_blocks_by_row.assign(static_cast<size_t>(len), make_host_zero_int32_1x1());
+            }
         }
 
-        std::optional<Array> iq_row, iw_row;
-        if (max_vis_len > 0) {
-            iq_row = mx::slice(*iq_rot, {i, 0, 0}, {i + 1, cfg.index_n_heads, cfg.index_head_dim});
-            iw_row = mx::slice(*iw, {i, 0}, {i + 1, cfg.index_n_heads});
-        }
-        slots[static_cast<size_t>(i)] = attention_select_globals(
-            iq_row ? &*iq_row : nullptr, iw_row ? &*iw_row : nullptr, start_pos, 1, layer,
-            session, shared, shard_prefill, profile_roots);
-        if (!std::get<2>(*slots[static_cast<size_t>(i)])) {
-            std::get<0>(*slots[static_cast<size_t>(i)]) = dummy_global_buf();
-            std::get<1>(*slots[static_cast<size_t>(i)]) = dummy_topk_buf();
+        for (int r = 0; r < len; ++r) {
+            const int row_idx = row0 + r;
+            const int pos_r = starts[static_cast<size_t>(i)] + r;
+            const int vis_r = (pos_r + 1) / ratio;
+
+            const Array* cm_ptr = nullptr;
+            if (uses_cands) {
+                if (len == 1 && shared.cand_mask.has_value()) {
+                    cm_ptr = &*shared.cand_mask;
+                } else if (len > 1 && r < static_cast<int>(shared.cand_by_row.size())) {
+                    cm_ptr = &shared.cand_by_row[static_cast<size_t>(r)];
+                }
+            }
+            const int req_mask_words = (uses_cands && vis_r > 0)
+                                           ? ((vis_r + cfg.candidate_block_size * 32 - 1) /
+                                              (cfg.candidate_block_size * 32))
+                                           : 0;
+            const bool has_cm = cm_ptr != nullptr && cm_ptr->ndim() == 2 && cm_ptr->shape(1) >= req_mask_words;
+            if (uses_cands && vis_r > 0 && !has_cm) {
+                throw std::logic_error("dsv41 ragged cohort missing or short candidate bitmask");
+            }
+            const bool has_cb = uses_cands && (len == 1 ? shared.cand_blocks.has_value()
+                                                        : r < static_cast<int>(shared.cand_blocks_by_row.size()));
+            const bool compact_cone = uses_cands && has_cm && has_cb && use_compact_cone(cfg, vis_r);
+            const bool sharded = (len == 1) && !is_cand_src && shard_prefill &&
+                                 use_sharded_indexer(1, vis_r, cfg.index_topk);
+            const bool ok = nax_ok && cfg.index_topk > 0 && (!is_cand_src || cfg.candidate_topk_blocks > 0) &&
+                            vis_r >= 256 && slab != nullptr && !compact_cone && !sharded;
+            if (ok) {
+                eligible.push_back({row_idx, i, r, len, vis_r, slab});
+                max_vis_eligible = std::max(max_vis_eligible, vis_r);
+                continue;
+            }
+
+            if (len == 1) {
+                std::optional<Array> iq_row, iw_row;
+                if (iq_rot && iw && vis_r > 0) {
+                    iq_row = mx::slice(*iq_rot, {row_idx, 0, 0}, {row_idx + 1, cfg.index_n_heads, cfg.index_head_dim});
+                    iw_row = mx::slice(*iw, {row_idx, 0}, {row_idx + 1, cfg.index_n_heads});
+                }
+                slots[static_cast<size_t>(row_idx)] = attention_select_globals(
+                    iq_row ? &*iq_row : nullptr, iw_row ? &*iw_row : nullptr, pos_r, 1, layer,
+                    session, shared, shard_prefill, profile_roots);
+                if (!std::get<2>(*slots[static_cast<size_t>(row_idx)])) {
+                    std::get<0>(*slots[static_cast<size_t>(row_idx)]) = dummy_global_buf();
+                    std::get<1>(*slots[static_cast<size_t>(row_idx)]) = dummy_topk_buf();
+                }
+            } else if (vis_r == 0 || !iq_rot || !iw) {
+                shared.topk_by_row[static_cast<size_t>(r)] = dummy_topk_buf();
+                slots[static_cast<size_t>(row_idx)].emplace(dummy_global_buf(), dummy_topk_buf(), false);
+            } else {
+                auto iq_r = mx::slice(*iq_rot, {row_idx, 0, 0}, {row_idx + 1, cfg.index_n_heads, cfg.index_head_dim});
+                auto iw_r = mx::slice(*iw, {row_idx, 0}, {row_idx + 1, cfg.index_n_heads});
+                Array idx_k_r = pool.index_view(vis_r);
+                if (compact_cone) {
+                    shared.topk_by_row[static_cast<size_t>(r)] = select_cone_index_gpu(
+                        iq_r, iw_r, idx_k_r, shared.cand_blocks_by_row[static_cast<size_t>(r)],
+                        shared.cand_by_row[static_cast<size_t>(r)], pos_r, ratio,
+                        cfg.index_k_group_size, cfg.index_topk);
+                } else {
+                    const Array cm_r = has_cm ? shared.cand_by_row[static_cast<size_t>(r)]
+                                              : make_host_zero_uint32_1x1();
+                    const int cand_words_r = has_cm ? cm_r.shape(1) : 1;
+                    auto [sc_r, keys_r] = indexer_score_and_keys_gpu(
+                        iq_r, iw_r, idx_k_r, cm_r, pos_r, ratio, cfg.candidate_block_size,
+                        cand_words_r, uses_cands, cfg.index_k_group_size, nullptr);
+                    if (is_cand_src) {
+                        const int num_blocks_r = (vis_r + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                        auto [b_sc, b_keys] = block_scores_and_keys_gpu(
+                            sc_r, pos_r, ratio, cfg.candidate_block_size);
+                        const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks_r);
+                        Array top_b = (k_blk < num_blocks_r)
+                                          ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}),
+                                                       mx::int32)
+                                          : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks_r, mx::int32), 0),
+                                                             {1, num_blocks_r});
+                        shared.cand_by_row[static_cast<size_t>(r)] =
+                            pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks_r);
+                        shared.cand_blocks_by_row[static_cast<size_t>(r)] =
+                            use_compact_cone(cfg, vis_r) ? mx::sort(top_b, -1) : make_host_zero_int32_1x1();
+                    }
+                    shared.topk_by_row[static_cast<size_t>(r)] = select_topk_gpu(sc_r, keys_r, cfg.index_topk);
+                }
+                Array topk_arg = shared.topk_by_row[static_cast<size_t>(r)];
+                if (active_profile) {
+                    if (is_cand_src) {
+                        profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                           shared.cand_by_row[static_cast<size_t>(r)],
+                                           shared.cand_blocks_by_row[static_cast<size_t>(r)]);
+                    } else {
+                        profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg);
+                    }
+                }
+                slots[static_cast<size_t>(row_idx)].emplace(pool.main_view(vis_r), std::move(topk_arg), true);
+            }
         }
     }
 
     std::optional<Array> batched_topk_out;
     if (!eligible.empty()) {
         const int topk_k = std::min(cfg.index_topk, max_vis_eligible);
-        const bool all_eligible = static_cast<int>(eligible.size()) == width;
+        const bool all_eligible = static_cast<int>(eligible.size()) == total_rows;
         Array iq_cont = mx::contiguous(*iq_rot);
         Array iw_cont = mx::contiguous(*iw);
         std::optional<Array> zero_mask;
@@ -884,7 +1127,16 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
             return *zero_mask;
         };
 
-        std::vector<Array> chunk_topks;
+        std::vector<Array> chunk_keys_list;
+        std::vector<int32_t> topk_chunk_ids;
+        std::vector<int32_t> topk_local_rows;
+        std::vector<int32_t> topk_vis_lens;
+        std::vector<int32_t> topk_max_kns;
+        topk_chunk_ids.reserve(eligible.size());
+        topk_local_rows.reserve(eligible.size());
+        topk_vis_lens.reserve(eligible.size());
+        topk_max_kns.reserve(eligible.size());
+
         size_t pos = 0;
         while (pos < eligible.size()) {
             std::vector<Array> uniq_slabs;
@@ -892,7 +1144,7 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
             std::vector<int32_t> vis_lens;
             std::vector<int32_t> slab_ids;
             std::vector<int32_t> src_rows;
-            std::vector<int> chunk_lanes;
+            std::vector<size_t> chunk_elig_indices;
             int chunk_max_kn = 0;
 
             size_t end = pos;
@@ -920,25 +1172,31 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
                 chunk_max_kn = next_max_kn;
                 vis_lens.push_back(e.vis_len);
                 slab_ids.push_back(sid);
-                src_rows.push_back(e.lane);
-                chunk_lanes.push_back(e.lane);
+                src_rows.push_back(e.row_idx);
+                chunk_elig_indices.push_back(end);
                 ++end;
             }
 
-            const int c_lanes = static_cast<int>(chunk_lanes.size());
+            const int c_lanes = static_cast<int>(chunk_elig_indices.size());
             int max_mask_words = 1;
             Array cm_chunk = zero_mask_buf();
             if (uses_cands) {
-                for (int lane : chunk_lanes) {
-                    max_mask_words = std::max(max_mask_words, shared_attns[static_cast<size_t>(lane)].cand_mask->shape(1));
+                auto get_cm = [&](size_t eidx) -> const Array& {
+                    const auto& e = eligible[eidx];
+                    const auto& shared = shared_attns[static_cast<size_t>(e.lane)];
+                    return (e.lane_len == 1) ? *shared.cand_mask
+                                             : shared.cand_by_row[static_cast<size_t>(e.local_r)];
+                };
+                for (size_t eidx : chunk_elig_indices) {
+                    max_mask_words = std::max(max_mask_words, get_cm(eidx).shape(1));
                 }
                 if (c_lanes == 1) {
-                    cm_chunk = *shared_attns[static_cast<size_t>(chunk_lanes[0])].cand_mask;
+                    cm_chunk = get_cm(chunk_elig_indices[0]);
                 } else {
                     std::vector<Array> rows;
                     rows.reserve(static_cast<size_t>(c_lanes));
-                    for (int lane : chunk_lanes) {
-                        const Array& cm = *shared_attns[static_cast<size_t>(lane)].cand_mask;
+                    for (size_t eidx : chunk_elig_indices) {
+                        const Array& cm = get_cm(eidx);
                         const int w = cm.shape(1);
                         rows.push_back(w == max_mask_words
                                            ? cm
@@ -972,94 +1230,138 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
                     Array mask_chunk = cohort_cand_mask_all_blocks_gpu(
                         scores_chunk, vis_lens, cfg.candidate_block_size);
                     for (int l = 0; l < c_lanes; ++l) {
-                        auto& shared = shared_attns[static_cast<size_t>(chunk_lanes[static_cast<size_t>(l)])];
-                        const int nb = (vis_lens[static_cast<size_t>(l)] + cfg.candidate_block_size - 1) /
-                                       cfg.candidate_block_size;
+                        const auto& e = eligible[chunk_elig_indices[static_cast<size_t>(l)]];
+                        auto& shared = shared_attns[static_cast<size_t>(e.lane)];
+                        const int nb = (e.vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
                         const int mw = (nb + 31) / 32;
-                        shared.cand_mask = mx::slice(mask_chunk, {l, 0}, {l + 1, mw});
-                        shared.cand_blocks.reset();
+                        Array m_row = mx::slice(mask_chunk, {l, 0}, {l + 1, mw});
+                        if (e.lane_len == 1) {
+                            shared.cand_mask = std::move(m_row);
+                            shared.cand_blocks.reset();
+                        } else {
+                            shared.cand_by_row[static_cast<size_t>(e.local_r)] = std::move(m_row);
+                            shared.cand_blocks_by_row[static_cast<size_t>(e.local_r)] = make_host_zero_int32_1x1();
+                        }
                     }
                 } else {
                     auto [mask_chunk, blocks_chunk] = cohort_cand_mask_topk_gpu(
                         scores_chunk, vis_lens, cfg.candidate_block_size, cfg.candidate_topk_blocks);
                     for (int l = 0; l < c_lanes; ++l) {
-                        auto& shared = shared_attns[static_cast<size_t>(chunk_lanes[static_cast<size_t>(l)])];
-                        const int v = vis_lens[static_cast<size_t>(l)];
-                        const int nb = (v + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                        const auto& e = eligible[chunk_elig_indices[static_cast<size_t>(l)]];
+                        auto& shared = shared_attns[static_cast<size_t>(e.lane)];
+                        const int nb = (e.vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
                         const int mw = (nb + 31) / 32;
-                        shared.cand_mask = mx::slice(mask_chunk, {l, 0}, {l + 1, mw});
-                        if (use_compact_cone(cfg, v)) {
-                            shared.cand_blocks = mx::slice(blocks_chunk, {l, 0},
-                                                           {l + 1, cfg.candidate_topk_blocks});
+                        Array m_row = mx::slice(mask_chunk, {l, 0}, {l + 1, mw});
+                        if (e.lane_len == 1) {
+                            shared.cand_mask = std::move(m_row);
+                            if (use_compact_cone(cfg, e.vis_len)) {
+                                shared.cand_blocks = mx::slice(blocks_chunk, {l, 0},
+                                                               {l + 1, cfg.candidate_topk_blocks});
+                            } else {
+                                shared.cand_blocks.reset();
+                            }
                         } else {
-                            shared.cand_blocks.reset();
+                            shared.cand_by_row[static_cast<size_t>(e.local_r)] = std::move(m_row);
+                            shared.cand_blocks_by_row[static_cast<size_t>(e.local_r)] =
+                                use_compact_cone(cfg, e.vis_len)
+                                    ? mx::slice(blocks_chunk, {l, 0}, {l + 1, cfg.candidate_topk_blocks})
+                                    : make_host_zero_int32_1x1();
                         }
                     }
                 }
             }
 
-            const Array& keys_chunk = scored.back();
-            Array topk_chunk = indexer_topk_ragged_hist_gpu(keys_chunk, vis_lens, topk_k);
-            if (all_eligible) {
-                chunk_topks.push_back(std::move(topk_chunk));
-            } else {
-                for (int l = 0; l < c_lanes; ++l) {
-                    const int lane = chunk_lanes[static_cast<size_t>(l)];
-                    const int v = vis_lens[static_cast<size_t>(l)];
-                    const int k_w = std::min(v, topk_k);
-                    auto& shared = shared_attns[static_cast<size_t>(lane)];
-                    shared.topk_idxs = mx::slice(topk_chunk, {l, 0}, {l + 1, k_w});
-                    shared.topk_batched.reset();
-                    shared.topk_batched_row = -1;
-                }
+            const int32_t cid = static_cast<int32_t>(chunk_keys_list.size());
+            chunk_keys_list.push_back(std::move(scored.back()));
+            for (int l = 0; l < c_lanes; ++l) {
+                topk_chunk_ids.push_back(cid);
+                topk_local_rows.push_back(l);
+                topk_vis_lens.push_back(vis_lens[static_cast<size_t>(l)]);
+                topk_max_kns.push_back(chunk_max_kn);
             }
             pos = end;
         }
 
-        if (all_eligible) {
-            Array full_batched = (chunk_topks.size() == 1)
-                                     ? std::move(chunk_topks[0])
-                                     : mx::concatenate(chunk_topks, 0);
-            for (int i = 0; i < width; ++i) {
-                const int v = eligible[static_cast<size_t>(i)].vis_len;
-                const int k_w = std::min(v, topk_k);
-                auto& shared = shared_attns[static_cast<size_t>(i)];
-                shared.topk_idxs = mx::slice(full_batched, {i, 0}, {i + 1, k_w});
-                shared.topk_batched = full_batched;
-                shared.topk_batched_row = i;
+        Array all_topk = indexer_topk_ragged_hist_chunks_gpu(
+            chunk_keys_list, topk_chunk_ids, topk_local_rows,
+            topk_vis_lens, topk_max_kns, topk_k);
+
+        for (size_t ei = 0; ei < eligible.size(); ++ei) {
+            const auto& e = eligible[ei];
+            const int k_w = std::min(e.vis_len, topk_k);
+            auto& shared = shared_attns[static_cast<size_t>(e.lane)];
+            Array row_topk = mx::slice(all_topk, {static_cast<int>(ei), 0}, {static_cast<int>(ei) + 1, k_w});
+            if (e.lane_len == 1) {
+                shared.topk_idxs = std::move(row_topk);
+                if (!all_eligible) {
+                    shared.topk_batched.reset();
+                    shared.topk_batched_row = -1;
+                }
+            } else {
+                shared.topk_by_row[static_cast<size_t>(e.local_r)] = std::move(row_topk);
             }
-            batched_topk_out = std::move(full_batched);
+        }
+
+        if (all_eligible) {
+            for (int i = 0; i < width; ++i) {
+                auto& shared = shared_attns[static_cast<size_t>(i)];
+                shared.topk_batched = all_topk;
+                shared.topk_batched_row = lane_row_offsets[static_cast<size_t>(i)];
+            }
+            batched_topk_out = std::move(all_topk);
         }
 
         for (const auto& e : eligible) {
             const auto& session = *sessions[static_cast<size_t>(e.lane)];
             auto& shared = shared_attns[static_cast<size_t>(e.lane)];
             Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_view(e.vis_len);
-            Array topk_arg = *shared.topk_idxs;
+            Array topk_arg = (e.lane_len == 1) ? *shared.topk_idxs
+                                               : shared.topk_by_row[static_cast<size_t>(e.local_r)];
             if (active_profile) {
-                if (is_cand_src && shared.cand_mask) {
-                    if (shared.cand_blocks) {
+                if (is_cand_src) {
+                    if (e.lane_len == 1 && shared.cand_mask) {
+                        if (shared.cand_blocks) {
+                            profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                               *shared.cand_mask, *shared.cand_blocks);
+                        } else {
+                            profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                               *shared.cand_mask);
+                        }
+                    } else if (e.lane_len > 1) {
                         profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
-                                           *shared.cand_mask, *shared.cand_blocks);
-                    } else {
-                        profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
-                                           *shared.cand_mask);
+                                           shared.cand_by_row[static_cast<size_t>(e.local_r)],
+                                           shared.cand_blocks_by_row[static_cast<size_t>(e.local_r)]);
                     }
                 } else {
                     profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg);
                 }
             }
-            slots[static_cast<size_t>(e.lane)].emplace(std::move(global_main), std::move(topk_arg), true);
+            slots[static_cast<size_t>(e.row_idx)].emplace(std::move(global_main), std::move(topk_arg), true);
         }
     }
 
     CohortGlobalSelection result;
-    result.lanes.reserve(static_cast<size_t>(width));
+    result.lanes.reserve(static_cast<size_t>(total_rows));
     for (auto& slot : slots) {
         result.lanes.push_back(std::move(*slot));
     }
     result.batched_topk = std::move(batched_topk_out);
     return result;
+}
+
+// Batched multi-slab ragged NAX indexer + histogram Top-K for single-row decode cohorts.
+inline CohortGlobalSelection attention_select_globals_single_row_cohort_batched(
+    const Array* iq_rot,
+    const Array* iw,
+    const std::vector<int>& starts,
+    int layer,
+    const std::vector<Session*>& sessions,
+    std::vector<LaneSharedAttn>& shared_attns,
+    bool shard_prefill,
+    std::vector<Array>* profile_roots = nullptr) {
+    return attention_select_globals_ragged_cohort_batched(
+        iq_rot, iw, starts, std::vector<int>(sessions.size(), 1), layer,
+        sessions, shared_attns, shard_prefill, profile_roots);
 }
 
 }  // namespace vf::dsv41

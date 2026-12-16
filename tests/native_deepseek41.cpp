@@ -4669,6 +4669,78 @@ void test_wide_decode_and_verify_zero_ulp() {
         }
         std::printf("[wide decode] %s 0-ULP with BF16, MXFP8, WOA8 and compact MoE dispatches\n", label.c_str());
     }
+
+    // Mixed draft step 30x1 + 2x2 (W=32, R=34) with NAX indexer dimensions (H=32, D=128, vis>=256),
+    // L2 candidate_source_layer -> L3 uses_cands, and PROFILE=1 enabled.
+    {
+        auto mcfg = Config::mini_4();
+        mcfg.num_heads = 16;
+        mcfg.head_dim = 128;
+        mcfg.rope_head_dim = 64;
+        mcfg.index_n_heads = 32;
+        mcfg.index_head_dim = 128;
+        mcfg.index_topk = 32;
+        mcfg.candidate_block_size = 8;
+        mcfg.candidate_topk_blocks = 32;
+        mcfg.engram_layers.clear();
+        auto mmodel = build_mini_model(mcfg, 9137u);
+        const SnapshotIdentity mid{9137u, config_digest(mcfg), vf::precision::exact, kSnapshotVersion};
+        // Two ragged snapshot lengths >= 256 so L2 (ratio=1) and L3 (uses_cands) hit NAX cohort while L1 (ratio=2)
+        // exercises vis < 256 fallback in the same mixed draft step.
+        std::array<int, 2> snap_lens{260, 267};
+        std::array<std::vector<std::vector<uint8_t>>, 2> mblocks;
+        std::array<std::vector<uint8_t>, 2> manchors;
+        for (size_t i = 0; i < snap_lens.size(); ++i) {
+            Session s(mcfg);
+            std::vector<Session*> sv{&s};
+            std::vector<Array> lg;
+            std::vector<int32_t> prompt(static_cast<size_t>(snap_lens[i]));
+            for (int t = 0; t < snap_lens[i]; ++t) prompt[static_cast<size_t>(t)] = (t * 7 + static_cast<int>(i) * 13 + 3) % mcfg.vocab_size;
+            forward_prefill_cohort(mmodel, sv, {{prompt, {}, true, false, false}}, nullptr,
+                                   vf::precision::exact, false, lg);
+            mblocks[i] = export_blocks(s, mid);
+            manchors[i] = export_anchor(s, mid);
+        }
+
+        constexpr int width = 32;
+        std::vector<Session> sessions;
+        sessions.reserve(width);
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<std::vector<uint32_t>> outputs(width);
+        std::vector<VerifyCohortLane> lanes;
+        std::vector<Array> oracle;
+        for (int i = 0; i < width; ++i) {
+            const int len = (i == 3 || i == 19) ? 2 : 1;
+            Session serial(mcfg);
+            import_snapshot(serial, mblocks[static_cast<size_t>(i % 2)], manchors[static_cast<size_t>(i % 2)], mid);
+            std::vector<Session*> single{&serial};
+            int32_t token = (29 + i * 5) % mcfg.vocab_size;
+            for (int r = 0; r < len; ++r) {
+                inputs[static_cast<size_t>(i)].push_back(token);
+                Array lg(0.0f);
+                forward_decode_batch(mmodel, single, {token}, nullptr, nullptr, vf::precision::exact, lg);
+                token = mx::argmax(lg, -1).item<int32_t>();
+                outputs[static_cast<size_t>(i)].push_back(static_cast<uint32_t>(token));
+                oracle.push_back(std::move(lg));
+            }
+            sessions.emplace_back(mcfg);
+            import_snapshot(sessions.back(), mblocks[static_cast<size_t>(i % 2)], manchors[static_cast<size_t>(i % 2)], mid);
+            sessions.back().profiling = true;
+            lanes.push_back({&sessions.back(), inputs[static_cast<size_t>(i)], {}, len, {}});
+        }
+
+        Array logits(0.0f);
+        const auto steps = forward_verify_cohort(mmodel, lanes, nullptr, vf::precision::exact, &logits);
+        require_true(compare_exact_f32(mx::concatenate(oracle, 0), logits, "mixed 30x1+2x2 PROFILE=1").equal,
+                     "mixed 30x1+2x2 cohort verify logits diverged from one-row decode");
+        for (int i = 0; i < width; ++i) {
+            require_true(steps[static_cast<size_t>(i)].count == outputs[static_cast<size_t>(i)].size() &&
+                             std::equal(outputs[static_cast<size_t>(i)].begin(), outputs[static_cast<size_t>(i)].end(),
+                                        steps[static_cast<size_t>(i)].emitted.begin()),
+                         "mixed 30x1+2x2 accepted tokens differ");
+        }
+        std::printf("[wide decode] W=32 R=34 (30x1+2x2) NAX indexer + cand_mask + PROFILE=1 0-ULP\n");
+    }
 }
 
 void test_single_row_cohort_rollback_zero_ulp() {
