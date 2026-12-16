@@ -26,10 +26,22 @@ const types = {
 };
 
 const usage = "Usage: node tools/capture_visual_fixtures.mjs (--scenes a,b | --all) --out DIR\n" +
-  "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--concurrency 4]\n" +
+  "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [-c, --concurrency 4]\n" +
   "  [--input desktop|touch|auto] [--tar FILE.tar.gz] [--web-dir web] [--elevation] [--list]";
 
-function installCaptureStyles() {
+function installCaptureEnvironment() {
+  const requestPaintFrame = window.requestAnimationFrame.bind(window);
+  window.__vfAfterPaint = () => new Promise(resolve => requestPaintFrame(() => requestPaintFrame(resolve)));
+  // Hold app frames during a click so a render between mouse down and mouse up cannot consume
+  // the overlay update. The compositor still paints on its own frame clock.
+  let holdAppFrames = false;
+  let heldFrameId = 2 ** 31;
+  window.requestAnimationFrame = callback => holdAppFrames ? ++heldFrameId : requestPaintFrame(callback);
+  window.__vfCaptureRender = hold => {
+    holdAppFrames = hold;
+    return window.__vfRenderNow();
+  };
+
   const inject = () => {
     if (document.getElementById("vf-capture-deterministic")) return;
     const style = document.createElement("style");
@@ -125,6 +137,7 @@ function serveStatic(root, missing) {
 // Renders one scene on an already booted fixture tab, lazily creating each needed demo bitmap
 // once per tab and stepping the fixture clock past entry motion.
 async function renderSceneInTab(scene, dark, width, height, images) {
+  window.__vfCaptureRender(false);
   const lang = scene === "cjk-mixed-prose" ? "zh-CN" : "en-US";
   document.documentElement.lang = lang;
   document.getElementById("vf-measure").lang = lang;
@@ -167,7 +180,7 @@ async function renderSceneInTab(scene, dark, width, height, images) {
   await document.fonts.ready;
   window.__vfRenderNow();
   // Wait two animation frames so Blink commits the painted canvas and DOM plates before capture.
-  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  await window.__vfAfterPaint();
   return true;
 }
 
@@ -193,7 +206,7 @@ async function main() {
   const { values } = parseArgs({ options: {
     scenes: { type: "string" }, all: { type: "boolean" }, out: { type: "string" },
     sizes: { type: "string" }, themes: { type: "string" }, dpr: { type: "string" },
-    concurrency: { type: "string" }, tar: { type: "string" },
+    concurrency: { type: "string", short: "c" }, tar: { type: "string" },
     "web-dir": { type: "string" }, list: { type: "boolean" }, elevation: { type: "boolean" },
     "glass-mode": { type: "string" }, input: { type: "string" },
   } });
@@ -330,7 +343,7 @@ async function main() {
         });
         await send("Page.addScriptToEvaluateOnNewDocument", {
           source: `(${installInputMode.toString()})(${JSON.stringify(inputMode(width))});` +
-            `(${installCaptureStyles.toString()})();`,
+            `(${installCaptureEnvironment.toString()})();`,
         });
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
@@ -388,44 +401,46 @@ async function main() {
           const materialSuffix = glassMode === "solid" ? "-solid" : "";
           const file = `${scene}${materialSuffix}.${theme}.${width}x${height}.png`;
           await writeFile(join(out, file), png);
-          const clickHit = async (action, payload) => {
-            const rect = await evaluate(`window.__vfLastFrame.scene.hit_regions.find(
-              hit => hit.action === ${JSON.stringify(action)} && hit.payload === ${JSON.stringify(payload)})?.rect`);
-            assert(rect, `Missing ${action} target ${payload} on the plugin page`);
-            const point = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2, button: "left", clickCount: 1 };
-            await send("Input.dispatchMouseEvent", { type: "mousePressed", ...point });
-            await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
-            await evaluate("Boolean(window.__vfRenderNow())");
-          };
-          const captureState = async suffix => {
-            await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
-            const shot = await send("Page.captureScreenshot", { format: "png" });
-            const bytes = Buffer.from(shot.data, "base64");
-            assert.equal(bytes.readUInt32BE(16), Math.round(width * dpr));
-            assert.equal(bytes.readUInt32BE(20), Math.round(height * dpr));
-            await writeFile(join(out, file.replace(".png", `.${suffix}.png`)), bytes);
+          const captureClick = async (action, payload, suffix, verify) => {
+            try {
+              const rect = await evaluate(`window.__vfCaptureRender(true).scene.hit_regions.find(
+                hit => hit.action === ${JSON.stringify(action)} && hit.payload === ${JSON.stringify(payload)})?.rect`);
+              assert(rect, `Missing ${action} target ${payload} on the plugin page`);
+              const point = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2, button: "left", clickCount: 1 };
+              await send("Input.dispatchMouseEvent", { type: "mousePressed", ...point });
+              await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
+              await evaluate("Boolean(window.__vfRenderNow())");
+              await verify?.();
+              await evaluate("window.__vfAfterPaint()");
+              const shot = await send("Page.captureScreenshot", { format: "png" });
+              const bytes = Buffer.from(shot.data, "base64");
+              assert.equal(bytes.readUInt32BE(16), Math.round(width * dpr));
+              assert.equal(bytes.readUInt32BE(20), Math.round(height * dpr));
+              await writeFile(join(out, file.replace(".png", `.${suffix}.png`)), bytes);
+            } finally {
+              await evaluate("Boolean(window.__vfCaptureRender(false))");
+            }
           };
           if (scene === "plugin-view-split") {
             for (const [field, payload] of [["number", "s0/1"], ["input", "s0/3"]]) {
-              await clickHit("view:edit", payload);
-              assert(await evaluate('document.activeElement?.id === "vf-ephemeral-input"'),
-                `The ${field} did not focus the native input`);
-              if (field === "number") {
-                assert(await evaluate('getComputedStyle(document.activeElement).fontFamily.includes("monospace")'));
-              }
-              await captureState(`${field}-focus`);
+              await captureClick("view:edit", payload, `${field}-focus`, async () => {
+                assert(await evaluate('document.activeElement?.id === "vf-ephemeral-input"'),
+                  `The ${field} did not focus the native input`);
+                if (field === "number") {
+                  assert(await evaluate('getComputedStyle(document.activeElement).fontFamily.includes("monospace")'));
+                }
+              });
             }
           }
           if (scene === "plugin-view-offline") {
-            await clickHit("view:menu", "s0/0");
-            assert(await evaluate('window.__vfLastFrame.scene.hit_regions.some(hit => hit.action === "view:menu_body")'));
-            await captureState("choice-open");
+            await captureClick("view:menu", "s0/0", "choice-open", async () => {
+              assert(await evaluate('window.__vfLastFrame.scene.hit_regions.some(hit => hit.action === "view:menu_body")'));
+            });
           }
           if (scene === "plugin-view-studio-recipes-offline") {
             assert(await evaluate(`!window.__vfLastFrame.scene.hit_regions.some(
               hit => hit.action === "view:edit")`), "An offline plugin must disable recipe edits");
-            await clickHit("view:button", 's0/1/key:"portrait"');
-            await captureState("recipe-open");
+            await captureClick("view:button", 's0/1/key:"portrait"', "recipe-open");
           }
           const row = {
             ...(textWidths && { textWidths }),
@@ -449,7 +464,7 @@ async function main() {
                 return display;
               })`);
             try {
-              await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+              await evaluate("window.__vfAfterPaint()");
               const underlay = await send("Page.captureScreenshot", { format: "png" });
               const target = `elevation/${scene}.underlay.png`;
               await writeFile(join(out, target), Buffer.from(underlay.data, "base64"));

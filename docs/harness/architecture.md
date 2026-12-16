@@ -1149,6 +1149,9 @@ node tools/harness_interaction_e2e.mjs --harness-bin target/release/vesperforge-
 
 The Web shell uses the browser language for the document and its hidden measurement canvas so the system can choose the same Han glyphs for drawing and measuring. The visual fixture runner uses `en-US` by default and `zh-CN` on the document and measurement canvas for `cjk-mixed-prose`. Linux CI installs `fonts-noto-cjk` before it runs Chromium and verifies that both canvases return identical widths for mixed Chinese and English text. The visual fixture runner and browser checks launch headless Chromium with `--disable-font-subpixel-positioning` to eliminate Linux FreeType and Skia glyph-height drift across renderer processes.
 
+The runner renders clicked states explicitly while it holds app frames. It waits for the browser
+to paint the canvas and DOM plates before taking the PNG.
+
 The interaction check clicks each workbench control against a fixture model, reads a failed
 session and a reply with Chinese prose and a fenced code block, and hashes the pixels under a
 still pointer over each control for 600 ms. Every frame after the first 150 ms must match.

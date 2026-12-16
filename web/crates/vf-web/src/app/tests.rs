@@ -3887,7 +3887,7 @@ fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
 
 #[cfg(feature = "visual-fixture")]
 #[test]
-fn changes_pulse_text_fits_beside_the_docked_inspector_and_on_phone() {
+fn changes_pulse_text_fits_beside_the_inspector_and_on_phone() {
     use crate::inspector::RightStageMode;
     use crate::state::InputModality;
     use vf_gpui::scene::{DrawCommand, FontWeight};

@@ -171,12 +171,12 @@ impl Page<'_> {
                 for (j, control) in actions.iter().enumerate().rev() {
                     let width = draw.control_width(control, None).min(bar_w / (actions.len() as f32 + 0.5));
                     right -= width;
-                    draw.control(control, Rect::new(right, y, width, 24.0), &format!("{id}/a{j}"), None);
+                    draw.control(control, Rect::new(right, y, width, ui::row::SECTION_BAR_HEIGHT), &format!("{id}/a{j}"), None);
                     right -= 6.0;
                 }
-                ui::row::section_bar(draw.scene, pal, Rect::new(x, y, (right - x).max(0.0), 24.0),
+                ui::row::section_bar(draw.scene, pal, Rect::new(x, y, (right - x).max(0.0), ui::row::SECTION_BAR_HEIGHT),
                     &title, collapsible.then_some((id.as_str(), closed)), self.narrow || self.coarse);
-                y += 32.0;
+                y += ui::row::SECTION_BAR_STRIDE;
             }
             if !closed {
                 let row_h = if self.narrow || self.coarse { 44.0 } else { 32.0 };
@@ -459,6 +459,8 @@ impl Draw<'_, '_> {
     fn control(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) {
         let pal = self.pal;
         let cy = rect.y + rect.h * 0.5;
+        let touch = self.page.narrow || self.page.coarse;
+        let target = ui::row::page_control_target(rect, touch);
         match node {
             ViewNode::Button { label, action, primary } => {
                 let label = self.text(label, item);
@@ -466,14 +468,6 @@ impl Draw<'_, '_> {
                 if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
                 let mut style = if *primary { ButtonKind::Primary } else { ButtonKind::Secondary }.style().disabled(!enabled);
                 if rect.h < 28.0 { style = style.compact(); }
-                let target = if (self.page.narrow || self.page.coarse) && (rect.w < 44.0 || rect.h < 44.0) {
-                    let w = rect.w.max(44.0);
-                    let h = rect.h.max(44.0);
-                    let ty = if rect.h == 24.0 { rect.y + 32.0 - h } else { rect.y + (rect.h - h) * 0.5 };
-                    Rect::new(rect.x + (rect.w - w) * 0.5, ty, w, h)
-                } else {
-                    rect
-                };
                 let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:button", id) };
                 ui::button::page_button(self.scene, pal, rect, style, &label, action.opens_url(), hit);
             }
@@ -481,7 +475,7 @@ impl Draw<'_, '_> {
                 let on = self.value(value, item).as_bool().unwrap_or_default();
                 let enabled = self.bind(id, on_change, item, json!(!on), None);
                 ui::toggle::switch(self.scene, pal, ControlSurface::Paper, rect.right(), cy, if on { 1.0 } else { 0.0 }, if enabled { 1.0 } else { 0.42 });
-                ui::hit(self.scene, rect, if enabled { "view:button" } else { "" }, id);
+                ui::hit(self.scene, target, if enabled { "view:button" } else { "" }, id);
             }
             ViewNode::Choice { value, options, options_source, on_change, multiple } => {
                 let options = self.choices(options, options_source.as_deref(), item);
@@ -506,10 +500,10 @@ impl Draw<'_, '_> {
                     let first_hit = self.scene.hit_count();
                     ui::toggle::segmented(self.scene, pal, ControlSurface::Paper, self.measure, rect.right(), cy, &segments,
                         picked.unwrap_or(usize::MAX), chosen as f32, if enabled { "view:button" } else { "" });
-                    if self.page.narrow || self.page.coarse {
+                    if touch {
                         self.scene.retain_hits_from(first_hit, |hit| {
-                            hit.rect.y = rect.y;
-                            hit.rect.h = rect.h.max(crate::tokens::TOUCH_TARGET);
+                            hit.rect.y = target.y;
+                            hit.rect.h = target.h;
                             true
                         });
                     }
@@ -519,7 +513,7 @@ impl Draw<'_, '_> {
                     } else { picked.map_or(if options.is_empty() { "No options" } else { "Choose" }, |i| options[i].label.as_str()).to_owned() };
                     let open = enabled && self.page.interaction.menu.as_deref() == Some(id);
                     ui::chip::choice_chip(self.scene, pal, rect, &label, open);
-                    ui::hit(self.scene, rect, if enabled { "view:menu" } else { "" }, id);
+                    ui::hit(self.scene, target, if enabled { "view:menu" } else { "" }, id);
                     if !open { return; }
                     self.menu = Some((rect, options.iter().zip(&keys).map(|(o, key)| {
                         (o.label.clone(), key.clone(), selected(&o.value))

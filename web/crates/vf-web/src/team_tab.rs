@@ -8,7 +8,7 @@ use crate::bridge::team::{BentoAgentCard, MemberShape, build_agent};
 use crate::inspector::RightStageMetrics;
 use crate::team_feed::label;
 use crate::team_strip::{CONFLICT, activity, gauge, shape, stats};
-use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::{block_hits, format_clock, hit, inert_with_tooltip};
 
 #[allow(clippy::too_many_arguments)]
@@ -31,11 +31,13 @@ pub(crate) fn render(
     let width = body.w - 16.0;
     let start = body.y + 8.0 - scroll;
     let mut y = start;
-    let row_h = if narrow { 56.0 } else { 48.0 };
+    let large_actions = narrow || touch;
+    let row_h = if large_actions { 56.0 } else { 48.0 };
     for card in cards {
         let row = Rect::new(x, y, width, row_h);
         let id = format!("team:peek:{}", card.session_uid);
         let show_buttons = narrow
+            || !can_hover
             || scene.motion(&id).hover > 0.0
             || scene
                 .motion(&format!("team:message:{}", card.session_uid))
@@ -45,7 +47,7 @@ pub(crate) fn render(
                 .motion(&format!("team:stop_member:{}", card.session_uid))
                 .hover
                 > 0.0;
-        if show_buttons && !narrow {
+        if show_buttons && !narrow && can_hover {
             scene.fill_rect(row, pal.hover, crate::tokens::R_CHIP);
         }
         scene.mark_hit_styled(&id);
@@ -79,8 +81,8 @@ pub(crate) fn render(
         }
         if show_buttons && !team.snapshot.archived {
             let right = row.right() - 5.0;
-            let size = if narrow { 44.0 } else { 22.0 };
-            let top = y + if narrow { 4.0 } else { 5.0 };
+            let size = pointer_size(22.0, large_actions);
+            let top = y + if large_actions { 4.0 } else { 5.0 };
             action_icon(
                 scene,
                 pal,
@@ -110,7 +112,7 @@ pub(crate) fn render(
             scene,
             pal,
             card,
-            Rect::new(row.right() - 71.0, y + if narrow { 47.0 } else { 34.0 }, 60.0, 3.0),
+            Rect::new(row.right() - 71.0, y + if large_actions { 47.0 } else { 34.0 }, 60.0, 3.0),
         );
         activity(
             scene,
@@ -129,7 +131,7 @@ pub(crate) fn render(
         .iter()
         .filter(|m| m.status == "exited")
         .collect();
-    let group_h = if touch { 34.0 } else { 28.0 };
+    let group_h = if narrow || touch { 34.0 } else { 28.0 };
     if !retired.is_empty() {
         group(
             scene,
@@ -149,11 +151,12 @@ pub(crate) fn render(
                 let Some(card) = build_agent(team, &member.session, None) else {
                     continue;
                 };
-                let row = Rect::new(x, y, width, 32.0);
-                shape(scene, pal, MemberShape::Retired, x + 8.0, y + 10.0, now_ms);
+                let row = Rect::new(x, y, width, pointer_size(32.0, touch));
+                let cy = row.y + row.h * 0.5;
+                shape(scene, pal, MemberShape::Retired, x + 8.0, cy - 6.0, now_ms);
                 label(
                     scene,
-                    Rect::new(x + 26.0, y + 7.0, width - 105.0, 18.0),
+                    Rect::new(x + 26.0, cy - 9.0, width - 105.0, 18.0),
                     &card.name,
                     pal.fg2,
                     TypeRole::Ui.metrics().size,
@@ -161,10 +164,10 @@ pub(crate) fn render(
                     false,
                 );
                 if card.patch_state == TeamPatchState::Applied {
-                    stats(scene, pal, measure, &card, row.right() - 11.0, y + 8.0);
+                    stats(scene, pal, measure, &card, row.right() - 11.0, cy - 8.0);
                 }
                 hit(scene, row, "team:peek", &card.session_uid);
-                y += 32.0;
+                y += row.h;
             }
         }
     }
@@ -184,7 +187,8 @@ pub(crate) fn render(
         y += group_h;
         if team.activity_open {
             for post in &team.snapshot.activity {
-                let row = Rect::new(x, y, width, 30.0);
+                let row = Rect::new(x, y, width, pointer_size(30.0, touch));
+                let cy = row.y + row.h * 0.5;
                 let from = post
                     .from
                     .as_deref()
@@ -198,7 +202,7 @@ pub(crate) fn render(
                 let from = truncate_end(measure, &from, TypeRole::Ui.metrics().size, false, width * 0.23);
                 let to = truncate_end(measure, &to, TypeRole::Ui.metrics().size, false, width * 0.23);
                 let prefix_x = x + 10.0;
-                let title_y = y + 6.0;
+                let title_y = cy - 9.0;
                 label(
                     scene,
                     Rect::new(prefix_x, title_y, width * 0.25, 18.0),
@@ -218,7 +222,7 @@ pub(crate) fn render(
                 };
                 scene.icon(
                     icon,
-                    Rect::new(icon_x, y + 9.0, 12.0, 12.0),
+                    Rect::new(icon_x, cy - 6.0, 12.0, 12.0),
                     pal.fg3,
                     ICON_STROKE,
                 );

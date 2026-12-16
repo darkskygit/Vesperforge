@@ -278,12 +278,18 @@ pub(crate) fn render_command_deck_with_pointer(
         lx = rr.right() + 4.0;
     }
 
-    let show_keycap = !vm.keys.hide_shortcuts && !narrow;
+    let mut show_keycap = !vm.keys.hide_shortcuts && !narrow;
+    let mut perm_text = if narrow { "" } else { vm.permission_label.as_str() };
+    let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
+    let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
+    let perm_base_w = 8.0 + 16.0 + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
+    let perm_text_w = if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) };
+    let mut perm_w = perm_base_w + perm_text_w;
     // Give the model name room before showing effort or the context ruler.
     let mut show_context_ruler =
         !vm.is_team && !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
     if !vm.is_team && vm.show_model_controls {
-        let primary_w = if vm.running {
+        let primary_width = |show_keycap| if vm.running {
             let stop_lbl = "Stop";
             31.0 + measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium)
                 + if show_keycap { 6.0 + 30.0 + 8.0 } else { 10.0 }
@@ -292,15 +298,6 @@ pub(crate) fn render_command_deck_with_pointer(
             12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
                 + if show_keycap || (!narrow && vm.send == SendState::Uploading) { 8.0 + 18.0 + 8.0 } else { 12.0 }
         } + if vm.team_launchpad { 20.0 } else { 0.0 };
-        let perm_text_est = if narrow { "" } else { vm.permission_label.as_str() };
-        let perm_w_est = 8.0
-            + 16.0
-            + if perm_text_est.is_empty() {
-                0.0
-            } else {
-                6.0 + measurer.measure_width(perm_text_est, ui_tm.size, false)
-            }
-            + 24.0;
         let ws_w_est = if vm.is_launchpad && !vm.team_launchpad && vm.workspace_git {
             let ws_t = if narrow {
                 ""
@@ -326,13 +323,28 @@ pub(crate) fn render_command_deck_with_pointer(
         let is_loading = matches!(vm.model_residency, Some(ModelResidency::Loading { .. }));
         let dot_extra = if is_loading { 2.0 } else { 0.0 };
         let dot_w = if vm.model_residency.is_some() { 14.0 + dot_extra } else { 0.0 };
-        let left_limit = ctl.right() - 6.0 - primary_w - 8.0;
-        let avail_model_and_ruler = (left_limit - lx - perm_w_est - 4.0 - ws_w_est - 4.0).max(0.0);
+        let model_space = |perm_w: f32, show_keycap| {
+            let left_limit = ctl.right() - 6.0 - primary_width(show_keycap) - 8.0;
+            (left_limit - lx - perm_w - 4.0 - ws_w_est - 4.0).max(0.0)
+        };
+        let mut avail_model_and_ruler = model_space(perm_w, show_keycap);
         let chip_overhead = 8.0 + dot_w + 24.0;
         let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
         let show_effort = chip_overhead + full_nm_w + eff_w + ruler_need <= avail_model_and_ruler;
         let (eff_text, eff_w) = if show_effort { (eff_text, eff_w) } else { ("", 0.0) };
         let model_overhead = 8.0 + dot_w + eff_w + 24.0;
+        let model_need = model_overhead + full_nm_w.min(120.0);
+        if !narrow && !perm_text.is_empty() && model_need > avail_model_and_ruler {
+            show_context_ruler = false;
+            perm_text = "";
+            perm_w = perm_base_w;
+            avail_model_and_ruler = model_space(perm_w, show_keycap);
+            if show_keycap && model_need > avail_model_and_ruler {
+                show_keycap = false;
+                avail_model_and_ruler = model_space(perm_w, show_keycap);
+            }
+        }
+        let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
         let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
             (vm.model_name.clone(), full_nm_w)
         } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
@@ -345,7 +357,8 @@ pub(crate) fn render_command_deck_with_pointer(
             (clipped, w)
         } else {
             show_context_ruler = false;
-            let max_nm = (avail_model_and_ruler - model_overhead).max(48.0);
+            let min_nm = if narrow { 48.0 } else { 0.0 };
+            let max_nm = (avail_model_and_ruler - model_overhead).max(min_nm);
             let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
             let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
             (clipped, w)
@@ -376,13 +389,12 @@ pub(crate) fn render_command_deck_with_pointer(
     }
 
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
-    let perm_text = if narrow { "" } else { vm.permission_label.as_str() };
-    let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
-    let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
-    let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) }
-        + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
-    let pr = Rect::new(lx, button_y, pw, button_h);
-    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(control_hit("composer:perm_menu", pr)));
+    let pr = Rect::new(lx, button_y, perm_w, button_h);
+    let mut perm_hit = control_hit("composer:perm_menu", pr);
+    if !narrow && perm_text.is_empty() && !vm.permission_label.is_empty() {
+        perm_hit = perm_hit.tip(&vm.permission_label, None);
+    }
+    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(perm_hit));
     use crate::state::PermissionMode;
     let (shield_icon, shield_col) = match vm.permission_mode {
         Some(PermissionMode::Plan) => (IconId::Eye, pal.accent),
@@ -726,8 +738,12 @@ mod tests {
     }
 
     fn render_test_deck(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool) -> (vf_gpui::scene::SceneFrame, DeckRender) {
-        let pal = Palette2026::for_mode(ThemeMode::Light);
         let stage = if coarse { Rect::new(0.0, 44.0, 390.0, 800.0) } else { Rect::new(232.0, 40.0, 1048.0, 760.0) };
+        render_test_deck_in(input, running, queue_editing, queue_only, coarse, coarse, stage, "Qwen3.8-27B")
+    }
+
+    fn render_test_deck_in(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str) -> (vf_gpui::scene::SceneFrame, DeckRender) {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
         let pulse = if running {
             PulseState::Decoding {
                 tok_s: Some(40.0),
@@ -739,7 +755,7 @@ mod tests {
         } else {
             PulseState::Idle
         };
-        let mut deck_rect = bottom_deck_rect(stage, &pulse, coarse);
+        let mut deck_rect = bottom_deck_rect(stage, &pulse, narrow);
         if coarse {
             let extra = if running { 8.0 } else { 4.0 };
             deck_rect.y -= extra;
@@ -747,7 +763,7 @@ mod tests {
         }
         let vm = DeckViewModel {
             pulse,
-            keys: Keycaps::default(),
+            keys: Keycaps::default().with_hover(!coarse),
             input_text: input.to_owned(),
             placeholder: "Steer or queue".to_owned(),
             running,
@@ -756,8 +772,8 @@ mod tests {
             reply_bound: false,
             wider_project_guards: false,
             recipient_label: None,
-            model_name: "Qwen3.8-27B".to_owned(),
-            model_effort: None,
+            model_name: model_name.to_owned(),
+            model_effort: Some("High".to_owned()),
             model_residency: Some(ModelResidency::Cold),
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
@@ -781,7 +797,7 @@ mod tests {
             input_extra_h: 0.0,
         };
         let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), 1.0);
-        let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, coarse, coarse);
+        let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, narrow, coarse);
         (scene.finish(), drawn)
     }
 
@@ -811,6 +827,44 @@ mod tests {
     }
 
     #[test]
+    fn deck_fits_controls_to_the_measured_column_width() {
+        let model = "Qwen3.8-27B";
+        let long_model = "long-model-name-".repeat(8);
+        for (stage_w, coarse, running, model_name, full_name, effort, ruler, permission) in [
+            (408.0, false, false, model, true, false, false, false),
+            (320.0, false, true, model, true, false, false, false),
+            (408.0, true, true, model, true, false, false, false),
+            (438.0, true, true, model, true, false, false, true),
+            (478.0, true, true, model, true, false, true, true),
+            (1048.0, false, true, model, true, true, true, true),
+            (788.0, false, true, long_model.as_str(), false, false, true, true),
+        ] {
+            let stage = Rect::new(232.0, 40.0, stage_w, 728.0);
+            let (frame, _) = render_test_deck_in("", running, false, false, coarse, false, stage, model_name);
+            let text = texts(&frame);
+            let has_text = |label| text.iter().any(|(_, s)| s == label);
+            let hit = |action| frame.hit_regions.iter().find(|hit| hit.action == action);
+            assert_eq!(has_text(model_name), full_name, "width {stage_w}");
+            if !full_name {
+                assert!(text.iter().any(|(_, s)| s.ends_with('…') && model_name.starts_with(s.trim_end_matches('…'))));
+            }
+            assert_eq!(has_text("High"), effort, "width {stage_w}");
+            assert_eq!(hit("composer:usage_menu").is_some(), ruler, "width {stage_w}");
+            assert_eq!(has_text("Ask"), permission, "width {stage_w}");
+            let perm = hit("composer:perm_menu").unwrap().rect;
+            assert!(hit("composer:model_menu").unwrap().rect.right() < perm.x);
+            let primary = if running { "composer:stop" } else { "composer:send" };
+            assert!(perm.right() < hit(primary).unwrap().rect.x);
+            if !permission {
+                assert_eq!(frame.tooltips["composer:perm_menu"].label, "Ask");
+            }
+            if coarse {
+                assert!(perm.w >= 44.0 && perm.h >= 44.0);
+            }
+        }
+    }
+
+    #[test]
     fn running_deck_hints_enter_steers_and_option_enter_queues_only_while_typing() {
         let typing = running_frame("keep the timeout");
         let t = texts(&typing);
@@ -821,7 +875,7 @@ mod tests {
         assert!(steer < queue && queue < stop, "`↵ steer` then `⌥↵ queue` left of Stop");
         assert!(!t.iter().any(|(_, s)| s.contains("⌥↵ steer")));
         let deck_ctl = Rect::new(0.0, 740.0, 1280.0, 60.0);
-        crate::ui::assert_chrome_copy_whitelist(&typing, Some(deck_ctl), &["Qwen3.8-27B", "Ask"], &["Stop", "steer", "queue"]);
+        crate::ui::assert_chrome_copy_whitelist(&typing, Some(deck_ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
 
         let empty = texts(&running_frame(""));
         assert!(!empty.iter().any(|(_, s)| s == "steer" || s == "queue"), "no key hints for an empty draft");

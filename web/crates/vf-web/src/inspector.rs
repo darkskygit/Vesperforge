@@ -450,7 +450,7 @@ pub(crate) fn render_right_stage(
             let can_hover = diff_state.plugin_app.is_none_or(|app| app.modality.can_hover);
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
-                    diff_state.narrow, diff_state.narrow || touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
+                    diff_state.narrow, touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
             });
             scene.pop_clip();
             return metrics;
@@ -882,7 +882,7 @@ pub(crate) fn render_diff_file_card_measured(
     } else {
         0
     };
-    let foot_h = if remaining_lines > 0 { 26.0 } else { 0.0 };
+    let foot_h = if remaining_lines > 0 { pointer_size(26.0, touch) } else { 0.0 };
     let card = Rect::new(x, y, w, head_h + body_h + foot_h);
     scene.fill_rect(card, pal.bg1, R_CARD);
 
@@ -1465,6 +1465,7 @@ pub(crate) fn render_diff_file_card_measured(
 
     if foot_h > 0.0 {
         let fy = card.y + head_h + body_h;
+        let cy = fy + foot_h * 0.5;
         let foot_r = Rect::new(card.x + 1.0, fy, card.w - 2.0, foot_h - 1.0);
         let inner_r = (R_CARD - 1.0).max(0.0);
         let well = pal.well_on(pal.bg1);
@@ -1476,14 +1477,14 @@ pub(crate) fn render_diff_file_card_measured(
         }
         scene.icon(
             IconId::ChevDown,
-            Rect::new(card.x + 44.0, fy + 7.0, 12.0, 12.0),
+            Rect::new(card.x + 44.0, cy - 6.0, 12.0, 12.0),
             pal.fg3,
             ICON_STROKE,
         );
         let ml = format!("+{}", crate::tokens::counted(remaining_lines, "line"));
         scene.text(
             card.x + 62.0,
-            fy + 4.0,
+            cy - 9.0,
             &ml,
             pal.fg3,
             TypeRole::Mono.metrics().size,
@@ -1493,7 +1494,8 @@ pub(crate) fn render_diff_file_card_measured(
             false,
             None,
         );
-        hit(scene, foot_r, "diff:expand", &file.path);
+        let target = if touch { Rect { h: foot_h, ..foot_r } } else { foot_r };
+        hit(scene, target, "diff:expand", &file.path);
     }
 
     scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);

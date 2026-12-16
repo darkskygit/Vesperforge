@@ -2,7 +2,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
 use crate::ui::{ButtonHit, ButtonKind, icon_button};
 use crate::ui::{hit::hit_id, label};
@@ -185,11 +185,25 @@ pub(crate) fn section_header(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
 }
 
 
+pub(crate) const SECTION_BAR_HEIGHT: f32 = 24.0;
+pub(crate) const SECTION_BAR_STRIDE: f32 = 32.0;
+
+pub(crate) fn page_control_target(rect: Rect, touch: bool) -> Rect {
+    let w = pointer_size(rect.w, touch);
+    let h = pointer_size(rect.h, touch);
+    let y = if touch && rect.h == SECTION_BAR_HEIGHT {
+        rect.y + SECTION_BAR_STRIDE - h
+    } else {
+        rect.y + (rect.h - h) * 0.5
+    };
+    Rect::new(rect.x + (rect.w - w) * 0.5, y, w, h)
+}
+
 pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, title: &str, fold: Option<(&str, bool)>, touch: bool) {
     if let Some((key, closed)) = fold {
         let face = Rect::new(rect.x - 4.0, rect.y, 22.0, rect.h);
         let icon = if closed { IconId::ChevRight } else { IconId::ChevDown };
-        let target = touch.then(|| Rect::new(face.x, rect.y + 32.0 - 44.0, 44.0, 44.0));
+        let target = touch.then(|| page_control_target(Rect::new(face.x, face.y, pointer_size(face.w, touch), face.h), touch));
         icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon,
             ButtonHit { target, ..ButtonHit::new("view:fold", key) }, (title, None));
         section_header(scene, pal, Rect::new(face.right() + 4.0, rect.y, (rect.w - 26.0).max(0.0), rect.h), title);

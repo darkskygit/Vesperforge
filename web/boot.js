@@ -218,7 +218,7 @@ const ICON_PATHS = {
   spark: ["M7.25 2.5l1.3 3.45L12 7.25 8.55 8.55 7.25 12 5.95 8.55 2.5 7.25l3.45-1.3zM12.25 10.5v3M10.75 12h3", ""],
   chip: ["M6 4h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM6.25 1.75V4M9.75 1.75V4M6.25 12v2.25M9.75 12v2.25M1.75 6.25H4M1.75 9.75H4M12 6.25h2.25M12 9.75h2.25", ""],
   logout: ["M6.5 13H4.25A1.25 1.25 0 0 1 3 11.75v-7.5A1.25 1.25 0 0 1 4.25 3H6.5M10 5l3 3-3 3M13 8H6.5", ""],
-  warning: ["M8 2.6 14 13H2zM8 6.5v3.25", "M7.4 11.25a.6 .6 0 1 0 1.2 0a.6 .6 0 1 0-1.2 0z"],
+  warning: ["M8 2.6 14 13H2zM8 6.5v3.25", [8, 11.25, 0.6]],
   clock: ["M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM8 4.75V8l2.1 1.5", ""],
   sliders: ["M2.5 5h4M9.5 5h4M2.5 11h2M7.5 11h6M6.5 5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.5 11a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z", ""],
   image: ["M4.75 3h6.5a2.25 2.25 0 0 1 2.25 2.25v5.5a2.25 2.25 0 0 1-2.25 2.25h-6.5a2.25 2.25 0 0 1-2.25-2.25v-5.5a2.25 2.25 0 0 1 2.25-2.25zM5 6.5a1 1 0 1 0 2 0a1 1 0 1 0-2 0zM3 11.5l3.25-3 2.5 2 2-1.5 2.5 2.25", ""],
@@ -246,8 +246,22 @@ const ICON_PATHS = {
   sun: ["M5.25 8a2.75 2.75 0 1 0 5.5 0a2.75 2.75 0 1 0-5.5 0zM8 1.75V3M8 13v1.25M1.75 8H3M13 8h1.25M3.6 3.6l.9.9m7 7 .9.9m0-8.8-.9.9m-7 7-.9.9", ""],
   power: ["M8 2v5.5M4.25 4.5a5.25 5.25 0 1 0 7.5 0", ""],
 };
-const icons = new Map(Object.entries(ICON_PATHS).map(([id, [stroke, fill]]) =>
-  [id, { stroke: stroke && new Path2D(stroke), fill: fill && new Path2D(fill) }]));
+const icons = new Map();
+function iconPaths(id, scale) {
+  const key = `${id}:${scale}`;
+  let paths = icons.get(key);
+  if (!paths) {
+    const source = ICON_PATHS[id];
+    if (!source) throw new Error(`Unknown icon ${id}`);
+    const [stroke, fill] = source;
+    const fillPath = fill && new Path2D(typeof fill === "string" ? fill : undefined);
+    // Represent a circle as an oval so its rasterization stays consistent across draws.
+    if (Array.isArray(fill)) fillPath.arc(...fill, 0, 2 * Math.PI);
+    paths = { stroke: stroke && new Path2D(stroke), fill: fillPath };
+    icons.set(key, paths);
+  }
+  return paths;
+}
 
 function createInstanceOpPrefix() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -865,9 +879,8 @@ function drawGradientStroke(c, { rect, radius, top, bottom }) {
 }
 
 function drawIcon(c, { id, rect, color, stroke }) {
-  const paths = icons.get(id);
-  if (!paths) throw new Error(`Unknown icon ${id}`);
   const scale = Math.min(rect.w, rect.h) / 16;
+  const paths = iconPaths(id, scale);
   c.save();
   c.translate(rect.x + (rect.w - 16 * scale) / 2, rect.y + (rect.h - 16 * scale) / 2);
   c.scale(scale, scale);
