@@ -22,6 +22,7 @@ pub(crate) fn render(
     scroll: f32,
     narrow: bool,
     touch: bool,
+    can_hover: bool,
     now_ms: u64,
     wall_ms: i64,
     clock_offset_ms: i64,
@@ -140,6 +141,7 @@ pub(crate) fn render(
             retired.len(),
             team.retired_open,
             false,
+            can_hover,
         );
         y += group_h;
         if team.retired_open {
@@ -177,6 +179,7 @@ pub(crate) fn render(
             team.snapshot.activity.len(),
             team.activity_open,
             !team.activity_open && team.activity_read < team.snapshot.activity.len(),
+            can_hover,
         );
         y += group_h;
         if team.activity_open {
@@ -307,10 +310,11 @@ fn group(
     count: usize,
     open: bool,
     unread: bool,
+    can_hover: bool,
 ) {
     let x = row.x + 21.0;
     let cy = row.y + row.h * 0.5;
-    if scene.motion(&format!("team:group:{id}")).hover > 0.0 || open {
+    if scene.motion(&format!("team:group:{id}")).hover > 0.0 || open || !can_hover {
         scene.icon(
             if open {
                 IconId::ChevDown

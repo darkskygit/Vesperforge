@@ -447,9 +447,10 @@ pub(crate) fn render_right_stage(
             return metrics;
         }
         RightStageMode::Team => {
+            let can_hover = diff_state.plugin_app.is_none_or(|app| app.modality.can_hover);
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
-                    diff_state.narrow, diff_state.narrow || touch_drawer, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
+                    diff_state.narrow, diff_state.narrow || touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
             });
             scene.pop_clip();
             return metrics;

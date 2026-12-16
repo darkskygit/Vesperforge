@@ -255,7 +255,6 @@ pub fn render_pulse_bar(
     let meta_tm = TypeRole::mono_meta();
     let mut row = HRow::new(rect, PULSE_PAD_X, PULSE_PAD_X + 2.0, PULSE_GAP);
     let cy = row.cy;
-    let rx = row.right_x();
 
     match pulse {
         PulseState::Idle => {}
@@ -284,42 +283,17 @@ pub fn render_pulse_bar(
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 1, frac * 100.0);
             row.left_text(scene, measurer, "Prefilling", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
-            let el_s = format!("{elapsed_s:.1}s");
-            if let Some((completed, total)) = progress {
-                if let Some(rate) = tok_s {
-                    let num = format_prefill_rate(*rate);
-                    row.left_text(scene, measurer, &num, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
-                    row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
-                }
-                let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
-                draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
+            let elapsed = format!("{elapsed_s:.1}s");
+            let rate = progress.and(tok_s.map(format_prefill_rate));
+            let count = progress.filter(|_| !narrow).map(|(completed, total)| {
+                format!("{} of {}", crate::composer::format_tokens(completed), crate::composer::format_tokens(total))
+            });
+            let cached = if narrow { None } else { positive_percent(*cached_percent) };
+            draw_telemetry_tail(scene, pal, measurer, &mut row, narrow, rate.as_deref(),
+                progress.map(|_| sparkline.as_slice()),
+                count.as_deref().map(|count| (None, count)), cached.as_deref(), &elapsed);
+            if progress.is_some() {
                 scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.accent, crate::tokens::capsule_radius(2.0));
-                if narrow {
-                    row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
-                } else {
-                    let of_s = format!(
-                        "{} of {}",
-                        crate::composer::format_tokens(*completed),
-                        crate::composer::format_tokens(*total)
-                    );
-                    let cached = positive_percent(*cached_percent);
-                    let mut pairs: Vec<(Option<&str>, &str)> = vec![(None, &of_s)];
-                    if let Some(c) = cached.as_deref() {
-                        pairs.push((Some("cached"), c));
-                    }
-                    pairs.push((None, &el_s));
-                    draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
-                }
-            } else if narrow {
-                row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
-            } else {
-                let cached = positive_percent(*cached_percent);
-                let mut pairs: Vec<(Option<&str>, &str)> = Vec::new();
-                if let Some(c) = cached.as_deref() {
-                    pairs.push((Some("cached"), c));
-                }
-                pairs.push((None, &el_s));
-                draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
             }
         }
         PulseState::Decoding {
@@ -332,29 +306,14 @@ pub fn render_pulse_bar(
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 2, 100.0);
             row.left_text(scene, measurer, "Decoding", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
-            if let Some(rate) = tok_s {
-                let tps_num = format!("{rate:.1}");
-                row.left_text(scene, measurer, &tps_num, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
-                row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
-            }
-            let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
-            draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
-            let el_s = format!("{elapsed_s:.1}s");
-            if narrow {
-                row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
-            } else {
-                let prefill = prefill_tok_s.map(|r| format!("{} tok/s", format_prefill_rate(r)));
-                let cached = positive_percent(*cached_percent);
-                let mut pairs: Vec<(Option<&str>, &str)> = Vec::new();
-                if let Some(p) = prefill.as_deref() {
-                    pairs.push((Some("prefill"), p));
-                }
-                if let Some(c) = cached.as_deref() {
-                    pairs.push((Some("cached"), c));
-                }
-                pairs.push((None, &el_s));
-                draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
-            }
+            let rate = tok_s.map(|rate| format!("{rate:.1}"));
+            let elapsed = format!("{elapsed_s:.1}s");
+            let prefill = if narrow { None } else {
+                prefill_tok_s.map(|rate| format!("{} tok/s", format_prefill_rate(rate)))
+            };
+            let cached = if narrow { None } else { positive_percent(*cached_percent) };
+            draw_telemetry_tail(scene, pal, measurer, &mut row, narrow, rate.as_deref(), Some(sparkline),
+                prefill.as_deref().map(|prefill| (Some("prefill"), prefill)), cached.as_deref(), &elapsed);
         }
         PulseState::RunningTool { command, elapsed_s } => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
@@ -608,49 +567,73 @@ fn draw_speed_line(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, samp
     }
 }
 
-fn draw_right_metric_pairs(
+#[allow(clippy::too_many_arguments)]
+fn draw_telemetry_tail(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
-    mut rx: f32,
-    cy: f32,
-    pairs: &[(Option<&str>, &str)],
+    row: &mut HRow,
+    narrow: bool,
+    rate: Option<&str>,
+    sparkline: Option<&[f32]>,
+    detail: Option<(Option<&str>, &str)>,
+    cached: Option<&str>,
+    elapsed: &str,
 ) {
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
     let label_tm = TypeRole::Meta.metrics();
-    let val_tm = TypeRole::Mono.metrics();
-    for (idx, &(label, value)) in pairs.iter().enumerate().rev() {
-        let vw = measurer.measure_width(value, val_tm.size, true);
-        rx -= vw;
-        scene.text(
-            rx,
-            cy - val_tm.line_height * 0.5,
-            value,
-            pal.fg2,
-            val_tm.size,
-            val_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        if let Some(lbl) = label {
-            let lw = measurer.measure_width(lbl, label_tm.size, false);
-            rx -= 4.0 + lw;
-            scene.text(
-                rx,
-                cy - label_tm.line_height * 0.5,
-                lbl,
-                pal.fg3,
-                label_tm.size,
-                label_tm.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+    let gap = if narrow { Some(9.0) } else { None };
+    let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true);
+
+    if let Some(rate) = rate {
+        let unit_w = measurer.measure_width("tok/s", mono_tm.size, false);
+        let rate_max = (row.remaining_w() - gap.unwrap_or(PULSE_GAP) - 3.5 - unit_w
+            - PULSE_GAP - elapsed_w).max(0.0);
+        let rate_w = measurer.measure_weighted(rate, ui_tm.size, true, FontWeight::Medium);
+        let x = row.alloc_left(rate_w.min(rate_max), gap);
+        scene.text(x, row.cy - mono_tm.line_height * 0.5, rate, pal.fg1,
+            ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, false,
+            (rate_w > rate_max).then_some(rate_max));
+        row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height,
+            false, FontWeight::Regular, Some(3.5));
+    }
+
+    // Keep the timer and the left phrase separated by a full gap. Reserve the speed line
+    // before optional right-side metrics, shedding the leading metric first, then cache.
+    let mut metrics = [cached.map(|text| (Some("cached"), text)), detail].map(|pair| {
+        pair.map(|(label, value)| {
+            let label = label.map(|text| (text, measurer.measure_width(text, label_tm.size, false)));
+            let value_w = measurer.measure_width(value, mono_tm.size, true);
+            let width = PULSE_GAP + value_w + label.map_or(0.0, |(_, w)| 4.0 + w);
+            (label, value, value_w, width)
+        })
+    });
+    let available = row.remaining_w() - PULSE_GAP;
+    let mut metrics_w = elapsed_w + metrics.iter().flatten().map(|pair| pair.3).sum::<f32>();
+    let spark_need = sparkline.map_or(0.0, |_| SPARK_W + gap.unwrap_or(PULSE_GAP));
+    for metric in metrics.iter_mut().rev() {
+        if metrics_w + spark_need > available && let Some((_, _, _, width)) = metric.take() {
+            metrics_w -= width;
         }
-        if idx > 0 {
-            rx -= 12.0;
+    }
+    if let Some(samples) = sparkline && metrics_w + spark_need <= available {
+        let sx = row.alloc_left(SPARK_W, gap);
+        draw_speed_line(scene, pal, Rect::new(sx, row.cy - 7.0, SPARK_W, 14.0), samples);
+    }
+
+    let mut x = row.right_x() - elapsed_w;
+    scene.text(x, row.cy - mono_tm.line_height * 0.5, elapsed, pal.fg2,
+        mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    for (label, value, value_w, _) in metrics.into_iter().flatten() {
+        x -= PULSE_GAP;
+        x -= value_w;
+        scene.text(x, row.cy - mono_tm.line_height * 0.5, value, pal.fg2,
+            mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        if let Some((label, label_w)) = label {
+            x -= 4.0 + label_w;
+            scene.text(x, row.cy - label_tm.line_height * 0.5, label, pal.fg3,
+                label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
         }
     }
 }
@@ -673,9 +656,13 @@ mod tests {
     }
 
     fn draw(pulse: &PulseState, narrow: bool) -> vf_gpui::scene::SceneFrame {
+        draw_at_width(pulse, if narrow { 390.0 } else { 760.0 }, narrow)
+    }
+
+    fn draw_at_width(pulse: &PulseState, width: f32, narrow: bool) -> vf_gpui::scene::SceneFrame {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let mut scene = SceneBuilder::new(900.0, 200.0, 1.0);
-        render_pulse_bar(&mut scene, &pal, &Fixed, pulse, Rect::new(0.0, 0.0, if narrow { 390.0 } else { 760.0 }, PULSE_BAR_H), 0, narrow, Keycaps::default());
+        render_pulse_bar(&mut scene, &pal, &Fixed, pulse, Rect::new(0.0, 0.0, width, PULSE_BAR_H), 0, narrow, Keycaps::default());
         scene.finish()
     }
 
@@ -782,6 +769,27 @@ mod tests {
         assert_eq!(paths(&decoding(vec![40.0, 47.0], false)), 1);
         let narrow = texts(&decoding(vec![40.0, 47.0], true));
         assert!(!narrow.iter().any(|t| t == "prefill" || t == "cached"), "{narrow:?}");
+    }
+
+    #[test]
+    fn decode_metrics_retreat_in_priority_order_as_the_bar_narrows() {
+        let pulse = PulseState::Decoding {
+            tok_s: Some(47.3), sparkline: vec![40.0, 47.3], cached_percent: Some(94),
+            prefill_tok_s: Some(1900.0), elapsed_s: 12.4,
+        };
+        for (width, prefill, cached, speed) in [
+            (760.0, true, true, 1), (460.0, false, true, 1),
+            (385.0, false, false, 1), (320.0, false, false, 0),
+        ] {
+            let frame = draw_at_width(&pulse, width, false);
+            let labels = texts(&frame);
+            for label in ["Decoding", "47.3", "tok/s", "12.4s"] {
+                assert!(labels.iter().any(|text| text == label), "{width}: {labels:?}");
+            }
+            assert_eq!(labels.iter().any(|text| text == "prefill"), prefill, "{width}");
+            assert_eq!(labels.iter().any(|text| text == "cached"), cached, "{width}");
+            assert_eq!(paths(&frame), speed, "{width}");
+        }
     }
 }
 

@@ -278,19 +278,19 @@ pub(crate) fn render_command_deck_with_pointer(
         lx = rr.right() + 4.0;
     }
 
-    // Model + Effort selector (`● Qwen3.8-27B High ▾`) with 390px overflow fallback:
-    // Priority: Primary button > Permission > Model (min 48px name) > Context Ruler.
+    let show_keycap = !vm.keys.hide_shortcuts && !narrow;
+    // Give the model name room before showing effort or the context ruler.
     let mut show_context_ruler =
         !vm.is_team && !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
     if !vm.is_team && vm.show_model_controls {
         let primary_w = if vm.running {
             let stop_lbl = "Stop";
             31.0 + measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium)
-                + if narrow { 10.0 } else { 6.0 + 30.0 + 8.0 }
+                + if show_keycap { 6.0 + 30.0 + 8.0 } else { 10.0 }
         } else {
             let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
             12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
-                + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 }
+                + if show_keycap || (!narrow && vm.send == SendState::Uploading) { 8.0 + 18.0 + 8.0 } else { 12.0 }
         } + if vm.team_launchpad { 20.0 } else { 0.0 };
         let perm_text_est = if narrow { "" } else { vm.permission_label.as_str() };
         let perm_w_est = 8.0
@@ -326,11 +326,17 @@ pub(crate) fn render_command_deck_with_pointer(
         let is_loading = matches!(vm.model_residency, Some(ModelResidency::Loading { .. }));
         let dot_extra = if is_loading { 2.0 } else { 0.0 };
         let dot_w = if vm.model_residency.is_some() { 14.0 + dot_extra } else { 0.0 };
-        let model_overhead = 8.0 + dot_w + eff_w + 24.0;
         let left_limit = ctl.right() - 6.0 - primary_w - 8.0;
         let avail_model_and_ruler = (left_limit - lx - perm_w_est - 4.0 - ws_w_est - 4.0).max(0.0);
+        let chip_overhead = 8.0 + dot_w + 24.0;
         let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
+        let show_effort = chip_overhead + full_nm_w + eff_w + ruler_need <= avail_model_and_ruler;
+        let (eff_text, eff_w) = if show_effort { (eff_text, eff_w) } else { ("", 0.0) };
+        let model_overhead = 8.0 + dot_w + eff_w + 24.0;
         let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
+            (vm.model_name.clone(), full_nm_w)
+        } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
+            show_context_ruler = false;
             (vm.model_name.clone(), full_nm_w)
         } else if show_context_ruler && (avail_model_and_ruler - model_overhead - 50.0) >= 48.0 {
             let max_nm = avail_model_and_ruler - model_overhead - 50.0;
@@ -468,7 +474,6 @@ pub(crate) fn render_command_deck_with_pointer(
 
     // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
-    let show_keycap = !vm.keys.hide_shortcuts && !narrow;
     if vm.running && (!vm.is_team || vm.input_text.trim().is_empty()) {
         let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
         let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);

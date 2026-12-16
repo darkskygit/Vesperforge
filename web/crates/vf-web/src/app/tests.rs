@@ -3885,6 +3885,97 @@ fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
     }
 }
 
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn changes_pulse_text_fits_beside_the_docked_inspector_and_on_phone() {
+    use crate::inspector::RightStageMode;
+    use crate::state::InputModality;
+    use vf_gpui::scene::{DrawCommand, FontWeight};
+    use vf_gpui::text::TextMeasurer;
+
+    for (width, height) in [(1024.0, 768.0), (390.0, 844.0)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false });
+        app.load_demo_state("changes-apply-header");
+        if width == 390.0 {
+            app.right_stage = RightStageMode::Closed;
+        }
+        let frame = app.render_frame(width, height, 2.0).scene;
+        let deck = frame.hit_regions.iter().find(|hit| hit.action == "deck:bg").expect("deck").rect;
+        if width == 1024.0 {
+            let inspector = frame.hit_regions.iter().find(|hit| hit.action == "inspector:resize")
+                .expect("docked inspector").rect;
+            assert!(deck.right() <= inspector.x);
+        }
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let mut text: Vec<_> = frame.all_commands()
+            .skip_while(|cmd| !matches!(cmd, DrawCommand::PushClip { rect }
+                if (rect.x, rect.y, rect.w) == (deck.x, deck.y, deck.w)))
+            .skip(1)
+            .take_while(|cmd| !matches!(cmd, DrawCommand::PopClip))
+            .filter_map(|cmd| {
+                if let DrawCommand::Text { x, text, size, mono, weight, .. } = cmd {
+                    let weight = if *weight == 500 { FontWeight::Medium } else { FontWeight::Regular };
+                    let w = measurer.measure_weighted(text, *size, *mono, weight);
+                    Some((text.as_str(), *x, *x + w))
+                } else {
+                    None
+                }
+            }).collect();
+        text.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(text.first().map(|t| t.0), Some("Decoding"));
+        assert!(text.iter().any(|t| t.0 == "47.3"));
+        assert!(text.iter().any(|t| t.0 == "tok/s"));
+        assert_eq!(text.last().map(|t| t.0), Some("12.4s"));
+        for (label, left, right) in &text {
+            assert!(*left >= deck.x && *right <= deck.right(), "{width}: {label} outside {deck:?}");
+        }
+        for pair in text.windows(2) {
+            assert!(pair[0].2 <= pair[1].1 + 0.001, "{width}: overlapping Pulse Bar text {pair:?}");
+        }
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn docked_plugin_deck_keeps_the_full_model_name_before_effort() {
+    use crate::state::InputModality;
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false });
+    app.load_demo_state("plugin-view-home-devices");
+    let frame = app.render_frame(1024.0, 768.0, 2.0).scene;
+    let model = frame.hit_regions.iter().find(|hit| hit.action == "composer:model_menu")
+        .expect("model chip");
+    assert_eq!(region_texts(&frame, model.rect), ["Qwen3.8-27B"]);
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn collapsed_team_groups_show_chevrons_without_hover() {
+    use crate::state::InputModality;
+    use vf_gpui::scene::{DrawCommand, IconId};
+
+    for can_hover in [false, true] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_input_modality(InputModality { coarse_pointer: !can_hover, can_hover });
+        app.load_demo_state("drawer-narrow-team");
+        let team = app.team.as_ref().expect("team fixture");
+        assert!(!team.retired_open && !team.activity_open);
+        let frame = app.render_frame(1024.0, 768.0, 2.0).scene;
+        for group in ["retired", "activity"] {
+            let row = frame.hit_regions.iter().find(|hit| hit.action == "team:group" && hit.payload == group)
+                .expect("team group").rect;
+            let chevron = frame.all_commands().any(|cmd| matches!(cmd,
+                DrawCommand::Icon { id: IconId::ChevRight, rect, .. } if row.contains(rect.x, rect.y)));
+            assert_eq!(chevron, !can_hover, "{group}: hover available = {can_hover}");
+        }
+    }
+}
+
 #[test]
 fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
     use crate::tokens::RectExt;
