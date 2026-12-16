@@ -4354,6 +4354,13 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
     return chunks;
 }
 
+inline constexpr int sparse_split_pv_slice(int total_lanes, int head_dim, bool wide_pv) {
+    // Keep two dimension slices at width 16 so 64 heads launch 64 threadgroups.
+    if (wide_pv && total_lanes >= 24 && (head_dim % 512) == 0) return 512;
+    if (wide_pv && total_lanes >= 4 && (head_dim % 256) == 0) return 256;
+    return (head_dim % 128) == 0 ? 128 : 64;
+}
+
 inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chunks,
                                          const Array& attn_sink,
                                          int num_heads,
@@ -4364,16 +4371,7 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
     if (chunks.empty()) throw std::invalid_argument("sparse_attn_split_pv_chunks requires chunks");
     int total_lanes = 0;
     for (const auto& c : chunks) total_lanes += c.lanes;
-    // Pass 2 widens PV_SLICE with batch width (128 for W<4, 256 for 4<=W<16, 512 for W>=16)
-    // so wide batches read scores once per head while keeping TG SRAM under 16 KiB.
-    int pv_slice = (head_dim % 128) == 0 ? 128 : 64;
-    if (wide_pv) {
-        if (total_lanes >= 16 && (head_dim % 512) == 0) {
-            pv_slice = 512;
-        } else if (total_lanes >= 4 && (head_dim % 256) == 0) {
-            pv_slice = 256;
-        }
-    }
+    const int pv_slice = sparse_split_pv_slice(total_lanes, head_dim, wide_pv);
     const int h_per_t = !wide_pv ? 1
                         : (total_lanes >= 8 && (num_heads % 32) == 0) ? 4
                         : ((num_heads % 16) == 0) ? 2 : 1;

@@ -975,10 +975,9 @@ inline Array moe_gate_cohort_logits(const Array& x,
                                     const Weights& weights,
                                     const std::string& gate_prefix,
                                     bool exact_lanes) {
-    // Single-lane decode uses the unbatched MLX matvec as its reference.
-    if ((exact_lanes || x.shape(0) == 1) && x.shape(0) > 0 &&
-        lane_lengths.size() == static_cast<size_t>(x.shape(0)) &&
-        std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; })) {
+    const int total_n = x.shape(0);
+    // Exact decode reduces each row independently, including the rows of a draft.
+    if (total_n > 0 && (exact_lanes || total_n == 1)) {
         if (mx::default_device() == mx::Device::gpu && x.dtype() == mx::bfloat16 && x.shape(1) == 5120) {
             // A dense transpose can send the stock projection to a different reduction tree.
             const bool row_contiguous = x.status() == Array::unscheduled
@@ -991,7 +990,7 @@ inline Array moe_gate_cohort_logits(const Array& x,
                     w.ndim() == 2 && w.shape(0) == 384 && w.shape(1) == 5120) {
                     return moe_gate_four_row_logits(x, w);
                 }
-                if (x.shape(0) >= 16 && (quantized || packed_rows)) {
+                if (total_n >= 16 && (quantized || packed_rows)) {
                     const auto wt = linear_f32_weight_t(weights, gate_prefix);
                     if (wt.shape(0) == 5120 && wt.shape(1) == 384) {
                         return moe_gate_four_row_logits(x, mx::transpose(wt));
@@ -1000,7 +999,10 @@ inline Array moe_gate_cohort_logits(const Array& x,
                 }
             }
         }
-        return linear_f32_quant_aware(x, weights, gate_prefix, exact_lanes);
+        if (lane_lengths.size() == static_cast<size_t>(total_n) &&
+            std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; })) {
+            return linear_f32_quant_aware(x, weights, gate_prefix, exact_lanes);
+        }
     }
     const auto wt = linear_f32_weight_t(weights, gate_prefix);
     const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
@@ -1162,24 +1164,26 @@ inline SegRouteMaps seg_route_maps_stock(const GateSelection& sel, int experts) 
     return {std::move(row_map), std::move(inv), std::move(w_sorted), std::move(tiles)};
 }
 
-inline constexpr int kSegRouteMaxRows = 32;
+inline constexpr int kSegRouteMaxRows = 64;
 inline constexpr int kSegRouteTopk = 6;
 inline thread_local uint64_t seg_route_maps_single_tg_calls = 0;
 
 // One group builds the expert-major schedule. Each router row has distinct
-// experts, so a mask records all token rows of one expert in one word.
+// experts, so one bit per token row records all routes to an expert.
 inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int experts) {
-    constexpr int threads = 256;
     constexpr auto plan = dsv41_prefill_seg::plan_for();
-    static_assert(plan.bm >= kSegRouteMaxRows);
-    const int routes = sel.indices.shape(0) * kSegRouteTopk;
+    static_assert(plan.bm >= kSegRouteMaxRows && kSegRouteMaxRows <= 64);
+    const int rows = sel.indices.shape(0);
+    const int words = (rows <= 32) ? 1 : 2;
+    const int threads = (words == 1) ? 256 : kSegRouteMaxRows * kSegRouteTopk;
+    const int routes = rows * kSegRouteTopk;
     const int max_tiles = std::min(experts, routes);
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_seg_route_maps", {"ids", "weight_bits", "routes"},
         {"row_map", "inv", "sorted_bits", "tiles", "count"},
         R"metal(
         constexpr uint experts_per_thread = (uint(E) + uint(THREADS) - 1) / uint(THREADS);
-        threadgroup atomic_uint tokens[E];
+        threadgroup atomic_uint tokens[WORDS][E];
         threadgroup uint route_start[E];
         threadgroup uint simd_totals[THREADS / 32];
         const uint lid = thread_index_in_threadgroup;
@@ -1187,16 +1191,20 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
         const uint sg = simdgroup_index_in_threadgroup;
         const uint first = lid * experts_per_thread;
         for (uint j = 0; j < experts_per_thread && first + j < uint(E); ++j) {
-            atomic_store_explicit(&tokens[first + j], 0u, memory_order_relaxed);
+            #pragma unroll
+            for (uint word = 0; word < uint(WORDS); ++word) {
+                atomic_store_explicit(&tokens[word][first + j], 0u, memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint expert = 0u;
         const uint token = lid / uint(K);
+        const uint word = (WORDS == 1) ? 0u : (token >> 5);
         const uint token_bit = 1u << (token & 31u);
         if (lid < routes) {
             expert = ids[lid];
-            atomic_fetch_or_explicit(&tokens[expert], token_bit, memory_order_relaxed);
+            atomic_fetch_or_explicit(&tokens[word][expert], token_bit, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1205,9 +1213,14 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
         uint total = 0u;
         for (uint j = 0; j < experts_per_thread; ++j) {
             const uint e = first + j;
-            const uint mask = e < uint(E) ?
-                atomic_load_explicit(&tokens[e], memory_order_relaxed) : 0u;
-            sizes[j] = popcount(mask) + ((mask != 0u) ? 0x10000u : 0u);
+            uint size = 0u;
+            if (e < uint(E)) {
+                #pragma unroll
+                for (uint w = 0; w < uint(WORDS); ++w) {
+                    size += popcount(atomic_load_explicit(&tokens[w][e], memory_order_relaxed));
+                }
+            }
+            sizes[j] = size + ((size != 0u) ? 0x10000u : 0u);
             total += sizes[j];
         }
         uint prefix = simd_prefix_exclusive_sum(total);
@@ -1233,8 +1246,11 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (lid < routes) {
-            const uint mask = atomic_load_explicit(&tokens[expert], memory_order_relaxed);
-            const uint slot = route_start[expert] + popcount(mask & (token_bit - 1u));
+            const uint mask = atomic_load_explicit(&tokens[word][expert], memory_order_relaxed);
+            uint slot = route_start[expert] + popcount(mask & (token_bit - 1u));
+            if (word != 0u) {
+                slot += popcount(atomic_load_explicit(&tokens[0][expert], memory_order_relaxed));
+            }
             uint rank = 0u;
             for (uint k = 0; k < uint(K); ++k) {
                 rank += uint(ids[token * uint(K) + k] < expert);
@@ -1249,7 +1265,8 @@ inline SegRouteMaps seg_route_maps_single_tg(const GateSelection& sel, int exper
         {{routes}, {routes}, {routes}, {max_tiles * 4}, {1}},
         {mx::uint32, mx::uint32, mx::uint32, mx::uint32, mx::uint32},
         {threads, 1, 1}, {threads, 1, 1},
-        {{"E", experts}, {"K", kSegRouteTopk}, {"THREADS", threads}}, std::nullopt, false, {});
+        {{"E", experts}, {"K", kSegRouteTopk}, {"THREADS", threads}, {"WORDS", words}},
+        std::nullopt, false, {});
     ++seg_route_maps_single_tg_calls;
     return {std::move(out[0]), std::move(out[1]), mx::view(out[2], mx::float32),
             {std::move(out[3]), std::move(out[4]), max_tiles, plan}};

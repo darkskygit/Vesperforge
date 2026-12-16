@@ -369,7 +369,7 @@ void check_verify_nax_routed() {
                     require(after_fused == before_fused, "C_DS41_VERIFY_NAX did not route through seg_nax");
                     require(dsv::verify_nax_seg_calls == before_seg + 1,
                             "C_DS41_VERIFY_NAX did not record a seg_nax hit");
-                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows <= 32 ? 1 : 0),
+                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows <= dsv::kSegRouteMaxRows ? 1 : 0),
                             "C_DS41_VERIFY_NAX selected the wrong route map path");
                     if (rows == 32) {
                         setenv(route_maps_env, "0", 1);

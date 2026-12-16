@@ -208,16 +208,28 @@ void test_router_four_row_parity() {
     vf::Weights gate;
     gate.tensors.emplace("gate.bias", make_rand_bf16({experts}, 201));
     gate.tensors.emplace("gate.bias_vl", make_rand_bf16({experts}, 202));
-    const auto check = [&](const array& x, bool expect_fused, const std::string& label) {
+    const auto check = [&](const array& x, bool expect_fused, const std::string& label,
+                           const std::vector<int>& lengths = {}) {
         const int width = x.shape(0);
-        const std::vector<int> lanes(width, 1);
+        const auto lanes = lengths.empty() ? std::vector<int>(width, 1) : lengths;
         auto got = ds::moe_gate_cohort_logits(x, lanes, gate, "gate", true);
         const bool fused = std::string_view(got.primitive().name()) == "CustomKernel";
         if (fused != expect_fused) {
             throw std::runtime_error(label + ": unexpected router projection dispatch");
         }
-        auto ref = ds::linear_f32_rows(mx::astype(x, mx::float32),
-                                      ds::linear_f32_weight_t(gate, "gate"), true);
+        const auto x_f32 = mx::astype(x, mx::float32);
+        const auto wt = ds::linear_f32_weight_t(gate, "gate");
+        auto ref = ds::linear_f32_rows(x_f32, wt, true);
+        if (!lengths.empty()) {
+            std::vector<array> parts;
+            int offset = 0;
+            for (const int len : lanes) {
+                parts.push_back(ds::linear_f32_rows(
+                    mx::slice(x_f32, {offset, 0}, {offset + len, hidden}), wt, true));
+                offset += len;
+            }
+            ref = mx::concatenate(parts, 0);
+        }
         require_zero_diff(compare_f32(got, ref), label + " logits");
         std::vector<uint8_t> images(width);
         for (int row = 0; row < width; ++row) images[row] = row % 3 == 0;
@@ -231,6 +243,7 @@ void test_router_four_row_parity() {
         require_zero_diff(compare_f32(got_route.weights, ref_route.weights), label + " weights");
     };
 
+    const int hc = cfg.hc_mult;
     auto w_fp32 = mx::random::normal({experts, hidden}, mx::float32, 0.0f, 0.05f, mx::random::key(205));
     for (int layout = 0; layout < 3; ++layout) {
         auto w = layout == 1 ? make_rand_bf16({experts, hidden}, 203)
@@ -244,6 +257,21 @@ void test_router_four_row_parity() {
             mx::eval(x);
             const std::string label = "router layout=" + std::to_string(layout) + " W=" + std::to_string(width);
             check(x, layout == 1 || (width >= 16 && layout == 0), label);
+        }
+        for (const int rows : {33, 40, 64}) {
+            // Up to 32 lanes with one or two rows each after copy drafting.
+            std::vector<int> lanes(32, 1);
+            std::fill_n(lanes.begin(), rows - 32, 2);
+            const auto label = "router draft layout=" + std::to_string(layout) + " rows=" + std::to_string(rows);
+            auto x = make_rand_bf16({rows, hidden}, 350 + rows);
+            mx::eval(x);
+            check(x, layout != 2, label, lanes);
+            if (layout != 2) {
+                const auto lazy = ds::hc_pre_norm(make_rand_bf16({rows, hc, hidden}, 421 + rows),
+                                                  mx::full({rows, hc}, array(0.25f)),
+                                                  mx::ones({hidden}, mx::bfloat16), cfg.norm_eps);
+                check(lazy, true, label + " lazy hc_pre_norm", lanes);
+            }
         }
     }
 
@@ -263,12 +291,53 @@ void test_router_four_row_parity() {
     gate.tensors.emplace("gate.scales", q[1]);
     gate.overrides.emplace("gate", vf::Quant{32, 8});
     gate.modes.emplace("gate", vf::QuantMode::mxfp8);
-    const int hc = cfg.hc_mult;
     auto x = ds::hc_pre_norm(make_rand_bf16({width, hc, hidden}, 343),
                              mx::full({width, hc}, array(0.25f)),
                              mx::ones({hidden}, mx::bfloat16), cfg.norm_eps);
     check(x, true, "MXFP8 router weights with lazy hc_pre_norm input");
-    std::puts("PASS: four-row router logits, expert IDs and weights are bit-exact");
+    std::puts("PASS: four-row router logits, expert IDs and weights are bit-exact, including 33/40/64 draft rows");
+}
+
+void test_draft_seg_route_maps_parity() {
+    namespace ds = vf::dsv41;
+    constexpr int topk = ds::kSegRouteTopk;
+    const auto require_bits = [](const array& got, const array& ref, const std::string& label) {
+        const auto a = mx::contiguous(mx::view(got, mx::uint32));
+        const auto b = mx::contiguous(mx::view(ref, mx::uint32));
+        mx::eval(a, b);
+        if (a.shape() != b.shape() ||
+            std::memcmp(a.data<uint32_t>(), b.data<uint32_t>(), a.nbytes()) != 0) {
+            throw std::runtime_error(label + ": route map differs from stock");
+        }
+    };
+    for (const int rows : {33, 48, 64}) {
+        for (const int experts : {384, ds::kMoeRouteMaxExperts}) {
+            std::vector<uint32_t> indices;
+            std::vector<float> weights;
+            for (int r = 0; r < rows; ++r) {
+                for (int k = 0; k < topk; ++k) {
+                    const int rank = (r + k * 5) % topk;
+                    // Cover experts with all rows, both mask words and only the high word.
+                    const int expert = rank == 0 ? experts - 1 : (r * (topk - 1) + rank - 1);
+                    indices.push_back(static_cast<uint32_t>(expert));
+                    weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
+                }
+            }
+            const ds::GateSelection sel{array(indices.data(), {rows, topk}, mx::uint32),
+                                        array(weights.data(), {rows, topk}, mx::float32)};
+            const auto got = ds::seg_route_maps_single_tg(sel, experts);
+            const auto ref = ds::seg_route_maps_stock(sel, experts);
+            const auto tag = "draft rows=" + std::to_string(rows) + " experts=" + std::to_string(experts);
+            require_bits(got.row_map, ref.row_map, tag + " row_map");
+            require_bits(got.inv, ref.inv, tag + " inv");
+            require_bits(got.w_sorted, ref.w_sorted, tag + " w_sorted");
+            require_bits(got.tiles.count, ref.tiles.count, tag + " tile count");
+            const int entries = 4 * static_cast<int>(ref.tiles.count.item<uint32_t>());
+            require_bits(mx::slice(got.tiles.tiles, {0}, {entries}),
+                         mx::slice(ref.tiles.tiles, {0}, {entries}), tag + " tile offsets");
+        }
+    }
+    std::puts("PASS: R=33/48/64 draft route maps and tile offsets are bit-exact");
 }
 
 void test_bf16_head_parity() {
@@ -2072,6 +2141,7 @@ int main(int argc, char** argv) {
             }
         }
         test_router_four_row_parity();
+        test_draft_seg_route_maps_parity();
         test_engram_fp8_dequant_parity();
         test_engram_merge_parity();
         test_mxfp8_indexer_parity();

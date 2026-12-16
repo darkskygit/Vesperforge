@@ -206,13 +206,18 @@ void test_cancellation_counterexample() {
     std::printf("[split] 2^24, 1, -2^24 cancellation keeps stock order (0, not 1/129) in 1-lane and W=32 wide PV\n");
 }
 
-// W=13/14 chunk boundary and W=32 full selection (SWA 128 + Global 512 unmasked): assert strict
-// 0-ULP between the 16-head wide PV pass and the 8-head per-chunk PV path, including the env toggle
+// W=13/14 chunk boundary and W=16/32 full selection (SWA 128 + Global 512 unmasked): assert strict
+// 0-ULP between the wide PV pass and the 8-head per-chunk PV path, including the env toggle
 // through sparse_attn_split_gpu and multi-batch wide PV tails (9 and 10 chunks).
 void test_wide_pv_full_selection() {
     const Geometry g = kProduction;
     const Array sink = synth_array({g.num_heads}, mx::float32, 4651u, 0.4f);
-    for (int width : {13, 14, 32}) {
+    static_assert(sparse_split_pv_slice(23, kProduction.head_dim, true) == 256);
+    static_assert(sparse_split_pv_slice(24, kProduction.head_dim, true) == 512);
+    for (int width : {13, 14, 16, 32}) {
+        const int slice = width == 32 ? 512 : 256;
+        require_true(sparse_split_pv_slice(width, g.head_dim, true) == slice,
+                     "unexpected PV slice for W=" + std::to_string(width));
         const int pool_rows = 1024;
         std::vector<LaneData> data;
         std::vector<SparseAttnLane> lanes;
@@ -225,19 +230,22 @@ void test_wide_pv_full_selection() {
                 make_lane(data[static_cast<size_t>(i)], make_topk_full(512, pool_rows, i * 11), pos, 0, true, g));
         }
         const auto qk_chunks = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs);
-        const size_t expected_chunks = width == 13 ? 1u : (width == 14 ? 2u : 3u);
+        const size_t expected_chunks = width == 13 ? 1u : (width <= 16 ? 2u : 3u);
         require_true(qk_chunks.size() == expected_chunks,
                      "unexpected QK chunk count for W=" + std::to_string(width));
         if (width == 14) {
             require_true(qk_chunks[0].lanes == 7 && qk_chunks[1].lanes == 7,
                          "W=14 distinct lanes must balance as 7+7");
+        } else if (width == 16) {
+            require_true(qk_chunks[0].lanes == 8 && qk_chunks[1].lanes == 8,
+                         "W=16 distinct lanes must balance as 8+8");
         } else if (width == 32) {
             require_true(qk_chunks[0].lanes == 11 && qk_chunks[1].lanes == 11 && qk_chunks[2].lanes == 10,
                          "W=32 distinct lanes must balance as 11+11+10");
         }
         const auto out_new = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, true);
         const auto out_old = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, false);
-        require_equal_bits(out_old, out_new, "W=" + std::to_string(width) + " full-selection wide 16-head vs 8-head");
+        require_equal_bits(out_old, out_new, "W=" + std::to_string(width) + " full-selection wide vs narrow PV");
         for (int r : {0, width / 2, width - 1}) {
             require_lane_parity(lanes[static_cast<size_t>(r)],
                                 mx::slice(out_new, {r, 0, 0}, {r + 1, g.num_heads, g.head_dim}), sink, g,
@@ -291,7 +299,7 @@ void test_wide_pv_full_selection() {
             }
         }
     }
-    std::printf("[split] W=13/14/32 full selection (SWA 128 + Global 512/512) and 9/10-chunk wide PV are 0-ULP\n");
+    std::printf("[split] W=13/14/16/32 full selection (SWA 128 + Global 512/512) and 9/10-chunk wide PV are 0-ULP\n");
 }
 
 // Slot counts across the 64-slot block edges, SWA wrap, partly live and fully masked windows,
