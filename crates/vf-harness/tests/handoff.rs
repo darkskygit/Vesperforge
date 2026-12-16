@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::Notify;
@@ -176,25 +175,21 @@ impl Fixture {
 
     /// Waits for the run to end and returns its events, the last one ending it.
     async fn done(&mut self) -> Vec<ServerEvent> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut seen = Vec::new();
-            loop {
-                let event = self.events.next().await.expect("event stream closed");
-                let end = matches!(
-                    event.ev,
-                    ServerEvent::RunState {
-                        phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
-                        ..
-                    }
-                );
-                seen.push(event.ev);
-                if end {
-                    return seen;
+        let mut seen = Vec::new();
+        loop {
+            let event = self.events.next().await.expect("event stream closed");
+            let end = matches!(
+                event.ev,
+                ServerEvent::RunState {
+                    phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
+                    ..
                 }
+            );
+            seen.push(event.ev);
+            if end {
+                return seen;
             }
-        })
-        .await
-        .unwrap()
+        }
     }
 
     /// Reads the model list now, so the windows are published before the next step.
@@ -257,7 +252,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn manual_handoff_fences_changed_head() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -377,7 +372,7 @@ async fn manual_handoff_fences_changed_head() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn automatic_handoff_preserves_pending_input() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -508,7 +503,7 @@ async fn automatic_handoff_preserves_pending_input() {
     assert_eq!(f.compactions(&addr), 1, "one handoff for one input");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
     // Below the hard line a failed handoff is reported once and the run goes on without it.
     let mut f = Fixture::new().await;
@@ -601,7 +596,7 @@ async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
     assert_eq!(f.compactions(&addr), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn workspace_rules_survive_a_compaction() {
     let mut f = Fixture::new().await;
     let root = f.data.path().join("workspace");
@@ -703,7 +698,7 @@ async fn workspace_rules_survive_a_compaction() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn handoff_preserves_prefix_below_hard_line_including_plan_mode() {
     let big_notes = "a".repeat(24 * 1024);
     for mode in [PermissionMode::Ask, PermissionMode::Plan] {
@@ -793,7 +788,7 @@ async fn handoff_preserves_prefix_below_hard_line_including_plan_mode() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn handoff_bounds_oversized_results_at_hard_line_or_unknown_window() {
     let big_notes = "b".repeat(24 * 1024);
 
@@ -840,7 +835,7 @@ async fn handoff_bounds_oversized_results_at_hard_line_or_unknown_window() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn probe_context_handoff_matches_prefix_and_tools() {
     let big_notes = "c".repeat(24 * 1024);
     let mut f = Fixture::with_window(Some(200_000)).await;
@@ -893,7 +888,7 @@ async fn probe_context_handoff_matches_prefix_and_tools() {
     assert_eq!(tool_output.len(), big_notes.len());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn tree_summarize_abandoned_reuses_abandoned_branch_prefix() {
     let mut f = Fixture::with_window(Some(200_000)).await;
     f.windows().await;

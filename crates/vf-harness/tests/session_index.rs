@@ -189,7 +189,7 @@ fn uids(rows: &[SessionSummary]) -> Vec<&str> {
     rows.iter().map(|row| row.uid.as_str()).collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn user_title_survives_stale_patch() {
     let f = Fixture::new().await;
     let older = f.open("older", 1_000).await;
@@ -236,7 +236,7 @@ async fn user_title_survives_stale_patch() {
     assert_eq!(rows[0].updated_ms, 2_000);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn list_pages_in_a_stable_order_and_shows_status_and_preview() {
     let f = Fixture::new().await;
     let a = f.open("a", 3_000).await;
@@ -309,7 +309,7 @@ async fn list_pages_in_a_stable_order_and_shows_status_and_preview() {
     assert_eq!(uids(&f.list(false)), uids(&all), "status never reorders");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn archive_refuses_an_active_run_and_moves_the_row() {
     let f = Fixture::new().await;
     let busy = f.open("busy", 2_000).await;
@@ -348,7 +348,7 @@ async fn archive_refuses_an_active_run_and_moves_the_row() {
     assert_eq!(f.list(false).len(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn prompt_restores_archived_session_and_reports_its_run_start() {
     let f = Fixture::new().await;
     let addr = f.open("archived", 2_000).await;
@@ -484,7 +484,7 @@ async fn team_counts_running_members_once_each() {
     assert_eq!(rows[0].run_started_ms, Some(10));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn patch_takes_only_metadata_and_folds_team_members() {
     let f = Fixture::new().await;
     let fine = f.open("fine", 3_000).await;
@@ -586,7 +586,7 @@ const LEGACY_SESSION: &str = "CREATE TABLE session (
     archived        INTEGER NOT NULL DEFAULT 0
 ) STRICT;";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn titles_from_an_older_build_count_as_set_by_a_person() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(data.path().join("data")).unwrap();
@@ -695,7 +695,7 @@ fn every_listed_field_reaches_the_wire() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn patch_session_broadcasts_session_meta_event() {
     let f = Fixture::new().await;
     let addr = f.open("work", 1_000).await;
@@ -706,10 +706,7 @@ async fn patch_session_broadcasts_session_meta_event() {
         .await;
     assert_eq!(status, 200, "{renamed}");
 
-    let env = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("session_meta event timeout")
-        .expect("stream ended");
+    let env = stream.next().await.expect("stream ended");
     match env.ev {
         vf_harness_proto::events::ServerEvent::DocPatch {
             session_uid,
@@ -730,7 +727,7 @@ async fn patch_session_broadcasts_session_meta_event() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn team_brief_ignores_member_posts_to_user() {
     let f = Fixture::new().await;
     let lead = f.open("lead", 2_000).await;

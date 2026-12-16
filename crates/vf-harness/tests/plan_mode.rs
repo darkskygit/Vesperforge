@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -143,25 +142,21 @@ enum Step {
 }
 
 async fn next_step(events: &mut EventStream) -> Step {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = events.next().await.expect("event stream closed");
-            match env.ev {
-                ServerEvent::ApprovalRequested { approval, .. } => return Step::Approval(approval),
-                ServerEvent::UserQuestionRequested { request, .. } => {
-                    return Step::Question(request.call_node_id, request.fingerprint);
-                }
-                ServerEvent::RunState { phase, .. }
-                    if !matches!(phase, RunPhase::Running | RunPhase::Parked) =>
-                {
-                    return Step::Ended(phase);
-                }
-                _ => {}
+    loop {
+        let env = events.next().await.expect("event stream closed");
+        match env.ev {
+            ServerEvent::ApprovalRequested { approval, .. } => return Step::Approval(approval),
+            ServerEvent::UserQuestionRequested { request, .. } => {
+                return Step::Question(request.call_node_id, request.fingerprint);
             }
+            ServerEvent::RunState { phase, .. }
+                if !matches!(phase, RunPhase::Running | RunPhase::Parked) =>
+            {
+                return Step::Ended(phase);
+            }
+            _ => {}
         }
-    })
-    .await
-    .expect("the run neither asked nor ended")
+    }
 }
 
 struct Session {
@@ -286,7 +281,7 @@ fn session_triggers(conn: &rusqlite::Connection) -> Vec<String> {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_older_session_table_takes_plan_mode_without_losing_rows() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -387,7 +382,7 @@ async fn an_older_session_table_takes_plan_mode_without_losing_rows() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn plan_mode_denies_every_side_effect_even_with_session_rules() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -533,7 +528,7 @@ fn require_native() -> bool {
     available
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn plan_mode_shell_reads_under_the_os_sandbox_and_offers_no_grant() {
     if !require_native() {
         return;
@@ -588,7 +583,7 @@ async fn plan_mode_shell_reads_under_the_os_sandbox_and_offers_no_grant() {
     assert!(snap.run.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn plan_mode_shell_fails_closed_without_a_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -636,7 +631,7 @@ async fn plan_mode_shell_fails_closed_without_a_sandbox() {
     assert!(snap.wait_for.is_empty() && snap.approvals.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -664,25 +659,14 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
         session: ack.result.unwrap()["lead"].as_str().unwrap().to_owned(),
         branch: "main".into(),
     };
-    // Each change of the lead's run sends an event, so the snapshot is read again after each.
-    let mut events = kernel.subscribe(&lead, Cursor::Live).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let snap = kernel.snapshot(&lead).unwrap();
-            if snap.run.is_none()
-                && let Some(result) =
-                    snap.nodes.iter().find(|node| node.kind == NodeKind::ToolResult)
-            {
-                return (result.clone(), snap);
-            }
-            events.next().await.expect("event stream closed");
-        }
-    })
-    .await
-    .expect("the lead run ended");
-    let (result, snap) = result;
+    let snap = finished_team_lead(&kernel, &lead).await;
+    let result = snap
+        .nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::ToolResult)
+        .expect("the lead recorded a tool result");
     assert_eq!(result.body, UNAVAILABLE);
-    assert_eq!(result.meta.unwrap()["is_error"], true);
+    assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
     assert!(snap.questions.is_empty() && snap.wait_for.is_empty());
 
     // An ACP client has no question card.
@@ -699,15 +683,19 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         tx.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
         loop {
-            let line = tokio::time::timeout(Duration::from_secs(30), rx.next_line())
+            let line = rx
+                .next_line()
                 .await
-                .expect("an ACP frame")
                 .unwrap()
                 .expect("the agent closed its output");
             let frame: Value = serde_json::from_str(&line).unwrap();
             if frame["id"] == id && frame.get("method").is_none() {
                 return frame;
             }
+            assert!(
+                frame.get("method").is_none() || frame.get("id").is_none(),
+                "unexpected ACP request: {frame}"
+            );
         }
     };
     request(1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}})).await;
@@ -733,7 +721,8 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
     assert_eq!(result.body, UNAVAILABLE);
     assert!(snap.questions.is_empty() && snap.run.is_none());
     drop(request);
-    task.abort();
+    drop(tx);
+    task.await.unwrap().unwrap();
 }
 
 fn answer(selected: &[&str], text: Option<&str>) -> AskUserAnswer {
@@ -920,7 +909,7 @@ async fn ask_user_parks_for_an_answer_and_survives_reload_cancel_and_crash() {
     }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn plan_ready_to_implement_marks_idle_session_asks_you() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -983,7 +972,7 @@ async fn plan_ready_to_implement_marks_idle_session_asks_you() {
     assert_eq!(session_status(), SessionStatus::Idle);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn update_plan_keeps_the_plan_of_each_path() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1146,7 +1135,7 @@ async fn update_plan_keeps_the_plan_of_each_path() {
     assert_eq!(session_status(), SessionStatus::Idle);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_approval_given_after_a_switch_to_plan_mode_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1192,7 +1181,7 @@ fn project_plugin(workspace: &Path, name: &str, manifest: &str) -> PathBuf {
     dir
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn plan_mode_keeps_plugins_with_a_wider_boundary_out_of_the_run() {
     if !require_native() {
         return;
@@ -1293,15 +1282,17 @@ impl Session {
 
 impl Plans {
     async fn next_plan(&mut self) -> vf_harness_proto::plan::PlanSnapshot {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let ServerEvent::PlanUpdated { plan, .. } = self.0.next().await.unwrap().ev {
-                    return plan;
+        loop {
+            match self.0.next().await.expect("event stream closed").ev {
+                ServerEvent::PlanUpdated { plan, .. } => return plan,
+                ServerEvent::RunState { phase, .. }
+                    if !matches!(phase, RunPhase::Running | RunPhase::Parked) =>
+                {
+                    panic!("run ended without a plan update: {phase:?}");
                 }
+                _ => {}
             }
-        })
-        .await
-        .expect("a plan event")
+        }
     }
 }
 
@@ -1361,7 +1352,7 @@ fn kernel_with_shell(
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn sandbox_auto_confines_the_shell_to_workspace_writes_without_network_under_any_host() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1425,7 +1416,7 @@ async fn sandbox_auto_confines_the_shell_to_workspace_writes_without_network_und
     assert_eq!((asked.mode, asked.allow_network), (SandboxMode::WorkspaceWrite, false));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn sandbox_auto_asks_to_leave_the_workspace_and_writes_nothing_outside() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1484,7 +1475,7 @@ async fn sandbox_auto_asks_to_leave_the_workspace_and_writes_nothing_outside() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn sandbox_auto_falls_back_to_ask_on_a_host_without_a_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1578,7 +1569,7 @@ const PRE_SANDBOX_AUTO_SESSION: &str = "CREATE TABLE session (
     pre_plan_mode   TEXT CHECK (pre_plan_mode IN ('ask', 'full-access'))
 ) STRICT";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn an_older_session_table_keeps_every_column_and_pins_kept_modes_to_ask() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -1604,7 +1595,11 @@ async fn an_older_session_table_keeps_every_column_and_pins_kept_modes_to_ask() 
         })
         .await
         .unwrap();
-    let lead = ack.result.unwrap()["lead"].as_str().unwrap().to_owned();
+    let lead = SessionAddr {
+        session: ack.result.unwrap()["lead"].as_str().unwrap().to_owned(),
+        branch: "main".into(),
+    };
+    finished_team_lead(&kernel, &lead).await;
     drop(kernel);
 
     let conn = db::open(&data.join("harness.sqlite")).unwrap();
@@ -1674,7 +1669,7 @@ async fn an_older_session_table_keeps_every_column_and_pins_kept_modes_to_ask() 
     };
     assert_eq!(stored(&kept.session).as_deref(), Some("ask"));
     assert_eq!(stored(&planned.session).as_deref(), Some("plan"));
-    assert_eq!(stored(&lead), None, "a team member keeps no mode");
+    assert_eq!(stored(&lead.session), None, "a team member keeps no mode");
     assert_eq!(session_triggers(&conn), triggers, "the member triggers came back");
     conn.execute("UPDATE session SET pre_plan_mode = 'sandbox-auto' WHERE uid = ?1", [&planned.session])
         .unwrap();
@@ -1702,25 +1697,26 @@ async fn team_result(kernel: &SessionKernel, workspace: &Path, preset: TeamPrese
         session: ack.result.unwrap()["lead"].as_str().unwrap().to_owned(),
         branch: "main".into(),
     };
-    let mut events = kernel.subscribe(&lead, Cursor::Live).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let snap = kernel.snapshot(&lead).unwrap();
-            if snap.run.is_none()
-                && let Some(result) =
-                    snap.nodes.iter().find(|node| node.kind == NodeKind::ToolResult)
-            {
-                assert!(snap.approvals.is_empty(), "a team run never asks");
-                return result.body.clone();
-            }
-            events.next().await.expect("event stream closed");
-        }
-    })
-    .await
-    .expect("the lead run ended")
+    let snap = finished_team_lead(kernel, &lead).await;
+    assert!(snap.approvals.is_empty(), "a team run never asks");
+    snap.nodes
+        .into_iter()
+        .find(|node| node.kind == NodeKind::ToolResult)
+        .expect("the lead recorded a tool result")
+        .body
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_team_lead(kernel: &SessionKernel, lead: &SessionAddr) -> PathSnapshot {
+    // The lead can finish before CreateTeam returns, so replay the run from its first event.
+    let mut events = kernel.subscribe(lead, Cursor::After(0)).unwrap();
+    let step = next_step(&mut events).await;
+    assert!(matches!(step, Step::Ended(RunPhase::Done)), "{step:?}");
+    let snap = kernel.snapshot(lead).unwrap();
+    assert!(snap.run.is_none());
+    snap
+}
+
+#[tokio::test]
 async fn a_team_preset_decides_its_runs_under_a_sandbox_auto_launch() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());

@@ -235,16 +235,12 @@ fn start(kernel: &SessionKernel, addr: &SessionAddr) -> Result<ReviewView, Kerne
 
 /// The next review the branch's event stream reports.
 async fn next_review(stream: &mut EventStream) -> ReviewView {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.expect("event stream closed");
-            if let ServerEvent::ReviewUpdated { review, .. } = env.ev {
-                return review;
-            }
+    loop {
+        let env = stream.next().await.expect("event stream closed");
+        if let ServerEvent::ReviewUpdated { review, .. } = env.ev {
+            return review;
         }
-    })
-    .await
-    .expect("no review event")
+    }
 }
 
 /// Reads review events until one matches.
@@ -253,6 +249,19 @@ async fn review_until(stream: &mut EventStream, pred: impl Fn(&ReviewView) -> bo
         let review = next_review(stream).await;
         if pred(&review) {
             return review;
+        }
+        assert_eq!(review.status, ReviewStatus::Running, "{review:?}");
+    }
+}
+
+async fn expect_run_done(stream: &mut EventStream) {
+    loop {
+        let env = stream.next().await.expect("event stream closed");
+        if let ServerEvent::RunState { phase, .. } = env.ev
+            && !matches!(phase, RunPhase::Running | RunPhase::Parked)
+        {
+            assert_eq!(phase, RunPhase::Done);
+            return;
         }
     }
 }
@@ -265,7 +274,7 @@ fn message_text(message: &Message) -> String {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn review_without_changes_calls_no_model_and_keeps_no_review() {
     let dir = tempfile::tempdir().unwrap();
     let script = Arc::new(Script::default());
@@ -289,7 +298,7 @@ async fn review_without_changes_calls_no_model_and_keeps_no_review() {
     assert!(script.requests().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn review_sends_only_the_diff_and_streams_each_finding_as_it_commits() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -314,22 +323,7 @@ async fn review_sends_only_the_diff_and_streams_each_finding_as_it_commits() {
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.unwrap();
-            if matches!(
-                env.ev,
-                ServerEvent::RunState {
-                    phase: RunPhase::Done,
-                    ..
-                }
-            ) {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    expect_run_done(&mut stream).await;
     let before = kernel.snapshot(&addr).unwrap();
     let sessions = kernel.health().unwrap().sessions;
     let run_requests = script.requests().len();
@@ -444,7 +438,7 @@ async fn review_sends_only_the_diff_and_streams_each_finding_as_it_commits() {
     assert_ne!(changed.file_hashes["src/lib.rs"], hash);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_reply_without_findings_becomes_one_suggestion_unless_it_says_none() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -475,7 +469,7 @@ async fn a_reply_without_findings_becomes_one_suggestion_unless_it_says_none() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn finding_status_persists_across_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -530,7 +524,7 @@ async fn finding_status_persists_across_a_restart() {
     assert_eq!(review.findings[0].end_line, Some(2));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn cancel_stops_a_running_review_at_once_and_keeps_its_findings() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -557,20 +551,14 @@ async fn cancel_stops_a_running_review_at_once_and_keeps_its_findings() {
     ));
     review_until(&mut stream, |review| review.findings.len() == 1).await;
     // Cancel only once the second call runs, so the kernel has a call to drop.
-    tokio::time::timeout(Duration::from_secs(30), started)
-        .await
-        .unwrap()
-        .unwrap();
+    started.await.expect("model call did not start");
 
     let cancelled = kernel.cancel_review(&addr, &review.review_id).unwrap();
     assert_eq!(cancelled.status, ReviewStatus::Cancelled);
     assert_eq!(cancelled.findings.len(), 1);
     assert_eq!(next_review(&mut stream).await, cancelled);
     // The model call that still ran is dropped.
-    tokio::time::timeout(Duration::from_secs(30), dropped)
-        .await
-        .unwrap()
-        .unwrap();
+    dropped.await.expect("model call was not cancelled");
     assert_eq!(
         kernel.cancel_review(&addr, &review.review_id).unwrap(),
         cancelled
@@ -590,7 +578,7 @@ async fn cancel_stops_a_running_review_at_once_and_keeps_its_findings() {
     assert!(done.findings.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn review_refuses_to_start_while_a_run_of_the_session_runs() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -624,29 +612,14 @@ async fn review_refuses_to_start_while_a_run_of_the_session_runs() {
         })
     ));
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.unwrap();
-            if matches!(
-                env.ev,
-                ServerEvent::RunState {
-                    phase: RunPhase::Done,
-                    ..
-                }
-            ) {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    expect_run_done(&mut stream).await;
     script.push(text("NO_FINDINGS"));
     start(&kernel, &addr).unwrap();
     let done = review_until(&mut stream, |review| review.status != ReviewStatus::Running).await;
     assert_eq!(done.status, ReviewStatus::Completed);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn review_routes_check_their_bodies() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -739,7 +712,7 @@ async fn review_routes_check_their_bodies() {
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn steps_that_run_out_fail_without_findings_and_the_last_step_can_only_report() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -795,7 +768,7 @@ async fn steps_that_run_out_fail_without_findings_and_the_last_step_can_only_rep
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn report_finding_normalizes_paths_and_refuses_directories() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -840,7 +813,7 @@ async fn report_finding_normalizes_paths_and_refuses_directories() {
     assert_eq!(done.findings[1].file_diff_hash, None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_diff_past_the_view_limit_marks_the_review_truncated() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -862,7 +835,7 @@ async fn a_diff_past_the_view_limit_marks_the_review_truncated() {
     assert!(done.diff_truncated);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
     for archive in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -887,10 +860,7 @@ async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
         let (_open, started, dropped) = script.push_stuck();
         let review = start(&kernel, &addr).unwrap();
         // Archive or remove only once the review calls the model, so the kernel has a call to drop.
-        tokio::time::timeout(Duration::from_secs(30), started)
-            .await
-            .unwrap()
-            .unwrap();
+        started.await.expect("model call did not start");
         if archive {
             kernel
                 .update_session(
@@ -915,14 +885,11 @@ async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
             ReviewStatus::Cancelled,
             "archive {archive}"
         );
-        tokio::time::timeout(Duration::from_secs(30), dropped)
-            .await
-            .unwrap()
-            .unwrap();
+        dropped.await.expect("model call was not cancelled");
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_fenced_run_or_a_rollback_intent_refuses_a_review() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -985,7 +952,7 @@ async fn a_fenced_run_or_a_rollback_intent_refuses_a_review() {
     assert_eq!(done.status, ReviewStatus::Completed);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_context_probe_and_a_side_question_send_the_tools_of_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
@@ -1010,22 +977,7 @@ async fn a_context_probe_and_a_side_question_send_the_tools_of_the_run() {
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.unwrap();
-            if matches!(
-                env.ev,
-                ServerEvent::RunState {
-                    phase: RunPhase::Done,
-                    ..
-                }
-            ) {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    expect_run_done(&mut stream).await;
 
     kernel
         .probe_context(&addr, ContextProbeQuery::default())

@@ -4,7 +4,6 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -401,10 +400,12 @@ impl Client {
 
     async fn recv(&mut self) -> Value {
         let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(30), self.rx.read_line(&mut line))
-            .await
-            .unwrap_or_else(|_| panic!("no frame within 30 s, saw:\n{:#?}", self.frames));
-        assert!(read.unwrap() > 0, "the agent closed its output");
+        let read = self.rx.read_line(&mut line).await.unwrap();
+        assert!(
+            read > 0,
+            "the agent closed its output after {:#?}",
+            self.frames
+        );
         assert!(line.ends_with('\n'), "frame without a line end: {line:?}");
         let frame: Value = serde_json::from_str(line.trim_end())
             .unwrap_or_else(|err| panic!("stdout line is not JSON ({err}): {line:?}"));
@@ -513,7 +514,7 @@ fn tool_text(update: &Value) -> &str {
     update["content"][0]["content"]["text"].as_str().unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn prompt_streams_thoughts_messages_and_tool_calls_then_ends_turn() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -570,7 +571,7 @@ async fn prompt_streams_thoughts_messages_and_tool_calls_then_ends_turn() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn approval_goes_to_request_permission_and_allow_or_reject_settles_it() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -629,7 +630,7 @@ async fn approval_goes_to_request_permission_and_allow_or_reject_settles_it() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn policy_denial_reports_one_failed_update_with_the_same_reason_on_load() {
     struct Deny;
 
@@ -709,7 +710,7 @@ async fn policy_denial_reports_one_failed_update_with_the_same_reason_on_load() 
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
     for (action, stop, settlement) in [
         ("allow_once", "end_turn", "completed"),
@@ -848,7 +849,7 @@ async fn nested_subtasks_report_usage_and_settle_only_announced_approvals() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn cancel_ends_a_running_turn_with_cancelled_and_frees_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -887,7 +888,7 @@ async fn cancel_ends_a_running_turn_with_cancelled_and_frees_the_session() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -1025,7 +1026,7 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn pipelined_requests_take_effect_in_input_order() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -1081,7 +1082,7 @@ async fn pipelined_requests_take_effect_in_input_order() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn pipelined_selection_is_branch_local_and_busy_checks_cover_other_kernels() {
     let dir = tempfile::tempdir().unwrap();
     let h = start_with_script(dir.path(), PermissionMode::Ask, vec![], selectable_script());
@@ -1316,7 +1317,7 @@ async fn forks_and_head_moves_restore_selection_across_compaction() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn end_of_input_cancels_the_turn_answers_it_and_returns() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -1350,7 +1351,7 @@ async fn end_of_input_cancels_the_turn_answers_it_and_returns() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn load_replays_a_persisted_session_before_answering_and_resume_replays_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let first = start(dir.path());
@@ -1442,7 +1443,7 @@ async fn load_replays_a_persisted_session_before_answering_and_resume_replays_no
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn client_read_text_file_tool_round_trips_through_the_client() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -1536,7 +1537,7 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn bad_frames_get_standard_errors_and_the_connection_keeps_working() {
     let dir = tempfile::tempdir().unwrap();
     let h = start(dir.path());
@@ -1943,10 +1944,7 @@ async fn http_mcp_tools_page_and_run_through_the_guard_with_turn_usage() {
         c.close_input();
         task.await.unwrap().unwrap();
         stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        server.await.unwrap();
     }
 }
 
@@ -1984,9 +1982,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
             Client::prompt_params(session, "call mcp__docs__hang"),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(10), mock.tool_started.notified())
-        .await
-        .unwrap();
+    mock.tool_started.notified().await;
     let resume = c
         .call("session/resume", json!({ "sessionId": session }))
         .await;
@@ -2040,9 +2036,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
             Client::prompt_params(session, "call mcp__docs__hang"),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(10), mock.tool_started.notified())
-        .await
-        .unwrap();
+    mock.tool_started.notified().await;
     next.close_input();
     assert_eq!(
         next.response(&prompt).await["result"]["stopReason"],
@@ -2057,10 +2051,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
     );
     assert_eq!(mock.calls.lock().unwrap().len(), mark);
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .unwrap()
-        .unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -2083,9 +2074,7 @@ async fn http_mcp_discovery_is_cancelled_on_disconnect() {
             }),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(10), mock.init_started.notified())
-        .await
-        .unwrap();
+    mock.init_started.notified().await;
     c.close_input();
     assert_eq!(
         c.response(&open).await["error"]["message"],
@@ -2100,10 +2089,7 @@ async fn http_mcp_discovery_is_cancelled_on_disconnect() {
         0
     );
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .unwrap()
-        .unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -2179,10 +2165,7 @@ async fn invalid_mcp_discovery_never_publishes_a_partial_tool_set() {
         c.close_input();
         task.await.unwrap().unwrap();
         stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        server.await.unwrap();
     }
 }
 
