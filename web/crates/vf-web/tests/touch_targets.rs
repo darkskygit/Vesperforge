@@ -3,6 +3,9 @@
 use vf_gpui::input::{CursorKind, HitRegion, hit_test, hit_test_touch};
 use vf_gpui::layout::Rect;
 use vf_gpui::theme::ThemeMode;
+use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+use vf_harness_proto::jobs::{JobStatus, JobView};
+use vf_harness_proto::models::Effort;
 use vf_web::app::{UiEvent, VfWebApp};
 use vf_web::state::InputModality;
 
@@ -165,28 +168,111 @@ fn assert_surface_blocks(regions: &[HitRegion], cover: usize, visible: Rect, tar
     }
 }
 
+fn open_process_popover(app: &mut VfWebApp, w: f32, h: f32) {
+    let session_uid = app.state.session.as_ref().unwrap().uid.clone();
+    let branch_id = app.state.active_branch_id().unwrap().to_owned();
+    for (call_node_id, command) in [(1, "cargo watch"), (2, "tail -f build.log")] {
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: app.state.last_seq + 1,
+            event: ServerEvent::JobUpdated {
+                session_uid: session_uid.clone(),
+                branch_id: branch_id.clone(),
+                job: JobView {
+                    job_id: format!("job-{call_node_id}"),
+                    branch_id: branch_id.clone(),
+                    call_node_id,
+                    command: command.to_owned(),
+                    started_ms: 1,
+                    ended_ms: None,
+                    status: JobStatus::Running,
+                    tail_lines: Vec::new(),
+                },
+            },
+        });
+    }
+    let frame = app.render_frame(w, h, 2.0);
+    let hits = &frame.scene.hit_regions;
+    let toggle = hits
+        .iter()
+        .find(|hit| hit.action == "proc:toggle")
+        .expect("running jobs must have a process chip");
+    let (x, y) = center(toggle.rect);
+    assert_eq!(hit_test_touch(hits, x, y), Some(toggle));
+    tap(app, x, y);
+}
+
 #[test]
 fn pg8_coarse_pointer_targets() {
-    // Each scenario has its own ceiling at phone and tablet size. Only lower
-    // these ceilings when more targets pass, so one scene cannot mask another.
-    const SCENES: [(&str, usize, usize); 10] = [
-        ("active", 0, 0),
-        ("launchpad-resident", 0, 0),
-        ("approval-split-menu-bottom", 0, 0),
-        ("ask-card-focused", 0, 0),
-        ("hover-four-classes", 0, 0),
-        ("rail-menu-export", 0, 0),
-        ("slash-with-skills", 0, 0),
-        ("host-menu-plugins", 0, 0),
-        ("plugin-view-home-devices", 0, 0),
-        ("plugin-view-studio-recipe", 0, 0),
+    const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
+    // Ceilings follow viewport order. Lower each independently when more targets pass.
+    const SCENES: [(&str, [usize; 3]); 18] = [
+        ("active", [0, 0, 0]),
+        ("launchpad-resident", [0, 0, 0]),
+        ("approval-split-menu-bottom", [0, 0, 0]),
+        ("ask-card-focused", [0, 0, 0]),
+        ("hover-four-classes", [0, 0, 0]),
+        ("rail-menu-export", [0, 0, 0]),
+        ("slash-with-skills", [0, 0, 0]),
+        ("host-menu-plugins", [0, 0, 0]),
+        ("plugin-view-home-devices", [0, 0, 0]),
+        ("plugin-view-studio-recipe", [0, 0, 0]),
+        ("changes-apply-header", [17, 17, 17]),
+        ("drawer-narrow-details", [0, 0, 0]),
+        ("drawer-narrow-team", [2, 2, 2]),
+        ("tree-reply-heading", [1, 1, 5]),
+        ("cmdk-prefix-slash", [2, 2, 2]),
+        ("active-process-popover", [1, 0, 0]),
+        ("model-menu-3-states", [0, 0, 0]),
+        ("plugin-view-studio-gallery", [0, 0, 0]),
     ];
     let mut regressions = Vec::new();
-    for (scene, phone, tablet) in SCENES {
-        for (w, h, ceiling) in [(390.0, 844.0, phone), (1024.0, 768.0, tablet)] {
-            let frame = touch_app(scene).render_frame(w, h, 2.0);
+    for (scene, ceilings) in SCENES {
+        let fixture = if scene == "active-process-popover" {
+            "active"
+        } else {
+            scene
+        };
+        let required_actions: &[&str] = match scene {
+            "changes-apply-header" => &["worktree:apply", "worktree:copy_patch", "diff:toggle_file"],
+            "drawer-narrow-details" => &["inspector:close"],
+            "drawer-narrow-team" => &["team:peek"],
+            "tree-reply-heading" => &["nav:row"],
+            "cmdk-prefix-slash" => &["palette:slash"],
+            "active-process-popover" => &["proc:locate", "proc:stop", "proc:stop_all"],
+            "model-menu-3-states" => &["composer:select_model", "composer:select_effort"],
+            "plugin-view-studio-gallery" => &["view:image"],
+            _ => &[],
+        };
+        for ((w, h), ceiling) in VIEWPORTS.into_iter().zip(ceilings) {
+            let mut app = touch_app(fixture);
+            match scene {
+                "active-process-popover" => open_process_popover(&mut app, w, h),
+                "model-menu-3-states" => {
+                    let selected = &app.state.model_selection.as_ref().unwrap().model;
+                    let model = app
+                        .state
+                        .models
+                        .iter_mut()
+                        .find(|model| &model.id == selected)
+                        .expect("selected model must be in the fixture catalog");
+                    model.efforts = vec![Effort::Low, Effort::High];
+                }
+                _ => {}
+            }
+            let frame = app.render_frame(w, h, 2.0);
             let regions = &frame.scene.hit_regions;
             let viewport = Rect::new(0.0, 0.0, w, h);
+            for action in required_actions {
+                if !regions.iter().any(|hit| {
+                    let visible = hit.rect.intersect(viewport);
+                    hit.action == *action
+                        && hit.cursor == CursorKind::Pointer
+                        && visible.w > 0.0
+                        && visible.h > 0.0
+                }) {
+                    regressions.push(format!("{scene} {w}×{h} is missing {action}"));
+                }
+            }
             let mut count = 0;
             let mut total = 0;
             let mut covered = 0;
