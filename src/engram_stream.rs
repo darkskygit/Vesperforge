@@ -1451,6 +1451,11 @@ impl RowTableReader {
         self.tables.contains_key(&table_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> StreamStatsSnapshot {
+        self.counters.snapshot()
+    }
+
     fn table_for_rows(&self, table_id: u32, rows: &[u64]) -> io::Result<&Arc<OpenRowTable>> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
         if rows.len().checked_mul(table.width).is_none()
@@ -1516,20 +1521,22 @@ impl RowTableReader {
         pool.spawn(slot.clone(), move || {
             read_table_rows(&table, &cache, &guard, &counters, &rows, &cancelled)
         });
+        #[cfg(test)]
+        self.counters.prefetches_launched.fetch_add(1, Ordering::Relaxed);
         pending.slot = Some(slot);
     }
 
-    /// Start speculative rows only when this generation has no request for the table.
-    pub(crate) fn prefetch_if_idle(&self, table_id: u32, generation: u64, rows: Vec<u64>) {
-        self.prefetch_if_idle_with(PrefetchPool::global(), table_id, generation, rows);
+    /// Return whether this call queued a prefetch for the table and generation.
+    pub(crate) fn prefetch_if_idle(&self, table_id: u32, generation: u64, rows: Vec<u64>) -> bool {
+        self.prefetch_if_idle_with(PrefetchPool::global(), table_id, generation, rows)
     }
 
     fn prefetch_if_idle_with(
         &self, pool: Option<&PrefetchPool>, table_id: u32, generation: u64, rows: Vec<u64>,
-    ) {
-        let Some(pool) = pool else { return };
+    ) -> bool {
+        let Some(pool) = pool else { return false };
         let Ok(table) = self.table_for_rows(table_id, &rows) else {
-            return;
+            return false;
         };
         let mut request = table.request.lock().unwrap();
         if let Ok(cancelled) = request.select(generation)
@@ -1538,7 +1545,9 @@ impl RowTableReader {
             let mut pending = RowPrefetch { rows, slot: None };
             self.launch_prefetch(pool, table, &mut pending, cancelled);
             request.pending = Some(pending);
+            return true;
         }
+        false
     }
 
     /// Cancel an unused prefetch without waiting for its worker.
@@ -1611,6 +1620,8 @@ impl RowTableReader {
             // The files can change between the end of the prefetch and this call.
             Some(slot) => slot.wait().and_then(|bytes| {
                 self.guard.verify(&table.distinct)?;
+                #[cfg(test)]
+                self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
                 Ok(bytes)
             }),
             None => read_table_rows(table, &self.cache, &self.guard, &self.counters, rows, &cancelled),

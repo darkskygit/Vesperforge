@@ -44,6 +44,7 @@ struct EngramBatchInput {
     std::function<std::optional<EngramLayerInput>(int layer_id, int layer_hash_index,
                                                    std::span<const size_t> caller_by_lane)> provider;
     std::function<void(int layer_hash_index)> consumed;
+    std::function<void()> prefetch_decode = {};
 
     std::optional<EngramLayerInput> resolve(int layer_id, int layer_hash_index,
                                             std::span<const size_t> caller_by_lane = {},

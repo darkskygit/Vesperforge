@@ -124,6 +124,7 @@ struct DeepSeekEngramLane {
 
 using DeepSeekEngramRead = bool (*)(const void*, uint32_t, const DeepSeekEngramLane*,
                                   size_t, uint8_t*, uint8_t*, uint8_t*, uint8_t*, char*, size_t);
+using DeepSeekEngramPrefetch = void (*)(const void*, const DeepSeekEngramLane*, size_t);
 
 struct Model {
     mutable Weights weights;
@@ -141,6 +142,7 @@ struct Model {
     const void* deepseek_reader = nullptr;
     DeepSeekEngramRead deepseek_read = nullptr;
     bool (*deepseek_start_deferred)(const void*) = nullptr;
+    DeepSeekEngramPrefetch deepseek_prefetch_decode = nullptr;
     uint32_t deepseek_engram_bits = 0;
     uint32_t deepseek_engram_group_size = 0;
     bool deepseek_cone = false;
@@ -1261,6 +1263,12 @@ inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
 dsv41::EngramBatchInput deepseek_engram(
     const Model& model, std::span<const DeepSeekEngramLane> lanes) {
     const bool deferred = std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return lane.next_rows != 0; });
+    std::function<void()> prefetch_decode;
+    if (!deferred && model.deepseek_prefetch_decode != nullptr) {
+        prefetch_decode = [&model, lanes] {
+            model.deepseek_prefetch_decode(model.deepseek_reader, lanes.data(), lanes.size());
+        };
+    }
     return {{}, [&model, caller_lanes = lanes](int, int table, std::span<const size_t> caller_by_lane)
             -> std::optional<dsv41::EngramLayerInput> {
         auto lanes = caller_lanes;
@@ -1328,7 +1336,7 @@ dsv41::EngramBatchInput deepseek_engram(
         if (deferred && table == 1 && !model.deepseek_start_deferred(model.deepseek_reader)) {
             throw std::runtime_error("could not start deferred DeepSeek Engram reads");
         }
-    }};
+    }, std::move(prefetch_decode)};
 }
 
 void deepseek_validate(const Session& state, std::span<const uint32_t> tokens,
@@ -6547,12 +6555,14 @@ int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
 }
 
 void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead read,
-                     bool (*start_deferred)(const void*), uint64_t weight_digest, uint64_t config_digest,
+                     bool (*start_deferred)(const void*), vf::DeepSeekEngramPrefetch prefetch_decode,
+                     uint64_t weight_digest, uint64_t config_digest,
                      uint32_t engram_bits, uint32_t engram_group_size) noexcept {
     auto& model = *static_cast<vf::Model*>(handle);
     model.deepseek_reader = reader;
     model.deepseek_read = read;
     model.deepseek_start_deferred = start_deferred;
+    model.deepseek_prefetch_decode = prefetch_decode;
     model.deepseek_engram_bits = engram_bits;
     model.deepseek_engram_group_size = engram_group_size;
     model.deepseek_identity.weight_digest = weight_digest;

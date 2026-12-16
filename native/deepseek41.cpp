@@ -1472,6 +1472,7 @@ void forward_decode_batch(const Model& model,
     }
     const rope::LayerInvFreqs rope_freqs(cfg);
     const Array positions(start_positions.data(), {w}, mx::int32);
+    if (engram_inputs && engram_inputs->prefetch_decode) engram_inputs->prefetch_decode();
     for (int l = 0; l < cfg.num_layers; ++l) {
         Array* tap_ptr = nullptr;
         if (track_dspark) {
@@ -1489,7 +1490,9 @@ void forward_decode_batch(const Model& model,
                                                    verify_nax, &positions);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
-        if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+        const bool before_engram = l == 0 && engram_inputs != nullptr &&
+                                   static_cast<bool>(engram_inputs->prefetch_decode) && cfg.has_engram(1);
+        if (l + 1 < cfg.num_layers && (before_engram || ((l + 1) % 8) == 0)) {
             std::vector<Array> step_roots{h, pre_mix};
             for (const Session* s : sessions) {
                 append_state_roots(*s, step_roots);
@@ -1605,6 +1608,7 @@ VerifyStepResult forward_verify_step(const Model& model,
             verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
         const rope::LayerInvFreqs rope_freqs(cfg);
+        if (engram_inputs && engram_inputs->prefetch_decode) engram_inputs->prefetch_decode();
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (track_dspark) {
@@ -1622,7 +1626,9 @@ VerifyStepResult forward_verify_step(const Model& model,
                                                        false, false, nullptr, verify_nax);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+            const bool before_engram = l == 0 && engram_inputs != nullptr &&
+                                       static_cast<bool>(engram_inputs->prefetch_decode) && cfg.has_engram(1);
+            if (l + 1 < cfg.num_layers && (before_engram || ((l + 1) % 8) == 0)) {
                 std::vector<Array> step_roots{h, pre_mix};
                 append_state_roots(session, step_roots);
                 vf::async_eval(std::move(step_roots));
@@ -1855,6 +1861,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
         }
         const Array positions(row_positions.data(), mx::Shape{total_rows}, mx::int32);
+        if (engram_inputs && engram_inputs->prefetch_decode) engram_inputs->prefetch_decode();
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
             if (track_dspark) {
@@ -1871,7 +1878,9 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                                                        &positions);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+            const bool before_engram = l == 0 && engram_inputs != nullptr &&
+                                       static_cast<bool>(engram_inputs->prefetch_decode) && cfg.has_engram(1);
+            if (l + 1 < cfg.num_layers && (before_engram || ((l + 1) % 8) == 0)) {
                 std::vector<Array> roots{h, pre_mix};
                 for (const Session* session : sessions) append_state_roots(*session, roots);
                 vf::async_eval(std::move(roots));

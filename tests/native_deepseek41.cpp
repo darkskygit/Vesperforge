@@ -3960,6 +3960,77 @@ void test_sampled_copy_residual_distribution() {
                 counts[draft], counts[3], chi_square);
 }
 
+void test_decode_engram_prefetch_order_and_zero_ulp() {
+    const auto cfg = Config::mini_4();
+    const auto model = build_mini_model(cfg, 7300u);
+    const std::array<int32_t, 2> tokens{37, 48};
+    const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+    enum class Route { decode_batch, verify_step, verify_cohort };
+    for (auto route : {Route::decode_batch, Route::verify_step, Route::verify_cohort}) {
+        const std::string tag = route == Route::decode_batch ? "decode batch Engram prefetch" :
+            route == Route::verify_step ? "single-lane verify Engram prefetch" : "verify cohort Engram prefetch";
+        const int first_rows = route == Route::decode_batch ? 1 : 2;
+        const int second_rows = route == Route::verify_step ? 0 : 1;
+        EngramLayerInput payload;
+        payload.embeddings_bf16 = synth_array({first_rows + second_rows, width}, mx::bfloat16, 7312u, 0.25f);
+
+        const auto run = [&](bool prefetch, bool profiling) {
+            Session a(cfg), b(cfg);
+            a.profiling = b.profiling = profiling;
+            int prefetches = 0;
+            int resolves = 0;
+            EngramBatchInput inputs;
+            if (prefetch) {
+                inputs.prefetch_decode = [&] {
+                    require_true(a.swa_rings[0].length() == 0 && b.swa_rings[0].length() == 0 && resolves == 0,
+                                 tag + " callback must run before layer 0 writes");
+                    ++prefetches;
+                };
+            }
+            inputs.provider = [&](int layer, int table, std::span<const size_t> order) {
+                require_true(layer == 1 && table == 0 && order.empty(),
+                             tag + " must resolve layer 1 in caller order");
+                require_true(a.swa_rings[0].length() == first_rows && b.swa_rings[0].length() == second_rows &&
+                             prefetches == static_cast<int>(prefetch),
+                             tag + " must resolve after layer 0 and after the optional callback");
+                ++resolves;
+                return std::optional<EngramLayerInput>{payload};
+            };
+
+            Array logits(0.0f);
+            if (route == Route::verify_step) {
+                const auto step = forward_verify_step(model, a, {tokens[0], tokens[1]}, nullptr, &inputs,
+                                                      vf::precision::exact, 2, {}, &logits);
+                require_true(step.kept_inputs > 0, tag + " must commit finite rows");
+            } else if (route == Route::verify_cohort) {
+                const std::array<VerifyCohortLane, 2> lanes{{
+                    {&a, tokens, {}, 2, {}},
+                    {&b, std::span{tokens}.last(1), {}, 1, {}},
+                }};
+                const auto steps = forward_verify_cohort(model, lanes, &inputs, vf::precision::exact, &logits);
+                require_true(!steps[0].nonfinite && !steps[1].nonfinite && steps[0].count > 0 && steps[1].count > 0,
+                             tag + " must commit finite rows");
+            } else {
+                std::vector<Session*> lanes{&a, &b};
+                forward_decode_batch(model, lanes, {tokens[0], tokens[1]}, nullptr, &inputs,
+                                     vf::precision::exact, logits);
+            }
+            require_true(resolves == 1 && prefetches == static_cast<int>(prefetch),
+                         tag + " must resolve once and call prefetch once when set");
+            mx::eval(logits);
+            require_true(mx::all(mx::isfinite(logits)).item<bool>(), tag + " must produce finite logits");
+            return logits;
+        };
+
+        const auto reference = run(false, false);
+        for (bool profiling : {false, true}) {
+            const auto actual = run(true, profiling);
+            require_true(compare_exact_f32(reference, actual, tag).equal, tag + " must preserve logits at 0 ULP");
+        }
+    }
+    std::puts("[engram prefetch] decode, single-lane verify and cohort verify match at 0 ULP");
+}
+
 void test_speculative_verify_zero_ulp() {
     const auto cfg = Config::mini_4();
     Model model = build_mini_model(cfg, 7301u);
@@ -6771,6 +6842,7 @@ int main(int argc, char** argv) {
         test_split_attn_decode_batch();
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
+        test_decode_engram_prefetch_order_and_zero_ulp();
         test_speculative_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
