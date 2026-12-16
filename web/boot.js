@@ -1363,7 +1363,7 @@ const InputAnchorPool = {
   },
 };
 
-async function dispatchAndExecute(uiEvent, requestFrame = true) {
+async function dispatchAndExecute(uiEvent, requestFrame = true, runIntents = true) {
   if (!client) return;
   let intents = [];
   try {
@@ -1378,67 +1378,11 @@ async function dispatchAndExecute(uiEvent, requestFrame = true) {
   if (["composer_input", "composer_key_down", "composer_attachment_removed",
        "composer_attachment_state", "composer_paste_files", "stage_drop_files",
        "pointer_down", "touch_end", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
+  if (!runIntents) return;
   const generation = addressGeneration;
   for (const intent of intents) {
     await executeIntent(intent, generation);
   }
-}
-
-// Sends one review request and hands its answer to the client, which drops an answer for a
-// branch no longer on screen. A network failure answers with status 0.
-async function executeReviewIntent(intent, intentGeneration) {
-  if (!intent.session_uid) return;
-  const base = `${branchPath(intent.session_uid, intent.branch_id)}/review`;
-  let kind = "fetch";
-  let method = "GET";
-  let url = base;
-  let body;
-  if (intent.kind === "start_review") {
-    kind = "start";
-    method = "POST";
-    body = intent.focus ? { focus: intent.focus } : {};
-  } else if (intent.kind === "cancel_review") {
-    kind = "cancel";
-    method = "POST";
-    url = `${base}/${encodeURIComponent(intent.review_id)}/cancel`;
-  } else if (intent.kind === "set_review_finding") {
-    kind = "finding";
-    method = "PATCH";
-    url = `${base}/findings/${encodeURIComponent(intent.finding_id)}`;
-    body = { status: intent.status };
-  }
-  let status = 0;
-  let text = "";
-  try {
-    const res = await fetch(url, {
-      method,
-      credentials: "same-origin",
-      cache: "no-store",
-      headers: body ? { "content-type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    status = res.status;
-    text = await res.text();
-  } catch {
-    text = JSON.stringify({ message: "Could not reach the server." });
-  }
-  if (intentGeneration !== addressGeneration || !client) return;
-  const ok = status >= 200 && status < 300;
-  const nextIntents = JSON.parse(client.handle_review_reply_json(
-    kind,
-    intent.session_uid,
-    intent.branch_id,
-    ok,
-    status,
-    text || JSON.stringify({ message: `HTTP ${status}` }),
-    Number(intent.seq) || 0,
-  ));
-  scheduleRender();
-  if (status === 401) {
-    requireSignIn(intentGeneration);
-    return;
-  }
-  for (const next of nextIntents) await executeIntent(next, intentGeneration);
 }
 
 function branchPath(sessionUid, branchId) {
@@ -1778,8 +1722,353 @@ async function streamBtw(intent, generation) {
   }
 }
 
+function checkIntentFence(scope, intent, generation, activeSid, activeTeam) {
+  if (!client || generation !== addressGeneration) return false;
+  if (scope === "generation") return true;
+  if (scope === "team") return isCurrentTeam(intent.team_id ?? activeTeam, generation, activeSid);
+  if (addressLoad || !intent.session_uid || client.active_session_uid() !== intent.session_uid) return false;
+  return scope === "session" ||
+    (scope === "branch" && client.active_branch_id() === (intent.branch_id || "main"));
+}
+
+async function requestHttp(spec, intent, generation, activeSid) {
+  const activeTeam = spec.scope === "team" ? Number(client?.active_team_id()) : null;
+  const current = () => checkIntentFence(spec.scope, intent, generation, activeSid, activeTeam)
+    && (spec.current?.(intent) ?? true);
+  if (!current() || (spec.valid && !spec.valid(intent))) return;
+
+  let result;
+  try {
+    const options = { method: spec.method || "GET", credentials: "same-origin", cache: "no-store" };
+    if (spec.body) {
+      options.headers = { "content-type": "application/json" };
+      options.body = jsonBody(spec.body(intent));
+    }
+    const response = await fetch(spec.url(intent), options);
+    const text = await response.text();
+    result = { ok: response.ok, status: response.status, text, get data() {
+      try { return text ? JSON.parse(text) : null; } catch { return null; }
+    } };
+  } catch (err) {
+    result = { ok: false, status: 0, text: "", data: null, transportError: String(err) };
+  }
+  if (!current()) return;
+
+  const unauthorized = result.status === 401;
+  let settled;
+  try {
+    if (!unauthorized || spec.settleOnUnauthorized) {
+      settled = spec.settle(intent, result, generation);
+      if (typeof settled === "string") scheduleRender();
+    }
+  } finally {
+    if (unauthorized) requireSignIn(generation);
+  }
+  const next = await settled;
+  if (!unauthorized && typeof next === "string") {
+    for (const followUp of JSON.parse(next)) {
+      if (!current()) break;
+      await executeIntent(followUp, generation);
+    }
+  }
+}
+
+const sessionPath = (intent) => `/v1/sessions/${encodeURIComponent(intent.session_uid)}`;
+const intentBranchPath = (intent) => branchPath(intent.session_uid, intent.branch_id);
+const sessionDiffPath = (intent) => `${sessionPath(intent)}/diff`;
+const memberPath = (intent) => `${teamPath(intent.team_id)}/members/${encodeURIComponent(intent.session_uid)}`;
+const reviewPath = (intent) => `${intentBranchPath(intent)}/review`;
+const pluginPath = (intent) => `${sessionPath(intent)}/plugins/${encodeURIComponent(intent.plugin_id)}`;
+const responseMessage = ({ data, status }, fallback) => data?.message || (status ? `HTTP ${status}` : fallback);
+const responseText = ({ text, status, transportError }) =>
+  text || jsonBody({ message: transportError || `HTTP ${status}` });
+
+function sessionRule(restored) {
+  return {
+    scope: "session",
+    method: restored ? "POST" : "DELETE",
+    url: (i) => `${sessionPath(i)}/approvals/${encodeURIComponent(i.rule_id)}${restored ? "/restore" : ""}`,
+    settle(i, res) {
+      const rules = res.data?.session_rules;
+      return dispatchAndExecute(res.ok && rules
+        ? { type: "session_rules_updated", session_uid: i.session_uid, session_rules: rules, restored,
+            ...(restored ? {} : { revoked_id: i.rule_id, revoked_label: i.label }) }
+        : { type: "session_rule_op_failed",
+            message: responseMessage(res, `Could not ${restored ? "restore" : "revoke"} session rule.`) });
+    },
+  };
+}
+
+const newSession = {
+  scope: "generation", method: "POST", url: () => "/v1/sessions", settleOnUnauthorized: true,
+  body: (i) => i.kind === "new_worktree_session" ? { cwd: i.cwd, worktree: true } : { cwd: i.cwd },
+  async settle(i, res) {
+    const opened = res.data;
+    if (!res.ok || !opened?.session) {
+      const label = i.kind === "new_worktree_session" ? "worktree session" : "session";
+      await dispatchAndExecute({ type: "session_create_failed",
+        message: responseMessage(res, `The ${label} could not be created.`) }, true, res.status !== 401);
+      return;
+    }
+    const loaded = await loadBranchSnapshot(opened.session, opened.branch || "main");
+    if (loaded && i.kind === "new_team_launchpad" && client?.activate_team_launchpad(opened.session)) {
+      scheduleRender();
+      await executeIntent({ kind: "focus_composer" });
+    }
+  },
+};
+
+const branchCommand = {
+  scope: "branch", method: "POST", url: () => "/v1/commands",
+  body: (i) => i.command, current: () => client.active_team_id() == null, settleOnUnauthorized: true,
+  async settle(i, res) {
+    const { ok, status, data } = res;
+    const reply = data && (ok || data.code || data.message || data.status) ? data : null;
+    const effective = reply || {
+      status: "rejected", code: status ? `http_${status}` : "transport",
+      message: status ? `HTTP ${status}` : "Request failed",
+    };
+    try {
+      client.handle_action_response_json(jsonBody(effective));
+      scheduleRender();
+    } catch (err) {
+      console.error("handle_action_response failed", err);
+    }
+    if (status === 401 || !reply) return;
+    const staleAddress = reply.status === "stale_view" && i.command?.addr?.session === i.session_uid &&
+      i.command.addr.branch === (i.branch_id || "main");
+    if (staleAddress || (!reply.code && reply.status !== "rejected")) {
+      await loadBranchSnapshot(i.session_uid, i.branch_id);
+    }
+  },
+};
+
+function reviewRequest(kind, url, method, body) {
+  return { scope: "branch", method, url, body, settleOnUnauthorized: true,
+    settle(i, res) {
+      return client.handle_review_reply_json(kind, i.session_uid, i.branch_id, res.ok, res.status,
+        res.text || jsonBody({ message: res.status ? `HTTP ${res.status}` : "Could not reach the server." }),
+        Number(i.seq) || 0);
+    },
+  };
+}
+
+function diffRevert(undo) {
+  const route = undo ? "undo-revert" : "revert-hunk";
+  return {
+    scope: "session", method: "POST", url: (i) => `${sessionDiffPath(i)}/${route}`,
+    body: undo ? (i) => ({ undo_id: i.undo_id }) : (i) => i.request,
+    valid: (i) => Boolean(undo ? i.undo_id : i.request), settleOnUnauthorized: true,
+    settle(i, res) {
+      const handler = undo ? "handle_undo_diff_revert_result_json" : "handle_revert_diff_result_json";
+      return client[handler](i.session_uid, res.ok, res.status,
+        res.status === 401 ? jsonBody({ message: "Sign in required." }) : responseText(res));
+    },
+  };
+}
+
+function applyPatch(scope, target, url) {
+  return { scope, url, method: "POST", body: (i) => ({ dry_run: Boolean(i.dry_run) }),
+    valid: (i) => Boolean(i.session_uid), settleOnUnauthorized: true,
+    settle(i, res) {
+      if (res.status === 401 && i.dry_run) return;
+      return client.handle_apply_patch_result_json(target, i.session_uid, res.ok,
+        Boolean(i.dry_run), responseText(res));
+    },
+  };
+}
+
+function rollbackPreflight(route, query) {
+  return { scope: "branch", url: (i) => `${intentBranchPath(i)}/rollback/${route}?${query(i)}`,
+    settleOnUnauthorized: true,
+    settle(_, res) {
+      try {
+        if (res.ok) client.handle_rollback_plan_json(res.text);
+        else client.handle_rollback_preflight_error(errorMessage(responseText(res), res.status));
+      } catch (err) {
+        client.handle_rollback_preflight_error(String(err));
+      }
+      scheduleRender();
+    },
+  };
+}
+
+function pluginRequest(kind, url, method, body) {
+  return { scope: "generation", method, url, body, settleOnUnauthorized: true,
+    settle(i, { status, text }) {
+      return dispatchAndExecute({ type: "plugin_reply", kind, plugin_id: i.plugin_id,
+        request: kind === "ui_call" ? i.op_id : i.request, status, payload: text }, true, status !== 401);
+    },
+  };
+}
+
+const HTTP_INTENT_SPECS = {
+  set_permission_mode: {
+    scope: "session", method: "POST", url: (i) => `${sessionPath(i)}/permissions`,
+    body: (i) => ({ mode: i.mode }),
+    async settle(i, res, generation) {
+      if (res.ok) return;
+      await dispatchAndExecute({ type: "session_update_failed", session_uid: i.session_uid,
+        code: res.data?.code ?? null, message: responseMessage(res, "The approval mode could not be changed.") });
+      // Read the mode the host kept after the menu's optimistic update.
+      if (checkIntentFence("session", i, generation)) {
+        await loadBranchSnapshot(i.session_uid, client.active_branch_id());
+      }
+    },
+  },
+  revoke_session_rule: sessionRule(false),
+  restore_session_rule: sessionRule(true),
+  fetch_fs_dirs: {
+    scope: "generation", url: (i) => `/v1/fs/dirs?prefix=${encodeURIComponent(i.prefix || "")}&limit=20`,
+    settle(i, { ok, data }) {
+      return dispatchAndExecute({ type: "fs_dirs_loaded", seq: Number(i.seq || 0),
+        response: { dirs: ok && Array.isArray(data?.dirs) ? data.dirs : [] } });
+    },
+  },
+  fetch_workspace_files: {
+    scope: "session", url: (i) => `${sessionPath(i)}/files?q=${encodeURIComponent(i.query || "")}&limit=32`,
+    settle(i, { ok, data }) {
+      if (ok && Array.isArray(data?.files)) return dispatchAndExecute({ type: "workspace_files_loaded",
+        session_uid: i.session_uid, query: i.query || "", files: data.files });
+    },
+  },
+  fetch_workspace_skills: {
+    scope: "session", url: (i) => `${sessionPath(i)}/skills`,
+    settle(i, { ok, data }) {
+      if (ok && Array.isArray(data?.skills)) return dispatchAndExecute({ type: "workspace_skills_loaded",
+        session_uid: i.session_uid, skills: data.skills });
+    },
+  },
+  fetch_export_snapshot: {
+    scope: "generation", url: intentBranchPath, valid: (i) => Boolean(i.session_uid),
+    settle(i, { ok, text }) {
+      if (ok) return dispatchAndExecute({ type: "export_snapshot_loaded", snapshot: text,
+        title: i.title, copy: i.copy, file_name: i.file_name });
+    },
+  },
+  probe_context_cache: {
+    scope: "branch", method: "POST", url: (i) => `${intentBranchPath(i)}/context/probe`,
+    body: (i) => i.query || { head: null, handoff: false },
+    settle(i, { ok, text }) {
+      if (!ok) return;
+      try {
+        client.handle_context_probe_json(i.session_uid, i.branch_id || "main", text);
+        scheduleRender();
+      } catch {
+        // Omit the optional cache reuse row when a probe cannot be read.
+      }
+    },
+  },
+  search_messages: {
+    scope: "generation", url: (i) => `/v1/search?${new URLSearchParams({ q: i.query, limit: "20" })}`,
+    settleOnUnauthorized: true,
+    settle(i, { ok, status, data }) {
+      return dispatchAndExecute({ type: "message_search_loaded", seq: i.seq, query: i.query,
+        response: ok && Array.isArray(data?.hits) ? data : null, now_ms: Date.now() }, true, status !== 401);
+    },
+  },
+  new_session: newSession,
+  new_team_launchpad: newSession,
+  new_worktree_session: newSession,
+  select_model: branchCommand,
+  set_context_config: branchCommand,
+  compact: branchCommand,
+  revert_session_diff: diffRevert(false),
+  undo_session_diff_revert: diffRevert(true),
+  apply_worktree: applyPatch("session", "worktree", (i) => `${sessionPath(i)}/worktree/apply`),
+  apply_team_member_patch: applyPatch("team", "team", (i) => `${memberPath(i)}/apply-patch`),
+  check_archive_worktree: {
+    scope: "generation", url: sessionDiffPath, valid: (i) => Boolean(i.session_uid), settleOnUnauthorized: true,
+    settle(i, res) {
+      if (res.ok) return client.handle_archive_diff_check_json(i.session_uid, res.text);
+      client.handle_archive_check_error(i.session_uid, errorMessage(responseText(res), res.status));
+      scheduleRender();
+    },
+  },
+  retire_team_member: {
+    scope: "team", method: "POST", url: (i) => `${memberPath(i)}/retire`,
+    body: (i) => ({ apply_first: i.apply_first }), settleOnUnauthorized: true,
+    async settle(i, res) {
+      client.settle_team_retire(i.team_id, i.session_uid,
+        res.ok ? undefined : errorMessage(responseText(res), res.status));
+      if (res.ok) await loadTeamSnapshot(i.team_id, true);
+      scheduleRender();
+    },
+  },
+  load_member_patch: {
+    scope: "team", url: (i) => `${memberPath(i)}/patch`,
+    valid: (i) => Boolean(i.session_uid), settleOnUnauthorized: true,
+    settle(i, { ok, text, transportError }) {
+      client.set_team_member_patch(i.team_id, i.session_uid, ok, transportError || text);
+      scheduleRender();
+    },
+  },
+  load_member_peek: {
+    scope: "team", url: sessionDiffPath, valid: (i) => Boolean(i.session_uid),
+    current: (i) => client.active_peek_session_uid() === i.session_uid,
+    settle(i, { ok, text }) {
+      if (!ok) return;
+      client.set_member_peek_json(i.session_uid, text);
+      scheduleRender();
+    },
+  },
+  start_review: reviewRequest("start", reviewPath, "POST", (i) => i.focus ? { focus: i.focus } : {}),
+  cancel_review: reviewRequest("cancel", (i) => `${reviewPath(i)}/${encodeURIComponent(i.review_id)}/cancel`, "POST"),
+  set_review_finding: reviewRequest("finding", (i) => `${reviewPath(i)}/findings/${encodeURIComponent(i.finding_id)}`,
+    "PATCH", (i) => ({ status: i.status })),
+  fetch_review: reviewRequest("fetch", reviewPath),
+  stop_jobs: {
+    scope: "generation", method: "POST", body: () => ({}), settleOnUnauthorized: true,
+    url: (i) => `${sessionPath(i)}/jobs${i.job_id ? `/${encodeURIComponent(i.job_id)}` : ""}/stop`,
+    settle(i, { ok, data }) {
+      if (client.active_session_uid() !== i.session_uid) {
+        if (ok) return dispatchAndExecute({ type: "sessions_stale" });
+        return;
+      }
+      const payload = ok ? jsonBody(i.job_id ? [data] : data?.jobs) : data?.message || "Could not stop the processes.";
+      client.settle_jobs_json(i.job_id ?? undefined, ok, payload || "");
+      scheduleRender();
+    },
+  },
+  refresh_jobs: {
+    scope: "session", url: intentBranchPath, settleOnUnauthorized: true,
+    settle(i, { ok, data }) {
+      client.refresh_jobs_json(i.revision, ok && data ? jsonBody(data.jobs ?? []) : undefined);
+      scheduleRender();
+    },
+  },
+  rollback_preflight: rollbackPreflight("preflight", (i) => {
+    const query = new URLSearchParams();
+    if (i.anchor != null) query.set("anchor", String(i.anchor));
+    query.set("tip", String(i.tip));
+    return query;
+  }),
+  rollback_undo_preflight: rollbackPreflight("undo-preflight", (i) => new URLSearchParams({ record: i.record })),
+  rollback_diff: {
+    scope: "branch", settleOnUnauthorized: true,
+    url: (i) => `${intentBranchPath(i)}/rollback/diff?${new URLSearchParams({
+      plan: i.plan_id, path: i.path, from: i.from, to: i.to })}`,
+    settle(i, res) {
+      try {
+        client.handle_rollback_diff_json(i.path, i.from, i.to, res.ok, responseText(res));
+      } catch (err) {
+        console.error("rollback diff failed", err);
+      }
+      scheduleRender();
+    },
+  },
+  plugin_view_state: pluginRequest("view_state", (i) => `${pluginPath(i)}/view-state`),
+  plugin_receipts: pluginRequest("receipts", (i) => `${pluginPath(i)}/receipts?${new URLSearchParams({
+    before_ms: i.before_ms, before_node_id: i.before_node_id, limit: "64" })}`),
+  plugin_ui_call: pluginRequest("ui_call", (i) => `${pluginPath(i)}/ui-call`, "POST",
+    (i) => ({ tool: i.tool, args: i.args, op_id: i.op_id, confirmed: i.confirmed })),
+};
+
 async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
+  if (Object.hasOwn(HTTP_INTENT_SPECS, intent.kind)) {
+    return requestHttp(HTTP_INTENT_SPECS[intent.kind], intent, intentGeneration, activeSid);
+  }
   const activeBid = client ? client.active_branch_id() : "main";
 
   switch (intent.kind) {
@@ -1819,159 +2108,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         } catch (_) {}
       }
       break;
-    case "set_permission_mode": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/permissions`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: jsonBody({ mode: intent.mode }),
-        });
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (!res?.ok) {
-        await dispatchAndExecute({
-          type: "session_update_failed",
-          session_uid: intent.session_uid,
-          code: data?.code ?? null,
-          message: data?.message || (res ? `HTTP ${res.status}` : "The approval mode could not be changed."),
-        });
-        // The menu showed the new mode at once. Read the mode the host kept.
-        if (!addressLoad && client.active_session_uid() === intent.session_uid) {
-          await loadBranchSnapshot(intent.session_uid, client.active_branch_id());
-        }
-      }
-      break;
-    }
-    case "revoke_session_rule": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(
-          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/approvals/${encodeURIComponent(intent.rule_id)}`,
-          { method: "DELETE", credentials: "same-origin" },
-        );
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (res?.ok && data?.session_rules) {
-        await dispatchAndExecute({
-          type: "session_rules_updated",
-          session_uid: intent.session_uid,
-          session_rules: data.session_rules,
-          revoked_id: intent.rule_id,
-          revoked_label: intent.label,
-          restored: false,
-        });
-      } else {
-        await dispatchAndExecute({
-          type: "session_rule_op_failed",
-          message: data?.message || (res ? `HTTP ${res.status}` : "Could not revoke session rule."),
-        });
-      }
-      break;
-    }
-    case "restore_session_rule": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(
-          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/approvals/${encodeURIComponent(intent.rule_id)}/restore`,
-          { method: "POST", credentials: "same-origin" },
-        );
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (res?.ok && data?.session_rules) {
-        await dispatchAndExecute({
-          type: "session_rules_updated",
-          session_uid: intent.session_uid,
-          session_rules: data.session_rules,
-          restored: true,
-        });
-      } else {
-        await dispatchAndExecute({
-          type: "session_rule_op_failed",
-          message: data?.message || (res ? `HTTP ${res.status}` : "Could not restore session rule."),
-        });
-      }
-      break;
-    }
-    case "fetch_fs_dirs": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(
-          `/v1/fs/dirs?prefix=${encodeURIComponent(intent.prefix || "")}&limit=20`,
-          { credentials: "same-origin" },
-        );
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (intentGeneration === addressGeneration) {
-        const dirs = res?.ok && Array.isArray(data?.dirs) ? data.dirs : [];
-        await dispatchAndExecute({
-          type: "fs_dirs_loaded",
-          seq: Number(intent.seq || 0),
-          response: { dirs },
-        });
-      }
-      break;
-    }
-    case "fetch_workspace_files": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(
-          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/files?q=${encodeURIComponent(intent.query || "")}&limit=32`,
-          { credentials: "same-origin" },
-        );
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (res?.ok && Array.isArray(data?.files)) {
-        await dispatchAndExecute({
-          type: "workspace_files_loaded",
-          session_uid: intent.session_uid,
-          query: intent.query || "",
-          files: data.files,
-        });
-      }
-      break;
-    }
-    case "fetch_workspace_skills": {
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/skills`, {
-          credentials: "same-origin",
-        });
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      if (res?.status === 401) {
-        requireSignIn(intentGeneration);
-      } else if (res?.ok && Array.isArray(data?.skills)) {
-        await dispatchAndExecute({
-          type: "workspace_skills_loaded",
-          session_uid: intent.session_uid,
-          skills: data.skills,
-        });
-      }
-      break;
-    }
     case "warm_model": {
       const warm = await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
         .catch((err) => { console.warn("warm model failed", err); return null; });
@@ -2012,21 +2148,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
       break;
     }
-    case "fetch_export_snapshot": {
-      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
-      if (res.ok) {
-        await dispatchAndExecute({
-          type: "export_snapshot_loaded",
-          snapshot: res.text,
-          title: intent.title,
-          copy: intent.copy,
-          file_name: intent.file_name,
-        });
-      } else if (res.status === 401) {
-        requireSignIn(intentGeneration);
-      }
-      break;
-    }
     case "set_notify_away": {
       let enabled = Boolean(intent.enabled);
       if (enabled && typeof Notification !== "undefined" && Notification.permission !== "granted") {
@@ -2052,29 +2173,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
     case "submit":
       await sendCommand(intent.command);
       break;
-    case "select_model": {
-      const resp = await sendCommand(intent.command);
-      if (intentGeneration === addressGeneration && client?.active_team_id() == null &&
-          intent.session_uid === client?.active_session_uid() && intent.branch_id === client?.active_branch_id() &&
-          resp && !resp.code && resp.status !== "rejected") {
-        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
-      }
-      break;
-    }
-    case "set_context_config": {
-      const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
-        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
-      }
-      break;
-    }
-    case "compact": {
-      const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
-        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
-      }
-      break;
-    }
     case "set_theme": {
       if (["system", "light", "dark"].includes(intent.preference)) {
         themePreference = intent.preference;
@@ -2179,57 +2277,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       scheduleRender();
       break;
     }
-    case "retire_team_member": {
-      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
-      const res = await postTextJson(
-        `${teamPath(intent.team_id)}/members/${encodeURIComponent(intent.session_uid)}/retire`,
-        { apply_first: intent.apply_first },
-      );
-      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
-      client.settle_team_retire(intent.team_id, intent.session_uid, res.ok ? undefined : errorMessage(res.text, res.status));
-      if (res.status === 401) requireSignIn(intentGeneration);
-      else if (res.ok) await loadTeamSnapshot(intent.team_id, true);
-      scheduleRender();
-      break;
-    }
-    case "load_member_patch": {
-      if (!intent.session_uid || !isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
-      const url = `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/patch`;
-      try {
-        const resp = await fetch(url);
-        const text = await resp.text();
-        if (isCurrentTeam(intent.team_id, intentGeneration, activeSid)) {
-          if (resp.status === 401) requireSignIn(intentGeneration);
-          client.set_team_member_patch(intent.team_id, intent.session_uid, resp.ok, text);
-          scheduleRender();
-        }
-      } catch (err) {
-        if (isCurrentTeam(intent.team_id, intentGeneration, activeSid)) {
-          client.set_team_member_patch(intent.team_id, intent.session_uid, false, String(err));
-          scheduleRender();
-        }
-      }
-      break;
-    }
-    case "probe_context_cache": {
-      if (!intent.session_uid || !intent.branch_id) break;
-      const url = `/v1/sessions/${encodeURIComponent(intent.session_uid)}/branches/${encodeURIComponent(intent.branch_id)}/context/probe`;
-      try {
-        const resp = await fetch(url, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(intent.query || { head: null, handoff: false }),
-        });
-        if (resp.ok && client) {
-          const raw = await resp.text();
-          client.handle_context_probe_json(intent.session_uid, intent.branch_id, raw);
-          scheduleRender();
-        }
-      } catch {
-        // Non-fatal on-demand probe failure: omit cache reuse row.
-      }
-      break;
-    }
     case "ask_btw":
       // The stream outlives this intent: later intents must not wait for the answer.
       streamBtw(intent, intentGeneration);
@@ -2260,26 +2307,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         anchor_head: intent.anchor_head ?? null,
         question: intent.question,
         message: ok ? null : (resp?.message || null),
-      });
-      break;
-    }
-    case "search_messages": {
-      const query = new URLSearchParams({ q: intent.query, limit: "20" });
-      let res = null;
-      let data = null;
-      try {
-        res = await fetch(`/v1/search?${query}`, { credentials: "same-origin" });
-        const text = await res.text();
-        data = text ? JSON.parse(text) : null;
-      } catch (_) {}
-      // A refused search still ends, so the palette never waits on it.
-      if (res?.status === 401) requireSignIn(intentGeneration);
-      await dispatchAndExecute({
-        type: "message_search_loaded",
-        seq: intent.seq,
-        query: intent.query,
-        response: res?.ok && Array.isArray(data?.hits) ? data : null,
-        now_ms: Date.now(),
       });
       break;
     }
@@ -2331,241 +2358,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         // The rail preserves the current choice while the page is open.
       }
       break;
-    case "new_team_launchpad":
-    case "new_session": {
-      const generation = addressGeneration;
-      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", { cwd: intent.cwd });
-      if (generation !== addressGeneration) break;
-      if (status === 401) {
-        requireSignIn(generation);
-      } else if (opened?.session) {
-        const loaded = await loadBranchSnapshot(opened.session, opened.branch || "main");
-        if (loaded && intent.kind === "new_team_launchpad" && client?.activate_team_launchpad(opened.session)) {
-          scheduleRender();
-          await executeIntent({ kind: "focus_composer" }, addressGeneration);
-        }
-      } else {
-        await dispatchAndExecute({
-          type: "session_create_failed",
-          message: opened?.message || (status ? `HTTP ${status}` : "The session could not be created."),
-        });
-      }
-      break;
-    }
-    case "new_worktree_session": {
-      const generation = addressGeneration;
-      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", {
-        cwd: intent.cwd,
-        worktree: true,
-      });
-      if (generation !== addressGeneration) break;
-      if (status === 401) {
-        requireSignIn(generation);
-      } else if (opened?.session) {
-        await loadBranchSnapshot(opened.session, opened.branch || "main");
-      } else {
-        await dispatchAndExecute({
-          type: "session_create_failed",
-          message: opened?.message || (status ? `HTTP ${status}` : "The worktree session could not be created."),
-        });
-      }
-      break;
-    }
     case "fetch_session_diff":
       await fetchSessionDiffAndWorktree(intent.session_uid);
       break;
-    case "start_review":
-    case "cancel_review":
-    case "set_review_finding":
-    case "fetch_review":
-      await executeReviewIntent(intent, intentGeneration);
-      break;
-    case "revert_session_diff": {
-      if (!intent.session_uid || !intent.request) break;
-      let res;
-      try {
-        res = await postTextJson(
-          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff/revert-hunk`,
-          intent.request,
-        );
-      } catch {
-        if (intentGeneration !== addressGeneration) break;
-        if (client) {
-          client.handle_revert_diff_result_json(
-            intent.session_uid,
-            false,
-            0,
-            JSON.stringify({ message: "Could not reach the server." }),
-          );
-          scheduleRender();
-        }
-        break;
-      }
-      if (intentGeneration !== addressGeneration) break;
-      if (res.status === 401) {
-        if (client) {
-          client.handle_revert_diff_result_json(
-            intent.session_uid,
-            false,
-            401,
-            JSON.stringify({ message: "Sign in required." }),
-          );
-          scheduleRender();
-        }
-        requireSignIn(intentGeneration);
-        break;
-      }
-      if (client) {
-        const nextIntents = JSON.parse(
-          client.handle_revert_diff_result_json(
-            intent.session_uid,
-            res.ok,
-            res.status,
-            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
-          ),
-        );
-        scheduleRender();
-        for (const next of nextIntents) await executeIntent(next, intentGeneration);
-      }
-      break;
-    }
-    case "undo_session_diff_revert": {
-      if (!intent.session_uid || !intent.undo_id) break;
-      let res;
-      try {
-        res = await postTextJson(
-          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff/undo-revert`,
-          { undo_id: intent.undo_id },
-        );
-      } catch {
-        if (intentGeneration !== addressGeneration) break;
-        if (client) {
-          client.handle_undo_diff_revert_result_json(
-            intent.session_uid,
-            false,
-            0,
-            JSON.stringify({ message: "Could not reach the server." }),
-          );
-          scheduleRender();
-        }
-        break;
-      }
-      if (intentGeneration !== addressGeneration) break;
-      if (res.status === 401) {
-        if (client) {
-          client.handle_undo_diff_revert_result_json(
-            intent.session_uid,
-            false,
-            401,
-            JSON.stringify({ message: "Sign in required." }),
-          );
-          scheduleRender();
-        }
-        requireSignIn(intentGeneration);
-        break;
-      }
-      if (client) {
-        const nextIntents = JSON.parse(
-          client.handle_undo_diff_revert_result_json(
-            intent.session_uid,
-            res.ok,
-            res.status,
-            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
-          ),
-        );
-        scheduleRender();
-        for (const next of nextIntents) await executeIntent(next, intentGeneration);
-      }
-      break;
-    }
     case "fetch_worktree_info":
       await fetchWorktreeInfo(intent.session_uid, intentGeneration);
       break;
-    case "load_member_peek": {
-      if (!intent.session_uid || !client) break;
-      const team = Number(client.active_team_id());
-      const sid = encodeURIComponent(intent.session_uid);
-      if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
-      const diffRes = await getText(`/v1/sessions/${sid}/diff`);
-      if (!isCurrentTeam(team, intentGeneration, activeSid) || client.active_peek_session_uid() !== intent.session_uid) break;
-      if (diffRes.status === 401) requireSignIn(intentGeneration);
-      else if (diffRes.ok) {
-        client.set_member_peek_json(intent.session_uid, diffRes.text);
-        scheduleRender();
-      }
-      break;
-    }
-    case "apply_worktree": {
-      if (!intent.session_uid) break;
-      const res = await postTextJson(
-        `/v1/sessions/${encodeURIComponent(intent.session_uid)}/worktree/apply`,
-        { dry_run: Boolean(intent.dry_run) },
-      );
-      if (res.status === 401) {
-        requireSignIn(intentGeneration);
-        break;
-      }
-      if (client) {
-        const nextIntents = JSON.parse(
-          client.handle_apply_patch_result_json(
-            "worktree",
-            intent.session_uid,
-            res.ok,
-            Boolean(intent.dry_run),
-            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
-          ),
-        );
-        scheduleRender();
-        for (const next of nextIntents) await executeIntent(next, intentGeneration);
-      }
-      break;
-    }
-    case "apply_team_member_patch": {
-      if (!intent.session_uid || !isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
-      const res = await postTextJson(
-        `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/apply-patch`,
-        { dry_run: Boolean(intent.dry_run) },
-      );
-      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
-      if (res.status === 401) {
-        requireSignIn(intentGeneration);
-        break;
-      }
-      if (client) {
-        const nextIntents = JSON.parse(
-          client.handle_apply_patch_result_json(
-            "team",
-            intent.session_uid,
-            res.ok,
-            Boolean(intent.dry_run),
-            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
-          ),
-        );
-        scheduleRender();
-        for (const next of nextIntents) await executeIntent(next, intentGeneration);
-      }
-      break;
-    }
-    case "check_archive_worktree": {
-      if (!intent.session_uid) break;
-      const res = await getText(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff`);
-      if (intentGeneration !== addressGeneration) break;
-      if (res.status === 401) {
-        requireSignIn(intentGeneration);
-        break;
-      }
-      if (res.ok && client) {
-        const nextIntents = JSON.parse(
-          client.handle_archive_diff_check_json(intent.session_uid, res.text),
-        );
-        scheduleRender();
-        for (const next of nextIntents) await executeIntent(next, intentGeneration);
-      } else if (client) {
-        client.handle_archive_check_error(intent.session_uid, errorMessage(res.text, res.status));
-        scheduleRender();
-      }
-      break;
-    }
     case "remove_worktree_and_archive": {
       if (!intent.session_uid || intentGeneration !== addressGeneration) break;
       try {
@@ -2662,77 +2460,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         (ok, body) => client.handle_rollback_apply_response_json(intent.op_id, ok, body),
       );
       break;
-    case "stop_jobs": {
-      const session = encodeURIComponent(intent.session_uid);
-      const jobPath = intent.job_id ? `/${encodeURIComponent(intent.job_id)}` : "";
-      const { status, data } = await postJsonWithStatus(`/v1/sessions/${session}/jobs${jobPath}/stop`, {});
-      if (status === 401) requireSignIn(intentGeneration);
-      const ok = status >= 200 && status < 300;
-      if (client?.active_session_uid() !== intent.session_uid) {
-        if (ok) await dispatchAndExecute({ type: "sessions_stale" });
-        break;
-      }
-      const payload = ok
-        ? jsonBody(intent.job_id ? [data] : data?.jobs)
-        : data?.message || "Could not stop the processes.";
-      client.settle_jobs_json(intent.job_id ?? undefined, ok, payload || "");
-      scheduleRender();
-      break;
-    }
-    case "refresh_jobs": {
-      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
-      if (res.status === 401) requireSignIn(intentGeneration);
-      if (intentGeneration !== addressGeneration || client?.active_session_uid() !== intent.session_uid) break;
-      let jobs;
-      if (res.ok) {
-        try { jobs = jsonBody(JSON.parse(res.text).jobs ?? []); } catch (_) {}
-      }
-      client.refresh_jobs_json(intent.revision, jobs);
-      scheduleRender();
-      break;
-    }
-    case "rollback_preflight":
-    case "rollback_undo_preflight": {
-      const query = new URLSearchParams();
-      let route = "preflight";
-      if (intent.kind === "rollback_preflight") {
-        if (intent.anchor !== null && intent.anchor !== undefined) query.set("anchor", String(intent.anchor));
-        query.set("tip", String(intent.tip));
-      } else {
-        route = "undo-preflight";
-        query.set("record", String(intent.record));
-      }
-      const res = await getText(`${branchPath(intent.session_uid, intent.branch_id)}/rollback/${route}?${query}`);
-      try {
-        if (res.ok) {
-          client.handle_rollback_plan_json(res.text);
-        } else {
-          client.handle_rollback_preflight_error(errorMessage(res.text, res.status));
-        }
-      } catch (err) {
-        client.handle_rollback_preflight_error(String(err));
-      }
-      if (res.status === 401) requireSignIn(intentGeneration);
-      scheduleRender();
-      break;
-    }
-    case "rollback_diff": {
-      const query = new URLSearchParams({
-        plan: intent.plan_id,
-        path: intent.path,
-        from: intent.from,
-        to: intent.to,
-      });
-      const res = await getText(`${branchPath(intent.session_uid, intent.branch_id)}/rollback/diff?${query}`);
-      try {
-        client.handle_rollback_diff_json(intent.path, intent.from, intent.to, res.ok, res.text);
-      } catch (err) {
-        console.error("rollback diff failed", err);
-      }
-      if (res.status === 401) requireSignIn(intentGeneration);
-      scheduleRender();
-      break;
-    }
     case "download_blob":
       if (typeof intent.hash === "string" && /^[0-9a-zA-Z_-]+$/.test(intent.hash)) {
         const link = document.createElement("a");
@@ -2744,31 +2471,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         link.remove();
       }
       break;
-    case "plugin_view_state":
-    case "plugin_receipts":
-    case "plugin_ui_call": {
-      const base = `/v1/sessions/${encodeURIComponent(intent.session_uid)}/plugins/${encodeURIComponent(intent.plugin_id)}`;
-      const call = intent.kind === "plugin_ui_call";
-      const receipts = intent.kind === "plugin_receipts";
-      const query = receipts ? new URLSearchParams({ before_ms: intent.before_ms, before_node_id: intent.before_node_id, limit: "64" }) : null;
-      const route = call ? "ui-call" : receipts ? `receipts?${query}` : "view-state";
-      let status = 0;
-      let payload = "";
-      try {
-        const reply = await fetch(`${base}/${route}`, call ? {
-          method: "POST", credentials: "same-origin", cache: "no-store",
-          headers: { "content-type": "application/json" },
-          body: jsonBody({ tool: intent.tool, args: intent.args, op_id: intent.op_id, confirmed: intent.confirmed }),
-        } : { credentials: "same-origin", cache: "no-store" });
-        status = reply.status;
-        payload = await reply.text();
-      } catch (_) {}
-      if (intentGeneration !== addressGeneration || !client) break;
-      if (status === 401) requireSignIn(intentGeneration);
-      await dispatchAndExecute({ type: "plugin_reply", kind: call ? "ui_call" : receipts ? "receipts" : "view_state",
-        plugin_id: intent.plugin_id, request: call ? intent.op_id : intent.request, status, payload });
-      break;
-    }
   }
 }
 
@@ -2839,20 +2541,6 @@ async function updateSession(
       message: data?.message || (res ? `HTTP ${res.status}` : "The session could not be changed."),
     });
     if (res?.status === 401) requireSignIn(generation);
-  }
-}
-
-async function postTextJson(url, body) {
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      credentials: "same-origin",
-      body: jsonBody(body),
-    });
-    return { ok: res.ok, status: res.status, text: await res.text() };
-  } catch (err) {
-    return { ok: false, status: 0, text: JSON.stringify({ message: String(err) }) };
   }
 }
 

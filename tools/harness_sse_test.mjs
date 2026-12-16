@@ -14,11 +14,12 @@ function source(start, end) {
   return boot.slice(first, last);
 }
 
-function browser(fetchResponse) {
+function browser(fetchResponse, onUiEvent = () => []) {
   const timers = new Map();
   const listeners = new Map();
   const calls = [];
   const events = [];
+  const uiEvents = [];
   let now = 0;
   let serial = 0;
   const window = {
@@ -30,14 +31,13 @@ function browser(fetchResponse) {
     clearTimeout: (id) => timers.delete(id),
   };
   const context = vm.createContext({
-    AbortController, TextDecoder, window, console,
+    AbortController, TextDecoder, URLSearchParams, window, console,
+    Date: { now: () => now }, performance: { now: () => now },
     addressLoad: null, addressGeneration: 0, connectionTarget: null,
     eventStream: null, reconnectSeconds: 1, reconnectTimer: null, reconnecting: false,
     canLoadImages: false, surfaceFrames: new Map(), lastModelsReachable: true,
     clearSceneImages() {}, scheduleRender() {}, scheduleDraftWrites() {}, syncUrlLocation() {},
-    fetchSessionDiffAndWorktree() {}, teamPath: (id) => `/v1/teams/${id}`,
-    branchPath: (session, branch) => `/v1/sessions/${session}/branches/${branch}`,
-    dispatchAndExecute: (intent) => events.push(intent.type),
+    fetchSessionDiffAndWorktree() {},
     fetch(url, options) {
       calls.push({ url, options, at: now });
       return fetchResponse(url, options);
@@ -48,6 +48,14 @@ function browser(fetchResponse) {
       team_last_seq: () => 0,
       active_session_uid: () => "example",
       active_branch_id: () => "main",
+      active_team_id: () => undefined,
+      set_now_ms() {},
+      dispatch_ui_event_json(raw) {
+        const event = JSON.parse(raw);
+        uiEvents.push(event);
+        events.push(event.type);
+        return JSON.stringify(onUiEvent(event));
+      },
       begin_address_load() {},
       load_snapshot_json() {},
       set_connection_connected() { this.connection = "connected"; return true; },
@@ -59,20 +67,16 @@ function browser(fetchResponse) {
     },
   });
   vm.runInContext([
-    source("function requireSignIn(", "async function fetchTurnDetail("),
-    source("function errorMessage(", "// Sends a command"),
+    source("function jsonBody(", "console.assert(jsonBody("),
+    source("async function dispatchAndExecute(", "async function fetchTurnDetail("),
+    source("async function getText(", "function abortAddressLoad("),
     source("function abortAddressLoad(", "// Open `/btw` streams"),
-    source("async function openSseStream(", "function teamPath("),
-    `async function executeIntent(intent, intentGeneration = addressGeneration) {
-      const activeSid = "example", activeBid = "main";
-      switch (intent.kind) {
-        ${source('    case "reconnect_stream":', '    case "open_team":')}
-        ${source('    case "host_command":', '    case "file_rollback":')}
-      }
-    }`,
+    source("const btwStreams", "let sessionListRequest"),
+    source("async function postJsonWithStatus(", "// The address whose stream"),
+    source("async function openSseStream(", "async function archiveTeam("),
   ].join("\n"), context);
   return {
-    context, calls, events, listeners,
+    context, calls, events, uiEvents, listeners,
     async advance(ms) {
       const end = now + ms;
       while (true) {
@@ -199,4 +203,191 @@ test("HTTP errors, incompatible snapshots and stale actions reach the intended U
     "This action needs a current view. Refresh and try again.",
     "This action belongs to an earlier view. Refresh and try again.",
   ]);
+});
+
+const session = { session_uid: "example" };
+const branch = { ...session, branch_id: "main" };
+const member = { session_uid: "member", team_id: 7 };
+
+test("HTTP intent fences reject stale requests and replies at each address scope", async () => {
+  const cases = [
+    [{ kind: "fetch_fs_dirs", seq: 1 }, ["generation"], "fs_dirs_loaded"],
+    [{ kind: "revoke_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
+    [{ kind: "restore_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
+    [{ kind: "apply_worktree", ...session }, ["generation", "session", "loading"], "apply"],
+    ...["select_model", "set_context_config", "compact"].map((kind) =>
+      [{ kind, ...branch, command: { type: kind } }, ["generation", "session", "branch", "team", "loading"], "command"]),
+    [{ kind: "load_member_patch", ...member }, ["generation", "session", "team", "loading"], "patch"],
+    [{ kind: "load_member_peek", session_uid: "member" }, ["generation", "session", "team", "peek", "loading"], "peek"],
+  ];
+  for (const [intent, blockedBy, settled] of cases) {
+    let body, reading;
+    const { context, events, calls } = browser(() => ({
+      ok: true, status: 200, text() { reading.resolve(); return body.promise; },
+    }));
+    for (const address of ["current", "generation", "session", "branch", "team", "peek", "loading"]) {
+      for (const phase of ["before request", "awaiting response body"]) {
+        if (intent.kind === "load_member_peek" && address === "team" && phase === "before request") continue;
+        body = Promise.withResolvers();
+        reading = Promise.withResolvers();
+        events.length = calls.length = 0;
+        context.addressGeneration = 0;
+        context.addressLoad = null;
+        const onTeam = intent.kind.startsWith("load_member_");
+        Object.assign(context.client, {
+          active_session_uid: () => "example",
+          active_branch_id: () => "main",
+          active_team_id: () => onTeam ? 7 : undefined,
+          active_peek_session_uid: () => "member",
+          handle_apply_patch_result_json: () => { events.push("apply"); return "[]"; },
+          handle_action_response_json: () => events.push("command"),
+          set_team_member_patch: () => events.push("patch"),
+          set_member_peek_json: () => events.push("peek"),
+        });
+        context.loadBranchSnapshot = () => events.push("snapshot");
+        const change = {
+          current() {},
+          generation: () => { context.addressGeneration += 1; },
+          session: () => { context.client.active_session_uid = () => "other"; },
+          branch: () => { context.client.active_branch_id = () => "topic"; },
+          team: () => { context.client.active_team_id = () => onTeam ? 8 : 7; },
+          peek: () => { context.client.active_peek_session_uid = () => "other"; },
+          loading: () => { context.addressLoad = new AbortController(); },
+        }[address];
+        const blocked = blockedBy.includes(address) &&
+          !(address === "session" && onTeam && phase === "before request");
+        const label = `${intent.kind}, ${address}, ${phase}`;
+        if (phase === "before request") change();
+        const running = context.executeIntent(intent, 0);
+        const sent = phase !== "before request" || !blocked;
+        assert.equal(calls.length, Number(sent), label);
+        if (sent) {
+          await reading.promise;
+          if (phase === "awaiting response body") change();
+          body.resolve(JSON.stringify({ dirs: [], session_rules: [], status: "accepted" }));
+        }
+        await running;
+        assert.deepEqual(events, blocked ? [] : settled === "command" ? ["command", "snapshot"] : [settled], label);
+      }
+    }
+  }
+});
+
+test("HTTP 401 settles Wasm pending work before sign-in and suppresses follow-up intents", async () => {
+  const cases = [
+    [{ kind: "revert_session_diff", ...session, request: { path: "file.txt" } }, "handle_revert_diff_result_json"],
+    [{ kind: "undo_session_diff_revert", ...session, undo_id: "undo" }, "handle_undo_diff_revert_result_json"],
+    ...["start_review", "fetch_review", "cancel_review", "set_review_finding"].map((kind) =>
+      [{ kind, ...branch, seq: 1 }, "handle_review_reply_json"]),
+    [{ kind: "search_messages", query: "text", seq: 1 }, "message_search_loaded"],
+    ...["plugin_view_state", "plugin_receipts", "plugin_ui_call"].map((kind) =>
+      [{ kind, ...session, plugin_id: "plugin", op_id: "op", request: 1 }, "plugin_reply"]),
+    [{ kind: "stop_jobs", ...session }, "settle_jobs_json"],
+    [{ kind: "refresh_jobs", ...branch, revision: 1 }, "refresh_jobs_json"],
+    [{ kind: "retire_team_member", ...member }, "settle_team_retire"],
+    [{ kind: "load_member_patch", ...member }, "set_team_member_patch"],
+    [{ kind: "apply_team_member_patch", ...member, dry_run: false }, "handle_apply_patch_result_json"],
+    [{ kind: "apply_worktree", ...session, dry_run: false }, "handle_apply_patch_result_json"],
+    [{ kind: "new_session", cwd: "." }, "session_create_failed"],
+    [{ kind: "check_archive_worktree", ...session }, "handle_archive_check_error"],
+    ...["rollback_preflight", "rollback_undo_preflight"].map((kind) =>
+      [{ kind, ...branch, tip: 1, record: 1 }, "handle_rollback_preflight_error"]),
+    [{ kind: "rollback_diff", ...branch, path: "file.txt", from: "before", to: "current" }, "handle_rollback_diff_json"],
+  ];
+  for (const [intent, handler] of cases) {
+    const replies = Promise.withResolvers();
+    const next = [{ kind: "fetch_fs_dirs" }];
+    const order = [];
+    const { context, calls } = browser(async () => {
+      await replies.promise;
+      return Response.json({ message: "Sign in required." }, { status: 401 });
+    }, (event) => {
+      assert.equal(event.type, handler, intent.kind);
+      if (handler === "message_search_loaded") assert.equal(event.response, null);
+      if (handler === "plugin_reply") assert.equal(event.status, 401);
+      order.push("settled");
+      return next;
+    });
+    const sse = new AbortController();
+    context.eventStream = sse;
+    context.client.active_team_id = () => intent.team_id;
+    context.client[handler] = () => { order.push("settled"); return JSON.stringify(next); };
+    context.client.set_connection_auth_required = () => {
+      assert.equal(sse.signal.aborted, true);
+      order.push("sign-in");
+    };
+    context.loadBranchSnapshot = context.loadTeamSnapshot = () => assert.fail("Unexpected snapshot");
+    const first = context.executeIntent(intent);
+    const duplicate = context.executeIntent(intent);
+    replies.resolve();
+    await Promise.all([first, duplicate]);
+    assert.deepEqual(order, ["settled", "sign-in"], intent.kind);
+    assert.equal(context.addressGeneration, 1, intent.kind);
+    assert.equal(calls.length, 2, intent.kind);
+  }
+});
+
+test("HTTP transport errors settle local work without stopping the main SSE", async () => {
+  const cases = [
+    [{ kind: "revert_session_diff", ...session, request: { rev: 7n } }, "revert"],
+    [{ kind: "plugin_ui_call", ...session, plugin_id: "plugin", args: { rev: 7n } }, "plugin_reply"],
+    [{ kind: "search_messages", seq: 1, query: "text" }, "message_search_loaded"],
+    [{ kind: "fetch_fs_dirs", seq: 1 }, "fs_dirs_loaded"],
+  ];
+  for (const [intent, settled] of cases) {
+    const { context, calls, events, uiEvents } = browser((url) => {
+      if (url === "/events") return stream([], true);
+      throw new TypeError("offline");
+    });
+    context.client.handle_revert_diff_result_json = (uid, ok, status, payload) => {
+      assert.equal(uid, session.session_uid);
+      assert.equal(ok, false);
+      assert.equal(status, 0);
+      assert.match(JSON.parse(payload).message, /offline/);
+      events.push("revert");
+      return "[]";
+    };
+    context.connectStream({ session: "example" }, "/events", 0, () => {});
+    await context.executeIntent(intent);
+    assert.deepEqual(events, [settled]);
+    assert.equal(context.client.connection, "connected");
+    assert.equal(context.addressGeneration, 0);
+    assert.equal(calls[0].options.signal.aborted, false);
+    const request = calls[1].options;
+    assert.equal(request.cache, "no-store");
+    assert.equal(request.credentials, "same-origin");
+    if (intent.request || intent.args) {
+      assert.equal(request.headers["content-type"], "application/json");
+      const body = JSON.parse(request.body);
+      assert.equal((body.args ?? body).rev, 7);
+    }
+    if (settled === "plugin_reply") {
+      assert.equal(uiEvents[0].status, 0);
+      assert.equal(uiEvents[0].payload, "");
+    }
+    if (settled === "fs_dirs_loaded") assert.deepEqual(uiEvents[0].response, { dirs: [] });
+    if (settled === "message_search_loaded") assert.equal(uiEvents[0].response, null);
+    context.closeEventStream();
+  }
+});
+
+test("Rail export, archive checks and job stops can act on a background session", async () => {
+  const { context, events, calls, uiEvents } = browser(() => Response.json({ files: [] }));
+  context.client.handle_archive_diff_check_json = (uid, raw) => {
+    assert.equal(uid, "background");
+    assert.deepEqual(JSON.parse(raw), { files: [] });
+    events.push("archive");
+    return "[]";
+  };
+  const target = { session_uid: "background", branch_id: "main" };
+  await context.executeIntent({ kind: "fetch_export_snapshot", ...target, copy: true, title: "Background" });
+  await context.executeIntent({ kind: "check_archive_worktree", ...target });
+  await context.executeIntent({ kind: "stop_jobs", ...target });
+  assert.deepEqual(events, ["export_snapshot_loaded", "archive", "sessions_stale"]);
+  assert.deepEqual(calls.map(({ url }) => url), [
+    "/v1/sessions/background/branches/main", "/v1/sessions/background/diff", "/v1/sessions/background/jobs/stop",
+  ]);
+  assert.deepEqual(uiEvents[0], {
+    type: "export_snapshot_loaded", snapshot: '{"files":[]}', title: "Background", copy: true,
+  });
 });
