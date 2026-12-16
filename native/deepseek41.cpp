@@ -298,35 +298,8 @@ Array attention_single_row_cohort(const Model& model,
     }
 
     if (ratio > 0 && cfg.is_kv_source(layer)) {
-        const std::string comp = attn_prefix + ".compressor";
-        std::optional<Array> kv, scores;
-        if (ratio == 1) {
-            // The decode companion is selected for up to four rows.
-            if (width <= 4 || !weights.has_fast(comp + ".wkv")) {
-                kv = decode_linear(weights, x, comp + ".wkv", true);
-            }
-        } else if (ratio == 2) {
-            const auto x_f32 = mx::astype(x, mx::float32);
-            kv = linear_f32_rows(x_f32, linear_f32_weight_t(weights, comp + ".wkv"), true);
-            scores = linear_f32_rows(x_f32, linear_f32_weight_t(weights, comp + ".wgate"), true);
-        } else {
-            throw std::invalid_argument("unsupported compress_ratio");
-        }
-
-        for (int i = 0; i < width; ++i) {
-            const bool detach_even = scores && (starts[i] % 2) == 0;
-            auto [kv_row, score_row] = [&]() -> std::pair<Array, std::optional<Array>> {
-                if (detach_even) return gather_owner_row(*kv, *scores, i);
-                auto row = kv
-                    ? mx::slice(*kv, {i, 0}, {i + 1, cfg.head_dim})
-                    : decode_linear(weights, mx::slice(x, {i, 0}, {i + 1, cfg.hidden_size}), comp + ".wkv", true);
-                std::optional<Array> score;
-                if (scores) score = mx::slice(*scores, {i, 0}, {i + 1, cfg.head_dim});
-                return {std::move(row), std::move(score)};
-            }();
-            append_owner_projection(kv_row, score_row ? &*score_row : nullptr, starts[i], layer,
-                                    *sessions[i], weights, attn_prefix, true, inv_freqs, profile_roots);
-        }
+        append_owner_projection_cohort(x, starts, positions, layer, sessions, weights, attn_prefix,
+                                       true, inv_freqs, profile_roots);
         if (profile_roots && !roots.empty()) {
             profile_eval(ProfilePhase::kv_append, roots);
             roots.clear();

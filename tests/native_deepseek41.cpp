@@ -4820,6 +4820,448 @@ void test_single_row_cohort_rollback_zero_ulp() {
     }
 }
 
+void test_single_row_cohort_kv_append_zero_ulp() {
+    auto compare_raw_bytes = [](const Array& a, const Array& b, const std::string& label) {
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        require_true(ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes(),
+                     label + " shape/dtype mismatch");
+        require_true(std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0,
+                     label + " raw bytes diverged");
+    };
+
+    // 1. Production-geometry operator parity (head_dim=512, index_head_dim=128) with MXFP8 projections,
+    //    capacity growth, mixed/all-even/all-odd parities, and ratio-2 pending validation error checks.
+    {
+        Config cfg = Config::mini_4();
+        cfg.hidden_size = 512;
+        cfg.head_dim = 512;
+        cfg.rope_head_dim = 64;
+        cfg.index_head_dim = 128;
+        cfg.global_page_rows = 4;  // Force slab growth during cohort append.
+        cfg.max_position_embeddings = 64;
+
+        Weights weights;
+        uint32_t seed = 9101u;
+        auto add_bf16 = [&](const std::string& key, const mx::Shape& shape, float scale = 0.08f) {
+            insert_tensor(weights, key, synth_array(shape, mx::bfloat16, seed += 97u, scale));
+        };
+        auto add_mxfp8 = [&](const std::string& key, const mx::Shape& shape) {
+            auto w = synth_array(shape, mx::bfloat16, seed += 97u, 0.08f);
+            auto packed = mx::quantize(w, 32, 8, "mxfp8");
+            mx::eval(packed);
+            weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+            weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+            weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+            weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+        };
+        for (const int layer : {1, 2}) {
+            const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+            add_mxfp8(ap + ".compressor.wkv", {cfg.head_dim, cfg.hidden_size});
+            if (cfg.compress_ratio(layer) == 2) {
+                add_mxfp8(ap + ".compressor.wgate", {cfg.head_dim, cfg.hidden_size});
+            }
+            add_bf16(ap + ".compressor.norm.weight", {cfg.head_dim}, 1.0f);
+            add_mxfp8(ap + ".indexer.wk", {cfg.index_head_dim, cfg.head_dim});
+            add_bf16(ap + ".indexer.k_norm.weight", {cfg.index_head_dim}, 1.0f);
+        }
+
+        const rope::LayerInvFreqs rope_freqs(cfg);
+        const std::array<int, 2> owner_layers{1, 2};
+        for (const int width : {1, 2, 4, 16, 32}) {
+            for (const int mode : {0, 1, 2}) {  // 0: mixed even/odd, 1: all even, 2: all odd
+                std::vector<Session> stock_s, batch_s;
+                stock_s.reserve(static_cast<size_t>(width));
+                batch_s.reserve(static_cast<size_t>(width));
+                std::vector<Session*> stock_ptrs, batch_ptrs;
+                std::vector<int> starts(static_cast<size_t>(width));
+                for (int i = 0; i < width; ++i) {
+                    stock_s.emplace_back(cfg);
+                    batch_s.emplace_back(cfg);
+                    stock_ptrs.push_back(&stock_s.back());
+                    batch_ptrs.push_back(&batch_s.back());
+                    const int parity = (mode == 0) ? (i % 2) : (mode == 1 ? 0 : 1);
+                    const int base_pos = 6 + (i % 4) * 2 + parity;
+                    starts[static_cast<size_t>(i)] = base_pos;
+                    // Seed pre-existing rows near page boundary (4) and pending for odd lanes.
+                    for (const int layer : owner_layers) {
+                        const int oidx = cfg.kv_source_index(layer);
+                        const int pre_rows = (i % 3) + 2;
+                        auto pre_main = synth_array({pre_rows, stock_s.back().global_pools[oidx].main_stride()},
+                                                    mx::uint8, 3000u + static_cast<uint32_t>(i * 11 + oidx), 100.0f);
+                        auto pre_idx = synth_array({pre_rows, stock_s.back().global_pools[oidx].index_stride()},
+                                                   mx::uint8, 4000u + static_cast<uint32_t>(i * 11 + oidx), 100.0f);
+                        mx::eval({pre_main, pre_idx});
+                        stock_s.back().global_pools[oidx].append_gpu(pre_main, pre_idx);
+                        batch_s.back().global_pools[oidx].append_gpu(pre_main, pre_idx);
+                        if (cfg.compress_ratio(layer) == 2 && parity == 1) {
+                            auto pkv = synth_array({1, cfg.head_dim}, mx::float32,
+                                                   5000u + static_cast<uint32_t>(i), 0.5f);
+                            auto psc = synth_array({1, cfg.head_dim}, mx::float32,
+                                                   6000u + static_cast<uint32_t>(i), 0.5f);
+                            mx::eval({pkv, psc});
+                            stock_s.back().ratio2_pending[oidx] = {true, base_pos - 1, pkv, psc};
+                            batch_s.back().ratio2_pending[oidx] = {true, base_pos - 1, pkv, psc};
+                        }
+                    }
+                    stock_s.back().cursor = base_pos;
+                    batch_s.back().cursor = base_pos;
+                    stock_s.back().save_step_mark();
+                    batch_s.back().save_step_mark();
+                }
+
+                auto x = synth_array({width, cfg.hidden_size}, mx::bfloat16,
+                                     7000u + static_cast<uint32_t>(width * 7 + mode), 0.35f);
+                mx::eval(x);
+                std::vector<int32_t> pos_i32(starts.begin(), starts.end());
+                Array positions(pos_i32.data(), {width}, mx::int32);
+
+                for (const int layer : owner_layers) {
+                    const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+                    const auto& inv = rope_freqs.for_ratio(cfg.compress_ratio(layer));
+                    append_owner_projection_cohort(x, starts, positions, layer, stock_ptrs, weights, ap,
+                                                   true, inv, nullptr, false);
+                    append_owner_projection_cohort(x, starts, positions, layer, batch_ptrs, weights, ap,
+                                                   true, inv, nullptr, true);
+                }
+
+                std::unordered_set<const void*> pending_bufs, tape_bufs;
+                for (int i = 0; i < width; ++i) {
+                    const std::string tag = "W=" + std::to_string(width) + " mode=" + std::to_string(mode) +
+                                            " lane=" + std::to_string(i);
+                    for (const int layer : owner_layers) {
+                        const int oidx = cfg.kv_source_index(layer);
+                        const auto& sp = stock_s[i].global_pools[oidx];
+                        const auto& bp = batch_s[i].global_pools[oidx];
+                        require_true(sp.length() == bp.length(), tag + " pool length mismatch");
+                        if (sp.length() > 0) {
+                            const auto* ss = sp.page_ptr(0);
+                            const auto* bs = bp.page_ptr(0);
+                            compare_raw_bytes(mx::slice(ss->main_bytes, {0, 0}, {sp.length(), sp.main_stride()}),
+                                              mx::slice(bs->main_bytes, {0, 0}, {bp.length(), bp.main_stride()}),
+                                              tag + " main_bytes");
+                            compare_raw_bytes(mx::slice(ss->index_bytes, {0, 0}, {sp.length(), sp.index_stride()}),
+                                              mx::slice(bs->index_bytes, {0, 0}, {bp.length(), bp.index_stride()}),
+                                              tag + " index_bytes");
+                        }
+                        if (cfg.compress_ratio(layer) == 2) {
+                            const auto& spend = stock_s[i].ratio2_pending[oidx];
+                            const auto& bpend = batch_s[i].ratio2_pending[oidx];
+                            require_true(spend.has_pending == bpend.has_pending &&
+                                             spend.pending_pos == bpend.pending_pos,
+                                         tag + " pending meta mismatch");
+                            if (bpend.has_pending) {
+                                mx::eval({*bpend.kv_f32, *bpend.score_f32});
+                                compare_raw_bytes(*spend.kv_f32, *bpend.kv_f32, tag + " pending kv");
+                                compare_raw_bytes(*spend.score_f32, *bpend.score_f32, tag + " pending score");
+                                require_true(bpend.kv_f32->buffer_size() <= 2 * bpend.kv_f32->nbytes(),
+                                             tag + " pending kv retained batch buffer");
+                                require_true(pending_bufs.insert(bpend.kv_f32->buffer().raw_ptr()).second,
+                                             tag + " pending kv shared buffer");
+                                require_true(pending_bufs.insert(bpend.score_f32->buffer().raw_ptr()).second,
+                                             tag + " pending score shared buffer");
+                            }
+                            const auto& stape = stock_s[i].active_step->ratio2_tape[oidx];
+                            const auto& btape = batch_s[i].active_step->ratio2_tape[oidx];
+                            require_true(stape.size() == btape.size(), tag + " tape size mismatch");
+                            for (size_t t = 0; t < btape.size(); ++t) {
+                                require_true(stape[t].pos == btape[t].pos, tag + " tape pos mismatch");
+                                mx::eval({btape[t].kv_f32, btape[t].score_f32});
+                                compare_raw_bytes(stape[t].kv_f32, btape[t].kv_f32, tag + " tape kv");
+                                compare_raw_bytes(stape[t].score_f32, btape[t].score_f32, tag + " tape score");
+                                require_true(btape[t].kv_f32.buffer_size() <= 2 * btape[t].kv_f32.nbytes(),
+                                             tag + " tape kv retained batch buffer");
+                                require_true(tape_bufs.insert(btape[t].kv_f32.buffer().raw_ptr()).second,
+                                             tag + " tape kv shared buffer");
+                                require_true(tape_bufs.insert(btape[t].score_f32.buffer().raw_ptr()).second,
+                                             tag + " tape score shared buffer");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ratio-2 pending validation errors must throw std::logic_error and leave all lanes untouched.
+        {
+            auto check_throws_untouched = [&](const std::string& name,
+                                              const std::vector<int>& err_starts,
+                                              const std::array<Ratio2Pending, 2>& init_pend) {
+                std::vector<Session> err_s;
+                err_s.emplace_back(cfg);
+                err_s.emplace_back(cfg);
+                err_s[0].ratio2_pending[0] = init_pend[0];
+                err_s[1].ratio2_pending[0] = init_pend[1];
+                std::vector<Session*> ptrs{&err_s[0], &err_s[1]};
+                std::vector<int32_t> pos_v(err_starts.begin(), err_starts.end());
+                Array pos(pos_v.data(), {2}, mx::int32);
+                auto x = synth_array({2, cfg.hidden_size}, mx::bfloat16, 8103u, 0.2f);
+                for (const bool batched : {false, true}) {
+                    bool threw = false;
+                    try {
+                        append_owner_projection_cohort(x, err_starts, pos, 1, ptrs, weights,
+                                                       "language_model.layers.1.attn", true,
+                                                       rope_freqs.for_ratio(2), nullptr, batched);
+                    } catch (const std::logic_error&) {
+                        threw = true;
+                    }
+                    require_true(threw, name + " must throw logic_error");
+                    for (int i = 0; i < 2; ++i) {
+                        require_true(err_s[i].ratio2_pending[0].has_pending == init_pend[i].has_pending &&
+                                         err_s[i].ratio2_pending[0].pending_pos == init_pend[i].pending_pos &&
+                                         err_s[i].global_pools[0].length() == 0,
+                                     name + " mutated lane state on throw");
+                    }
+                }
+            };
+            auto pkv = synth_array({1, cfg.head_dim}, mx::float32, 8101u, 0.5f);
+            auto psc = synth_array({1, cfg.head_dim}, mx::float32, 8102u, 0.5f);
+            mx::eval({pkv, psc});
+            // 1) Odd start missing pending.
+            check_throws_untouched("odd missing pending", {4, 5},
+                                   {Ratio2Pending{}, Ratio2Pending{}});
+            // 2) Even start with unexpected pending.
+            check_throws_untouched("even unexpected pending", {4, 5},
+                                   {Ratio2Pending{true, 3, pkv, psc}, Ratio2Pending{true, 4, pkv, psc}});
+            // 3) Non-adjacent pending at odd start.
+            check_throws_untouched("non-adjacent pending", {4, 5},
+                                   {Ratio2Pending{}, Ratio2Pending{true, 2, pkv, psc}});
+            // 4) Odd start with has_pending=true but missing kv/score arrays.
+            check_throws_untouched("incomplete pending arrays", {4, 5},
+                                   {Ratio2Pending{}, Ratio2Pending{true, 4, std::nullopt, psc}});
+        }
+    }
+
+    // 2. End-to-end mini_4 model decode + rollback + replay logits with MXFP8 indexer.wk and
+    //    compressor.{wkv,wgate}, small page size to exercise capacity growth.
+    {
+        auto cfg = Config::mini_4();
+        cfg.engram_layers.clear();
+        cfg.global_page_rows = 4;
+        auto model = build_mini_model(cfg, 6089u);
+        for (const int layer : {1, 2}) {
+            const std::string ap = model.layer_key(layer) + ".attn";
+            std::vector<std::string> keys{ap + ".compressor.wkv", ap + ".indexer.wk"};
+            if (cfg.compress_ratio(layer) == 2) keys.push_back(ap + ".compressor.wgate");
+            for (const auto& key : keys) {
+                auto packed = mx::quantize(model.weights.get(key + ".weight"), 32, 8, "mxfp8");
+                mx::eval(packed);
+                model.weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+                model.weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+                model.weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+                model.weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+            }
+        }
+        const SnapshotIdentity identity{6089u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        const std::array<int, 4> starts{6, 7, 8, 9};
+        std::array<std::vector<std::vector<uint8_t>>, 4> blocks;
+        std::array<std::vector<uint8_t>, 4> anchors;
+        for (size_t i = 0; i < starts.size(); ++i) {
+            Session s(cfg);
+            std::vector<Session*> single{&s};
+            std::vector<Array> logits;
+            std::vector<int32_t> prompt(static_cast<size_t>(starts[i]));
+            std::iota(prompt.begin(), prompt.end(), 23 + static_cast<int>(i) * 11);
+            forward_prefill_cohort(model, single, {{prompt, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, logits);
+            blocks[i] = export_blocks(s, identity);
+            anchors[i] = export_anchor(s, identity);
+        }
+        for (const int width : {1, 2, 4, 16, 32}) {
+            std::vector<Session> serial, cohort;
+            serial.reserve(static_cast<size_t>(width));
+            cohort.reserve(static_cast<size_t>(width));
+            std::vector<Session*> lanes;
+            std::vector<uint64_t> serial_step, cohort_step;
+            for (int i = 0; i < width; ++i) {
+                const size_t seed = static_cast<size_t>(i) % starts.size();
+                serial.emplace_back(cfg);
+                cohort.emplace_back(cfg);
+                import_snapshot(serial.back(), blocks[seed], anchors[seed], identity);
+                import_snapshot(cohort.back(), blocks[seed], anchors[seed], identity);
+                lanes.push_back(&cohort.back());
+                serial_step.push_back(serial.back().save_step_mark());
+                cohort_step.push_back(cohort.back().save_step_mark());
+            }
+            for (int step = 0; step < 3; ++step) {
+                std::vector<int32_t> tokens(static_cast<size_t>(width));
+                for (int i = 0; i < width; ++i) tokens[i] = (41 + step * 29 + i * 5) % cfg.vocab_size;
+                Array got(0.0f);
+                forward_decode_batch(model, lanes, tokens, nullptr, nullptr, vf::precision::exact, got);
+                for (int i = 0; i < width; ++i) {
+                    Array expected(0.0f);
+                    std::vector<Session*> single{&serial[i]};
+                    forward_decode_batch(model, single, {tokens[i]}, nullptr, nullptr,
+                                         vf::precision::exact, expected);
+                    const auto row = mx::slice(got, {i, 0}, {i + 1, cfg.vocab_size});
+                    require_true(compare_exact_f32(expected, row, "kv_append W=" + std::to_string(width)).equal,
+                                 "kv_append cohort decode logits diverged");
+                }
+            }
+            for (int i = 0; i < width; ++i) {
+                serial[i].rollback_step(serial_step[i]);
+                cohort[i].rollback_step(cohort_step[i]);
+                require_true(export_anchor(cohort[i], identity) == export_anchor(serial[i], identity),
+                             "kv_append rollback anchor diverged");
+            }
+            std::vector<int32_t> replay_tokens(static_cast<size_t>(width));
+            for (int i = 0; i < width; ++i) replay_tokens[i] = (113 + i * 3) % cfg.vocab_size;
+            Array replay_got(0.0f);
+            forward_decode_batch(model, lanes, replay_tokens, nullptr, nullptr, vf::precision::exact, replay_got);
+            for (int i = 0; i < width; ++i) {
+                Array expected(0.0f);
+                std::vector<Session*> single{&serial[i]};
+                forward_decode_batch(model, single, {replay_tokens[i]}, nullptr, nullptr,
+                                     vf::precision::exact, expected);
+                const auto row = mx::slice(replay_got, {i, 0}, {i + 1, cfg.vocab_size});
+                require_true(compare_exact_f32(expected, row, "kv_append replay W=" + std::to_string(width)).equal,
+                             "kv_append replay logits diverged");
+            }
+        }
+    }
+    std::printf("[kv-append cohort] 0-ULP pending/tape/pools, growth, errors, and rollback replay PASSED\n");
+}
+
+void bench_kv_append_cohort() {
+    Config cfg = Config::production_40();
+    cfg.global_page_rows = 256;
+    const std::array<int, 4> owner_layers{2, 8, 14, 20};
+    constexpr int width = 32;  // 16 even + 16 odd -> R = 3*16 + 32 = 80 completed rows/step.
+
+    Weights weights;
+    uint32_t seed = 9901u;
+    auto add_bf16 = [&](const std::string& key, const mx::Shape& shape, float scale = 0.08f) {
+        insert_tensor(weights, key, synth_array(shape, mx::bfloat16, seed += 97u, scale));
+    };
+    auto add_mxfp8 = [&](const std::string& key, const mx::Shape& shape) {
+        auto w = synth_array(shape, mx::bfloat16, seed += 97u, 0.08f);
+        auto packed = mx::quantize(w, 32, 8, "mxfp8");
+        mx::eval(packed);
+        weights.tensors.insert_or_assign(key + ".weight", std::move(packed[0]));
+        weights.tensors.insert_or_assign(key + ".scales", std::move(packed[1]));
+        weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+        weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+    };
+    for (const int layer : owner_layers) {
+        const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+        add_mxfp8(ap + ".compressor.wkv", {cfg.head_dim, cfg.hidden_size});
+        if (cfg.compress_ratio(layer) == 2) {
+            add_mxfp8(ap + ".compressor.wgate", {cfg.head_dim, cfg.hidden_size});
+        }
+        add_bf16(ap + ".compressor.norm.weight", {cfg.head_dim}, 1.0f);
+        add_mxfp8(ap + ".indexer.wk", {cfg.index_head_dim, cfg.head_dim});
+        add_bf16(ap + ".indexer.k_norm.weight", {cfg.index_head_dim}, 1.0f);
+    }
+
+    const rope::LayerInvFreqs rope_freqs(cfg);
+    std::vector<Array> x_layers;
+    x_layers.reserve(owner_layers.size());
+    for (size_t li = 0; li < owner_layers.size(); ++li) {
+        x_layers.push_back(synth_array({width, cfg.hidden_size}, mx::bfloat16,
+                                       8001u + static_cast<uint32_t>(li), 0.25f));
+    }
+    mx::eval(x_layers);
+
+    std::vector<int> starts(width);
+    std::vector<int32_t> pos_i32(width);
+    for (int i = 0; i < width; ++i) {
+        starts[i] = 128 + (i % 2);  // 16 even (128), 16 odd (129)
+        pos_i32[i] = starts[i];
+    }
+    Array positions(pos_i32.data(), {width}, mx::int32);
+
+    std::vector<Session> sessions;
+    sessions.reserve(width);
+    std::vector<Session*> ptrs;
+    std::vector<std::array<Ratio2Pending, 4>> initial_pending(width);
+    for (int i = 0; i < width; ++i) {
+        sessions.emplace_back(cfg);
+        ptrs.push_back(&sessions.back());
+        for (size_t li = 0; li < owner_layers.size(); ++li) {
+            const int layer = owner_layers[li];
+            const int oidx = cfg.kv_source_index(layer);
+            auto pre_main = mx::zeros({16, sessions.back().global_pools[oidx].main_stride()}, mx::uint8);
+            auto pre_idx = mx::zeros({16, sessions.back().global_pools[oidx].index_stride()}, mx::uint8);
+            mx::eval({pre_main, pre_idx});
+            sessions.back().global_pools[oidx].append_gpu(pre_main, pre_idx);
+            if (cfg.compress_ratio(layer) == 2 && (starts[i] % 2) == 1) {
+                auto pkv = synth_array({1, cfg.head_dim}, mx::float32,
+                                       9000u + static_cast<uint32_t>(i * 7 + li), 0.5f);
+                auto psc = synth_array({1, cfg.head_dim}, mx::float32,
+                                       9500u + static_cast<uint32_t>(i * 7 + li), 0.5f);
+                mx::eval({pkv, psc});
+                initial_pending[i][oidx] = {true, starts[i] - 1, pkv, psc};
+            }
+        }
+    }
+
+    auto reset_state = [&] {
+        for (int i = 0; i < width; ++i) {
+            for (const int layer : owner_layers) {
+                const int oidx = cfg.kv_source_index(layer);
+                sessions[i].global_pools[oidx].truncate(16);
+                sessions[i].ratio2_pending[oidx] = initial_pending[i][oidx];
+            }
+        }
+    };
+
+    auto measure = [&](bool batched) {
+        reset_state();
+        std::vector<Array> roots;
+        roots.reserve(width * 10);
+        mx::synchronize();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t li = 0; li < owner_layers.size(); ++li) {
+            const int layer = owner_layers[li];
+            const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
+            append_owner_projection_cohort(x_layers[li], starts, positions, layer, ptrs, weights, ap,
+                                           true, rope_freqs.for_ratio(cfg.compress_ratio(layer)),
+                                           nullptr, batched);
+        }
+        for (int i = 0; i < width; ++i) {
+            for (const int layer : owner_layers) {
+                const int oidx = cfg.kv_source_index(layer);
+                const auto* slab = sessions[i].global_pools[oidx].page_ptr(0);
+                roots.push_back(slab->main_bytes);
+                roots.push_back(slab->index_bytes);
+                if (sessions[i].ratio2_pending[oidx].has_pending) {
+                    roots.push_back(*sessions[i].ratio2_pending[oidx].kv_f32);
+                    roots.push_back(*sessions[i].ratio2_pending[oidx].score_f32);
+                }
+            }
+        }
+        mx::eval(roots);
+        mx::synchronize();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    for (int w = 0; w < 3; ++w) {
+        measure(false);
+        measure(true);
+    }
+    constexpr int pairs = 10;
+    std::array<double, pairs> stock_ms{}, batch_ms{};
+    for (int i = 0; i < pairs; ++i) {
+        const bool ab = (i % 2) == 0;
+        if (ab) {
+            stock_ms[i] = measure(false);
+            batch_ms[i] = measure(true);
+        } else {
+            batch_ms[i] = measure(true);
+            stock_ms[i] = measure(false);
+        }
+        std::printf("kv_append W=32 R=80 %s sample=%d stock=%.4f batched=%.4f ms/step\n",
+                    ab ? "AB" : "BA", i + 1, stock_ms[i], batch_ms[i]);
+    }
+    std::sort(stock_ms.begin(), stock_ms.end());
+    std::sort(batch_ms.begin(), batch_ms.end());
+    const double stock_med = (stock_ms[4] + stock_ms[5]) * 0.5;
+    const double batch_med = (batch_ms[4] + batch_ms[5]) * 0.5;
+    std::printf("kv_append W=32 R=80 median stock=%.4f batched=%.4f delta=%.4f (%.2f%%) ms/step\n",
+                stock_med, batch_med, stock_med - batch_med, (stock_med - batch_med) / stock_med * 100.0);
+}
+
 void test_single_row_indexer_topk_batching_zero_ulp() {
     auto cfg = Config::mini_4();
     cfg.engram_layers.clear();
@@ -6101,6 +6543,14 @@ int main(int argc, char** argv) {
             test_single_row_indexer_topk_batching_zero_ulp();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--kv-append-cohort") {
+            test_single_row_cohort_kv_append_zero_ulp();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-kv-append-cohort") {
+            bench_kv_append_cohort();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
@@ -6125,6 +6575,7 @@ int main(int argc, char** argv) {
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
         test_single_row_cohort_rollback_zero_ulp();
+        test_single_row_cohort_kv_append_zero_ulp();
         test_single_row_indexer_topk_batching_zero_ulp();
         test_sampled_copy_residual_distribution();
         test_gate_a_official_oracle();

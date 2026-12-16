@@ -1073,6 +1073,17 @@ inline std::pair<Array, Array> gather_owner_row(const Array& kv, const Array& sc
     return {mx::take(kv, index, 0), mx::take(scores, index, 0)};
 }
 
+inline void validate_ratio2_pending(const Ratio2Pending& pend, int start_pos) {
+    if ((start_pos % 2) != 0) {
+        if (!pend.has_pending || pend.pending_pos != start_pos - 1 ||
+            !pend.kv_f32.has_value() || !pend.score_f32.has_value()) {
+            throw std::logic_error("ratio-2 compressor missing adjacent even pending token");
+        }
+    } else if (pend.has_pending) {
+        throw std::logic_error("ratio-2 compressor unexpected pending token at even position");
+    }
+}
+
 inline void append_owner_projection(const Array& kv_new,
                                     const Array* scores,
                                     int start_pos,
@@ -1101,10 +1112,8 @@ inline void append_owner_projection(const Array& kv_new,
     } else {
         const Array& sc_new = *scores;
 
+        validate_ratio2_pending(pend, start_pos);
         const bool had_pending = pend.has_pending;
-        if (had_pending && pend.pending_pos != start_pos - 1) {
-            throw std::logic_error("ratio-2 compressor missing adjacent even pending token");
-        }
         Array kv_all = had_pending ? mx::concatenate({*pend.kv_f32, kv_new}, 0) : kv_new;
         Array sc_all = had_pending ? mx::concatenate({*pend.score_f32, sc_new}, 0) : sc_new;
         const int total_rows = seqlen + (had_pending ? 1 : 0);
@@ -1174,6 +1183,206 @@ inline void append_owner_projection(const Array& kv_new,
     if (active_profile) {
         const auto* slab = pool.page_ptr(0);
         profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
+    }
+}
+
+// VESPERFORGE_DSV41_BATCH_KV_APPEND=0 selects the per-lane owner append path for an A/B run.
+inline bool batch_kv_append_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_DSV41_BATCH_KV_APPEND");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+// Batched single-row owner KV append. Strict 0-ULP requires exact_lanes == true.
+inline void append_owner_projection_cohort(const Array& x,
+                                           const std::vector<int>& starts,
+                                           const Array& positions,
+                                           int layer,
+                                           const std::vector<Session*>& sessions,
+                                           const Weights& weights,
+                                           const std::string& attn_prefix,
+                                           bool exact_lanes,
+                                           const Array& inv_freqs,
+                                           std::vector<Array>* profile_roots = nullptr,
+                                           bool batch_append = batch_kv_append_enabled()) {
+    const int width = x.shape(0);
+    if (width <= 0) return;
+    const Config& cfg = sessions[0]->config;
+    const int owner_idx = cfg.kv_source_index(layer);
+    const int ratio = cfg.compress_ratio(layer);
+    const std::string comp = attn_prefix + ".compressor";
+    const std::string idx_p = attn_prefix + ".indexer";
+
+    if (ratio == 2) {
+        for (int i = 0; i < width; ++i) {
+            const auto& pend = sessions[static_cast<size_t>(i)]->ratio2_pending[static_cast<size_t>(owner_idx)];
+            validate_ratio2_pending(pend, starts[i]);
+        }
+    }
+
+    std::optional<Array> kv, scores;
+    if (ratio == 1) {
+        // The decode companion is selected for up to four rows.
+        if (width <= 4 || !weights.has_fast(comp + ".wkv")) {
+            kv = decode_linear(weights, x, comp + ".wkv", exact_lanes);
+        }
+    } else if (ratio == 2) {
+        const auto x_f32 = mx::astype(x, mx::float32);
+        kv = linear_f32_rows(x_f32, linear_f32_weight_t(weights, comp + ".wkv"), exact_lanes);
+        scores = linear_f32_rows(x_f32, linear_f32_weight_t(weights, comp + ".wgate"), exact_lanes);
+    } else {
+        throw std::invalid_argument("unsupported compress_ratio");
+    }
+
+    if (!batch_append || !exact_lanes || width == 1) {
+        for (int i = 0; i < width; ++i) {
+            const bool detach_even = scores && (starts[i] % 2) == 0;
+            auto [kv_row, score_row] = [&]() -> std::pair<Array, std::optional<Array>> {
+                if (detach_even) return gather_owner_row(*kv, *scores, i);
+                auto row = kv
+                    ? mx::slice(*kv, {i, 0}, {i + 1, cfg.head_dim})
+                    : decode_linear(weights, mx::slice(x, {i, 0}, {i + 1, cfg.hidden_size}),
+                                    comp + ".wkv", exact_lanes);
+                std::optional<Array> score;
+                if (scores) score = mx::slice(*scores, {i, 0}, {i + 1, cfg.head_dim});
+                return {std::move(row), std::move(score)};
+            }();
+            append_owner_projection(kv_row, score_row ? &*score_row : nullptr, starts[i], layer,
+                                    *sessions[static_cast<size_t>(i)], weights, attn_prefix,
+                                    exact_lanes, inv_freqs, profile_roots);
+        }
+        return;
+    }
+
+    struct PendingUpdate {
+        int lane;
+        int start_pos;
+        Array kv_row;
+        Array score_row;
+    };
+    std::vector<PendingUpdate> pending_updates;
+    std::vector<int> completed_lanes;
+    std::optional<Array> latent;
+    Array group_positions(0);
+
+    if (ratio == 1) {
+        if (!kv.has_value()) {
+            std::vector<Array> rows;
+            rows.reserve(static_cast<size_t>(width));
+            for (int i = 0; i < width; ++i) {
+                rows.push_back(decode_linear(weights, mx::slice(x, {i, 0}, {i + 1, cfg.hidden_size}),
+                                             comp + ".wkv", exact_lanes));
+            }
+            kv = mx::concatenate(rows, 0);
+        }
+        completed_lanes.resize(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) completed_lanes[static_cast<size_t>(i)] = i;
+        latent = rms_norm(*kv, weights.get(comp + ".norm.weight"), cfg.norm_eps);
+        group_positions = positions;
+    } else {
+        std::vector<Array> old_kvs, old_scs;
+        std::vector<int32_t> group_pos_vals;
+        completed_lanes.reserve(static_cast<size_t>(width));
+        pending_updates.reserve(static_cast<size_t>(width));
+        old_kvs.reserve(static_cast<size_t>(width));
+        old_scs.reserve(static_cast<size_t>(width));
+        group_pos_vals.reserve(static_cast<size_t>(width));
+
+        for (int i = 0; i < width; ++i) {
+            const auto& pend = sessions[static_cast<size_t>(i)]->ratio2_pending[static_cast<size_t>(owner_idx)];
+            const int start_pos = starts[i];
+            if ((start_pos % 2) != 0) {
+                completed_lanes.push_back(i);
+                old_kvs.push_back(*pend.kv_f32);
+                old_scs.push_back(*pend.score_f32);
+                group_pos_vals.push_back(static_cast<int32_t>(start_pos - 1));
+            } else {
+                auto [kv_row, sc_row] = gather_owner_row(*kv, *scores, i);
+                pending_updates.push_back({i, start_pos, std::move(kv_row), std::move(sc_row)});
+            }
+        }
+
+        const int completed = static_cast<int>(completed_lanes.size());
+        if (completed > 0) {
+            Array old_kv = (completed == 1) ? old_kvs[0] : mx::concatenate(old_kvs, 0);
+            Array old_sc = (completed == 1) ? old_scs[0] : mx::concatenate(old_scs, 0);
+            Array new_kv(0.0f), new_sc(0.0f);
+            if (completed == width) {
+                new_kv = *kv;
+                new_sc = *scores;
+            } else if (completed == 1) {
+                const int lane = completed_lanes[0];
+                new_kv = mx::slice(*kv, {lane, 0}, {lane + 1, cfg.head_dim});
+                new_sc = mx::slice(*scores, {lane, 0}, {lane + 1, cfg.head_dim});
+            } else {
+                const Array idx(completed_lanes.data(), {completed}, mx::int32);
+                new_kv = mx::take(*kv, idx, 0);
+                new_sc = mx::take(*scores, idx, 0);
+            }
+            auto kv_pairs = mx::stack({old_kv, new_kv}, 1);
+            auto sc_pairs = mx::stack({old_sc, new_sc}, 1);
+            auto weights_sm = mx::softmax(sc_pairs, 1);
+            auto pooled_f32 = mx::sum(mx::multiply(kv_pairs, weights_sm), 1);
+            latent = rms_norm(mx::astype(pooled_f32, mx::bfloat16),
+                              weights.get(comp + ".norm.weight"), cfg.norm_eps);
+            group_positions = Array(group_pos_vals.data(), {completed}, mx::int32);
+        }
+    }
+
+    std::optional<Array> idx_packed;
+    std::optional<Array> main_packed;
+    if (latent.has_value()) {
+        // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
+        auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
+                              weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
+        idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, group_positions, cfg.rope_head_dim, false);
+        idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
+
+        // 2. Main global KV -> RoPE at g*ratio -> FP4 (gs=16 E4M3).
+        auto main_kv = rope::apply_partial_traditional_gpu(*latent, inv_freqs, group_positions, cfg.rope_head_dim, false);
+        main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
+    }
+
+    // Publish lane state only after all validation and compute graphs succeed.
+    for (auto& upd : pending_updates) {
+        auto& session = *sessions[static_cast<size_t>(upd.lane)];
+        auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
+        pend.has_pending = true;
+        pend.pending_pos = upd.start_pos;
+        pend.kv_f32 = upd.kv_row;
+        pend.score_f32 = upd.score_row;
+        if (session.active_step) {
+            session.record_ratio2_tape_gpu(static_cast<size_t>(owner_idx), upd.start_pos, upd.kv_row, upd.score_row);
+        }
+        if (active_profile) {
+            profile_lane_roots(ProfilePhase::kv_append, profile_roots, *pend.kv_f32, *pend.score_f32);
+        }
+    }
+
+    if (!main_packed.has_value()) return;
+    const int completed = static_cast<int>(completed_lanes.size());
+    const int main_stride = main_packed->shape(1);
+    const int idx_stride = idx_packed->shape(1);
+    for (int k = 0; k < completed; ++k) {
+        auto& session = *sessions[static_cast<size_t>(completed_lanes[static_cast<size_t>(k)])];
+        auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
+        const Array main_row = (completed == 1)
+            ? *main_packed
+            : mx::slice(*main_packed, {k, 0}, {k + 1, main_stride});
+        const Array idx_row = (completed == 1)
+            ? *idx_packed
+            : mx::slice(*idx_packed, {k, 0}, {k + 1, idx_stride});
+        pool.append_gpu(main_row, idx_row);
+        if (ratio == 2) {
+            auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
+            pend.has_pending = false;
+            pend.pending_pos = -1;
+            pend.kv_f32.reset();
+            pend.score_f32.reset();
+        }
+        if (active_profile) {
+            const auto* slab = pool.page_ptr(0);
+            profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
+        }
     }
 }
 
