@@ -1,0 +1,577 @@
+// DeepSeek-V4.1 shared_experts (w1 + w3 + SwiGLU) parity tests and 40-layer cold-DRAM probes.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     tests/native_dsv41_shared_ffn.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//     -framework Foundation -framework Metal -framework Accelerate \
+//     -o /tmp/native_dsv41_shared_ffn
+//   /tmp/native_dsv41_shared_ffn
+//   /tmp/native_dsv41_shared_ffn --bench-ab
+
+#include "deepseek41_block.hpp"
+#include "dsv41_shared_ffn.hpp"
+#include "row_exact_qmv.hpp"
+
+#include <mlx/backend/metal/device.h>
+#include <mlx/primitives.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+using mx::array;
+
+class GpuEndMarker : public mx::UnaryPrimitive {
+public:
+    GpuEndMarker(mx::Stream stream, std::shared_ptr<std::promise<double>> end_p)
+        : UnaryPrimitive(stream), end_(std::move(end_p)) {}
+
+    void eval_cpu(const std::vector<array>& in, array& out) override {
+        out.copy_shared_buffer(in.front());
+        end_->set_value(0.0);
+    }
+
+    void eval_gpu(const std::vector<array>& in, array& out) override {
+        out.copy_shared_buffer(in.front());
+        mx::metal::get_command_encoder(stream()).get_command_buffer()->addCompletedHandler(
+            [end = end_](MTL::CommandBuffer* buf) { end->set_value(buf->GPUEndTime()); });
+    }
+
+    const char* name() const override { return "Dsv41SharedFfnGpuEndMarker"; }
+
+private:
+    std::shared_ptr<std::promise<double>> end_;
+};
+
+double bench_40l_ms(const std::function<std::vector<array>()>& fn, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) {
+        auto outs = fn();
+        mx::eval(outs);
+    }
+    mx::synchronize();
+    const auto stream = mx::default_stream(mx::Device::gpu);
+    std::vector<double> times;
+    times.reserve(static_cast<size_t>(iters));
+    for (int it = 0; it < iters; ++it) {
+        auto outs = fn();
+        auto start_p = std::make_shared<std::promise<double>>();
+        auto end_p = std::make_shared<std::promise<double>>();
+        auto start_f = start_p->get_future();
+        auto end_f = end_p->get_future();
+        mx::metal::get_command_encoder(stream).get_command_buffer()->addCompletedHandler(
+            [start_p](MTL::CommandBuffer* buf) { start_p->set_value(buf->GPUStartTime()); });
+        auto shape = outs.front().shape();
+        auto dtype = outs.front().dtype();
+        array marker(std::move(shape), dtype, std::make_shared<GpuEndMarker>(stream, end_p), std::move(outs));
+        mx::eval(marker);
+        const double s = start_f.get();
+        const double e = end_f.get();
+        if (s > 0.0 && e >= s) {
+            times.push_back((e - s) * 1e3);
+        }
+    }
+    std::sort(times.begin(), times.end());
+    return times.empty() ? 0.0 : times[times.size() / 2];
+}
+
+struct QuantLinear {
+    array w;
+    array s;
+    array b;
+};
+
+struct SharedLayer {
+    QuantLinear w1;
+    QuantLinear w3;
+    QuantLinear w2;
+};
+
+QuantLinear make_quant_linear(int out_dim, int in_dim, int group, int bits, uint64_t seed) {
+    auto key = mx::random::key(seed);
+    auto wf = mx::astype(mx::random::normal({out_dim, in_dim}, mx::float32, 0.0f, 0.05f, key),
+                         mx::bfloat16);
+    auto q = mx::quantize(wf, group, bits, "affine");
+    mx::eval(q[0], q[1], q[2]);
+    return {q[0], q[1], q[2]};
+}
+
+array make_distinct_lanes_bf16(int lanes, int cols, uint64_t seed) {
+    std::vector<array> rows;
+    rows.reserve(static_cast<size_t>(lanes));
+    for (int l = 0; l < lanes; ++l) {
+        auto key = mx::random::key(seed + static_cast<uint64_t>(l) * 9973u);
+        auto u = mx::random::normal({1, cols}, mx::float32, 0.0f, 1.0f, key);
+        auto idx = mx::arange(cols, mx::int32);
+        auto spike = mx::equal(mx::remainder(idx + array(l * 5), array(19)), array(0));
+        const float scale = std::ldexp(1.0f, 2 + (l % 6));
+        auto row = mx::where(spike, u * array(scale), u * array(0.125f * static_cast<float>((l % 8) + 1)));
+        rows.push_back(mx::astype(row, mx::bfloat16));
+    }
+    return mx::contiguous(mx::concatenate(std::move(rows), 0));
+}
+
+struct BitDiff {
+    size_t count = 0;
+    int max_ulp = 0;
+    size_t first_idx = 0;
+    uint16_t first_a = 0;
+    uint16_t first_b = 0;
+};
+
+BitDiff compare_bf16_exact(const array& a_in, const array& b_in) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    auto b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval(a, b);
+    if (a.shape() != b.shape()) {
+        throw std::runtime_error("BF16 shape mismatch");
+    }
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    BitDiff diff;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (pa[i] != pb[i]) {
+            const bool a_nan = (pa[i] & 0x7fffu) > 0x7f80u;
+            const bool b_nan = (pb[i] & 0x7fffu) > 0x7f80u;
+            if (a_nan && b_nan) {
+                continue;
+            }
+            if (diff.count == 0) {
+                diff.first_idx = i;
+                diff.first_a = pa[i];
+                diff.first_b = pb[i];
+            }
+            ++diff.count;
+            auto ordered = [](uint16_t u) -> int32_t {
+                return (u & 0x8000u) ? -static_cast<int32_t>(u & 0x7fffu) : static_cast<int32_t>(u);
+            };
+            const int ulp = std::abs(ordered(pa[i]) - ordered(pb[i]));
+            if (ulp > diff.max_ulp) diff.max_ulp = ulp;
+        }
+    }
+    return diff;
+}
+
+array run_linear_mode(const array& x, const QuantLinear& q, int group, int bits, bool exact_lanes) {
+    if (!exact_lanes) {
+        return mx::quantized_matmul(x, q.w, q.s, q.b, true, group, bits);
+    }
+    if (x.shape(0) >= 2 && vf::row_exact_qmv::enabled()) {
+        if (auto out = vf::row_exact_qmv::project(x, q.w, q.s, q.b, group, bits, false)) {
+            return *out;
+        }
+    }
+    if (x.shape(0) == 1) {
+        return mx::quantized_matmul(x, q.w, q.s, q.b, true, group, bits);
+    }
+    auto lanes = mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(q.w, 0),
+                                      mx::expand_dims(q.s, 0), mx::expand_dims(q.b, 0),
+                                      true, group, bits);
+    return mx::squeeze(lanes, 1);
+}
+
+array run_stock_w13_swiglu(const array& x,
+                           const QuantLinear& w1,
+                           const QuantLinear& w3,
+                           int group,
+                           int bits,
+                           float limit) {
+    auto g = run_linear_mode(x, w1, group, bits, true);
+    auto u = run_linear_mode(x, w3, group, bits, true);
+    return vf::dsv41::swiglu_clamped_bf16(g, u, limit, mx::bfloat16);
+}
+
+void assert_zero_ulp(const char* label, const array& ref, const array& got) {
+    const auto d = compare_bf16_exact(ref, got);
+    if (d.count != 0) {
+        std::fprintf(stderr,
+                     "FAIL %s: %zu diffs (max_ulp=%d first_idx=%zu ref=0x%04x got=0x%04x)\n",
+                     label, d.count, d.max_ulp, d.first_idx, d.first_a, d.first_b);
+        std::exit(1);
+    }
+}
+
+void run_parity_tests() {
+    std::printf("Running 0-ULP parity tests for dsv41_shared_ffn...\n");
+
+    // 1. Main width and bit-width matrix (W = 1 bypass, W = 2, 4, 7, 16, 32, 64; bits = 4, 8; limit = 7.0 and 0.0).
+    for (int bits : {4, 8}) {
+        const int k = 1024;
+        const int n = 260;  // Non-power-of-two N.
+        const int group = 64;
+        auto w1 = make_quant_linear(n, k, group, bits, 1001u + bits);
+        auto w3 = make_quant_linear(n, k, group, bits, 2001u + bits);
+
+        // W = 1 stays on stock MLX qmv_fast.
+        {
+            auto x1 = make_distinct_lanes_bf16(1, k, 2900u + bits);
+            auto bypassed = vf::dsv41::shared_ffn::project_w13_swiglu(
+                x1, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, group, bits, 7.0f);
+            if (bypassed) {
+                throw std::runtime_error("W=1 must bypass fused shared_ffn kernel");
+            }
+        }
+
+        for (int w : {2, 4, 7, 16, 32, 64}) {
+            auto x = make_distinct_lanes_bf16(w, k, 3000u + w * 17 + bits);
+            for (float lim : {7.0f, 0.0f}) {
+                auto ref = run_stock_w13_swiglu(x, w1, w3, group, bits, lim);
+                auto got = vf::dsv41::shared_ffn::project_w13_swiglu(
+                    x, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, group, bits, lim);
+                if (!got) {
+                    throw std::runtime_error("project_w13_swiglu unexpectedly returned nullopt");
+                }
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "b%d_g%d_W%d_lim%.1f", bits, group, w, lim);
+                assert_zero_ulp(buf, ref, *got);
+
+                // Also verify each row matches singleton M=1 MLX qmv_fast at 0 ULP.
+                if (w <= 16) {
+                    std::vector<array> single_rows;
+                    single_rows.reserve(static_cast<size_t>(w));
+                    for (int r = 0; r < w; ++r) {
+                        auto xr = mx::slice(x, {r, 0}, {r + 1, k});
+                        auto g1 = mx::quantized_matmul(xr, w1.w, w1.s, w1.b, true, group, bits);
+                        auto u1 = mx::quantized_matmul(xr, w3.w, w3.s, w3.b, true, group, bits);
+                        single_rows.push_back(vf::dsv41::swiglu_clamped_bf16(g1, u1, lim, mx::bfloat16));
+                    }
+                    auto ref_m1 = mx::concatenate(std::move(single_rows), 0);
+                    std::snprintf(buf, sizeof(buf), "m1_b%d_g%d_W%d_lim%.1f", bits, group, w, lim);
+                    assert_zero_ulp(buf, ref_m1, *got);
+                }
+            }
+        }
+    }
+
+    // 2. Odd-offset sliced input (2-byte aligned device pointer) for packed_bfloat4 alignment safety.
+    for (int bits : {4, 8}) {
+        const int k = 512;
+        const int n = 131;  // Odd N to exercise partial tail guard.
+        const int group = 64;
+        auto w1 = make_quant_linear(n, k, group, bits, 5001u + bits);
+        auto w3 = make_quant_linear(n, k, group, bits, 6001u + bits);
+
+        for (int w : {2, 4, 16}) {
+            auto flat = mx::contiguous(mx::astype(
+                mx::random::normal({w * k + 3}, mx::float32, 0.0f, 1.0f, mx::random::key(7000u + w + bits)),
+                mx::bfloat16));
+            mx::eval(flat);
+            auto x_odd = mx::reshape(mx::slice(flat, {1}, {1 + w * k}), {w, k});
+            auto ref = run_stock_w13_swiglu(x_odd, w1, w3, group, bits, 7.0f);
+            auto got = vf::dsv41::shared_ffn::project_w13_swiglu(
+                x_odd, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, group, bits, 7.0f);
+            if (!got) {
+                throw std::runtime_error("odd-offset slice returned nullopt");
+            }
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "odd_offset_b%d_W%d", bits, w);
+            assert_zero_ulp(buf, ref, *got);
+        }
+    }
+
+    // 3. Group sizes 32 and 128 parity.
+    for (int group : {32, 128}) {
+        for (int bits : {4, 8}) {
+            const int k = 512;
+            const int n = 128;
+            auto w1 = make_quant_linear(n, k, group, bits, 8001u + group + bits);
+            auto w3 = make_quant_linear(n, k, group, bits, 9001u + group + bits);
+            auto x = make_distinct_lanes_bf16(4, k, 9500u + group + bits);
+            auto ref = run_stock_w13_swiglu(x, w1, w3, group, bits, 7.0f);
+            auto got = vf::dsv41::shared_ffn::project_w13_swiglu(
+                x, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, group, bits, 7.0f);
+            if (!got) {
+                throw std::runtime_error("group 32/128 returned nullopt");
+            }
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "group%d_b%d_W4", group, bits);
+            assert_zero_ulp(buf, ref, *got);
+        }
+    }
+
+    // 4. Production shape N=2304, K=5120 at W=4, 16, 32 for 4-bit and 8-bit.
+    for (int bits : {4, 8}) {
+        auto w1 = make_quant_linear(2304, 5120, 64, bits, 11001u + bits);
+        auto w3 = make_quant_linear(2304, 5120, 64, bits, 12001u + bits);
+        for (int w : {4, 16, 32}) {
+            auto x = make_distinct_lanes_bf16(w, 5120, 13000u + w + bits);
+            auto ref = run_stock_w13_swiglu(x, w1, w3, 64, bits, 7.0f);
+            auto got = vf::dsv41::shared_ffn::project_w13_swiglu(
+                x, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, 64, bits, 7.0f);
+            if (!got) {
+                throw std::runtime_error("production shape returned nullopt");
+            }
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "prod_b%d_W%d", bits, w);
+            assert_zero_ulp(buf, ref, *got);
+        }
+    }
+
+    // 5. Weights dispatch integration and use_verify_nax / W=1 bypass checks.
+    {
+        vf::Weights weights;
+        auto w1 = make_quant_linear(128, 512, 64, 4, 14001u);
+        auto w3 = make_quant_linear(128, 512, 64, 4, 14002u);
+        const std::string sp = "layers.0.ffn.shared_experts";
+        weights.tensors.emplace(sp + ".w1.weight", w1.w);
+        weights.tensors.emplace(sp + ".w1.scales", w1.s);
+        weights.tensors.emplace(sp + ".w1.biases", w1.b);
+        weights.tensors.emplace(sp + ".w3.weight", w3.w);
+        weights.tensors.emplace(sp + ".w3.scales", w3.s);
+        weights.tensors.emplace(sp + ".w3.biases", w3.b);
+        weights.overrides[sp + ".w1"] = {64, 4};
+        weights.overrides[sp + ".w3"] = {64, 4};
+        auto x = make_distinct_lanes_bf16(4, 512, 14003u);
+        auto ref = run_stock_w13_swiglu(x, w1, w3, 64, 4, 7.0f);
+        auto got = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x, sp, 7.0f, true, false);
+        if (!got) {
+            throw std::runtime_error("project_shared_w13_swiglu returned nullopt on supported weights");
+        }
+        assert_zero_ulp("weights_dispatch_b4_W4", ref, *got);
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x, sp, 7.0f, true, true)) {
+            throw std::runtime_error("project_shared_w13_swiglu must bypass when use_verify_nax is true");
+        }
+        auto x1 = make_distinct_lanes_bf16(1, 512, 14004u);
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x1, sp, 7.0f, true, false)) {
+            throw std::runtime_error("project_shared_w13_swiglu must bypass at W=1");
+        }
+        auto x2 = make_distinct_lanes_bf16(2, 512, 14005u);
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x2, sp, 7.0f, true, false)) {
+            throw std::runtime_error("project_shared_w13_swiglu must bypass at W=2");
+        }
+    }
+
+    // 6. Small scale/bias tensor (N=1, K=512, GS=128 -> 4 elements, bound to constant address space).
+    for (int bits : {4, 8}) {
+        const int n = 1;
+        const int k = 512;
+        const int group = 128;
+        auto w1 = make_quant_linear(n, k, group, bits, 15001u + bits);
+        auto w3 = make_quant_linear(n, k, group, bits, 15101u + bits);
+        auto x = make_distinct_lanes_bf16(4, k, 15201u + bits);
+        auto ref = run_stock_w13_swiglu(x, w1, w3, group, bits, 7.0f);
+        auto got = vf::dsv41::shared_ffn::project_w13_swiglu(
+            x, w1.w, w1.s, w1.b, w3.w, w3.s, w3.b, group, bits, 7.0f);
+        if (!got) {
+            throw std::runtime_error("small constant-address-space scale/bias case returned nullopt");
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "const_addr_N1_K512_g128_b%d", bits);
+        assert_zero_ulp(buf, ref, *got);
+    }
+
+    // 7. End-to-end moe_forward_routed check toggling VESPERFORGE_DSV41_SHARED_FFN_FUSED=0/1.
+    for (int bits : {4, 8}) {
+        vf::precision::Context ctx{};
+        ctx.phase = vf::precision::Phase::decode;
+        ctx.default_row_exact_qmv = true;
+        vf::precision::Scope scope(ctx);
+
+        const int w = 4;
+        const int dim = 512;
+        const int inner = 128;
+        const int experts = 4;
+        const int topk = 2;
+        vf::Weights weights;
+        const std::string fp = "layers.0.ffn";
+        const std::string ep = fp + ".experts";
+        const std::string sp = fp + ".shared_experts";
+
+        weights.tensors.emplace(ep + ".w1.weight", mx::contiguous(mx::astype(
+            mx::random::normal({experts, inner, dim}, mx::float32, 0.0f, 0.05f, mx::random::key(16001u + bits)),
+            mx::bfloat16)));
+        weights.tensors.emplace(ep + ".w3.weight", mx::contiguous(mx::astype(
+            mx::random::normal({experts, inner, dim}, mx::float32, 0.0f, 0.05f, mx::random::key(16002u + bits)),
+            mx::bfloat16)));
+        weights.tensors.emplace(ep + ".w2.weight", mx::contiguous(mx::astype(
+            mx::random::normal({experts, dim, inner}, mx::float32, 0.0f, 0.05f, mx::random::key(16003u + bits)),
+            mx::bfloat16)));
+
+        auto sw1 = make_quant_linear(inner, dim, 64, bits, 16101u + bits);
+        auto sw3 = make_quant_linear(inner, dim, 64, bits, 16102u + bits);
+        auto sw2 = make_quant_linear(dim, inner, 64, bits, 16103u + bits);
+        weights.tensors.emplace(sp + ".w1.weight", sw1.w);
+        weights.tensors.emplace(sp + ".w1.scales", sw1.s);
+        weights.tensors.emplace(sp + ".w1.biases", sw1.b);
+        weights.tensors.emplace(sp + ".w3.weight", sw3.w);
+        weights.tensors.emplace(sp + ".w3.scales", sw3.s);
+        weights.tensors.emplace(sp + ".w3.biases", sw3.b);
+        weights.tensors.emplace(sp + ".w2.weight", sw2.w);
+        weights.tensors.emplace(sp + ".w2.scales", sw2.s);
+        weights.tensors.emplace(sp + ".w2.biases", sw2.b);
+        weights.overrides[sp + ".w1"] = {64, bits};
+        weights.overrides[sp + ".w3"] = {64, bits};
+        weights.overrides[sp + ".w2"] = {64, bits};
+
+        vf::dsv41::Config cfg{};
+        cfg.swiglu_limit = 7.0f;
+        cfg.moe_experts = experts;
+
+        auto x = make_distinct_lanes_bf16(w, dim, 16201u + bits);
+        const std::vector<uint32_t> idx_data = {0, 2, 1, 3, 0, 1, 2, 3};
+        const std::vector<float> wt_data = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f, 0.25f, 0.75f};
+        vf::dsv41::GateSelection sel{
+            mx::array(idx_data.data(), {w, topk}, mx::uint32),
+            mx::array(wt_data.data(), {w, topk}, mx::float32),
+        };
+
+        setenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED", "0", 1);
+        const uint64_t calls_before_off = vf::dsv41::shared_ffn::calls;
+        auto ref = vf::dsv41::moe_forward_routed(x, sel, weights, fp, cfg, true);
+        mx::eval(ref);
+        if (vf::dsv41::shared_ffn::calls != calls_before_off) {
+            throw std::runtime_error("moe_forward_routed hit fused shared_ffn when disabled");
+        }
+
+        setenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED", "1", 1);
+        const uint64_t calls_before_on = vf::dsv41::shared_ffn::calls;
+        auto got = vf::dsv41::moe_forward_routed(x, sel, weights, fp, cfg, true);
+        mx::eval(got);
+        unsetenv("VESPERFORGE_DSV41_SHARED_FFN_FUSED");
+        if (vf::dsv41::shared_ffn::calls != calls_before_on + 1) {
+            throw std::runtime_error("moe_forward_routed did not hit fused shared_ffn when enabled");
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "moe_forward_routed_e2e_b%d_W%d", bits, w);
+        assert_zero_ulp(buf, ref, got);
+    }
+
+    std::printf("PASS all 0-ULP parity tests (calls=%llu)\n",
+                static_cast<unsigned long long>(vf::dsv41::shared_ffn::calls));
+}
+
+void run_bench_ab() {
+    vf::precision::Context ctx{};
+    ctx.phase = vf::precision::Phase::decode;
+    ctx.default_row_exact_qmv = true;
+    vf::precision::Scope scope(ctx);
+
+    constexpr int kLayers = 40;
+    constexpr int kN = 2304;
+    constexpr int kK = 5120;
+    constexpr int kGroup = 64;
+    constexpr float kLimit = 7.0f;
+    std::printf("40-layer cold DRAM AB/BA benchmark vs production row_exact_qmv: N=%d K=%d g%d (row_exact_qmv_enabled=%d)\n",
+                kN, kK, kGroup, vf::row_exact_qmv::enabled() ? 1 : 0);
+    std::printf("%-4s %-3s %-10s %10s %10s %10s %10s %9s %10s\n",
+                "bits", "W", "scope", "stock_AB", "fused_AB", "fused_BA", "stock_BA", "gain_%", "reqmv_hits");
+
+    for (int bits : {4, 8}) {
+        std::vector<SharedLayer> layers;
+        layers.reserve(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            const uint64_t base = static_cast<uint64_t>(bits) * 300000u + static_cast<uint64_t>(l) * 10u;
+            layers.push_back({
+                make_quant_linear(kN, kK, kGroup, bits, base + 1),
+                make_quant_linear(kN, kK, kGroup, bits, base + 2),
+                make_quant_linear(kK, kN, kGroup, bits, base + 3),
+            });
+        }
+        mx::synchronize();
+
+        for (int w : {2, 4, 16, 32}) {
+            auto x = make_distinct_lanes_bf16(w, kK, 500u + w + bits);
+            mx::eval(x);
+
+            auto run_abba = [&](const char* scope_name,
+                                const std::function<std::vector<array>()>& stock_fn,
+                                const std::function<std::vector<array>()>& fused_fn) {
+                const uint64_t hits_before = vf::row_exact_qmv::calls[w];
+                const double s_ab = bench_40l_ms(stock_fn, 3, 13);
+                const uint64_t hits_after_stock = vf::row_exact_qmv::calls[w];
+                const uint64_t reqmv_hits = hits_after_stock - hits_before;
+                if (reqmv_hits == 0) {
+                    std::fprintf(stderr, "FAIL: baseline did not hit row_exact_qmv for W=%d\n", w);
+                    std::exit(1);
+                }
+                const double f_ab = bench_40l_ms(fused_fn, 3, 13);
+                const double f_ba = bench_40l_ms(fused_fn, 3, 13);
+                const double s_ba = bench_40l_ms(stock_fn, 3, 13);
+                const double s_avg = 0.5 * (s_ab + s_ba);
+                const double f_avg = 0.5 * (f_ab + f_ba);
+                const double gain_pct = (s_avg - f_avg) / s_avg * 100.0;
+                std::printf("%-4d %-3d %-10s %10.3f %10.3f %10.3f %10.3f %+8.2f%% %10llu\n",
+                            bits, w, scope_name, s_ab, f_ab, f_ba, s_ba, gain_pct,
+                            static_cast<unsigned long long>(reqmv_hits));
+                std::fflush(stdout);
+            };
+
+            run_abba("w13+swi",
+                [&]() {
+                    std::vector<array> outs;
+                    outs.reserve(kLayers);
+                    for (int l = 0; l < kLayers; ++l) {
+                        outs.push_back(run_stock_w13_swiglu(x, layers[l].w1, layers[l].w3, kGroup, bits, kLimit));
+                    }
+                    return outs;
+                },
+                [&]() {
+                    std::vector<array> outs;
+                    outs.reserve(kLayers);
+                    for (int l = 0; l < kLayers; ++l) {
+                        outs.push_back(*vf::dsv41::shared_ffn::project_w13_swiglu(
+                            x, layers[l].w1.w, layers[l].w1.s, layers[l].w1.b,
+                            layers[l].w3.w, layers[l].w3.s, layers[l].w3.b,
+                            kGroup, bits, kLimit));
+                    }
+                    return outs;
+                });
+
+            run_abba("full_sh",
+                [&]() {
+                    std::vector<array> outs;
+                    outs.reserve(kLayers);
+                    for (int l = 0; l < kLayers; ++l) {
+                        auto act = run_stock_w13_swiglu(x, layers[l].w1, layers[l].w3, kGroup, bits, kLimit);
+                        outs.push_back(run_linear_mode(act, layers[l].w2, kGroup, bits, true));
+                    }
+                    return outs;
+                },
+                [&]() {
+                    std::vector<array> outs;
+                    outs.reserve(kLayers);
+                    for (int l = 0; l < kLayers; ++l) {
+                        auto act = *vf::dsv41::shared_ffn::project_w13_swiglu(
+                            x, layers[l].w1.w, layers[l].w1.s, layers[l].w1.b,
+                            layers[l].w3.w, layers[l].w3.s, layers[l].w3.b,
+                            kGroup, bits, kLimit);
+                        outs.push_back(run_linear_mode(act, layers[l].w2, kGroup, bits, true));
+                    }
+                    return outs;
+                });
+        }
+
+        layers.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    mx::set_default_device(mx::Device::gpu);
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--bench-ab") {
+            run_bench_ab();
+            return 0;
+        }
+    }
+    run_parity_tests();
+    return 0;
+}

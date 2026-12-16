@@ -11,6 +11,7 @@
 #include "deepseek41_engram.hpp"
 #include "dsv41_moe_fused.hpp"
 #include "dsv41_prefill_seg.hpp"
+#include "dsv41_shared_ffn.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1810,10 +1811,14 @@ inline Array moe_forward_routed(const Array& x,
                               : decode_linear(weights, in, key, exact_lanes);
     };
     const std::string sp = ffn_prefix + ".shared_experts";
-    auto sh_g = shared_linear(x, sp + ".w1");
-    auto sh_u = shared_linear(x, sp + ".w3");
-    auto sh_act = swiglu_clamped_bf16(sh_g, sh_u, cfg.swiglu_limit, x.dtype());
-    auto shared_out = shared_linear(sh_act, sp + ".w2");
+    auto sh_act = shared_ffn::project_shared_w13_swiglu(
+        weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax);
+    if (!sh_act) {
+        auto sh_g = shared_linear(x, sp + ".w1");
+        auto sh_u = shared_linear(x, sp + ".w3");
+        sh_act = swiglu_clamped_bf16(sh_g, sh_u, cfg.swiglu_limit, x.dtype());
+    }
+    auto shared_out = shared_linear(*sh_act, sp + ".w2");
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc && down_inverse) {
         if (auto out = dsv41_prefill_seg::indexed_sum_hc_post(
