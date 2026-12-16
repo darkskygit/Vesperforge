@@ -145,10 +145,18 @@ pub enum TurnBlock {
     Prose(String),
     /// A tool call.
     Tool(ToolStep),
+    Images(ToolImageBlock),
     Card(StreamCard),
     /// A summary that replaced earlier context: a hand off or a rewind that kept the
     /// abandoned turns as a summary.
     Summary { node_id: i64, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolImageBlock {
+    pub call_node_id: i64,
+    pub images: Vec<StreamAttachment>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,7 +534,7 @@ fn is_step(block: &TurnBlock) -> bool {
 fn is_pinned(block: &TurnBlock) -> bool {
     matches!(
         block,
-        TurnBlock::Card(
+        TurnBlock::Images(_) | TurnBlock::Card(
             StreamCard::Approval { .. }
                 | StreamCard::ErrorRecovery { .. }
                 | StreamCard::PlanCard(_)
@@ -854,6 +862,9 @@ pub fn render_work_stream(
                                 .then_some(turn.caret_alpha);
                             y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret, crate::prose::Surface::Stream);
                         }
+                        TurnBlock::Images(images) => y = render_tool_images(
+                            scene, pal, measurer, images, Rect::new(axis_x, y, prose_w, 0.0), narrow,
+                        ),
                         TurnBlock::Card(card) => {
                             scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
                             if first_card_top.is_none()
@@ -1572,12 +1583,14 @@ enum PieceKind {
     Row,
     Prose,
     Card,
+    Media,
 }
 
 impl PieceKind {
     fn of(block: &TurnBlock) -> Self {
         match block {
             TurnBlock::Prose(_) => Self::Prose,
+            TurnBlock::Images(_) => Self::Media,
             TurnBlock::Card(StreamCard::PlanRow(_) | StreamCard::AskRow(_)) => Self::Row,
             TurnBlock::Card(_) => Self::Card,
             _ => Self::Row,
@@ -2133,6 +2146,44 @@ fn render_work_row(
         hit(scene, rect, "topbar:changes", path);
     }
     row.bottom()
+}
+
+fn render_tool_images(
+    scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
+    block: &ToolImageBlock, axis: Rect, narrow: bool,
+) -> f32 {
+    const GAP: f32 = 6.0;
+    const MAX_EDGE: f32 = 320.0;
+    let images = &block.images;
+    let shown = images.len().min(4);
+    let columns = if narrow { shown.min(2) } else { shown };
+    let side = ((axis.w - GAP * (columns - 1) as f32) / columns as f32).min(MAX_EDGE);
+    let mut bottom = axis.y;
+    for (idx, image) in images.iter().take(shown).enumerate() {
+        let rect = if shown == 1 {
+            let [w, h] = image.size.filter(|[w, h]| *w > 0 && *h > 0).unwrap_or([320, 320]).map(|v| v as f32);
+            let scale = (axis.w / w).min(MAX_EDGE / h).min(1.0);
+            Rect::new(axis.x, axis.y, w * scale, h * scale)
+        } else {
+            Rect::new(axis.x + (idx % columns) as f32 * (side + GAP),
+                axis.y + (idx / columns) as f32 * (side + GAP), side, side)
+        };
+        let overflow = (idx == 3 && images.len() > shown).then(|| images.len() - shown);
+        let tip = crate::lightbox::tooltip_caption(measurer, &image.viewer_item());
+        let hit = ButtonHit::new("viewer:open", format!("{}:{idx}", block.call_node_id)).tip(&tip, None);
+        crate::ui::media::framed_thumb_contain(scene, pal, measurer, rect, &image.content_hash, overflow, hit);
+        bottom = rect.bottom();
+    }
+    let size = images[0].size.filter(|[w, h]| *w > 0 && *h > 0)
+        .filter(|size| images.iter().all(|image| image.size == Some(*size)));
+    let items = [block.duration_ms.map(format_duration_ms),
+        (images.len() > 1).then(|| format!("{} images", images.len())),
+        size.map(|[w, h]| format!("{w}×{h}"))];
+    if items.iter().all(Option::is_none) { return bottom; }
+    let tm = TypeRole::mono_meta();
+    meta_row(scene, measurer, Rect::new(axis.x, bottom + GAP, axis.w, tm.line_height), tm,
+        items.iter().flatten().map(|item| (item, pal.fg3)), MetaOverflow::Omit, false, FontWeight::Regular);
+    bottom + GAP + tm.line_height
 }
 
 /// The receipt line under a finished turn. Returns its bottom, or the old position if empty.

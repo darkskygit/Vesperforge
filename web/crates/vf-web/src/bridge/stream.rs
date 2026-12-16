@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_harness_proto::events::RunPhase;
 use vf_harness_proto::plan::{AskUserQuestion, PlanSnapshot};
-use vf_harness_proto::tree::NodeKind;
+use vf_harness_proto::tree::{AttachmentAudience, BlobRef, NodeKind};
 
 use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
 use crate::state::ClientState;
 use crate::stream::{
-    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep, TurnBlock,
+    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
 };
 
 use super::changes::edit_counts;
@@ -25,18 +25,29 @@ pub(crate) fn typed_prompt(node: &vf_harness_proto::tree::Node) -> bool {
 }
 
 pub(crate) fn prompt_attachments(node: &vf_harness_proto::tree::Node) -> Vec<StreamAttachment> {
-    node
-        .blobs
-        .iter()
-        .map(|b| StreamAttachment {
+    node.blobs.iter().map(stream_attachment).collect()
+}
+
+fn stream_attachment(b: &BlobRef) -> StreamAttachment {
+    StreamAttachment {
         // The kernel names slots by position, which says nothing a person needs.
         name: if b.slot.starts_with("attachment:") { String::new() } else { b.slot.clone() },
         content_hash: b.content_hash.clone(),
         mime: b.mime.clone(),
         size: b.image_size,
         byte_len: b.byte_len,
-    })
-    .collect()
+    }
+}
+
+pub(crate) fn tool_images(result: &vf_harness_proto::tree::Node) -> Vec<StreamAttachment> {
+    if result.kind != NodeKind::ToolResult || result.meta.as_ref().and_then(|m| m["is_error"].as_bool()) == Some(true) {
+        return Vec::new();
+    }
+    result.blobs.iter().filter(|blob| {
+        matches!(blob.audience, None | Some(AttachmentAudience::UserOnly))
+            && blob.mime.starts_with("image/") && blob.content_hash.len() == 64
+            && blob.content_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }).map(stream_attachment).collect()
 }
 
 /// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
@@ -164,12 +175,22 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                         }
                         note_end(turn, node.created_ms);
                     } else {
-                        let block = tool_block(state, node, results_by_call.get(&node.id).copied(), wall_ms, is_running);
+                        let result = results_by_call.get(&node.id).copied();
+                        let block = tool_block(state, node, result, wall_ms, is_running);
                         if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
                             turn.is_approval = true;
                         }
                         turn.blocks.push(block);
                         note_end(turn, node.created_ms);
+                        if let Some(result) = result {
+                            let images = tool_images(result);
+                            if !images.is_empty() {
+                                let duration_ms = state.execs.get(&node.id).and_then(|exec| exec.duration_ms)
+                                    .or_else(|| result.meta.as_ref()?.get("duration_ms")?.as_u64());
+                                turn.blocks.push(TurnBlock::Images(ToolImageBlock { call_node_id: node.id, images, duration_ms }));
+                                note_end(turn, result.created_ms);
+                            }
+                        }
                     }
                 }
             }

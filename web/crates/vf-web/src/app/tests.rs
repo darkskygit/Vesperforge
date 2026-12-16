@@ -9385,3 +9385,140 @@ fn host_menu_offers_only_the_action_for_each_connection_failure() {
             .map(|hit| hit.action.as_str()), action);
     }
 }
+
+fn tool_image_blob(index: usize) -> vf_harness_proto::tree::BlobRef {
+    use vf_harness_proto::tree::{AttachmentAudience, BlobRef};
+    BlobRef {
+        slot: format!("attachment:{index}"),
+        recipe_hash: format!("{index:064x}"),
+        content_hash: format!("{index:064x}"),
+        mime: "image/png".into(),
+        byte_len: 512,
+        audience: Some(AttachmentAudience::UserOnly),
+        image_size: Some([1024, 1024]),
+    }
+}
+
+fn tool_image_path(folded: bool) -> PathSnapshot {
+    let mut nodes = Vec::new();
+    let mut push = |kind, body, meta, call_node_id, blobs| {
+        let id = nodes.len() as i64 + 1;
+        nodes.push(vf_harness_proto::tree::Node {
+            id, session_uid: "images".into(), parent_id: (id > 1).then_some(id - 1),
+            gen_id: None, kind, call_node_id, call_id: None, body,
+            body_bytes: None, body_truncated: false, meta, blobs, created_ms: id,
+        });
+        id
+    };
+    push(NodeKind::User, "Generate a study.".into(), None, None, vec![]);
+    for (index, count) in (if folded { vec![1, 6] } else { vec![1] }).into_iter().enumerate() {
+        push(NodeKind::Reasoning, "Choose the composition.".into(), None, None, vec![]);
+        let call = push(NodeKind::ToolCall, String::new(),
+            Some(json!({"tool": "studio.generate", "args": {"prompt": "A study"}})), None, vec![]);
+        push(NodeKind::ToolResult, "Generated.".into(),
+            Some(json!({"tool": "studio.generate", "duration_ms": 14_000})), Some(call),
+            (1..=count).map(|i| tool_image_blob(index * 10 + i)).collect());
+    }
+    push(NodeKind::Assistant, "The study is ready.".into(), None, None, vec![]);
+    let mut snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "images", "branch": "main"}, "rev": 1,
+        "branches": [{"id": "main", "name": "main", "session_uid": "images", "rev": 1, "updated_ms": 0}]
+    })).unwrap();
+    snap.head = nodes.last().map(|node| node.id);
+    snap.branches[0].head_node_id = snap.head;
+    snap.nodes = nodes;
+    snap
+}
+
+fn tool_image_drawn(frame: &RenderedAppFrame) -> bool {
+    frame.scene.commands.iter().any(|command| matches!(command,
+        vf_gpui::scene::DrawCommand::Image { cover: false, .. }))
+}
+
+#[test]
+fn tool_images_stay_visible_when_work_folds_and_the_viewer_closes_on_rewind() {
+    use vf_harness_proto::events::ServerEvent;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(tool_image_path(true));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.fold.work.is_empty());
+    assert!(frame.scene.hit_regions.iter().any(|r| r.action == "turn:toggle_work"));
+    let thumbs: Vec<_> = frame.scene.hit_regions.iter()
+        .filter(|r| r.action == "viewer:open").map(|r| r.payload.as_str()).collect();
+    assert_eq!(thumbs, ["3:0", "6:0", "6:1", "6:2", "6:3"]);
+    assert!(frame.scene.commands.iter().any(|command| matches!(command,
+        vf_gpui::scene::DrawCommand::Text { text, .. } if text == "+2")));
+    let thumb = frame.scene.hit_regions.iter().find(|r| r.payload == "6:3").unwrap().rect;
+    app.dispatch_ui_event(UiEvent::PointerDown {
+        x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0, touch: false,
+    });
+    assert!(app.viewer.is_open());
+    for index in [14, 15, 16, 11] {
+        assert_eq!(app.viewer.current().unwrap().hash, tool_image_blob(index).content_hash);
+        app.viewer.step(1);
+    }
+    app.ingest_server_event(ServerEventEnvelope { seq: 1, event: ServerEvent::BranchMoved {
+        session_uid: "images".into(), branch_id: "main".into(), head_node_id: Some(7), rev: 2,
+    }});
+    assert!(app.viewer.is_open(), "rewinding to the result keeps its image open");
+    app.ingest_server_event(ServerEventEnvelope { seq: 2, event: ServerEvent::BranchMoved {
+        session_uid: "images".into(), branch_id: "main".into(), head_node_id: Some(4), rev: 3,
+    }});
+    assert!(app.viewer.current().is_none(), "rewinding before the result drops its image");
+}
+
+#[test]
+fn tool_images_project_identically_from_live_events_and_path_snapshot() {
+    use vf_harness_proto::events::ServerEvent;
+    let snap = tool_image_path(false);
+    let mut start = snap.clone();
+    start.head = None;
+    start.branches[0].head_node_id = None;
+    start.nodes.clear();
+    let mut live = VfWebApp::new(ThemeMode::Light, false);
+    live.load_path_snapshot(start);
+    for node in &snap.nodes {
+        live.ingest_wire_event(vf_harness_proto::events::Envelope {
+            seq: Some(node.id as u64), addr: snap.addr.clone(), run: None,
+            ev: ServerEvent::NodeCommitted {
+                session_uid: snap.addr.session.clone(), branch_id: snap.addr.branch.clone(), node: node.clone(),
+            },
+        });
+        if node.kind == NodeKind::ToolResult {
+            assert!(tool_image_drawn(&live.render_frame(1440.0, 900.0, 1.0)));
+        }
+    }
+    let mut loaded = VfWebApp::new(ThemeMode::Light, false);
+    loaded.load_path_snapshot(snap);
+    assert_eq!(live.stream_turns(), loaded.stream_turns());
+    assert!(tool_image_drawn(&live.render_frame(1440.0, 900.0, 1.0)));
+    assert!(tool_image_drawn(&loaded.render_frame(1440.0, 900.0, 1.0)));
+}
+
+#[test]
+fn tool_images_hide_private_failed_and_invalid_results() {
+    use vf_harness_proto::tree::AttachmentAudience::{Both, ModelOnly, UserOnly};
+    for (audience, error, mime, hash, visible) in [
+        (Some(UserOnly), false, "image/png", "aa".repeat(32), true),
+        (None, false, "image/png", "aa".repeat(32), true),
+        (Some(ModelOnly), false, "image/png", "aa".repeat(32), false),
+        (Some(Both), false, "image/png", "aa".repeat(32), false),
+        (Some(UserOnly), true, "image/png", "aa".repeat(32), false),
+        (Some(UserOnly), false, "text/plain", "aa".repeat(32), false),
+        (Some(UserOnly), false, "image/png", "zz".repeat(32), false),
+    ] {
+        let mut snap = tool_image_path(false);
+        let result = snap.nodes.iter_mut().find(|n| n.kind == NodeKind::ToolResult).unwrap();
+        result.meta.as_mut().unwrap()["is_error"] = json!(error);
+        let blob = &mut result.blobs[0];
+        blob.audience = audience;
+        blob.mime = mime.into();
+        blob.content_hash = hash;
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_path_snapshot(snap);
+        let projected = app.stream_turns().iter().flat_map(|turn| &turn.blocks)
+            .any(|block| matches!(block, crate::stream::TurnBlock::Images(_)));
+        assert_eq!(projected, visible);
+        assert_eq!(tool_image_drawn(&app.render_frame(1440.0, 900.0, 1.0)), visible);
+    }
+}

@@ -204,7 +204,7 @@ function modelServer(state) {
       }
       if (req.method === "GET" && req.url === "/vf/v1/assets/reference") {
         res.writeHead(200, { "content-type": "image/png" });
-        res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPI81D7DwAD4AHcKdCQfQAAAABJRU5ErkJggg==", "base64"));
+        res.end(state.referenceImage);
         return;
       }
       if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
@@ -2551,6 +2551,17 @@ async function main() {
     await click("view:button", "s0/a1");
     check(await evaluate(`!vfObserved.frame.composer_disabled && document.activeElement?.id === "vf-composer" &&
       document.activeElement.value.includes("Use studio.generate")`), "390px Generate closes the drawer and focuses the composed prompt");
+    state.referenceImage = Buffer.from(await evaluate(`(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 224;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#386980";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#f4c36c";
+      context.fillRect(32, 24, 112, 176);
+      return canvas.toDataURL("image/png").split(",")[1];
+    })()`), "base64");
     await click("composer:send");
     const imageReceipts = `${pluginPath("image-studio")}/receipts`;
     const generated = await until("reference image is committed", async () => {
@@ -2559,6 +2570,18 @@ async function main() {
     });
     await waitIdle(pluginSession, "reference image run ends");
     check(generated.length === 1 && generated[0].attachments.length === 1, "the reference worker returns a backend image receipt");
+    const streamThumbnail = `${generated[0].call_node_id}:0`;
+    const preview = await until("generated image appears in the stream", () => hit("viewer:open", streamThumbnail));
+    check(preview.rect.w === 320 && preview.rect.h === 224, "the stream preview fits the generated image at its original size");
+    const streamBlob = `/blob/${generated[0].attachments[0].blob_hash}`;
+    await until("stream requests and receives its image", () => evaluate(
+      `performance.getEntriesByName(location.origin + ${JSON.stringify(streamBlob)})
+        .some(entry => entry.initiatorType === "fetch" && entry.responseStatus === 200)`));
+    await click("viewer:open", streamThumbnail);
+    check(Boolean(await hit("viewer:close")), "the live stream thumbnail opens the viewer");
+    await key("Escape", "Escape", 27);
+    await until("stream lightbox closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:closing")));
+    await shot("stream-studio-image-live");
     const { stdout: oldestReceipt } = await execFile("python3", ["-c", `
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:

@@ -438,16 +438,17 @@ function renderFrame() {
   if (!frame.content_unchanged || !frame.overlay_unchanged || imagesDirty) {
     syncSceneImages(contentCommands, overlayCommands);
   }
-  if (resized || !frame.content_unchanged || (imagesDirty && contentHasImages)) {
-    paintLayer(ctx, contentCommands, dpr, w, h, resized || imagesDirty ? null : frame.content_damage);
+  const repaintImages = imagesDirty;
+  imagesDirty = false;
+  if (resized || !frame.content_unchanged || (repaintImages && contentHasImages)) {
+    paintLayer(ctx, contentCommands, dpr, w, h, resized || repaintImages ? null : frame.content_damage);
   }
-  if (resized || !frame.overlay_unchanged || (imagesDirty && overlayHasImages)) {
+  if (resized || !frame.overlay_unchanged || (repaintImages && overlayHasImages)) {
     if (overlayPainted || overlayCommands.length) {
       paintLayer(octx, overlayCommands, dpr, w, h, null, overlayPainted && !resized);
     }
     overlayPainted = overlayCommands.length > 0;
   }
-  imagesDirty = false;
   canvas.style.cursor = frame.scene.cursor || "default";
   syncDomAnchors(frame);
 
@@ -593,9 +594,11 @@ async function decodeBounded(blob) {
 }
 
 async function fetchSceneBlob(hash, signal) {
+  const generation = addressGeneration;
   const res = await fetch(`/blob/${hash}`, {
     mode: "same-origin", credentials: "same-origin", redirect: "error", signal,
   });
+  if (res.status === 401 && !signal.aborted) requireSignIn(generation);
   if (!res.ok || !INLINE_IMAGE_TYPES.has(res.headers.get("content-type"))) return null;
   return res.blob();
 }
@@ -624,6 +627,7 @@ async function loadSceneImages() {
         const decoded = await decodeBounded(blob);
         if (sceneImages.get(hash) === entry) {
           entry.bitmap = decoded.bitmap;
+          entry.loadedAt = performance.now();
           entry.downscaled = decoded.downscaled;
           entry.state = "ready";
         } else {
@@ -689,6 +693,12 @@ function drawSceneImage(c, { hash, rect, cover, radius }) {
     const original = bitmap === entry?.full || localPreviews.has(hash) || entry?.downscaled === false;
     c.imageSmoothingEnabled = !(original && scale * (devicePixelRatio || 1) >= 2);
     c.imageSmoothingQuality = "high";
+    if (entry?.loadedAt !== undefined && !reducedMotionQuery.matches && typeof client?.load_demo_state !== "function") {
+      const alpha = Math.min(1, (performance.now() - entry.loadedAt) / 120);
+      c.globalAlpha *= alpha;
+      imagesDirty ||= alpha < 1;
+      if (imagesDirty) scheduleRender();
+    }
     c.drawImage(bitmap, rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, w, h);
     c.restore();
     return;

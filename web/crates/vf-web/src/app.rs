@@ -2294,6 +2294,7 @@ impl VfWebApp {
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         let previous_review = self.state.review.as_ref().map(|r| r.review_id.clone());
         self.state.load_path_snapshot(snap);
+        self.drop_orphaned_viewer();
         self.restore_run_telemetry();
         if !self.is_empty_launchpad() {
             self.launchpad_team = None;
@@ -2691,8 +2692,12 @@ impl VfWebApp {
             _ => None,
         };
         let job_update = matches!(&env.event, vf_harness_proto::events::ServerEvent::JobUpdated { .. });
+        let branch_moved = matches!(&env.event, vf_harness_proto::events::ServerEvent::BranchMoved {
+            session_uid, branch_id, ..
+        } if self.is_active_branch(session_uid, branch_id));
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
+        if branch_moved { self.drop_orphaned_viewer(); }
         if self.page_frame.receipts && run_state_event.as_ref().is_some_and(|(session, branch, phase)|
             *phase == RunPhase::Done && self.is_active_branch(session, branch))
         {
@@ -3186,6 +3191,7 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.reset_viewer();
         self.plugin_views.address_loading();
         self.page_interaction = Default::default();
         self.snap_motion();
@@ -5274,7 +5280,30 @@ impl VfWebApp {
         intents
     }
 
-    /// Opens the image viewer on a prompt thumbnail (`node:index`) or a draft attachment.
+    fn reset_viewer(&mut self) {
+        self.viewer = Default::default();
+        self.viewer.set_reduced_motion(self.reduced_motion);
+    }
+
+    fn drop_orphaned_viewer(&mut self) {
+        fn contains_hash(value: &Value, hash: &str) -> bool {
+            match value {
+                Value::Array(items) => items.iter().any(|item| contains_hash(item, hash)),
+                Value::Object(fields) => fields.values().any(|item| contains_hash(item, hash)),
+                _ => value.as_str() == Some(hash),
+            }
+        }
+        let Some(item) = self.viewer.current() else { return };
+        let hash = item.hash.as_str();
+        if !self.state.active_branch_path().iter().flat_map(|node| &node.blobs).any(|blob| blob.content_hash == hash)
+            && !self.active_draft_attachments().iter().any(|a| crate::tray_attachments::image_handle(a) == Some(hash))
+            && !self.active_plugin().and_then(|id| self.state.plugin_view_data.get(id)).is_some_and(|data| contains_hash(data, hash))
+        {
+            self.reset_viewer();
+        }
+    }
+
+    /// Opens the image viewer on a stream thumbnail (`node:index`) or a draft attachment.
     fn open_viewer(&mut self, action: &str, payload: &str) {
         let origin = self.last_frame.as_ref().and_then(|f| {
             let id = format!("{action}:{payload}");
@@ -5293,11 +5322,12 @@ impl VfWebApp {
                 return;
             };
             let turns = self.stream_turns();
-            let Some(turn) = turns.iter().find(|t| t.node_id == node) else {
-                return;
-            };
-            let images: Vec<(usize, crate::lightbox::ViewerItem)> = turn
-                .attachments
+            let Some(attachments) = turns.iter().find(|turn| turn.node_id == node).map(|turn| &turn.attachments)
+                .or_else(|| turns.iter().flat_map(|turn| &turn.blocks).find_map(|block| match block {
+                    crate::stream::TurnBlock::Images(block) if block.call_node_id == node => Some(&block.images),
+                    _ => None,
+                })) else { return };
+            let images: Vec<(usize, crate::lightbox::ViewerItem)> = attachments
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| a.is_image())

@@ -39,9 +39,9 @@ export async function demoScenes() {
 
 async function demoImages() {
   const source = await readFile(demoSource, "utf8");
-  const block = /pub const DEMO_IMAGES[^=]*=\s*\[([\s\S]*?)\];/.exec(source);
-  assert(block, "DEMO_IMAGES not found in demo.rs");
-  return [...block[1].matchAll(/\("([0-9a-f]{64})",\s*\[(\d+),\s*(\d+)\]\)/g)]
+  const blocks = [...source.matchAll(/const (?:TOOL_)?DEMO_IMAGES[^=]*=\s*\[([\s\S]*?)\];/g)];
+  assert(blocks.length > 0, "DEMO_IMAGES not found in demo.rs");
+  return blocks.flatMap(([, block]) => [...block.matchAll(/\("([0-9a-f]{64})",\s*\[(\d+),\s*(\d+)\]\)/g)])
     .map(([, hash, w, h]) => ({ hash, width: Number(w), height: Number(h) }));
 }
 

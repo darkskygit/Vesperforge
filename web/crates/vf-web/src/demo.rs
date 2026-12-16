@@ -127,6 +127,9 @@ impl DemoOverride {
         for turn in &self.turns {
             path.add_turn(turn, self.pulse.is_some());
         }
+        if self.state_name.starts_with("stream-tool-image") {
+            path.add_tool_image_turn(self.state_name.ends_with("-folded"));
+        }
         let mut snap = path.snap;
         for index in 1..self.branch_count {
             let id = format!("branch-{index}");
@@ -326,6 +329,30 @@ impl FixturePath {
         self.snap.plan = Some(plan);
     }
 
+    fn add_tool_image_turn(&mut self, folded: bool) {
+        self.node(Some(1), NodeKind::User, "Generate a mountain landscape.", Value::Null, 1);
+        let mut ms = 2;
+        let results: &[_] = if folded { &[&TOOL_DEMO_IMAGES[5..], &TOOL_DEMO_IMAGES[..5]] }
+            else { &[&TOOL_DEMO_IMAGES[..1]] };
+        for (index, images) in results.iter().enumerate() {
+            if folded {
+                self.node(None, NodeKind::Reasoning, "Choose the composition.", Value::Null, ms);
+            }
+            let call = self.tool(Some(3 + index as i64 * 3), "studio.generate",
+                json!({"prompt": "Mountain landscape"}), None, ms + 1);
+            let result = self.node(None, NodeKind::ToolResult, "Generated.",
+                json!({"tool": "studio.generate", "duration_ms": 14_000}), ms + 14_001);
+            result.call_node_id = Some(call);
+            result.blobs = images.iter().enumerate().map(|(slot, (hash, size))| BlobRef {
+                slot: format!("attachment:{slot}"), content_hash: (*hash).into(), recipe_hash: (*hash).into(),
+                mime: "image/png".into(), byte_len: 184_000, image_size: Some(*size),
+                audience: Some(vf_harness_proto::tree::AttachmentAudience::UserOnly),
+            }).collect();
+            ms += 14_002;
+        }
+        self.node(None, NodeKind::Assistant, "The landscape is ready.", Value::Null, ms);
+    }
+
     fn add_turn(&mut self, turn: &StreamTurn, run_active: bool) {
         let receipt = turn.receipt.clone().unwrap_or_default();
         let start = if turn.start_ms != 0 { turn.start_ms }
@@ -350,7 +377,7 @@ impl FixturePath {
                 TurnBlock::Prose(text) if !(last && turn.show_caret && turn.is_live && run_active) => {
                     self.node(None, NodeKind::Assistant, text, Value::Null, ms);
                 }
-                TurnBlock::Prose(_) => {}
+                TurnBlock::Prose(_) | TurnBlock::Images(_) => {}
                 TurnBlock::Thought { node_id, duration_ms, detail, .. } => {
                     self.node(Some(*node_id).filter(|id| *id != turn.node_id), NodeKind::Reasoning,
                         detail, json!({"duration_ms": duration_ms}), ms);
@@ -1008,7 +1035,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
     "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations",
-    "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
+    "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
+    "stream-tool-image-folded", "stream-tool-image-viewer", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
     "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
     "team-launchpad-permissions",
@@ -1029,6 +1057,15 @@ pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
     ("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", [1600, 1600]),
     ("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", [3840, 1080]),
     ("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", [1280, 720]),
+];
+
+const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
+    ("1212121212121212121212121212121212121212121212121212121212121212", [1024, 1024]),
+    ("3434343434343434343434343434343434343434343434343434343434343434", [1024, 1024]),
+    ("5656565656565656565656565656565656565656565656565656565656565656", [1024, 1024]),
+    ("7878787878787878787878787878787878787878787878787878787878787878", [1024, 1024]),
+    ("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a", [1024, 1024]),
+    ("bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc", [1024, 512]),
 ];
 
 const DEMO_NAMES: [&str; 5] = [
@@ -1175,6 +1212,12 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
         "tray-attach-unsupported" => DemoOverride {
             catalog: Some(demo_catalog(false)),
             ..tray(vec![demo_attachment(0, ready()), demo_attachment(4, ready())])
+        },
+        "stream-tool-image" | "stream-tool-image-folded" | "stream-tool-image-viewer" => DemoOverride {
+            turns: Vec::new(),
+            viewer: (name == "stream-tool-image-viewer").then_some((3, 0, false)),
+            session_title: "Mountain landscape".into(),
+            ..idle()
         },
         "stream-thumbs" | "viewer-fit" | "viewer-100" => {
             let mut d = idle();

@@ -1,8 +1,9 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::SceneBuilder;
+use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CHIP};
+use crate::tokens::{Palette2026, R_CHIP, TypeRole};
 use crate::ui::{ButtonHit, hit::hit_id};
 
 pub(crate) fn thumb(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
@@ -11,6 +12,21 @@ pub(crate) fn thumb(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, has
 
 pub(crate) fn thumb_contain(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
     thumbnail(scene, pal, rect, hash, hit, false);
+}
+
+pub(crate) fn framed_thumb_contain(
+    scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
+    rect: Rect, hash: &str, overflow: Option<usize>, hit: ButtonHit<'_>,
+) {
+    thumb_contain(scene, pal, rect, hash, Some(hit));
+    if let Some(extra) = overflow {
+        scene.fill_rect(rect, crate::tokens::VIEWER_SCRIM, R_CHIP);
+        let (text, tm, weight) = (format!("+{extra}"), TypeRole::Title.metrics(), FontWeight::Medium);
+        let width = measurer.measure_weighted(&text, tm.size, tm.mono, weight);
+        scene.text(rect.x + (rect.w - width) * 0.5, rect.y + (rect.h - tm.line_height) * 0.5,
+            text, vf_gpui::theme::Color::rgb(255, 255, 255), tm.size, tm.line_height, tm.mono, weight, false, None);
+    }
+    scene.stroke_rect(rect, pal.line, 1.0, R_CHIP, false);
 }
 
 fn thumbnail(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>, cover: bool) {

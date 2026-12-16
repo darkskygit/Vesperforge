@@ -519,6 +519,8 @@ In a turn, a run of steps folds into one work row. Steps are thoughts and tool c
 
 A tool row shows the tool, its main argument and, once the tool returned, how long it ran in mono `fg3` at its right edge. The time comes from `duration_ms` in the meta of the tool result, which the kernel measures around the tool call. A running step shows only a spinner.
 
+Successful tool image results appear on the prose axis 8 px below their step or folded work row. A single image fits its original aspect within the prose width and 320 px height without upscaling. Multiple images fit entirely in square cells with 6 px gaps and use one row on desktop or two columns below the 900 px workbench breakpoint. The fourth cell shows the count of additional images with the same dark scrim and white text in both themes. The metadata line sits 6 px below the preview and shows elapsed time, the image count for multiple images and common dimensions when known. Clicking a thumbnail opens the viewer on that image and includes all images from the result. Decoded network images fade in over 120 ms and appear immediately with reduced motion.
+
 Opening a work or step row reveals its body from the top down over 140 ms ease out, and the content below moves down with it. Closing reverses the reveal over `M_EXIT`. A body taller than the viewport skips the reveal. The row the reader clicked keeps its place on screen.
 
 The stream follows the end while the reader is at the bottom. Opening or closing a row stops following. When content above the viewport changes height, the scroll offset moves by the same amount in the same frame, so what the reader sees does not jump. The anchor is the last drawn piece that starts at or above the viewport top: a prompt, a work row, a step row, a block of text or a card.
@@ -867,7 +869,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `Esc` | Close the image viewer, close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `←`, `→` | In the image viewer, show the previous or next image | Yes while the viewer is open |
 | `Esc` `Esc` | Open the tree at the last prompt when the presses are within 400 ms, the draft is empty, no run is active, and no run was stopped by `Esc` in the last second | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn (`↵` queues during a branch summary). Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card, or drill down into the selected directory with `/` in the Launchpad workspace path editor | No |
