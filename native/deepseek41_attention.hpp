@@ -351,39 +351,116 @@ inline Array pack_fp4_ue8m0_gpu(const Array& x, int gs = 32) {
 }
 
 // GPU Metal kernel: fused FP8 UE8M0 quant+dequant back to BF16 (act_quant inplace=True).
+// Uses vectorized bfloat4 8-lane SIMD shuffle reduction for aligned gs==32 (4 groups/simdgroup)
+// and 32-lane simd_max fallback for non-32 or unaligned tail shapes, bit-exact with serial scan.
 inline Array act_quant_bf16_gpu(const Array& x, int gs = 32) {
     auto cont = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
     const int dim = cont.shape(-1);
-    const int rows = static_cast<int>(cont.size() / static_cast<size_t>(dim));
-    const int groups = dim / gs;
+    const int rows = dim > 0 ? static_cast<int>(cont.size() / static_cast<size_t>(dim)) : 0;
+    if (rows == 0 || dim == 0) return cont;
+    const int groups = (dim + gs - 1) / gs;
     const int total_g = rows * groups;
+    const bool aligned = (dim % gs) == 0;
     auto flat = mx::reshape(cont, {rows, dim});
 
+    if (aligned && gs == 32) {
+        static const auto kernel_gs32 = vf::metal_kernel(
+            "vf_dsv41_act_quant_bf16_simd32",
+            {"x", "total_g"},
+            {"out"},
+            R"metal(
+            const uint tid = thread_position_in_grid.x;
+            const uint gid = tid >> 3;
+            if (gid >= uint(total_g)) return;
+            const uint sub_lane = tid & 7u;
+            const device packed_bfloat4* x4 = reinterpret_cast<const device packed_bfloat4*>(x);
+            device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+            const uint idx4 = (gid << 3) + sub_lane;
+            const bfloat4 v4 = bfloat4(x4[idx4]);
+            const float v0 = float(v4.x);
+            const float v1 = float(v4.y);
+            const float v2 = float(v4.z);
+            const float v3 = float(v4.w);
+            float amax = 1e-4f;
+            amax = max(amax, fabs(v0));
+            amax = max(amax, fabs(v1));
+            amax = max(amax, fabs(v2));
+            amax = max(amax, fabs(v3));
+            amax = max(amax, simd_shuffle_xor(amax, 1u));
+            amax = max(amax, simd_shuffle_xor(amax, 2u));
+            amax = max(amax, simd_shuffle_xor(amax, 4u));
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            const uchar q0 = dsv41_f32_to_e4m3fn(clamp(v0 / sc, -448.0f, 448.0f));
+            const uchar q1 = dsv41_f32_to_e4m3fn(clamp(v1 / sc, -448.0f, 448.0f));
+            const uchar q2 = dsv41_f32_to_e4m3fn(clamp(v2 / sc, -448.0f, 448.0f));
+            const uchar q3 = dsv41_f32_to_e4m3fn(clamp(v3 / sc, -448.0f, 448.0f));
+            out4[idx4] = bfloat4(bfloat(dsv41_e4m3fn_to_f32(q0) * sc),
+                                 bfloat(dsv41_e4m3fn_to_f32(q1) * sc),
+                                 bfloat(dsv41_e4m3fn_to_f32(q2) * sc),
+                                 bfloat(dsv41_e4m3fn_to_f32(q3) * sc));
+            )metal",
+            kQuantMetalHeader);
+
+        const int threads = ((total_g + 31) / 32) * 256;
+        auto y = kernel_gs32({flat, Array(total_g, mx::int32)},
+                             {{rows, dim}}, {mx::bfloat16},
+                             {threads, 1, 1}, {256, 1, 1},
+                             {}, std::nullopt, false, {})[0];
+        return mx::reshape(std::move(y), cont.shape());
+    }
+
     static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_act_quant_bf16",
+        "vf_dsv41_act_quant_bf16_simd",
         {"x", "total_g"},
         {"out"},
         R"metal(
-        const uint gid = thread_position_in_grid.x;
+        const uint gid = thread_position_in_grid.x >> 5;
         if (gid >= uint(total_g)) return;
-        const uint base = gid * GS;
-        float amax = 1e-4f;
-        for (uint j = 0; j < GS; ++j) {
-            amax = max(amax, fabs(float(x[base + j])));
-        }
-        const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
-        const float sc = dsv41_ue8m0_to_f32(sc_u8);
-        for (uint j = 0; j < GS; ++j) {
-            const uchar q = dsv41_f32_to_e4m3fn(clamp(float(x[base + j]) / sc, -448.0f, 448.0f));
-            out[base + j] = bfloat(dsv41_e4m3fn_to_f32(q) * sc);
+        const uint lane = thread_index_in_simdgroup;
+        if (ALIGNED != 0) {
+            const uint base = gid * GS;
+            float local_max = 1e-4f;
+            for (uint j = lane; j < GS; j += 32u) {
+                local_max = max(local_max, fabs(float(x[base + j])));
+            }
+            const float amax = simd_max(local_max);
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            for (uint j = lane; j < GS; j += 32u) {
+                const uchar q = dsv41_f32_to_e4m3fn(clamp(float(x[base + j]) / sc, -448.0f, 448.0f));
+                out[base + j] = bfloat(dsv41_e4m3fn_to_f32(q) * sc);
+            }
+        } else {
+            const uint row = gid / GROUPS;
+            const uint g = gid % GROUPS;
+            const uint col_base = g * GS;
+            const uint group_len = min(uint(GS), uint(DIM) - col_base);
+            const uint base = row * DIM + col_base;
+            float local_max = 1e-4f;
+            for (uint j = lane; j < group_len; j += 32u) {
+                local_max = max(local_max, fabs(float(x[base + j])));
+            }
+            const float amax = simd_max(local_max);
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            for (uint j = lane; j < group_len; j += 32u) {
+                const uchar q = dsv41_f32_to_e4m3fn(clamp(float(x[base + j]) / sc, -448.0f, 448.0f));
+                out[base + j] = bfloat(dsv41_e4m3fn_to_f32(q) * sc);
+            }
         }
         )metal",
         kQuantMetalHeader);
 
+    const int threads = ((total_g + 3) / 4) * 128;
     auto y = kernel({flat, Array(total_g, mx::int32)},
                     {{rows, dim}}, {mx::bfloat16},
-                    {((total_g + 127) / 128) * 128, 1, 1}, {128, 1, 1},
-                    {{"GS", gs}}, std::nullopt, false, {})[0];
+                    {threads, 1, 1}, {128, 1, 1},
+                    {{"GS", gs},
+                     {"ALIGNED", aligned ? 1 : 0},
+                     {"DIM", aligned ? 1 : dim},
+                     {"GROUPS", aligned ? 1 : groups}},
+                    std::nullopt, false, {})[0];
     return mx::reshape(std::move(y), cont.shape());
 }
 

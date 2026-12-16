@@ -11,6 +11,7 @@
 //   /tmp/native_dsv41_gemv --bench-moe
 //   /tmp/native_dsv41_gemv --bench-w16
 //   /tmp/native_dsv41_gemv --bench-w128
+//   /tmp/native_dsv41_gemv --bench-act-quant
 //   /tmp/native_dsv41_gemv --woa8-diag
 
 #include "deepseek41.hpp"
@@ -1524,6 +1525,194 @@ void run_bench_w128() {
     }
 }
 
+array act_quant_bf16_serial_ref(const array& x, int gs = 32) {
+    auto cont = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    const int dim = cont.shape(-1);
+    const int rows = dim > 0 ? static_cast<int>(cont.size() / static_cast<size_t>(dim)) : 0;
+    if (rows == 0 || dim == 0) return cont;
+    const int groups = (dim + gs - 1) / gs;
+    const int total_g = rows * groups;
+    const bool aligned = (dim % gs) == 0;
+    auto flat = mx::reshape(cont, {rows, dim});
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_act_quant_bf16_serial_ref",
+        {"x", "total_g"},
+        {"out"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        if (gid >= uint(total_g)) return;
+        if (ALIGNED != 0) {
+            const uint base = gid * GS;
+            float amax = 1e-4f;
+            for (uint j = 0; j < GS; ++j) {
+                amax = max(amax, fabs(float(x[base + j])));
+            }
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            for (uint j = 0; j < GS; ++j) {
+                const uchar q = dsv41_f32_to_e4m3fn(clamp(float(x[base + j]) / sc, -448.0f, 448.0f));
+                out[base + j] = bfloat(dsv41_e4m3fn_to_f32(q) * sc);
+            }
+        } else {
+            const uint row = gid / GROUPS;
+            const uint g = gid % GROUPS;
+            const uint col_base = g * GS;
+            const uint group_len = min(uint(GS), uint(DIM) - col_base);
+            const uint base = row * DIM + col_base;
+            float amax = 1e-4f;
+            for (uint j = 0; j < group_len; ++j) {
+                amax = max(amax, fabs(float(x[base + j])));
+            }
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            for (uint j = 0; j < group_len; ++j) {
+                const uchar q = dsv41_f32_to_e4m3fn(clamp(float(x[base + j]) / sc, -448.0f, 448.0f));
+                out[base + j] = bfloat(dsv41_e4m3fn_to_f32(q) * sc);
+            }
+        }
+        )metal",
+        vf::dsv41::quant::kQuantMetalHeader);
+
+    auto y = kernel({flat, array(total_g, mx::int32)},
+                    {{rows, dim}}, {mx::bfloat16},
+                    {((total_g + 127) / 128) * 128, 1, 1}, {128, 1, 1},
+                    {{"GS", gs},
+                     {"ALIGNED", aligned ? 1 : 0},
+                     {"DIM", aligned ? 1 : dim},
+                     {"GROUPS", aligned ? 1 : groups}},
+                    std::nullopt, false, {})[0];
+    return mx::reshape(std::move(y), cont.shape());
+}
+
+void test_act_quant_simd_parity() {
+    std::printf("[act_quant_simd] Testing 32-lane SIMD amax 0-ULP parity on all boundary cases...\n");
+    const auto check_exact = [](const std::string& label, const array& x, int gs) {
+        auto ref = act_quant_bf16_serial_ref(x, gs);
+        auto got = vf::dsv41::quant::act_quant_bf16_gpu(x, gs);
+        const auto diff = compare_bf16(ref, got);
+        if (diff.count != 0) {
+            char hex_buf[64];
+            std::snprintf(hex_buf, sizeof(hex_buf), " ref=0x%04x got=0x%04x",
+                          diff.first_a, diff.first_b);
+            throw std::runtime_error(label + ": mismatch count=" + std::to_string(diff.count) +
+                                     " first_idx=" + std::to_string(diff.first_idx) + hex_buf);
+        }
+    };
+
+    // 1. Edge raw BF16 bit patterns: +-0.0, subnormals, <1e-4f, max finite, NaN, +-Inf, mixed groups.
+    {
+        constexpr int rows = 12;
+        constexpr int dim = 32;
+        std::vector<uint16_t> bits(static_cast<size_t>(rows * dim), 0x0000u);
+        auto row_ptr = [&](int r) { return bits.data() + static_cast<size_t>(r * dim); };
+        // Row 0: all +0.0f
+        std::fill_n(row_ptr(0), dim, uint16_t{0x0000u});
+        // Row 1: all -0.0f
+        std::fill_n(row_ptr(1), dim, uint16_t{0x8000u});
+        // Row 2: alternating +0.0f / -0.0f
+        for (int j = 0; j < dim; ++j) row_ptr(2)[j] = (j & 1) ? 0x8000u : 0x0000u;
+        // Row 3: BF16 subnormals (+ and -)
+        for (int j = 0; j < dim; ++j) row_ptr(3)[j] = static_cast<uint16_t>((j & 1 ? 0x8000u : 0x0000u) | (1u + (j % 127)));
+        // Row 4: subnormals + tiny normals below 1e-4f floor
+        for (int j = 0; j < dim; ++j) row_ptr(4)[j] = static_cast<uint16_t>(0x3800u + j);
+        // Row 5: BF16 max finite (+ and -) mixed with tiny values
+        for (int j = 0; j < dim; ++j) row_ptr(5)[j] = (j == 17) ? 0x7F7Fu : (j == 29 ? 0xFF7Fu : uint16_t{0x0001u});
+        // Row 6: single qNaN mixed with normal values
+        for (int j = 0; j < dim; ++j) row_ptr(6)[j] = (j == 13) ? 0x7FC0u : uint16_t{0x4120u};
+        // Row 7: all qNaN and negative qNaN
+        for (int j = 0; j < dim; ++j) row_ptr(7)[j] = (j & 1) ? 0xFFC0u : 0x7FC0u;
+        // Row 8: +Inf mixed with normal values
+        for (int j = 0; j < dim; ++j) row_ptr(8)[j] = (j == 7) ? 0x7F80u : uint16_t{0x3F80u};
+        // Row 9: -Inf mixed with normal values
+        for (int j = 0; j < dim; ++j) row_ptr(9)[j] = (j == 23) ? 0xFF80u : uint16_t{0xBF80u};
+        // Row 10: NaN + +Inf + -Inf + max finite + +-0.0f
+        row_ptr(10)[0] = 0x7FC0u;
+        row_ptr(10)[1] = 0xFFC1u;
+        row_ptr(10)[2] = 0x7F80u;
+        row_ptr(10)[3] = 0xFF80u;
+        row_ptr(10)[4] = 0x7F7Fu;
+        row_ptr(10)[5] = 0xFF7Fu;
+        row_ptr(10)[6] = 0x0000u;
+        row_ptr(10)[7] = 0x8000u;
+        for (int j = 8; j < dim; ++j) row_ptr(10)[j] = static_cast<uint16_t>(0x3F80u + j * 13);
+        // Row 11: single peak at lane 31 with all other lanes -0.0f
+        std::fill_n(row_ptr(11), dim, uint16_t{0x8000u});
+        row_ptr(11)[31] = 0x4480u;  // 1024.0f
+
+        auto buf = mx::allocator::malloc(bits.size() * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), bits.data(), bits.size() * sizeof(uint16_t));
+        array edge(std::move(buf), {rows, dim}, mx::bfloat16);
+        check_exact("act_quant_simd edge patterns gs=32", edge, 32);
+        check_exact("act_quant_simd edge patterns gs=16", edge, 16);
+    }
+
+    // 2. Odd and 4-byte offset contiguous BF16 slices (2/4/6-byte buffer offset, aligned gs=32 path).
+    {
+        auto buf36 = mx::reshape(make_distinct_lanes_bf16(1, 36, 77051u), {36});
+        mx::eval(buf36);
+        for (int off : {1, 2, 3}) {
+            auto sliced = mx::reshape(mx::slice(buf36, {off}, {off + 32}), {1, 32});
+            check_exact("act_quant_simd offset slice [" + std::to_string(off) + ":" +
+                            std::to_string(off + 32) + "] gs=32",
+                        sliced, 32);
+        }
+    }
+
+    // 3. Non-32-aligned tail columns and non-multiple-of-4/128 group counts.
+    for (const auto& [rows, dim, gs] : std::vector<std::tuple<int, int, int>>{
+             {1, 32, 32}, {3, 96, 32}, {5, 160, 32}, {7, 1, 32}, {7, 17, 32},
+             {7, 31, 32}, {7, 33, 32}, {7, 50, 32}, {7, 95, 32},
+             {4, 128, 64}, {5, 70, 64}, {5, 25, 16}}) {
+        auto x = make_distinct_lanes_bf16(rows, dim, 77100u + static_cast<uint64_t>(rows * 97 + dim * 13 + gs));
+        check_exact("act_quant_simd shape(" + std::to_string(rows) + "," + std::to_string(dim) +
+                        ") gs=" + std::to_string(gs),
+                    x, gs);
+    }
+
+    // 3. Full DeepSeek-V4.1 WOA8 activation shape: R=32 x 8 x 4096 (32,768 groups).
+    {
+        auto x = mx::reshape(make_distinct_lanes_bf16(32, 8 * 4096, 77901u), {32, 8, 4096});
+        check_exact("act_quant_simd WOA8 R=32 [32,8,4096]", x, 32);
+    }
+    std::printf("  [act_quant_simd] PASSED (0-ULP bit-exact across all boundary and shape tests)\n");
+}
+
+void run_bench_act_quant() {
+    std::printf("\n=== WOA8 act_quant_bf16_gpu microbenchmark (serial vs vectorized SIMD amax) ===\n");
+    constexpr int o_groups = 8;
+    constexpr int group_dim = 4096;
+    // Pre-warm GPU clocks before timing.
+    {
+        auto warm = mx::reshape(make_distinct_lanes_bf16(64, o_groups * group_dim, 88099u),
+                                {64, o_groups, group_dim});
+        mx::eval(warm);
+        (void)bench_gpu_us([&](int) { return vf::dsv41::quant::act_quant_bf16_gpu(warm, 32); }, 16, 4, 8);
+    }
+    for (int r : {32, 64, 128}) {
+        auto x = mx::reshape(make_distinct_lanes_bf16(r, o_groups * group_dim, 88100u + static_cast<uint64_t>(r)),
+                             {r, o_groups, group_dim});
+        mx::eval(x);
+        const double bytes = static_cast<double>(x.nbytes()) * 2.0;  // read BF16 + write BF16
+        const double gb = bytes / 1e9;
+        const double us_serial = bench_gpu_us([&](int) {
+            return act_quant_bf16_serial_ref(x, 32);
+        }, 16, 4, 21);
+        const double us_simd = bench_gpu_us([&](int) {
+            return vf::dsv41::quant::act_quant_bf16_gpu(x, 32);
+        }, 16, 4, 21);
+        const int groups = r * o_groups * (group_dim / 32);
+        std::printf("act_quant [R=%3d, %6d groups, %5.1fMB R+W]: serial=%7.1f us (%5.1f GB/s) | "
+                    "simd=%7.1f us (%5.1f GB/s) | speedup=%.2fx | 40L_delta=%+.2f ms\n",
+                    r, groups, gb * 1e3,
+                    us_serial, gb / (us_serial * 1e-6),
+                    us_simd, gb / (us_simd * 1e-6),
+                    us_serial / us_simd,
+                    (us_simd - us_serial) * 40.0 / 1000.0);
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1535,6 +1724,7 @@ int main(int argc, char** argv) {
         bool bench_moe = false;
         bool bench_w16 = false;
         bool bench_w128 = false;
+        bool bench_act_quant = false;
         bool woa8_diag = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -1548,6 +1738,8 @@ int main(int argc, char** argv) {
                 bench_w16 = true;
             } else if (arg == "--bench-w128") {
                 bench_w128 = true;
+            } else if (arg == "--bench-act-quant") {
+                bench_act_quant = true;
             } else if (arg == "--woa8-diag") {
                 woa8_diag = true;
             } else {
@@ -1561,6 +1753,7 @@ int main(int argc, char** argv) {
         test_mxfp8_shapes_parity();
         test_woa8_special_codes_parity();
         test_woa8_dispatch_full_range_parity();
+        test_act_quant_simd_parity();
         if (bench_bf16) {
             run_bench_bf16();
         }
@@ -1575,6 +1768,9 @@ int main(int argc, char** argv) {
         }
         if (bench_w128) {
             run_bench_w128();
+        }
+        if (bench_act_quant) {
+            run_bench_act_quant();
         }
         if (woa8_diag) {
             run_woa8_diag();

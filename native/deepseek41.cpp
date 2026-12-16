@@ -426,13 +426,15 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const int total_n = x_attn.shape(0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
-    auto qr_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wq_a", exact_lanes),
+    const auto project_attn_dense = [&](const Array& in, const std::string& key) {
+        return use_verify_nax ? model.weights.linear(in, key, false)
+                              : decode_linear(model.weights, in, key, exact_lanes);
+    };
+    auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-    auto q_all = mx::reshape(
-        use_verify_nax ? model.weights.linear(qr_all, ap + ".wq_b", false)
-                       : decode_linear(model.weights, qr_all, ap + ".wq_b", exact_lanes),
-        {total_n, cfg.num_heads, cfg.head_dim});
-    auto wkv_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wkv", exact_lanes),
+    auto q_all = mx::reshape(project_attn_dense(qr_all, ap + ".wq_b"),
+                             {total_n, cfg.num_heads, cfg.head_dim});
+    auto wkv_all = rms_norm(project_attn_dense(x_attn, ap + ".wkv"),
                             model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
 
     profile_eval(ProfilePhase::attn_dense, q_all, wkv_all);

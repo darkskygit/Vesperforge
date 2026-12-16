@@ -157,8 +157,9 @@ history ring. On the default copy-only path, matched lanes receive one draft
 each in rotating order before any lane receives another, a lane can request
 more drafts after it keeps all its drafts on the previous tick, and drafts fit
 within the KV slab capacity of the next plain decode. Sparse attention on
-compression layers packs up to 16 rows per dispatch and splits sooner when
-distinct KV buffers would exceed the 31-buffer Metal limit. The remaining
+compression layers packs up to 16 rows and 26 distinct KV buffers per QK
+first-pass dispatch, and fuses up to 8 QK chunks per wide PV second-pass
+dispatch. The remaining
 operators see the full set of rows. The verifier commits or rolls back
 the target and DSpark state as a cohort. A miss across the whole
 cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
@@ -180,8 +181,8 @@ that created them. Decode and DSpark keep their exact attention paths. The expli
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never
 enabled by `--precision exact`) routes wide greedy decode and target verification with at least
-32 rows on NAX GPUs through matrix NAX projections (`wq_b`, `wo_b`, `shared_experts` and
-admitted `WOA8` layers) and segmented NAX routed MoE (`gate_up`, optional down rotation,
+32 rows on NAX GPUs through matrix NAX projections (`wq_a`, `wq_b`, `wkv`,
+`wo_b`, `shared_experts` and admitted `WOA8` layers) and segmented NAX routed MoE (`gate_up`, optional down rotation,
 `seg_down` and `indexed_sum` for eligible 2- and 3-bit group-64 banks). It keeps causal
 exact-lane attention, DSpark drafting, sampled lanes, batches below 32 rows and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` unchanged. By default, prefill skips
