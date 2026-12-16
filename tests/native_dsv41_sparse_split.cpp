@@ -8,6 +8,7 @@
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_sparse_split
 //   /tmp/native_dsv41_sparse_split            # parity
 //   /tmp/native_dsv41_sparse_split --bench    # production geometry timing
+//   /tmp/native_dsv41_sparse_split --bench-w32 # W=32 full selection QK/PV/chain A/B timing
 
 #include "deepseek41.hpp"
 
@@ -16,7 +17,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -103,6 +106,20 @@ Array make_topk(int count, int pool_rows, int salt) {
     return Array(ids.begin(), {1, count}, mx::int32);
 }
 
+Array make_topk_full(int count, int pool_rows, int salt) {
+    require_true(pool_rows >= count, "make_topk_full requires pool_rows >= count");
+    std::vector<int32_t> ids(static_cast<size_t>(count));
+    std::vector<uint8_t> seen(static_cast<size_t>(pool_rows), 0);
+    for (int j = 0; j < count; ++j) {
+        const int idx = (j * 137 + salt) % pool_rows;
+        require_true(idx >= 0 && idx < pool_rows && seen[static_cast<size_t>(idx)] == 0,
+                     "make_topk_full must produce distinct valid indices");
+        seen[static_cast<size_t>(idx)] = 1;
+        ids[static_cast<size_t>(j)] = idx;
+    }
+    return Array(ids.begin(), {1, count}, mx::int32);
+}
+
 // Runs one lane through the single-row MQA8 and the 64-thread kernels and requires both to match
 // the split output for that lane.
 void require_lane_parity(const SparseAttnLane& lane, const Array& split_row, const Array& sink,
@@ -159,7 +176,113 @@ void test_cancellation_counterexample() {
         require_true(bits[static_cast<size_t>(h * g.head_dim + channel)] == 0u,
                      "cancellation counterexample must keep the stock slot-order result 0");
     }
-    std::printf("[split] 2^24, 1, -2^24 cancellation keeps stock order (0, not 1/129)\n");
+    // Also place the cancellation lane in every chunk of a W=32 multi-chunk wide PV dispatch.
+    std::vector<LaneData> wide_data;
+    std::vector<SparseAttnLane> wide_lanes;
+    for (int i = 0; i < 32; ++i) {
+        wide_data.push_back(make_lane_data(g, 32, 4150u + static_cast<uint32_t>(i)));
+    }
+    for (int i = 0; i < 32; ++i) {
+        if (i == 0 || i == 13 || i == 26) {
+            wide_lanes.push_back(lane);
+        } else {
+            wide_lanes.push_back(make_lane(wide_data[static_cast<size_t>(i)], make_topk(64, 32, i), 200 + i, 0, true, g));
+        }
+    }
+    const auto qk_chunks = sparse_attn_split_qk_chunks(wide_lanes, g.swa_gs, g.global_gs);
+    require_true(qk_chunks.size() == 3, "W=32 cancellation case must span 3 QK chunks");
+    const auto wide_new = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, true);
+    const auto wide_old = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, false);
+    require_equal_bits(wide_old, wide_new, "W=32 cancellation wide 16-head vs 8-head 3-chunk");
+    for (int r : {0, 13, 26}) {
+        const auto row_bits = bf16_bits(mx::slice(wide_new, {r, 0, 0}, {r + 1, g.num_heads, g.head_dim}));
+        for (int h = 0; h < g.num_heads; ++h) {
+            require_true(row_bits[static_cast<size_t>(h * g.head_dim + channel)] == 0u,
+                         "W=32 wide PV cancellation must keep the stock slot-order result 0");
+        }
+    }
+    std::printf("[split] 2^24, 1, -2^24 cancellation keeps stock order (0, not 1/129) in 1-lane and W=32 wide PV\n");
+}
+
+// W=13/14 chunk boundary and W=32 full selection (SWA 128 + Global 512 unmasked): assert strict
+// 0-ULP between the 16-head wide PV pass and the 8-head per-chunk PV path, including the env toggle
+// through sparse_attn_split_gpu and multi-batch wide PV tails (9 and 10 chunks).
+void test_wide_pv_full_selection() {
+    const Geometry g = kProduction;
+    const Array sink = synth_array({g.num_heads}, mx::float32, 4651u, 0.4f);
+    for (int width : {13, 14, 32}) {
+        const int pool_rows = 1024;
+        std::vector<LaneData> data;
+        std::vector<SparseAttnLane> lanes;
+        for (int i = 0; i < width; ++i) {
+            data.push_back(make_lane_data(g, pool_rows, 4660u + static_cast<uint32_t>(i) * 7u));
+        }
+        for (int i = 0; i < width; ++i) {
+            const int pos = 2047 - i * 3;
+            lanes.push_back(
+                make_lane(data[static_cast<size_t>(i)], make_topk_full(512, pool_rows, i * 11), pos, 0, true, g));
+        }
+        const auto qk_chunks = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs);
+        const size_t expected_chunks = width == 13 ? 1u : (width == 14 ? 2u : 3u);
+        require_true(qk_chunks.size() == expected_chunks,
+                     "unexpected QK chunk count for W=" + std::to_string(width));
+        const auto out_new = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, true);
+        const auto out_old = sparse_attn_split_pv_chunks(qk_chunks, sink, g.num_heads, g.head_dim, false);
+        require_equal_bits(out_old, out_new, "W=" + std::to_string(width) + " full-selection wide 16-head vs 8-head");
+        for (int r : {0, width / 2, width - 1}) {
+            require_lane_parity(lanes[static_cast<size_t>(r)],
+                                mx::slice(out_new, {r, 0, 0}, {r + 1, g.num_heads, g.head_dim}), sink, g,
+                                "W=" + std::to_string(width) + " full-selection lane " + std::to_string(r));
+        }
+        if (width == 32) {
+            const char* prev = std::getenv("VESPERFORGE_DSV41_SPARSE_PV_WIDE");
+            const std::optional<std::string> saved = prev ? std::optional<std::string>(prev) : std::nullopt;
+            struct EnvRestore {
+                std::optional<std::string> val;
+                ~EnvRestore() {
+                    if (val) setenv("VESPERFORGE_DSV41_SPARSE_PV_WIDE", val->c_str(), 1);
+                    else unsetenv("VESPERFORGE_DSV41_SPARSE_PV_WIDE");
+                }
+            } restore{saved};
+            setenv("VESPERFORGE_DSV41_SPARSE_PV_WIDE", "0", 1);
+            const auto env_off = sparse_attn_split_gpu(lanes, sink, g.swa_gs, g.global_gs);
+            unsetenv("VESPERFORGE_DSV41_SPARSE_PV_WIDE");
+            const auto env_on = sparse_attn_split_gpu(lanes, sink, g.swa_gs, g.global_gs);
+            require_equal_bits(out_old, env_off, "W=32 sparse_attn_split_gpu env=0 vs 8-head");
+            require_equal_bits(out_new, env_on, "W=32 sparse_attn_split_gpu env unset vs 16-head");
+        }
+    }
+    // Exercise the >8 chunk wide PV batching tail on mini geometry:
+    // 144 rows -> 9 chunks (8 + 1 single-chunk tail), 160 rows -> 10 chunks (8 + 2 chunk_map reset).
+    {
+        const Geometry mg = kMini;
+        const Array msink = synth_array({mg.num_heads}, mx::float32, 4681u, 0.4f);
+        std::vector<LaneData> data;
+        for (int s = 0; s < 32; ++s) {
+            data.push_back(make_lane_data(mg, 40, 4690u + static_cast<uint32_t>(s)));
+        }
+        for (const auto& [rows, expected_chunks] : std::array{std::pair{144, size_t{9}}, std::pair{160, size_t{10}}}) {
+            std::vector<SparseAttnLane> lanes;
+            lanes.reserve(static_cast<size_t>(rows));
+            for (int r = 0; r < rows; ++r) {
+                const int session = r * 32 / rows;
+                lanes.push_back(make_lane(data[static_cast<size_t>(session)],
+                                          make_topk(1 + (r % 19) * 3, 40, r), 100 + r, 0, true, mg));
+            }
+            const auto qk_chunks = sparse_attn_split_qk_chunks(lanes, mg.swa_gs, mg.global_gs);
+            require_true(qk_chunks.size() == expected_chunks,
+                         "unexpected QK chunk count for mini R=" + std::to_string(rows));
+            const auto out_new = sparse_attn_split_pv_chunks(qk_chunks, msink, mg.num_heads, mg.head_dim, true);
+            const auto out_old = sparse_attn_split_pv_chunks(qk_chunks, msink, mg.num_heads, mg.head_dim, false);
+            require_equal_bits(out_old, out_new, "mini R=" + std::to_string(rows) + " wide PV vs 8-head");
+            for (int r = 0; r < rows; ++r) {
+                require_lane_parity(lanes[static_cast<size_t>(r)],
+                                    mx::slice(out_new, {r, 0, 0}, {r + 1, mg.num_heads, mg.head_dim}), msink, mg,
+                                    "mini R=" + std::to_string(rows) + " row " + std::to_string(r));
+            }
+        }
+    }
+    std::printf("[split] W=13/14/32 full selection (SWA 128 + Global 512/512) and 9/10-chunk wide PV are 0-ULP\n");
 }
 
 // Slot counts across the 64-slot block edges, SWA wrap, partly live and fully masked windows,
@@ -403,6 +526,129 @@ void bench_production() {
     }
 }
 
+// W=32 full selection (SWA 128 + Global 512) AB/BA microbenchmark for QK, PV and 40-layer chain.
+void bench_w32_wide_pv() {
+    const Geometry g = kProduction;
+    constexpr int kWidth = 32;
+    constexpr int kLayers = 40;
+    constexpr int kReps = 12;
+    const int pool_rows = 2048;
+    const Array sink = synth_array({g.num_heads}, mx::float32, 4901u, 0.4f);
+    std::vector<LaneData> data;
+    std::vector<SparseAttnLane> lanes;
+    for (int i = 0; i < kWidth; ++i) {
+        data.push_back(make_lane_data(g, pool_rows, 4910u + static_cast<uint32_t>(i) * 5u));
+    }
+    for (int i = 0; i < kWidth; ++i) {
+        const int pos = 4095 - i * 3;
+        lanes.push_back(
+            make_lane(data[static_cast<size_t>(i)], make_topk_full(512, pool_rows, i * 13 + 7), pos, 0, true, g));
+    }
+
+    auto stats = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return std::pair{v[v.size() / 2], v[(v.size() * 9) / 10]};
+    };
+
+    // 1. QK alone (40-layer equivalent batch of dispatches, timed per layer in ms).
+    std::vector<double> qk_ms;
+    for (int rep = -3; rep < kReps; ++rep) {
+        std::vector<Array> outs;
+        outs.reserve(kLayers * 6u);
+        for (int l = 0; l < kLayers; ++l) {
+            auto chunks = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs);
+            for (auto& c : chunks) {
+                outs.push_back(std::move(c.scores));
+                outs.push_back(std::move(c.kv));
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        mx::eval(outs);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (rep >= 0) qk_ms.push_back(ms);
+    }
+
+    // 2. PV alone (pre-evaluated QK chunks, AB/BA interleaved: old 8-head 3-chunk vs new 16-head 1-chunk).
+    auto base_chunks = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs);
+    {
+        std::vector<Array> to_eval;
+        for (const auto& c : base_chunks) {
+            to_eval.push_back(c.scores);
+            to_eval.push_back(c.kv);
+            to_eval.push_back(c.params);
+        }
+        mx::eval(to_eval);
+    }
+    std::array<std::vector<double>, 2> pv_ms;
+    std::optional<Array> pv_last_old;
+    std::optional<Array> pv_last_new;
+    for (int rep = -3; rep < kReps; ++rep) {
+        const std::array<int, 2> order = (rep & 1) == 0 ? std::array{0, 1} : std::array{1, 0};
+        for (int mode : order) {
+            const bool wide = (mode == 1);
+            std::vector<Array> outs;
+            outs.reserve(kLayers);
+            for (int l = 0; l < kLayers; ++l) {
+                outs.push_back(sparse_attn_split_pv_chunks(base_chunks, sink, g.num_heads, g.head_dim, wide));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            mx::eval(outs);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (rep >= 0) pv_ms[static_cast<size_t>(mode)].push_back(ms);
+            if (wide) pv_last_new = outs.back();
+            else pv_last_old = outs.back();
+        }
+    }
+    require_equal_bits(*pv_last_old, *pv_last_new, "bench_w32 PV old vs new");
+
+    // 3. Full 40-layer chain (QK + PV back-to-back, AB/BA interleaved).
+    std::array<std::vector<double>, 2> chain_ms;
+    std::optional<Array> chain_last_old;
+    std::optional<Array> chain_last_new;
+    for (int rep = -3; rep < kReps; ++rep) {
+        const std::array<int, 2> order = (rep & 1) == 0 ? std::array{0, 1} : std::array{1, 0};
+        for (int mode : order) {
+            const bool wide = (mode == 1);
+            std::vector<SparseAttnLane> cur = lanes;
+            std::optional<Array> o;
+            for (int l = 0; l < kLayers; ++l) {
+                auto chunks = sparse_attn_split_qk_chunks(cur, g.swa_gs, g.global_gs);
+                o = sparse_attn_split_pv_chunks(chunks, sink, g.num_heads, g.head_dim, wide);
+                for (int i = 0; i < kWidth; ++i) {
+                    cur[static_cast<size_t>(i)].q = mx::slice(*o, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim});
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            mx::eval(*o);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (rep >= 0) chain_ms[static_cast<size_t>(mode)].push_back(ms);
+            if (wide) chain_last_new = *o;
+            else chain_last_old = *o;
+        }
+    }
+    require_equal_bits(*chain_last_old, *chain_last_new, "bench_w32 40-layer chain old vs new");
+
+    const auto [qk_med, qk_p90] = stats(qk_ms);
+    const auto [pv_old_med, pv_old_p90] = stats(pv_ms[0]);
+    const auto [pv_new_med, pv_new_p90] = stats(pv_ms[1]);
+    const auto [ch_old_med, ch_old_p90] = stats(chain_ms[0]);
+    const auto [ch_new_med, ch_new_p90] = stats(chain_ms[1]);
+    const double pv_delta_pct = (pv_new_med - pv_old_med) / pv_old_med * 100.0;
+    const double ch_delta_pct = (ch_new_med - ch_old_med) / ch_old_med * 100.0;
+
+    std::printf("[bench-w32] W=%d layers=%d SWA=%d Global=512 (0-ULP verified)\n", kWidth, kLayers, g.window);
+    std::printf("  QK    (40L): median=%7.2f ms (p90=%7.2f ms) | per-layer=%6.3f ms\n",
+                qk_med, qk_p90, qk_med / kLayers);
+    std::printf("  PV old(40L): median=%7.2f ms (p90=%7.2f ms) | per-layer=%6.3f ms\n",
+                pv_old_med, pv_old_p90, pv_old_med / kLayers);
+    std::printf("  PV new(40L): median=%7.2f ms (p90=%7.2f ms) | per-layer=%6.3f ms | delta=%+.2f%% (%.3fx)\n",
+                pv_new_med, pv_new_p90, pv_new_med / kLayers, pv_delta_pct, pv_old_med / pv_new_med);
+    std::printf("  Chain old  : median=%7.2f ms (p90=%7.2f ms) | per-layer=%6.3f ms\n",
+                ch_old_med, ch_old_p90, ch_old_med / kLayers);
+    std::printf("  Chain new  : median=%7.2f ms (p90=%7.2f ms) | per-layer=%6.3f ms | delta=%+.2f%% (%.3fx)\n",
+                ch_new_med, ch_new_p90, ch_new_med / kLayers, ch_delta_pct, ch_old_med / ch_new_med);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -412,7 +658,12 @@ int main(int argc, char** argv) {
             bench_production();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-w32") {
+            bench_w32_wide_pv();
+            return 0;
+        }
         test_cancellation_counterexample();
+        test_wide_pv_full_selection();
         test_single_lane_table();
         test_ragged_lanes();
         std::printf("ALL DSV41 SPARSE SPLIT CASES PASSED\n");
