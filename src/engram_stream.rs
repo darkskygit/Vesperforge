@@ -1019,46 +1019,69 @@ impl LazyHotCache {
     }
 }
 
+type PrefetchJob = Box<dyn FnOnce() + Send>;
+
 struct PrefetchPool {
-    queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar)>,
+    queue: Arc<(Mutex<Option<VecDeque<PrefetchJob>>>, Condvar)>,
 }
 
 impl PrefetchPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<PrefetchPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar)> =
-                Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
-            for idx in 0..PREFETCH_THREADS {
-                let q = queue.clone();
-                std::thread::Builder::new()
-                    .name(format!("vf-engram-prefetch-{idx}"))
-                    .spawn(move || {
-                        loop {
-                            let task = {
-                                let (lock, cvar) = &*q;
-                                let mut guard = lock.lock().unwrap();
-                                while guard.is_empty() {
-                                    guard = cvar.wait(guard).unwrap();
-                                }
-                                guard.pop_front()
-                            };
-                            if let Some(job) = task {
-                                job();
-                            }
-                        }
-                    })
-                    .expect("spawn engram stream IO worker");
-            }
-            PrefetchPool { queue }
-        })
+    fn global() -> Option<&'static Self> {
+        static POOL: OnceLock<Option<PrefetchPool>> = OnceLock::new();
+        POOL.get_or_init(|| Self::try_new(PREFETCH_THREADS, Self::start_worker).ok()).as_ref()
     }
 
-    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+    fn start_worker(idx: usize, worker: PrefetchJob) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(format!("vf-engram-prefetch-{idx}"))
+            .spawn(worker)
+            .map(drop)
+    }
+
+    fn try_new(
+        threads: usize,
+        start_worker: impl Fn(usize, PrefetchJob) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let pool = Self { queue: Arc::new((Mutex::new(Some(VecDeque::new())), Condvar::new())) };
+        for idx in 0..threads {
+            let queue = pool.queue.clone();
+            start_worker(idx, Box::new(move || loop {
+                let job = {
+                    let (lock, cvar) = &*queue;
+                    let mut guard = cvar.wait_while(lock.lock().unwrap(), |queue| {
+                        queue.as_ref().is_some_and(VecDeque::is_empty)
+                    }).unwrap();
+                    guard.as_mut().and_then(VecDeque::pop_front)
+                };
+                match job {
+                    Some(job) => job(),
+                    None => return,
+                }
+            }))?;
+        }
+        Ok(pool)
+    }
+
+    fn spawn<T: Send + 'static>(
+        &self, slot: Arc<PrefetchSlot<T>>, read: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) {
         let (lock, cvar) = &*self.queue;
         let mut guard = lock.lock().unwrap();
-        guard.push_back(Box::new(job));
+        guard.as_mut().unwrap().push_back(Box::new(move || {
+            let result = catch_unwind(AssertUnwindSafe(read))
+                .unwrap_or_else(|_| Err(io::Error::other("engram prefetch worker panicked")));
+            slot.complete(result);
+        }));
         cvar.notify_one();
+    }
+}
+
+impl Drop for PrefetchPool {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        // Release workers already created if a later spawn failed.
+        *lock.lock().unwrap() = None;
+        cvar.notify_all();
     }
 }
 
@@ -1240,6 +1263,13 @@ impl RowRequest {
         }
         Ok(self.cancelled.clone())
     }
+
+    fn discard_pending(&mut self) {
+        if self.pending.take().is_some() {
+            self.cancelled.store(true, Ordering::Release);
+            self.cancelled = Arc::default();
+        }
+    }
 }
 
 struct RowPrefetch {
@@ -1417,6 +1447,10 @@ impl RowTableReader {
         self.counters.nocache_pread_calls.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn has_table(&self, table_id: u32) -> bool {
+        self.tables.contains_key(&table_id)
+    }
+
     fn table_for_rows(&self, table_id: u32, rows: &[u64]) -> io::Result<&Arc<OpenRowTable>> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
         if rows.len().checked_mul(table.width).is_none()
@@ -1453,26 +1487,85 @@ impl RowTableReader {
     /// Launch a deferred prefetch when the current chunk has consumed its second table.
     pub fn start_deferred(&self, table_id: u32, generation: u64) -> io::Result<()> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        let pool = PrefetchPool::global();
         let mut request = table.request.lock().unwrap();
         if request.generation != Some(generation) {
             return Err(stale_rows());
         }
         let cancelled = request.select(generation)?;
-        let Some(pending) = &mut request.pending else {
-            return Ok(());
-        };
-        if pending.slot.is_none() {
-            let slot = Arc::new(PrefetchSlot::new());
-            pending.slot = Some(slot.clone());
-            let rows = pending.rows.clone();
-            let (table, cache, guard, counters) =
-                (table.clone(), self.cache.clone(), self.guard.clone(), self.counters.clone());
-            PrefetchPool::global().spawn(move || {
-                let result = read_table_rows(&table, &cache, &guard, &counters, &rows, &cancelled);
-                slot.complete(result);
-            });
+        if let Some(pool) = pool
+            && let Some(pending) = &mut request.pending
+            && pending.slot.is_none()
+        {
+            self.launch_prefetch(pool, table, pending, cancelled);
         }
         Ok(())
+    }
+
+    fn launch_prefetch(
+        &self,
+        pool: &PrefetchPool,
+        table: &Arc<OpenRowTable>,
+        pending: &mut RowPrefetch,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let slot = Arc::new(PrefetchSlot::new());
+        let rows = pending.rows.clone();
+        let (table, cache, guard, counters) =
+            (table.clone(), self.cache.clone(), self.guard.clone(), self.counters.clone());
+        pool.spawn(slot.clone(), move || {
+            read_table_rows(&table, &cache, &guard, &counters, &rows, &cancelled)
+        });
+        pending.slot = Some(slot);
+    }
+
+    /// Start speculative rows only when this generation has no request for the table.
+    pub(crate) fn prefetch_if_idle(&self, table_id: u32, generation: u64, rows: Vec<u64>) {
+        self.prefetch_if_idle_with(PrefetchPool::global(), table_id, generation, rows);
+    }
+
+    fn prefetch_if_idle_with(
+        &self, pool: Option<&PrefetchPool>, table_id: u32, generation: u64, rows: Vec<u64>,
+    ) {
+        let Some(pool) = pool else { return };
+        let Ok(table) = self.table_for_rows(table_id, &rows) else {
+            return;
+        };
+        let mut request = table.request.lock().unwrap();
+        if let Ok(cancelled) = request.select(generation)
+            && request.pending.is_none()
+        {
+            let mut pending = RowPrefetch { rows, slot: None };
+            self.launch_prefetch(pool, table, &mut pending, cancelled);
+            request.pending = Some(pending);
+        }
+    }
+
+    /// Cancel an unused prefetch without waiting for its worker.
+    pub(crate) fn discard_prefetch(&self, table_id: u32, generation: u64) {
+        if let Some(table) = self.tables.get(&table_id) {
+            let mut request = table.request.lock().unwrap();
+            if request.generation == Some(generation) {
+                request.discard_pending();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_row_prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> bool {
+        let Some(table) = self.tables.get(&table_id) else {
+            return false;
+        };
+        let slot = {
+            let request = table.request.lock().unwrap();
+            if request.generation != Some(generation) {
+                return false;
+            }
+            request.pending.as_ref()
+                .filter(|pending| pending.rows == rows)
+                .and_then(|pending| pending.slot.clone())
+        };
+        slot.is_some_and(|slot| slot.wait_cloned().is_ok())
     }
 
     pub fn prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> io::Result<()> {
@@ -1505,11 +1598,13 @@ impl RowTableReader {
         let table = self.table_for_rows(table_id, rows)?;
         let (cancelled, slot) = {
             let mut request = table.request.lock().unwrap();
+            if request.generation == Some(generation)
+                && request.pending.as_ref().is_some_and(|pending| pending.rows != rows)
+            {
+                request.discard_pending();
+            }
             let cancelled = request.select(generation)?;
-            let slot = request
-                .pending
-                .take()
-                .and_then(|pending| (pending.rows == rows).then_some(pending.slot).flatten());
+            let slot = request.pending.take().and_then(|pending| pending.slot);
             (cancelled, slot)
         };
         let result = match slot {
@@ -2104,6 +2199,7 @@ impl EngramStreamEngine {
 
     fn spawn_prefetch_job(
         &self,
+        pool: &PrefetchPool,
         layer: Arc<EngramLayerTable>,
         slots: Vec<(usize, usize)>,
         slot: Arc<PrefetchSlot<Arc<PrefetchResult>>>,
@@ -2115,11 +2211,8 @@ impl EngramStreamEngine {
         let guard = Arc::clone(&self.guard);
         let counters = Arc::clone(&self.counters);
         let slot_count = slots.len();
-        PrefetchPool::global().spawn(move || {
-            if let Err(err) = guard.check() {
-                slot.complete(Err(err));
-                return;
-            }
+        pool.spawn(slot, move || {
+            guard.check()?;
             let mut weight = vec![0u8; slot_count * w_bytes];
             let mut scales = vec![0u8; slot_count * s_bytes];
             let mut biases = vec![0u8; slot_count * b_bytes];
@@ -2157,9 +2250,8 @@ impl EngramStreamEngine {
                 fetched_staging.resize(unique_rows.len() * total_row_bytes, 0);
                 let mut pieces = layer.read_pieces(&unique_rows);
                 if let Err(err) = execute_coalesced_reads(&mut pieces, &mut fetched_staging, &counters) {
-                    let verify_res = guard.verify(&layer.files);
-                    slot.complete(Err(verify_res.err().unwrap_or(err)));
-                    return;
+                    guard.verify(&layer.files)?;
+                    return Err(err);
                 }
                 for (slot_idx, uid) in misses {
                     let src = &fetched_staging[uid * total_row_bytes..(uid + 1) * total_row_bytes];
@@ -2172,7 +2264,7 @@ impl EngramStreamEngine {
                 }
                 fetched_keys = unique_rows.iter().map(|&(_, _, key)| key).collect();
             }
-            slot.complete(guard.check().map(|()| {
+            guard.check().map(|()| {
                 Arc::new(PrefetchResult {
                     weight,
                     scales,
@@ -2181,7 +2273,7 @@ impl EngramStreamEngine {
                     fetched_keys: fetched_keys.into_boxed_slice(),
                     fetched_staging,
                 })
-            }));
+            })
         });
     }
 
@@ -2207,6 +2299,7 @@ impl EngramStreamEngine {
         {
             return;
         }
+        let Some(pool) = PrefetchPool::global() else { return };
         let key = PrefetchKey::new(layer.layer_idx, eos, history, tokens);
         let slot = Arc::new(PrefetchSlot::new());
         {
@@ -2242,7 +2335,7 @@ impl EngramStreamEngine {
             .prefetches_launched
             .fetch_add(1, Ordering::Relaxed);
         let next_history = Self::advance_history(tokens, history);
-        self.spawn_prefetch_job(layer, slots, slot, next_history);
+        self.spawn_prefetch_job(pool, layer, slots, slot, next_history);
     }
 
     fn prefetch_chunk_async(
@@ -2259,6 +2352,7 @@ impl EngramStreamEngine {
         {
             return;
         }
+        let Some(pool) = PrefetchPool::global() else { return };
         let key = ChunkPrefetchKey {
             layer_idx: layer.layer_idx,
             eos,
@@ -2291,7 +2385,7 @@ impl EngramStreamEngine {
             .fetch_add(1, Ordering::Relaxed);
         let slots = Self::hash_token_slots(&layer, hash, tokens, eos, history);
         let next_history = Self::advance_history(tokens, history);
-        self.spawn_prefetch_job(layer, slots, slot, next_history);
+        self.spawn_prefetch_job(pool, layer, slots, slot, next_history);
     }
 
     fn take_prefetched(
@@ -3261,6 +3355,87 @@ mod tests {
 
     fn checks(reader: &RowTableReader) -> u64 {
         reader.guard.files.iter().map(|file| file.checks.load(Ordering::Relaxed)).sum()
+    }
+
+    #[test]
+    fn row_prefetch_worker_panic_completes_slot_and_worker_continues() {
+        let files = RowFiles::new("prefetch-panic");
+        let reader = files.reader();
+        let rows = &[4, 11, 4];
+        let expected = reader.fetch_rows_ordered(0, 0, rows).unwrap();
+        let pool = PrefetchPool::try_new(1, PrefetchPool::start_worker).unwrap();
+        let slot = Arc::new(PrefetchSlot::new());
+        {
+            let mut request = reader.tables[&0].request.lock().unwrap();
+            request.select(1).unwrap();
+            request.pending = Some(RowPrefetch {
+                rows: rows.to_vec(),
+                slot: Some(slot.clone()),
+            });
+        }
+
+        pool.spawn(slot, || panic!("injected Engram read panic"));
+        let err = reader.fetch_rows_ordered(0, 1, rows).unwrap_err();
+        assert_eq!(err.to_string(), "engram prefetch worker panicked");
+        reader.prefetch_if_idle_with(Some(&pool), 0, 2, rows.to_vec());
+        assert!(reader.wait_for_row_prefetch(0, 2, rows));
+        assert_eq!(reader.fetch_rows_ordered(0, 2, rows).unwrap(), expected);
+    }
+
+    #[test]
+    fn row_prefetch_pool_start_failure_leaves_synchronous_reader_usable() {
+        let started = std::cell::OnceCell::new();
+        let pool = PrefetchPool::try_new(2, |idx, worker| {
+            if idx == 1 {
+                return Err(io::Error::other("injected Engram worker spawn failure"));
+            }
+            started.set(std::thread::Builder::new().spawn(worker)?).unwrap();
+            Ok(())
+        });
+        assert_eq!(pool.as_ref().err().unwrap().to_string(), "injected Engram worker spawn failure");
+        started.into_inner().unwrap().join().unwrap();
+
+        let files = RowFiles::new("prefetch-spawn-failure");
+        let reader = files.reader();
+        let table = reader.tables[&0].clone();
+        let rows = &[4, 11, 4];
+        let expected = reader.fetch_rows_ordered(0, 1, rows).unwrap();
+        reader.prefetch_if_idle_with(pool.as_ref().ok(), 0, 2, rows.to_vec());
+        assert!(table.request.lock().unwrap().pending.is_none());
+        assert_eq!(reader.fetch_rows_ordered(0, 2, rows).unwrap(), expected);
+        reader.cancel(0, 2);
+        let cancelled = table.request.lock().unwrap().select(3).unwrap();
+        drop(reader);
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn row_prefetch_discards_wrong_keys_and_old_generations_without_waiting() {
+        let files = RowFiles::new("mismatched-request");
+        let reader = files.reader();
+        let rows = &[4, 11, 4];
+        let expected = reader.fetch_rows_ordered(0, 1, rows).unwrap();
+        for (generation, pending_rows, fetch_generation) in [
+            (2, &[4, 4, 11][..], 2),
+            (3, &rows[..], 4),
+            (5, &rows[..], 5),
+        ] {
+            let cancelled = {
+                let mut request = reader.tables[&0].request.lock().unwrap();
+                let cancelled = request.select(generation).unwrap();
+                // Leave the producer unfinished. None of these paths may wait for it.
+                request.pending = Some(RowPrefetch {
+                    rows: pending_rows.to_vec(),
+                    slot: Some(Arc::new(PrefetchSlot::new())),
+                });
+                cancelled
+            };
+            if generation == 5 {
+                reader.discard_prefetch(0, generation);
+            }
+            assert_eq!(reader.fetch_rows_ordered(0, fetch_generation, rows).unwrap(), expected);
+            assert!(cancelled.load(Ordering::Acquire));
+        }
     }
 
     fn assert_changed<T>(result: io::Result<T>, reader: &RowTableReader, case: &str) {
