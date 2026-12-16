@@ -500,45 +500,24 @@ inline Array hc_post_stock(const Array& x, const Array& residual, const Array& p
 }
 
 inline Array hc_post(const Array& x, const Array& residual, const Array& post, const Array& comb) {
-    if (x.dtype() != mx::bfloat16 || residual.dtype() != mx::bfloat16 ||
-        post.dtype() != mx::float32 || comb.dtype() != mx::float32 ||
-        x.ndim() != 2 || residual.ndim() != 3 || post.ndim() != 2 || comb.ndim() != 3 ||
-        x.shape(0) <= 0) {
+    using namespace dsv41_prefill_seg;
+    if (x.ndim() != 2 || x.shape(1) != hc_post_dim || !hc_post_vector_input(x) ||
+        !hc_post_vector_shape(x.shape(0), residual, post, comb)) {
         return hc_post_stock(x, residual, post, comb);
     }
-    const int n = residual.shape(0);
-    const int hc = residual.shape(1);
-    const int dim = residual.shape(2);
-    if (x.shape(0) != n || x.shape(1) != dim ||
-        post.shape(0) != n || post.shape(1) != hc ||
-        comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
-        return hc_post_stock(x, residual, post, comb);
-    }
+
     static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_hc_post",
-        {"x", "residual", "post", "comb"},
-        {"out"},
+        "vf_dsv41_hc_post_vector", {"x", "residual", "post", "comb"}, {"out"},
         R"metal(
-        #pragma clang fp reassociate(off) contract(off)
         const uint d = thread_position_in_grid.x;
         const uint t = thread_position_in_grid.y;
-        const uint k = thread_position_in_grid.z;
-        if (d >= uint(DIM)) return;
-        const float term1 = post[size_t(t) * uint(HC) + k] * float(x[size_t(t) * uint(DIM) + d]);
-        const size_t r_base = size_t(t) * uint(HC) * uint(DIM) + d;
-        const size_t c_base = size_t(t) * uint(HC) * uint(HC) + k;
-        float term2 = 0.0f;
-        for (uint j = 0u; j < uint(HC); ++j) {
-            term2 += comb[c_base + j * uint(HC)] * float(residual[r_base + size_t(j) * uint(DIM)]);
-        }
-        out[(size_t(t) * uint(HC) + k) * uint(DIM) + d] = bfloat(term1 + term2);
-        )metal");
-    const uint32_t gx = ((static_cast<uint32_t>(dim) + 255u) / 256u) * 256u;
-    return kernel({mx::contiguous(x), mx::contiguous(residual), mx::contiguous(post), mx::contiguous(comb)},
-                  {{n, hc, dim}}, {mx::bfloat16},
-                  {gx, static_cast<uint32_t>(n), static_cast<uint32_t>(hc)}, {256u, 1u, 1u},
-                  {{"HC", hc}, {"DIM", dim}},
-                  std::nullopt, false, {})[0];
+        const auto x4 = (const device packed_bfloat4*)x;
+        hc_post_store(float4(x4[size_t(t) * 1280u + d]), residual, post, comb, out, t, d);
+        )metal", hc_post_vector_metal);
+    const int n = x.shape(0);
+    return kernel({x, residual, post, comb},
+                  {{n, hc_post_streams, hc_post_dim}}, {mx::bfloat16},
+                  {hc_post_dim / 4, n, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
 inline Array swiglu_clamped(const Array& gate_raw, const Array& up_raw, float limit) {
@@ -1082,6 +1061,12 @@ struct HessianTap {
 // accumulate routed experts sequentially in FP32, then add shared_experts output last.
 inline thread_local uint64_t verify_nax_seg_calls = 0;
 
+struct HcPostInput {
+    const Array& residual;
+    const Array& post;
+    const Array& comb;
+};
+
 inline Array moe_forward_routed(const Array& x,
                                 const GateSelection& sel,
                                 const Weights& weights,
@@ -1090,7 +1075,8 @@ inline Array moe_forward_routed(const Array& x,
                                 bool exact_lanes,
                                 int min_lane_len = -1,
                                 HessianTap* tap = nullptr,
-                                bool verify_nax = false) {
+                                bool verify_nax = false,
+                                const HcPostInput* hc = nullptr) {
     const int n = x.shape(0);
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
@@ -1226,10 +1212,15 @@ inline Array moe_forward_routed(const Array& x,
     auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
     auto shared_out = shared_linear(sh_act, sp + ".w2");
     profile_eval(ProfilePhase::moe_shared, shared_out);
-    if (down_inverse) {
-        return moe_sum_routed_shared_indexed(down, *down_inverse, shared_out);
+    if (hc && down_inverse) {
+        if (auto out = dsv41_prefill_seg::indexed_sum_hc_post(
+                down, *down_inverse, shared_out, hc->residual, hc->post, hc->comb)) {
+            return *out;
+        }
     }
-    return moe_sum_routed_shared(down, shared_out);
+    auto ffn_out = down_inverse ? moe_sum_routed_shared_indexed(down, *down_inverse, shared_out)
+                                : moe_sum_routed_shared(down, shared_out);
+    return hc ? hc_post(ffn_out, hc->residual, hc->post, hc->comb) : ffn_out;
 }
 
 inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
@@ -1262,12 +1253,12 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         tap->indices = combined.indices;
         tap->route_weights = combined.weights;
     }
-    auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                      min_lane_len, tap, verify_nax);
+    const HcPostInput post{h, ffn_mix.post, ffn_mix.comb};
+    auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
+                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post);
     if (tap && tap->pass_a_only) {
         return {h, ffn_mix.pre};
     }
-    auto h_next = hc_post(ffn_out, h, ffn_mix.post, ffn_mix.comb);
     profile_materialize(h_next);
     return {h_next, ffn_mix.pre};
 }

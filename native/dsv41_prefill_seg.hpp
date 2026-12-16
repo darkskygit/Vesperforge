@@ -207,6 +207,84 @@ inline Array indexed_sum(const Array& down, const Array& inv, const Array& share
                   {{n, dim}}, {mx::bfloat16}, {gx, n, 1}, {256, 1, 1}, {}, std::nullopt, false, stream)[0];
 }
 
+inline constexpr int hc_post_dim = 5120;
+inline constexpr int hc_post_streams = 4;
+
+inline bool hc_post_vector_input(const Array& a) {
+    return a.dtype() == mx::bfloat16 && a.flags().row_contiguous;
+}
+
+inline bool hc_post_vector_shape(int n, const Array& residual, const Array& post, const Array& comb) {
+    return mx::default_device() == mx::Device::gpu && n > 0 &&
+           residual.shape() == mx::Shape{n, hc_post_streams, hc_post_dim} &&
+           post.shape() == mx::Shape{n, hc_post_streams} &&
+           comb.shape() == mx::Shape{n, hc_post_streams, hc_post_streams} &&
+           hc_post_vector_input(residual) && post.dtype() == mx::float32 && comb.dtype() == mx::float32 &&
+           post.flags().row_contiguous && comb.flags().row_contiguous;
+}
+
+inline constexpr char hc_post_vector_metal[] = R"metal(
+// MLX binds small mix arrays in constant space and larger ones in device space.
+template <typename Post, typename Comb>
+inline void hc_post_store(float4 x, const device bfloat* residual, Post post, Comb comb,
+                          device bfloat* out, uint t, uint d) {
+    #pragma clang fp reassociate(off) contract(off)
+    const size_t row = size_t(t) * 4u * 1280u + d;
+    // A lazy slice can start at any BF16 element.
+    const auto r = (const device packed_bfloat4*)residual + row;
+    auto dest = (device bfloat4*)out + row;
+    const float4 r0 = float4(r[0]);
+    const float4 r1 = float4(r[1280]);
+    const float4 r2 = float4(r[2560]);
+    const float4 r3 = float4(r[3840]);
+    for (uint k = 0; k < 4u; ++k) {
+        const size_t c = size_t(t) * 16u + k;
+        float4 acc = 0.0f;
+        acc += comb[c] * r0;
+        acc += comb[c + 4u] * r1;
+        acc += comb[c + 8u] * r2;
+        acc += comb[c + 12u] * r3;
+        dest[k * 1280u] = bfloat4(post[size_t(t) * 4u + k] * x + acc);
+    }
+}
+)metal";
+
+// Fuse the final indexed sum and its BF16 rounding into the residual write.
+inline std::optional<Array> indexed_sum_hc_post(const Array& down, const Array& inv,
+                                                const Array& shared, const Array& residual,
+                                                const Array& post, const Array& comb) {
+    constexpr int topk = 6;
+    if (residual.ndim() != 3) return std::nullopt;
+    const int n = residual.shape(0);
+    if (!hc_post_vector_shape(n, residual, post, comb) ||
+        inv.dtype() != mx::uint32 || inv.shape() != mx::Shape{n * topk} || !inv.flags().row_contiguous ||
+        down.shape() != mx::Shape{n * topk, 1, hc_post_dim} ||
+        shared.shape() != mx::Shape{n, hc_post_dim} ||
+        !hc_post_vector_input(down) || !hc_post_vector_input(shared)) {
+        return std::nullopt;
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_indexed_sum_hc_post", {"down", "inv", "shared", "residual", "post", "comb"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const auto down4 = (const device packed_bfloat4*)down;
+        const auto shared4 = (const device packed_bfloat4*)shared;
+        float4 acc = 0.0f;
+        for (uint k = 0; k < 6u; ++k) {
+            const uint r = inv[size_t(t) * 6u + k];
+            acc += float4(down4[size_t(r) * 1280u + d]);
+        }
+        acc += float4(shared4[size_t(t) * 1280u + d]);
+        hc_post_store(float4(bfloat4(acc)), residual, post, comb, out, t, d);
+        )metal", hc_post_vector_metal);
+    return kernel({down, inv, shared, residual, post, comb},
+                  {{n, hc_post_streams, hc_post_dim}}, {mx::bfloat16},
+                  {hc_post_dim / 4, n, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
 inline bool same_bf16(const Array& a, const Array& b, mx::Stream stream) {
     return mx::array_equal(mx::view(a, mx::uint16, stream),
                            mx::view(b, mx::uint16, stream), false, stream).item<bool>();

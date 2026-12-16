@@ -149,6 +149,129 @@ Array synth_array(const mx::Shape& shape, mx::Dtype dtype, uint32_t seed, float 
     return dtype == mx::float32 ? f32 : mx::astype(f32, dtype);
 }
 
+void test_hc_post_vector_zero_ulp() {
+    namespace seg = vf::dsv41_prefill_seg;
+    constexpr int hc = 4, dim = 5120, topk = 6;
+    const auto check_post = [](const Array& a, const Array& b, const std::string& label) {
+        require_true(compare_exact_bf16(a, b, label).equal, label);
+    };
+    for (int n : {0, 1, 2, 4, 15, 16, 31, 32, 64}) {
+        const std::string label = "mHC post R=" + std::to_string(n);
+        auto h = n ? synth_array({n, hc, dim}, mx::bfloat16, 484u, 0.75f)
+                   : mx::zeros({0, hc, dim}, mx::bfloat16);
+        auto x = n ? synth_array({n, dim}, mx::bfloat16, 485u, 0.5f)
+                   : mx::zeros({0, dim}, mx::bfloat16);
+        auto post = n ? synth_array({n, hc}, mx::float32, 486u, 1.0f) : mx::zeros({0, hc});
+        auto comb = n ? synth_array({n, hc, hc}, mx::float32, 487u, 1.0f) : mx::zeros({0, hc, hc});
+        mx::eval({h, x, post, comb});
+        check_post(hc_post(x, h, post, comb), hc_post_stock(x, h, post, comb), label);
+
+        if (n == 0) continue;
+        // Read the expert rows in inverse permutation order.
+        auto down = synth_array({n * topk, 1, dim}, mx::bfloat16, 488u, 1.0f);
+        auto inv = mx::arange(n * topk - 1, -1, -1, mx::uint32);
+        mx::eval({down, inv});
+        auto fused = seg::indexed_sum_hc_post(down, inv, x, h, post, comb);
+        require_true(fused.has_value(), label + " indexed fusion unavailable");
+        check_post(*fused, hc_post_stock(seg::indexed_sum(down, inv, x), h, post, comb),
+                   label + " indexed post");
+    }
+
+    const auto check_views = [&](const Array& x, const Array& h, const Array& down,
+                                 const Array& inv, const Array& post, const Array& comb,
+                                 const std::string& label, bool expect_fusion) {
+        auto direct = hc_post(x, h, post, comb);
+        auto fused = seg::indexed_sum_hc_post(down, inv, x, h, post, comb);
+        if (expect_fusion) require_true(fused.has_value(), label + " indexed fusion unavailable");
+        auto sum = seg::indexed_sum(down, inv, x);
+        auto indexed = fused ? *fused : hc_post(sum, h, post, comb);
+        check_post(direct, hc_post_stock(x, h, post, comb), label + " post");
+        check_post(indexed, hc_post_stock(sum, h, post, comb), label + " indexed post");
+    };
+    const auto post1 = mx::ones({1, hc}, mx::float32);
+    const auto comb1 = synth_array({1, hc, hc}, mx::float32, 490u, 1.0f);
+    const auto inv1 = mx::arange(topk - 1, -1, -1, mx::uint32);
+    const auto offset_view = [](const mx::Shape& shape, int size, int offset, uint32_t seed) {
+        auto buffer = synth_array({size + 3}, mx::bfloat16, seed, 0.5f);
+        mx::eval(buffer);
+        return mx::reshape(mx::slice(buffer, {offset}, {offset + size}), shape);
+    };
+    for (int offset : {1, 2, 3}) {
+        for (bool eager : {false, true}) {
+            auto x1 = offset_view({1, dim}, dim, offset, 501u);
+            auto h1 = offset_view({1, hc, dim}, hc * dim, offset, 502u);
+            auto down1 = offset_view({topk, 1, dim}, topk * dim, offset, 503u);
+            const std::string label = "mHC " + std::to_string(2 * offset) +
+                                      "B slice " + (eager ? "eager" : "lazy");
+            if (eager) {
+                mx::eval({x1, h1, down1});
+                require_true(x1.offset() == 2 * offset && h1.offset() == 2 * offset &&
+                             down1.offset() == 2 * offset, label + " fixture lost its byte offset");
+            }
+            check_views(x1, h1, down1, inv1, post1, comb1, label, true);
+        }
+    }
+    const auto lazy_x = mx::transpose(synth_array({dim, 2}, mx::bfloat16, 504u, 0.5f));
+    const auto lazy_h = mx::transpose(synth_array({2, dim, hc}, mx::bfloat16, 505u, 0.5f), {0, 2, 1});
+    const auto lazy_down = mx::transpose(
+        synth_array({dim, 1, 2 * topk}, mx::bfloat16, 506u, 0.5f), {2, 1, 0});
+    const auto inv2 = mx::arange(2 * topk - 1, -1, -1, mx::uint32);
+    check_views(lazy_x, lazy_h, lazy_down, inv2, mx::ones({2, hc}),
+                synth_array({2, hc, hc}, mx::float32, 507u, 1.0f), "mHC lazy transpose", false);
+
+    // The inverse map reads 2^24, 1, -2^24, then three zeros. The middle one
+    // rounds away before cancellation, but survives if the large terms are paired.
+    const auto ordered_down = mx::broadcast_to(
+        mx::reshape(Array({0.0f, 0.0f, 0.0f, -0x1p24f, 1.0f, 0x1p24f}), {topk, 1, 1}),
+        {topk, 1, dim});
+    const auto down_bf = mx::contiguous(mx::astype(ordered_down, mx::bfloat16));
+    const auto shared0 = mx::zeros({1, dim}, mx::bfloat16);
+    const auto residual0 = mx::zeros({1, hc, dim}, mx::bfloat16);
+    const auto mix0 = mx::zeros({1, hc, hc});
+    mx::eval({down_bf, shared0, residual0});
+    const auto ordered = seg::indexed_sum_hc_post(down_bf, inv1, shared0, residual0, post1, mix0);
+    require_true(ordered.has_value(), "mHC ordered indexed fusion unavailable");
+    check_post(*ordered, residual0, "mHC indexed accumulation order");
+    check_post(*ordered, hc_post_stock(seg::indexed_sum(down_bf, inv1, shared0), residual0, post1, mix0),
+               "mHC indexed accumulation order against stock");
+
+    auto strided = mx::transpose(synth_array({2, dim, hc}, mx::bfloat16, 491u, 0.75f), {0, 2, 1});
+    mx::eval(strided);
+    require_true(!strided.flags().row_contiguous, "mHC fixture must be strided");
+
+    // 1 + 2^-8 lands on the BF16 midpoint. The indexed path must round there
+    // before the post multiply and residual add.
+    auto x = mx::full({2, dim}, 0x1p-8f, mx::bfloat16);
+    auto post = mx::full({2, hc}, 1.5f, mx::float32);
+    auto comb = mx::full({2, hc, hc}, 0x1p-10f, mx::float32);
+    auto h = mx::ones({2, hc, dim}, mx::bfloat16);
+    auto down = mx::zeros({2 * topk, 1, dim}, mx::bfloat16);
+    down = mx::slice_update(down, mx::ones({1, 1, dim}, mx::bfloat16), {0, 0, 0}, {1, 1, dim});
+    auto inv = mx::arange(2 * topk, mx::uint32);
+    mx::eval({x, post, comb, h, down, inv});
+    auto fused = seg::indexed_sum_hc_post(down, inv, x, h, post, comb);
+    require_true(fused.has_value(), "mHC midpoint fusion unavailable");
+    const auto sum = seg::indexed_sum(down, inv, x);
+    check_post(*fused, hc_post_stock(sum, h, post, comb), "mHC indexed midpoint");
+    check_post(hc_post(sum, h, post, comb), hc_post_stock(sum, h, post, comb), "mHC post midpoint");
+    check_post(hc_post(x, strided, post, comb), hc_post_stock(x, strided, post, comb),
+               "mHC strided post");
+    require_true(!seg::indexed_sum_hc_post(down, inv, x, strided, post, comb),
+                 "mHC strided residual must fall back");
+
+    mx::set_default_device(mx::Device::cpu);
+    try {
+        check_post(hc_post(x, h, post, comb), hc_post_stock(x, h, post, comb), "mHC CPU post");
+        require_true(!seg::indexed_sum_hc_post(down, inv, x, h, post, comb),
+                     "mHC CPU indexed sum must fall back");
+    } catch (...) {
+        mx::set_default_device(mx::Device::gpu);
+        throw;
+    }
+    mx::set_default_device(mx::Device::gpu);
+    std::puts("mHC post and indexed post: all output bits match");
+}
+
 void test_hc_pre_norm_zero_ulp() {
     constexpr int dim = 5120;
     const float production_eps = Config::production_40().norm_eps;
@@ -5635,6 +5758,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
