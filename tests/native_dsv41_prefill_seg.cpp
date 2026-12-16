@@ -30,6 +30,7 @@ constexpr int production_experts = 384;
 constexpr auto ffn = "layers.0.ffn";
 constexpr auto experts_prefix = "layers.0.ffn.experts";
 constexpr auto env = "VESPERFORGE_DSV41_PREFILL_SEG";
+constexpr auto route_maps_env = "VESPERFORGE_DSV41_SEG_ROUTE_MAPS";
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -102,6 +103,133 @@ dsv::GateSelection routing(int rows, int experts, bool skew, int hot_experts) {
     }
     const mx::Shape shape{rows, topk};
     return {Array(indices.data(), shape, mx::uint32), Array(weights.data(), shape, mx::float32)};
+}
+
+void check_exact_cohort_gate() {
+    constexpr int rows = 32;
+    const std::string gate = std::string(ffn) + ".gate";
+    dsv::Config cfg;
+    cfg.moe_experts = production_experts;
+    cfg.moe_topk = topk;
+    cfg.gate_temp = 1.25f;
+    cfg.route_scale = 2.5f;
+    cfg.norm_topk_prob = true;
+    vf::Weights weights;
+    const auto seq = mx::arange(production_experts * hidden, mx::float32);
+    weights.tensors.emplace(gate + ".weight", mx::reshape(
+        mx::sin(seq * Array(0.079f)) * Array(0.01f), {production_experts, hidden}));
+    const auto expert_ids = mx::arange(production_experts);
+    weights.tensors.emplace(gate + ".bias",
+                            mx::where(expert_ids < Array(topk), Array(10.0f), Array(0.0f)));
+    weights.tensors.emplace(gate + ".bias_vl",
+                            mx::where(expert_ids >= Array(production_experts - topk), Array(10.0f), Array(0.0f)));
+    const auto x = tokens(rows, hidden);
+    const auto x_f32 = mx::astype(x, mx::float32);
+    const auto wt = dsv::linear_f32_weight_t(weights, gate);
+    const std::vector<int> lengths(rows, 1);
+    std::vector<Array> parts;
+    for (int r = 0; r < rows; ++r) {
+        parts.push_back(dsv::linear_f32_rows(mx::slice(x_f32, {r, 0}, {r + 1, hidden}), wt, true));
+    }
+    const auto stock_logits = mx::concatenate(parts, 0);
+    require(same(dsv::moe_gate_cohort_logits(x, lengths, weights, gate, true), stock_logits),
+            "batched cohort gate logits changed bits");
+
+    const std::vector<uint8_t> image{255};
+    const std::vector<uint8_t> trailing_image{0, 1};
+    const std::vector<uint8_t> empty;
+    std::vector<const std::vector<uint8_t>*> masks(rows, nullptr);
+    for (const bool masked : {false, true}) {
+        std::vector<uint8_t> image_rows;
+        if (masked) {
+            masks.front() = masks[16] = masks.back() = &image;
+            masks[15] = &trailing_image;
+            masks[17] = &empty;
+            image_rows.resize(rows, 0);
+            image_rows.front() = image_rows[16] = image_rows.back() = 1;
+        }
+        const auto stock = dsv::moe_route(stock_logits, image_rows, weights, gate, cfg);
+        const auto batched = dsv::moe_gate_cohort(x, lengths, masks, weights, gate, cfg, true);
+        require(same(batched.indices, stock.indices), "batched cohort gate changed expert IDs");
+        require(same(batched.weights, stock.weights), "batched cohort gate changed routing weight bits");
+        if (masked) {
+            require(mx::all(mx::slice(batched.indices, {0, 0}, {1, topk}) >=
+                            Array(uint32_t(production_experts - topk))).item<bool>() &&
+                    mx::all(mx::slice(batched.indices, {15, 0}, {16, topk}) < Array(uint32_t(topk))).item<bool>(),
+                    "cohort gate fixture did not distinguish image and text routing");
+        }
+    }
+    std::puts("cohort gate W=32 logits, expert IDs and weights: 0 ULP with and without image masks");
+}
+
+void check_gate_rejects_expert_count_mismatch() {
+    constexpr int rows = 32;
+    constexpr int width = 64;
+    constexpr int malformed_experts = production_experts + 1;
+    const std::string gate = std::string(ffn) + ".gate";
+    dsv::Config cfg;
+    cfg.moe_experts = production_experts;
+    cfg.moe_topk = topk;
+    vf::Weights weights;
+    weights.tensors.emplace(gate + ".weight", mx::zeros({malformed_experts, width}, mx::float32));
+    weights.tensors.emplace(gate + ".bias", mx::arange(malformed_experts, mx::float32));
+    const auto x = tokens(rows, width);
+    const std::vector<int> lengths(rows, 1);
+    const std::vector<const std::vector<uint8_t>*> masks(rows, nullptr);
+    const auto logits = dsv::moe_gate_cohort_logits(x, lengths, weights, gate, true);
+    const auto rejects = [](const auto& route) {
+        try {
+            route();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejects([&] { dsv::moe_route(logits, {}, weights, gate, cfg); }),
+            "moe_route accepted a gate with an extra expert");
+    require(rejects([&] { dsv::moe_gate_cohort(x, lengths, masks, weights, gate, cfg, true); }),
+            "moe_gate_cohort accepted a gate with an extra expert");
+    std::puts("moe_route and moe_gate_cohort reject mismatched expert counts");
+}
+
+dsv::GateSelection metadata_routing(int rows, int experts, bool skew) {
+    std::vector<uint32_t> indices;
+    std::vector<float> weights;
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < topk; ++k) {
+            const int rank = (r + k * 5) % topk;
+            const int expert = skew && rank < 3 ? experts - 1 - rank :
+                (skew ? (r * 3 + rank - 3) % (experts - 3) : experts - 1 - (r * topk + rank) % experts);
+            indices.push_back(uint32_t(expert));
+            weights.push_back(k == 0 ? -0.0f : float(r * topk + k) / 197.0f);
+        }
+    }
+    const mx::Shape shape{rows, topk};
+    return {Array(indices.data(), shape, mx::uint32), Array(weights.data(), shape, mx::float32)};
+}
+
+void check_single_tg_route_maps() {
+    // A hot expert occupies every row. The sparse case covers up to 192 tiles
+    // and the large banks exercise expert IDs in the last scan group.
+    for (const int rows : {16, 32}) {
+        for (const int experts : {topk, production_experts, 1024}) {
+            for (const bool skew : {false, true}) {
+                const auto sel = metadata_routing(rows, experts, skew);
+                const auto stock = dsv::seg_route_maps_stock(sel, experts);
+                const auto before = dsv::seg_route_maps_single_tg_calls;
+                const auto fused = dsv::seg_route_maps_single_tg(sel, experts);
+                require(dsv::seg_route_maps_single_tg_calls == before + 1, "single-group route maps did not run");
+                require(same(fused.row_map, stock.row_map), "single-group row_map differs from argsort");
+                require(same(fused.inv, stock.inv), "single-group inv differs from expert-ranked argsort");
+                require(same(fused.w_sorted, stock.w_sorted), "single-group w_sorted changed bits");
+                require(same(fused.tiles.count, stock.tiles.count), "single-group tile count differs from scan");
+                const int used = 4 * static_cast<int>(stock.tiles.count.item<uint32_t>());
+                require(same(mx::slice(fused.tiles.tiles, {0}, {used}), mx::slice(stock.tiles.tiles, {0}, {used})),
+                        "single-group tile records differ from scan");
+                std::printf("single-group route maps W=%d experts=%d skew=%d: 0 ULP\n", rows, experts, skew);
+            }
+        }
+    }
 }
 
 Array routed(const Array& x, const dsv::GateSelection& sel, const vf::Weights& weights,
@@ -235,11 +363,25 @@ void check_verify_nax_routed() {
                     const auto exact = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, false);
                     const auto before_fused = vf::dsv41::moe_fused::calls;
                     const auto before_seg = dsv::verify_nax_seg_calls;
+                    const auto before_maps = dsv::seg_route_maps_single_tg_calls;
                     const auto cand = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
                     const auto after_fused = vf::dsv41::moe_fused::calls;
                     require(after_fused == before_fused, "C_DS41_VERIFY_NAX did not route through seg_nax");
                     require(dsv::verify_nax_seg_calls == before_seg + 1,
                             "C_DS41_VERIFY_NAX did not record a seg_nax hit");
+                    require(dsv::seg_route_maps_single_tg_calls == before_maps + (rows == 32 ? 1 : 0),
+                            "C_DS41_VERIFY_NAX selected the wrong route map path");
+                    if (rows == 32) {
+                        setenv(route_maps_env, "0", 1);
+                        const auto stock_maps = dsv::moe_forward_routed(x, sel, weights, ffn, cfg, true, 1, nullptr, true);
+                        unsetenv(route_maps_env);
+                        require(dsv::verify_nax_seg_calls == before_seg + 2 &&
+                                dsv::seg_route_maps_single_tg_calls == before_maps + 1,
+                                "route map control did not keep seg_nax with the argsort path");
+                        require(same(cand, stock_maps), "single-group metadata changed routed MoE output bits");
+                        std::printf("single-group routed MoE W=32 w13=%d w2=%d oqh=%d: 0 ULP\n",
+                                    gu_bits, down_bits, rotated);
+                    }
                     const auto [rel_l2, max_abs] = diff_stats(cand, exact);
                     std::printf("verify_nax_moe rows=%d w13=%d w2=%d oqh=%d rel_L2=%.6f max_abs=%.6f\n",
                                 rows, gu_bits, down_bits, rotated ? 1 : 0, rel_l2, max_abs);
@@ -328,9 +470,13 @@ int main(int argc, char** argv) {
             bench(bits, pairs, window == "primary");
         } else {
             require(argc == 1, "unknown option");
+            unsetenv(route_maps_env);
+            check_exact_cohort_gate();
+            check_single_tg_route_maps();
             check_tail_and_fallback();
             check_verify_nax_routed();
             check_production_widths();
+            check_gate_rejects_expert_count_mismatch();
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
