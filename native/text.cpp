@@ -8075,10 +8075,11 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                                   uint32_t plan,
                                   uint32_t* out_emitted,
                                   size_t* out_emitted_count,
+                                  size_t* out_verify_rows,
                                   char* error,
                                   size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!session_handle || max_emit <= 0 || !out_emitted || !out_emitted_count) {
+        if (!session_handle || max_emit <= 0 || !out_emitted || !out_emitted_count || !out_verify_rows) {
             throw std::invalid_argument("invalid DeepSeek copy step arguments");
         }
         auto& state = *static_cast<vf::Session*>(session_handle);
@@ -8087,7 +8088,6 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
         auto& ds = *state.deepseek;
         vf::deepseek_validate(state, {&token, 1}, nullptr, false);
-        state.copy_streak_active = false;
 
         vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
                                                     nullptr, 1));
@@ -8097,8 +8097,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         const auto* sampled = vf::sampled_readout;
-        // Keep single-lane copy verification on the exact target path.
-        const auto target_plan = effective_plan & ~vf::precision::c_ds41_verify_nax;
+        const auto target_plan = sampled ? (effective_plan & ~vf::precision::c_ds41_verify_nax) : effective_plan;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());
         const int cap_left = ds.context_limit - ds.cursor;
@@ -8140,6 +8139,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
 
         if (state.deepseek_copy && !multimodal) state.deepseek_copy->prepare_append();
         if (draft_count == 0) {
+            *out_verify_rows = 1;
             std::vector<vf::dsv41::Session*> sessions{&ds};
             std::vector<int32_t> ids{static_cast<int32_t>(token)};
             const auto lane = vf::deepseek_lane(ds, ids);
@@ -8148,10 +8148,43 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             vf::Array scores(0.0f);
             const bool maintain_dspark = !multimodal && vf::deepseek_dspark_enabled()
                 && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
-            vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
-                                            image_mask.empty() ? nullptr : &image_mask, &engram,
-                                            target_plan, scores, maintain_dspark);
-            const uint32_t next = vf::dsv41::profile_decode_readout(ds, [&] { return vf::read_scores(scores, {}); });
+            auto decode_plan = target_plan;
+            std::optional<uint64_t> mark;
+            const bool owns_mark = !ds.active_step;
+            if (decode_plan != vf::precision::exact) {
+                if (ds.cone.active) vf::dsv41::flush_cone_tail(*state.model.deepseek, ds, decode_plan);
+                if (owns_mark) {
+                    mark = ds.save_step_mark();
+                } else if (ds.active_step->start_cursor == ds.cursor) {
+                    mark = ds.active_step->id;
+                } else {
+                    decode_plan = vf::precision::exact;
+                }
+            }
+            uint32_t next = 0;
+            bool nonfinite = false;
+            try {
+                vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
+                                                image_mask.empty() ? nullptr : &image_mask, &engram,
+                                                decode_plan, scores, maintain_dspark);
+                next = vf::dsv41::profile_decode_readout(ds, [&] { return vf::read_scores(scores, {}); });
+            } catch (const vf::NonFiniteTextLogits&) {
+                if (!mark) throw;
+                ds.rollback_step(*mark, 0);
+                nonfinite = true;
+            } catch (...) {
+                if (mark) {
+                    ds.rollback_step(*mark, 0);
+                    if (owns_mark) ds.commit_step(*mark);
+                }
+                throw;
+            }
+            if (mark && owns_mark) ds.commit_step(*mark);
+            if (nonfinite) {
+                *out_emitted_count = 0;
+                return;
+            }
+            state.copy_streak_active = false;
             if (state.deepseek_copy && !multimodal) {
                 state.deepseek_copy->append({&token, 1});
             }
@@ -8171,10 +8204,18 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
         const bool maintain_dspark = vf::deepseek_dspark_enabled()
             && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
-        auto result = vf::dsv41::forward_verify_step(
-            *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
-            &engram, target_plan, max_emit, state.stop_ids, nullptr, maintain_dspark,
-            sampled ? &sampled->params : nullptr);
+        *out_verify_rows = count;
+        vf::dsv41::VerifyStepResult result;
+        try {
+            result = vf::dsv41::forward_verify_step(
+                *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
+                &engram, target_plan, max_emit, state.stop_ids, nullptr, maintain_dspark,
+                sampled ? &sampled->params : nullptr);
+        } catch (const vf::NonFiniteTextLogits&) {
+            *out_emitted_count = 0;
+            return;
+        }
+        state.copy_streak_active = false;
         if (state.deepseek_copy && result.kept_inputs > 0) {
             state.deepseek_copy->append(
                 {u32_tokens.data(), static_cast<size_t>(result.kept_inputs)});

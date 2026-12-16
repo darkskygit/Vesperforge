@@ -464,6 +464,7 @@ pub struct TextError {
     message: String,
     interrupted: bool,
     wired_admission: bool,
+    copy_nonfinite_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,16 +493,25 @@ impl TextError {
         self.is_nonfinite_mtp_logits() || self.message == "non-finite text logits"
     }
 
+    /// Report non-finite copy verification after restoring the input frontier.
+    pub fn copy_nonfinite(verify_rows: usize, message: &str) -> Self {
+        Self { copy_nonfinite_rows: Some(verify_rows), ..Self::from(message) }
+    }
+
+    pub fn copy_nonfinite_rows(&self) -> Option<usize> {
+        self.copy_nonfinite_rows
+    }
+
     pub fn is_snapshot_fault(&self) -> bool {
         self.kind == TextErrorKind::SnapshotFault
     }
 
     pub(crate) fn snapshot_fault(message: String) -> Self {
-        Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false, wired_admission: false }
+        Self { kind: TextErrorKind::SnapshotFault, message, interrupted: false, wired_admission: false, copy_nonfinite_rows: None }
     }
 
     pub(crate) fn other(message: String) -> Self {
-        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: false }
+        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: false, copy_nonfinite_rows: None }
     }
 
     /// A wired-pool policy or exchange rejected the checkpoint.
@@ -510,11 +520,11 @@ impl TextError {
     }
 
     pub fn wired_admission(message: String) -> Self {
-        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: true }
+        Self { kind: TextErrorKind::Other, message, interrupted: false, wired_admission: true, copy_nonfinite_rows: None }
     }
 
     pub(crate) fn context_limit(message: String) -> Self {
-        Self { kind: TextErrorKind::ContextLimit, message, interrupted: false, wired_admission: false }
+        Self { kind: TextErrorKind::ContextLimit, message, interrupted: false, wired_admission: false, copy_nonfinite_rows: None }
     }
 
     pub(crate) fn interrupted() -> Self {
@@ -523,6 +533,7 @@ impl TextError {
             message: crate::signal::Interrupted.to_string(),
             interrupted: true,
             wired_admission: false,
+            copy_nonfinite_rows: None,
         }
     }
 }
@@ -598,6 +609,10 @@ impl<const N: usize> CopyStep<N> {
         &self.tokens[..self.count]
     }
 }
+
+type CopyStepFn = unsafe extern "C" fn(
+    *mut c_void, u32, i32, u32, *mut u32, *mut usize, *mut c_char, usize,
+) -> i32;
 
 /// Output buffer for the full DeepSeek single-lane verify width.
 pub type DeepSeekCopyStep = CopyStep<DEEPSEEK_COPY_ROWS>;
@@ -4108,11 +4123,12 @@ impl TextModel {
             session.ready = true;
         }
         if nonfinite {
-            return Err(TextError::other(if self.kind == ModelKind::Inkling2 {
-                "non-finite Inkling 2 DSpark batch logits".into()
+            return Err(if self.kind == ModelKind::DeepSeek41 {
+                TextError::copy_nonfinite(steps.iter().map(DeepSeekCopyBatchStep::verify_rows).sum(),
+                                          "non-finite DeepSeek copy batch logits")
             } else {
-                "non-finite DeepSeek copy batch logits".into()
-            }));
+                TextError::other("non-finite Inkling 2 DSpark batch logits".into())
+            });
         }
         Ok(steps.to_vec())
     }
@@ -6674,19 +6690,28 @@ impl TextSession<'_> {
     }
 
     pub fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
-        self.copy_step_into(token, max_emit)
+        self.copy_step_into(token, max_emit).map(|(step, _)| step)
     }
 
     /// Run a single-lane copy or DSpark step with room for DeepSeek's widest verify step.
     pub fn copy_step_wide(&mut self, token: u32, max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
+        self.copy_step_into(token, max_emit).map(|(step, _)| step)
+    }
+
+    /// Run one copy step and return the number of target rows it verified.
+    pub fn copy_step_wide_with_rows(&mut self, token: u32, max_emit: usize)
+        -> Result<(DeepSeekCopyStep, usize), TextError>
+    {
         self.copy_step_into(token, max_emit)
     }
 
-    fn copy_step_into<const N: usize>(&mut self, token: u32, max_emit: usize) -> Result<CopyStep<N>, TextError> {
+    fn copy_step_into<const N: usize>(&mut self, token: u32, max_emit: usize)
+        -> Result<(CopyStep<N>, usize), TextError>
+    {
         let step = match self.model.kind {
-            ModelKind::DeepSeek41 => vf_dsv41_copy_step,
-            ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_step,
-            ModelKind::Ernie55 => ernie55_runtime::vf_ernie55_dspark_step,
+            ModelKind::DeepSeek41 => None,
+            ModelKind::Inkling2 => Some(inkling2_runtime::vf_inkling2_dspark_step as CopyStepFn),
+            ModelKind::Ernie55 => Some(ernie55_runtime::vf_ernie55_dspark_step as CopyStepFn),
             _ => return Err(TextError::other("this model does not support copy or DSpark drafting".into())),
         };
         if !self.ready {
@@ -6706,24 +6731,24 @@ impl TextSession<'_> {
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
         let mut tokens = [0u32; N];
         let mut count = 0usize;
+        let mut rows = 0usize;
         self.ready = false;
         let _engram = self.model.deepseek_engram.as_deref().map(DeepSeekEngram::begin_decode);
         native_call(|err, capacity| unsafe {
-            step(
-                self.native.as_ptr(),
-                token,
-                cap as i32,
-                plan.0,
-                tokens.as_mut_ptr(),
-                &mut count,
-                err,
-                capacity,
-            )
+            match step {
+                Some(step) => step(self.native.as_ptr(), token, cap as i32, plan.0,
+                                   tokens.as_mut_ptr(), &mut count, err, capacity),
+                None => vf_dsv41_copy_step(self.native.as_ptr(), token, cap as i32, plan.0,
+                                          tokens.as_mut_ptr(), &mut count, &mut rows, err, capacity),
+            }
         })?;
+        self.ready = true;
+        if rows > 0 && count == 0 {
+            return Err(TextError::copy_nonfinite(rows, "non-finite text logits"));
+        }
         self.consumed += count;
         self.next_position += count as i32;
-        self.ready = true;
-        Ok(CopyStep { tokens, count })
+        Ok((CopyStep { tokens, count }, rows))
     }
 
     pub(crate) fn finish_generation_profile(&self) {
@@ -8889,7 +8914,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_copy_step(
         session: *mut c_void, token: u32, max_emit: i32, plan: u32,
-        out_emitted: *mut u32, out_emitted_count: *mut usize,
+        out_emitted: *mut u32, out_emitted_count: *mut usize, out_verify_rows: *mut usize,
         error: *mut c_char, capacity: usize,
     ) -> i32;
 }
@@ -12240,6 +12265,43 @@ mod tests {
                 session.commit(turn).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn deepseek41_nonfinite_copy_restores_the_plain_decode_frontier() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let shard = fixture.0.join("model.safetensors");
+        let mut bytes = std::fs::read(&shard).unwrap();
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+        let offsets = &header["language_model.embed.weight"]["data_offsets"];
+        let last_row = 8 + header_len + offsets[1].as_u64().unwrap() as usize - 128;
+        for elem in bytes[last_row..last_row + 128].chunks_exact_mut(2) {
+            elem.copy_from_slice(&0x7fc0u16.to_le_bytes());
+        }
+        std::fs::write(shard, bytes).unwrap();
+
+        let model = TextModel::load_deepseek41(&fixture.0, 1, None).unwrap();
+        let mut session = model.session(64).unwrap();
+        let mut reference = model.session(64).unwrap();
+        let prompt = [3, 7, 11, 13, 17];
+        let next = session.prefill(&prompt).unwrap().token_id;
+        reference.prefill(&prompt).unwrap();
+        let turn = session.savepoint().unwrap();
+        session.set_plan(Plan::C_DS41_VERIFY_NAX).unwrap();
+        let err = session.copy_step_wide_with_rows(255, 1).unwrap_err();
+        assert_eq!(err.copy_nonfinite_rows(), Some(1));
+        assert!(session.ready);
+        assert_eq!(session.consumed(), prompt.len());
+        assert_eq!(session.next_position, prompt.len() as i32);
+        assert_eq!(session.savepoint_depth(), 1);
+
+        session.set_plan(Plan::EXACT).unwrap();
+        let replay = session.decode(next).unwrap();
+        let exact = reference.decode(next).unwrap();
+        assert_eq!(replay.token_id, exact.token_id);
+        assert!(replay.logits.iter().zip(&exact.logits).all(|(a, b)| a.to_bits() == b.to_bits()));
+        session.commit(turn).unwrap();
     }
 
     #[test]

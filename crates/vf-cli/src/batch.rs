@@ -30,7 +30,7 @@ use vesperforge::{
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, VisibleStream},
     sampling::StopRules,
     stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
-    text::{DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession},
+    text::{DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession, dsv41_verify_nax_hits},
     text_engine::{self, Capture, Retired},
 };
 
@@ -376,20 +376,6 @@ impl Generation {
     }
 }
 
-/// Maximum target verify rows reachable by a DeepSeek-V4.1 cohort at `width`.
-/// Mirrors `vf_dsv41_copy_batch_step` in `native/text.cpp`.
-fn dsv41_max_reachable_rows(width: usize, cohort_copy_enabled: bool) -> usize {
-    if !cohort_copy_enabled || width < 2 {
-        return width;
-    }
-    match width {
-        2 => 12,
-        3 => 15,
-        4 => 16,
-        _ => (width * 6).min(128),
-    }
-}
-
 /// Exact frontier of a lossy lane: the session savepoint right after the prefill seed and the
 /// lane state that goes with it.
 struct Frontier {
@@ -406,6 +392,7 @@ struct Guard {
     frontier: Option<Frontier>,
     /// A decode step used a lossy plan since the saved frontier.
     decoded_lossy: bool,
+    exercised_dsv41_verify_nax: bool,
     /// The trigger that rewound this lane to an exact rerun (one attempt per request).
     rewound_for: Option<Trigger>,
     /// The rerun hit the detector that rewound it.
@@ -417,6 +404,20 @@ struct Guard {
 }
 
 impl Guard {
+    fn record_decode_plan(&mut self, plan: Plan, rows: usize, used_nax: bool) -> bool {
+        let dsv41_lossy = plan.contains(Plan::C_DS41_VERIFY_NAX)
+            && (used_nax || rows >= Plan::DSV41_VERIFY_NAX_MIN_ROWS);
+        let other_lossy = !plan.without(Plan::C_DS41_VERIFY_NAX).is_exact();
+        let lossy_step = other_lossy || dsv41_lossy;
+        self.decoded_lossy |= lossy_step;
+        self.exercised_dsv41_verify_nax |= dsv41_lossy;
+        lossy_step
+    }
+
+    fn committed_plan(&self, plan: Plan) -> Plan {
+        if self.exercised_dsv41_verify_nax { plan } else { plan.without(Plan::C_DS41_VERIFY_NAX) }
+    }
+
     fn record(&mut self, trigger: Trigger) {
         if !self.triggers.contains(&trigger) {
             self.triggers.push(trigger);
@@ -967,7 +968,6 @@ fn lane_plan(
     } else {
         let plan = text_engine::try_lane_plan(kind, mode, budget, decode_width)
             .map_err(|err| ("precision_plan", err))?;
-        let plan = plan.for_verify_rows(dsv41_max_reachable_rows(decode_width, true));
         (plan, false)
     };
     let plan = if special && !use_external_draft {
@@ -1233,6 +1233,7 @@ fn admit<'model>(
             contract: request.contract,
             frontier: None,
             decoded_lossy: false,
+            exercised_dsv41_verify_nax: false,
             rewound_for: None,
             rerun_triggered: false,
             repetition_seen: false,
@@ -1648,10 +1649,8 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         }
         let committed_plan = if external_draft_enabled {
             dflash2_verify_plan
-        } else if !guard.decoded_lossy {
-            plan.without(Plan::C_DS41_VERIFY_NAX)
         } else {
-            plan
+            guard.committed_plan(plan)
         };
         if !committed_plan.is_exact() {
             row["plan"] = json!(committed_plan);
@@ -1782,7 +1781,6 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         margin: Option<f32>,
         ready_at: Duration,
     ) -> CliResult<bool> {
-        let max_slots = slots.len();
         let lane = slots[slot].as_mut().expect("active slot");
         if lane.generation.ids.is_empty()
             && self.observe_seeds
@@ -1847,15 +1845,8 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
                 && lane.guard.frontier.is_none()
                 && lane.guard.rewound_for.is_none()
             {
-                let copy_batch_enabled = std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH")
-                    .is_none_or(|value| value != "0");
-                let reachable_rows = dsv41_max_reachable_rows(
-                    max_slots,
-                    !self.observe_margins && copy_batch_enabled,
-                );
-                let frontier_plan = lane.plan.for_decode().for_verify_rows(reachable_rows);
                 // Without a frontier a trigger only marks `fallback_recommended`.
-                if !frontier_plan.is_exact()
+                if !lane.plan.for_decode().is_exact()
                     && let Ok(savepoint) = lane.session.savepoint()
                 {
                     lane.guard.frontier = Some(Frontier {
@@ -1922,6 +1913,33 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             self.emit(json!({"type":"event", "id":id, "event":event}))?;
         }
         Ok(())
+    }
+
+    fn fail_copy_decode(
+        &mut self,
+        slots: &mut [Option<Lane<'model>>],
+        slot: usize,
+        error: &TextError,
+        plan: Plan,
+        used_nax: bool,
+        ready_at: Duration,
+    ) -> CliResult<()> {
+        let lane = slots[slot].as_mut().expect("ready slot");
+        let rows = error.copy_nonfinite_rows();
+        if let Some(rows) = rows {
+            lane.guard.record_decode_plan(plan, rows, used_nax);
+        }
+        if rows.is_some() && lane.has_lossy_state()
+            && self.trigger(slots, slot, Trigger::NonFinite, ready_at)?
+        {
+            return Ok(());
+        }
+        let lane = slots[slot].take().expect("ready slot");
+        let nonfinite = rows.is_some() || error.is_dflash2_nonfinite()
+            || error.to_string() == "non-finite Inkling 2 DSpark batch logits";
+        let reason = if nonfinite { "non_finite" } else { "decode" };
+        let line_no = lane.line_no;
+        self.fail_lane(lane, reason, format!("line {line_no}: {error}"))
     }
 
     /// Apply the sentinel's decision. Returns true when the lane was rewound and the caller
@@ -1997,6 +2015,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         lane.guard.visible_stream = VisibleStream::new(lane.guard.contract.is_some());
         lane.guard.rewound_for = Some(trigger);
         lane.guard.decoded_lossy = false;
+        lane.guard.exercised_dsv41_verify_nax = false;
         lane.guard.repetition_seen = false;
         // Nothing was streamed since the frontier (a sent event seals it): replay the kept
         // tokens through fresh grammar and parser state.
@@ -2544,22 +2563,21 @@ fn decode_copy<'model>(
     let token = *lane.generation.ids.last().expect("decode input token");
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let start = Instant::now();
-    let result = lane.session.copy_step_wide(token, remaining);
+    let plan = lane.session.decode_plan_for_width(1).for_decode();
+    let nax_before = plan.contains(Plan::C_DS41_VERIFY_NAX).then(dsv41_verify_nax_hits);
+    let result = lane.session.copy_step_wide_with_rows(token, remaining);
+    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {
-        Ok(step) => {
-            lane.guard.decoded_lossy |= !lane.plan.for_decode().without(Plan::C_DS41_VERIFY_NAX).is_exact();
+        Ok((step, rows)) => {
+            lane.guard.record_decode_plan(plan, rows, used_nax);
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
             run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None)?;
         }
-        Err(err) => {
-            let lane = slots[slot].take().expect("ready slot");
-            let line_no = lane.line_no;
-            run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
-        }
+        Err(err) => run.fail_copy_decode(slots, slot, &err, plan, used_nax, finished - run.started)?,
     }
     Ok(())
 }
@@ -2584,7 +2602,10 @@ fn decode_copy_batch<'model>(
     }
     let width = batch_slots.len();
     let start = Instant::now();
+    let nax_before = inputs.iter().any(|(session, _, _)| session.plan().contains(Plan::C_DS41_VERIFY_NAX))
+        .then(dsv41_verify_nax_hits);
     let result = model.decode_copy_batch(&mut inputs);
+    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     let ready_at = finished - run.started;
@@ -2594,11 +2615,11 @@ fn decode_copy_batch<'model>(
             let timed = batch_slots
                 .iter()
                 .any(|&slot| !slots[slot].as_ref().expect("active slot").warmup);
-            let total_rows: usize = steps.iter().map(|step| step.verify_rows()).sum();
             run.stats.record_decode(width, elapsed, timed);
+            let total_rows = steps.iter().map(|step| step.verify_rows()).sum();
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 let lane = slots[slot].as_mut().expect("active slot");
-                lane.guard.decoded_lossy |= !lane.plan.for_decode().for_verify_rows(total_rows).is_exact();
+                lane.guard.record_decode_plan(lane.session.decode_plan_for_width(width).for_decode(), total_rows, used_nax);
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
@@ -2606,9 +2627,9 @@ fn decode_copy_batch<'model>(
         }
         Err(err) => {
             for &slot in &batch_slots {
-                let lane = slots[slot].take().expect("active slot");
-                let line_no = lane.line_no;
-                run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+                let lane = slots[slot].as_ref().expect("active slot");
+                let plan = lane.session.decode_plan_for_width(width).for_decode();
+                run.fail_copy_decode(slots, slot, &err, plan, used_nax, ready_at)?;
             }
         }
     }
@@ -2750,12 +2771,11 @@ fn decode_group<'model>(
             (&mut lane.session, *lane.generation.ids.last().expect("decode input token"))
         })
         .collect();
-    let lossy_step = !effective_plan
+    let plan = effective_plan
         .for_active_decode_width(inputs.len(), inputs[0].0.guards_nax_width())
-        .for_verify_rows(inputs.len())
-        .for_decode()
-        .is_exact();
-    let observe = run.sentinel.enabled() && (lossy_step || observe_history);
+        .for_decode();
+    let observe = run.sentinel.enabled() && (!plan.is_exact() || observe_history);
+    let nax_before = plan.contains(Plan::C_DS41_VERIFY_NAX).then(dsv41_verify_nax_hits);
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
     let result = if observe {
@@ -2776,6 +2796,7 @@ fn decode_group<'model>(
     let elapsed = (finished - start).as_secs_f64();
     let ready_at = finished - run.started;
     let width = inputs.len();
+    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
     drop(inputs);
     match result {
         Ok((tokens, margins)) => {
@@ -2783,7 +2804,7 @@ fn decode_group<'model>(
             run.stats.record_decode(width, elapsed, timed);
             for (i, (slot, token)) in ready.iter().copied().zip(tokens).enumerate() {
                 let lane = slots[slot].as_mut().expect("active slot");
-                lane.guard.decoded_lossy |= lossy_step;
+                lane.guard.record_decode_plan(plan, width, used_nax);
                 lane.record_decode(width, elapsed);
                 run.stats.record_token(lane.warmup);
                 if observe {
@@ -5692,31 +5713,19 @@ fn ernie55_batch_prompt_keeps_tool_mode_and_reasoning_tokens() {
 
 #[cfg(test)]
 #[test]
-fn dsv41_verify_nax_narrow_plain_strips_while_wide_cohort_and_rows_admit() {
+fn dsv41_verify_nax_stays_active_for_greedy_decode_at_any_width() {
     let plan = Plan::C_DS41_VERIFY_NAX;
-    // Plain decode below 16 lanes and single-lane copy stay exact.
-    for width in [1usize, 4, 15] {
-        assert!(plan.for_active_decode_width(width, false).for_verify_rows(width).for_decode().is_exact());
+    for width in [1, 4, 8, 15, 16, 32] {
+        assert_eq!(plan.for_active_decode_width(width, false).for_decode(), plan);
     }
-    assert!(plan.for_decode().without(Plan::C_DS41_VERIFY_NAX).is_exact());
-    // Cohort verify admits 16 target rows even with four active lanes.
-    assert_eq!(plan.for_decode().for_verify_rows(15), Plan::EXACT);
-    assert_eq!(plan.for_decode().for_verify_rows(dsv41_max_reachable_rows(4, true)), plan);
-    assert_eq!(plan.for_active_decode_width(16, false).for_verify_rows(16), plan);
-    // Non-NAX devices strip bit 25 at admission.
+    assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
     assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, false), Plan::EXACT);
     assert_eq!(plan.admit_dsv41_verify_nax(precision::ModelKind::DeepSeek41, true), plan);
-    assert_eq!(dsv41_max_reachable_rows(2, true), 12);
-    assert_eq!(dsv41_max_reachable_rows(3, true), 15);
-    assert_eq!(dsv41_max_reachable_rows(4, true), 16);
-    assert_eq!(dsv41_max_reachable_rows(16, true), 96);
-    assert_eq!(dsv41_max_reachable_rows(16, false), 16);
-    assert_eq!(dsv41_max_reachable_rows(32, false), 32);
 }
 
 #[cfg(test)]
 #[test]
-fn dsv41_verify_nax_w2_hidden_reasoning_skips_frontier_and_receipt_bit() {
+fn dsv41_verify_nax_hidden_reasoning_saves_frontier_without_reporting_an_unused_plan() {
     let fixture = bailing_fixture::session_fixture("batch-dsv41-w2-frontier", false, false);
     let model = TextModel::load(fixture.root()).unwrap();
     let chat = Chat::load(fixture.root()).unwrap();
@@ -5744,9 +5753,17 @@ fn dsv41_verify_nax_w2_hidden_reasoning_skips_frontier_and_receipt_bit() {
     lane.core.restart(&chat, &[]).unwrap();
     let mut slots: [Option<Lane<'_>>; 2] = [Some(lane), None];
     assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
-    let guard = &slots[0].as_ref().unwrap().guard;
-    assert!(guard.frontier.is_none());
+    let guard = &mut slots[0].as_mut().unwrap().guard;
+    assert!(guard.frontier.is_some());
     assert!(!guard.decoded_lossy);
+    let other = Plan::C_QWEN_DFLASH_QMM;
+    let composite = Plan::C_DS41_VERIFY_NAX | other;
+    assert!(guard.record_decode_plan(composite, 1, false));
+    assert_eq!(guard.committed_plan(composite), other);
+    assert!(guard.record_decode_plan(composite, Plan::DSV41_VERIFY_NAX_MIN_ROWS, false));
+    assert_eq!(guard.committed_plan(composite), composite);
+    guard.decoded_lossy = false;
+    guard.exercised_dsv41_verify_nax = false;
     assert!(!run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
     let row: Value = serde_json::from_slice(&output).unwrap();
     assert!(row.get("plan").is_none());
@@ -5755,13 +5772,70 @@ fn dsv41_verify_nax_w2_hidden_reasoning_skips_frontier_and_receipt_bit() {
 
 #[cfg(test)]
 #[test]
-fn dsv41_verify_nax_frontier_tracks_reachable_rows() {
+fn dsv41_copy_nonfinite_rewinds_to_the_exact_frontier() {
+    check_dsv41_copy_nonfinite_rewind(false);
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_copy_nonfinite_rewinds_after_shrinking_without_nax_hits() {
+    check_dsv41_copy_nonfinite_rewind(true);
+}
+
+#[cfg(test)]
+fn check_dsv41_copy_nonfinite_rewind(shrank: bool) {
+    let fixture = bailing_fixture::session_fixture("batch-dsv41-copy-nonfinite", false, false);
+    let model = TextModel::load(fixture.root()).unwrap();
+    let chat = Chat::load(fixture.root()).unwrap();
+    let mut output = Vec::new();
+    let mut run = Run {
+        observer: &mut (),
+        chat: &chat,
+        core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+        output: &mut output, comparison: None, token_sink: None,
+        observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+        started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(2),
+        sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
+        retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
+    };
+    let request = serde_json::from_value(json!({"id": "w2-narrow", "prompt_ids": [1, 3, 7], "max_tokens": 2})).unwrap();
+    let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+                         (PrecisionMode::Auto, PrecisionMode::Auto), 2, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
+    assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+    lane.plan = Plan::C_DS41_VERIFY_NAX;
+    lane.session.set_plan(lane.plan).unwrap();
+    if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+        cfg.starts_in_reasoning = true;
+    }
+    lane.core.think_starts_in_reasoning = true;
+    lane.core.restart(&chat, &[]).unwrap();
+    let mut slots: [Option<Lane<'_>>; 2] = [Some(lane), None];
+    assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+    if shrank {
+        let guard = &mut slots[0].as_mut().unwrap().guard;
+        assert!(guard.record_decode_plan(Plan::C_DS41_VERIFY_NAX, 16, false));
+        assert!(guard.decoded_lossy);
+    }
+    let error = TextError::copy_nonfinite(1, "non-finite text logits");
+    run.fail_copy_decode(&mut slots, 0, &error, Plan::C_DS41_VERIFY_NAX, !shrank, Duration::ZERO).unwrap();
+    let lane = slots[0].as_ref().unwrap();
+    assert_eq!(lane.guard.rewound_for, Some(Trigger::NonFinite));
+    assert!(!lane.guard.decoded_lossy);
+    assert!(!lane.guard.exercised_dsv41_verify_nax);
+    assert_eq!(lane.session.plan(), Plan::EXACT);
+    assert_eq!(lane.generation.ids, [3]);
+    assert_eq!(lane.session.consumed(), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_verify_nax_saves_frontier_at_narrow_and_wide_widths() {
     let fixture = bailing_fixture::session_fixture("batch-dsv41-r4-frontier", false, false);
     let model = TextModel::load(fixture.root()).unwrap();
     let chat = Chat::load(fixture.root()).unwrap();
 
     let observe_margins = true;
-    for (width, expect_frontier) in [(15usize, false), (16, true)] {
+    for width in [1, 4, 8, 16] {
         let mut output = Vec::new();
         let mut run = Run {
             observer: &mut (),
@@ -5795,7 +5869,7 @@ fn dsv41_verify_nax_frontier_tracks_reachable_rows() {
             .collect();
         assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
         let guard = &slots[0].as_ref().unwrap().guard;
-        assert_eq!(guard.frontier.is_some(), expect_frontier,
+        assert!(guard.frontier.is_some(),
                    "width={width} observe_margins={observe_margins}");
     }
 }

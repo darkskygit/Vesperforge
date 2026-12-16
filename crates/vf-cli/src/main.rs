@@ -448,7 +448,14 @@ impl Decoder {
                 Ok(next)
             }
             MtpMode::Off if remaining >= 2 && session.copy_ready() => {
-                let step = session.copy_step(last, remaining)?;
+                let step = match session.copy_step(last, remaining) {
+                    Err(err) if err.copy_nonfinite_rows().is_some()
+                        && !session.decode_plan_for_width(1).for_decode().is_exact() =>
+                    {
+                        return replay_exact(session, last);
+                    }
+                    result => result?,
+                };
                 self.queue.extend(&step.committed()[1..]);
                 Ok(step.tokens[0])
             }
@@ -3125,6 +3132,7 @@ mod prompt_decoder_tests {
         greedy_tokens: VecDeque<u32>,
         observed_outcomes: VecDeque<Result<(u32, bool), &'static str>>,
         mtp_verify_steps: VecDeque<MtpStep>,
+        copy_error: Option<TextError>,
         dflash_steps: VecDeque<Result<(DFlash2Step, bool), &'static str>>,
         dflash_verify_steps: u64,
         dflash_qmv_calls: u64,
@@ -3141,6 +3149,7 @@ mod prompt_decoder_tests {
                 greedy_tokens: VecDeque::new(),
                 observed_outcomes: VecDeque::new(),
                 mtp_verify_steps: VecDeque::new(),
+                copy_error: None,
                 dflash_steps: VecDeque::new(),
                 dflash_verify_steps: 0,
                 dflash_qmv_calls: 0,
@@ -3240,11 +3249,12 @@ mod prompt_decoder_tests {
         }
 
         fn copy_ready(&self) -> bool {
-            false
+            self.copy_error.is_some()
         }
 
         fn copy_step(&mut self, _token: u32, _max_emit: usize) -> Result<DeepSeekCopyStep, TextError> {
-            unreachable!("copy step not exercised")
+            self.calls.push("copy_step");
+            Err(self.copy_error.take().expect("queued copy error"))
         }
 
         fn dflash2_active(&self) -> bool {
@@ -3274,6 +3284,40 @@ mod prompt_decoder_tests {
                 .map_err(TextError::from)?;
             self.dflash_verify_steps += u64::from(verified);
             Ok(step)
+        }
+    }
+
+    #[test]
+    fn prompt_replays_rolled_back_lossy_copy_once() {
+        for finite in [true, false] {
+            let mut session = FakePromptSession::new(Plan::C_DS41_VERIFY_NAX);
+            session.copy_error = Some(TextError::copy_nonfinite(1, "non-finite text logits"));
+            session.observed_outcomes.push_back(Ok((11, finite)));
+            let mut decoder = Decoder::new(MtpMode::Off, false, SamplingSpec::default());
+            let result = decoder.next(&mut session, 1, 4);
+            if finite {
+                assert_eq!(result.unwrap(), 11);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "the lane produced non-finite logits after exact replay");
+            }
+            assert_eq!(session.plan, Plan::EXACT);
+            assert_eq!(session.calls, ["copy_step", "set_plan", "decode_greedy_observed"]);
+        }
+    }
+
+    #[test]
+    fn prompt_reports_exact_and_unrecoverable_copy_errors_directly() {
+        for (plan, error) in [
+            (Plan::EXACT, TextError::copy_nonfinite(1, "non-finite text logits")),
+            (Plan::C_DS41_VERIFY_NAX, TextError::from("device lost")),
+        ] {
+            let message = error.to_string();
+            let mut session = FakePromptSession::new(plan);
+            session.copy_error = Some(error);
+            let mut decoder = Decoder::new(MtpMode::Off, false, SamplingSpec::default());
+            assert_eq!(decoder.next(&mut session, 1, 4).unwrap_err().to_string(), message);
+            assert_eq!(session.plan, plan);
+            assert_eq!(session.calls, ["copy_step"]);
         }
     }
 

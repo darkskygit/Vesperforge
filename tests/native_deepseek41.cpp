@@ -6870,7 +6870,7 @@ void test_verify_nax_wide_decode_and_rollback() {
         return std::pair{rel_l2, max_abs};
     };
 
-    // 1. R < 16 (W=15 decode and W=8, R=15 verify) must match EXACT at 0 ULP.
+    // 1. R=15 keeps projections exact, and H=32 is ineligible for NAX sparse attention.
     {
         constexpr int width = 15;
         std::vector<Session> exact_s, cand_s;
@@ -6887,6 +6887,8 @@ void test_verify_nax_wide_decode_and_rollback() {
             cand_p.push_back(&cand_s.back());
             toks.push_back((17 + i * 5) % cfg.vocab_size);
         }
+        const auto seg_before = verify_nax_seg_calls;
+        const auto woa8_qmm_before = woa8_qmm_calls;
         Array exact_lg(0.0f), cand_lg(0.0f);
         forward_decode_batch(model, exact_p, toks, nullptr, nullptr, vf::precision::exact, exact_lg);
         forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::c_ds41_verify_nax, cand_lg);
@@ -6907,6 +6909,8 @@ void test_verify_nax_wide_decode_and_rollback() {
         (void)forward_verify_cohort(model, cand_lanes, nullptr, vf::precision::c_ds41_verify_nax, &cand_v);
         require_true(compare_exact_f32(exact_v, cand_v, "verify_nax R=15 cohort").equal,
                      "C_DS41_VERIFY_NAX cohort verify at R<16 must be 0-ULP identical to exact");
+        require_true(verify_nax_seg_calls == seg_before && woa8_qmm_calls == woa8_qmm_before,
+                     "R=15 must keep segmented MoE and WOA8 on the exact route");
     }
 
     // 2. R = 16 decode + zero-copy SessionTransaction rollback to EXACT (0 ULP).
@@ -7079,21 +7083,22 @@ void test_sparse_split_nax_decode() {
         }
         require_true(delta == 1, label + ": NAX path did not increment call counter");
 
-        // Compare exact_out against stock 0-ULP sparse_attn_gpu (+ inverse RoPE) on lane 0.
-        {
-            const auto& l0 = lanes[0];
-            Array q0 = q_batched ? mx::slice(*q_batched, {0, 0, 0}, {1, h_cnt, d_cnt}) : l0.q;
-            Array tk0 = topk_batched ? mx::slice(*topk_batched, {0, 0}, {1, topk_batched->shape(1)}) : l0.topk_idxs;
-            Array stock0 = sparse_attn_gpu(q0, l0.swa_src, l0.global_main, tk0, sink, l0.start_pos,
-                                           l0.window_size, l0.ring_size, l0.swa_valid_start, l0.swa_base,
-                                           l0.use_ring, l0.has_global, swa_gs, global_gs);
+        // At small widths, check every row against stock attention followed by inverse RoPE.
+        const int stock_rows = lanes.size() <= 4 ? static_cast<int>(lanes.size()) : 1;
+        for (int row = 0; row < stock_rows; ++row) {
+            const auto& lane = lanes[row];
+            Array q = q_batched ? mx::slice(*q_batched, {row, 0, 0}, {row + 1, h_cnt, d_cnt}) : lane.q;
+            Array topk = topk_batched ? mx::slice(*topk_batched, {row, 0}, {row + 1, topk_batched->shape(1)})
+                                     : lane.topk_idxs;
+            Array stock = sparse_attn_gpu(q, lane.swa_src, lane.global_main, topk, sink, lane.start_pos,
+                                          lane.window_size, lane.ring_size, lane.swa_valid_start, lane.swa_base,
+                                          lane.use_ring, lane.has_global, swa_gs, global_gs);
             if (freqs_ptr != nullptr && rdim > 0) {
-                stock0 = rope::apply_partial_traditional_gpu(stock0, *freqs_ptr, l0.start_pos, 1, rdim, true);
+                stock = rope::apply_partial_traditional_gpu(stock, *freqs_ptr, lane.start_pos, 1, rdim, true);
             }
-            Array exact0 = mx::slice(exact_out, {0, 0, 0}, {1, h_cnt, d_cnt});
-            mx::eval(stock0, exact0);
-            require_true(compare_exact_bf16(stock0, exact0, label + " exact vs stock").equal,
-                         label + ": exact split path drifted from stock 0-ULP");
+            Array exact = mx::slice(exact_out, {row, 0, 0}, {row + 1, h_cnt, d_cnt});
+            require_true(compare_exact_bf16(stock, exact, label + " exact vs stock").equal,
+                         label + ": exact split path drifted from stock 0 ULP");
         }
 
         const size_t n = exact_out.size();
@@ -7212,8 +7217,7 @@ void test_sparse_split_nax_decode() {
         verify_pair(ragged_lanes, sink, nullptr, nullptr, nullptr, 0, "nax-split ragged-norope", has_nax);
     }
 
-    // 4. Minimal H=64, D=512 model gate: R=15 stays 0-ULP (0 NAX hits), R=16 hits NAX on every layer
-    //    and rolls back through SessionTransaction to exact at 0-ULP.
+    // 4. Route decode and target verification independently of the projection row threshold.
     {
         auto cfg = Config::mini_4();
         cfg.num_heads = 64;
@@ -7233,62 +7237,96 @@ void test_sparse_split_nax_decode() {
         const auto blocks = export_blocks(seed_session, identity);
         const auto anchor = export_anchor(seed_session, identity);
 
-        auto run_width = [&](int width, bool check_rollback) {
-            std::vector<Session> exact_s, cand_s;
-            exact_s.reserve(static_cast<size_t>(width));
-            cand_s.reserve(static_cast<size_t>(width));
-            std::vector<Session*> exact_p, cand_p;
+        const auto run_case = [&](const std::string& label, int width, int rows, bool single_step,
+                                  bool expect_nax, auto&& step) {
+            std::vector<Session> sessions;
+            sessions.reserve(static_cast<size_t>(width));
+            std::vector<Session*> lanes;
             std::vector<uint64_t> marks;
-            std::vector<int32_t> toks;
             for (int i = 0; i < width; ++i) {
-                exact_s.emplace_back(cfg);
-                cand_s.emplace_back(cfg);
-                import_snapshot(exact_s.back(), blocks, anchor, identity);
-                import_snapshot(cand_s.back(), blocks, anchor, identity);
-                if (check_rollback) {
-                    marks.push_back(vf::transaction::savepoint(cand_s.back(), model, true));
-                }
-                exact_p.push_back(&exact_s.back());
-                cand_p.push_back(&cand_s.back());
-                toks.push_back((19 + i * 3) % cfg.vocab_size);
+                auto& session = sessions.emplace_back(cfg);
+                import_snapshot(session, blocks, anchor, identity);
+                marks.push_back(vf::transaction::savepoint(session, model, single_step));
+                lanes.push_back(&session);
             }
-            Array exact_lg(0.0f), cand_lg(0.0f);
-            forward_decode_batch(model, exact_p, toks, nullptr, nullptr, vf::precision::exact, exact_lg);
+            auto reset = [&] {
+                for (int i = 0; i < width; ++i) {
+                    vf::transaction::rollback(sessions[i], marks[i]);
+                }
+            };
+
             const auto before = calls();
-            forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::c_ds41_verify_nax, cand_lg);
-            const uint64_t delta = calls() - before;
-            if (width < kVerifyNaxMinRows) {
-                require_true(delta == 0, "H=64 D=512 R=15 must not invoke NAX sparse attention");
-                require_true(compare_exact_f32(exact_lg, cand_lg, "H=64 D=512 R=15 decode").equal,
-                             "H=64 D=512 R=15 must match exact at 0-ULP");
-            } else {
-                const uint64_t expected = has_nax ? static_cast<uint64_t>(cfg.num_layers) : 0u;
-                require_true(delta == expected, "H=64 D=512 R=16 NAX sparse attention hit count mismatch");
-                auto cand_f32 = mx::contiguous(mx::astype(cand_lg, mx::float32));
-                mx::eval(cand_f32);
-                const auto* cp = cand_f32.data<float>();
-                for (size_t i = 0; i < cand_f32.size(); ++i) {
-                    require_true(std::isfinite(cp[i]), "H=64 D=512 R=16 NAX decode produced non-finite logits");
-                }
-                if (!has_nax) {
-                    require_true(compare_exact_f32(exact_lg, cand_lg, "H=64 D=512 non-NAX R=16 decode").equal,
-                                 "H=64 D=512 non-NAX R=16 must match exact at 0-ULP");
-                }
-                if (check_rollback) {
-                    for (int i = 0; i < width; ++i) {
-                        vf::transaction::rollback(cand_s[i], marks[i]);
-                    }
-                    Array replay_lg(0.0f);
-                    const auto before_replay = calls();
-                    forward_decode_batch(model, cand_p, toks, nullptr, nullptr, vf::precision::exact, replay_lg);
-                    require_true(calls() == before_replay, "exact rollback replay must not invoke NAX");
-                    require_true(compare_exact_f32(exact_lg, replay_lg, "H=64 D=512 R=16 rollback").equal,
-                                 "H=64 D=512 R=16 rollback replay must match exact at 0-ULP");
-                }
+            const auto seg_before = verify_nax_seg_calls;
+            const auto woa8_before = woa8_qmm_calls;
+            Array cand = step(lanes, vf::precision::c_ds41_verify_nax);
+            mx::eval(cand);
+            const auto hits = calls() - before;
+            require_true((hits > 0) == expect_nax, label + ": unexpected NAX sparse attention count");
+            if (rows < kVerifyNaxMinRows) {
+                require_true(verify_nax_seg_calls == seg_before && woa8_qmm_calls == woa8_before,
+                             label + ": small batches must keep weight projections exact");
             }
+            const auto* cand_data = cand.data<float>();
+            for (size_t i = 0; i < cand.size(); ++i) {
+                require_true(std::isfinite(cand_data[i]), label + ": candidate produced non-finite logits");
+            }
+
+            reset();
+            Array exact = step(lanes, vf::precision::exact);
+            require_true(calls() == before + hits, label + ": exact plan used NAX sparse attention");
+            sessions.clear();
+            for (int i = 0; i < width; ++i) {
+                auto& session = sessions.emplace_back(cfg);
+                import_snapshot(session, blocks, anchor, identity);
+                lanes[i] = &session;
+            }
+            Array fresh = step(lanes, vf::precision::exact);
+            require_true(calls() == before + hits, label + ": fresh exact plan used NAX sparse attention");
+            require_true(compare_exact_f32(fresh, exact, label).equal, label + ": exact rollback must match at 0 ULP");
+            if (!expect_nax) {
+                require_true(compare_exact_f32(fresh, cand, label).equal, label + ": fallback must match at 0 ULP");
+            }
+            std::printf("  [NAX Sparse Split Decode] %s R=%d sparse_hits=%llu exact_hits=0\n",
+                        label.c_str(), rows, static_cast<unsigned long long>(hits));
         };
-        run_width(15, false);
-        run_width(16, true);
+
+        for (int width : {1, 4, 8, 15, 16}) {
+            std::vector<int32_t> tokens(static_cast<size_t>(width));
+            std::iota(tokens.begin(), tokens.end(), 19);
+            run_case("decode", width, width, true, has_nax, [&](auto& lanes, auto plan) {
+                Array logits(0.0f);
+                forward_decode_batch(model, lanes, tokens, nullptr, nullptr, plan, logits);
+                return logits;
+            });
+        }
+        const sampling::Params sample{314159, 12, 1.0f, sampling::top_p_one, 3, 0};
+        for (int rows : {2, 3, 4}) {
+            std::vector<int32_t> tokens(static_cast<size_t>(rows));
+            std::iota(tokens.begin(), tokens.end(), 22);
+            for (const auto* params : {static_cast<const sampling::Params*>(nullptr), &sample}) {
+                run_case(params ? "sampled verify" : "single verify", 1, rows, false, has_nax && !params,
+                         [&](auto& lanes, auto plan) {
+                    Array logits(0.0f);
+                    (void)forward_verify_step(model, *lanes[0], tokens, nullptr, nullptr, plan, 1, {},
+                                              &logits, false, params);
+                    return logits;
+                });
+            }
+        }
+        for (const auto& lengths : {std::array{1, 1, 1, 1}, std::array{1, 2, 2, 3}, std::array{2, 3, 3, 4}}) {
+            const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
+            run_case("cohort verify", 4, rows, false, has_nax, [&](auto& lanes, auto plan) {
+                std::array<std::array<int32_t, 4>, 4> tokens{};
+                std::array<VerifyCohortLane, 4> verify{};
+                for (size_t i = 0; i < verify.size(); ++i) {
+                    std::iota(tokens[i].begin(), tokens[i].end(), 31 + static_cast<int>(i) * 7);
+                    verify[i] = {lanes[i], std::span(tokens[i]).first(static_cast<size_t>(lengths[i])), {}, 1, {}};
+                }
+                Array logits(0.0f);
+                (void)forward_verify_cohort(model, verify, nullptr, plan, &logits, false);
+                return logits;
+            });
+        }
     }
 
     // 5. Thread-local isolation: mutating or resetting nax_sparse_split_calls() on thread A

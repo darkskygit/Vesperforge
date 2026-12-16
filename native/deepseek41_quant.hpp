@@ -56,11 +56,15 @@ inline constexpr int kVerifyNaxMinRows = 16;
 inline constexpr int kWoa8PrefillMinRows = 32;
 inline thread_local uint64_t woa8_qmm_calls = 0;
 
-inline bool verify_nax_active(vf::precision::Plan plan, int rows) {
+inline bool verify_nax_sparse_attn_active(vf::precision::Plan plan) {
+    namespace mx = mlx::core;
     return (plan & vf::precision::c_ds41_verify_nax) != 0 &&
-           rows >= kVerifyNaxMinRows &&
-           mlx::core::default_device() == mlx::core::Device::gpu &&
-           mlx::core::metal::is_nax_available();
+           mx::default_device() == mx::Device::gpu &&
+           mx::metal::is_nax_available();
+}
+
+inline bool verify_nax_active(vf::precision::Plan plan, int rows) {
+    return rows >= kVerifyNaxMinRows && verify_nax_sparse_attn_active(plan);
 }
 
 // Single shared 3-tier 0-ULP WOA8 dispatch used by both the load-time probe

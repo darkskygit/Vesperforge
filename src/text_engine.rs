@@ -319,6 +319,10 @@ pub trait Device {
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
     /// `max_rows` counts the tokens the lane can still take within its limit and context.
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Replay a rejected speculative step at its restored input frontier.
+    fn replay_exact(&mut self, _slot: usize, _token: u32) -> Result<u32, TextError> {
+        Err(TextError::other("this device does not support exact replay".into()))
+    }
     /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
     /// Run one batched copy or DSpark step across multiple greedy lanes.
@@ -972,7 +976,7 @@ impl TextEngine {
                 match self.device.copy_step(slot, token, max_rows) {
                     Ok(step) if step.count > 0 => self.commit(slot, step.committed(), events),
                     Ok(_) => self.fail(slot, TextError::other("copy step emitted no tokens".into()), events),
-                    Err(error) => self.fail(slot, error, events),
+                    Err(error) => self.fail_copy_step(slot, token, error, events),
                 }
                 return;
             }
@@ -1005,8 +1009,8 @@ impl TextEngine {
                         }
                     }
                     Err(error) => {
-                        for slot in slots {
-                            self.fail(slot, error.clone(), events);
+                        for (slot, token, _) in inputs {
+                            self.fail_copy_step(slot, token, error.clone(), events);
                         }
                     }
                 }
@@ -1022,6 +1026,17 @@ impl TextEngine {
                     Err(error) => self.fail(slot, error, events),
                 }
             }
+        }
+    }
+
+    fn fail_copy_step(&mut self, slot: usize, token: u32, error: TextError, events: &mut Vec<Event>) {
+        if error.copy_nonfinite_rows().is_some() && !self.device.facts(slot).plan.for_decode().is_exact() {
+            match self.device.replay_exact(slot, token) {
+                Ok(next) => self.commit(slot, &[next], events),
+                Err(error) => self.fail(slot, error, events),
+            }
+        } else {
+            self.fail(slot, error, events);
         }
     }
 
@@ -1744,6 +1759,10 @@ impl Device for ModelDevice<'_> {
         }
     }
 
+    fn replay_exact(&mut self, slot: usize, token: u32) -> Result<u32, TextError> {
+        self.lane_mut(slot).session.replay_exact(token)
+    }
+
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> {
         self.lane_mut(slot).session.copy_step(token, max_rows)
     }
@@ -1819,6 +1838,7 @@ mod tests {
         Verify(Vec<(usize, usize)>),
         Copy(usize),
         CopyBatch(Vec<(usize, usize)>),
+        ReplayExact(usize),
         Capture(usize, bool),
         Open(usize),
         Close(usize),
@@ -1901,6 +1921,7 @@ mod tests {
         fail_draft: Option<usize>,
         /// Whether `copy_batch` returns an error.
         fail_copy_batch: bool,
+        nonfinite_copy: bool,
         wide_decode: bool,
         /// Whether `copy_batch` returns zero-count steps.
         zero_copy_batch: bool,
@@ -2169,9 +2190,18 @@ mod tests {
         fn batch_copy(&self) -> bool {
             self.batch_copy
         }
+        fn replay_exact(&mut self, slot: usize, _: u32) -> Result<u32, TextError> {
+            self.calls.borrow_mut().push(Call::ReplayExact(slot));
+            self.lane(slot).plan = Plan::EXACT;
+            Ok(self.token(slot))
+        }
+
         fn copy_step(&mut self, slot: usize, _: u32, max_rows: usize) -> Result<CopyStep, TextError> {
             self.calls.borrow_mut().push(Call::Copy(slot));
             self.clock += Duration::from_millis(10);
+            if self.nonfinite_copy {
+                return Err(TextError::copy_nonfinite(1, "non-finite text logits"));
+            }
             let count = 2usize.min(max_rows);
             let mut tokens = [0; 8];
             for item in &mut tokens[..count] {
@@ -2182,6 +2212,9 @@ mod tests {
         fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
             self.calls.borrow_mut().push(Call::CopyBatch(lanes.iter().map(|&(s, _, m)| (s, m)).collect()));
             self.clock += Duration::from_millis(10);
+            if self.nonfinite_copy {
+                return Err(TextError::copy_nonfinite(lanes.len(), "non-finite DeepSeek copy batch logits"));
+            }
             if self.fail_copy_batch {
                 return Err(TextError::other("copy batch failed".into()));
             }
@@ -3828,6 +3861,34 @@ mod tests {
     }
 
     #[test]
+    fn dsv41_copy_nonfinite_replays_only_lossy_lanes() {
+        for (width, plan) in [(1, Plan::C_DS41_VERIFY_NAX), (2, Plan::C_DS41_VERIFY_NAX), (1, Plan::EXACT)] {
+            let (mut engine, calls) = engine_with(Fake {
+                copy_ready: true,
+                batch_copy: true,
+                nonfinite_copy: true,
+                ..Fake::default()
+            });
+            let lanes: Vec<_> = (0..width).map(|_| {
+                let mut lane = spec(100, 4, PrecisionMode::Auto, true, false);
+                lane.open.plan = plan;
+                engine.admit(lane).unwrap().0
+            }).collect();
+            engine.tick();
+            let events = engine.tick();
+            for (slot, lane) in lanes.into_iter().enumerate() {
+                assert_eq!(calls.borrow().contains(&Call::ReplayExact(slot)), !plan.is_exact());
+                if plan.is_exact() {
+                    assert!(events.iter().any(|event| matches!(event, Event::Failed { lane: failed, .. } if *failed == lane)));
+                } else {
+                    assert_eq!(tokens_of(&events, lane).len(), 1);
+                    assert_eq!(engine.device.facts(slot).plan, Plan::EXACT);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copy_batch_error_and_zero_count_fail_all_lanes_in_batch() {
         for (fail_copy_batch, zero_copy_batch) in [(true, false), (false, true)] {
             let fake = Fake {
@@ -3917,13 +3978,12 @@ mod tests {
     }
 
     #[test]
-    fn dsv41_verify_nax_plain_decode_activates_at_16_rows() {
+    fn dsv41_verify_nax_plain_decode_stays_active_at_narrow_widths() {
         let plan = Plan::C_DS41_VERIFY_NAX;
-        for (width, lossy) in [(1, false), (15, false), (16, true), (31, true), (32, true)] {
-            assert_eq!(lossy_lanes(&vec![plan; width], &vec![false; width]), vec![lossy; width],
+        for width in [1, 4, 8, 15, 16, 32] {
+            assert_eq!(lossy_lanes(&vec![plan; width], &vec![false; width]), vec![true; width],
                        "plain decode width {width}");
         }
-        // Keep the plan on four lanes so cohort verification can activate it at 16 rows.
         assert_eq!(
             precision::effective_decode_plans_with_nax_guard(&[plan; 4], |_| false),
             vec![plan; 4],

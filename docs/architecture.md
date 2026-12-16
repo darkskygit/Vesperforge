@@ -180,15 +180,14 @@ attention at any nonempty prefill length. Deferred Cone chunks replay with the p
 that created them. Decode and DSpark keep their exact attention paths. The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never
-enabled by `--precision exact`) uses matrix projections (`wq_a`, `wq_b`, `wkv`,
-`wo_a`, `wo_b`, `shared_experts` and admitted `WOA8` layers), segmented NAX
-routed MoE (`gate_up`, optional down rotation, `seg_down` and `indexed_sum` for eligible
-2- and 3-bit group-64 banks) and Metal 4 NAX split sparse attention (`H = 64, D = 512`)
-on NAX GPUs. The route applies to greedy decode with at least 16 active lanes or
-multi-lane cohort verification with at least 16 target rows. Smaller batches (`R < 16`)
-keep exact `0-ULP` sparse attention and projections. Single-lane copy clears the candidate
-bit before verification. DSpark drafting, sampled lanes and zero-copy `SessionTransaction`
-rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
+enabled by `--precision exact`) uses Metal 4 NAX split sparse attention
+(`H = 64, D = 512`) on NAX GPUs from the first target row in greedy decode, copy
+and DSpark verification. At 16 or more target rows it also enables matrix
+projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `shared_experts` and admitted
+`WOA8` layers) and segmented NAX routed MoE (`gate_up`, optional down rotation,
+`seg_down` and `indexed_sum` for eligible 2- and 3-bit group-64 banks). Smaller
+batches keep exact projections. DSpark drafting, sampled lanes and zero-copy
+`SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
 midpoint ring before a canonical anchor, decode or a savepoint. Set
 `VESPERFORGE_DSV41_CONE=0` to evaluate the full trunk on every chunk for A/B

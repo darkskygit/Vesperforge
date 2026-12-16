@@ -89,8 +89,8 @@ impl Plan {
     /// Affine NAX verify projections for weights with groups of 32, such as repacked GGUF
     /// tensors. `C_VERIFY_NAX_QMV` covers groups of 64 and 128. Only an explicit candidate sets it.
     pub const C_VERIFY_NAX_QMV_G32: Self = Self(1 << 23);
-    /// Wide greedy decode NAX projections and segmented MoE for DeepSeek-V4.1. Only an explicit
-    /// candidate sets it.
+    /// NAX sparse attention for greedy DeepSeek-V4.1 decode and verification from one target
+    /// row, plus NAX projections and segmented MoE from 16 rows. Only an explicit candidate sets it.
     pub const C_DS41_VERIFY_NAX: Self = Self(1 << 25);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
@@ -238,12 +238,12 @@ impl Plan {
         self.without(Self::DECODE_ONLY)
     }
 
-    /// Minimum target row count required to activate `C_DS41_VERIFY_NAX`.
+    /// Minimum target row count for DeepSeek NAX weight projections.
     pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 16;
 
-    /// Strip `C_DS41_VERIFY_NAX` when the target row count is below its activation threshold.
+    /// Strip `C_DS41_VERIFY_NAX` when there are no target rows.
     pub const fn for_verify_rows(self, rows: usize) -> Self {
-        if rows < Self::DSV41_VERIFY_NAX_MIN_ROWS {
+        if rows == 0 {
             self.without(Self::C_DS41_VERIFY_NAX)
         } else {
             self
@@ -531,16 +531,11 @@ pub fn effective_decode_plans_with_nax_guard(
     }).collect()
 }
 
-/// Normalize plain-decode plans (one row per active lane), stripping `C_DS41_VERIFY_NAX`
-/// below 16 lanes. A cohort can reach 16 verify rows with fewer active lanes.
+/// Normalize plain-decode plans. A single DeepSeek row can use NAX sparse attention.
 pub fn effective_plain_decode_plans(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
-    let rows = plans.len();
     effective_decode_plans_with_nax_guard(plans, guard_nax)
-        .into_iter()
-        .map(|plan| plan.for_verify_rows(rows))
-        .collect()
 }
 
 /// Resolve a request's mode to a plan, returning an error on invalid `VESPERFORGE_CANDIDATE_PLAN`.
@@ -1062,17 +1057,17 @@ mod tests {
         assert_eq!(plan.for_prefill(), Plan::EXACT);
         assert_eq!(plan.for_decode(), plan);
         assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
-        assert_eq!(plan.for_verify_rows(1), Plan::EXACT);
-        assert_eq!(plan.for_verify_rows(15), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(0), Plan::EXACT);
+        assert_eq!(plan.for_verify_rows(1), plan);
+        assert_eq!(plan.for_verify_rows(15), plan);
         assert_eq!(plan.for_verify_rows(16), plan);
         assert_eq!(plan.for_verify_rows(32), plan);
         assert_eq!(plan.for_verify_rows(128), plan);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), plan);
-        // Plain decode and cohort verification use the same target row threshold.
-        assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![Plan::EXACT]);
-        assert_eq!(effective_plain_decode_plans(&[plan; 15], |_| false), vec![Plan::EXACT; 15]);
+        assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![plan]);
+        assert_eq!(effective_plain_decode_plans(&[plan; 15], |_| false), vec![plan; 15]);
         assert_eq!(effective_plain_decode_plans(&[plan; 16], |_| false), vec![plan; 16]);
         assert_eq!(effective_decode_plans_with_nax_guard(&vec![plan; 16], |_| false), vec![plan; 16]);
         assert_eq!(parse_candidate_plan_override(Some("C_DS41_VERIFY_NAX")), Ok(Some(plan)));
