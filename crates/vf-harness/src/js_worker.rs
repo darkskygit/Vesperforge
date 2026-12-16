@@ -17,6 +17,7 @@ use rquickjs::{
 use serde_json::Value;
 use vf_harness_proto::ext::{RpcError, RpcId, RpcRequest, RpcResponse};
 
+use vf_harness_proto::limits::MAX_SERVICE_RPC_FRAME_BYTES;
 use crate::ext::{hooks::HookPoint, proc::MAX_FRAME, trust::ENTRY_LIMIT};
 
 const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -70,14 +71,15 @@ pub fn run(
     let mut service = None;
     loop {
         frame.clear();
+        let limit = if service.is_some() { MAX_SERVICE_RPC_FRAME_BYTES } else { MAX_FRAME };
         if (&mut reader)
-            .take((MAX_FRAME + 1) as u64)
+            .take((limit + 1) as u64)
             .read_until(b'\n', &mut frame)?
             == 0
         {
             return Ok(());
         }
-        let oversized = frame.len() > MAX_FRAME;
+        let oversized = frame.len() > limit;
         let logs = Rc::new(RefCell::new(Vec::new()));
         if !oversized && frame.ends_with(b"\n") {
             let request = serde_json::from_slice::<Value>(&frame).ok();
@@ -300,7 +302,7 @@ impl ServiceVm {
             let out = output.clone();
             host.set("send", Func::from(move |frame: String| {
                 let mut out = out.borrow_mut();
-                if out.len() + frame.len() + 1 > MAX_FRAME || frame.contains('\n') {
+                if out.len() + frame.len() + 1 > MAX_SERVICE_RPC_FRAME_BYTES || frame.contains('\n') {
                     return Err(Error::new_from_js("service output", "bounded JSON line"));
                 }
                 out.push_str(&frame);

@@ -25,6 +25,8 @@ pub struct McpConfig {
     mcp_servers: Servers,
     #[serde(default)]
     workspaces: BTreeMap<PathBuf, Scope>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
 }
 
 impl McpConfig {
@@ -40,7 +42,7 @@ impl McpConfig {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(Self { path: Some(path), ..Self::default() });
             }
             Err(err) => {
                 return Err(format!("cannot read MCP configuration {}: {err}", path.display()));
@@ -65,6 +67,7 @@ impl McpConfig {
                 Err(err) => eprintln!("vesperforge-harness: mcp workspace {} unavailable: {err}", path.display()),
             }
         }
+        config.path = Some(path);
         Ok(config)
     }
 
@@ -72,6 +75,7 @@ impl McpConfig {
     pub async fn install(self, mut global: Vec<Contribution>) -> (Registry, McpHandle) {
         let (owner, lifetime) = watch::channel(());
         let mut servers = Vec::new();
+        let mut status = Vec::new();
         let mut workspaces = WorkspaceItems::new();
         let scopes = std::iter::once((None, self.mcp_servers)).chain(
             self.workspaces
@@ -86,15 +90,24 @@ impl McpConfig {
                     .0
                     .extend(scope.keys().map(|name| format!("mcp.{name}")));
             }
-            servers.extend(
-                scope
-                    .into_iter()
-                    .filter(|(_, raw)| raw["disabled"] != true)
-                    .map(|(name, raw)| load_server(root.clone(), name, raw, lifetime.clone())),
-            );
+            for (name, raw) in scope {
+                let kind = transport(&raw).filter(|kind| matches!(*kind, "stdio" | "http"));
+                let disabled = raw["disabled"] == true;
+                let entry = root.is_none().then(|| json!({
+                    "name": if valid_name(&name) { name.as_str() } else { "<invalid>" },
+                    "transport": kind, "tool_count": 0,
+                    "health": if disabled { "disabled" } else { "unavailable" },
+                }));
+                if disabled {
+                    status.extend(entry);
+                } else {
+                    servers.push(load_server(root.clone(), name, raw, lifetime.clone(), entry));
+                }
+            }
         }
         let mut stdio = Vec::new();
-        for (root, tools, client) in join_all(servers).await {
+        for (root, tools, client, entry) in join_all(servers).await {
+            status.extend(entry);
             match root {
                 Some(root) => workspaces.entry(root).or_default().1.extend(tools),
                 None => global.extend(tools),
@@ -103,7 +116,7 @@ impl McpConfig {
         }
         (
             Registry::with_workspace_items(global, workspaces),
-            McpHandle { owner, stdio },
+            McpHandle { owner, stdio, status, path: self.path },
         )
     }
 }
@@ -113,7 +126,8 @@ async fn load_server(
     name: String,
     raw: Value,
     owner: watch::Receiver<()>,
-) -> (Option<PathBuf>, Vec<Contribution>, Option<Arc<stdio::StdioClient>>) {
+    mut entry: Option<Value>,
+) -> (Option<PathBuf>, Vec<Contribution>, Option<Arc<stdio::StdioClient>>, Option<Value>) {
     let mut stdio = None;
     let discover = async {
         if !valid_name(&name) {
@@ -147,7 +161,13 @@ async fn load_server(
             })
     };
     let tools = match discover.await {
-        Ok(tools) => tools,
+        Ok(tools) => {
+            if let Some(entry) = &mut entry {
+                entry["health"] = json!("connected");
+                entry["tool_count"] = json!(tools.len());
+            }
+            tools
+        },
         Err(reason) => {
             let name = if valid_name(&name) { name.as_str() } else { "<invalid>" };
             eprintln!("vesperforge-harness: mcp server {name} unavailable: {reason}");
@@ -157,16 +177,22 @@ async fn load_server(
             Vec::new()
         }
     };
-    (root, tools, stdio)
+    (root, tools, stdio, entry)
 }
 
 /// Owns the lifetime of the user-configured MCP servers.
 pub struct McpHandle {
     owner: watch::Sender<()>,
     stdio: Vec<Arc<stdio::StdioClient>>,
+    status: Vec<Value>,
+    path: Option<PathBuf>,
 }
 
 impl McpHandle {
+    pub(crate) fn status(&self) -> (&[Value], Option<&Path>) {
+        (&self.status, self.path.as_deref())
+    }
+
     /// Closes the host's clients and waits for its stdio processes to be reaped.
     pub async fn shutdown(self) {
         drop(self.owner);

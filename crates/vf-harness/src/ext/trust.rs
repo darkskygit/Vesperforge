@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError, atomic::{AtomicU64, Ordering}};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vf_harness_proto::ext::PluginRunner;
+use vf_harness_proto::ext::{Origin, PluginRunner};
 
 use super::manifest::{Diagnostic, ValidatedManifest};
 
@@ -36,6 +36,12 @@ impl PluginContent {
         directory: &Path,
         observe: &mut dyn FnMut(&Path, bool),
     ) -> Result<Self, Diagnostic> {
+        Self::read_from(workspace, directory, Origin::Project, observe)
+    }
+
+    pub(crate) fn read_from(
+        workspace: &Path, directory: &Path, origin: Origin, observe: &mut dyn FnMut(&Path, bool),
+    ) -> Result<Self, Diagnostic> {
         let canonical = workspace
             .canonicalize()
             .map_err(|err| Diagnostic::new("", err))?;
@@ -57,6 +63,7 @@ impl PluginContent {
             .map_err(|err| Diagnostic::new("", err))?;
         let validated = ValidatedManifest::parse(
             std::str::from_utf8(&manifest).map_err(|err| Diagnostic::new("", err))?,
+            origin,
         )?;
         let mut hasher = Sha256::new();
         hash_part(&mut hasher, b"vf-plugin-v1");

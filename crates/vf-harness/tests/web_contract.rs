@@ -385,6 +385,40 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/sessions/s/skills",
         Always
     ),
+    ("mod", "GET", "/v1/settings", "settings", "/v1/settings", Always),
+    ("mod", "POST", "/v1/settings", "update_settings", "/v1/settings", Always),
+    (
+        "mod",
+        "GET",
+        "/v1/plugins/{plugin}/view-state",
+        "global_plugin_view_state",
+        "/v1/plugins/p/view-state",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/plugins/{plugin}/receipts",
+        "global_plugin_receipts",
+        "/v1/plugins/p/receipts?with_attachments=true",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/plugins/{plugin}/ui-call",
+        "global_plugin_ui_call",
+        "/v1/plugins/p/ui-call",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/plugins/{plugin}/reload",
+        "reload_global_plugin",
+        "/v1/plugins/p/reload",
+        Always
+    ),
     (
         "mod",
         "GET",
@@ -939,6 +973,7 @@ async fn shared_path_reports_the_union_of_enabled_methods() {
 
 fn command_variant(command: &KernelCommand) -> &'static str {
     match command {
+        KernelCommand::RunPluginTool { .. } => "RunPluginTool",
         KernelCommand::Prompt { .. } => "Prompt",
         KernelCommand::Steer { .. } => "Steer",
         KernelCommand::Cancel { .. } => "Cancel",
@@ -966,6 +1001,11 @@ fn command_variant(command: &KernelCommand) -> &'static str {
 fn command_examples_cover_every_kernel_variant_and_wire_name() {
     let addr = json!({"session": "s", "branch": "main"});
     let examples = [
+        (
+            "RunPluginTool",
+            "run_plugin_tool",
+            json!({"addr": addr, "op": "image", "plugin": "studio", "tool": "generate", "args": {"prompt":"fixture"}, "summary":"Generate image"}),
+        ),
         (
             "Prompt",
             "prompt",

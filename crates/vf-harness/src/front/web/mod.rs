@@ -445,6 +445,11 @@ fn router_with_assets(
         .route("/v1/sessions/{session}/jobs/stop", post(stop_all_session_jobs))
         .route("/v1/sessions/{session}/files", get(session_files))
         .route("/v1/sessions/{session}/skills", get(session_skills))
+        .route("/v1/settings", get(settings).post(update_settings))
+        .route("/v1/plugins/{plugin}/view-state", get(global_plugin_view_state))
+        .route("/v1/plugins/{plugin}/receipts", get(global_plugin_receipts))
+        .route("/v1/plugins/{plugin}/ui-call", post(global_plugin_ui_call))
+        .route("/v1/plugins/{plugin}/reload", post(reload_global_plugin))
         .route("/v1/sessions/{session}/plugins/{plugin}/view-state", get(plugin_view_state))
         .route("/v1/sessions/{session}/plugins/{plugin}/receipts", get(plugin_view_receipts))
         .route("/v1/sessions/{session}/plugins/{plugin}/ui-call", post(plugin_ui_call))
@@ -738,6 +743,75 @@ async fn session_skills(State(state): State<AppState>, Path(session): Path<Strin
     .await
 }
 
+async fn settings(State(state): State<AppState>, auth: Option<Extension<AuthSource>>) -> Response {
+    let mut host = state.kernel.host_settings();
+    host["service_mode"] = json!(state.service_mode);
+    host["auth_enabled"] = json!(auth.is_some());
+    host["can_sign_out"] = json!(auth.is_some_and(|Extension(source)| source.can_sign_out()));
+    let (mcp_servers, mcp_config_path) = state.kernel.mcp_settings();
+    match state.kernel.global_plugin_settings().await {
+        Ok(global_plugins) => no_store(json!({"host": host, "global_plugins": global_plugins,
+            "mcp_servers": mcp_servers, "mcp_config_path": mcp_config_path})),
+        Err(err) => error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsUpdate {
+    plugin_id: String,
+    enabled: Option<bool>,
+}
+
+async fn update_settings(State(state): State<AppState>, Json(update): Json<SettingsUpdate>) -> Response {
+    match state.kernel.configure_global_plugin(&update.plugin_id, update.enabled).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn reload_global_plugin(State(state): State<AppState>, Path(plugin): Path<String>,
+    OriginalUri(uri): OriginalUri, headers: HeaderMap,
+) -> Response {
+    if (headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site"))
+        && !recovery::same_origin(&uri, &headers)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.kernel.configure_global_plugin(&plugin, None).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(err) => error(err),
+    }
+}
+
+fn no_store(data: impl serde::Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
+}
+
+async fn global_plugin_view_state(State(state): State<AppState>, Path(plugin): Path<String>) -> Response {
+    match state.kernel.global_plugin_view_state(&plugin).await {
+        Ok(view) => no_store(view),
+        Err(err) => error(err),
+    }
+}
+
+async fn global_plugin_receipts(State(state): State<AppState>, Path(plugin): Path<String>,
+    OriginalUri(uri): OriginalUri, Query(query): Query<ReceiptQuery>,
+) -> Response {
+    let session = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .find_map(|(key, value)| (key == "session").then_some(value));
+    match state.kernel.global_plugin_receipts(&plugin, query, session.as_deref()).await {
+        Ok(receipts) => no_store(receipts),
+        Err(err) => error(err),
+    }
+}
+
+async fn global_plugin_ui_call(State(state): State<AppState>, Path(plugin): Path<String>,
+    Json(call): Json<crate::kernel::plugin_views::UiCall>,
+) -> Response {
+    plugin_ui_response(state.kernel.global_plugin_ui_call(plugin, call).await)
+}
+
 async fn plugin_view_state(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>) -> Response {
     match state.kernel.plugin_view_state(&session, &plugin).await {
         Ok(view) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
@@ -748,7 +822,11 @@ async fn plugin_view_state(State(state): State<AppState>, Path((session, plugin)
 async fn plugin_ui_call(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>,
     Json(call): Json<crate::kernel::plugin_views::UiCall>,
 ) -> Response {
-    match state.kernel.plugin_ui_call(session, plugin, call).await {
+    plugin_ui_response(state.kernel.plugin_ui_call(session, plugin, call).await)
+}
+
+fn plugin_ui_response(result: Result<serde_json::Value, KernelError>) -> Response {
+    match result {
         Ok(reply) => (match reply["code"].as_str() {
             Some("confirm_required") => StatusCode::CONFLICT,
             Some("backend_task_requires_run") => StatusCode::UNPROCESSABLE_ENTITY,

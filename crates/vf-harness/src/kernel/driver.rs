@@ -21,7 +21,7 @@ use vf_harness_proto::events::{
 };
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::team::TeamActivityKind;
-use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
+use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, OpId, SessionAddr};
 
 use super::context;
 use super::model::{
@@ -365,12 +365,80 @@ async fn finish_drive(
     }
 }
 
+pub(super) fn admit_direct_plugin(
+    conn: &rusqlite::Connection, session: &tree::SessionRow, default_mode: Option<PermissionMode>,
+) -> Result<(), KernelError> {
+    if session.archived {
+        return Err(KernelError::Rejected { code: "session_archived", message: "the session is archived" });
+    }
+    if team::member_for(conn, session.id)?.is_some() || team::leads(conn, session.id)? {
+        return Err(KernelError::Rejected { code: "team_session", message: "team sessions cannot run plugin actions" });
+    }
+    let mode = session.approval_mode.as_deref().map(|mode| {
+        PermissionMode::parse(mode).ok_or_else(|| KernelError::Invalid("unknown session approval mode".into()))
+    }).transpose()?.or(default_mode);
+    if mode == Some(PermissionMode::Plan) {
+        return Err(KernelError::Rejected { code: "plan_mode", message: "plan mode sessions cannot run plugin actions" });
+    }
+    Ok(())
+}
+
 impl SessionKernel {
+    pub(super) async fn run_plugin_tool(&self, addr: SessionAddr, op: OpId, plugin: String, name: String,
+        args: Value, summary: String) -> Result<super::Ack, KernelError>
+    {
+        self.reap_peers()?;
+        if !args.is_object() || summary.trim().is_empty() || summary.len() > 16 * 1024 {
+            return Err(KernelError::Invalid("plugin execution needs object arguments and a summary of up to 16 KiB".into()));
+        }
+        self.with_db(|conn| admit_direct_plugin(conn, &tree::session(conn, &addr.session)?, self.inner.permission_mode))?;
+        self.refresh_workspace_plugins(&addr).await?;
+        let request = super::op_fingerprint("run_plugin_tool", json!([addr, plugin, name, args, summary]));
+        let call = ToolCallReq { call_id: format!("plugin-{}", uuid::Uuid::new_v4().simple()), name, args, thought: None };
+        let (ack, events, run) = self.write(|tx| {
+            let session = tree::session(tx, &addr.session)?;
+            admit_direct_plugin(tx, &session, self.inner.permission_mode)?;
+            if let Some(event) = tree::claim_op(tx, session.id, &op.0, &request)? {
+                return Ok((super::duplicate_ack(&event), Vec::new(), None));
+            }
+            let branch = tree::branch(tx, session.id, &addr)?;
+            if super::active_run(tx, session.id, &addr.branch)?.is_some() {
+                return Err(KernelError::Busy(format!("branch {} already has a running turn", addr.branch)));
+            }
+            let snap = self.pin_workspace_in(tx, &addr)?;
+            if !snap.tool_with_origin(&call.name).is_some_and(|(id, _, _)| id == plugin)
+                || !snap.plugin_tool(&plugin, &call.name).is_some_and(|entry| entry.costly() && !entry.confirm())
+            {
+                return Err(KernelError::NotFound(format!("costly tool {} of plugin {plugin}", call.name)));
+            }
+            let nodes = vec![
+                (NodeKind::User, None, None, None, summary.clone(), Some(json!({"source":"plugin_ui"}))),
+                (NodeKind::ToolCall, None, None, Some(call.call_id.clone()), call.args.to_string(),
+                    Some(json!({"tool":call.name,"args":call.args,"direct_plugin":plugin}))),
+            ];
+            let mut events = Vec::new();
+            let (start, ids, op_event) = self.open_turn_in_tx(tx, &session, &addr, &branch, nodes,
+                &[], Some(&op.0), None, self.capabilities.for_tool_retry(), false, &mut events)?;
+            let ack = super::Ack {
+                seq: super::seq_of(&events, op_event), run: Some(start.run_id), node: ids.first().copied(),
+                branch: Some(addr.branch.clone()), status: Some("running".into()), duplicate: false, result: None,
+            };
+            let retry = super::tool_action::ToolRetry {
+                start, call_node: ids[1], call, direct_plugin: Some(plugin),
+            };
+            Ok((ack, events, Some(retry)))
+        })?;
+        self.emit(events);
+        if let Some(run) = run { self.start_tool_retry(addr, run); }
+        Ok(ack)
+    }
+
     pub(super) fn start_tool_retry(&self, addr: SessionAddr, retry: super::tool_action::ToolRetry) {
         let super::tool_action::ToolRetry {
             start,
             call_node,
             call,
+            direct_plugin,
         } = retry;
         let (tx, rx) = watch::channel(false);
         let mut live = lock(&self.inner.live);
@@ -397,6 +465,7 @@ impl SessionKernel {
                         .team_budget(start.session_id)?
                         .map(|budget| Arc::new(SessionKernel::run_lane(&budget))),
                     rx.clone(),
+                    direct_plugin.as_deref(),
                 )
                 .await?;
                 drop(batch);
@@ -405,7 +474,7 @@ impl SessionKernel {
                 } else if fenced {
                     Ok(End::Fenced)
                 } else if let IdleFinish::Done(claim, envs) =
-                    kernel.finish_if_idle(&addr, &start, None, true).await?
+                    kernel.finish_if_idle(&addr, &start, None, direct_plugin.is_none()).await?
                 {
                     Ok(End::Done(claim, envs))
                 } else {
@@ -1033,7 +1102,7 @@ async fn step_loop(
                     tasks.spawn(async move {
                         let result = run_tool(
                             kernel, addr, start, principal, snap, call_node, call, turn, lane,
-                            cancel,
+                            cancel, None,
                         )
                         .await;
                         (index, result)
@@ -1390,6 +1459,7 @@ async fn run_tool(
     turn: WriterTurn,
     lane: Option<Arc<RunLane>>,
     mut cancel: watch::Receiver<bool>,
+    direct_plugin: Option<&str>,
 ) -> Result<bool, KernelError> {
     if !kernel.owns_run(&addr, &start)? {
         return Ok(true);
@@ -1415,9 +1485,8 @@ async fn run_tool(
     };
     let Some((tool_id, origin, tool)) = snap.tool_with_origin(&call.name) else {
         let unconfined = kernel.pin_workspace(&addr)?;
-        if let Some((id, origin, wider)) = unconfined.tool_with_origin(&call.name)
+        if let Some((id, _, wider)) = unconfined.tool_with_origin(&call.name)
             && (plan || team.is_some()
-                && origin == Origin::Project
                 && unconfined.plugin_tool(id, &call.name).is_some_and(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate))
         {
             let fp = fingerprint(
@@ -1448,6 +1517,13 @@ async fn run_tool(
             None,
         ).await;
     };
+    let declaration = snap.plugin_tool(tool_id, &call.name);
+    if direct_plugin.is_some_and(|plugin| plugin != tool_id || !declaration.is_some_and(|entry| entry.costly() && !entry.confirm()))
+        || direct_plugin.is_none() && declaration.is_some_and(|entry| entry.ui_only())
+    {
+        return kernel.commit_result(&addr, &start, call_node, &call, ToolOutput::error("plugin tool is unavailable"),
+            Some(Denial::Rejected)).await;
+    }
     let class = tool.spec().class;
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
     let retires = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == RETIRE_MEMBER;
@@ -1599,8 +1675,7 @@ async fn run_tool(
     }
     // Set when the session entered plan mode while the call waited for its approval.
     let mut switched = false;
-    let actuation = (origin == Origin::Project).then(|| snap.plugin_tool(tool_id, &call.name)).flatten()
-        .filter(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate)
+    let actuation = declaration.filter(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate)
         .map(|tool| {
             let target = crate::ext::actuate::extract_actuate_domains(&tool_args);
             let reason = target.reason(tool.confirm_domains());
@@ -1621,6 +1696,12 @@ async fn run_tool(
         workspace: &start.workspace,
         sandbox_available: snap.core_sandbox_available(),
     });
+    if direct_plugin.is_some() && !plan && verdict.decision == ToolDecision::AskHuman
+        && actuation.as_ref().is_none_or(|(reason, _)| reason.is_none())
+    {
+        verdict.decision = ToolDecision::Allow;
+        lock(&kernel.inner.human_approved).insert(call_node);
+    }
     // An approval a person gave for the rest of this session answers the same question again.
     // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
     // Plan mode remembers nothing: a rule from before the switch never answers a call in it.
@@ -2007,10 +2088,17 @@ async fn run_tool(
         extra = supplied;
         (out, patch)
     };
-    if class == ExecClass::Plugin && let Some(spec) = extra.backend_task.take() {
-        let (result, attachments) = kernel.run_backend_task(&addr, &start, call_node, tool_id, &call.name, spec, cancel.clone()).await?;
-        out = result;
-        extra.attachments.extend(attachments);
+    if let Some(spec) = extra.backend_task.take() {
+        if class == ExecClass::Plugin {
+            let global = origin == Origin::UserGlobal && declaration.is_some();
+            let (result, attachments) = kernel.run_backend_task(
+                &addr, &start, call_node, tool_id, &call.name, spec, global, cancel.clone(),
+            ).await?;
+            out = result;
+            extra.attachments.extend(attachments);
+        } else {
+            out = ToolOutput::error("backend tasks require a write tool");
+        }
     }
     let ran_ms = Some(elapsed_ms(started));
     let mut effects = Effects::default();
@@ -2037,7 +2125,7 @@ async fn run_tool(
     if !current()? {
         effects = Effects::default();
     }
-    if class == ExecClass::Plugin && origin != Origin::Core {
+    if declaration.is_some() && out.sandbox.is_none() || class == ExecClass::Plugin && origin != Origin::Core {
         return kernel.commit_tool_output(
             &addr, &start, call_node, &call,
             Outcome::Plugin(out, elapsed_ms(started), tool_id.to_owned(), extra.attachments),
@@ -2980,7 +3068,7 @@ impl SessionKernel {
             let b = tree::branch(tx, s.id, &addr)?;
             let inputs = team::mail::post_nodes(&posts);
             let (start, ids, _) =
-                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, self.capabilities, &mut envs)?;
+                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, self.capabilities, true, &mut envs)?;
             team::mail::adopted_in_tx(tx, team_id, s.id, &addr, &posts, &ids, &mut envs)?;
             Ok((Some(start), envs))
         })?;
@@ -3599,6 +3687,10 @@ impl SessionKernel {
                 let _ = self.remove_copy(uid);
             }
         };
+        let media_plugin = match &outcome {
+            Outcome::Plugin(_, _, plugin, attachments) if !attachments.is_empty() => Some(plugin.clone()),
+            _ => None,
+        };
         let (kernel, branch, run, request) = (self.clone(), addr.clone(), start.clone(), call.clone());
         let written = self.write_async(move |tx| {
             let (addr, start, call, outcome) = (&branch, &run, &request, &outcome);
@@ -3673,6 +3765,7 @@ impl SessionKernel {
             }
             let mut meta = json!({ "tool": call.name, "is_error": out.is_error, "status": state.as_str(), "final_args":call.args });
             if let Some(plugin) = plugin { meta["plugin_id"] = json!(plugin); }
+            super::plugin_receipts::attach_image_meta(&mut meta, attachments);
             if let Some(ms) = ran_ms {
                 meta["duration_ms"] = Value::from(ms);
             }
@@ -3803,6 +3896,7 @@ impl SessionKernel {
             discard_copies();
         }
         self.emit(envs);
+        if let Some(plugin) = media_plugin { self.patch_media_receipt(&plugin, call_node); }
         if sends && !fenced {
             self.wake_team(start.session_id);
         }
@@ -3849,9 +3943,10 @@ pub(super) fn retain_session_tools(
         START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
         SET_TITLE => names,
         MEMORY_WRITE => !member && !leads,
-        _ => (tool.class != ExecClass::Mcp || mcp) && (!member
-            || !snap.tool_with_origin(&tool.name).is_some_and(|(id, origin, _)| origin == Origin::Project
-                && snap.plugin_tool(id, &tool.name).is_some_and(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate))),
+        _ => (tool.class != ExecClass::Mcp || mcp)
+            && !snap.tool_with_origin(&tool.name).and_then(|(id, _, _)| snap.plugin_tool(id, &tool.name))
+                .is_some_and(|entry| entry.ui_only() || (member || leads)
+                    && entry.class() == vf_harness_proto::ext::PluginToolClass::Actuate),
     });
     Ok(())
 }

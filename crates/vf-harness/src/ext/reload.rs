@@ -185,6 +185,7 @@ impl PluginHost {
 
 pub(crate) enum ReloadAuthorization<'a> {
     Stored,
+    Global { id: &'a str },
     Workspace,
     Reload,
     Confirmed {
@@ -266,6 +267,8 @@ impl PluginPreview {
 pub(crate) struct PluginGate {
     pub(crate) processes: Arc<super::proc::ProcessScope>,
     pub workspace: PathBuf,
+    pub origin: Origin,
+    pub registered: AtomicBool,
     pub plugin_id: String,
     pub hash: String,
     /// Sandbox boundary the plugin's tools, services and processes were built under.
@@ -301,7 +304,7 @@ impl PluginGate {
     }
 
     pub(crate) fn enabled(&self) -> io::Result<bool> {
-        if self.health() == Health::Quarantined {
+        if !self.registered.load(Ordering::Acquire) || self.health() == Health::Quarantined {
             return Ok(false);
         }
         if !self.requires_trust || self.staging_trust.load(Ordering::Acquire) {
@@ -341,14 +344,21 @@ impl PluginGate {
 
     pub(crate) fn check_source(&self) -> Result<(), RpcFailure> {
         self.check_enabled()?;
-        let content = PluginContent::read(&self.workspace, &self.directory)
-            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
+        let content = self.source().map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
         if content.hash != self.hash {
             return Err(RpcFailure::Unavailable(
                 "plugin contents changed after approval".into(),
             ));
         }
         Ok(())
+    }
+
+    fn source(&self) -> Result<PluginContent, Diagnostic> {
+        PluginContent::read_from(&self.workspace, &self.directory, self.origin, &mut |_, _| {})
+    }
+
+    pub(crate) fn scope_root(&self) -> Option<&Path> {
+        (self.origin == Origin::Project).then_some(self.workspace.as_path())
     }
 
     pub(crate) fn check_enabled(&self) -> Result<(), RpcFailure> {
@@ -373,7 +383,8 @@ impl PluginGate {
                 .with_grant(&self.workspace, &self.plugin_id, &self.hash, |trusted| {
                     let staged = self.staging_trust.load(Ordering::Acquire);
                     Ok(
-                        ((trusted || staged) && self.health() != Health::Quarantined)
+                        ((trusted || staged || self.origin == Origin::UserGlobal)
+                            && self.registered.load(Ordering::Acquire) && self.health() != Health::Quarantined)
                             .then(|| command.spawn()),
                     )
                 })
@@ -416,7 +427,7 @@ pub(crate) struct PublishedPlugin {
 impl PublishedPlugin {
     pub(crate) fn source_is_current(&self) -> bool {
         !self.gate.reads_source_at_runtime
-            || PluginContent::read(&self.gate.workspace, &self.gate.directory)
+            || self.gate.source()
                 .is_ok_and(|source| source.hash == self.gate.hash)
     }
 
@@ -437,7 +448,7 @@ impl Registry {
         let directory = workspace.join(relative);
         layer
             .plugins
-            .get(workspace)?
+            .get(&Some(workspace.to_owned()))?
             .iter()
             .find_map(|(id, plugin)| (plugin.gate.directory == directory).then(|| id.clone()))
     }
@@ -466,8 +477,22 @@ impl Registry {
             diagnostic,
             retained_revision: self.global_layer().rev,
         };
-        let content = PluginContent::read(workspace, directory)
+        let origin = if matches!(authorization, ReloadAuthorization::Global { .. }) {
+            Origin::UserGlobal
+        } else {
+            Origin::Project
+        };
+        let content = PluginContent::read_from(workspace, directory, origin, &mut |_, _| {})
             .map_err(|diagnostic| rollback(ReloadStage::StaticValidation, diagnostic))?;
+        let id = &content.validated.manifest.id;
+        let rejected = match authorization {
+            ReloadAuthorization::Global { id: installed } if installed != id => Some("plugin id must match its installation directory"),
+            _ if origin == Origin::Project && self.is_global_plugin_id(id) => Some("plugin id conflicts with an installed global plugin"),
+            _ => None,
+        };
+        if let Some(message) = rejected {
+            return Err(rollback(ReloadStage::StaticValidation, Diagnostic::new("/id", message)));
+        }
         let confirmed = matches!(authorization, ReloadAuthorization::Confirmed { .. });
         if let ReloadAuthorization::Confirmed { id, hash, .. } = &authorization
             && (content.validated.manifest.id != *id || content.hash != *hash)
@@ -478,7 +503,7 @@ impl Registry {
             ));
         }
         if content.validated.manifest.capabilities.service.is_some()
-            && matches!(authorization, ReloadAuthorization::Stored | ReloadAuthorization::Reload)
+            && matches!(authorization, ReloadAuthorization::Stored | ReloadAuthorization::Reload | ReloadAuthorization::Global { .. })
         {
             host.breaker_for(&content.workspace)
                 .map_err(|err| rollback(ReloadStage::StaticValidation, Diagnostic::new("", err)))?
@@ -489,6 +514,7 @@ impl Registry {
             prepare(
                 host,
                 content,
+                origin,
                 confirmed,
                 matches!(authorization, ReloadAuthorization::Workspace | ReloadAuthorization::Reload),
             ),
@@ -551,7 +577,7 @@ impl Registry {
                 result.map_err(|err| Diagnostic::new("/capabilities", err))
             })
             .map_err(|diagnostic| rollback(ReloadStage::Publication, diagnostic))?;
-        let previous = base.plugins.get(&gate.workspace).and_then(|plugins| plugins.get(&gate.plugin_id))
+        let previous = base.plugins.get(&gate.scope_root().map(Path::to_owned)).and_then(|plugins| plugins.get(&gate.plugin_id))
             .and_then(|plugin| plugin.service.clone());
         if let Some(service) = service {
             service.publish(previous, matches!(authorization, ReloadAuthorization::Reload));
@@ -572,14 +598,14 @@ impl Registry {
     }
 
     pub(crate) fn workspace_service(&self, workspace: &Path, plugin_id: &str) -> Option<Arc<Service>> {
-        self.global_layer().plugins.get(workspace)?.get(plugin_id)?.service.clone()
+        self.global_layer().plugins.get(&Some(workspace.to_owned()))?.get(plugin_id)?.service.clone()
     }
 
-    pub(crate) fn workspace_plugin_tool(&self, workspace: &Path, id: &str, hash: &str, name: &str)
+    pub(crate) fn scoped_plugin_tool(&self, workspace: Option<&Path>, id: &str, hash: &str, name: &str)
         -> Option<(Arc<dyn super::Tool>, Option<Arc<Service>>)>
     {
         let layer = self.global_layer();
-        let plugin = layer.plugins.get(workspace)?.get(id)?;
+        let plugin = layer.plugins.get(&workspace.map(Path::to_owned))?.get(id)?;
         if plugin.gate.hash != hash { return None; }
         plugin.gate.check_source().ok()?;
         plugin.items.iter().find_map(|entry| match &entry.item {
@@ -588,13 +614,39 @@ impl Registry {
         })
     }
 
+    /// Lists the installed global plugins that published registry contributions.
+    pub fn published_global_plugin_ids(&self) -> Vec<String> {
+        self.global_layer().plugins.get(&None).into_iter().flat_map(|plugins| plugins.keys().cloned()).collect()
+    }
+
+    pub(crate) fn global_plugin_hash(&self, id: &str) -> Option<String> {
+        Some(self.global_layer().plugins.get(&None)?.get(id)?.gate.hash.clone())
+    }
+
+    pub(crate) fn global_plugin_health(&self, id: &str) -> Option<Health> {
+        Some(self.global_layer().plugins.get(&None)?.get(id)?.gate.health())
+    }
+
+    /// Watches the supervised process of an installed global plugin.
+    pub fn global_service_health(&self, id: &str) -> Option<tokio::sync::watch::Receiver<super::services::ServiceHealth>> {
+        Some(self.global_plugin_service(id)?.health.subscribe())
+    }
+
+    pub(crate) fn global_plugin_service(&self, id: &str) -> Option<Arc<Service>> {
+        self.global_layer().plugins.get(&None)?.get(id)?.service.clone()
+    }
+
+    pub(crate) fn global_plugin_doc(&self, id: &str) -> Option<PluginDoc> {
+        self.global_layer().plugins.get(&None)?.get(id).filter(|p| p.gate.active() && p.source_is_current()).map(|p| p.doc())
+    }
+
     pub(crate) fn plugin_directory(&self, workspace: &Path, plugin_id: &str) -> Option<PathBuf> {
         let path = workspace.canonicalize().ok()?;
         let layer = self.global_layer();
         Some(
             layer
                 .plugins
-                .get(&path)?
+                .get(&Some(path))?
                 .get(plugin_id)?
                 .gate
                 .directory
@@ -605,7 +657,7 @@ impl Registry {
     pub fn plugin_doc(&self, workspace: &Path, plugin_id: &str) -> Option<PluginDoc> {
         let path = workspace.canonicalize().ok()?;
         let layer = self.global_layer();
-        Some(layer.plugins.get(&path)?.get(plugin_id)?.doc())
+        Some(layer.plugins.get(&Some(path))?.get(plugin_id)?.doc())
     }
 
     /// Test declarative predicates at one point in this workspace without running providers.
@@ -620,7 +672,7 @@ impl Registry {
         if let Some(plugins) = workspace
             .canonicalize()
             .ok()
-            .and_then(|path| self.global_layer().plugins.get(&path).cloned())
+            .and_then(|path| self.global_layer().plugins.get(&Some(path)).cloned())
         {
             for plugin in plugins.values().filter(|plugin| plugin.gate.active()) {
                 report.extend(plugin.rules.evaluate(Some(point), tool, input).0);
@@ -644,6 +696,7 @@ impl RegistrySnapshot {
 async fn prepare(
     host: &PluginHost,
     content: PluginContent,
+    origin: Origin,
     staging_trust: bool,
     allow_declarative: bool,
 ) -> Result<(PublishedPlugin, Option<Arc<Process>>), Diagnostic> {
@@ -664,12 +717,14 @@ async fn prepare(
     let gate = Arc::new(PluginGate {
         processes: host.processes.clone(),
         workspace: content.workspace,
+        origin,
+        registered: AtomicBool::new(true),
         plugin_id: manifest.id.clone(),
         hash: content.hash,
         boundary: policy.clone(),
         directory: content.directory,
         staging_trust: AtomicBool::new(staging_trust),
-        requires_trust: has_surfaces || executable || !allow_declarative,
+        requires_trust: origin == Origin::Project && (has_surfaces || executable || !allow_declarative),
         reads_source_at_runtime,
         trust: host.trust.clone(),
         breaker,
@@ -689,7 +744,7 @@ async fn prepare(
     let mut items = Vec::new();
     let mut process = None;
     let make = |item| Contribution {
-        origin: Origin::Project,
+        origin,
         plugin_id: manifest.id.clone(),
         order: 0,
         item,

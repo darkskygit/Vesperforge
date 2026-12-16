@@ -50,10 +50,14 @@ pub struct PluginViewPatch {
     pub records: std::collections::BTreeMap<String, Vec<crate::ext::Record>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub docs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::ext::PluginDocument>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub user_docs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::ext::PluginDocument>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_health: Option<ServiceHealthView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipt_appended: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_receipts: Vec<crate::tree::PluginReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +417,14 @@ pub struct StopTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum KernelCommand {
+    RunPluginTool {
+        addr: SessionAddr,
+        op: OpId,
+        plugin: String,
+        tool: String,
+        args: Value,
+        summary: String,
+    },
     Prompt {
         addr: SessionAddr,
         op: OpId,

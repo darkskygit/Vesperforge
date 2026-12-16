@@ -298,6 +298,12 @@ fn document_cas_rejects_conflicts_credentials_and_symlinks() {
         user.put("settings", "secret", None, json!("Bearer fixture-token"))
             .is_ok()
     );
+    let db = rusqlite::Connection::open(dir.path().join("state/plugin_store.sqlite")).unwrap();
+    assert_eq!(db.query_row(
+        "SELECT value_json FROM plugin_doc WHERE plugin_id='docs' AND collection='settings' AND doc_key='secret'",
+        [], |row| row.get::<_, String>(0),
+    ).unwrap(), json!("Bearer fixture-token").to_string());
+    assert!(!dir.path().join("state/plugins/docs/settings/secret.json").exists());
 }
 
 #[tokio::test(start_paused = true)]
@@ -407,6 +413,7 @@ async fn tool_images_obey_audience_budget_and_model_modalities() {
             tool_name: None,
             status: Some("done".into()),
             pinned_only: false,
+            with_attachments: false,
             limit: 100,
         };
         assert_eq!(kernel.plugin_receipts("images", &query).unwrap().len(), 2);

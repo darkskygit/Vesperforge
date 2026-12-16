@@ -22,6 +22,13 @@ use crate::ext::manifest::Manifest;
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
 use crate::ext::trust::{PluginContent, surface_mime};
 
+pub(super) struct GlobalPlugin {
+    enabled: bool,
+    manifest: Option<Manifest>,
+    content_hash: Option<String>,
+    diagnostic: Option<vf_harness_proto::session::ManifestDiagnostic>,
+}
+
 pub(super) struct PendingReload {
     addr: SessionAddr,
     op: Option<OpId>,
@@ -197,7 +204,7 @@ pub(super) fn plugin_registrations(
         let mut entry: Value =
             serde_json::from_str(&value?).map_err(|err| KernelError::Invalid(err.to_string()))?;
         entry["disabled"] = json!(
-            entry["plugin_id"]
+            entry["id_conflict"] == true || entry["plugin_id"]
                 .as_str()
                 .is_some_and(|id| disabled.contains(id))
         );
@@ -497,7 +504,7 @@ impl SessionKernel {
             .map_err(|_| missing())?;
         let disabled =
             self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
-        if disabled.contains(id) {
+        if disabled.contains(id) || self.inner.registry.is_global_plugin_id(id) {
             return Err(denied());
         }
         let mut found = None;
@@ -540,7 +547,7 @@ impl SessionKernel {
             {
                 entry.insert(
                     "disabled".to_owned(),
-                    json!(disabled_plugins(tx, session.id)?.contains(id)),
+                    json!(self.inner.registry.is_global_plugin_id(id) || disabled_plugins(tx, session.id)?.contains(id)),
                 );
             }
             doc_patch_in(tx, session.id, addr, scope, id, key, value)
@@ -584,6 +591,137 @@ impl SessionKernel {
         self.inner.plugin_host.network.protect_model(url).await;
     }
 
+    /// Load installed global plugins once before the host accepts plugin requests.
+    pub async fn ensure_global_plugins(&self) -> Result<(), KernelError> {
+        let mut plugins = self.inner.global_plugins.lock().await;
+        if plugins.is_none() {
+            *plugins = Some(self.discover_global_plugins(None).await?);
+        }
+        Ok(())
+    }
+
+    async fn stop_global_plugin(&self, id: &str) {
+        let previous = self.inner.registry.global_plugin_service(id);
+        self.inner.registry.remove_scoped_plugin(None, id);
+        if let Some(service) = previous { service.stop().await; }
+    }
+
+    async fn discover_global_plugins(&self, reload: Option<&str>)
+        -> Result<BTreeMap<String, GlobalPlugin>, KernelError>
+    {
+        let mut plugins = BTreeMap::new();
+        let Some(home) = &self.inner.vesperforge_home else { return Ok(plugins); };
+        let directory = home.join("plugins");
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut installed = BTreeMap::new();
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().into_string() else { continue; };
+            if entry.file_type()?.is_dir() && entry.path().join("plugin.toml").exists()
+                && super::plugin_docs::validate_name(&id).is_ok()
+            {
+                installed.insert(id, entry.path());
+            }
+        }
+        let registry = &self.inner.registry;
+        if registry.set_global_plugin_ids(installed.keys().cloned().collect()) {
+            self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        for (id, path) in installed {
+            let enabled = self.inner.plugin_store.plugin_enabled(&id)?;
+            let mut entry = GlobalPlugin { enabled, manifest: None, content_hash: None, diagnostic: None };
+            match PluginContent::read_from(home, &path, Origin::UserGlobal, &mut |_, _| {}) {
+                Ok(content) if content.validated.manifest.id == id => {
+                    if !enabled {
+                        self.stop_global_plugin(&id).await;
+                    } else if reload == Some(&id) || registry.global_plugin_hash(&id).as_deref() != Some(content.hash.as_str())
+                    {
+                        let host = &self.inner.plugin_host;
+                        match registry.reload_candidate(host, home, &path, ReloadAuthorization::Global { id: &id }).await {
+                            Ok(loaded) => entry.content_hash = Some(loaded.content_hash),
+                            Err(rollback) => entry.diagnostic = Some(rollback.diagnostic),
+                        }
+                    } else {
+                        entry.content_hash = Some(content.hash);
+                    }
+                    entry.manifest = Some(content.validated.manifest);
+                }
+                Ok(_) => {
+                    self.stop_global_plugin(&id).await;
+                    entry.diagnostic = Some(crate::ext::manifest::Diagnostic::new("/id", "plugin id must match its installation directory"));
+                }
+                Err(diagnostic) => {
+                    self.stop_global_plugin(&id).await;
+                    entry.diagnostic = Some(diagnostic);
+                }
+            }
+            plugins.insert(id, entry);
+        }
+        for id in registry.published_global_plugin_ids() {
+            if !plugins.contains_key(&id) {
+                self.stop_global_plugin(&id).await;
+            }
+        }
+        Ok(plugins)
+    }
+
+    pub(crate) fn host_settings(&self) -> Value {
+        let sandbox = crate::sandbox::default_backend();
+        let available = self.inner.registry.core_sandbox_available();
+        let backend = if available { sandbox.kind() } else { crate::sandbox::SandboxKind::Unavailable };
+        json!({
+            "version": env!("CARGO_PKG_VERSION"), "vesperforge_home": self.inner.vesperforge_home,
+            "model": self.inner.model.endpoint_settings(),
+            "default_permission_mode": self.inner.permission_mode,
+            "sandbox": {"available": available, "backend": backend},
+            "project_memory_enabled": self.inner.registry.has_core_tool(super::memory::MEMORY_READ),
+        })
+    }
+
+    pub(crate) fn mcp_settings(&self) -> (Vec<Value>, Option<PathBuf>) {
+        lock(&self.inner.mcp).as_ref().map_or_else(Default::default, |mcp| {
+            let (servers, path) = mcp.status();
+            (servers.to_vec(), path.map(Path::to_owned))
+        })
+    }
+
+    pub(crate) async fn global_plugin_settings(&self) -> Result<Vec<Value>, KernelError> {
+        let mut plugins = self.inner.global_plugins.lock().await;
+        let latest = self.discover_global_plugins(None).await?;
+        let rows = latest.iter().map(|(id, entry)| {
+            let health = self.inner.registry.global_plugin_health(id);
+            let service_health = self.inner.registry.global_service_health(id).map(|health| health.borrow().view());
+            let mut service_health = json!(service_health);
+            if let Some(fields) = service_health.as_object_mut() { fields.remove("stderr"); }
+            json!({"plugin_id": id, "origin": Origin::UserGlobal, "manifest": entry.manifest,
+                "enabled": entry.enabled, "health": health, "service_health": service_health,
+                "diagnostic": entry.diagnostic, "content_hash": entry.content_hash})
+        }).collect();
+        *plugins = Some(latest);
+        Ok(rows)
+    }
+
+    pub(crate) async fn configure_global_plugin(&self, id: &str, enabled: Option<bool>) -> Result<(), KernelError> {
+        let mut plugins = self.inner.global_plugins.lock().await;
+        if !plugins.as_ref().is_some_and(|plugins| plugins.contains_key(id)) {
+            *plugins = Some(self.discover_global_plugins(None).await?);
+            if !plugins.as_ref().is_some_and(|plugins| plugins.contains_key(id)) {
+                return Err(KernelError::NotFound(format!("global plugin {id}")));
+            }
+            if enabled.is_none() { return Ok(()); }
+        }
+        if let Some(enabled) = enabled {
+            self.inner.plugin_store.set_plugin_enabled(id, enabled)?;
+        }
+        *plugins = Some(self.discover_global_plugins(Some(id)).await?);
+        self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Refresh workspace plugin registrations before a host loads a branch.
     pub async fn refresh_workspace_plugins(&self, addr: &SessionAddr) -> Result<(), KernelError> {
         self.refresh_plugins(addr, &self.workspace(addr)?).await
@@ -594,6 +732,7 @@ impl SessionKernel {
         addr: &SessionAddr,
         workspace: &Path,
     ) -> Result<(), KernelError> {
+        self.ensure_global_plugins().await?;
         let Ok(workspace) = workspace.canonicalize() else {
             return Ok(());
         };
@@ -690,6 +829,15 @@ impl SessionKernel {
                 registry.remove_workspace_plugin(&workspace, &id);
                 continue;
             };
+            if registry.is_global_plugin_id(&id) {
+                registry.remove_workspace_plugin(&workspace, &id);
+                self.doc_patch(addr, "plugin_trust", &id, None, json!({
+                    "plugin_id": id, "plugin_path": path, "content_hash": preview.content_hash,
+                    "origin": Origin::Project, "disabled": true, "id_conflict": true, "views": [],
+                    "diagnostic": crate::ext::manifest::Diagnostic::new("/id", "plugin id conflicts with an installed global plugin"),
+                }))?;
+                continue;
+            }
             let hash = &preview.content_hash;
             let trusted = !needs_grant(preview) || host.trusted(&workspace, &id, hash)?;
             let published = registry.plugin_doc(&workspace, &id);

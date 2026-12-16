@@ -722,8 +722,13 @@ pub struct ReceiptQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub pinned_only: bool,
+    #[serde(default)]
+    pub with_attachments: bool,
+    #[serde(default = "default_receipt_limit")]
     pub limit: u32,
 }
+
+fn default_receipt_limit() -> u32 { 64 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginReceipt {
@@ -742,5 +747,9 @@ pub struct ReceiptAttachment {
     pub blob_hash: String,
     pub mime: String,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
     pub meta: Option<Value>,
 }

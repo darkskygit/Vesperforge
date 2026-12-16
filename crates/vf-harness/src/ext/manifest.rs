@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr, validate_template};
 use vf_harness_proto::ext::{
-    L0Rule, PluginCapabilities, PluginRunner, PluginTool, PluginToolClass, SandboxMode, ToolDecision,
+    L0Rule, Origin, PluginCapabilities, PluginRunner, PluginTool, PluginToolClass, SandboxMode, ToolDecision,
 };
 pub use vf_harness_proto::session::{KeyChordSpec, KeybindingSpec, ManifestDiagnostic as Diagnostic};
 use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, check_view_tools, validate_view_title};
@@ -78,7 +78,7 @@ const MAX_RECORDS: usize = 64;
 
 impl Manifest {
     pub fn parse(src: &str) -> Result<Self, Diagnostic> {
-        Ok(ValidatedManifest::parse(src)?.manifest)
+        Ok(ValidatedManifest::parse(src, Origin::Project)?.manifest)
     }
 
     pub(crate) fn requires_execution_trust(&self) -> bool {
@@ -91,7 +91,7 @@ impl Manifest {
 }
 
 impl ValidatedManifest {
-    pub(crate) fn parse(src: &str) -> Result<Self, Diagnostic> {
+    pub(crate) fn parse(src: &str, origin: Origin) -> Result<Self, Diagnostic> {
         if src.len() > MAX_MANIFEST_BYTES {
             return Err(Diagnostic::new("", "manifest exceeds its size limit"));
         }
@@ -287,6 +287,9 @@ impl ValidatedManifest {
             let chord: String = binding.required("chord")?;
             let chord_pointer = format!("{pointer}/chord");
             let chord = parse_chord(&chord_pointer, &chord)?;
+            if chord.mod_primary && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "," {
+                return Err(Diagnostic::new(chord_pointer, "shortcut is reserved for Settings"));
+            }
             if !chords.insert(chord.clone()) {
                 return Err(Diagnostic::new(chord_pointer, "duplicate chord"));
             }
@@ -314,6 +317,14 @@ impl ValidatedManifest {
             section.finish()?;
             Ok(spec)
         })?;
+        if origin == Origin::Project && capabilities.docs.as_ref().is_some_and(|docs| !docs.user.is_empty()) {
+            let diagnostic = if matches!(runner, PluginRunner::Declarative) {
+                Diagnostic::new("/capabilities/docs", "capability requires run or entry")
+            } else {
+                Diagnostic::new("/capabilities/docs/user", "user documents require a global plugin")
+            };
+            return Err(diagnostic);
+        }
         let views = root.list("view", |value, pointer| {
             let mut fields = Table::new(decode(value, &pointer)?, pointer.clone());
             let view = PluginView {
@@ -334,10 +345,16 @@ impl ValidatedManifest {
             }
             for (key, source) in &view.data {
                 check_name(&format!("{pointer}/data"), key)?;
-                let valid = source == "receipts" || ["state.", "records.", "docs.workspace."]
-                    .iter().any(|prefix| source.strip_prefix(prefix).is_some_and(|name| !name.is_empty()));
+                let valid = matches!(source.as_str(), "receipts" | "receipts.media")
+                    || ["state.", "records."].iter().any(|prefix|
+                        source.strip_prefix(prefix).is_some_and(|name| !name.is_empty()))
+                    || source.strip_prefix("docs.workspace.").is_some_and(|name|
+                        origin == Origin::Project && !name.is_empty())
+                    || source.strip_prefix("docs.user.").is_some_and(|name|
+                        origin == Origin::UserGlobal && capabilities.docs.as_ref().is_some_and(|docs|
+                            docs.user.iter().any(|collection| collection == name)));
                 if !valid {
-                    return Err(Diagnostic::new(format!("{pointer}/data/{key}"), "expected a state, records, workspace document or receipt source"));
+                    return Err(Diagnostic::new(format!("{pointer}/data/{key}"), "invalid data source for this plugin scope"));
                 }
             }
             match (view.kind, &view.spec, &view.entrypoint) {

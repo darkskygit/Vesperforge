@@ -14,6 +14,7 @@ pub(super) struct ToolRetry {
     pub start: RunStart,
     pub call_node: i64,
     pub call: ToolCallReq,
+    pub direct_plugin: Option<String>,
 }
 
 fn exec_state(conn: &Connection, call: i64) -> Result<Option<String>, KernelError> {
@@ -284,7 +285,12 @@ impl SessionKernel {
         }
         if rerun {
             self.admit_run()?;
-            let selection = self.model_selection(&path)?;
+            let direct_plugin = call.meta.as_ref().and_then(|meta| meta["direct_plugin"].as_str()).map(str::to_owned);
+            if direct_plugin.is_some() {
+                let row = tree::session(tx, &addr.session)?;
+                super::driver::admit_direct_plugin(tx, &row, self.inner.permission_mode)?;
+            }
+            let selection = if direct_plugin.is_some() { None } else { self.model_selection(&path)? };
             let root = super::layout::normalized_workspace(&workspace)?;
             if super::rollback::retry_has_intent(tx, &root, call_id)? {
                 return Err(KernelError::Rejected {
@@ -314,7 +320,7 @@ impl SessionKernel {
                     call_node_id: None,
                     call_id: Some(&req.call_id),
                     body: "",
-                    meta: Some(json!({ "tool": req.name, "args": req.args, "retry_of": call_id })),
+                    meta: Some(json!({ "tool": req.name, "args": req.args, "retry_of": call_id, "direct_plugin": direct_plugin })),
                 },
             )?;
             parent = Some(id);
@@ -340,6 +346,7 @@ impl SessionKernel {
                 },
                 call_node: id,
                 call: req,
+                direct_plugin,
             });
             envs.push(tree::log(
                 tx,

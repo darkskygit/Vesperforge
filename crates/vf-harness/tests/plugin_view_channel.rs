@@ -27,7 +27,6 @@ state = true
 tasks = ["vf.image"]
 [capabilities.docs]
 workspace = ["recipes"]
-user = ["private"]
 [[capabilities.tools]]
 name = "ha_call_service"
 description = "Run the ha_call_service fixture."
@@ -97,15 +96,31 @@ struct Scripted {
     stages: Mutex<VecDeque<Value>>,
     queued: u64,
     offered: Arc<Mutex<Vec<String>>>,
+    submitted: Arc<Mutex<Vec<Value>>>,
 }
 
 impl ImageBackend for &Scripted {
     fn endpoint(&self) -> &str { "fixture" }
 
+    fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async { Ok(json!([{"id":"image-model","kind":"image","image_capabilities":{"operations":["generate"]}}])) })
+    }
+
+    fn loras<'a>(&'a self, model: Option<&'a str>) -> BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async move { Ok(json!([{"name":"fixture.safetensors","model":model}])) })
+    }
+
+    fn plan<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async move { Ok(json!({"peak_bytes":42,"request":request})) })
+    }
+
     fn job<'a>(&'a self, action: ImageAction<'a>) -> BoxFuture<'a, Result<BackendJob, BackendError>> {
         Box::pin(async move {
             let value = match action {
-                ImageAction::Submit(_) => json!({"id":"fixture","status":"queued"}),
+                ImageAction::Submit(request) => {
+                    self.submitted.lock().unwrap().push(request.clone());
+                    json!({"id":"fixture","status":"queued"})
+                },
                 ImageAction::Check(_) => {
                     if let Some(progress) = self.stages.lock().unwrap().pop_front() {
                         json!({"id":"fixture","status":"running","progress":progress})
@@ -121,7 +136,7 @@ impl ImageBackend for &Scripted {
     }
 
     fn asset<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<BackendImage, BackendError>> {
-        Box::pin(async { Ok(BackendImage { mime: "image/png".into(), bytes: b"fixture".to_vec() }) })
+        Box::pin(async { Ok(BackendImage { mime: "image/gif".into(), bytes: b"GIF89a\x02\x00\x03\x00".to_vec() }) })
     }
 }
 
@@ -408,7 +423,15 @@ fn event_reason(kernel: &SessionKernel, addr: &SessionAddr, call: i64) -> Option
 }
 
 async fn next_done(events: &mut vf_harness::kernel::EventStream) {
-    while !matches!(events.next().await.unwrap().ev, ServerEvent::RunState { phase: RunPhase::Done, .. }) {}
+    loop {
+        match events.next().await.unwrap().ev {
+            ServerEvent::RunState { phase: RunPhase::Done, .. } => return,
+            ServerEvent::RunState { phase: RunPhase::Failed | RunPhase::Aborted | RunPhase::Interrupted | RunPhase::Fenced, .. } =>
+                panic!("run ended before completing"),
+            ServerEvent::Error { code, message, .. } => panic!("{code}: {message}"),
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -734,4 +757,395 @@ fn image_studio_recipe_replies_match_their_contract() {
             assert_eq!(reply, json!({"content":content,"is_error":is_error}), "{tool} {args}");
         }
     });
+}
+
+const BRIDGE_MANIFEST: &str = r#"
+id = "bridge"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+tasks = ["vf.image"]
+tools = [
+  { name = "bridge.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+  { name = "bridge.generate", class = "write", costly = true, description = "Generate fixture images.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+user = ["subjects", "recipes"]
+[service]
+autostart = true
+[[view]]
+id = "gallery"
+title = "Gallery"
+data = { recipes = "docs.user.recipes", gallery = "receipts.media" }
+[view.spec]
+sections = [{ kind = "section", title = "Gallery" }]
+"#;
+
+const BRIDGE_WORKER: &str = r#"
+let serial = 100
+const waiting = new Map()
+const send = frame => host.send(JSON.stringify({jsonrpc: "2.0", ...frame}))
+exports.service = frame => {
+    if (!frame.method) {
+        const replyId = waiting.get(frame.id)
+        waiting.delete(frame.id)
+        send({id: replyId, result: {content: JSON.stringify(frame.error ?? frame.result)}})
+        return
+    }
+    if (frame.method === "service.init" || frame.method === "service.ping") {
+        send({id: frame.id, result: {ok: true}})
+        return
+    }
+    if (frame.method === "service.shutdown") {
+        send({id: frame.id, result: {ok: true}})
+        return
+    }
+    const {name, args} = frame.params
+    if (name === "bridge.rpc") {
+        const id = serial++
+        waiting.set(id, frame.id)
+        send({id, method: args.method, params: args.params})
+    } else if (name === "bridge.generate") {
+        const items = Array.from({length: args.count}, (_, cell) => ({
+            label: "Cell " + (cell + 1),
+            request: args.input_blob ? {operation: "upscale"} : {prompt: "fixture"},
+            input_blob: args.input_blob,
+            provenance: {cell}
+        }))
+        send({id: frame.id, result: {content: "started", backend_task: {
+            service: "vf.image", idempotency_key: args.key, endpoint_path: "/vf/v1/image-jobs",
+            items, summary_header: "Fixture recipe"
+        }}})
+    }
+}
+"#;
+
+async fn host_request(app: &axum::Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let response = route(app.clone(), Request::builder().method(method).uri(uri)
+        .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
+    (status, if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() })
+}
+
+async fn bridge_rpc(app: &axum::Router, method: &str, params: Value) -> Value {
+    let (status, reply) = host_request(app, "POST", "/v1/plugins/bridge/ui-call",
+        json!({"tool":"bridge.rpc","op_id":"","args":{"method":method,"params":params}})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["is_error"], false, "{reply}");
+    serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn project_manifests_cannot_declare_or_link_user_documents_or_bind_settings() {
+    use vf_harness::ext::manifest::Manifest;
+    assert_eq!(Manifest::parse(BRIDGE_MANIFEST).unwrap_err().pointer, "/capabilities/docs/user");
+    let binding = BRIDGE_MANIFEST.replace("user = [\"subjects\", \"recipes\"]", "workspace = [\"recipes\"]");
+    assert_eq!(Manifest::parse(&binding).unwrap_err().pointer, "/view/0/data/recipes");
+    let key = r#"
+id = "example"
+version = "1"
+[capabilities]
+commands = ["command"]
+[[command]]
+name = "command"
+[[keybinding]]
+chord = "Mod+,"
+command = "command"
+"#;
+    assert_eq!(Manifest::parse(key).unwrap_err().pointer, "/keybinding/0/chord");
+}
+
+async fn direct_result(kernel: &SessionKernel, addr: &SessionAddr, events: &mut vf_harness::kernel::EventStream) {
+    loop {
+        match events.next().await.unwrap().ev {
+            ServerEvent::ApprovalRequested { .. } => panic!("direct tool waited for another approval"),
+            ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+            ServerEvent::RunState { phase: RunPhase::Failed | RunPhase::Aborted | RunPhase::Interrupted | RunPhase::Fenced, .. } =>
+                panic!("direct tool did not finish"),
+            ServerEvent::Error { code, message, .. } => panic!("{code}: {message}"),
+            _ => {}
+        }
+    }
+    let last_result = kernel.snapshot(addr).unwrap().nodes.into_iter().rev()
+        .find(|node| node.kind == vf_harness_proto::tree::NodeKind::ToolResult).unwrap();
+    assert_eq!(last_result.meta.unwrap()["approval_source"], json!({"kind":"approved_once"}));
+}
+
+async fn media_patch(events: &mut vf_harness::kernel::EventStream, call_node: i64) -> vf_harness_proto::tree::PluginReceipt {
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev
+            && let Some(receipt) = patch.media_receipts.into_iter().find(|receipt| receipt.call_node_id == call_node)
+        {
+            assert_eq!(patch.plugin_id, "bridge");
+            assert!(patch.receipt_appended.is_empty());
+            return receipt;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_plugins_open_without_sessions_and_keep_one_service_scope() {
+    const CHILD: &str = "VF_TEST_GLOBAL_PLUGIN_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        // Set the process-wide home only in this isolated test process.
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "global_plugins_open_without_sessions_and_keep_one_service_scope", "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+
+    let install = |id: &str, manifest: &str, entry: &str, script: &str| {
+        let path = home.join("plugins").join(id);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(path.join(entry), script).unwrap();
+    };
+    let ha_manifest = include_str!("../../../plugins/home-assistant/plugin.toml").replace("autostart = false", "autostart = true");
+    let ha_service = format!("Date.now = () => 4102444800000\n{}", include_str!("../../../plugins/home-assistant/service.js"));
+    let model = Arc::new(Scripted::default());
+    let data = home.join("state/harness");
+    let registry = Arc::new(Registry::new(builtin::core_contributions(PermissionMode::SandboxAuto)));
+    let kernel = SessionKernel::start_with_permission_mode(KernelConfig {
+        data_dir: data.clone(), model: model.clone(), streams: None, log_poll: None,
+        registry: registry.clone(),
+    }, Some(PermissionMode::SandboxAuto)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (status, settings) = host_request(&app, "GET", "/v1/settings", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["global_plugins"], json!([]));
+    assert_eq!(settings["host"]["default_permission_mode"], "sandbox-auto");
+    assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":"missing","enabled":true})).await.0,
+        StatusCode::NOT_FOUND);
+    install("bridge", BRIDGE_MANIFEST, "worker.js", BRIDGE_WORKER);
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/bridge/reload", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(registry.published_global_plugin_ids(), ["bridge"]);
+    install(HOME, &ha_manifest, "service.js", &ha_service);
+    install("invalid", "id = not TOML", "worker.js", "");
+    let (status, settings) = host_request(&app, "GET", "/v1/settings", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let plugins = settings["global_plugins"].as_array().unwrap();
+    let entry = |id: &str| plugins.iter().find(|entry| entry["plugin_id"] == id).unwrap();
+    assert!(entry("bridge")["content_hash"].is_string(), "{}", entry("bridge"));
+    assert_eq!(entry(HOME)["origin"], "user_global");
+    assert_eq!(entry(HOME)["enabled"], true);
+    let hash = entry(HOME)["content_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    assert_eq!(hash, PluginPreview::read(&home, &home.join("plugins/home-assistant")).unwrap().content_hash);
+    assert!(entry("invalid")["content_hash"].is_null());
+    assert!(entry("invalid")["diagnostic"].is_object());
+
+    let no_sessions = kernel.list_sessions(&Default::default()).unwrap();
+    assert!(no_sessions.sessions.is_empty());
+    let ha_view = "/v1/plugins/home-assistant/view-state";
+    assert_eq!(host_request(&app, "GET", ha_view, Value::Null).await.0, StatusCode::OK);
+    let call_ha = |confirmed| host_request(&app, "POST", "/v1/plugins/home-assistant/ui-call",
+        json!({"tool":"ha.set_device","op_id":"front-door","args":{"entity_id":"lock.front_door","on":false},"confirmed":confirmed}));
+    assert_eq!(call_ha(false).await.0, StatusCode::CONFLICT);
+    let result = call_ha(true).await;
+    assert_eq!(result.0, StatusCode::OK, "{result:?}");
+    assert_eq!(result.1["is_error"], false);
+    assert_eq!(call_ha(true).await, result);
+    let (_, view) = host_request(&app, "GET", ha_view, Value::Null).await;
+    assert!(view["live_state"]["devices"].as_array().is_some_and(|rows| rows.len() == 5));
+    assert!(view["recent_records"]["events"].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert_eq!(view["recent_ui_calls"][0]["op_id"], "front-door");
+    let audit = rusqlite::Connection::open(data.join("plugin_store.sqlite")).unwrap();
+    assert_eq!(audit.query_row(
+        "SELECT count(*) FROM plugin_ui_audit WHERE plugin_id='home-assistant' AND scope_key='user' AND session_uid=''",
+        [], |row| row.get::<_, i64>(0),
+    ).unwrap(), 1);
+    assert_eq!(audit.query_row("SELECT count(*) FROM plugin_setting WHERE plugin_id='missing'",
+        [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    drop(audit);
+
+    let workspace = home.join("project");
+    std::fs::create_dir_all(workspace.join(".vf")).unwrap();
+    std::fs::write(workspace.join(".vf/plugin.toml"), "id = \"bridge\"\nversion = \"1\"\n").unwrap();
+    let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+    kernel.refresh_workspace_plugins(&addr).await.unwrap();
+    let shadow = kernel.snapshot(&addr).unwrap().plugins.into_iter().find(|plugin| plugin["plugin_id"] == "bridge").unwrap();
+    assert_eq!(shadow["diagnostic"]["pointer"], "/id");
+    assert_eq!(shadow["disabled"], true);
+    let other = home.join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    let direct_addr = kernel.open(other, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let mut direct_events = kernel.subscribe(&direct_addr, Cursor::Live).unwrap();
+
+    let ops = json!([
+        {"op":"put","collection":"recipes","key":"snow","value":{"title":"Snow"}},
+        {"op":"put","collection":"subjects","key":"fox","value":{"title":"Fox"}}
+    ]);
+    let committed = bridge_rpc(&app, "docs.batch", json!({"scope":"user","ops":ops})).await;
+    assert_eq!(committed[0]["rev"], 1);
+    assert_eq!(committed[1]["rev"], 1);
+    let bad = bridge_rpc(&app, "docs.batch", json!({"scope":"user","ops":[ops[0],
+        {"op":"delete","collection":"undeclared","key":"a","expected_rev":1}
+    ]})).await;
+    assert_eq!(bad["code"], -32600);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    for stream in [&mut events, &mut direct_events] {
+        loop {
+            if let ServerEvent::PluginViewPatch(patch) = stream.next().await.unwrap().ev
+                && !patch.user_docs.is_empty()
+            {
+                assert_eq!(patch.plugin_id, "bridge");
+                assert_eq!(patch.user_docs["recipes"]["snow"].rev, 1);
+                assert_eq!(patch.user_docs["subjects"]["fox"].rev, 1);
+                break;
+            }
+        }
+    }
+    let gone = bridge_rpc(&app, "docs.delete", json!({"scope":"user","collection":"recipes","key":"snow","expected_rev":1})).await;
+    assert_eq!(gone, json!({"rev":2,"value":null}));
+    assert_eq!(bridge_rpc(&app, "docs.list", json!({"scope":"user","collection":"recipes"})).await, json!({}));
+    assert_eq!(bridge_rpc(&app, "docs.put", json!({"scope":"user","collection":"recipes","key":"snow","value":true})).await["rev"], 3);
+    let large = "a".repeat(200 * 1024);
+    let wide = bridge_rpc(&app, "docs.batch", json!({"scope":"user","ops":[
+        {"op":"put","collection":"recipes","key":"large","value":large},
+        {"op":"put","collection":"subjects","key":"large","value":large}
+    ]})).await;
+    assert_eq!(wide[0]["value"].as_str().unwrap().len(), 200 * 1024);
+    assert_eq!(wide[1]["value"].as_str().unwrap().len(), 200 * 1024);
+
+
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: direct_addr.clone(), op: OpId("tools".into()), content: vec![ContentPart::Text { text: "Hello".into() }],
+        expected_head: None, turn_key: None, plan_implement: false,
+    }).await.unwrap();
+    next_done(&mut direct_events).await;
+    let offered = model.offered.lock().unwrap().clone();
+    assert!(offered.iter().any(|name| name == "bridge.generate"));
+    assert!(!offered.iter().any(|name| name == "bridge.rpc"));
+    let catalog = bridge_rpc(&app, "vf.image.catalog", json!({"model":"image-model"})).await;
+    assert_eq!(catalog["models"][0]["id"], "image-model");
+    assert_eq!(catalog["loras"][0]["model"], "image-model");
+    assert_eq!(bridge_rpc(&app, "vf.image.plan", json!({"request":{"prompt":"fixture"}})).await["peak_bytes"], 42);
+
+    model.offered.lock().unwrap().clear();
+    let run = |addr: &SessionAddr, key: &str, count: usize, input_blob: Option<&str>| KernelCommand::RunPluginTool {
+        addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+        args: json!({"key":key,"count":count,"input_blob":input_blob}), summary: "Generate fixture images".into(),
+    };
+    let first = run(&direct_addr, "batch", 16, None);
+    let ack = kernel.dispatch(first.clone()).await.unwrap();
+    assert!(ack.run.is_some());
+    assert!(kernel.dispatch(first).await.unwrap().duplicate);
+    direct_result(&kernel, &direct_addr, &mut direct_events).await;
+    assert!(model.offered.lock().unwrap().is_empty(), "direct run called the model");
+    {
+        let submitted = model.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 16);
+        assert!(submitted.iter().all(|request| request["seed"].as_u64().is_some_and(|seed| seed < 1 << 53)));
+        assert_eq!(submitted.iter().map(|request| request["idempotency_key"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>().len(), 16);
+    }
+    let path = format!("/v1/plugins/bridge/receipts?with_attachments=true&session={}", direct_addr.session);
+    let (status, media) = host_request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{media}");
+    let attachments = media[0]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 16);
+    for (i, image) in attachments.iter().enumerate() {
+        assert_eq!(image["meta"]["ordinal"], i + 1);
+        assert_eq!(image["meta"]["provenance"]["cell"], i);
+        assert_eq!(image["width"], 2);
+        assert_eq!(image["height"], 3);
+    }
+    assert_eq!(media[0]["summary"]["args"]["count"], 16);
+    assert_eq!(media[0]["summary"]["session_archived"], false);
+    assert!(media[0]["summary"]["session_title"].is_string());
+    let hash = attachments[0]["blob_hash"].as_str().unwrap();
+    let plan = bridge_rpc(&app, "vf.image.plan", json!({"request":{"operation":"upscale"},"input_blob":hash})).await;
+    assert!(plan["request"]["input"].as_str().unwrap().starts_with("data:image/gif;base64,"));
+    let call = media[0]["call_node_id"].as_i64().unwrap();
+    assert!(!media_patch(&mut direct_events, call).await.attachments[0].pinned);
+    for pinned in [true, false] {
+        assert_eq!(bridge_rpc(&app, "blobs.pin", json!({"blob_hash":hash,"pinned":pinned})).await["pinned"], pinned);
+        assert_eq!(media_patch(&mut direct_events, call).await.attachments[0].pinned, pinned);
+    }
+    assert!(kernel.snapshot(&direct_addr).unwrap().nodes.iter().any(|node|
+        node.body.starts_with("Fixture recipe\n#1 seed") && node.body.contains("\n#16 seed")));
+    kernel.set_permission_mode(&direct_addr.session, PermissionMode::Ask).unwrap();
+    kernel.dispatch(run(&direct_addr, "upscale", 1, Some(hash))).await.unwrap();
+    direct_result(&kernel, &direct_addr, &mut direct_events).await;
+    assert!(model.submitted.lock().unwrap().last().unwrap()["input"].as_str().unwrap().starts_with("data:image/gif;base64,"));
+    model.stages.lock().unwrap().push_back(json!({"stage":"denoising","step":1,"total_steps":3}));
+    kernel.dispatch(run(&direct_addr, "cancel-batch", 4, None)).await.unwrap();
+    loop {
+        if let ServerEvent::RunProgress { stage: RunProgressStage::WaitingJob { backend_stage: Some(stage), .. }, .. } =
+            direct_events.next().await.unwrap().ev
+        {
+            assert_eq!(stage, "1/4 · denoising");
+            break;
+        }
+    }
+    kernel.dispatch(KernelCommand::Cancel { addr: direct_addr.clone() }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase, .. } = direct_events.next().await.unwrap().ev {
+            assert_eq!(phase, RunPhase::Aborted);
+            break;
+        }
+    }
+    assert_eq!(model.submitted.lock().unwrap().len(), 18);
+    kernel.set_permission_mode(&direct_addr.session, PermissionMode::Plan).unwrap();
+    let before_plan = kernel.snapshot(&direct_addr).unwrap().nodes.len();
+    assert_eq!(kernel.dispatch(run(&direct_addr, "plan", 1, None)).await.unwrap_err().code(), "plan_mode");
+    assert_eq!(kernel.snapshot(&direct_addr).unwrap().nodes.len(), before_plan);
+
+    let db = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+    db.execute("WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<70)
+        INSERT INTO node(session_id,kind,created_ms)
+        SELECT session.id,'tool_call',9223372036854775000 FROM ids JOIN session ON uid=?1", [&direct_addr.session]).unwrap();
+    db.execute("INSERT INTO plugin_receipt_index(call_node_id,plugin_id,tool_name,session_id,branch_id,status,created_ms)
+        SELECT id,'bridge','edit',session_id,'main','done',created_ms FROM node WHERE created_ms=9223372036854775000", []).unwrap();
+    drop(db);
+    let (_, media) = host_request(&app, "GET", &path, Value::Null).await;
+    assert_eq!(media.as_array().unwrap().len(), 2);
+    let (_, view) = host_request(&app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await;
+    assert_eq!(view["recent_receipts"].as_array().unwrap().len(), 64);
+    assert_eq!(view["recent_media_receipts"].as_array().unwrap().len(), 2);
+
+    let sessions = kernel.list_sessions(&Default::default()).unwrap().sessions;
+    let session = sessions.iter().find(|session| session.uid == direct_addr.session).unwrap();
+    kernel.update_session(&direct_addr.session, vf_harness::kernel::sessions::SessionUpdate {
+        expected_meta_rev: session.meta_rev, archived: Some(true), title: None, force: false, cwd: None,
+    }).unwrap();
+    assert_eq!(kernel.dispatch(run(&direct_addr, "archived", 1, None)).await.unwrap_err().code(), "session_archived");
+    let team = kernel.dispatch(KernelCommand::CreateTeam {
+        op: OpId("bridge-team".into()), workspace: workspace.display().to_string(),
+        preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite, brief: "Hello".into(), selection: None, session_uid: None,
+    }).await.unwrap().result.unwrap();
+    let team_addr = SessionAddr { session: team["lead"].as_str().unwrap().into(), branch: "main".into() };
+    assert_eq!(kernel.dispatch(run(&team_addr, "team", 1, None)).await.unwrap_err().code(), "team_session");
+
+    assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":"bridge","enabled":false})).await.0,
+        StatusCode::NO_CONTENT);
+    assert_eq!(host_request(&app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":"bridge","enabled":true})).await.0,
+        StatusCode::NO_CONTENT);
+    let cross_site = route(app.clone(), Request::builder().method("POST").uri("/v1/plugins/bridge/reload")
+        .header("origin", "https://example.com").header("sec-fetch-site", "cross-site")
+        .body(Body::empty()).unwrap()).await;
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/bridge/reload", Value::Null).await.0, StatusCode::OK);
+    let health = registry.global_service_health(HOME).unwrap();
+    assert_eq!(health.borrow().view(), vf_harness_proto::events::ServiceHealthView::Running);
+    std::fs::remove_dir_all(home.join("plugins")).unwrap();
+    let (status, settings) = host_request(&app, "GET", "/v1/settings", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["global_plugins"], json!([]));
+    assert!(registry.published_global_plugin_ids().is_empty());
+    assert_eq!(health.borrow().view(), vf_harness_proto::events::ServiceHealthView::Stopped);
+    kernel.shutdown().await;
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
 }

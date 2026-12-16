@@ -28,6 +28,12 @@ impl<'a> LocalImageBackend<'a> {
     }
 
     async fn send(&self, method: Method, path: &str, id: Option<&str>, body: Option<&Value>) -> Result<Response, BackendError> {
+        self.send_query(method, path, id, body, None).await
+    }
+
+    async fn send_query(&self, method: Method, path: &str, id: Option<&str>, body: Option<&Value>, model: Option<&str>)
+        -> Result<Response, BackendError>
+    {
         static CLIENT: std::sync::OnceLock<Result<Client, reqwest::Error>> = std::sync::OnceLock::new();
         let client = CLIENT
             .get_or_init(|| {
@@ -45,6 +51,7 @@ impl<'a> LocalImageBackend<'a> {
             url.path_segments_mut().expect("HTTP URL").push(id);
         }
         let mut request = client.request(method, url);
+        if let Some(model) = model { request = request.query(&[("model", model)]); }
         if !self.key.expose().is_empty() {
             request = request.bearer_auth(self.key.expose());
         }
@@ -83,6 +90,14 @@ async fn bytes(mut response: Response, max: usize) -> Result<Vec<u8>, BackendErr
     Ok(data)
 }
 
+async fn catalog_data(response: Response) -> Result<Vec<Value>, BackendError> {
+    #[derive(serde::Deserialize)]
+    struct Catalog { data: Vec<Value> }
+    let catalog: Catalog = serde_json::from_slice(&bytes(response, 2 * 1024 * 1024).await?)
+        .map_err(|_| BackendError::Failed("invalid image catalog response".into()))?;
+    Ok(catalog.data)
+}
+
 impl ImageBackend for LocalImageBackend<'_> {
     fn endpoint(&self) -> &str {
         self.root.as_str()
@@ -100,6 +115,30 @@ impl ImageBackend for LocalImageBackend<'_> {
         })
     }
 
+    fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let response = self.send(Method::GET, "/v1/models", None, None).await?;
+            let mut data = catalog_data(response).await?;
+            data.retain(|model| matches!(model["kind"].as_str(), Some("image" | "upscale")));
+            Ok(Value::Array(data))
+        })
+    }
+
+    fn loras<'a>(&'a self, model: Option<&'a str>) -> BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let response = self.send_query(Method::GET, "/vf/v1/loras", None, None, model).await?;
+            Ok(Value::Array(catalog_data(response).await?))
+        })
+    }
+
+    fn plan<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let response = self.send(Method::POST, "/vf/v1/image-jobs/plan", None, Some(request)).await?;
+            serde_json::from_slice(&bytes(response, 1024 * 1024).await?)
+                .map_err(|_| BackendError::Failed("invalid image plan response".into()))
+        })
+    }
+
     fn asset<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<BackendImage, BackendError>> {
         Box::pin(async move {
             let response = self.send(Method::GET, "/vf/v1/assets", Some(id), None).await?;
@@ -112,5 +151,40 @@ impl ImageBackend for LocalImageBackend<'_> {
                 .to_owned();
             Ok(BackendImage { mime, bytes: bytes(response, 64 * 1024 * 1024).await? })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::Query, routing::{get, post}};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn image_catalog_and_plan_use_the_image_service_without_chat_filtering() {
+        let app = Router::new()
+            .route("/v1/models", get(|| async { Json(json!({"data":[
+                {"id":"chat","kind":"text"}, {"id":"image","kind":"image","image_capabilities":{"steps":21}},
+                {"id":"upscale","kind":"upscale"}
+            ]})) }))
+            .route("/vf/v1/loras", get(|Query(query): Query<std::collections::BTreeMap<String, String>>| async move {
+                Json(json!({"data":[{"model":query.get("model")}]}))
+            }))
+            .route("/vf/v1/image-jobs/plan", post(|Json(request): Json<Value>| async move {
+                Json(json!({"observed":request}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = Secret::new("".into());
+        let backend = LocalImageBackend::new(&root, &key).unwrap();
+        let models = backend.models().await.unwrap();
+        assert_eq!(models.as_array().unwrap().len(), 2);
+        assert_eq!(models[0]["image_capabilities"]["steps"], 21);
+        assert_eq!(models[1]["id"], "upscale");
+        assert_eq!(backend.loras(Some("fixture/a&b")).await.unwrap()[0]["model"], "fixture/a&b");
+        assert_eq!(backend.plan(&json!({"prompt":"fixture"})).await.unwrap()["observed"]["prompt"], "fixture");
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 }

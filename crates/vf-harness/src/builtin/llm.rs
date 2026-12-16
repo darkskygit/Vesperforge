@@ -1277,6 +1277,11 @@ impl Model for AdapterModel {
         Box::pin(self.run(req, sink))
     }
 
+    fn endpoint_settings(&self) -> Option<Value> {
+        let endpoint = url::Url::parse(&self.base_url).ok()?;
+        Some(json!({"base_url": endpoint.origin().ascii_serialization(), "protocol": self.protocol_name()}))
+    }
+
     fn image_backend(&self) -> Option<Box<dyn crate::kernel::jobs::ImageBackend + '_>> {
         if !self.is_loopback_endpoint() { return None; }
         super::image_backend::LocalImageBackend::new(&self.base_url, &self.api_key)

@@ -222,7 +222,10 @@ impl Tool for ImageTool {
                     backend_task: Some(BackendTaskSpec::VfImage {
                         idempotency_key: "image-request".into(),
                         endpoint_path: IMAGE_JOBS_PATH.into(),
-                        request: args,
+                        items: vec![vf_harness_proto::jobs::VfImageItem {
+                            label: None, request: args, input_blob: None, provenance: Value::Null,
+                        }],
+                        summary_header: None,
                     }),
                 },
             )
@@ -294,7 +297,7 @@ fn query() -> ReceiptQuery {
         before_node_id: None,
         tool_name: Some("generate_image".into()),
         status: None,
-        pinned_only: false,
+        pinned_only: false, with_attachments: false,
         limit: 100,
     }
 }
@@ -336,7 +339,7 @@ async fn image_jobs_emit_progress_store_assets_and_forward_cancel() {
         .unwrap();
     assert_eq!(receipt.status, "done");
     let image = &receipt.attachments[0];
-    assert_eq!(image.meta, Some(json!({"seed": 7})));
+    assert_eq!(image.meta, Some(json!({"ordinal":1,"result":{"seed":7},"provenance":null})));
     assert_eq!(
         kernel.blobs().get(&image.blob_hash).unwrap().unwrap().0,
         b"image bytes"
@@ -431,7 +434,7 @@ async fn completed_submit_ack_loads_result_and_asset_by_job_id() {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].status, "done");
     let image = &receipts[0].attachments[0];
-    assert_eq!(image.meta.as_ref().unwrap()["seed"], 7);
+    assert_eq!(image.meta.as_ref().unwrap()["result"]["seed"], 7);
     let snapshot = kernel.snapshot(&addr).unwrap();
     let result = snapshot
         .nodes
@@ -441,7 +444,7 @@ async fn completed_submit_ack_loads_result_and_asset_by_job_id() {
     assert_eq!(
         result.body,
         format!(
-            "Image generated. 1024x768, seed 7, 21 steps, 320 ms, asset asset (blob {}), The prompt was trimmed.",
+            "Image generated. 1024x768, seed 7, 21 steps, 320 ms, asset asset (blob {}), The prompt was trimmed.\n#1 seed 7",
             &image.blob_hash[..12],
         )
     );
@@ -610,7 +613,7 @@ async fn restarting_a_multi_tool_turn_appends_after_the_prior_result() {
                     requests.as_slice(),
                     &[("cancel".into(), id.into()), ("check".into(), id.into())]
                 );
-                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["seed"], 7);
+                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["result"]["seed"], 7);
             }
             Some(id) => assert_eq!(requests.as_slice(), &[("check".into(), id.into())]),
             None if cancelled => assert!(requests.is_empty()),
@@ -622,7 +625,7 @@ async fn restarting_a_multi_tool_turn_appends_after_the_prior_result() {
                         ("check".into(), "completed".into())
                     ]
                 );
-                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["seed"], 7);
+                assert_eq!(rows[0].attachments[0].meta.as_ref().unwrap()["result"]["seed"], 7);
             }
         }
     }

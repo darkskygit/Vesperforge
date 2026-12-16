@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
@@ -1376,6 +1377,7 @@ impl SessionKernel {
                 None,
                 None,
                 super::HostCapabilities::BACKGROUND_WAKE,
+                true,
                 &mut envs,
             )?;
             Ok((envs, Some(start)))
@@ -1681,6 +1683,16 @@ mod tests {
 
 /// Transport-neutral interface for the host's configured image worker.
 pub trait ImageBackend: Send + Sync {
+    fn models(&self) -> crate::ext::BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async { Err(BackendError::Failed("image model catalog unavailable".into())) })
+    }
+    fn loras<'a>(&'a self, _model: Option<&'a str>) -> crate::ext::BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async { Err(BackendError::Failed("image adapter catalog unavailable".into())) })
+    }
+    fn plan<'a>(&'a self, _request: &'a Value) -> crate::ext::BoxFuture<'a, Result<Value, BackendError>> {
+        Box::pin(async { Err(BackendError::Failed("image planning unavailable".into())) })
+    }
+
     fn endpoint(&self) -> &str;
     fn job<'a>(&'a self, action: ImageAction<'a>) -> crate::ext::BoxFuture<'a, Result<BackendJob, BackendError>>;
     fn asset<'a>(&'a self, id: &'a str) -> crate::ext::BoxFuture<'a, Result<BackendImage, BackendError>>;
@@ -1692,9 +1704,19 @@ pub enum ImageAction<'a> {
     Cancel(&'a str),
 }
 
+#[derive(Debug)]
 pub enum BackendError {
     Retry,
     Failed(String),
+}
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Retry => "image service unreachable",
+            Self::Failed(message) => message,
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1712,7 +1734,7 @@ pub struct BackendImage {
     pub bytes: Vec<u8>,
 }
 
-use vf_harness_proto::jobs::BackendTaskSpec;
+use vf_harness_proto::jobs::{BackendTaskSpec, VfImageItem};
 use vf_harness_proto::tree::{ToolAttachment, ExecStatus};
 
 struct BackendTask {
@@ -1722,10 +1744,39 @@ struct BackendTask {
     addr: SessionAddr,
     tool: String,
     endpoint: String,
-    request: Value,
+    plugin: String,
+    workspace: Option<PathBuf>,
+    batch: ImageBatch,
     job_id: Option<String>,
     started: i64,
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ImageBatch {
+    items: Vec<VfImageItem>,
+    summary_header: Option<String>,
+    outputs: Vec<(String, ToolAttachment)>,
+    #[serde(default)]
+    global: bool,
+}
+
+impl ImageBatch {
+    fn read(value: &str) -> rusqlite::Result<Self> {
+        match serde_json::from_str::<Value>(value) {
+            Ok(request) if request.get("items").is_none() => Ok(Self {
+                items: vec![VfImageItem { label: None, request, input_blob: None, provenance: Value::Null }],
+                summary_header: None,
+                outputs: Vec::new(),
+                global: false,
+            }),
+            _ => serde_json::from_str(value).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+                7, rusqlite::types::Type::Text, Box::new(error),
+            )),
+        }
+    }
+}
+
+const MAX_IMAGE_SEED: u64 = (1 << 53) - 1;
 
 const IMAGE_RETRY_LIMIT: u32 = 12;
 const IMAGE_UNREACHABLE: &str = "image service unreachable";
@@ -1773,9 +1824,40 @@ impl SessionKernel {
         )? != 0))
     }
 
+    pub(super) fn require_plugin_blob(&self, plugin: &str, root: Option<&Path>, hash: &str) -> Result<(), KernelError> {
+        let hash = super::blob::parse_hash(hash)?;
+        let allowed = self.with_db(|conn| Ok(conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM node_blob b JOIN plugin_receipt_index r
+                ON b.node_id=json_extract(r.summary_json,'$.result_node_id') JOIN session s ON s.id=r.session_id
+                WHERE b.content_hash=?1 AND r.plugin_id=?2 AND b.audience!='model_only'
+                AND (?3 IS NULL OR s.workspace_root=?3)
+            ) OR EXISTS (
+                SELECT 1 FROM blob_pin WHERE content_hash=?1 AND plugin_id=?2 AND ?3 IS NULL
+            )",
+            params![hash.as_bytes().as_slice(), plugin, root.map(|root| root.to_string_lossy())],
+            |row| row.get::<_, bool>(0),
+        )?))?;
+        if !allowed { return Err(KernelError::NotFound("plugin image".into())); }
+        Ok(())
+    }
+
+    pub(super) fn fill_image_input(&self, plugin: &str, root: Option<&Path>, input: Option<&str>, request: &mut Value)
+        -> Result<(), KernelError>
+    {
+        let Some(hash) = input else { return Ok(()); };
+        self.require_plugin_blob(plugin, root, hash)?;
+        let (bytes, mime) = self.blobs().get(hash)?.filter(|(bytes, mime)|
+            bytes.len() <= 64 * 1024 * 1024 && matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif"))
+            .ok_or_else(|| KernelError::Invalid("input blob must be a supported image of up to 64 MiB".into()))?;
+        let field = if request["operation"] == "upscale" { "input" } else { "base" };
+        request[field] = Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+        Ok(())
+    }
+
     pub(super) async fn run_backend_task(
         &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
-        spec: BackendTaskSpec, cancel: watch::Receiver<bool>,
+        spec: BackendTaskSpec, global: bool, cancel: watch::Receiver<bool>,
     ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
         let _tracked = self.inner.backend_work.token();
         let Some(backend) = self.inner.model.image_backend() else {
@@ -1784,13 +1866,31 @@ impl SessionKernel {
         if !spec.valid() {
             return Ok((ToolOutput::error("invalid image task"), Vec::new()));
         }
-        let BackendTaskSpec::VfImage { idempotency_key, mut request, .. } = spec;
-        request["idempotency_key"] = Value::String(super::op_fingerprint("image_task", json!([
-            plugin, start.workspace, idempotency_key
-        ])));
+        let BackendTaskSpec::VfImage { idempotency_key, mut items, summary_header, .. } = spec;
+        let workspace = (!global).then(|| start.workspace.clone());
+        let scope = serde_json::to_value(&workspace).map_err(|error| KernelError::Invalid(error.to_string()))?;
+        let count = items.len();
+        for (index, item) in items.iter_mut().enumerate() {
+            let mut identity = json!([plugin, scope, idempotency_key]);
+            if count > 1 {
+                identity.as_array_mut().expect("identity array").push(json!(index));
+            }
+            item.request["idempotency_key"] = Value::String(super::op_fingerprint("image_task", identity));
+            if item.request["operation"] != "upscale" && item.request["seed"].is_null() {
+                // Derive omitted seeds from the submitted identity so a retry keeps the same request.
+                use sha2::{Digest, Sha256};
+                let fingerprint = item.request["idempotency_key"].as_str().expect("image identity");
+                let seed = Sha256::digest(fingerprint.as_bytes());
+                item.request["seed"] = json!(u64::from_be_bytes(seed[..8].try_into().expect("seed bytes")) & MAX_IMAGE_SEED);
+            }
+            if item.provenance.to_string().len() > 12 * 1024 {
+                return Ok((ToolOutput::error("image provenance exceeds 12 KiB"), Vec::new()));
+            }
+        }
         let task = BackendTask {
             call, run: start.run_id, epoch: start.epoch, addr: addr.clone(),
-            tool: tool.into(), endpoint: backend.endpoint().to_owned(), request,
+            tool: tool.into(), endpoint: backend.endpoint().to_owned(), plugin: plugin.into(), workspace,
+            batch: ImageBatch { items, summary_header, outputs: Vec::new(), global },
             job_id: None, started: db::now_ms(),
         };
         self.write(|tx| {
@@ -1798,7 +1898,7 @@ impl SessionKernel {
             tx.execute(
                 "INSERT INTO backend_task(call_node_id,run_id,owner,plugin_id,endpoint,request_json,cancel,started_ms)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![call, task.run, self.owner(), plugin, task.endpoint, task.request.to_string(), *cancel.borrow(), task.started],
+                params![call, task.run, self.owner(), plugin, task.endpoint, serde_json::to_string(&task.batch).map_err(|error| KernelError::Invalid(error.to_string()))?, *cancel.borrow(), task.started],
             )?;
             Ok(())
         })?;
@@ -1814,10 +1914,6 @@ impl SessionKernel {
             tokio::time::sleep(Duration::from_secs(5)).await;
         };
         tokio::pin!(drain);
-        let drain_error = || KernelError::Rejected {
-            code: "shutting_down",
-            message: "the image task cancellation will resume on startup",
-        };
         let poll = Duration::from_millis(250);
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1826,18 +1922,76 @@ impl SessionKernel {
             command: task.tool.clone(), status: JobStatus::Running, started_ms: task.started, ended_ms: None,
             tail_lines: Vec::new(),
         };
-        let publish = |job: &JobView| self.emit_volatile(&task.addr, Some(task.run), ServerEvent::JobUpdated {
-            session_uid: task.addr.session.clone(), branch_id: task.addr.branch.clone(), job: job.clone(),
+        let (addr, run) = (task.addr.clone(), task.run);
+        let publish = |job: &JobView| self.emit_volatile(&addr, Some(run), ServerEvent::JobUpdated {
+            session_uid: addr.session.clone(), branch_id: addr.branch.clone(), job: job.clone(),
         });
         publish(&view);
+        let mut result = Ok(());
+        for index in task.batch.outputs.len()..task.batch.items.len() {
+            let item = task.batch.items[index].clone();
+            match self.drive_image_item(backend, &mut task, &view, index, item, &mut cancel, drain.as_mut(), &mut interval).await? {
+                Ok(output) => {
+                    task.batch.outputs.push(output);
+                    task.job_id = None;
+                    let payload = serde_json::to_string(&task.batch).map_err(|error| KernelError::Invalid(error.to_string()))?;
+                    self.write(|tx| {
+                        tx.execute("UPDATE backend_task SET request_json=?2,job_id=NULL WHERE call_node_id=?1",
+                            params![task.call, payload])?;
+                        Ok(())
+                    })?;
+                }
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        view.status = match &result {
+            Ok(_) => JobStatus::Exited { exit_code: Some(0) },
+            Err(error) if error == IMAGE_CANCELLED => JobStatus::Stopped,
+            Err(_) => JobStatus::Exited { exit_code: Some(1) },
+        };
+        view.ended_ms = Some(db::now_ms());
+        publish(&view);
+        let mut lines: Vec<String> = task.batch.summary_header.into_iter().collect();
+        let mut attachments = Vec::new();
+        for (receipt, attachment) in task.batch.outputs {
+            lines.push(receipt);
+            attachments.push(attachment);
+        }
+        let output = if let Err(error) = result {
+            lines.push(error);
+            ToolOutput::error(lines.join("\n"))
+        } else {
+            ToolOutput::ok(lines.join("\n"))
+        };
+        Ok((output, attachments))
+    }
+
+    async fn drive_image_item(
+        &self, backend: &dyn ImageBackend, task: &mut BackendTask, view: &JobView, index: usize,
+        item: VfImageItem, cancel: &mut watch::Receiver<bool>, mut drain: std::pin::Pin<&mut impl Future<Output = ()>>,
+        interval: &mut tokio::time::Interval,
+    ) -> Result<Result<(String, ToolAttachment), String>, KernelError> {
+        let shutdown = &self.inner.shutdown_token;
+        let drain_error = || KernelError::Rejected {
+            code: "shutting_down",
+            message: "the image task cancellation will resume on startup",
+        };
+        let count = task.batch.items.len();
+        let mut request = item.request.clone();
+        if let Err(error) = self.fill_image_input(&task.plugin, task.workspace.as_deref(), item.input_blob.as_deref(), &mut request) {
+            return Ok(Err(error.to_string()));
+        }
         let mut retries = 0;
         let mut asset_retries = 0;
         let mut harvest_after_cancel = false;
-        let result = loop {
+        loop {
             let stopping = self.with_db(|conn| Ok(conn.query_row(
                 "SELECT cancel FROM backend_task WHERE call_node_id=?1", [task.call], |row| row.get::<_, bool>(0),
             ).optional()?))?;
-            let Some(mut stopping) = stopping else { break Err("image task was removed".into()); };
+            let Some(mut stopping) = stopping else { break Ok(Err("image task was removed".into())); };
             if !stopping && (*cancel.borrow() || shutdown.is_cancelled()) {
                 self.write(|tx| {
                     tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [task.call])?;
@@ -1846,7 +2000,7 @@ impl SessionKernel {
                 stopping = true;
             }
             if stopping && !harvest_after_cancel {
-                let Some(id) = task.job_id.as_deref() else { break Err(IMAGE_CANCELLED.into()); };
+                let Some(id) = task.job_id.as_deref() else { break Ok(Err(IMAGE_CANCELLED.into())); };
                 let cancelled = tokio::select! {
                     biased;
                     _ = &mut drain => return Err(drain_error()),
@@ -1855,25 +2009,25 @@ impl SessionKernel {
                 match cancelled {
                     Ok(job) if job.id == id && job.status == "completed" => harvest_after_cancel = true,
                     Err(BackendError::Retry) if shutdown.is_cancelled() => return Err(drain_error()),
-                    _ => break Err(IMAGE_CANCELLED.into()),
+                    _ => break Ok(Err(IMAGE_CANCELLED.into())),
                 }
             }
             let action = match task.job_id.as_deref() {
                 Some(id) => ImageAction::Check(id),
-                None => ImageAction::Submit(&task.request),
+                None => ImageAction::Submit(&request),
             };
             let job = tokio::select! {
                 biased;
                 _ = &mut drain => return Err(drain_error()),
-                _ = shutdown.cancelled(), if !stopping => continue,
-                () = wait_cancelled(&mut cancel), if !stopping => continue,
+                _ = shutdown.cancelled(), if !stopping && task.job_id.is_some() => continue,
+                () = wait_cancelled(cancel), if !stopping && task.job_id.is_some() => continue,
                 result = backend.job(action) => result,
             };
             match job {
                 Ok(job) => {
                     retries = 0;
                     if !valid_job_id(&job.id) || task.job_id.as_ref().is_some_and(|id| id != &job.id) {
-                        break Err("invalid image job identity".into());
+                        break Ok(Err("invalid image job identity".into()));
                     }
                     if task.job_id.is_none() {
                         self.write(|tx| {
@@ -1886,10 +2040,10 @@ impl SessionKernel {
                     match job.status.as_str() {
                         "completed" => {
                             let Some(asset) = job.asset_id.as_deref().filter(|id| valid_job_id(id)) else {
-                                break Err("image job is missing its asset".into());
+                                break Ok(Err("image job is missing its asset".into()));
                             };
                             if job.result.as_ref().is_some_and(|value| value.to_string().len() > 16 * 1024) {
-                                break Err("image result metadata exceeds 16 KiB".into());
+                                break Ok(Err("image result metadata exceeds 16 KiB".into()));
                             }
                             let asset_result = tokio::select! {
                                 biased;
@@ -1900,24 +2054,40 @@ impl SessionKernel {
                             match asset_result {
                                 Ok(image) => {
                                     let hash = self.blobs().put(&image.bytes, &image.mime)?;
-                                    let receipt = image_receipt(job.result.as_ref().unwrap_or(&Value::Null), asset, &hash);
-                                    break Ok((receipt, ToolAttachment { blob_hash: hash, mime: image.mime, audience: Default::default(), meta: job.result }));
+                                    let result = job.result.unwrap_or(Value::Null);
+                                    let ordinal = self.inner.plugin_store.next_image_ordinal(&task.plugin)?;
+                                    let mut receipt = format!("#{ordinal}");
+                                    if let Some(seed) = result["seed"].as_u64().or_else(|| request["seed"].as_u64()) {
+                                        receipt.push_str(&format!(" seed {seed}"));
+                                    }
+                                    if let Some(label) = &item.label { receipt.push_str(&format!(" · {label}")); }
+                                    if count == 1 && task.batch.summary_header.is_none() {
+                                        receipt = format!("{}\n{receipt}", image_receipt(&result, asset, &hash));
+                                    }
+                                    let meta = json!({"ordinal": ordinal, "result": result, "provenance": item.provenance});
+                                    if meta.to_string().len() > 16 * 1024 {
+                                        break Ok(Err("image result and provenance exceed 16 KiB".into()));
+                                    }
+                                    break Ok(Ok((receipt, ToolAttachment { blob_hash: hash, mime: image.mime,
+                                        audience: Default::default(), meta: Some(meta) })));
                                 }
-                                Err(BackendError::Failed(error)) => break Err(error),
+                                Err(BackendError::Failed(error)) => break Ok(Err(error)),
                                 Err(BackendError::Retry) => {
                                     asset_retries += 1;
-                                    if asset_retries == IMAGE_RETRY_LIMIT { break Err(IMAGE_UNREACHABLE.into()); }
+                                    if asset_retries == IMAGE_RETRY_LIMIT { break Ok(Err(IMAGE_UNREACHABLE.into())); }
                                 }
                             }
                         }
                         "queued" | "running" => {
-                            if stopping { break Err(IMAGE_CANCELLED.into()); }
+                            if stopping { break Ok(Err(IMAGE_CANCELLED.into())); }
                             if let Some(progress) = job.progress {
                                 self.emit_volatile(&task.addr, Some(task.run), super::driver::progress_event(
                                     &task.addr, task.run, task.epoch, Progress {
                                         stage: RunProgressStage::WaitingJob {
                                             job_id: view.job_id.clone(), pattern: None,
-                                            backend_stage: Some(progress.stage), queue_position: progress.queue_position,
+                                            backend_stage: Some(if count == 1 { progress.stage } else {
+                                                format!("{}/{count} · {}", index + 1, progress.stage)
+                                            }), queue_position: progress.queue_position,
                                         },
                                         completed: progress.step, total: progress.total_steps, percent: None,
                                         detail: None,
@@ -1925,40 +2095,29 @@ impl SessionKernel {
                                 ));
                             }
                         }
-                        "cancelled" => break Err(IMAGE_CANCELLED.into()),
-                        "failed" => break Err(match job.error.as_deref() {
+                        "cancelled" => break Ok(Err(IMAGE_CANCELLED.into())),
+                        "failed" => break Ok(Err(match job.error.as_deref() {
                             Some("server_restarted") => "Image generation stopped because the image service restarted.".into(),
                             Some(error) => format!("Image generation failed ({error})."),
                             None => "Image generation failed.".into(),
-                        }),
-                        _ => break Err("invalid image job status".into()),
+                        })),
+                        _ => break Ok(Err("invalid image job status".into())),
                     }
                 }
-                Err(BackendError::Failed(error)) => break Err(error),
+                Err(BackendError::Failed(error)) => break Ok(Err(error)),
                 Err(BackendError::Retry) => {
                     retries += 1;
-                    if retries == IMAGE_RETRY_LIMIT { break Err(IMAGE_UNREACHABLE.into()); }
+                    if retries == IMAGE_RETRY_LIMIT { break Ok(Err(IMAGE_UNREACHABLE.into())); }
                 }
             }
             tokio::select! {
                 biased;
                 _ = &mut drain => return Err(drain_error()),
                 _ = shutdown.cancelled(), if !stopping => {}
-                () = wait_cancelled(&mut cancel), if !stopping => {}
+                () = wait_cancelled(cancel), if !stopping => {}
                 _ = interval.tick() => {}
             }
-        };
-        view.status = match &result {
-            Ok(_) => JobStatus::Exited { exit_code: Some(0) },
-            Err(error) if error == IMAGE_CANCELLED => JobStatus::Stopped,
-            Err(_) => JobStatus::Exited { exit_code: Some(1) },
-        };
-        view.ended_ms = Some(db::now_ms());
-        publish(&view);
-        Ok(match result {
-            Ok((receipt, attachment)) => (ToolOutput::ok(receipt), vec![attachment]),
-            Err(error) => (ToolOutput::error(error), Vec::new()),
-        })
+        }
     }
 
     /// Claims tasks whose harness owner died. An interrupted run stays closed.
@@ -1968,7 +2127,7 @@ impl SessionKernel {
         let tasks = self.with_db(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT b.call_node_id,b.run_id,r.epoch,s.uid,r.branch_id,
-                 json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms
+                 json_extract(n.meta_json,'$.tool'),b.endpoint,b.request_json,b.job_id,b.started_ms,b.plugin_id,s.workspace_root
                  FROM backend_task b JOIN run r ON r.id=b.run_id JOIN session s ON s.id=r.session_id
                  JOIN node n ON n.id=b.call_node_id WHERE b.endpoint=?1 AND b.owner=?2",
             )?;
@@ -1977,8 +2136,9 @@ impl SessionKernel {
                     call: r.get(0)?, run: r.get(1)?, epoch: r.get(2)?,
                     addr: SessionAddr { session: r.get(3)?, branch: r.get(4)? },
                     tool: r.get(5)?, endpoint: r.get(6)?,
-                    request: serde_json::from_str(&r.get::<_, String>(7)?).map_err(|err|
-                        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err)))?,
+                    batch: ImageBatch::read(&r.get::<_, String>(7)?)?,
+                    plugin: r.get(10)?,
+                    workspace: Some(PathBuf::from(r.get::<_, String>(11)?)),
                     job_id: r.get(8)?, started: r.get(9)?,
                 })
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2000,13 +2160,18 @@ impl SessionKernel {
 
     async fn finish_recovered_task(&self, task: BackendTask) -> Result<(), KernelError> {
         let backend = self.inner.model.image_backend().ok_or_else(|| KernelError::HostActionFailed("image service unavailable".into()))?;
-        let (call, addr) = (task.call, task.addr.clone());
+        let mut task = task;
+        if task.batch.global {
+            task.workspace = None;
+        }
+        let (call, addr, plugin) = (task.call, task.addr.clone(), task.plugin.clone());
         let (_, cancel) = watch::channel(false);
         let (out, attachments) = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
         let envs = self.write(|tx| {
             self.settle_detached_backend_task_in_tx(tx, &addr, call, &out, &attachments)
         })?;
         self.emit(envs);
+        if !attachments.is_empty() { self.patch_media_receipt(&plugin, call); }
         Ok(())
     }
 
@@ -2038,7 +2203,8 @@ impl SessionKernel {
         let original = tree::node(tx, &addr.session, call)?;
         let tool = super::model::meta_str(&original, "tool");
         let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
-        let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str(), "plugin_id": plugin});
+        let mut meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str(), "plugin_id": plugin});
+        super::plugin_receipts::attach_image_meta(&mut meta, attachments);
         let result = tree::insert_node(tx, session, tree::NewNode {
             parent: branch.head, gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),
             call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),

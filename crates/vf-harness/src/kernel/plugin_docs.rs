@@ -1,4 +1,4 @@
-//! Private atomic documents under a plugin's user or workspace directory.
+//! Plugin documents stored in the host database or a workspace directory.
 
 use std::{
     collections::BTreeMap,
@@ -12,10 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Deserialize;
 use serde_json::Value;
-use vf_harness_proto::ext::{DocScope, PluginDocument};
+use vf_harness_proto::ext::PluginDocument;
 
-use super::{KernelError, SessionKernel, memory};
+use super::{KernelError, SessionKernel, memory, plugin_store::PluginStore};
 
 const MAX_BYTES: usize = 256 * 1024;
 
@@ -64,11 +65,75 @@ fn read(dir: &File, name: &CStr) -> Result<Option<PluginDocument>, KernelError> 
     serde_json::from_slice(&bytes).map(Some).map_err(|err| KernelError::Invalid(err.to_string()))
 }
 
+fn names(dir: &File) -> io::Result<Vec<String>> {
+    struct Entries(*mut libc::DIR);
+    impl Drop for Entries {
+        fn drop(&mut self) { unsafe { libc::closedir(self.0) }; }
+    }
+    let fd = dir.try_clone()?;
+    let entries = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+    if entries.is_null() { return Err(io::Error::last_os_error()); }
+    let _ = fd.into_raw_fd();
+    let entries = Entries(entries);
+    let mut names = Vec::new();
+    loop {
+        let item = unsafe { libc::readdir(entries.0) };
+        if item.is_null() { break; }
+        let name = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
+        if let Ok(name) = name.to_str() { names.push(name.to_owned()); }
+    }
+    Ok(names)
+}
+
+pub(super) fn visit_legacy_documents(
+    root: &Path, mut visit: impl FnMut(&str, &str, &str, PluginDocument) -> Result<(), KernelError>,
+) -> Result<(), KernelError> {
+    let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root.canonicalize()?)?;
+    let plugins = match subdir(&root, c"plugins", false) {
+        Ok(plugins) => plugins,
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for plugin in names(&plugins)?.into_iter().filter(|name| validate_name(name).is_ok()) {
+        let Ok(dir) = subdir(&plugins, &CString::new(plugin.as_str()).unwrap(), false) else { continue; };
+        for collection in names(&dir)?.into_iter().filter(|name| validate_name(name).is_ok()) {
+            let Ok(dir) = subdir(&dir, &CString::new(collection.as_str()).unwrap(), false) else { continue; };
+            for file in names(&dir)? {
+                let Some(key) = file.strip_suffix(".json").filter(|key| validate_name(key).is_ok()) else { continue; };
+                if let Ok(Some(doc)) = read(&dir, &CString::new(file.as_str()).unwrap())
+                    && (1..=i64::MAX as u64).contains(&doc.rev)
+                {
+                    visit(&plugin, &collection, key, doc)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A namespace bound by the host before it delegates document access to a plugin.
 pub struct PluginDocuments<'a> {
-    root: PathBuf,
-    scope: DocScope,
+    root: Option<PathBuf>,
+    store: &'a PluginStore,
     plugin: &'a str,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DocEdit {
+    pub collection: String,
+    pub key: String,
+    pub expected_rev: Option<u64>,
+    #[serde(flatten)]
+    pub op: DocOperation,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(super) enum DocOperation {
+    Put { value: Value },
+    Delete,
 }
 
 impl SessionKernel {
@@ -78,49 +143,35 @@ impl SessionKernel {
         workspace: Option<&Path>,
     ) -> Result<PluginDocuments<'a>, KernelError> {
         validate_name(plugin)?;
-        let (root, scope) =
-            workspace.map_or((self.inner.plugin_dir.as_path(), DocScope::User), |path| (path, DocScope::Workspace));
-        Ok(PluginDocuments { root: root.canonicalize()?, scope, plugin })
+        let root = workspace.map(Path::canonicalize).transpose()?;
+        Ok(PluginDocuments { root, store: &self.inner.plugin_store, plugin })
     }
 }
 
 impl PluginDocuments<'_> {
     fn collection(&self, collection: &str, create: bool) -> Result<File, KernelError> {
         validate_name(collection)?;
-        let mut dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&self.root)?;
-        if self.scope == DocScope::Workspace {
-            dir = subdir(&dir, c".vf", create)?;
-        }
+        let root = self.root.as_ref().expect("workspace document root");
+        let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)?;
+        let mut dir = subdir(&dir, c".vf", create)?;
         dir = subdir(&dir, c"plugins", create)?;
         dir = subdir(&dir, &CString::new(self.plugin).unwrap(), create)?;
         Ok(subdir(&dir, &CString::new(collection).unwrap(), create)?)
     }
 
     pub(super) fn list_collection(&self, collection: &str) -> Result<BTreeMap<String, PluginDocument>, KernelError> {
-        if self.scope != DocScope::Workspace {
-            return Err(KernelError::Invalid("only workspace documents can be listed".into()));
+        if self.root.is_none() {
+            return self.store.doc_list(self.plugin, collection);
         }
         let dir = match self.collection(collection, false) {
             Ok(dir) => dir,
             Err(KernelError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(err) => return Err(err),
         };
-        struct Entries(*mut libc::DIR);
-        impl Drop for Entries {
-            fn drop(&mut self) { unsafe { libc::closedir(self.0) }; }
-        }
-        let fd = dir.try_clone()?;
-        let entries = unsafe { libc::fdopendir(fd.as_raw_fd()) };
-        if entries.is_null() { return Err(io::Error::last_os_error().into()); }
-        let _ = fd.into_raw_fd();
-        let entries = Entries(entries);
         let mut docs = BTreeMap::new();
-        loop {
-            let item = unsafe { libc::readdir(entries.0) };
-            if item.is_null() { break; }
-            let file = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
-            let Some(key) = file.to_str().ok().and_then(|name| name.strip_suffix(".json")) else { continue };
-            if validate_name(key).is_ok() && let Some(doc) = read(&dir, file)? {
+        for file in names(&dir)? {
+            let Some(key) = file.strip_suffix(".json") else { continue; };
+            if validate_name(key).is_ok() && let Some(doc) = read(&dir, &CString::new(file.as_str()).unwrap())? {
                 docs.insert(key.to_owned(), doc);
             }
         }
@@ -128,6 +179,9 @@ impl PluginDocuments<'_> {
     }
 
     pub fn get(&self, collection: &str, name: &str) -> Result<Option<PluginDocument>, KernelError> {
+        if self.root.is_none() {
+            return self.store.doc_get(self.plugin, collection, name);
+        }
         validate_name(name)?;
         match self.collection(collection, false) {
             Ok(dir) => read(&dir, &CString::new(format!("{name}.json")).unwrap()),
@@ -143,6 +197,9 @@ impl PluginDocuments<'_> {
         expected_rev: Option<u64>,
         value: Value,
     ) -> Result<PluginDocument, KernelError> {
+        if self.root.is_none() {
+            return self.store.doc_put(self.plugin, collection, name, expected_rev, value);
+        }
         validate_name(name)?;
         let dir = self.collection(collection, true)?;
         let name = CString::new(format!("{name}.json")).unwrap();
@@ -162,10 +219,39 @@ impl PluginDocuments<'_> {
         if json.len() > MAX_BYTES {
             return Err(KernelError::Invalid("plugin document exceeds 256 KiB".into()));
         }
-        if self.scope == DocScope::Workspace {
-            memory::check_content_safety(&json).map_err(KernelError::Invalid)?;
-        }
+        memory::check_content_safety(&json).map_err(KernelError::Invalid)?;
         memory::atomic_write_private_at(&dir, &name, &json)?;
         Ok(doc)
     }
+
+    pub(super) fn delete(&self, collection: &str, name: &str, expected_rev: Option<u64>)
+        -> Result<PluginDocument, KernelError>
+    {
+        if self.root.is_none() {
+            return self.store.doc_delete(self.plugin, collection, name, expected_rev);
+        }
+        validate_name(name)?;
+        let dir = self.collection(collection, false)?;
+        let name = CString::new(format!("{name}.json")).unwrap();
+        let guard = memory::open_at(&dir, c".doc.lock", libc::O_CREAT | libc::O_RDWR | libc::O_NONBLOCK)?;
+        regular(&guard)?;
+        guard.lock()?;
+        let doc = read(&dir, &name)?.filter(|doc| Some(doc.rev) == expected_rev)
+            .ok_or_else(|| KernelError::Conflict("plugin document revision changed".into()))?;
+        let rev = doc.rev.checked_add(1)
+            .ok_or_else(|| KernelError::Conflict("plugin document revision limit reached".into()))?;
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        dir.sync_all()?;
+        Ok(PluginDocument { rev, value: Value::Null })
+    }
+
+    pub(super) fn batch(&self, edits: Vec<DocEdit>) -> Result<Vec<PluginDocument>, KernelError> {
+        if self.root.is_some() {
+            return Err(KernelError::Invalid("document batches require user scope".into()));
+        }
+        self.store.doc_batch(self.plugin, edits)
+    }
+
 }

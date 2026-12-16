@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vf_harness_proto::events::PluginViewPatch;
-use vf_harness_proto::ext::{DocScope, PluginToolClass, Record, RecordQuery, RpcError};
+use vf_harness_proto::ext::{DocScope, PluginToolClass, PluginDocument, Record, RecordQuery, RpcError};
 use vf_harness_proto::tree::{PluginReceipt, ReceiptQuery, SessionAddr};
 
 use crate::ext::actuate::extract_actuate_domains;
@@ -21,7 +21,7 @@ use super::plugin_store::RecordQuota;
 use super::{Inner, KernelError, SessionKernel, actions, db, lock, tree};
 
 const FRAME: Duration = Duration::from_millis(50);
-type Patches = HashMap<(PathBuf, String), PluginViewPatch>;
+type Patches = HashMap<(Option<PathBuf>, String), PluginViewPatch>;
 pub(super) type PendingViews = Mutex<Option<Patches>>;
 
 #[derive(Default)]
@@ -44,8 +44,10 @@ fn decode<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, RpcError> {
 
 impl ServiceHostCallbacks for ServiceCallbacks {
     fn health(&self, key: &ServiceKey, health: &ServiceHealth) {
-        if let (Ok(kernel), Some(root)) = (self.kernel(), &key.scope_root) {
-            kernel.patch_view(root, &key.plugin_id, |patch| patch.service_health = Some(health.view()));
+        if let Ok(kernel) = self.kernel()
+            && (key.scope_root.is_none() || !kernel.inner.registry.is_global_plugin_id(&key.plugin_id))
+        {
+            kernel.patch_view(key.scope_root.as_deref(), &key.plugin_id, |patch| patch.service_health = Some(health.view()));
         }
     }
 
@@ -53,6 +55,9 @@ impl ServiceHostCallbacks for ServiceCallbacks {
         Box::pin(async move {
             let kernel = self.kernel()?;
             let root = key.scope_root.as_deref();
+            if root.is_some() && kernel.inner.registry.is_global_plugin_id(&key.plugin_id) {
+                return Err(rpc("plugin id conflicts with an installed global plugin"));
+            }
             let store = kernel.plugin_store().scope(&key.plugin_id, root).map_err(rpc)?;
             match method {
                 "state.get" => {
@@ -66,23 +71,23 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     let entity: &str = decode(&params["entity_id"])?;
                     let state = params.get("state").ok_or_else(|| rpc("missing state"))?;
                     store.upsert_live(entity, db::now_ms(), state).map_err(rpc)?;
-                    if let Some(root) = root {
-                        kernel.patch_view(root, &key.plugin_id, |patch| { patch.live_state.insert(entity.into(), state.clone()); });
-                    }
+                    kernel.patch_view(root, &key.plugin_id, |patch| { patch.live_state.insert(entity.into(), state.clone()); });
                     Ok(Value::Null)
                 }
                 "records.query" => Ok(json!(store.records(&decode(&params)?).map_err(rpc)?)),
                 "records.append" => {
                     let records: Vec<Record> = decode(&params["records"])?;
-                    let doc = root.and_then(|root| kernel.inner.registry.plugin_doc(root, &key.plugin_id))
-                        .filter(|doc| doc.content_hash == key.content_hash)
+                    let doc = match root {
+                        Some(root) => kernel.inner.registry.plugin_doc(root, &key.plugin_id),
+                        None => kernel.inner.registry.global_plugin_doc(&key.plugin_id),
+                    }.filter(|doc| doc.content_hash == key.content_hash)
                         .ok_or_else(|| rpc("service registration is inactive"))?;
                     let spec = doc.manifest.capabilities.records.ok_or_else(|| rpc("records unavailable"))?;
                     store.append_records(&records, RecordQuota {
                         max_bytes: spec.max_mb as u32 * 1024 * 1024,
                         retention_days: spec.retention_days as u32, ..RecordQuota::default()
                     }).map_err(rpc)?;
-                    if let Some(root) = root.filter(|root| kernel.inner.bus.has_plugin_subscribers(root)) {
+                    if kernel.inner.bus.has_plugin_subscribers(root) {
                         let streams: std::collections::BTreeSet<_> = records.iter().map(|record| &record.stream).collect();
                         let mut recent = std::collections::BTreeMap::new();
                         for stream in streams {
@@ -94,28 +99,66 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     }
                     Ok(Value::Null)
                 }
-                "docs.get" | "docs.put" => {
+                "docs.get" | "docs.put" | "docs.list" | "docs.delete" | "docs.batch" => {
                     let scope = match decode(&params["scope"])? {
-                        DocScope::User => None,
+                        DocScope::User if root.is_none() => None,
                         DocScope::Workspace => Some(root.ok_or_else(|| rpc("workspace required"))?),
+                        DocScope::User => return Err(rpc("user documents require a global plugin")),
                     };
                     let docs = kernel.plugin_documents(&key.plugin_id, scope).map_err(rpc)?;
-                    let (collection, name) = (decode(&params["collection"])?, decode(&params["key"])?);
-                    if method == "docs.get" {
-                        Ok(json!(docs.get(collection, name).map_err(rpc)?))
-                    } else {
-                        let doc = docs.put(collection, name, decode(&params["expected_rev"])?,
-                            params.get("value").ok_or_else(|| rpc("missing document value"))?.clone()).map_err(rpc)?;
-                        if let Some(root) = scope {
-                            kernel.patch_view(root, &key.plugin_id, |patch| {
-                                let latest = patch.docs.entry(collection.into()).or_default();
-                                if latest.get(name).is_none_or(|old| old.rev < doc.rev) {
-                                    latest.insert(name.into(), doc.clone());
-                                }
-                            });
-                        }
-                        Ok(json!(doc))
+                    if method == "docs.batch" {
+                        let edits: Vec<super::plugin_docs::DocEdit> = decode(&params["ops"])?;
+                        let keys: Vec<_> = edits.iter().map(|edit| (edit.collection.clone(), edit.key.clone())).collect();
+                        let changed = docs.batch(edits).map_err(rpc)?;
+                        kernel.patch_global_view(&key.plugin_id, |patch| {
+                            for ((collection, name), doc) in keys.iter().zip(&changed) {
+                                patch_document(patch, true, collection, name, doc);
+                            }
+                        });
+                        return Ok(json!(changed));
                     }
+                    let collection: &str = decode(&params["collection"])?;
+                    if method == "docs.list" {
+                        return Ok(json!(docs.list_collection(collection).map_err(rpc)?));
+                    }
+                    let name = decode(&params["key"])?;
+                    if method == "docs.get" {
+                        return Ok(json!(docs.get(collection, name).map_err(rpc)?));
+                    }
+                    let expected_rev = decode(&params["expected_rev"])?;
+                    let doc = if method == "docs.delete" {
+                        docs.delete(collection, name, expected_rev)
+                    } else {
+                        docs.put(collection, name, expected_rev,
+                            params.get("value").ok_or_else(|| rpc("missing document value"))?.clone())
+                    }.map_err(rpc)?;
+                    kernel.patch_view(scope, &key.plugin_id, |patch| {
+                        patch_document(patch, scope.is_none(), collection, name, &doc);
+                    });
+                    Ok(json!(doc))
+                }
+                "vf.image.catalog" => {
+                    let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
+                    let model: Option<&str> = decode(&params["model"])?;
+                    let (models, loras) = tokio::try_join!(backend.models(), backend.loras(model)).map_err(rpc)?;
+                    Ok(json!({"models": models, "loras": loras}))
+                }
+                "vf.image.plan" => {
+                    let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
+                    let mut request = params.get("request").filter(|request| request.is_object())
+                        .ok_or_else(|| rpc("missing image request"))?.clone();
+                    let input: Option<&str> = decode(&params["input_blob"])?;
+                    kernel.fill_image_input(&key.plugin_id, root, input, &mut request).map_err(rpc)?;
+                    backend.plan(&request).await.map_err(rpc)
+                }
+                "blobs.pin" => {
+                    let hash = decode(&params["blob_hash"])?;
+                    let keep: bool = decode(&params["pinned"])?;
+                    let label: Option<&str> = decode(&params["label"])?;
+                    kernel.require_plugin_blob(&key.plugin_id, root, hash).map_err(rpc)?;
+                    kernel.blobs().pin(&key.plugin_id, hash, keep.then_some(label.unwrap_or("keep"))).map_err(rpc)?;
+                    kernel.patch_pinned_receipt(&key.plugin_id, hash).map_err(rpc)?;
+                    Ok(json!({"blob_hash": hash, "pinned": keep}))
                 }
                 _ => Err(rpc("unknown service method")),
             }
@@ -138,6 +181,14 @@ impl ServiceHostCallbacks for ServiceCallbacks {
     }
 }
 
+fn patch_document(patch: &mut PluginViewPatch, user: bool, collection: &str, name: &str, doc: &PluginDocument) {
+    let docs = if user { &mut patch.user_docs } else { &mut patch.docs };
+    let latest = docs.entry(collection.into()).or_default();
+    if latest.get(name).is_none_or(|old| old.rev < doc.rev || (!user && old.value.is_null())) {
+        latest.insert(name.into(), doc.clone());
+    }
+}
+
 #[derive(Deserialize)]
 pub struct UiCall {
     pub tool: String,
@@ -153,12 +204,12 @@ fn recent_records(stream: &str) -> RecordQuery {
 }
 
 impl SessionKernel {
-    fn patch_view(&self, root: &Path, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
+    fn patch_view(&self, root: Option<&Path>, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
         if !self.inner.bus.has_plugin_subscribers(root) { return; }
         let mut slot = lock(&self.inner.plugin_views);
         let start = slot.is_none();
         let patches = slot.get_or_insert_default();
-        update(patches.entry((root.into(), plugin.into())).or_insert_with(|| PluginViewPatch {
+        update(patches.entry((root.map(Path::to_owned), plugin.into())).or_insert_with(|| PluginViewPatch {
             plugin_id: plugin.into(), ..Default::default()
         }));
         if start {
@@ -168,9 +219,18 @@ impl SessionKernel {
             tokio::spawn(async move {
                 clock.tick().await;
                 let patches = lock(&kernel.inner.plugin_views).take().unwrap_or_default();
-                for ((root, _), patch) in patches { kernel.inner.bus.plugin_view(&root, patch); }
+                for ((root, _), patch) in patches {
+                    match root {
+                        Some(root) => kernel.inner.bus.plugin_view(&root, patch),
+                        None => kernel.inner.bus.plugin_view_global(patch),
+                    }
+                }
             });
         }
+    }
+
+    pub(super) fn patch_global_view(&self, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
+        self.patch_view(None, plugin, update);
     }
 
     async fn view_plugin(&self, session: &str, id: &str) -> Result<(PathBuf, PluginDoc), KernelError> {
@@ -191,38 +251,84 @@ impl SessionKernel {
 
     pub async fn plugin_view_state(&self, session: &str, id: &str) -> Result<Value, KernelError> {
         let (root, doc) = self.view_plugin(session, id).await?;
-        let service_health = if let Some(service) = self.inner.registry.workspace_service(&root, id) {
+        self.scoped_plugin_view(Some(&root), Some(session), id, doc).await
+    }
+
+    async fn global_view_plugin(&self, id: &str) -> Result<PluginDoc, KernelError> {
+        self.ensure_global_plugins().await?;
+        self.inner.registry.global_plugin_doc(id)
+            .ok_or_else(|| KernelError::NotFound(format!("global plugin {id} is unavailable")))
+    }
+
+    pub async fn global_plugin_view_state(&self, id: &str) -> Result<Value, KernelError> {
+        self.scoped_plugin_view(None, None, id, self.global_view_plugin(id).await?).await
+    }
+
+    async fn scoped_plugin_view(&self, root: Option<&Path>, session: Option<&str>, id: &str, doc: PluginDoc)
+        -> Result<Value, KernelError>
+    {
+        let service = match root {
+            Some(root) => self.inner.registry.workspace_service(root, id),
+            None => self.inner.registry.global_plugin_service(id),
+        };
+        let service_health = if let Some(service) = service {
             service.wake().await;
             Some(service.health.borrow().view())
         } else { None };
-        let store = self.plugin_store().scope(id, Some(&root))?;
+        let store = self.plugin_store().scope(id, root)?;
         let caps = doc.manifest.capabilities;
-        let mut workspace_docs = HashMap::new();
-        if let Some(spec) = &caps.docs {
-            let docs = self.plugin_documents(id, Some(&root))?;
-            for name in &spec.workspace {
-                workspace_docs.insert(name, docs.list_collection(name)?);
+        let documents = match (root, &caps.docs) {
+            (Some(root), Some(spec)) => {
+                let docs = self.plugin_documents(id, Some(root))?;
+                spec.workspace.iter().map(|name| Ok((name.clone(), docs.list_collection(name)?)))
+                    .collect::<Result<std::collections::BTreeMap<_, _>, KernelError>>()?
             }
-        }
+            (None, Some(spec)) => self.inner.plugin_store.doc_lists(id, &spec.user)?,
+            (_, None) => Default::default(),
+        };
         let mut records = HashMap::new();
         for stream in caps.records.iter().flat_map(|spec| &spec.streams) {
             records.insert(stream, store.records(&recent_records(stream))?);
         }
-        let receipts = self.session_plugin_receipts(id, &ReceiptQuery {
-            limit: 64, before_ms: None, before_node_id: None, status: None, tool_name: None, pinned_only: false,
-        }, Some(session))?;
+        let mut query = ReceiptQuery {
+            limit: 64, before_ms: None, before_node_id: None, status: None, tool_name: None,
+            pinned_only: false, with_attachments: false,
+        };
+        let receipts = self.session_plugin_receipts(id, &query, session)?;
+        query.with_attachments = true;
+        let media = if root.is_none() || doc.manifest.views.iter()
+            .any(|view| view.data.values().any(|source| source == "receipts.media"))
+        {
+            Some(self.session_plugin_receipts(id, &query, session)?)
+        } else {
+            None
+        };
         let active_tasks = self.with_db(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT t.call_node_id,t.started_ms FROM backend_task t JOIN run r ON r.id=t.run_id
-                 JOIN session s ON s.id=r.session_id WHERE s.uid=?1 AND t.plugin_id=?2",
+                "SELECT t.call_node_id,t.started_ms,s.uid FROM backend_task t JOIN run r ON r.id=t.run_id
+                 JOIN session s ON s.id=r.session_id WHERE (?1 IS NULL OR s.uid=?1) AND t.plugin_id=?2",
             )?;
             Ok(stmt.query_map(rusqlite::params![session, id], |row| Ok(json!({
                 "call_node_id":row.get::<_, i64>(0)?, "started_ms":row.get::<_, i64>(1)?,
+                "session_uid":row.get::<_, String>(2)?,
             })))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        Ok(json!({"plugin_id":id,"rev":self.inner.registry.pin(&SessionAddr { session: session.into(), branch: "main".into() }).rev,"service_health":service_health,
-            "workspace_docs":workspace_docs,"live_state":store.all_live()?,"recent_records":records,
-            "active_tasks":active_tasks,"recent_receipts":receipts,"recent_ui_calls":store.recent_ui(session)?}))
+        let addr = SessionAddr { session: session.unwrap_or_default().into(), branch: "main".into() };
+        let field = if root.is_some() { "workspace_docs" } else { "user_docs" };
+        let mut view = json!({"plugin_id":id,"rev":self.inner.registry.pin(&addr).rev,"service_health":service_health,
+            (field):documents,"live_state":store.all_live()?,"recent_records":records,
+            "active_tasks":active_tasks,"recent_receipts":receipts,
+            "recent_ui_calls":store.recent_ui(session.unwrap_or_default())?});
+        if let Some(media) = media { view["recent_media_receipts"] = json!(media); }
+        Ok(view)
+    }
+
+    pub async fn global_plugin_receipts(&self, id: &str, mut query: ReceiptQuery, session: Option<&str>)
+        -> Result<Vec<PluginReceipt>, KernelError>
+    {
+        self.global_view_plugin(id).await?;
+        query.limit = query.limit.clamp(1, 64);
+        self.session_plugin_receipts(id, &query, session)
     }
 
     pub async fn plugin_view_receipts(&self, session: &str, id: &str, mut query: ReceiptQuery) -> Result<Vec<PluginReceipt>, KernelError> {
@@ -233,6 +339,17 @@ impl SessionKernel {
 
     pub async fn plugin_ui_call(&self, session: String, id: String, call: UiCall) -> Result<Value, KernelError> {
         let (root, doc) = self.view_plugin(&session, &id).await?;
+        self.scoped_plugin_ui_call(Some(root), session, id, doc, call).await
+    }
+
+    pub async fn global_plugin_ui_call(&self, id: String, call: UiCall) -> Result<Value, KernelError> {
+        let doc = self.global_view_plugin(&id).await?;
+        self.scoped_plugin_ui_call(None, String::new(), id, doc, call).await
+    }
+
+    async fn scoped_plugin_ui_call(&self, root: Option<PathBuf>, session: String, id: String, doc: PluginDoc, call: UiCall)
+        -> Result<Value, KernelError>
+    {
         let declaration = doc.manifest.capabilities.tools.iter().find(|entry| entry.name() == call.tool)
             .ok_or_else(|| KernelError::NotFound(format!("plugin {id} has no tool {}", call.tool)))?;
         if declaration.costly() {
@@ -240,7 +357,7 @@ impl SessionKernel {
         }
         let class = declaration.class();
         let audit = class != PluginToolClass::Read;
-        if audit {
+        if audit && !session.is_empty() {
             self.with_db(|conn| {
                 let session = tree::session(conn, &session)?;
                 if session.archived {
@@ -261,12 +378,12 @@ impl SessionKernel {
         if !call.confirmed && let Some(reason) = reason {
             return Ok(json!({"code":"confirm_required","plugin_id":id,"tool":call.tool,"domains":domain.domains,"reason":reason}));
         }
-        let (tool, service) = self.inner.registry.workspace_plugin_tool(&root, &id, &doc.content_hash, &call.tool)
+        let (tool, service) = self.inner.registry.scoped_plugin_tool(root.as_deref(), &id, &doc.content_hash, &call.tool)
             .ok_or_else(|| KernelError::NotFound(format!("tool {} of plugin {id} is not available", call.tool)))?;
         let kernel = self.clone();
         if self.inner.backend_work.is_closed() { return Err(KernelError::Busy("kernel is shutting down".into())); }
         self.inner.backend_work.spawn(async move {
-            let store = kernel.plugin_store().scope(&id, Some(&root))?;
+            let store = kernel.plugin_store().scope(&id, root.as_deref())?;
             if audit {
                 if call.op_id.is_empty() || call.op_id.len() > 128 { return Err(KernelError::Invalid("op_id must be 1 to 128 bytes".into())); }
                 let fingerprint = format!("{:x}", Sha256::digest(json!([id, call.tool, call.args]).to_string()));
@@ -279,7 +396,7 @@ impl SessionKernel {
                     Err(error) => (error, true, false),
                 }
             } else {
-                let ctx = ToolCtx { caller_env: None, workspace: root.clone(), run: RunPolicy::HOST };
+                let ctx = ToolCtx { caller_env: None, workspace: root.clone().or_else(|| kernel.inner.vesperforge_home.clone()).unwrap_or_default(), run: RunPolicy::HOST };
                 let (out, needs_run) = tool.call_ui(call.args, &ctx).await;
                 (out.content, out.is_error, needs_run)
             };
@@ -288,7 +405,7 @@ impl SessionKernel {
             } else { json!({"content":content,"is_error":is_error}) };
             if audit {
                 let receipt = store.finish_ui(&session, &call.op_id, &result)?;
-                kernel.patch_view(&root, &id, |patch| patch.receipt_appended.push(receipt));
+                kernel.patch_view(root.as_deref(), &id, |patch| patch.receipt_appended.push(receipt));
             }
             Ok(result)
         }).await.map_err(|error| KernelError::Io(std::io::Error::other(error)))?

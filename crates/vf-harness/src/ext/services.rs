@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::{fmt, io};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,10 +20,11 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use vf_harness_proto::events::ServiceHealthView;
 use vf_harness_proto::ext::{NetworkSpec, PluginCapabilities, RpcError, RpcId, RpcRequest, RpcResponse, ServiceSpec};
 use vf_harness_proto::jobs::BackendTaskSpec;
+use vf_harness_proto::limits::MAX_SERVICE_RPC_FRAME_BYTES;
 
 use crate::jsonrpc_stdio::{FrameReadError, InboundFrame, OversizePolicy, encode_jsonl, read_jsonl_frame};
 
-use super::proc::{MAX_FRAME, Process, ProcessGroup};
+use super::proc::{Process, ProcessGroup};
 use super::{BoxFuture, Tool, ToolCtx, ToolExtras, ToolOutput, ToolSpec, state::StatePatch};
 
 const RETRY: [u64; 5] = [1, 2, 5, 15, 60];
@@ -197,7 +198,7 @@ impl ServiceSupervisor {
         let gate = process.gate();
         Arc::new(Service {
             key: ServiceKey {
-                scope_root: Some(gate.workspace.clone()),
+                scope_root: gate.scope_root().map(Path::to_owned),
                 plugin_id: gate.plugin_id.clone(),
                 content_hash: gate.hash.clone(),
             },
@@ -490,7 +491,7 @@ impl Service {
                     peer.reply(reply).await?;
                     continue;
                 }
-                result = read_jsonl_frame(stdout, &mut buffer, MAX_FRAME, OversizePolicy::Disconnect) => result,
+                result = read_jsonl_frame(stdout, &mut buffer, MAX_SERVICE_RPC_FRAME_BYTES, OversizePolicy::Disconnect) => result,
             };
             let bytes = match frame {
                 Ok(InboundFrame::Line(bytes)) if bytes.ends_with(b"\n") => bytes,
@@ -561,17 +562,24 @@ impl Service {
                 } else { declared(&params) };
                 if !allowed { return Err(denied()); }
             }
-            "docs.get" | "docs.put" => {
+            "docs.get" | "docs.put" | "docs.list" | "docs.delete" | "docs.batch" => {
                 let docs = self.capabilities.docs.as_ref().ok_or_else(denied)?;
                 let names = match params["scope"].as_str() {
-                    Some("user") => &docs.user,
-                    Some("workspace") => &docs.workspace,
+                    Some("user") if self.key.scope_root.is_none() => &docs.user,
+                    Some("workspace") if self.key.scope_root.is_some() && method != "docs.batch" => &docs.workspace,
                     _ => return Err(denied()),
                 };
-                if !params["collection"].as_str().is_some_and(|collection| names.iter().any(|name| name == collection)) {
-                    return Err(denied());
-                }
+                let declared = |value: &Value| value["collection"].as_str()
+                    .is_some_and(|collection| names.iter().any(|name| name == collection));
+                let allowed = if method == "docs.batch" {
+                    params["ops"].as_array().is_some_and(|ops| (1..=64).contains(&ops.len()) && ops.iter().all(declared))
+                } else {
+                    declared(&params)
+                };
+                if !allowed { return Err(denied()); }
             }
+            "vf.image.catalog" | "vf.image.plan" | "blobs.pin"
+                if self.capabilities.tasks.iter().any(|task| task == "vf.image") => {}
             _ => return Err(denied()),
         }
         self.callbacks.as_ref().ok_or_else(|| rpc_error(-32601, "service data is unavailable"))?
@@ -694,7 +702,7 @@ impl Peer {
 
 fn frame(value: &impl Serialize) -> Result<Vec<u8>, String> {
     let bytes = encode_jsonl(value).map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_FRAME { return Err("service frame exceeds its limit".into()); }
+    if bytes.len() > MAX_SERVICE_RPC_FRAME_BYTES { return Err("service frame exceeds its limit".into()); }
     Ok(bytes)
 }
 

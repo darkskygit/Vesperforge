@@ -562,7 +562,7 @@ impl Tool for ProcessTool {
 
     fn call_ui<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, (ToolOutput, bool)> {
         Box::pin(async move {
-            if ctx.workspace != self.runner.gate.workspace {
+            if self.runner.gate.scope_root().is_some_and(|root| ctx.workspace != root) {
                 return (ToolOutput::error("plugin tool belongs to another workspace"), false);
             }
             match self.runner.invoke_reply(&self.spec.name, args, false, None, true).await {
@@ -591,7 +591,7 @@ impl Tool for ProcessTool {
     ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
         Box::pin(async move {
             let error = |message| (ToolOutput::error(message), StatePatch::default(), ToolExtras::default());
-            if !ctx.workspace.canonicalize().is_ok_and(|path| path == self.runner.gate.workspace) {
+            if self.runner.gate.scope_root().is_some_and(|root| !ctx.workspace.canonicalize().is_ok_and(|path| path == root)) {
                 return error("plugin tool belongs to another workspace".into());
             }
             let state = state.filter(|_| self.supports_state);

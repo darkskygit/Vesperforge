@@ -370,6 +370,7 @@ impl Args {
     /// Starts the kernel with the built-in tools and the model endpoint.
     async fn kernel(
         self,
+        start_global_plugins: bool,
     ) -> Result<(SessionKernel, String, Option<PathBuf>, bool), String> {
         if !self.data_dir.join("harness.sqlite").exists()
             && let Some(legacy) = vf_harness::kernel::home::legacy_sqlite_path()
@@ -415,6 +416,9 @@ impl Args {
                     kernel.protect_plugin_model_endpoint(&endpoint).await;
                 }
                 let kernel = kernel.with_mcp(mcp).with_loop_budget(self.max_model_calls, self.max_tool_calls);
+                if start_global_plugins && let Err(error) = kernel.ensure_global_plugins().await {
+                    eprintln!("vesperforge-harness: load global plugins: {error}");
+                }
                 Ok((kernel, self.listen, self.default_workspace, self.service))
             }
 
@@ -512,7 +516,7 @@ fn acp(args: Args) -> ExitCode {
                 return (ExitCode::FAILURE, false);
             }
         }
-        let kernel = match args.kernel().await {
+        let kernel = match args.kernel(true).await {
             Ok((kernel, ..)) => kernel,
             Err(msg) => {
                 eprintln!("vesperforge-harness acp: {msg}");
@@ -570,7 +574,7 @@ fn run(mut args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        let started = args.kernel().await.map(|(kernel, ..)| (shutdown, kernel));
+        let started = args.kernel(true).await.map(|(kernel, ..)| (shutdown, kernel));
         match started {
             Ok((shutdown, kernel)) => {
                 let (out, err) = (tokio::io::stdout(), tokio::io::stderr());
@@ -631,7 +635,7 @@ fn serve(args: Args) -> ExitCode {
             explicit_no_memory: Some(!args.memory),
             api_key_fingerprint: InstanceOptions::api_key_fingerprint(),
         };
-        let (kernel, listen, default_workspace, service) = match args.kernel().await {
+        let (kernel, listen, default_workspace, service) = match args.kernel(false).await {
             Ok(started) => started,
             Err(msg) => {
                 eprintln!("vesperforge-harness serve: {msg}");
@@ -675,6 +679,9 @@ fn serve(args: Args) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            if let Err(error) = kernel.ensure_global_plugins().await {
+                eprintln!("vesperforge-harness: load global plugins: {error}");
+            }
             let daemon_stop = tokio_util::sync::CancellationToken::new();
             let stop = daemon_stop.clone();
             let accept = tokio::spawn(daemon.accept(kernel.clone(), active, stop));

@@ -74,13 +74,21 @@ impl<K: Clone + Eq + Hash, T: Clone, const N: usize> Shards<K, T, N> {
 }
 
 impl ShardedBus {
-    pub(super) fn has_plugin_subscribers(&self, workspace: &Path) -> bool {
-        lock(&self.sessions.0).values().any(|(root, _)| root == workspace)
+    pub(super) fn has_plugin_subscribers(&self, workspace: Option<&Path>) -> bool {
+        lock(&self.sessions.0).values().any(|(root, _)| workspace.is_none_or(|path| root == path))
     }
 
     pub(super) fn plugin_view(&self, workspace: &Path, patch: vf_harness_proto::events::PluginViewPatch) {
+        self.send_plugin_view(Some(workspace), patch);
+    }
+
+    pub(super) fn plugin_view_global(&self, patch: vf_harness_proto::events::PluginViewPatch) {
+        self.send_plugin_view(None, patch);
+    }
+
+    fn send_plugin_view(&self, workspace: Option<&Path>, patch: vf_harness_proto::events::PluginViewPatch) {
         let event = BusEvent::PluginView(Arc::new(patch));
-        for (_, sender) in lock(&self.sessions.0).values().filter(|(root, _)| root == workspace) {
+        for (_, sender) in lock(&self.sessions.0).values().filter(|(root, _)| workspace.is_none_or(|path| root == path)) {
             if let Some(sender) = sender.upgrade() { let _ = sender.send(event.clone()); }
         }
     }

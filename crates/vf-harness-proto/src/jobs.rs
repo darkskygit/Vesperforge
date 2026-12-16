@@ -115,26 +115,71 @@ mod tests {
     }
 }
 
-/// Work a plugin delegates to a configured host service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "service", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
+pub struct VfImageItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub request: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_blob: Option<String>,
+    #[serde(default)]
+    pub provenance: serde_json::Value,
+}
+
+/// Work a plugin delegates to a configured host service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "service")]
 pub enum BackendTaskSpec {
     #[serde(rename = "vf.image")]
     VfImage {
         idempotency_key: String,
         endpoint_path: String,
-        request: serde_json::Value,
+        items: Vec<VfImageItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary_header: Option<String>,
     },
 }
 
 pub const IMAGE_JOBS_PATH: &str = "/vf/v1/image-jobs";
 
+impl<'de> Deserialize<'de> for BackendTaskSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "service", deny_unknown_fields)]
+        enum Wire {
+            #[serde(rename = "vf.image")]
+            Image {
+                idempotency_key: String,
+                endpoint_path: String,
+                items: Option<Vec<VfImageItem>>,
+                request: Option<serde_json::Value>,
+                summary_header: Option<String>,
+            },
+        }
+
+        let Wire::Image { idempotency_key, endpoint_path, items, request, summary_header } =
+            Wire::deserialize(deserializer)?;
+        let items = match (items, request) {
+            (Some(items), None) => items,
+            // Installed workers and persisted jobs can still carry a single request.
+            (None, Some(request)) => vec![VfImageItem {
+                label: None, request, input_blob: None, provenance: serde_json::Value::Null,
+            }],
+            _ => return Err(serde::de::Error::custom("provide image items or a single request")),
+        };
+        Ok(Self::VfImage { idempotency_key, endpoint_path, items, summary_header })
+    }
+}
+
 impl BackendTaskSpec {
     pub fn valid(&self) -> bool {
-        let Self::VfImage { idempotency_key, endpoint_path, request } = self;
-        endpoint_path == IMAGE_JOBS_PATH && request.is_object() &&
-            (1..=128).contains(&idempotency_key.len()) &&
-            idempotency_key.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        let Self::VfImage { idempotency_key, endpoint_path, items, .. } = self;
+        endpoint_path == IMAGE_JOBS_PATH
+            && (1..=16).contains(&items.len())
+            && items.iter().all(|item| item.request.is_object())
+            && (1..=128).contains(&idempotency_key.len())
+            && idempotency_key.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
     }
 }
 
@@ -144,4 +189,28 @@ pub struct BackendProgress {
     pub step: Option<u64>,
     pub total_steps: Option<u64>,
     pub queue_position: Option<u64>,
+}
+
+
+#[cfg(test)]
+mod image_task_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn image_task_normalizes_legacy_work_and_checks_batch_size() {
+        let mut wire = json!({
+            "service": "vf.image", "endpoint_path": IMAGE_JOBS_PATH, "idempotency_key": "fixture",
+            "request": {"prompt": "fixture"},
+        });
+        let old: BackendTaskSpec = serde_json::from_value(wire.clone()).unwrap();
+        assert!(old.valid());
+        assert_eq!(serde_json::to_value(&old).unwrap()["items"][0]["request"], wire["request"]);
+        let item = json!({"label":"Cell","request":wire["request"],"provenance":{"cell":1}});
+        wire.as_object_mut().unwrap().remove("request");
+        for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
+            wire["items"] = json!(vec![item.clone(); count]);
+            assert_eq!(serde_json::from_value::<BackendTaskSpec>(wire.clone()).unwrap().valid(), valid);
+        }
+    }
 }

@@ -545,31 +545,45 @@ the checkpoint while the original nodes and attachments stay in the tree, and ar
 The host binds every plugin data operation to the registered plugin identity.
 Use live state for current values, records for recent history, documents for settings and receipts for completed calls.
 
-- Live state and records use `plugin_store.sqlite`, a separate WAL database with one writer
-  and read-only readers. With the default data directory, this database lives in `VESPERFORGE_HOME`.
+- Live state, records, user documents and UI audits use `<data-dir>/plugin_store.sqlite`, a
+  separate WAL database with one writer and read-only readers.
   Live state upserts by scope and entity. Records append in batches and
   prune the oldest entries in the same transaction. The defaults are 50,000 entries, 64 MiB and
   30 days per plugin. The byte budget includes stream and entity keys. Each value is limited to 64 KiB. Record pages use a cursor and hold up to
   500 entries. Scope is either user or the SHA-256 of the canonical workspace path.
-- Documents live under `<workspace>/.vf/plugins/<id>/<collection>` or the harness data directory's
-  `plugins/<id>/<collection>`. With the default data directory, user documents live in
-  `VESPERFORGE_HOME/plugins`. Each file can hold up to 256 KiB. A document starts at revision 1.
-  Updates require the current revision and return a conflict on stale writes. The host rejects
-  symlinks and workspace credentials, locks the collection and replaces the file atomically.
+- Workspace documents live at `<workspace>/.vf/plugins/<id>/<collection>/<key>.json`.
+  The host rejects symlinks and workspace credentials, locks the collection and replaces files
+  atomically. User documents live in the `plugin_doc` table and accept private user values.
+  A document starts at revision 1. Updates require the current revision. Each document holds
+  up to 256 KiB. User deletes leave a tombstone and advance the revision. A recreation can
+  use the tombstone revision, zero or an omitted revision. Its revision advances again.
+  The schema upgrade imports legacy user documents with their saved revisions.
+- Services declare the collections in `capabilities.docs` before using `docs.get`, `docs.list`,
+  `docs.put` or `docs.delete`. User scope also supports `docs.batch` with
+  `{"scope":"user","ops":[{"op":"put","collection":"recipes","key":"winter","value":{}}]}`.
+  Each batch applies 1 to 64 distinct keys in one immediate transaction and accepts up to
+  1 MiB of serialized values. A stale revision or invalid edit rolls back the entire batch.
 - Completed plugin calls write a causal receipt index alongside their execution result. A plugin
   can page up to 100 of its own receipts across sessions, with tool, status and pin filters.
   The index follows the call node and session on deletion.
 
 ### Image tasks
 
-A process plugin that declares `tasks = ["vf.image"]` can return a `backend_task` containing the
-fixed image job path, a request and an idempotency key. The process has no network or service
-credential. The host uses the configured local service and scopes the idempotency key to the
-workspace and plugin. Job and run events carry progress. Cancel is passed to the service. After a
-restart the host checks the stored job ID, or repeats the original submission with its persisted
-key if the first response was lost. Completed assets enter the blob store as `user_only`
-attachments with result metadata. The host records a terminal tool result and plugin receipt.
-Recovery appends the result to the active path if the call still needs an answer and leaves the interrupted turn closed.
+A process plugin that declares `tasks = ["vf.image"]` can return a `backend_task` with the
+image job path, an idempotency key and 1 to 16 items. Each item carries a request and can carry
+a label, an input blob and provenance. The host uses the configured image service and reads
+input images directly from the plugin's stored attachments. It runs items in order, scopes
+their retry keys to the plugin and workspace or user, and keeps generated seeds within 53 bits.
+Jobs report per-item progress and forward cancellation to the active remote job. The host
+checkpoints completed items and the current job ID so recovery resumes at the next unfinished
+item. Completed images enter the blob store as `user_only` attachments. Their metadata holds
+the plugin's image ordinal, the service result and provenance. The tool result lists the image
+numbers and seeds below an optional summary header.
+
+The same capability allows `vf.image.catalog` for image and upscale models and their adapters,
+`vf.image.plan` for request planning, and `blobs.pin` for the plugin's own attachments.
+Attachment receipts include saved arguments, the session title and archive state, and image
+dimensions when known. Filtering with `with_attachments=true` happens before pagination.
 
 ### Branch and session state
 
@@ -612,9 +626,15 @@ tool receipts remain available.
 
 ## 8. Plugin Services
 
-Add `[service]` to a manifest with `run` or `entry`. Each approved workspace, plugin ID and
-content hash shares one process. Set `autostart = true` to start on workspace open. The default
-starts on first tool use. Set `health_interval_ms` and `graceful_stop_ms` to override 15000 and
+The host loads packages from `$VESPERFORGE_HOME/plugins/<id>/plugin.toml` as `UserGlobal`.
+An installed global ID prevents a workspace plugin from registering under that ID. Workspace
+plugins cannot declare user document collections or bind `docs.user.*` in views. The manifest
+reserves `Mod+,` for Settings.
+
+Add `[service]` to a manifest with `run` or `entry`. Each plugin ID and content hash shares
+one process per scope. Global services use the host scope. Workspace services use the approved
+workspace. Set `autostart = true` to start at host startup or workspace open. Other services
+start on first use. Set `health_interval_ms` and `graceful_stop_ms` to override 15000 and
 3000. Five crashes within 60 seconds isolate the service. Reset and Reload check the grant and
 restart an isolated service.
 
@@ -628,24 +648,38 @@ Sandbox Auto require approval. Full Access can run ordinary device calls directl
 domain, a conflicting target, or a missing target requires approval on every call in all three
 modes. The approval carries the complete arguments and a host-written reason.
 
-The host checks capabilities for `state.publish`, `state.get`, `records.append`, `records.query`,
-`docs.get` and `docs.put`, then uses the scoped plugin stores. Open views receive volatile
-updates up to 20 times per second. Opening a page requests `view-state` for that session and
-plugin and starts an on demand service. The service reports `starting` until its handshake
-completes. The response includes declared `workspace_docs` collections and uses
-`Cache-Control: no-store`. Document patches carry changed keys and revisions. User documents
-stay in the service scope and `docs.user.*` bindings are rejected by the manifest parser.
+The host checks capabilities before services access live state, records, documents or image
+operations. Open views receive volatile updates up to 20 times per second. Workspace updates
+go to sessions in that workspace. Global updates go to every active session stream. Document
+patches carry changed keys and revisions. Global document patches use `user_docs` and carry
+a null value at the deletion revision. Media receipts and pin changes use the `media_receipts`
+patch field. UI audit receipts use `receipt_appended`.
 
-The `receipts` endpoint on the same session and plugin path accepts the last receipt's
-`before_ms` and `before_node_id` as an exclusive cursor and returns up to 64 older receipts.
-Both reads require session access and a trusted, enabled plugin.
+Under `/v1/sessions/{session}/plugins/{plugin}`, `view-state`, `receipts` and `ui-call`
+address a workspace plugin. Under `/v1/plugins/{plugin}`, the same routes address an installed
+global plugin without a session. `view-state` returns declared documents, live state, recent
+records and receipts, and service health. Use `receipts.media` in a view to bind the media
+receipt page. Global receipts can filter by session. Both receipt routes accept the last
+receipt's `before_ms` and `before_node_id` and return up to 64 older rows. Reads use
+`Cache-Control: no-store`.
 
-The `ui-call` endpoint uses the same session authentication. Writes and device calls require
-a live session and are available to solo sessions and team leads. They use an operation ID
-in the plugin audit database. The `confirm = true` flag asks for confirmation only when
-a view triggers `ui-call`. The host returns 409 for that flag or a matching device rule
-before dispatch. The client can confirm and resubmit the frozen operation.
-A `costly` tool returns 422 before dispatch. The caller starts that tool through a session turn.
+A write or device action through `ui-call` uses an operation ID in the audit database. Global
+calls use the user scope with an empty session ID. Workspace writes and device calls require
+a live solo or lead session. The host returns 409 when a confirmation flag or device rule
+requires confirmation before dispatch. The caller can confirm and resubmit the same operation.
+A tool marked `ui_only = true` remains available to views and stays out of model requests.
+
+A `costly` tool returns 422 from `ui-call`. `RunPluginTool` runs that tool in an active solo
+session and commits the summary, call and receipt without sending a model request. It rejects
+archived sessions, Team sessions, Plan mode and tools that require confirmation. A direct
+request answers an ordinary approval prompt for that call. Guards can still deny the call
+or require additional confirmation for a device target.
+
+`GET /v1/settings` returns host defaults, global plugin status and redacted MCP status.
+`POST /v1/settings` accepts `plugin_id` and `enabled`. To reload an installed package, send
+`POST /v1/plugins/{plugin}/reload`. Reading settings discovers newly installed packages
+and stops services for removed packages.
+
 Invoke arguments can use `object("field", $local.value)` to assemble an object from bindings.
 Object keys must be distinct strings. The expression limits bound the number of arguments,
 nesting depth and evaluation steps.

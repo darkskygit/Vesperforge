@@ -397,7 +397,6 @@ struct Inner {
     run_work: tokio_util::task::TaskTracker,
     backend_work: tokio_util::task::TaskTracker,
     mcp: Mutex<Option<crate::builtin::mcp::McpHandle>>,
-    plugin_dir: PathBuf,
     plugin_store: plugin_store::PluginStore,
     writer: db::Writer,
     readers: Arc<db::ReadPool>,
@@ -419,6 +418,7 @@ struct Inner {
     model: Arc<dyn Model>,
     bus: ShardedBus,
     plugin_views: plugin_views::PendingViews,
+    global_plugins: tokio::sync::Mutex<Option<BTreeMap<String, actions::GlobalPlugin>>>,
     live_drafts: RwLock<HashMap<i64, Arc<Mutex<driver::LiveDraft>>>>,
     draft_flusher: std::sync::OnceLock<()>,
     #[cfg(test)]
@@ -917,10 +917,7 @@ impl SessionKernel {
                 return Err(err);
             }
         };
-        let plugin_dir = vesperforge_home.as_ref()
-            .filter(|home| cfg.data_dir == home.join("state/harness"))
-            .unwrap_or(&cfg.data_dir).clone();
-        let plugin_store = match plugin_store::PluginStore::open(&plugin_dir.join("plugin_store.sqlite")) {
+        let plugin_store = match plugin_store::PluginStore::open_in_data_dir(&cfg.data_dir, vesperforge_home.as_deref()) {
             Ok(store) => store,
             Err(err) => { let _ = lock.retire(); return Err(err); }
         };
@@ -944,7 +941,6 @@ impl SessionKernel {
                 mcp: Mutex::new(None),
                 writer,
                 readers,
-                plugin_dir,
                 plugin_store,
                 locks_dir,
                 file_locks_dir: cfg.data_dir.join("file-locks"),
@@ -964,6 +960,7 @@ impl SessionKernel {
                 model: cfg.model,
                 bus: ShardedBus::default(),
                 plugin_views: plugin_views::PendingViews::default(),
+                global_plugins: tokio::sync::Mutex::default(),
                 live_drafts: RwLock::default(),
                 draft_flusher: std::sync::OnceLock::new(),
                 #[cfg(test)]
@@ -1683,6 +1680,8 @@ impl SessionKernel {
             self.ensure_dynamic_models().await;
         }
         match cmd {
+            KernelCommand::RunPluginTool { addr, op, plugin, tool, args, summary } =>
+                self.run_plugin_tool(addr, op, plugin, tool, args, summary).await,
             KernelCommand::Prompt {
                 addr,
                 op,
@@ -2046,6 +2045,7 @@ impl SessionKernel {
                 Some(&op.0),
                 turn_key.as_deref(),
                 self.capabilities,
+                true,
                 &mut envs,
             )?;
             let ack = Ack {
@@ -2090,6 +2090,7 @@ impl SessionKernel {
         op: Option<&str>,
         turn_key: Option<&str>,
         capabilities: HostCapabilities,
+        select_model: bool,
         envs: &mut Vec<Envelope>,
     ) -> Result<(driver::RunStart, Vec<i64>, usize), KernelError> {
         self.admit_run()?;
@@ -2108,7 +2109,7 @@ impl SessionKernel {
             });
         }
         let path = tree::path(tx, &addr.session, b.head)?;
-        let selection = self.model_selection(&path)?;
+        let selection = if select_model { self.model_selection(&path)? } else { None };
         if s.archived && op.is_some() {
             tx.execute(
                 "UPDATE session SET archived = 0, meta_rev = meta_rev + 1 WHERE id = ?1",

@@ -23,11 +23,12 @@ pub(crate) struct SessionRow {
     pub workspace_root: String,
     pub source_workspace: Option<String>,
     pub archived: bool,
+    pub approval_mode: Option<String>,
 }
 
 pub(crate) fn session(conn: &Connection, uid: &str) -> Result<SessionRow, KernelError> {
     conn.query_row(
-        "SELECT id, workspace_root, source_workspace, archived FROM session WHERE uid = ?1",
+        "SELECT id, workspace_root, source_workspace, archived, permission_mode FROM session WHERE uid = ?1",
         [uid],
         |row| {
             Ok(SessionRow {
@@ -35,6 +36,7 @@ pub(crate) fn session(conn: &Connection, uid: &str) -> Result<SessionRow, Kernel
                 workspace_root: row.get(1)?,
                 source_workspace: row.get(2)?,
                 archived: row.get(3)?,
+                approval_mode: row.get(4)?,
             })
         },
     )

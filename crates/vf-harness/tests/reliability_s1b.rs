@@ -159,7 +159,10 @@ impl Tool for FixtureImageTool {
                 backend_task: Some(BackendTaskSpec::VfImage {
                     idempotency_key: "fixture-image".into(),
                     endpoint_path: IMAGE_JOBS_PATH.into(),
-                    request: json!({"prompt": "image fixture"}),
+                    items: vec![vf_harness_proto::jobs::VfImageItem {
+                        label: None, request: json!({"prompt": "image fixture"}), input_blob: None, provenance: Value::Null,
+                    }],
+                    summary_header: None,
                 }),
                 ..ToolExtras::default()
             };
@@ -448,7 +451,7 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
                 before_node_id: None,
                 tool_name: Some(IMAGE_TOOL.into()),
                 status: None,
-                pinned_only: false,
+                pinned_only: false, with_attachments: false,
                 limit: 10,
             },
         )
@@ -460,7 +463,7 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
     let [image] = receipt.attachments.as_slice() else {
         panic!("expected one image attachment")
     };
-    assert_eq!(image.meta, Some(json!({"seed": 7})));
+    assert_eq!(image.meta, Some(json!({"ordinal":1,"result":{"seed":7},"provenance":null})));
     assert_eq!(
         kernel.blobs().get(&image.blob_hash).unwrap().unwrap().0,
         IMAGE_BYTES

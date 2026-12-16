@@ -460,6 +460,8 @@ pub trait Model: Send + Sync {
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>>;
 
+    fn endpoint_settings(&self) -> Option<Value> { None }
+
     fn image_backend(&self) -> Option<Box<dyn super::jobs::ImageBackend + '_>> {
         None
     }

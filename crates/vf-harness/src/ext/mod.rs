@@ -351,7 +351,7 @@ impl RegistrySnapshot {
         self
     }
 
-    /// Whether any active project plugin contributing a guard was published under a boundary wider
+    /// Whether any active plugin contributing a guard was published under a boundary wider
     /// than `boundary`.
     pub(crate) fn has_wider_project_guards(&self, boundary: &SandboxPolicy) -> bool {
         self.plugins.iter().any(|plugin| {
@@ -360,7 +360,7 @@ impl RegistrySnapshot {
                 && plugin
                     .items
                     .iter()
-                    .any(|c| c.origin == Origin::Project && matches!(c.item, Item::Guard(_)))
+                    .any(|c| c.origin != Origin::Core && matches!(c.item, Item::Guard(_)))
         })
     }
 
@@ -620,7 +620,7 @@ impl RegistrySnapshot {
                     verdict = vote;
                 }
             };
-            if c.origin == Origin::Project && self.beyond.contains(&c.plugin_id) {
+            if self.beyond.contains(&c.plugin_id) {
                 visit(
                     0,
                     Verdict {
@@ -671,7 +671,7 @@ const DRIVER_CONFLICT: &str = "only one external driver may be registered for a 
 struct Layer {
     rev: u64,
     items: Arc<[Contribution]>,
-    plugins: BTreeMap<PathBuf, WorkspacePlugins>,
+    plugins: BTreeMap<Option<PathBuf>, WorkspacePlugins>,
 }
 
 struct Overlay {
@@ -695,6 +695,7 @@ pub struct Registry {
     counter: AtomicU64,
     global: RwLock<Arc<Layer>>,
     workspace_items: WorkspaceItems,
+    global_plugin_ids: RwLock<BTreeSet<String>>,
     overlays: RwLock<HashMap<SessionAddr, Overlay>>,
 }
 
@@ -717,6 +718,7 @@ impl Registry {
                 plugins: BTreeMap::new(),
             })),
             workspace_items,
+            global_plugin_ids: RwLock::default(),
             overlays: RwLock::new(HashMap::new()),
         }
     }
@@ -778,29 +780,54 @@ impl Registry {
             .clone()
     }
 
-    pub(crate) fn remove_workspace_plugin(&self, workspace: &Path, plugin_id: &str) {
+    pub(crate) fn set_global_plugin_ids(&self, ids: BTreeSet<String>) -> bool {
         let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
-        if global
-            .plugins
-            .get(workspace)
-            .is_none_or(|plugins| !plugins.contains_key(plugin_id))
-        {
+        let mut reserved = self.global_plugin_ids.write().unwrap_or_else(PoisonError::into_inner);
+        if *reserved == ids { return false; }
+        let mut plugins = global.plugins.clone();
+        let mut removed = false;
+        for (_, layer) in plugins.iter_mut().filter(|(root, _)| root.is_some()) {
+            for id in &ids {
+                if let Some(plugin) = layer.remove(id) {
+                    plugin.gate.registered.store(false, Ordering::Release);
+                    if let Some(service) = &plugin.service { service.retire(); }
+                    removed = true;
+                }
+            }
+        }
+        *reserved = ids;
+        if removed {
+            let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+            *global = Arc::new(Layer { rev, items: global.items.clone(), plugins });
+        }
+        true
+    }
+
+    pub(crate) fn is_global_plugin_id(&self, id: &str) -> bool {
+        self.global_plugin_ids.read().unwrap_or_else(PoisonError::into_inner).contains(id)
+    }
+
+    pub(crate) fn remove_workspace_plugin(&self, workspace: &Path, plugin_id: &str) {
+        self.remove_scoped_plugin(Some(workspace), plugin_id);
+    }
+
+    pub(crate) fn remove_scoped_plugin(&self, workspace: Option<&Path>, plugin_id: &str) {
+        let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
+        let scope = workspace.map(Path::to_owned);
+        if global.plugins.get(&scope).is_none_or(|plugins| !plugins.contains_key(plugin_id)) {
             return;
         }
         let mut plugins = global.plugins.clone();
-        if let Some(layers) = plugins.get_mut(workspace) {
-            if let Some(plugin) = layers.remove(plugin_id)
-                && let Some(service) = &plugin.service
-            {
+        if let Some(plugin) = plugins.get_mut(&scope).and_then(|layer| layer.remove(plugin_id)) {
+            if workspace.is_none() {
+                plugin.gate.registered.store(false, Ordering::Release);
+            }
+            if let Some(service) = &plugin.service {
                 service.retire();
             }
         }
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        *global = Arc::new(Layer {
-            rev,
-            items: global.items.clone(),
-            plugins,
-        });
+        *global = Arc::new(Layer { rev, items: global.items.clone(), plugins });
     }
 
     fn compare_publish_plugin(
@@ -816,14 +843,18 @@ impl Registry {
                 "global registry changed during plugin reload",
             ));
         }
-        let workspace = &plugin.gate.workspace;
+        let workspace = plugin.gate.scope_root();
+        let scope = workspace.map(Path::to_owned);
         let plugin_id = &plugin.gate.plugin_id;
+        if workspace.is_some() && self.is_global_plugin_id(plugin_id) {
+            return Err(Diagnostic::new("/id", "plugin id conflicts with an installed global plugin"));
+        }
         let peers = || {
             global
                 .plugins
-                .get(workspace)
-                .into_iter()
-                .flat_map(|peers| peers.iter())
+                .iter()
+                .filter(|(root, _)| root.is_none() || scope.is_none() || **root == scope)
+                .flat_map(|(_, peers)| peers.iter())
                 .filter(|(id, _)| *id != plugin_id)
                 .flat_map(|(_, plugin)| &plugin.items)
         };
@@ -835,7 +866,7 @@ impl Registry {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .values()
-                    .filter(|overlay| overlay.covers(Some(workspace)))
+                    .filter(|overlay| workspace.is_none() || overlay.covers(workspace))
                     .any(|overlay| overlay.layer.items.iter().any(external_driver)))
         {
             return Err(Diagnostic::new("/capabilities/points", DRIVER_CONFLICT));
@@ -859,7 +890,7 @@ impl Registry {
         }
         let mut plugins = global.plugins.clone();
         plugins
-            .entry(workspace.clone())
+            .entry(scope)
             .or_default()
             .insert(plugin_id.clone(), plugin);
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -925,7 +956,7 @@ impl Registry {
                     || global
                         .plugins
                         .iter()
-                        .filter(|(root, _)| workspace.as_ref().is_none_or(|scope| *root == scope))
+                        .filter(|(root, _)| root.is_none() || workspace.as_ref().is_none_or(|scope| root.as_ref() == Some(scope)))
                         .flat_map(|(_, plugins)| plugins.values())
                         .any(|plugin| plugin.items.iter().any(external_driver)))
         {
@@ -1086,18 +1117,13 @@ impl Registry {
             rev,
             global_items: global.items.clone(),
             items: sorted(items),
-            plugins: workspace
-                .and_then(|path| global.plugins.get(path))
-                .map(|plugins| {
-                    plugins
-                        .values()
-                        .filter(|plugin| {
-                            !disabled.contains(&plugin.manifest.id) && plugin.source_is_current()
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default(),
+            plugins: global.plugins.get(&None).into_iter().flat_map(|plugins| plugins.values())
+                .chain(workspace.and_then(|path| global.plugins.get(&Some(path.to_owned())))
+                    .into_iter().flat_map(|plugins| plugins.values())
+                    .filter(|plugin| !self.is_global_plugin_id(&plugin.manifest.id)
+                        && !disabled.contains(&plugin.manifest.id)))
+                .filter(|plugin| plugin.source_is_current())
+                .cloned().collect(),
             beyond: BTreeSet::new(),
         }
     }
