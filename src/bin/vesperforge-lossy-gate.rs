@@ -1718,6 +1718,2190 @@ impl Gate {
     }
 }
 
+mod fast_gate {
+    use super::*;
+    use serde::Serialize;
+    use std::{
+        collections::BTreeSet,
+        ffi::CString,
+        fs::{self, File},
+        io::{BufReader, BufWriter, Read, Seek},
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+        path::Path,
+    };
+    use vesperforge::{
+        dialect::{self, ControlIds, Dialect, DialectKind},
+        governor::WiredLimitArbiter,
+        moss_lora::hex_sha256,
+        precision,
+        protocol::StopReason,
+        sampling::{SampleParams, reference_sample},
+        stream_parser::{ParserConfig, Step, StreamParser},
+    };
+
+    const ARMS: [&str; 4] = ["exact", "lower_quant", "one_ulp", "candidate"];
+    const NEIGHBORS: [&str; 5] = [
+        "short_answer",
+        "long_reasoning",
+        "code",
+        "multilingual",
+        "tool_call",
+    ];
+    const REPLAY_ROUNDS: usize = 20;
+    const REPLAY_TOKEN_BUDGET: usize = 4096;
+    const PLAN: Plan = Plan::C_DS41_VERIFY_NAX;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        matrix: Matrix,
+        suite_json: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Matrix {
+        eligible: bool,
+        scope: Scope,
+        context_upper_tokens: Option<usize>,
+        arms: BTreeMap<String, Command>,
+        cells: Vec<MatrixCell>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Scope {
+        schema_version: u32,
+        model_id: String,
+        quant: String,
+        lower_quant: String,
+        quant_ladder: Vec<String>,
+        candidate_plan: String,
+        #[serde(rename = "exact_W")]
+        exact_width: usize,
+        context_bucket: usize,
+        external_draft: bool,
+        commit: String,
+        suite_sha256: String,
+        sampling_seeds: Vec<u64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Command {
+        argv: Vec<String>,
+        environment: BTreeMap<String, Option<String>>,
+        precision: String,
+        quant: String,
+        candidate_plan: Option<String>,
+        logit_perturbation_ulp: Option<u8>,
+    }
+
+    impl Command {
+        fn checkpoint(&self, arm: &str, scope: &Scope) -> Result<PathBuf> {
+            let candidate = arm == "candidate";
+            let precision = if candidate { "fast" } else { "exact" };
+            let quant = if arm == "lower_quant" {
+                &scope.lower_quant
+            } else {
+                &scope.quant
+            };
+            let plan = candidate.then_some(scope.candidate_plan.as_str());
+            if self.precision != precision
+                || &self.quant != quant
+                || self.candidate_plan.as_deref() != plan
+                || self.logit_perturbation_ulp != (arm == "one_ulp").then_some(1)
+                || self.environment.len() != 1
+                || self
+                    .environment
+                    .get("VESPERFORGE_CANDIDATE_PLAN")
+                    .map(Option::as_deref)
+                    != Some(plan)
+            {
+                return Err(format!("invalid {arm} probe command metadata").into());
+            }
+            let [
+                bin,
+                model_flag,
+                model,
+                precision_flag,
+                mode,
+                requests_flag,
+                requests,
+                streams_flag,
+                width,
+                rest @ ..,
+            ] = self.argv.as_slice()
+            else {
+                return Err(format!("missing arguments in {arm} probe command").into());
+            };
+            if bin.is_empty()
+                || model.is_empty()
+                || model.starts_with("--")
+                || model_flag != "--model"
+                || precision_flag != "--precision"
+                || mode != precision
+                || requests_flag != "--requests"
+                || requests != "-"
+                || streams_flag != "--streams"
+                || width.parse::<usize>()? != scope.exact_width
+            {
+                return Err(format!("invalid arguments in {arm} probe command").into());
+            }
+            match rest {
+                [] if !scope.external_draft => Ok(model.into()),
+                [flag, draft, quant_flag, quant]
+                    if scope.external_draft
+                        && flag == "--draft-model"
+                        && !draft.is_empty()
+                        && !draft.starts_with("--")
+                        && quant_flag == "--draft-quant" =>
+                {
+                    let _: DraftQuant = quant.parse()?;
+                    Err(
+                        "fast gate cannot capture full-vocabulary external draft verification"
+                            .into(),
+                    )
+                }
+                _ => Err(format!("invalid draft arguments in {arm} probe command").into()),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct MatrixCell {
+        neighbor: String,
+        neighbor_lanes: usize,
+        victim_lanes: usize,
+        comparison_case_ids: Vec<String>,
+        replay_case_ids: Vec<String>,
+        sampling_seeds: Vec<u64>,
+        replay_rounds: usize,
+        replay_token_budget: usize,
+    }
+
+    // Each cell has one frozen prompt and repeating token schedule per neighbor lane.
+    // It also maps the collector's case IDs to the corresponding fixtures.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Suite {
+        quant_ladder: Vec<String>,
+        // The suite assigns quantization labels to the engine source weight fingerprints.
+        source_weight_fingerprints: BTreeMap<String, String>,
+        cells: BTreeMap<String, CellFixture>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CellFixture {
+        comparison_case_ids: Vec<String>,
+        replay_case_ids: Vec<String>,
+        neighbors: Vec<Neighbor>,
+        comparison: BTreeMap<String, Comparison>,
+        replay: BTreeMap<String, Replay>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Neighbor {
+        prompt: Option<String>,
+        prompt_ids: Option<Vec<u32>>,
+        continuation_ids: Vec<u32>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Comparison {
+        prompt: Option<String>,
+        prompt_ids: Option<Vec<u32>>,
+        reference_answer: Option<String>,
+        reference_ids: Option<Vec<u32>>,
+        expected_answer: Option<String>,
+        rubric: Option<Rubric>,
+        context_tokens: usize,
+        max_output_tokens: usize,
+        temperature: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rubric {
+        accepted_answers: Vec<String>,
+        format: AnswerFormat,
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum AnswerFormat {
+        Text,
+        Json,
+    }
+
+    impl AnswerFormat {
+        fn matches(self, text: &str) -> bool {
+            match self {
+                Self::Text => !text.is_empty(),
+                Self::Json => serde_json::from_str::<Value>(text).is_ok(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Replay {
+        prompt: String,
+        system: Option<String>,
+        tools: Vec<Value>,
+        turns: Vec<ExpectedTool>,
+        context_tokens: usize,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExpectedTool {
+        name: String,
+        arguments: serde_json::Map<String, Value>,
+        result: String,
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        hex_sha256(&dialect::sha256(bytes))
+    }
+
+    fn exact_choice<T>(text: Option<&str>, ids: Option<&[T]>) -> bool {
+        matches!((text, ids), (Some(text), None) if !text.trim().is_empty())
+            || matches!((text, ids), (None, Some(ids)) if !ids.is_empty())
+    }
+
+    fn matches_ids<T>(ids: &[String], fixtures: &BTreeMap<String, T>) -> bool {
+        ids.len() == fixtures.len()
+            && ids.iter().all(|id| !id.is_empty())
+            && ids
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .eq(fixtures.keys())
+    }
+
+    impl Request {
+        fn validate(&self) -> Result<(Suite, PathBuf, PathBuf)> {
+            let matrix = &self.matrix;
+            let scope = &matrix.scope;
+            if !matrix.eligible
+                || scope.schema_version != 1
+                || scope.model_id.trim().is_empty()
+                || !matches!(scope.commit.len(), 40 | 64)
+                || !scope
+                    .commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !(DEEPSEEK_WIDE_ROWS..=DEEPSEEK_MAX_WIDE_ROWS).contains(&scope.exact_width)
+                || scope.sampling_seeds.len() < 2
+                || scope.sampling_seeds.len() % 2 != 0
+                || scope.sampling_seeds.iter().collect::<BTreeSet<_>>().len()
+                    != scope.sampling_seeds.len()
+            {
+                return Err("invalid fast gate scope or DeepSeek batch width".into());
+            }
+            if precision::parse_candidate_plan_override(Some(&scope.candidate_plan))? != Some(PLAN)
+            {
+                return Err("fast gate batch score capture requires C_DS41_VERIFY_NAX".into());
+            }
+            let bound = precision::CONTEXT_BUCKETS
+                .get(scope.context_bucket)
+                .ok_or("invalid context bucket")?;
+            if matrix.context_upper_tokens != (*bound != usize::MAX).then_some(*bound)
+                || digest(self.suite_json.as_bytes()) != scope.suite_sha256
+            {
+                return Err("fast gate context bound or suite digest differs from scope".into());
+            }
+            if matrix.arms.len() != ARMS.len() {
+                return Err("fast gate requires exactly four arms".into());
+            }
+            let path = |arm: &str| -> Result<PathBuf> {
+                matrix
+                    .arms
+                    .get(arm)
+                    .ok_or_else(|| format!("missing probe arm {arm}"))?
+                    .checkpoint(arm, scope)
+            };
+            let exact = path("exact")?;
+            let lower = path("lower_quant")?;
+            if path("candidate")? != exact || path("one_ulp")? != exact || exact == lower {
+                return Err(
+                    "fast gate arms must share one exact checkpoint and one lower checkpoint"
+                        .into(),
+                );
+            }
+            let suite: Suite = serde_json::from_str(&self.suite_json)?;
+            if suite.quant_ladder != scope.quant_ladder
+                || !suite
+                    .quant_ladder
+                    .windows(2)
+                    .any(|pair| pair[0] == scope.quant && pair[1] == scope.lower_quant)
+                || suite
+                    .quant_ladder
+                    .iter()
+                    .any(|level| level.trim().is_empty())
+                || suite.quant_ladder.iter().collect::<BTreeSet<_>>().len()
+                    != suite.quant_ladder.len()
+            {
+                return Err("invalid fast gate quantization ladder".into());
+            }
+            if matrix.cells.len() != NEIGHBORS.len()
+                || suite.cells.len() != NEIGHBORS.len()
+                || matrix
+                    .cells
+                    .iter()
+                    .map(|cell| cell.neighbor.as_str())
+                    .collect::<BTreeSet<_>>()
+                    != NEIGHBORS.into_iter().collect()
+            {
+                return Err("fast gate requires all five neighbor cells".into());
+            }
+            for cell in &matrix.cells {
+                let fixtures = suite
+                    .cells
+                    .get(&cell.neighbor)
+                    .ok_or("missing neighbor fixture cell")?;
+                if cell.neighbor_lanes != scope.exact_width - 1
+                    || cell.victim_lanes != 1
+                    || fixtures.neighbors.len() != cell.neighbor_lanes
+                    || cell.sampling_seeds != scope.sampling_seeds
+                    || cell.replay_rounds != REPLAY_ROUNDS
+                    || cell.replay_token_budget != REPLAY_TOKEN_BUDGET
+                    || cell.comparison_case_ids != fixtures.comparison_case_ids
+                    || cell.replay_case_ids != fixtures.replay_case_ids
+                    || !matches_ids(&cell.comparison_case_ids, &fixtures.comparison)
+                    || !matches_ids(&cell.replay_case_ids, &fixtures.replay)
+                {
+                    return Err(format!("invalid fast gate cell {}", cell.neighbor).into());
+                }
+                for fixture in &fixtures.neighbors {
+                    if !exact_choice(fixture.prompt.as_deref(), fixture.prompt_ids.as_deref())
+                        || fixture.continuation_ids.is_empty()
+                    {
+                        return Err(format!(
+                            "invalid neighbor prompt or continuation in {}",
+                            cell.neighbor
+                        )
+                        .into());
+                    }
+                }
+                for (id, fixture) in &fixtures.comparison {
+                    if !exact_choice(fixture.prompt.as_deref(), fixture.prompt_ids.as_deref())
+                        || !exact_choice(
+                            fixture.reference_answer.as_deref(),
+                            fixture.reference_ids.as_deref(),
+                        )
+                        || !matches!((&fixture.expected_answer, &fixture.rubric),
+                            (Some(a), None) if !a.trim().is_empty())
+                            && !matches!((&fixture.expected_answer, &fixture.rubric),
+                                (None, Some(r)) if !r.accepted_answers.is_empty()
+                                    && r.accepted_answers.iter().all(|a| r.format.matches(a.trim())))
+                        || fixture.max_output_tokens == 0
+                        || !fixture.temperature.is_finite()
+                        || fixture.temperature <= 0.0
+                        || fixture.context_tokens == 0
+                    {
+                        return Err(
+                            format!("invalid comparison fixture {} / {id}", cell.neighbor).into(),
+                        );
+                    }
+                }
+                for (id, fixture) in &fixtures.replay {
+                    let tools = dialect::canonical_tools(&fixture.tools)?;
+                    if fixture.prompt.trim().is_empty()
+                        || fixture.turns.len() != REPLAY_ROUNDS
+                        || fixture.context_tokens == 0
+                        || fixture
+                            .turns
+                            .iter()
+                            .any(|turn| !tools.iter().any(|tool| tool.name == turn.name))
+                    {
+                        return Err(
+                            format!("invalid replay fixture {} / {id}", cell.neighbor).into()
+                        );
+                    }
+                }
+            }
+            if suite
+                .cells
+                .values()
+                .all(|cell| cell.comparison.is_empty() && cell.replay.is_empty())
+            {
+                return Err("fast gate suite has no cases".into());
+            }
+            Ok((suite, exact, lower))
+        }
+    }
+
+    fn request_context(prompt: usize, budget: usize, limit: usize, bucket: usize) -> Result<usize> {
+        let context = prompt
+            .checked_add(budget)
+            .ok_or("request context budget overflows")?;
+        let observed_bucket = precision::context_bucket(context);
+        if observed_bucket != bucket {
+            return Err(format!(
+                "request context spans bucket {observed_bucket}, expected {bucket}"
+            )
+            .into());
+        }
+        if prompt == 0 || budget == 0 || context > limit {
+            return Err("request context exceeds the fixture budget or has an empty input".into());
+        }
+        Ok(context)
+    }
+
+    fn checkpoint_quant<'a>(
+        suite: &'a Suite,
+        model: &TextModel,
+        expected: &str,
+    ) -> Result<&'a str> {
+        let fingerprint = hex_sha256(
+            &model
+                .source_weight_fingerprint()
+                .ok_or("the loaded checkpoint has no source weight fingerprint")?,
+        );
+        let mut matches = suite
+            .source_weight_fingerprints
+            .iter()
+            .filter(|(_, hash)| **hash == fingerprint);
+        match (matches.next(), matches.next()) {
+            (Some((quant, _)), None) if quant == expected => Ok(quant),
+            _ => Err(format!("checkpoint weights do not uniquely identify quantization {expected} ({fingerprint})").into()),
+        }
+    }
+
+    fn chat_tokens(result: chat::CliResult<Vec<u32>>) -> Result<Vec<u32>> {
+        result.map_err(|error| error.to_string().into())
+    }
+
+    fn prompt_ids(chat: &chat::Chat, text: Option<&str>, ids: Option<&[u32]>) -> Result<Vec<u32>> {
+        if let Some(ids) = ids {
+            Ok(ids.to_vec())
+        } else {
+            chat.prompt(text.ok_or("missing prompt")?, None, 0, false)
+                .map(|(_, ids)| ids)
+                .map_err(|error| error.to_string().into())
+        }
+    }
+
+    #[derive(Default)]
+    struct Perturbation {
+        count: usize,
+        max_ulp: u32,
+    }
+
+    impl Perturbation {
+        // Even token IDs move up and odd IDs move down. At a finite endpoint move inward.
+        fn apply(&mut self, logits: &mut [f32]) -> Result<()> {
+            fn rank(value: f32) -> i64 {
+                let magnitude = i64::from(value.to_bits() & 0x7fff_ffff);
+                if value.is_sign_negative() {
+                    -magnitude
+                } else {
+                    magnitude
+                }
+            }
+
+            for (id, value) in logits.iter_mut().enumerate() {
+                if !value.is_finite() {
+                    return Err("cannot perturb a non-finite exact logit".into());
+                }
+                let next = if id % 2 == 0 {
+                    value.next_up()
+                } else {
+                    value.next_down()
+                };
+                let next = if !next.is_finite() {
+                    if value.is_sign_positive() {
+                        value.next_down()
+                    } else {
+                        value.next_up()
+                    }
+                } else {
+                    next
+                };
+                let ulps = rank(next).abs_diff(rank(*value)) as u32;
+                self.count += usize::from(ulps != 0);
+                self.max_ulp = self.max_ulp.max(ulps);
+                *value = next;
+            }
+            Ok(())
+        }
+    }
+
+    fn score(exact: &[f32], arm: &[f32], target: u32) -> Result<(f64, f64)> {
+        let target = target as usize;
+        if exact.len() != arm.len()
+            || target >= exact.len()
+            || exact.iter().chain(arm).any(|value| !value.is_finite())
+        {
+            return Err("incompatible or non-finite teacher logits".into());
+        }
+        let normalize = |values: &[f32]| {
+            let max = f64::from(values.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let sum = values
+                .iter()
+                .map(|&value| (f64::from(value) - max).exp())
+                .sum::<f64>();
+            (max, sum.ln())
+        };
+        let (exact_max, exact_log_sum) = normalize(exact);
+        let (arm_max, arm_log_sum) = normalize(arm);
+        let exact_prob = |value| (f64::from(value) - exact_max - exact_log_sum).exp();
+        let pairs = exact.iter().copied().zip(arm.iter().copied());
+        let delta = |p, q| f64::from(q) - f64::from(p);
+        let kl = if pairs.clone().all(|(p, q)| delta(p, q).abs() < 0.125) {
+            // Center before expm1 to keep sub-FP32 KL visible in the 1-ULP control.
+            let mean = pairs
+                .clone()
+                .map(|(p, q)| exact_prob(p) * delta(p, q))
+                .sum::<f64>();
+            pairs
+                .map(|(p, q)| {
+                    let d = delta(p, q) - mean;
+                    exact_prob(p) * (d.exp_m1() - d)
+                })
+                .sum::<f64>()
+                .ln_1p()
+        } else {
+            pairs
+                .map(|(p, q)| {
+                    let p_log = f64::from(p) - exact_max - exact_log_sum;
+                    let q_log = f64::from(q) - arm_max - arm_log_sum;
+                    p_log.exp() * (p_log - q_log)
+                })
+                .sum()
+        };
+        if !kl.is_finite() || kl < -1e-6 {
+            return Err("invalid host teacher KL".into());
+        }
+        let nll = arm_max - f64::from(arm[target]) + arm_log_sum;
+        Ok((kl.max(0.0), nll))
+    }
+
+    struct Evidence<'a> {
+        quant: &'a str,
+        width: usize,
+        context_bucket: usize,
+        external_draft: bool,
+        candidate_plan: Option<&'a str>,
+        coverage: Coverage,
+        perturbation: Option<Perturbation>,
+    }
+
+    #[derive(Default)]
+    struct Coverage {
+        hits: u64,
+        fallback: bool,
+    }
+
+    impl Coverage {
+        fn observe(&mut self, hits: u64) {
+            self.hits += hits;
+            self.fallback |= hits == 0;
+        }
+
+        fn merge(&mut self, other: Self) {
+            self.hits += other.hits;
+            self.fallback |= other.fallback;
+        }
+    }
+
+    impl Evidence<'_> {
+        fn fields(&self) -> Result<Value> {
+            let applied_plan = if self.candidate_plan.is_some() {
+                self.candidate_plan.filter(|_| self.coverage.hits > 0)
+            } else {
+                Some("EXACT")
+            };
+            let mut fields = json!({
+                "observed_W": self.width,
+                "observed_quant": self.quant,
+                "observed_context_bucket": self.context_bucket,
+                "observed_external_draft": self.external_draft,
+                "applied_plan": applied_plan,
+            });
+            if self.candidate_plan.is_some() {
+                fields["coverage_hits"] = json!(self.coverage.hits);
+                fields["stock_fallback"] = json!(self.coverage.fallback || self.coverage.hits == 0);
+            }
+            if let Some(ulp) = &self.perturbation {
+                if ulp.count == 0 || ulp.max_ulp != 1 {
+                    return Err(
+                        "the one-ULP arm needs a nonzero count of exactly one-ULP changes".into(),
+                    );
+                }
+                fields["ulp_perturbations"] = json!(ulp.count);
+                fields["max_perturbation_ulp"] = json!(ulp.max_ulp);
+            }
+            Ok(fields)
+        }
+
+        fn row(&self, data: Value) -> Result<Value> {
+            let mut row = self.fields()?;
+            row.as_object_mut()
+                .unwrap()
+                .extend(data.as_object().unwrap().clone());
+            Ok(row)
+        }
+    }
+
+    struct NeighborTokens {
+        prompt: Vec<u32>,
+        continuation: Vec<u32>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Arm<'a> {
+        gate: &'a Gate,
+        quant: &'a str,
+        candidate_plan: Option<&'a str>,
+        one_ulp: bool,
+    }
+
+    impl Arm<'_> {
+        fn plan(&self) -> Result<Plan> {
+            let model = self.gate.model()?;
+            Ok(if self.candidate_plan.is_some() {
+                PLAN.admit_dsv41_verify_nax(model.kind(), model.has_dsv41_verify_nax())
+            } else {
+                Plan::EXACT
+            })
+        }
+
+        fn evidence(&self, context_bucket: usize) -> Result<Evidence<'_>> {
+            Ok(Evidence {
+                quant: self.quant,
+                width: 1,
+                context_bucket,
+                external_draft: self.gate.model()?.dflash2_loaded(),
+                candidate_plan: self.candidate_plan,
+                coverage: Coverage::default(),
+                perturbation: self.one_ulp.then(Perturbation::default),
+            })
+        }
+    }
+
+    struct Batch<'a> {
+        arm: &'a Arm<'a>,
+        sessions: Vec<TextSession<'a>>,
+        neighbors: &'a [NeighborTokens],
+        tick: usize,
+    }
+
+    struct DecodeTick {
+        token: u32,
+        width: usize,
+        hits: u64,
+    }
+
+    impl<'a> Batch<'a> {
+        fn new(
+            arm: &'a Arm<'a>,
+            neighbors: &'a [NeighborTokens],
+            prompt: &[u32],
+            context: usize,
+            neighbor_budget: usize,
+        ) -> Result<(Self, Vec<f32>)> {
+            let mut batch = Self {
+                arm,
+                sessions: Vec::with_capacity(neighbors.len() + 1),
+                neighbors,
+                tick: 0,
+            };
+            let (victim, logits) = batch.prefill(prompt, context)?;
+            batch.sessions.push(victim);
+            for lane in neighbors {
+                let context = lane
+                    .prompt
+                    .len()
+                    .checked_add(neighbor_budget)
+                    .ok_or("neighbor context budget overflows")?;
+                batch.sessions.push(batch.prefill(&lane.prompt, context)?.0);
+            }
+            Ok((batch, logits))
+        }
+
+        fn prefill(&self, prompt: &[u32], context: usize) -> Result<(TextSession<'a>, Vec<f32>)> {
+            let mut session = self.arm.gate.session(context, self.arm.plan()?)?;
+            let logits = session.prefill(prompt)?.logits;
+            Ok((session, logits))
+        }
+
+        fn replace_victim(&mut self, prompt: &[u32], context: usize) -> Result<Vec<f32>> {
+            drop(self.sessions.remove(0));
+            let (session, logits) = self.prefill(prompt, context)?;
+            self.sessions.insert(0, session);
+            Ok(logits)
+        }
+
+        fn decode(
+            &mut self,
+            token: u32,
+            capture: Option<i32>,
+            sampling: &SamplingSpec,
+        ) -> Result<DecodeTick> {
+            let inputs = std::iter::once(token).chain(
+                self.neighbors
+                    .iter()
+                    .map(|lane| lane.continuation[self.tick % lane.continuation.len()]),
+            );
+            let mut lanes: Vec<_> = self.sessions.iter_mut().zip(inputs).collect();
+            let width = lanes.len();
+            let prior = dsv41_verify_nax_hits();
+            let token = if sampling.is_greedy_unconstrained() {
+                self.arm.gate.batch_decode(&mut lanes, None, capture)?[0]
+            } else {
+                let greedy = SamplingSpec::default();
+                let reads: Vec<_> = std::iter::once((sampling, None))
+                    .chain(std::iter::repeat_n((&greedy, None), width - 1))
+                    .collect();
+                self.arm
+                    .gate
+                    .model()?
+                    .decode_sampled_batch(&mut lanes, &reads)?
+                    .into_iter()
+                    .collect::<std::result::Result<Vec<_>, _>>()?[0]
+            };
+            let hits = dsv41_verify_nax_hits().wrapping_sub(prior);
+            if (self.arm.candidate_plan.is_none() || !sampling.is_greedy_unconstrained())
+                && hits != 0
+            {
+                return Err("an exact decode unexpectedly launched verify NAX".into());
+            }
+            self.tick += 1;
+            Ok(DecodeTick { token, width, hits })
+        }
+    }
+
+    fn peek_exact(session: &mut TextSession<'_>, token: u32) -> Result<Vec<f32>> {
+        // Read the row-exact victim scores before committing this input to the batch.
+        let mark = session.savepoint()?;
+        let readout = session.decode(token)?;
+        session.rollback(mark)?;
+        session.commit(mark)?;
+        Ok(readout.logits)
+    }
+
+    fn encode_neighbors(chat: &chat::Chat, fixtures: &[Neighbor]) -> Result<Vec<NeighborTokens>> {
+        fixtures
+            .iter()
+            .map(|fixture| {
+                Ok(NeighborTokens {
+                    prompt: prompt_ids(
+                        chat,
+                        fixture.prompt.as_deref(),
+                        fixture.prompt_ids.as_deref(),
+                    )?,
+                    continuation: fixture.continuation_ids.clone(),
+                })
+            })
+            .collect()
+    }
+
+    // This file has one FP32 row per reference token in matrix order. Unlink it
+    // immediately so errors, interruption and process exit cannot leave logits behind.
+    fn reference_spool() -> Result<File> {
+        let pattern = env::temp_dir().join("vesperforge-fast-gate-XXXXXX");
+        let mut name = CString::new(pattern.as_os_str().as_bytes())?.into_bytes_with_nul();
+        // mkstemp replaces the six trailing Xs and opens the new file with mode 0600.
+        let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if unsafe { libc::unlink(name.as_ptr().cast()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(file)
+    }
+
+    fn write_reference(spool: &mut impl Write, bytes: &mut Vec<u8>, logits: &[f32]) -> Result<()> {
+        bytes.clear();
+        bytes.extend(logits.iter().flat_map(|logit| logit.to_le_bytes()));
+        spool.write_all(bytes)?;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Totals {
+        kl: f64,
+        nll: f64,
+    }
+
+    impl Totals {
+        fn add(&mut self, (kl, nll): (f64, f64)) {
+            self.kl += kl;
+            self.nll += nll;
+        }
+    }
+
+    struct ComparisonWork<'a> {
+        fixture: &'a Comparison,
+        prompt: Vec<u32>,
+        targets: Vec<u32>,
+        context: usize,
+    }
+
+    impl<'a> ComparisonWork<'a> {
+        fn new(fixture: &'a Comparison, chat: &chat::Chat, bucket: usize) -> Result<Self> {
+            let prompt = prompt_ids(
+                chat,
+                fixture.prompt.as_deref(),
+                fixture.prompt_ids.as_deref(),
+            )?;
+            let targets = match &fixture.reference_ids {
+                Some(ids) => ids.clone(),
+                None => chat_tokens(
+                    chat.encode_dialect_text(fixture.reference_answer.as_deref().unwrap()),
+                )?,
+            };
+            if targets.len() < 2 {
+                return Err(
+                    "comparison needs a target scored by candidate decode after prefill".into(),
+                );
+            }
+            if targets.len() > fixture.max_output_tokens {
+                return Err(
+                    "comparison reference answer exceeds the requested output budget".into(),
+                );
+            }
+            let context = request_context(
+                prompt.len(),
+                fixture.max_output_tokens,
+                fixture.context_tokens,
+                bucket,
+            )?;
+            Ok(Self {
+                fixture,
+                prompt,
+                targets,
+                context,
+            })
+        }
+
+        fn validate(&self, model: &TextModel, neighbors: &[NeighborTokens]) -> Result<()> {
+            validate_work(
+                model,
+                self.context,
+                &self.prompt,
+                self.fixture.max_output_tokens,
+                neighbors,
+            )?;
+            if self
+                .targets
+                .iter()
+                .any(|&id| id as usize >= model.vocab_size())
+            {
+                return Err("out-of-vocabulary reference answer".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn exact_teacher(
+        exact: &Arm<'_>,
+        candidate: &Arm<'_>,
+        work: &ComparisonWork<'_>,
+        neighbors: &[NeighborTokens],
+        perturbation: &mut Perturbation,
+        coverage: &mut Coverage,
+        spool: &mut impl Write,
+    ) -> Result<[Totals; 3]> {
+        let mut exact = exact.gate.session(work.context, Plan::EXACT)?;
+        let exact_seed = exact.prefill(&work.prompt)?.logits;
+        let (mut candidate, candidate_seed) = Batch::new(
+            candidate,
+            neighbors,
+            &work.prompt,
+            work.context,
+            work.fixture.max_output_tokens,
+        )?;
+        let mut totals: [Totals; 3] = std::array::from_fn(|_| Totals::default());
+        let mut bytes = Vec::new();
+        let mut reference = |logits: &[f32], target| -> Result<()> {
+            write_reference(spool, &mut bytes, logits)?;
+            totals[0].add(score(logits, logits, target)?);
+            let mut perturbed = logits.to_vec();
+            perturbation.apply(&mut perturbed)?;
+            totals[1].add(score(logits, &perturbed, target)?);
+            Ok(())
+        };
+
+        let first = work.targets[0];
+        let mut candidate_total = Totals::default();
+        candidate_total.add(score(&exact_seed, &candidate_seed, first)?);
+        reference(&exact_seed, first)?;
+        let greedy = SamplingSpec::default();
+        for pair in work.targets.windows(2) {
+            let (token, target) = (pair[0], pair[1]);
+            reference(&peek_exact(&mut exact, token)?, target)?;
+            exact.decode_greedy_capture(token, 0)?;
+            let tick = candidate.decode(token, Some(1), &greedy)?;
+            coverage.observe(tick.hits);
+            let stats = TextSession::compare_captured(
+                &mut exact,
+                &mut candidate.sessions[0],
+                Some(target),
+            )?;
+            if stats.finite == 0
+                || !stats.kl_full.is_finite()
+                || stats.kl_full < -1e-6
+                || !stats.nll_cand.is_finite()
+                || stats.nll_cand < 0.0
+            {
+                return Err("invalid device teacher comparison".into());
+            }
+            candidate_total.add((f64::from(stats.kl_full.max(0.0)), f64::from(stats.nll_cand)));
+        }
+        if coverage.hits == 0 {
+            return Err("no reference token was scored by candidate verify NAX".into());
+        }
+        totals[2] = candidate_total;
+        Ok(totals)
+    }
+
+    fn lower_teacher(
+        arm: &Arm<'_>,
+        work: &ComparisonWork<'_>,
+        spool: &mut impl Read,
+    ) -> Result<Totals> {
+        let mut lower = arm.gate.session(work.context, Plan::EXACT)?;
+        let mut logits = lower.prefill(&work.prompt)?.logits;
+        let mut bytes = vec![
+            0;
+            logits
+                .len()
+                .checked_mul(4)
+                .ok_or("reference logit row size overflows")?
+        ];
+        let mut exact = vec![0.0; logits.len()];
+        let mut totals = Totals::default();
+        for (index, &target) in work.targets.iter().enumerate() {
+            if index != 0 {
+                logits = lower.decode(work.targets[index - 1])?.logits;
+            }
+            spool.read_exact(&mut bytes)?;
+            for (logit, bytes) in exact.iter_mut().zip(bytes.chunks_exact(4)) {
+                *logit = f32::from_le_bytes(bytes.try_into().unwrap());
+            }
+            totals.add(score(&exact, &logits, target)?);
+        }
+        Ok(totals)
+    }
+
+    fn timed_decode(
+        arm: &Arm<'_>,
+        work: &ComparisonWork<'_>,
+        neighbors: &[NeighborTokens],
+    ) -> Result<(f64, usize, Coverage)> {
+        let (mut batch, _) = Batch::new(
+            arm,
+            neighbors,
+            &work.prompt,
+            work.context,
+            work.fixture.max_output_tokens,
+        )?;
+        let greedy = SamplingSpec::default();
+        let inputs = &work.targets[..work.targets.len() - 1];
+        let marks = batch
+            .sessions
+            .iter_mut()
+            .map(TextSession::savepoint)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        batch.decode(inputs[0], None, &greedy)?;
+        for (session, mark) in batch.sessions.iter_mut().zip(marks) {
+            session.rollback(mark)?;
+            session.commit(mark)?;
+        }
+        batch.tick = 0;
+        let arbiter = WiredLimitArbiter::global();
+        arbiter.sync_before_unload()?;
+        let mut coverage = Coverage::default();
+        let mut width = 1;
+        let begin = Instant::now();
+        for &token in inputs {
+            let tick = batch.decode(token, None, &greedy)?;
+            width = tick.width;
+            coverage.observe(tick.hits);
+        }
+        arbiter.sync_before_unload()?;
+        let speed = inputs.len() as f64 / begin.elapsed().as_secs_f64();
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err("invalid comparison time".into());
+        }
+        Ok((speed, width, coverage))
+    }
+
+    struct Generation {
+        ids: Vec<u32>,
+        stop: StopReason,
+        coverage: Coverage,
+    }
+
+    fn draw(
+        logits: &mut [f32],
+        sampling: &SamplingSpec,
+        pos: usize,
+        evidence: &mut Evidence<'_>,
+    ) -> Result<u32> {
+        if let Some(perturbation) = &mut evidence.perturbation {
+            perturbation.apply(logits)?;
+        }
+        Ok(reference_sample(
+            logits,
+            &SampleParams::new(sampling, pos as u64),
+            None,
+        )?)
+    }
+
+    impl Batch<'_> {
+        fn generate(
+            &mut self,
+            mut logits: Vec<f32>,
+            limit: usize,
+            sampling: &SamplingSpec,
+            eos: &[u32],
+            evidence: &mut Evidence<'_>,
+            mut stop_after: impl FnMut(u32) -> Result<bool>,
+        ) -> Result<Generation> {
+            if limit == 0 || limit > self.sessions[0].context_left() {
+                return Err("generation budget exceeds the prepared victim context".into());
+            }
+            let mut ids = Vec::new();
+            let mut coverage = Coverage::default();
+            if !sampling.is_greedy_unconstrained() {
+                for session in &mut self.sessions {
+                    session.set_plan(session.plan().for_sampled_decode())?;
+                }
+            }
+            let mut token = draw(&mut logits, sampling, self.sessions[0].consumed(), evidence)?;
+            let stop = loop {
+                ids.push(token);
+                if eos.contains(&token) {
+                    break StopReason::EndTurn;
+                }
+                if stop_after(token)? {
+                    break StopReason::ToolCalls;
+                }
+                if ids.len() == limit {
+                    break StopReason::MaxOutputTokens;
+                }
+                let exact = evidence
+                    .perturbation
+                    .is_some()
+                    .then(|| peek_exact(&mut self.sessions[0], token))
+                    .transpose()?;
+                let next = self.decode(token, None, sampling)?;
+                evidence.width = evidence.width.max(next.width);
+                if sampling.is_greedy_unconstrained() {
+                    coverage.observe(next.hits);
+                }
+                token = match exact {
+                    Some(mut logits) => {
+                        draw(&mut logits, sampling, self.sessions[0].consumed(), evidence)?
+                    }
+                    None => next.token,
+                };
+            };
+            Ok(Generation {
+                ids,
+                stop,
+                coverage,
+            })
+        }
+    }
+
+    fn validate_work(
+        model: &TextModel,
+        context: usize,
+        prompt: &[u32],
+        neighbor_budget: usize,
+        neighbors: &[NeighborTokens],
+    ) -> Result<()> {
+        let valid_ids = |ids: &[u32]| {
+            !ids.is_empty() && ids.iter().all(|&id| (id as usize) < model.vocab_size())
+        };
+        if context > model.max_context()
+            || !valid_ids(prompt)
+            || neighbors.iter().any(|lane| {
+                !valid_ids(&lane.prompt)
+                    || !valid_ids(&lane.continuation)
+                    || lane
+                        .prompt
+                        .len()
+                        .checked_add(neighbor_budget)
+                        .is_none_or(|size| size > model.max_context())
+            })
+        {
+            return Err(
+                "fixture tokens or context budget are outside the checkpoint limits".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn grade(fixture: &Comparison, text: &str) -> (bool, bool) {
+        let text = text.trim();
+        match &fixture.rubric {
+            Some(rubric) => (
+                rubric
+                    .accepted_answers
+                    .iter()
+                    .any(|answer| answer.trim() == text),
+                rubric.format.matches(text),
+            ),
+            None => (
+                fixture.expected_answer.as_ref().unwrap().trim() == text,
+                AnswerFormat::Text.matches(text),
+            ),
+        }
+    }
+
+    fn comparison_observation(
+        arm: &Arm<'_>,
+        work: &ComparisonWork<'_>,
+        chat: &chat::Chat,
+        neighbors: &[NeighborTokens],
+        seeds: &[u64],
+        mut evidence: Evidence<'_>,
+        totals: Totals,
+    ) -> Result<Value> {
+        let (speed, width, timing) = timed_decode(arm, work, neighbors)?;
+        evidence.width = width;
+        let generate = |sampling: &SamplingSpec,
+                        evidence: &mut Evidence<'_>|
+         -> Result<(bool, bool)> {
+            let budget = work.fixture.max_output_tokens;
+            let (mut batch, logits) =
+                Batch::new(arm, neighbors, &work.prompt, work.context, budget)?;
+            let generation =
+                batch.generate(logits, budget, sampling, chat.eos_ids(), evidence, |_| {
+                    Ok(false)
+                })?;
+            // Generation can fall back independently of teacher scoring and timing.
+            // Only the teacher contributes to the reported coverage hit count.
+            evidence.coverage.fallback |= generation.coverage.fallback;
+            let end = generation.ids.len() - usize::from(generation.stop == StopReason::EndTurn);
+            let text = chat
+                .tokenizer
+                .decode(&generation.ids[..end], true)
+                .map_err(|error| error.to_string())?;
+            Ok(grade(work.fixture, &text))
+        };
+        let (task_correct, format_ok) = generate(&SamplingSpec::default(), &mut evidence)?;
+        let sampled = seeds
+            .iter()
+            .map(|&seed| {
+                let spec = SamplingSpec {
+                    seed,
+                    temperature: work.fixture.temperature,
+                    ..SamplingSpec::default()
+                };
+                let (correct, format) = generate(&spec, &mut evidence)?;
+                Ok(match (correct, format) {
+                    (_, false) => "bad_format",
+                    (false, true) => "wrong",
+                    (true, true) => "correct",
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tokens = work.targets.len() as f64;
+        if !totals.kl.is_finite() || !totals.nll.is_finite() {
+            return Err("invalid comparison score".into());
+        }
+        let mut row = evidence.row(json!({
+            "kl": totals.kl / tokens, "nll": totals.nll / tokens, "speed": speed,
+            "task_correct": task_correct, "format_ok": format_ok, "sampled": sampled,
+        }))?;
+        if arm.candidate_plan.is_some() {
+            row["speed_coverage_hits"] = json!(timing.hits);
+            row["speed_stock_fallback"] = json!(timing.fallback);
+            row["stock_fallback"] = json!(evidence.coverage.fallback || timing.fallback);
+        }
+        Ok(row)
+    }
+
+    #[derive(Serialize)]
+    struct Turn {
+        parsed: bool,
+        args_match: bool,
+    }
+
+    #[derive(Serialize)]
+    struct ReplayResult {
+        tokens: usize,
+        terminated: bool,
+        turns: Vec<Turn>,
+    }
+
+    fn play_replay(
+        fixture: &Replay,
+        dialect: &Dialect,
+        bucket: usize,
+        render: impl Fn(&[Value]) -> Result<Vec<u32>>,
+        mut generate: impl FnMut(
+            &[u32],
+            usize,
+            usize,
+            &mut dyn FnMut(u32, &[u8]) -> Step,
+        ) -> Result<Generation>,
+    ) -> Result<ReplayResult> {
+        let tools = dialect::canonical_tools(&fixture.tools)?;
+        let dsml_token = dialect.ids.deepseek41.as_ref().and_then(|ids| ids.dsml);
+        let mut messages = Vec::new();
+        if let Some(system) = &fixture.system {
+            messages.push(json!({"role": "system", "content": system}));
+        }
+        messages.push(json!({"role": "user", "content": fixture.prompt}));
+        let mut result = ReplayResult {
+            tokens: 0,
+            terminated: false,
+            turns: Vec::with_capacity(REPLAY_ROUNDS),
+        };
+        // The final turn sees the twentieth tool result and must end without another call.
+        for expected in fixture.turns.iter().map(Some).chain(std::iter::once(None)) {
+            let budget = REPLAY_TOKEN_BUDGET - result.tokens;
+            if budget == 0 {
+                break;
+            }
+            let prompt = render(&messages)?;
+            let context = request_context(prompt.len(), budget, fixture.context_tokens, bucket)?;
+            let mut parser = StreamParser::new(ParserConfig {
+                dialect: dialect.clone(),
+                tools: tools.clone(),
+                starts_in_reasoning: false,
+                reasoning_prefix: Vec::new(),
+                parallel_tool_calls: false,
+                tools_enabled: true,
+                call_id_prefix: format!("call_{}", result.turns.len()),
+            });
+            let mut terminal_bytes = Vec::new();
+            let generation = generate(&prompt, context, budget, &mut |id, bytes| {
+                let bytes = if bytes.is_empty() && dsml_token == Some(id) {
+                    "｜DSML｜".as_bytes()
+                } else {
+                    bytes
+                };
+                if expected.is_none() {
+                    terminal_bytes.extend_from_slice(bytes);
+                }
+                parser.push(id, bytes)
+            })?;
+            if generation.ids.is_empty() || generation.ids.len() > budget {
+                return Err("replay generated an invalid token count".into());
+            }
+            result.tokens += generation.ids.len();
+            let eos = generation
+                .ids
+                .last()
+                .copied()
+                .filter(|id| dialect.ids.stop.contains(id));
+            if let Some(id) = eos {
+                // The parser rejects a stop control inside an open DSML envelope,
+                // including one with no invocation or text between its opener and EOS.
+                parser.push(id, &[]);
+            }
+            let outcome = parser.finish(eos, generation.stop);
+            let Some(expected) = expected else {
+                // A closed empty calls envelope has no tool calls or parser errors.
+                let has_envelope = ["<｜DSML｜ calls>", "</｜DSML｜ calls>"]
+                    .iter()
+                    .any(|marker| {
+                        terminal_bytes
+                            .windows(marker.len())
+                            .any(|bytes| bytes == marker.as_bytes())
+                    });
+                result.terminated = !has_envelope
+                    && generation.stop == StopReason::EndTurn
+                    && eos.is_some()
+                    && outcome.tool_calls.is_empty()
+                    && outcome.errors.is_empty();
+                break;
+            };
+            let call = outcome.tool_calls.first();
+            let parsed = outcome.tool_calls.len() == 1 && outcome.errors.is_empty();
+            let args_match = parsed
+                && call.is_some_and(|call| {
+                    call.name == expected.name
+                        && serde_json::from_str::<serde_json::Map<String, Value>>(
+                            &call.arguments_json,
+                        )
+                        .is_ok_and(|arguments| arguments == expected.arguments)
+                });
+            result.turns.push(Turn { parsed, args_match });
+            if !args_match {
+                break;
+            }
+            let call = call.unwrap();
+            messages.push(json!({
+                "role": "assistant", "content": outcome.content, "reasoning_content": outcome.reasoning,
+                "tool_calls": [{
+                    "id": call.call_id, "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments_json},
+                }],
+            }));
+            messages.push(
+                json!({"role": "tool", "tool_call_id": call.call_id, "content": expected.result}),
+            );
+        }
+        Ok(result)
+    }
+
+    fn replay(
+        fixture: &Replay,
+        arm: &Arm<'_>,
+        chat: &chat::Chat,
+        neighbors: &[NeighborTokens],
+        bucket: usize,
+    ) -> Result<Value> {
+        let kind = DialectKind::DeepSeek41;
+        let ids = ControlIds::resolve(
+            kind,
+            |token| chat.tokenizer.token_to_id(token),
+            chat.eos_ids(),
+        )?;
+        let dialect = Dialect::new(kind, ids)?;
+        let render = |messages: &[Value]| {
+            let prompt = chat::render_deepseek41(
+                messages,
+                Some(&fixture.tools),
+                Some(false),
+                None,
+                true,
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+            chat_tokens(chat.encode_deepseek41_prompt(&prompt))
+        };
+        let mut batch = None::<Batch<'_>>;
+        let mut evidence = arm.evidence(bucket)?;
+        let greedy = SamplingSpec::default();
+        let result = play_replay(
+            fixture,
+            &dialect,
+            bucket,
+            render,
+            |prompt, context, budget, feed| {
+                validate_work(
+                    arm.gate.model()?,
+                    context,
+                    prompt,
+                    REPLAY_TOKEN_BUDGET,
+                    neighbors,
+                )?;
+                let logits = match &mut batch {
+                    Some(batch) => batch.replace_victim(prompt, context)?,
+                    slot @ None => {
+                        let (new, logits) =
+                            Batch::new(arm, neighbors, prompt, context, REPLAY_TOKEN_BUDGET)?;
+                        *slot = Some(new);
+                        logits
+                    }
+                };
+                evidence.context_bucket = precision::context_bucket(context);
+                let mut generation = batch.as_mut().unwrap().generate(
+                    logits,
+                    budget,
+                    &greedy,
+                    chat.eos_ids(),
+                    &mut evidence,
+                    |id| {
+                        let bytes = chat.tokenizer.raw_token_bytes(id).unwrap_or_default();
+                        Ok(feed(id, &bytes) == Step::StopAfterFirstCall)
+                    },
+                )?;
+                evidence
+                    .coverage
+                    .merge(std::mem::take(&mut generation.coverage));
+                Ok(generation)
+            },
+        )?;
+        evidence.row(serde_json::to_value(result)?)
+    }
+
+    fn record(
+        neighbor: &str,
+        id: &str,
+        arms: [Value; 4],
+        reference_tokens: Option<usize>,
+    ) -> Value {
+        let arms = ARMS.into_iter().zip(arms).collect::<BTreeMap<_, _>>();
+        let kind = if reference_tokens.is_some() {
+            "comparison"
+        } else {
+            "replay"
+        };
+        let mut row = json!({"kind": kind, "neighbor": neighbor, "case_id": id, "arms": arms});
+        if let Some(tokens) = reference_tokens {
+            row["reference_tokens"] = json!(tokens);
+        }
+        row
+    }
+
+    fn load(path: PathBuf, width: usize) -> Result<Gate> {
+        let model = TextModel::load_deepseek41_with_mtp(&path, width, None, Some(false))?;
+        Ok(Gate {
+            model_path: path,
+            sparse_nax: false,
+            wired_limit: None,
+            model: OnceCell::from(model),
+            chat: None,
+            plan: PLAN,
+            draft: None,
+            rows: 0,
+            verify_steps: Cell::new(0),
+            max_verify_rows: Cell::new(0),
+        })
+    }
+
+    fn with_checkpoint<T>(
+        path: PathBuf,
+        width: usize,
+        resident_sessions: usize,
+        observe: impl FnOnce(&Gate) -> Result<T>,
+    ) -> Result<T> {
+        let arbiter = WiredLimitArbiter::global();
+        let mut wired = load_policy::configure_deepseek41_wired_with_mtp(
+            &path,
+            resident_sessions,
+            Some(false),
+        )?;
+        let mut cache = arbiter.cache_lease(4 << 30)?;
+        let gate = load(path, width)?;
+        let result = observe(&gate);
+        let drained = arbiter.sync_before_unload();
+        drop(gate);
+        // Retiring the wired lease fences GPU work and clears cached allocations.
+        let cache_released = cache.finish();
+        let wired_released = wired.finish();
+        drained?;
+        cache_released?;
+        wired_released?;
+        result
+    }
+
+    fn shared_chat(exact: &Path, lower: &Path) -> Result<chat::Chat> {
+        fn read_json(path: &Path) -> Result<Option<Value>> {
+            match File::open(path) {
+                Ok(file) => Ok(Some(serde_json::from_reader(BufReader::new(file))?)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        fn hf_tokenizer_json(path: &Path) -> Result<Option<Value>> {
+            match read_json(&path.join("tokenizer.json"))? {
+                Some(json) => Ok(Some(json)),
+                None => read_json(&path.join("tokenizer-compat/tokenizer.json")),
+            }
+        }
+
+        for metadata in ["tokenizer_config.json", "generation_config.json"] {
+            if read_json(&exact.join(metadata))? != read_json(&lower.join(metadata))? {
+                return Err(format!("the checkpoints use different {metadata}").into());
+            }
+        }
+        let chat = chat::Chat::load(exact).map_err(|error| error.to_string())?;
+        let lower_chat = chat::Chat::load(lower).map_err(|error| error.to_string())?;
+        let vocab_matches = match (&chat.tokenizer, &lower_chat.tokenizer) {
+            (
+                chat::ChatTokenizer::Hf(exact_tokenizer),
+                chat::ChatTokenizer::Hf(lower_tokenizer),
+            ) => {
+                let exact_json =
+                    hf_tokenizer_json(exact)?.ok_or("missing exact HF tokenizer.json")?;
+                let lower_json =
+                    hf_tokenizer_json(lower)?.ok_or("missing lower HF tokenizer.json")?;
+                if exact_json != lower_json {
+                    return Err(
+                        "the checkpoints use different HF tokenizer.json configurations".into(),
+                    );
+                }
+                exact_tokenizer.get_vocab(true) == lower_tokenizer.get_vocab(true)
+            }
+            (chat::ChatTokenizer::Tiktoken(_), chat::ChatTokenizer::Tiktoken(_)) => {
+                fs::read(exact.join("tiktoken.model"))? == fs::read(lower.join("tiktoken.model"))?
+            }
+            _ => false,
+        };
+        if !vocab_matches || chat.eos_ids() != lower_chat.eos_ids() {
+            return Err("checkpoint tokenizer vocabularies or stop tokens differ".into());
+        }
+        Ok(chat)
+    }
+
+    enum Case<'a> {
+        Comparison(&'a Comparison),
+        Replay(&'a Replay),
+    }
+
+    fn for_cases(
+        matrix: &Matrix,
+        suite: &Suite,
+        chat: &chat::Chat,
+        mut observe: impl FnMut(&str, &str, &[NeighborTokens], Case<'_>) -> Result<()>,
+    ) -> Result<()> {
+        for cell in &matrix.cells {
+            let fixtures = &suite.cells[&cell.neighbor];
+            let neighbors = encode_neighbors(chat, &fixtures.neighbors)?;
+            for id in &cell.comparison_case_ids {
+                observe(
+                    &cell.neighbor,
+                    id,
+                    &neighbors,
+                    Case::Comparison(&fixtures.comparison[id]),
+                )
+                .map_err(|error| format!("comparison {} / {id}: {error}", cell.neighbor))?;
+            }
+            for id in &cell.replay_case_ids {
+                observe(
+                    &cell.neighbor,
+                    id,
+                    &neighbors,
+                    Case::Replay(&fixtures.replay[id]),
+                )
+                .map_err(|error| format!("replay {} / {id}: {error}", cell.neighbor))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(input: impl BufRead, mut output: impl Write) -> Result<()> {
+        let request: Request = serde_json::from_reader(input)?;
+        let (suite, exact_path, lower_path) = request.validate()?;
+        let matrix = &request.matrix;
+        let scope = &matrix.scope;
+        let bucket = scope.context_bucket;
+        let chat = shared_chat(&exact_path, &lower_path)?;
+        let mut spool = reference_spool()?;
+        let mut rows = Vec::new();
+
+        let width = scope.exact_width;
+        // Teacher scoring needs one exact victim alongside the candidate batch.
+        let exact_vocab = with_checkpoint(exact_path, width, width + 1, |gate| {
+            let model = gate.model()?;
+            let quant = checkpoint_quant(&suite, model, &scope.quant)?;
+            let exact = Arm {
+                gate,
+                quant,
+                candidate_plan: None,
+                one_ulp: false,
+            };
+            let one_ulp = Arm {
+                one_ulp: true,
+                ..exact
+            };
+            let candidate = Arm {
+                candidate_plan: Some(&scope.candidate_plan),
+                ..exact
+            };
+            let mut reference = BufWriter::new(&mut spool);
+            for_cases(matrix, &suite, &chat, |neighbor, id, neighbors, case| {
+                let row = match case {
+                    Case::Comparison(fixture) => {
+                        let work = ComparisonWork::new(fixture, &chat, bucket)?;
+                        work.validate(model, neighbors)?;
+                        let observed_bucket = precision::context_bucket(work.context);
+                        let exact_evidence = exact.evidence(observed_bucket)?;
+                        let mut ulp_evidence = one_ulp.evidence(observed_bucket)?;
+                        let mut candidate_evidence = candidate.evidence(observed_bucket)?;
+                        let [e, u, c] = exact_teacher(
+                            &exact,
+                            &candidate,
+                            &work,
+                            neighbors,
+                            ulp_evidence.perturbation.as_mut().unwrap(),
+                            &mut candidate_evidence.coverage,
+                            &mut reference,
+                        )?;
+                        let observe = |arm: &Arm<'_>, evidence, totals| {
+                            comparison_observation(
+                                arm,
+                                &work,
+                                &chat,
+                                neighbors,
+                                &scope.sampling_seeds,
+                                evidence,
+                                totals,
+                            )
+                        };
+                        record(
+                            neighbor,
+                            id,
+                            [
+                                observe(&exact, exact_evidence, e)?,
+                                Value::Null,
+                                observe(&one_ulp, ulp_evidence, u)?,
+                                observe(&candidate, candidate_evidence, c)?,
+                            ],
+                            Some(work.targets.len()),
+                        )
+                    }
+                    Case::Replay(fixture) => {
+                        let observe =
+                            |arm: &Arm<'_>| replay(fixture, arm, &chat, neighbors, bucket);
+                        record(
+                            neighbor,
+                            id,
+                            [
+                                observe(&exact)?,
+                                Value::Null,
+                                observe(&one_ulp)?,
+                                observe(&candidate)?,
+                            ],
+                            None,
+                        )
+                    }
+                };
+                rows.push(row);
+                Ok(())
+            })?;
+            reference.flush()?;
+            Ok(model.vocab_size())
+        })?;
+
+        spool.rewind()?;
+        with_checkpoint(lower_path, width, width, |gate| {
+            let model = gate.model()?;
+            let quant = checkpoint_quant(&suite, model, &scope.lower_quant)?;
+            if model.vocab_size() != exact_vocab {
+                return Err("checkpoint model vocabularies differ".into());
+            }
+            let lower = Arm {
+                gate,
+                quant,
+                candidate_plan: None,
+                one_ulp: false,
+            };
+            let mut reference = BufReader::new(&mut spool);
+            let mut receipts = rows.iter_mut();
+            for_cases(matrix, &suite, &chat, |_, _, neighbors, case| {
+                let row = receipts.next().ok_or("missing phase A observation")?;
+                row["arms"]["lower_quant"] = match case {
+                    Case::Comparison(fixture) => {
+                        let work = ComparisonWork::new(fixture, &chat, bucket)?;
+                        work.validate(model, neighbors)?;
+                        let evidence = lower.evidence(precision::context_bucket(work.context))?;
+                        let totals = lower_teacher(&lower, &work, &mut reference)?;
+                        comparison_observation(
+                            &lower,
+                            &work,
+                            &chat,
+                            neighbors,
+                            &scope.sampling_seeds,
+                            evidence,
+                            totals,
+                        )?
+                    }
+                    Case::Replay(fixture) => replay(fixture, &lower, &chat, neighbors, bucket)?,
+                };
+                Ok(())
+            })?;
+            if !reference.fill_buf()?.is_empty() || receipts.next().is_some() {
+                return Err("unpaired phase A observations".into());
+            }
+            Ok(())
+        })?;
+        for row in rows {
+            writeln!(output, "{row}")?;
+        }
+        output.flush()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn envelope() -> Value {
+            let mut cells = BTreeMap::new();
+            let mut matrix_cells = Vec::new();
+            for neighbor in NEIGHBORS {
+                let comparison = if neighbor == "short_answer" {
+                    json!({"answer": {"prompt_ids": (16..52).collect::<Vec<_>>(), "reference_ids": [60, 61],
+                        "expected_answer": "token24", "context_tokens": 256,
+                        "max_output_tokens": 2, "temperature": 0.8}})
+                } else {
+                    json!({})
+                };
+                let ids: Vec<_> = comparison.as_object().unwrap().keys().collect();
+                matrix_cells.push(json!({
+                    "neighbor": neighbor, "neighbor_lanes": 15, "victim_lanes": 1,
+                    "comparison_case_ids": ids, "replay_case_ids": [], "sampling_seeds": [7, 8],
+                    "replay_rounds": 20, "replay_token_budget": 4096,
+                    "comparison_cases_min": 299, "replays_min": 1,
+                }));
+                cells.insert(neighbor, json!({
+                    "comparison_case_ids": ids, "replay_case_ids": [], "comparison": comparison,
+                    "replay": {}, "neighbors": vec![json!({"prompt_ids": [30, 31], "continuation_ids": [32, 33]}); 15],
+                }));
+            }
+            let suite = json!({
+                "quant_ladder": ["q6", "q4"], "source_weight_fingerprints": {}, "cells": cells,
+            })
+            .to_string();
+            let mut arms = BTreeMap::new();
+            for arm in ARMS {
+                let candidate = (arm == "candidate").then_some("C_DS41_VERIFY_NAX");
+                let lower = arm == "lower_quant";
+                let precision = if candidate.is_some() { "fast" } else { "exact" };
+                let mut command = json!({
+                    "argv": ["vesperforge", "--model", if lower { "lower" } else { "exact" },
+                        "--precision", precision, "--requests", "-", "--streams", "16"],
+                    "environment": {"VESPERFORGE_CANDIDATE_PLAN": candidate},
+                    "quant": if lower { "q4" } else { "q6" }, "precision": precision,
+                });
+                if let Some(candidate) = candidate {
+                    command["candidate_plan"] = json!(candidate);
+                }
+                if arm == "one_ulp" {
+                    command["logit_perturbation_ulp"] = json!(1);
+                }
+                arms.insert(arm, command);
+            }
+            json!({
+                "suite_json": suite,
+                "matrix": {
+                    "eligible": true, "context_upper_tokens": 8192, "arms": arms, "cells": matrix_cells,
+                    "scope": {
+                        "schema_version": 1, "model_id": "example", "quant": "q6", "lower_quant": "q4",
+                        "quant_ladder": ["q6", "q4"], "candidate_plan": "C_DS41_VERIFY_NAX",
+                        "exact_W": 16, "context_bucket": 0, "external_draft": false, "commit": "1".repeat(40),
+                        "suite_sha256": digest(suite.as_bytes()), "sampling_seeds": [7, 8],
+                    },
+                },
+            })
+        }
+
+        #[test]
+        fn collector_cli_accepts_only_one_flag_and_validates_matrix() {
+            let mut input = envelope();
+            let request: Request = serde_json::from_value(input.clone()).unwrap();
+            let (_, exact, lower) = request.validate().unwrap();
+            assert_eq!(exact, Path::new("exact"));
+            assert_eq!(lower, Path::new("lower"));
+
+            let error = run_with_io(
+                ["--fast-gate-v1", "--model"].map(str::to_owned),
+                &b""[..],
+                io::sink(),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("usage: vesperforge-lossy-gate --fast-gate-v1")
+            );
+
+            input["matrix"]["arms"]["exact"]["argv"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let error = run_with_io(
+                ["--fast-gate-v1".to_owned()],
+                input.to_string().as_bytes(),
+                io::sink(),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("missing arguments in exact probe command")
+            );
+
+            let input = envelope().to_string() + "{}";
+            assert!(
+                run_with_io(["--fast-gate-v1".to_owned()], input.as_bytes(), io::sink()).is_err()
+            );
+        }
+
+        #[test]
+        fn perturbation_changes_every_finite_logit_by_one_ulp() {
+            let original = [
+                0.0,
+                -0.0,
+                -1.0,
+                1.0,
+                f32::MAX,
+                -f32::MAX,
+                -f32::from_bits(1),
+                f32::from_bits(1),
+            ];
+            let expected = [
+                f32::from_bits(1),
+                -f32::from_bits(1),
+                (-1.0_f32).next_up(),
+                1.0_f32.next_down(),
+                f32::MAX.next_down(),
+                (-f32::MAX).next_up(),
+                -0.0,
+                0.0,
+            ];
+            let mut actual = original;
+            let mut stats = Perturbation::default();
+            stats.apply(&mut actual).unwrap();
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            assert_eq!(stats.count, original.len());
+            assert_eq!(stats.max_ulp, 1);
+            assert!(stats.apply(&mut [f32::NAN]).is_err());
+        }
+
+        #[test]
+        fn teacher_scores_full_vocabulary_in_nats() {
+            let log_three = 3.0_f32.ln();
+            let exact = [0.0, 0.0];
+            let (kl, nll) = score(&exact, &[0.0, log_three], 1).unwrap();
+            assert!((kl - 0.5 * (4.0_f64 / 3.0).ln()).abs() < 1e-8);
+            assert!((nll - (4.0_f64 / 3.0).ln()).abs() < 1e-8);
+            assert_eq!(score(&exact, &exact, 0).unwrap(), (0.0, 2.0_f64.ln()));
+            let original = [1.0, 1.0];
+            let mut perturbed = original;
+            Perturbation::default().apply(&mut perturbed).unwrap();
+            let (kl, _) = score(&original, &perturbed, 0).unwrap();
+            let delta = f64::from(perturbed[0]) - f64::from(perturbed[1]);
+            assert!((kl - delta.powi(2) / 8.0).abs() < 1e-22);
+            assert!(score(&exact, &[0.0], 0).is_err());
+            assert!(score(&exact, &exact, 2).is_err());
+        }
+
+        #[test]
+        fn comparison_cli_runs_both_checkpoints_and_emits_all_arms() {
+            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
+            let lower = super::super::deepseek_fixture::Fixture::with_affine_dense(64);
+            let tokenizer_config = lower.0.join("tokenizer_config.json");
+            let config: Value =
+                serde_json::from_slice(&fs::read(&tokenizer_config).unwrap()).unwrap();
+            fs::write(
+                tokenizer_config,
+                serde_json::to_string_pretty(&config).unwrap(),
+            )
+            .unwrap();
+            let mut input = envelope();
+            let mut suite: Value =
+                serde_json::from_str(input["suite_json"].as_str().unwrap()).unwrap();
+            let fingerprint = |path: &Path| {
+                let gate = load(path.to_owned(), 16).unwrap();
+                hex_sha256(&gate.model().unwrap().source_weight_fingerprint().unwrap())
+            };
+            suite["source_weight_fingerprints"] = json!({
+                "q6": fingerprint(&primary.0),
+                "q4": fingerprint(&lower.0),
+            });
+            let suite = suite.to_string();
+            input["matrix"]["scope"]["suite_sha256"] = json!(digest(suite.as_bytes()));
+            input["suite_json"] = json!(suite);
+            for arm in ARMS {
+                input["matrix"]["arms"][arm]["argv"][2] = json!(if arm == "lower_quant" {
+                    &lower.0
+                } else {
+                    &primary.0
+                });
+            }
+            let has_nax = load(primary.0.clone(), 16)
+                .unwrap()
+                .model()
+                .unwrap()
+                .has_dsv41_verify_nax();
+            let mut output = Vec::new();
+            let collected = run_with_io(
+                ["--fast-gate-v1".into()],
+                input.to_string().as_bytes(),
+                &mut output,
+            );
+            if !has_nax {
+                assert!(
+                    collected
+                        .unwrap_err()
+                        .to_string()
+                        .contains("no reference token was scored")
+                );
+                assert!(output.is_empty());
+                return;
+            }
+            collected.unwrap();
+            let mut rows = output.as_slice().lines();
+            let row: Value = serde_json::from_str(&rows.next().unwrap().unwrap()).unwrap();
+            assert!(rows.next().is_none());
+            assert_eq!(row["kind"], "comparison");
+            assert_eq!(row["case_id"], "answer");
+            assert_eq!(row["neighbor"], "short_answer");
+            assert_eq!(row["reference_tokens"], 2);
+            assert_eq!(row["arms"].as_object().unwrap().len(), 4);
+            assert_eq!(row["arms"]["exact"]["kl"], 0.0);
+            assert!(
+                row["arms"]["lower_quant"]["kl"].as_f64().unwrap() > 0.0,
+                "{row}"
+            );
+            assert_eq!(row["arms"]["one_ulp"]["max_perturbation_ulp"], 1);
+            assert!(
+                row["arms"]["one_ulp"]["ulp_perturbations"]
+                    .as_u64()
+                    .unwrap()
+                    >= 512
+            );
+            for arm in ARMS {
+                let fields = &row["arms"][arm];
+                assert_eq!(fields["observed_W"], 16, "{row}");
+                assert_eq!(
+                    fields["observed_quant"],
+                    if arm == "lower_quant" { "q4" } else { "q6" }
+                );
+                assert_eq!(fields["observed_context_bucket"], 0);
+                assert_eq!(fields["observed_external_draft"], false);
+                assert!(fields["nll"].as_f64().unwrap().is_finite());
+                assert!(fields["speed"].as_f64().unwrap() > 0.0);
+                assert!(fields["task_correct"].is_boolean() && fields["format_ok"].is_boolean());
+                assert_eq!(fields["sampled"].as_array().unwrap().len(), 2);
+            }
+            let candidate = &row["arms"]["candidate"];
+            let hits = candidate["coverage_hits"].as_u64().unwrap();
+            assert!(hits > 0);
+            assert!(candidate["speed_coverage_hits"].as_u64().unwrap() > 0);
+            assert_eq!(candidate["applied_plan"], "C_DS41_VERIFY_NAX");
+            assert_eq!(candidate["stock_fallback"], false);
+        }
+
+        #[test]
+        fn observed_bucket_comes_from_tokens_and_output_budget() {
+            assert_eq!(request_context(8000, 192, 20_000, 0).unwrap(), 8192);
+            assert!(request_context(8000, 193, 20_000, 0).is_err());
+            assert!(request_context(8000, 193, 8192, 1).is_err());
+            assert!(request_context(usize::MAX, 1, usize::MAX, 5).is_err());
+        }
+
+        #[test]
+        fn single_reference_token_cannot_earn_candidate_coverage() {
+            let (checkpoint, _) = super::super::deepseek_fixture::Fixture::new();
+            let chat = chat::Chat::load(&checkpoint.0).unwrap();
+            let fixture: Comparison = serde_json::from_value(json!({
+                "prompt_ids": [20, 21], "reference_ids": [23], "expected_answer": "token23",
+                "context_tokens": 256, "max_output_tokens": 8, "temperature": 0.8,
+            }))
+            .unwrap();
+            let error = ComparisonWork::new(&fixture, &chat, 0).err().unwrap();
+            assert!(error.to_string().contains("candidate decode after prefill"));
+        }
+
+        #[test]
+        fn replay_finishes_only_after_twenty_tools_and_a_closed_end_turn() {
+            let kind = DialectKind::DeepSeek41;
+            let eos = 1;
+            let dsml = 8;
+            let ids = ControlIds::resolve(
+                kind,
+                |token| match token {
+                    "<think>" => Some(5),
+                    "</think>" => Some(6),
+                    "<｜System｜>" => Some(7),
+                    "<｜User｜>" => Some(3),
+                    "<｜Assistant｜>" => Some(4),
+                    "<｜begin▁of▁sentence｜>" => Some(0),
+                    "｜DSML｜" => Some(dsml),
+                    _ => None,
+                },
+                &[eos],
+            )
+            .unwrap();
+            let dialect = Dialect::new(kind, ids).unwrap();
+            let fixture = Replay {
+                prompt: "Run each tool".into(),
+                system: None,
+                tools: vec![json!({"type":"function", "name":"echo", "parameters": {
+                    "type":"object", "properties":{"value":{"type":"integer"}}
+                }})],
+                turns: (0..20)
+                    .map(|i| ExpectedTool {
+                        name: "echo".into(),
+                        arguments: serde_json::from_value(json!({"value": i})).unwrap(),
+                        result: format!("lookup result {i}"),
+                    })
+                    .collect(),
+                context_tokens: 8192,
+            };
+
+            for (finish, expected, tokens, bucket) in [
+                ("complete", true, 22, 0),
+                ("open_envelope", false, 22, 0),
+                ("empty_envelope", false, 23, 0),
+                ("whitespace_envelope", false, 24, 0),
+                ("truncated", false, 4096, 0),
+                ("cross_bucket", false, 0, 0),
+            ] {
+                let mut turn = 0;
+                let rendered = Cell::new(0);
+                let result = play_replay(
+                    &fixture,
+                    &dialect,
+                    bucket,
+                    |messages| {
+                        let step = rendered.get();
+                        assert_eq!(messages.len(), 1 + step * 2);
+                        if step > 0 {
+                            assert_eq!(
+                                messages.last().unwrap()["content"],
+                                fixture.turns[step - 1].result
+                            );
+                        }
+                        rendered.set(step + 1);
+                        let prompt = if finish == "cross_bucket" {
+                            4096 + step * 2
+                        } else {
+                            10 + step
+                        };
+                        Ok(vec![17; prompt])
+                    },
+                    |_, _, remaining, feed| {
+                        let ordinary = 17;
+                        let (ids, stop) = if turn < REPLAY_ROUNDS {
+                            let text = format!(
+                                concat!(
+                                    "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"echo\">\n",
+                                    "<｜DSML｜ parameter name=\"value\" string=\"false\">{}</｜DSML｜ parameter>\n",
+                                    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+                                ),
+                                turn
+                            );
+                            assert_eq!(feed(ordinary, text.as_bytes()), Step::StopAfterFirstCall);
+                            (vec![ordinary], StopReason::ToolCalls)
+                        } else if finish == "truncated" {
+                            for _ in 0..remaining {
+                                assert_eq!(feed(ordinary, b"word "), Step::Continue);
+                            }
+                            (vec![ordinary; remaining], StopReason::MaxOutputTokens)
+                        } else if finish == "empty_envelope" {
+                            assert_eq!(feed(ordinary, "<｜DSML｜".as_bytes()), Step::Continue);
+                            assert_eq!(
+                                feed(ordinary, " calls></｜DSML｜ calls>".as_bytes()),
+                                Step::Continue
+                            );
+                            (vec![ordinary, ordinary, eos], StopReason::EndTurn)
+                        } else if finish == "whitespace_envelope" {
+                            assert_eq!(feed(ordinary, b"<"), Step::Continue);
+                            assert_eq!(feed(dsml, &[]), Step::Continue);
+                            assert_eq!(
+                                feed(ordinary, " calls> \t\n </｜DSML｜ calls>".as_bytes()),
+                                Step::Continue
+                            );
+                            (vec![ordinary, dsml, ordinary, eos], StopReason::EndTurn)
+                        } else {
+                            let text: &[u8] = if finish == "open_envelope" {
+                                "<｜DSML｜ calls>".as_bytes()
+                            } else {
+                                b"Complete."
+                            };
+                            assert_eq!(feed(ordinary, text), Step::Continue);
+                            (vec![ordinary, eos], StopReason::EndTurn)
+                        };
+                        turn += 1;
+                        Ok(Generation {
+                            ids,
+                            stop,
+                            coverage: Coverage::default(),
+                        })
+                    },
+                );
+                if finish == "cross_bucket" {
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("bucket 1, expected 0")
+                    );
+                    assert_eq!(turn, 1);
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.terminated, expected, "{finish}");
+                    assert_eq!(result.tokens, tokens, "{finish}");
+                    assert_eq!(result.turns.len(), REPLAY_ROUNDS);
+                    assert!(
+                        result
+                            .turns
+                            .iter()
+                            .all(|turn| turn.parsed && turn.args_match)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn shared_chat_rejects_different_hf_configuration_with_equal_vocabulary() {
+            let (exact, _) = super::super::deepseek_fixture::Fixture::new();
+            let (lower, _) = super::super::deepseek_fixture::Fixture::new();
+            let lower_compat = lower.0.join("tokenizer-compat");
+            fs::create_dir(&lower_compat).unwrap();
+            let lower_source = lower.0.join("tokenizer.json");
+            let lower_tokenizer = lower_compat.join("tokenizer.json");
+            let mut config: Value =
+                serde_json::from_slice(&fs::read(&lower_source).unwrap()).unwrap();
+            fs::remove_file(lower_source).unwrap();
+            fs::write(
+                &lower_tokenizer,
+                serde_json::to_vec_pretty(&config).unwrap(),
+            )
+            .unwrap();
+            assert!(shared_chat(&exact.0, &lower.0).is_ok());
+
+            config["normalizer"] = json!({"type": "Lowercase"});
+            fs::write(&lower_tokenizer, serde_json::to_vec(&config).unwrap()).unwrap();
+            let vocab = |path: &Path| {
+                let chat::ChatTokenizer::Hf(tokenizer) = chat::Chat::load(path).unwrap().tokenizer
+                else {
+                    panic!("expected an HF tokenizer");
+                };
+                tokenizer.get_vocab(true)
+            };
+            assert_eq!(vocab(&exact.0), vocab(&lower.0));
+            let error = shared_chat(&exact.0, &lower.0).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("different HF tokenizer.json configurations")
+            );
+        }
+
+        #[test]
+        fn replay_receipt_keeps_only_attempted_turns() {
+            let evidence = Evidence {
+                quant: "q6",
+                width: 16,
+                context_bucket: 0,
+                external_draft: false,
+                candidate_plan: None,
+                coverage: Coverage::default(),
+                perturbation: None,
+            };
+            let arm = evidence.row(json!({
+                "tokens": 53, "terminated": false, "turns": [
+                    Turn { parsed: true, args_match: true }, Turn { parsed: false, args_match: false },
+                ],
+            })).unwrap();
+            let row = record(
+                "tool_call",
+                "replay",
+                std::array::from_fn(|_| arm.clone()),
+                None,
+            );
+            assert_eq!(row["kind"], "replay");
+            assert_eq!(row["arms"]["exact"]["tokens"], 53);
+            assert_eq!(row["arms"]["exact"]["terminated"], false);
+            assert_eq!(
+                row["arms"]["exact"]["turns"][1],
+                json!({"parsed": false, "args_match": false})
+            );
+            assert_eq!(row["arms"]["exact"]["turns"].as_array().unwrap().len(), 2);
+            assert!(row.get("reference_tokens").is_none());
+        }
+    }
+}
+
 fn session_model<'a>(session: &TextSession<'a>) -> &'a TextModel {
     session.model()
 }
@@ -1745,6 +3929,12 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 
 fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut output: impl Write) -> Result<()> {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--fast-gate-v1") {
+        if args != ["--fast-gate-v1"] {
+            return Err("usage: vesperforge-lossy-gate --fast-gate-v1 (read a request from stdin)".into());
+        }
+        return fast_gate::run(input, output);
+    }
     if args == ["--list-plans"] {
         writeln!(output, "{}", plan_catalog())?;
         return Ok(());
