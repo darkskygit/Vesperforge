@@ -2437,6 +2437,24 @@ mod fast_gate {
             Ok(logits)
         }
 
+        fn savepoints(&mut self) -> Result<Vec<SavepointId>> {
+            self.sessions
+                .iter_mut()
+                .map(|session| Ok(session.savepoint()?))
+                .collect()
+        }
+
+        fn restore(&mut self, marks: &[SavepointId]) -> Result<()> {
+            let plan = self.arm.plan()?;
+            for (session, &mark) in self.sessions.iter_mut().zip(marks) {
+                session.rollback(mark)?;
+                // Sampling changes the decode plan outside the session transaction.
+                session.set_plan(plan)?;
+            }
+            self.tick = 0;
+            Ok(())
+        }
+
         fn decode(
             &mut self,
             token: u32,
@@ -2873,18 +2891,24 @@ mod fast_gate {
         mut evidence: Evidence<'_>,
         totals: Totals,
     ) -> Result<Value> {
+        // Keep timed decode on its own fresh batch without capture or retained savepoints.
         let (speed, width, timing) = timed_decode(arm, work, neighbors)?;
         evidence.width = width;
-        let generate = |sampling: &SamplingSpec,
+        let budget = work.fixture.max_output_tokens;
+        let (mut batch, logits) = Batch::new(arm, neighbors, &work.prompt, work.context, budget)?;
+        let marks = batch.savepoints()?;
+        let generate = |batch: &mut Batch<'_>,
+                        sampling: &SamplingSpec,
                         evidence: &mut Evidence<'_>|
          -> Result<(bool, bool)> {
-            let budget = work.fixture.max_output_tokens;
-            let (mut batch, logits) =
-                Batch::new(arm, neighbors, &work.prompt, work.context, budget)?;
-            let generation =
-                batch.generate(logits, budget, sampling, chat.eos_ids(), evidence, |_| {
-                    Ok(false)
-                })?;
+            let generation = batch.generate(
+                logits.clone(),
+                budget,
+                sampling,
+                chat.eos_ids(),
+                evidence,
+                |_| Ok(false),
+            )?;
             // Generation can fall back independently of teacher scoring and timing.
             // Only the teacher contributes to the reported coverage hit count.
             evidence.coverage.fallback |= generation.coverage.fallback;
@@ -2895,16 +2919,18 @@ mod fast_gate {
                 .map_err(|error| error.to_string())?;
             Ok(grade(work.fixture, &text))
         };
-        let (task_correct, format_ok) = generate(&SamplingSpec::default(), &mut evidence)?;
+        let (task_correct, format_ok) =
+            generate(&mut batch, &SamplingSpec::default(), &mut evidence)?;
         let sampled = seeds
             .iter()
             .map(|&seed| {
+                batch.restore(&marks)?;
                 let spec = SamplingSpec {
                     seed,
                     temperature: work.fixture.temperature,
                     ..SamplingSpec::default()
                 };
-                let (correct, format) = generate(&spec, &mut evidence)?;
+                let (correct, format) = generate(&mut batch, &spec, &mut evidence)?;
                 Ok(match (correct, format) {
                     (_, false) => "bad_format",
                     (false, true) => "wrong",
@@ -3569,6 +3595,90 @@ mod fast_gate {
             assert!((kl - delta.powi(2) / 8.0).abs() < 1e-22);
             assert!(score(&exact, &[0.0], 0).is_err());
             assert!(score(&exact, &exact, 2).is_err());
+        }
+
+        #[test]
+        fn comparison_prefill_savepoints_match_fresh_greedy_and_eight_samples() {
+            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
+            let lower = super::super::deepseek_fixture::Fixture::with_affine_dense(64);
+            let width = 16;
+            let budget = 12;
+            let neighbors: Vec<_> = (1..width)
+                .map(|lane| NeighborTokens {
+                    prompt: (16..32 + lane as u32).collect(),
+                    continuation: vec![32 + lane as u32, 49, 53, 61, 72],
+                })
+                .collect();
+            let greedy = SamplingSpec::default();
+            let samples = (7..15).map(|seed| SamplingSpec {
+                seed,
+                temperature: 0.8,
+                ..SamplingSpec::default()
+            });
+            let specs: Vec<_> = std::iter::once(greedy.clone()).chain(samples).collect();
+            for name in ARMS {
+                let checkpoint = if name == "lower_quant" {
+                    &lower
+                } else {
+                    &primary
+                };
+                let gate = load(checkpoint.0.clone(), width).unwrap();
+                let arm = Arm {
+                    gate: &gate,
+                    quant: if name == "lower_quant" { "q4" } else { "q6" },
+                    one_ulp: name == "one_ulp",
+                    candidate_plan: (name == "candidate").then_some("C_DS41_VERIFY_NAX"),
+                };
+                for prompt in [(16..52).collect::<Vec<_>>(), (50..91).collect()] {
+                    let context = prompt.len() + budget;
+                    let run = |batch: &mut Batch<'_>, logits, sampling| {
+                        let mut evidence = arm.evidence(0).unwrap();
+                        let outcome = batch
+                            .generate(logits, budget, sampling, &[], &mut evidence, |_| Ok(false))
+                            .unwrap();
+                        (outcome, evidence)
+                    };
+                    let expected: Vec<_> = specs
+                        .iter()
+                        .chain([&greedy])
+                        .map(|sampling| {
+                            let (mut fresh, logits) =
+                                Batch::new(&arm, &neighbors, &prompt, context, budget).unwrap();
+                            let outcome = run(&mut fresh, logits.clone(), sampling);
+                            (logits, outcome)
+                        })
+                        .collect();
+                    let (mut batch, logits) =
+                        Batch::new(&arm, &neighbors, &prompt, context, budget).unwrap();
+                    let marks = batch.savepoints().unwrap();
+                    for (trial, (sampling, (cold_logits, (cold, mut cold_evidence)))) in
+                        specs.iter().chain([&greedy]).zip(expected).enumerate()
+                    {
+                        if trial != 0 {
+                            batch.restore(&marks).unwrap();
+                        }
+                        assert_eq!(batch.tick, 0);
+                        let plan = arm.plan().unwrap();
+                        assert!(batch.sessions.iter().all(|session| session.plan() == plan));
+                        assert_eq!(logits.len(), cold_logits.len());
+                        assert!(
+                            logits
+                                .iter()
+                                .zip(&cold_logits)
+                                .all(|(a, b)| a.to_bits() == b.to_bits())
+                        );
+                        let (outcome, mut evidence) = run(&mut batch, logits.clone(), sampling);
+                        assert_eq!(outcome.ids, cold.ids, "{name} trial {trial}");
+                        assert_eq!(outcome.ids.len(), budget);
+                        assert_eq!(outcome.stop, cold.stop);
+                        assert_eq!(outcome.coverage.hits, cold.coverage.hits);
+                        assert_eq!(outcome.coverage.fallback, cold.coverage.fallback);
+                        evidence.coverage = outcome.coverage;
+                        cold_evidence.coverage = cold.coverage;
+                        assert_eq!(evidence.fields().unwrap(), cold_evidence.fields().unwrap());
+                    }
+                }
+            }
         }
 
         #[test]
