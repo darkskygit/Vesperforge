@@ -10,6 +10,7 @@
 //   /tmp/native_dsv41_indexer_nax --bench         # stock and fused timing, CSV on stdout
 
 #include "deepseek41.hpp"
+#include "dsv41_indexer_cohort.hpp"
 
 #include <algorithm>
 #include <array>
@@ -307,20 +308,475 @@ void bench() {
     }
 }
 
+void test_query_rope_fp4_parity() {
+    const Config cfg = Config::production_40();
+    const Array inv_freqs = rope::inv_freqs_gpu(cfg, true);
+    uint32_t seed = 8101u;
+    for (const int width : {1, 4, 16, 32}) {
+        auto iq = synth_array({width, kHeads, kDim}, mx::bfloat16, seed, 0.9f);
+        std::vector<int32_t> pos_vals(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            pos_vals[static_cast<size_t>(i)] = 257 + i * 313;
+        }
+        Array positions(pos_vals.data(), {width}, mx::int32);
+        mx::eval(iq, positions, inv_freqs);
+
+        Array want = quant::fp4_ue8m0_bf16_gpu(
+            rope::apply_partial_traditional_gpu(iq, inv_freqs, positions, cfg.rope_head_dim, false), kGroup);
+        Array got = indexer_query_rope_fp4_gpu(iq, inv_freqs, positions, cfg.rope_head_dim, kGroup);
+        mx::eval(want, got);
+        require_same(mx::view(mx::contiguous(got), mx::uint16),
+                     mx::view(mx::contiguous(want), mx::uint16),
+                     "indexer_query_rope_fp4 uint16 bits W=" + std::to_string(width));
+        seed += 11u;
+    }
+    std::puts("[indexer cohort] fused query RoPE-FP4 matches stock at 0 ULP (uint16 exact)");
+}
+
+uint64_t score_to_sort_key_cpu(float score, uint32_t idx) {
+    if (score == 0.0f) score = 0.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &score, sizeof(bits));
+    const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(~ord) << 32) | static_cast<uint64_t>(idx);
+}
+
+void test_cohort_nan_inf_and_store_scores() {
+    // 1. Two-row vis=300/513 with +qNaN, -qNaN, +inf, -inf and finite BF16 scores for Top-K & L20 cand_mask.
+    constexpr int max_kn = 513;
+    const std::array<int32_t, 2> vis_lens{300, 513};
+    const uint32_t pos_qnan_bits = 0x7FC00000u;
+    const uint32_t neg_qnan_bits = 0xFFC00000u;
+    float pos_qnan = 0.0f, neg_qnan = 0.0f;
+    std::memcpy(&pos_qnan, &pos_qnan_bits, sizeof(float));
+    std::memcpy(&neg_qnan, &neg_qnan_bits, sizeof(float));
+    const float pos_inf = std::numeric_limits<float>::infinity();
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    std::vector<float> scores_host(static_cast<size_t>(2 * max_kn), neg_inf);
+    std::vector<uint64_t> keys_host(static_cast<size_t>(2 * max_kn), ~uint64_t{0});
+    for (int r = 0; r < 2; ++r) {
+        const int vis = vis_lens[static_cast<size_t>(r)];
+        for (int g = 0; g < vis; ++g) {
+            float s = neg_inf;
+            if (g == 3 || g == 17) s = pos_qnan;
+            else if (g == 5 || g == 29) s = neg_qnan;
+            else if (g == 7) s = pos_inf;
+            else if (g % 9 == 0) s = neg_inf;
+            else s = static_cast<float>((g % 31) - 10) * 0.25f;
+            scores_host[static_cast<size_t>(r * max_kn + g)] = s;
+            keys_host[static_cast<size_t>(r * max_kn + g)] = score_to_sort_key_cpu(s, static_cast<uint32_t>(g));
+        }
+    }
+    Array scores_arr(scores_host.data(), {2, max_kn}, mx::float32);
+    Array keys_arr(keys_host.data(), {2, max_kn}, mx::uint64);
+    mx::eval(scores_arr, keys_arr);
+
+    Array got_topk = indexer_topk_ragged_hist_gpu(keys_arr, vis_lens, 512);
+    mx::eval(got_topk);
+    for (int r = 0; r < 2; ++r) {
+        const int vis = vis_lens[static_cast<size_t>(r)];
+        auto row_s = mx::slice(scores_arr, {r, 0}, {r + 1, vis});
+        auto row_k = mx::slice(keys_arr, {r, 0}, {r + 1, vis});
+        Array want_row = select_topk_gpu(row_s, row_k, 512);
+        const int valid_w = std::min(vis, 512);
+        require_same(mx::slice(got_topk, {r, 0}, {r + 1, valid_w}), want_row,
+                     "nan/inf topk row=" + std::to_string(r));
+        if (valid_w < 512) {
+            require_same(mx::slice(got_topk, {r, valid_w}, {r + 1, 512}),
+                         mx::full({1, 512 - valid_w}, -1, mx::int32),
+                         "nan/inf topk pad row=" + std::to_string(r));
+        }
+    }
+
+    // L20 cand_mask: fast path (all blocks) and histogram path (both <= topk_blocks and > topk_blocks).
+    Array got_mask_fast = cohort_cand_mask_all_blocks_gpu(scores_arr, vis_lens, kBlock);
+    auto [got_mask_hist, got_blocks_hist] = cohort_cand_mask_topk_gpu(scores_arr, vis_lens, kBlock, 40);
+    mx::eval(got_mask_fast, got_mask_hist, got_blocks_hist);
+    for (int r = 0; r < 2; ++r) {
+        const int vis = vis_lens[static_cast<size_t>(r)];
+        const int nb = (vis + kBlock - 1) / kBlock;
+        const int mw = (nb + 31) / 32;
+        auto row_s = mx::slice(scores_arr, {r, 0}, {r + 1, vis});
+        auto [b_sc, b_keys] = block_scores_and_keys_gpu(row_s, vis - 1, 1, kBlock);
+        Array all_b = mx::broadcast_to(mx::expand_dims(mx::arange(0, nb, mx::int32), 0), {1, nb});
+        Array want_fast = pack_candidate_bitmask_gpu(all_b, b_sc, nb);
+        require_same(mx::slice(got_mask_fast, {r, 0}, {r + 1, mw}), want_fast,
+                     "nan/inf cand_mask fast row=" + std::to_string(r));
+
+        const int k_blk = std::min(40, nb);
+        Array top_b = (k_blk < nb)
+                          ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}), mx::int32)
+                          : all_b;
+        Array want_hist = pack_candidate_bitmask_gpu(top_b, b_sc, nb);
+        require_same(mx::slice(got_mask_hist, {r, 0}, {r + 1, mw}), want_hist,
+                     "nan/inf cand_mask hist row=" + std::to_string(r));
+    }
+
+    // 2. Direct parity of StoreScores=true and StoreScores=false scorer instances including tail ~0ul sentinels.
+    const std::array<int32_t, 3> scorer_vis{300, 513, 1024};
+    const int scorer_max_kn = 1024;
+    auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({3, kHeads, kDim}, mx::bfloat16, 7301u, 0.7f), kGroup);
+    auto iw = synth_array({3, kHeads}, mx::bfloat16, 7302u, 0.7f);
+    std::vector<Array> slabs;
+    for (int r = 0; r < 3; ++r) {
+        slabs.push_back(quant::pack_fp4_ue8m0_gpu(
+            synth_array({scorer_vis[static_cast<size_t>(r)], kDim}, mx::bfloat16, 7310u + static_cast<uint32_t>(r), 0.7f),
+            kGroup));
+    }
+    const std::array<int32_t, 3> slab_ids{0, 1, 2};
+    const std::array<int32_t, 3> src_rows{0, 1, 2};
+    const int idx_stride = slabs[0].shape(1);
+    Array zero_mask = make_host_zero_uint32_1x1();
+    auto scored_true = indexer_score_nax_cohort_chunk_gpu<true>(
+        iq, iw, zero_mask, slabs, scorer_vis, slab_ids, src_rows,
+        scorer_max_kn, false, kBlock, 1, idx_stride, kGroup);
+    auto scored_false = indexer_score_nax_cohort_chunk_gpu<false>(
+        iq, iw, zero_mask, slabs, scorer_vis, slab_ids, src_rows,
+        scorer_max_kn, false, kBlock, 1, idx_stride, kGroup);
+    require_true(scored_true.size() == 2 && scored_false.size() == 1, "StoreScores output count mismatch");
+    require_same(scored_false[0], scored_true[1], "StoreScores=false keys vs StoreScores=true keys");
+
+    for (int r = 0; r < 3; ++r) {
+        const int vis = scorer_vis[static_cast<size_t>(r)];
+        auto [want_s, want_k] = indexer_score_and_keys_gpu(
+            mx::slice(iq, {r, 0, 0}, {r + 1, kHeads, kDim}),
+            mx::slice(iw, {r, 0}, {r + 1, kHeads}),
+            slabs[static_cast<size_t>(r)], zero_mask, vis - 1, 1, kBlock, 1, false, kGroup);
+        require_same(mx::slice(scored_true[0], {r, 0}, {r + 1, vis}), want_s,
+                     "StoreScores=true scores row=" + std::to_string(r));
+        require_same(mx::slice(scored_true[1], {r, 0}, {r + 1, vis}), want_k,
+                     "StoreScores=true keys row=" + std::to_string(r));
+        if (vis < scorer_max_kn) {
+            const int tail = scorer_max_kn - vis;
+            require_same(mx::slice(scored_true[0], {r, vis}, {r + 1, scorer_max_kn}),
+                         mx::full({1, tail}, neg_inf, mx::float32),
+                         "StoreScores=true tail -inf row=" + std::to_string(r));
+            require_same(mx::slice(scored_true[1], {r, vis}, {r + 1, scorer_max_kn}),
+                         mx::full({1, tail}, ~uint64_t{0}, mx::uint64),
+                         "StoreScores=true tail ~0ul row=" + std::to_string(r));
+            require_same(mx::slice(scored_false[0], {r, vis}, {r + 1, scorer_max_kn}),
+                         mx::full({1, tail}, ~uint64_t{0}, mx::uint64),
+                         "StoreScores=false tail ~0ul row=" + std::to_string(r));
+        }
+    }
+    std::puts("[indexer cohort] NaN/inf Top-K, L20 cand_mask and StoreScores=true/false tail sentinels exact");
+}
+
+void populate_cohort_sessions(const Config& cfg,
+                              const std::vector<int>& starts,
+                              int layer,
+                              uint32_t seed,
+                              std::vector<Session>& storage,
+                              std::vector<Session*>& ptrs,
+                              bool constant_ties = false) {
+    const int ratio = cfg.compress_ratio(layer);
+    const int owner_idx = cfg.kv_source_index(layer);
+    const int main_stride = cfg.packed_global_kv_bytes_per_row();
+    storage.clear();
+    ptrs.clear();
+    storage.reserve(starts.size());
+    ptrs.reserve(starts.size());
+    for (size_t i = 0; i < starts.size(); ++i) {
+        storage.emplace_back(cfg);
+        const int vis = (starts[i] + 1) / ratio;
+        if (vis > 0) {
+            Array raw_k = constant_ties
+                              ? mx::full({vis, kDim}, (i % 2 == 0) ? 0.5f : 0.0f, mx::bfloat16)
+                              : synth_array({vis, kDim}, mx::bfloat16, seed + static_cast<uint32_t>(i * 17u), 0.7f);
+            if (constant_ties && vis > 64) {
+                // Inject a handful of distinct rows plus large tie plateaus to stress cutoff ties.
+                auto hot = mx::full({16, kDim}, 1.0f, mx::bfloat16);
+                raw_k = mx::slice_update(raw_k, hot, {32, 0}, {48, kDim});
+            }
+            Array packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+            Array dummy_main = mx::zeros({vis, main_stride}, mx::uint8);
+            storage.back().global_pools[static_cast<size_t>(owner_idx)].append_gpu(dummy_main, packed);
+            mx::eval(storage.back().global_pools[static_cast<size_t>(owner_idx)].index_view(vis));
+        }
+    }
+    for (auto& s : storage) ptrs.push_back(&s);
+}
+
+void check_cohort_selection_parity(const Config& cfg,
+                                   const std::vector<int>& starts,
+                                   int layer,
+                                   std::vector<Session*>& sessions,
+                                   const std::vector<LaneSharedAttn>& init_shared,
+                                   const std::string& label,
+                                   uint32_t seed,
+                                   std::vector<LaneSharedAttn>* out_shared = nullptr,
+                                   bool expect_batched_topk = false) {
+    const int width = static_cast<int>(sessions.size());
+    const int ratio = cfg.compress_ratio(layer);
+    auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({width, kHeads, kDim}, mx::bfloat16, seed, 0.7f), kGroup);
+    auto iw = synth_array({width, kHeads}, mx::bfloat16, seed + 1u, 0.7f);
+    mx::eval(iq, iw);
+
+    std::vector<LaneSharedAttn> shared_stock = init_shared;
+    std::vector<LaneSharedAttn> shared_batch = init_shared;
+
+    auto want = attention_select_globals_single_row_cohort(
+        &iq, &iw, starts, layer, sessions, shared_stock, false);
+    auto got = attention_select_globals_single_row_cohort_batched(
+        &iq, &iw, starts, layer, sessions, shared_batch, false);
+
+    require_true(got.lanes.size() == want.lanes.size(), label + ": lane count mismatch");
+    if (expect_batched_topk) {
+        require_true(got.batched_topk.has_value(), label + ": expected batched_topk hit for all-eligible cohort");
+    }
+    for (int i = 0; i < width; ++i) {
+        const std::string lane_lbl = label + " lane=" + std::to_string(i);
+        require_true(std::get<2>(got.lanes[static_cast<size_t>(i)]) ==
+                         std::get<2>(want.lanes[static_cast<size_t>(i)]),
+                     lane_lbl + ": has_global mismatch");
+        require_same(std::get<1>(got.lanes[static_cast<size_t>(i)]),
+                     std::get<1>(want.lanes[static_cast<size_t>(i)]),
+                     lane_lbl + " topk");
+        const auto& ss = shared_stock[static_cast<size_t>(i)];
+        const auto& sb = shared_batch[static_cast<size_t>(i)];
+        require_true(sb.cand_mask.has_value() == ss.cand_mask.has_value(), lane_lbl + ": cand_mask presence");
+        if (ss.cand_mask) {
+            require_same(*sb.cand_mask, *ss.cand_mask, lane_lbl + " cand_mask");
+        }
+        require_true(sb.cand_blocks.has_value() == ss.cand_blocks.has_value(), lane_lbl + ": cand_blocks presence");
+        if (ss.cand_blocks) {
+            require_same(*sb.cand_blocks, *ss.cand_blocks, lane_lbl + " cand_blocks");
+        }
+        if (got.batched_topk) {
+            const int vis = (starts[static_cast<size_t>(i)] + 1) / ratio;
+            const int topk_w = got.batched_topk->shape(1);
+            const int valid_w = std::min(vis, topk_w);
+            auto row = mx::slice(*got.batched_topk, {i, 0}, {i + 1, valid_w});
+            require_same(row, std::get<1>(want.lanes[static_cast<size_t>(i)]), lane_lbl + " batched_topk prefix");
+            if (valid_w < topk_w) {
+                auto tail = mx::slice(*got.batched_topk, {i, valid_w}, {i + 1, topk_w});
+                require_same(tail, mx::full({1, topk_w - valid_w}, -1, mx::int32), lane_lbl + " batched_topk pad");
+            }
+        }
+    }
+    if (out_shared != nullptr) {
+        *out_shared = std::move(shared_batch);
+    }
+}
+
+void test_cohort_ragged_parity() {
+    const Config cfg = Config::production_40();
+    uint32_t seed = 9101u;
+
+    // 1. Width sweep W=1,4,16,32 with ragged lengths including vis_len < 512, exact 512, and > 512.
+    for (const int width : {1, 4, 16, 32}) {
+        std::vector<int> starts(static_cast<size_t>(width));
+        for (int i = 0; i < width; ++i) {
+            const int vis = (i == 0) ? 300
+                          : (i == 1) ? 511
+                          : (i == 2) ? 512
+                          : (i == 3) ? 513
+                                     : 640 + i * 97;
+            starts[static_cast<size_t>(i)] = vis - 1;
+        }
+        std::vector<Session> storage;
+        std::vector<Session*> ptrs;
+        populate_cohort_sessions(cfg, starts, 20, seed, storage, ptrs);
+        std::vector<LaneSharedAttn> shared_l20(static_cast<size_t>(width));
+        std::vector<LaneSharedAttn> shared_after_l20;
+        check_cohort_selection_parity(cfg, starts, 20, ptrs, shared_l20,
+                                      "L20 ragged W=" + std::to_string(width), seed + 100u, &shared_after_l20, true);
+        // Feed L20 cand_mask into L24 (uses_cands=true).
+        check_cohort_selection_parity(cfg, starts, 24, ptrs, shared_after_l20,
+                                      "L24 cand_mask W=" + std::to_string(width), seed + 200u, nullptr, true);
+        seed += 500u;
+    }
+
+    // 2. Mixed cohort with vis_len < 256 (fallback) + vis_len >= 256 (batched) + > 16384 (L20 histogram cand_mask).
+    {
+        std::vector<int> starts{127, 255, 383, 511, 1023, 4095, 16383, 17023};
+        std::vector<Session> storage;
+        std::vector<Session*> ptrs;
+        populate_cohort_sessions(cfg, starts, 20, seed, storage, ptrs);
+        std::vector<LaneSharedAttn> shared_l20(starts.size());
+        std::vector<LaneSharedAttn> shared_after_l20;
+        check_cohort_selection_parity(cfg, starts, 20, ptrs, shared_l20,
+                                      "L20 mixed<256&>16K", seed + 100u, &shared_after_l20);
+        check_cohort_selection_parity(cfg, starts, 24, ptrs, shared_after_l20,
+                                      "L24 mixed<256&>16K", seed + 200u);
+        seed += 500u;
+    }
+
+    // 3. Heavy tie-break plateaus on 16-bit BF16 keys at W=32.
+    {
+        std::vector<int> starts(32);
+        for (int i = 0; i < 32; ++i) starts[static_cast<size_t>(i)] = (320 + i * 64) - 1;
+        std::vector<Session> storage;
+        std::vector<Session*> ptrs;
+        populate_cohort_sessions(cfg, starts, 20, seed, storage, ptrs, /*constant_ties=*/true);
+        std::vector<LaneSharedAttn> shared_l20(32);
+        check_cohort_selection_parity(cfg, starts, 20, ptrs, shared_l20, "L20 tie-break W=32", seed + 100u);
+        seed += 500u;
+    }
+
+    // 4. All -inf masked blocks and sparse cand_mask on L24 at W=32.
+    {
+        std::vector<int> starts(32);
+        for (int i = 0; i < 32; ++i) starts[static_cast<size_t>(i)] = (300 + i * 73) - 1;
+        std::vector<Session> storage;
+        std::vector<Session*> ptrs;
+        populate_cohort_sessions(cfg, starts, 20, seed, storage, ptrs);
+        std::vector<LaneSharedAttn> shared_l24(32);
+        for (int i = 0; i < 32; ++i) {
+            const int vis = starts[static_cast<size_t>(i)] + 1;
+            const int nb = (vis + kBlock - 1) / kBlock;
+            const int mw = (nb + 31) / 32;
+            if (i % 4 == 0) {
+                // Entire lane masked to -inf.
+                shared_l24[static_cast<size_t>(i)].cand_mask = mx::zeros({1, mw}, mx::uint32);
+            } else if (i % 4 == 1) {
+                // Only one block active -> fewer than 512 valid keys, rest -inf.
+                std::vector<uint32_t> bits(static_cast<size_t>(mw), 0u);
+                bits[0] = 0x4u;
+                shared_l24[static_cast<size_t>(i)].cand_mask = Array(bits.data(), {1, mw}, mx::uint32);
+            } else {
+                shared_l24[static_cast<size_t>(i)].cand_mask = synth_mask(1, mw, seed + static_cast<uint32_t>(i));
+            }
+            mx::eval(*shared_l24[static_cast<size_t>(i)].cand_mask);
+        }
+        check_cohort_selection_parity(cfg, starts, 24, ptrs, shared_l24, "L24 all-inf & sparse mask W=32", seed + 100u);
+        seed += 500u;
+    }
+
+    // 5. Ratio=2 encoder index_source layer (L2) at W=32.
+    {
+        std::vector<int> starts(32);
+        for (int i = 0; i < 32; ++i) starts[static_cast<size_t>(i)] = (600 + i * 111) * 2 - 1;
+        std::vector<Session> storage;
+        std::vector<Session*> ptrs;
+        populate_cohort_sessions(cfg, starts, 2, seed, storage, ptrs);
+        std::vector<LaneSharedAttn> shared_l2(32);
+        check_cohort_selection_parity(cfg, starts, 2, ptrs, shared_l2, "L2 ratio=2 ragged W=32", seed + 100u);
+    }
+
+    std::puts("[indexer cohort] W=1/4/16/32 ragged, ties, all-inf masks and L20->L24 exact at 0 ULP");
+}
+
+void bench_cohort() {
+    const Config cfg = Config::production_40();
+    constexpr int width = 32;
+    constexpr int pairs = 7;
+    const Array inv_freqs = rope::inv_freqs_gpu(cfg, true);
+
+    // Production 8 index_sources: L2, L8, L14 (ratio=2), L20 (cand_src, ratio=1), L24/28/32/36 (uses_cands, ratio=1).
+    std::vector<int> starts(width);
+    std::vector<int32_t> pos_vals(width);
+    for (int i = 0; i < width; ++i) {
+        starts[static_cast<size_t>(i)] = 4096 + i * 128 - 1;  // 4K..8K ragged tokens
+        pos_vals[static_cast<size_t>(i)] = starts[static_cast<size_t>(i)];
+    }
+    Array positions(pos_vals.data(), {width}, mx::int32);
+
+    std::vector<Session> storage;
+    std::vector<Session*> ptrs;
+    storage.reserve(width);
+    ptrs.reserve(width);
+    const int main_stride = cfg.packed_global_kv_bytes_per_row();
+    for (int i = 0; i < width; ++i) {
+        storage.emplace_back(cfg);
+        for (size_t owner = 0; owner < cfg.kv_sources.size(); ++owner) {
+            const int layer = cfg.kv_sources[owner];
+            const int ratio = cfg.compress_ratio(layer);
+            const int vis = (starts[static_cast<size_t>(i)] + 1) / ratio;
+            auto raw_k = synth_array({vis, kDim}, mx::bfloat16, 12000u + static_cast<uint32_t>(i * 31 + owner * 7), 0.7f);
+            auto packed = quant::pack_fp4_ue8m0_gpu(raw_k, kGroup);
+            auto dummy_main = mx::zeros({vis, main_stride}, mx::uint8);
+            storage.back().global_pools[owner].append_gpu(dummy_main, packed);
+            mx::eval(storage.back().global_pools[owner].index_view(vis));
+        }
+    }
+    for (auto& s : storage) ptrs.push_back(&s);
+
+    std::vector<Array> iqs, iws;
+    for (size_t idx = 0; idx < cfg.index_sources.size(); ++idx) {
+        iqs.push_back(synth_array({width, kHeads, kDim}, mx::bfloat16, 15000u + static_cast<uint32_t>(idx * 13), 0.7f));
+        iws.push_back(synth_array({width, kHeads}, mx::bfloat16, 16000u + static_cast<uint32_t>(idx * 13), 0.7f));
+    }
+    mx::eval(iqs);
+    mx::eval(iws);
+    mx::eval(positions, inv_freqs);
+
+    auto run_8_layers = [&](bool batched) -> double {
+        std::vector<LaneSharedAttn> shared(width);
+        mx::synchronize();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<Array> roots;
+        roots.reserve(width * 2);
+        for (size_t li = 0; li < cfg.index_sources.size(); ++li) {
+            const int layer = cfg.index_sources[li];
+            Array iq_rot = batched
+                ? indexer_query_rope_fp4_gpu(iqs[li], inv_freqs, positions, cfg.rope_head_dim, kGroup)
+                : quant::fp4_ue8m0_bf16_gpu(
+                      rope::apply_partial_traditional_gpu(iqs[li], inv_freqs, positions, cfg.rope_head_dim, false),
+                      kGroup);
+            auto sel = batched
+                ? attention_select_globals_single_row_cohort_batched(
+                      &iq_rot, &iws[li], starts, layer, ptrs, shared, false)
+                : attention_select_globals_single_row_cohort(
+                      &iq_rot, &iws[li], starts, layer, ptrs, shared, false);
+            if (sel.batched_topk) {
+                roots.push_back(*sel.batched_topk);
+            } else {
+                for (int i = 0; i < width; ++i) roots.push_back(std::get<1>(sel.lanes[static_cast<size_t>(i)]));
+            }
+        }
+        mx::eval(roots);
+        mx::synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    // Warmup both routes.
+    run_8_layers(false);
+    run_8_layers(true);
+
+    std::vector<double> stock_vals, cohort_vals;
+    std::puts("pair,order,stock_ms,cohort_ms,delta_ms,delta_pct");
+    for (int p = 0; p < pairs; ++p) {
+        double ts = 0.0, tc = 0.0;
+        if (p % 2 == 0) {
+            ts = run_8_layers(false);
+            tc = run_8_layers(true);
+        } else {
+            tc = run_8_layers(true);
+            ts = run_8_layers(false);
+        }
+        stock_vals.push_back(ts);
+        cohort_vals.push_back(tc);
+        const double dms = tc - ts;
+        const double dpct = (dms / ts) * 100.0;
+        std::printf("%d,%s,%.4f,%.4f,%.4f,%.2f%%\n", p, p % 2 == 0 ? "AB" : "BA", ts, tc, dms, dpct);
+        std::fflush(stdout);
+    }
+    std::sort(stock_vals.begin(), stock_vals.end());
+    std::sort(cohort_vals.begin(), cohort_vals.end());
+    const double ms = stock_vals[pairs / 2];
+    const double mc = cohort_vals[pairs / 2];
+    std::printf("median,W=%d_8layers,%.4f,%.4f,%.4f,%.2f%%\n",
+                width, ms, mc, mc - ms, ((mc - ms) / ms) * 100.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool run_bench = argc == 2 && std::string_view(argv[1]) == "--bench";
-    if (argc != 1 && !run_bench) {
-        std::fprintf(stderr, "usage: %s [--bench]\n", argv[0]);
+    const bool run_bench_cohort = argc == 2 && std::string_view(argv[1]) == "--bench-cohort";
+    if (argc != 1 && !run_bench && !run_bench_cohort) {
+        std::fprintf(stderr, "usage: %s [--bench|--bench-cohort]\n", argv[0]);
         return 2;
     }
     if (!mx::metal::is_available() || !mx::metal::is_nax_available()) {
-        if (!run_bench) {
+        if (!run_bench && !run_bench_cohort) {
             std::puts("skip: this GPU does not support NAX");
             return 0;
         }
-        std::fprintf(stderr, "native_dsv41_indexer_nax: --bench needs a NAX GPU\n");
+        std::fprintf(stderr, "native_dsv41_indexer_nax: benchmark needs a NAX GPU\n");
         return 1;
     }
     mx::set_default_device(mx::Device::gpu);
@@ -329,9 +785,16 @@ int main(int argc, char** argv) {
             bench();
             return 0;
         }
+        if (run_bench_cohort) {
+            bench_cohort();
+            return 0;
+        }
         test_split_order();
         test_shared_rows();
         test_parity();
+        test_query_rope_fp4_parity();
+        test_cohort_nan_inf_and_store_scores();
+        test_cohort_ragged_parity();
         std::puts("native_dsv41_indexer_nax: all passed");
         return 0;
     } catch (const std::exception& e) {

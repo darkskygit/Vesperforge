@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "deepseek41.hpp"
+#include "dsv41_indexer_cohort.hpp"
 #include "sampling_readout.hpp"
 #include "text_readout.hpp"
 
@@ -334,11 +335,14 @@ Array attention_single_row_cohort(const Model& model,
 
     std::optional<Array> iq_rot;
     if (iq && std::any_of(starts.begin(), starts.end(), [ratio](int start) { return start + 1 >= ratio; })) {
-        iq_rot = quant::fp4_ue8m0_bf16_gpu(rotate(*iq), cfg.index_k_group_size);
+        iq_rot = stock_indexer_control()
+                     ? quant::fp4_ue8m0_bf16_gpu(rotate(*iq), cfg.index_k_group_size)
+                     : indexer_query_rope_fp4_gpu(*iq, inv_freqs, positions, cfg.rope_head_dim,
+                                                  cfg.index_k_group_size);
         profile_eval(ProfilePhase::indexer_query, *iq_rot, *iw);
     }
 
-    auto globals = attention_select_globals_single_row_cohort(
+    auto globals = attention_select_globals_single_row_cohort_batched(
         iq_rot ? &*iq_rot : nullptr, iw ? &*iw : nullptr, starts, layer,
         sessions, shared_attns, shard_prefill, profile_roots);
     std::vector<SparseAttnLane> split_lanes;
@@ -459,7 +463,10 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     std::optional<Array> iq_all;
     std::optional<Array> iw_all;
-    if (ratio > 0 && cfg.is_index_source(layer)) {
+    if (ratio > 0 && cfg.is_index_source(layer) &&
+        (!batch_single_rows ||
+         std::any_of(start_positions.begin(), start_positions.end(),
+                     [ratio](int start) { return start + 1 >= ratio; }))) {
         const std::string idx_p = ap + ".indexer";
         iq_all = mx::reshape(decode_linear(model.weights, qr_all, idx_p + ".wq_b", exact_lanes),
                              {total_n, cfg.index_n_heads, cfg.index_head_dim});
