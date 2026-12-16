@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -2069,11 +2070,15 @@ bool decode_prewarm_enabled() {
 struct RestorePrewarmCalls {
     uint64_t saved_affine;
     uint64_t saved_shared;
+    uint64_t saved_moe_fused;
     RestorePrewarmCalls() noexcept
-        : saved_affine(affine_gemv::calls), saved_shared(shared_ffn::calls) {}
+        : saved_affine(affine_gemv::calls),
+          saved_shared(shared_ffn::calls),
+          saved_moe_fused(moe_fused::calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
+        moe_fused::calls = saved_moe_fused;
     }
 };
 
@@ -2083,18 +2088,80 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
     if (!decode_prewarm_enabled() || mx::default_device() != mx::Device::gpu) {
         return {};
     }
+    const auto& cfg = model.config;
     const bool warm_affine = affine_gemv::enabled();
     const bool warm_shared = shared_ffn::enabled();
-    if (!warm_affine && !warm_shared) {
+    const bool warm_moe = moe_fused::enabled();
+    const bool warm_moe_batch = warm_moe && moe_fused::batch_enabled();
+    const bool warm_hc_post =
+        cfg.hc_mult == dsv41_prefill_seg::hc_post_streams &&
+        cfg.shared_experts > 0 &&
+        cfg.hidden_size >= 8 && (cfg.hidden_size % 4) == 0 &&
+        ((cfg.num_layers > 0 && cfg.moe_experts > 0 && cfg.moe_topk > 0) ||
+         (cfg.has_dspark() && cfg.dspark_n_routed_experts > 0 && cfg.dspark_num_experts_per_tok > 0));
+    if (!warm_affine && !warm_shared && !warm_moe && !warm_hc_post) {
         return {};
     }
     const RestorePrewarmCalls restore;
     std::map<std::pair<int, int>, Array> zero_inputs;
+    std::map<std::pair<int, int>, Array> idx_inputs;
+    std::map<std::pair<int, int>, Array> sw_inputs;
+    std::map<int, Array> union_tables;
+    std::map<std::tuple<int, int, int>, Array> wact_inputs;
+    std::vector<Array> hc_inputs;
     std::vector<Array> roots;
+    auto clear_temps = [&]() noexcept {
+        roots.clear();
+        hc_inputs.clear();
+        wact_inputs.clear();
+        union_tables.clear();
+        sw_inputs.clear();
+        idx_inputs.clear();
+        zero_inputs.clear();
+    };
     try {
         const auto& weights = model.weights;
-        const auto& cfg = model.config;
         const std::string embed_key = model.key("embed");
+
+        auto zeros_for = [&](int rows, int cols) -> const Array& {
+            auto it = zero_inputs.find({rows, cols});
+            if (it == zero_inputs.end()) {
+                it = zero_inputs.emplace(std::make_pair(rows, cols),
+                                         mx::zeros({rows, cols}, mx::bfloat16)).first;
+            }
+            return it->second;
+        };
+        auto idx_for = [&](int rows, int topk) -> const Array& {
+            auto it = idx_inputs.find({rows, topk});
+            if (it == idx_inputs.end()) {
+                it = idx_inputs.emplace(std::make_pair(rows, topk),
+                                        mx::zeros({rows, topk}, mx::uint32)).first;
+            }
+            return it->second;
+        };
+        auto sw_for = [&](int rows, int topk) -> const Array& {
+            auto it = sw_inputs.find({rows, topk});
+            if (it == sw_inputs.end()) {
+                it = sw_inputs.emplace(std::make_pair(rows, topk),
+                                       mx::zeros({rows, topk}, mx::float32)).first;
+            }
+            return it->second;
+        };
+        auto union_table_for = [&](int topk) -> const Array& {
+            auto it = union_tables.find(topk);
+            if (it == union_tables.end()) {
+                it = union_tables.emplace(topk, moe_fused::expert_union(idx_for(4, topk))).first;
+            }
+            return it->second;
+        };
+        auto wact_for = [&](int rows, int topk, int inter) -> const Array& {
+            const std::tuple<int, int, int> key{rows, topk, inter};
+            auto it = wact_inputs.find(key);
+            if (it == wact_inputs.end()) {
+                it = wact_inputs.emplace(key, mx::zeros({rows, topk, 1, inter}, mx::bfloat16)).first;
+            }
+            return it->second;
+        };
 
         using ShapeKey = std::tuple<int, int, int, int>;
         struct AffineTarget {
@@ -2219,20 +2286,120 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
 
-        if (affine_shapes.empty() && shared_shapes.empty()) {
+        struct MoeW13Target {
+            const Array* w1_w;
+            const Array* w1_s;
+            const Array* w1_b;
+            const Array* w3_w;
+            const Array* w3_s;
+            const Array* w3_b;
+            int bits;
+            int k;
+            int topk;
+        };
+        using W2ShapeKey = std::tuple<int, int, int>;
+        struct MoeW2Target {
+            const Array* w2_w;
+            const Array* w2_s;
+            const Array* w2_b;
+            int bits;
+            int inter;
+            int topk;
+        };
+        std::map<ShapeKey, MoeW13Target> moe_w13_shapes;
+        std::map<W2ShapeKey, MoeW2Target> moe_w2_shapes;
+        if (warm_moe) {
+            auto collect_moe = [&](const std::string& base, int topk) {
+                if (topk < 1 || topk > moe_fused::kMaxTopK) {
+                    return;
+                }
+                const std::string ep = base + ".ffn.experts";
+                if (const auto* rotation = weights.rotation(ep);
+                    rotation && rotation->gate != rotation->up) {
+                    return;
+                }
+                const std::string k1 = ep + ".w1";
+                if (!weights.has(k1 + ".scales")) {
+                    return;
+                }
+                const auto& w1_s = weights.get(k1 + ".scales");
+                if (w1_s.ndim() != 3 || w1_s.shape(2) <= 0) {
+                    return;
+                }
+                const int k_in = w1_s.shape(2) * 64;
+                if (k_in < 512 || (k_in % 512) != 0) {
+                    return;
+                }
+                const auto w13_bits = moe_fused::check_layout(
+                    zeros_for(1, k_in), idx_for(1, topk), sw_for(1, topk), weights, ep);
+                if (!w13_bits) {
+                    return;
+                }
+                const std::string k3 = ep + ".w3";
+                const auto& w1_w = weights.get(k1 + ".weight");
+                const auto& w1_b = weights.get(k1 + ".biases");
+                const auto& w3_w = weights.get(k3 + ".weight");
+                const auto& w3_s = weights.get(k3 + ".scales");
+                const auto& w3_b = weights.get(k3 + ".biases");
+                const int experts = w1_w.shape(0);
+                const int inter = w1_w.shape(1);
+                moe_w13_shapes.try_emplace(
+                    ShapeKey{*w13_bits, k_in, inter, topk},
+                    MoeW13Target{&w1_w, &w1_s, &w1_b, &w3_w, &w3_s, &w3_b, *w13_bits, k_in, topk});
+
+                if (warm_moe_batch) {
+                    const std::string k2 = ep + ".w2";
+                    if (moe_fused::has_packed_affine(weights, k2)) {
+                        const auto q2 = weights.quant(k2);
+                        if (q2.group_size == 64 && (q2.bits == 2 || q2.bits == 3) &&
+                            moe_fused::packed_affine_layout(weights, k2, experts, k_in, inter, q2.bits)) {
+                            const auto& w2_w = weights.get(k2 + ".weight");
+                            const auto& w2_s = weights.get(k2 + ".scales");
+                            const auto& w2_b = weights.get(k2 + ".biases");
+                            moe_w2_shapes.try_emplace(
+                                W2ShapeKey{q2.bits, inter, k_in},
+                                MoeW2Target{&w2_w, &w2_s, &w2_b, q2.bits, inter, topk});
+                        }
+                    }
+                }
+            };
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                collect_moe(model.layer_key(layer), cfg.moe_topk);
+            }
+            if (cfg.has_dspark()) {
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    collect_moe(model.key("mtp." + std::to_string(s)), cfg.dspark_num_experts_per_tok);
+                }
+            }
+        }
+
+        std::set<std::pair<int, int>> hc_post_shapes;
+        if (warm_hc_post) {
+            if (cfg.num_layers > 0 && cfg.moe_experts > 0 && cfg.moe_topk > 0) {
+                hc_post_shapes.emplace(cfg.moe_topk, cfg.hidden_size);
+            }
+            if (cfg.has_dspark() && cfg.dspark_n_routed_experts > 0 && cfg.dspark_num_experts_per_tok > 0) {
+                hc_post_shapes.emplace(cfg.dspark_num_experts_per_tok, cfg.hidden_size);
+            }
+        }
+
+        if (affine_shapes.empty() && shared_shapes.empty() &&
+            moe_w13_shapes.empty() && moe_w2_shapes.empty() && hc_post_shapes.empty()) {
+            clear_temps();
             return {};
         }
 
-        auto zeros_for = [&](int rows, int cols) -> const Array& {
-            auto it = zero_inputs.find({rows, cols});
-            if (it == zero_inputs.end()) {
-                it = zero_inputs.emplace(std::make_pair(rows, cols),
-                                         mx::zeros({rows, cols}, mx::bfloat16)).first;
+        std::set<int> moe_union_topks;
+        if (warm_moe_batch) {
+            for (const auto& entry : moe_w13_shapes) {
+                moe_union_topks.insert(entry.second.topk);
             }
-            return it->second;
-        };
+        }
 
-        roots.reserve(affine_shapes.size() * 3 + shared_shapes.size());
+        roots.reserve(affine_shapes.size() * 3 + shared_shapes.size() +
+                      moe_w13_shapes.size() * (warm_moe_batch ? 2u : 1u) +
+                      moe_w2_shapes.size() + moe_union_topks.size() * 3u +
+                      hc_post_shapes.size() * 2u);
         for (const auto& entry : affine_shapes) {
             const auto& target = entry.second;
             for (const int rows : {2, 3, 4}) {
@@ -2253,6 +2420,58 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 roots.push_back(std::move(*out));
             }
         }
+        const bool use_moe_lut = moe_fused::moe_lut_enabled();
+        for (const auto& entry : moe_w13_shapes) {
+            const auto& target = entry.second;
+            roots.push_back(moe_fused::project_w13_swiglu_single(
+                zeros_for(1, target.k),
+                *target.w1_w, *target.w1_s, *target.w1_b,
+                *target.w3_w, *target.w3_s, *target.w3_b,
+                idx_for(1, target.topk), sw_for(1, target.topk),
+                target.bits, cfg.swiglu_limit, use_moe_lut));
+            if (warm_moe_batch) {
+                roots.push_back(moe_fused::project_w13_swiglu_union(
+                    zeros_for(4, target.k),
+                    *target.w1_w, *target.w1_s, *target.w1_b,
+                    *target.w3_w, *target.w3_s, *target.w3_b,
+                    sw_for(4, target.topk), union_table_for(target.topk),
+                    target.bits, cfg.swiglu_limit, use_moe_lut));
+            }
+        }
+        for (const auto& entry : moe_w2_shapes) {
+            const auto& target = entry.second;
+            roots.push_back(moe_fused::project_w2_union(
+                wact_for(4, target.topk, target.inter),
+                *target.w2_w, *target.w2_s, *target.w2_b,
+                union_table_for(target.topk), target.bits, use_moe_lut));
+        }
+        for (const int topk : moe_union_topks) {
+            for (const int rows : {2, 3, 5}) {
+                roots.push_back(moe_fused::expert_union(idx_for(rows, topk)));
+            }
+        }
+        if (!hc_post_shapes.empty()) {
+            using dsv41_prefill_seg::hc_post_streams;
+            hc_inputs.reserve(hc_post_shapes.size() * 4u + 4u);
+            for (const int rows : {1, 4}) {
+                Array hc_post_vec = mx::zeros({rows, hc_post_streams}, mx::float32);
+                Array hc_comb = mx::zeros({rows, hc_post_streams, hc_post_streams}, mx::float32);
+                hc_inputs.push_back(hc_post_vec);
+                hc_inputs.push_back(hc_comb);
+                for (const auto& shape : hc_post_shapes) {
+                    const int topk = shape.first;
+                    const int dim = shape.second;
+                    Array down = mx::zeros({rows, topk, dim}, mx::bfloat16);
+                    Array residual = mx::zeros({rows, hc_post_streams, dim}, mx::bfloat16);
+                    hc_inputs.push_back(down);
+                    hc_inputs.push_back(residual);
+                    if (auto out = moe_sum_routed_shared_hc_post(
+                            down, zeros_for(rows, dim), residual, hc_post_vec, hc_comb)) {
+                        roots.push_back(std::move(*out));
+                    }
+                }
+            }
+        }
         const DecodePrewarmStats stats{
             affine_shapes.size(),
             shared_shapes.size(),
@@ -2260,15 +2479,15 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         };
         if (!roots.empty()) {
             mx::eval(roots);
-            roots.clear();
-            zero_inputs.clear();
+            clear_temps();
             mx::synchronize();
             mx::clear_cache();
+        } else {
+            clear_temps();
         }
         return stats;
     } catch (const std::exception& error) {
-        roots.clear();
-        zero_inputs.clear();
+        clear_temps();
         try {
             mx::synchronize();
             mx::clear_cache();

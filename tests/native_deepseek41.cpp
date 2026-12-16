@@ -7397,6 +7397,13 @@ void test_decode_kernel_prewarm() {
         weights.overrides.insert_or_assign(prefix, params);
     };
 
+    auto make_quant_3d = [](int experts, int n, int k, int bits, int gs, uint32_t seed) {
+        auto raw = synth_array({experts, n, k}, mx::bfloat16, seed, 0.25f);
+        auto q = mx::quantize(raw, gs, bits, "affine");
+        mx::eval(q);
+        return q;
+    };
+
     const auto q4_a = make_quant(512, 1024, 4, 64, 9101u);
     const auto q4_b = make_quant(1024, 512, 4, 64, 9102u);
     const auto q4_sh1 = make_quant(1024, 1024, 4, 64, 9103u);
@@ -7408,6 +7415,13 @@ void test_decode_kernel_prewarm() {
     const auto q4_small_k = make_quant(512, 256, 4, 64, 9109u);
     const auto q8_mtp_sh1 = make_quant(768, 1024, 8, 64, 9110u);
     const auto q8_mtp_sh3 = make_quant(768, 1024, 8, 64, 9111u);
+    const auto q2_exp_w1 = make_quant_3d(2, 256, 1024, 2, 64, 9113u);
+    const auto q2_exp_w3 = make_quant_3d(2, 256, 1024, 2, 64, 9114u);
+    const auto q2_exp_w2 = make_quant_3d(2, 1024, 256, 2, 64, 9115u);
+    const auto q3_exp_w1 = make_quant_3d(2, 256, 1024, 3, 64, 9116u);
+    const auto q3_exp_w3 = make_quant_3d(2, 256, 1024, 3, 64, 9117u);
+    const auto q3_exp_w2 = make_quant_3d(2, 1024, 256, 3, 64, 9118u);
+    const auto q4_exp_bad_w2 = make_quant_3d(2, 1024, 256, 4, 64, 9119u);
 
     for (int layer = 0; layer < 40; ++layer) {
         const std::string base = "language_model.layers." + std::to_string(layer);
@@ -7419,6 +7433,20 @@ void test_decode_kernel_prewarm() {
         // Layer 0 uses a mismatched w3 shape so collect_shared must skip it without shadowing layer 1.
         add_affine(base + ".ffn.shared_experts.w3", layer == 0 ? q4_a : q4_sh3, Quant{64, 4});
         add_affine(base + ".ffn.shared_experts.w2", q4_sh1, Quant{64, 4});
+        if (layer == 1) {
+            // Layer 1 has valid 2-bit w1/w3 and invalid 4-bit w2 so it must not shadow layer 2 w2.
+            add_affine(base + ".ffn.experts.w1", q2_exp_w1, Quant{64, 2});
+            add_affine(base + ".ffn.experts.w3", q2_exp_w3, Quant{64, 2});
+            add_affine(base + ".ffn.experts.w2", q4_exp_bad_w2, Quant{64, 4});
+        } else if (layer >= 2 && layer < 20) {
+            add_affine(base + ".ffn.experts.w1", q2_exp_w1, Quant{64, 2});
+            add_affine(base + ".ffn.experts.w3", q2_exp_w3, Quant{64, 2});
+            add_affine(base + ".ffn.experts.w2", q2_exp_w2, Quant{64, 2});
+        } else if (layer >= 20) {
+            add_affine(base + ".ffn.experts.w1", q3_exp_w1, Quant{64, 3});
+            add_affine(base + ".ffn.experts.w3", q3_exp_w3, Quant{64, 3});
+            add_affine(base + ".ffn.experts.w2", q3_exp_w2, Quant{64, 3});
+        }
     }
     for (int stage = 0; stage < 2; ++stage) {
         const std::string base = "language_model.mtp." + std::to_string(stage);
@@ -7426,12 +7454,16 @@ void test_decode_kernel_prewarm() {
         add_affine(base + ".attn.wkv", q8_kv, Quant{64, 8});
         add_affine(base + ".ffn.shared_experts.w1", q8_mtp_sh1, Quant{64, 8});
         add_affine(base + ".ffn.shared_experts.w3", q8_mtp_sh3, Quant{64, 8});
+        add_affine(base + ".ffn.experts.w1", q2_exp_w1, Quant{64, 2});
+        add_affine(base + ".ffn.experts.w3", q2_exp_w3, Quant{64, 2});
+        // Use 3-bit w2 on MTP so trunk layer 2 remains the sole source of 2-bit w2.
+        add_affine(base + ".ffn.experts.w2", q3_exp_w2, Quant{64, 3});
     }
     // MTP-only affine shape must be included.
     add_affine("language_model.mtp.0.main_proj", q8_mtp_only, Quant{64, 8});
     add_affine("language_model.head", q8_head, Quant{128, 8});
 
-    // Negative cases: embeddings, 3D routed expert bank, and k < 512 must be skipped.
+    // Negative cases: embeddings, 3D 4-bit routed expert bank (layer 0), and k < 512 must be skipped.
     add_affine("language_model.embed", q4_embed_only, Quant{64, 4});
     add_affine("language_model.mtp.1.markov_head.embed", q4_embed_only, Quant{64, 4});
     add_affine("language_model.layers.0.attn.small_proj", q4_small_k, Quant{64, 4});
@@ -7450,8 +7482,10 @@ void test_decode_kernel_prewarm() {
 
     const uint64_t saved_affine_calls = affine_gemv::calls;
     const uint64_t saved_shared_calls = shared_ffn::calls;
+    const uint64_t saved_moe_calls = moe_fused::calls;
     affine_gemv::calls = 17u;
     shared_ffn::calls = 23u;
+    moe_fused::calls = 31u;
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto stats = prewarm_decode(model);
@@ -7462,16 +7496,27 @@ void test_decode_kernel_prewarm() {
     // Expect 7 affine shapes: q4_a(512,1024), q4_b(1024,512), q4_sh(1024,1024),
     // q8_kv(512,1024), q8_head(1536,1024), q8_mtp_only(512,1536), q8_mtp_sh(768,1024).
     // Expect 2 shared_ffn shapes: trunk q4(1024,1024) + MTP q8(768,1024).
+    // Expect 3 moe_w13 shapes: trunk 2-bit(topk=6), trunk 3-bit(topk=6), MTP 2-bit(topk=3).
+    // Expect 2 moe_w2 shapes: 2-bit(256,1024) from trunk layer 2 and 3-bit(256,1024).
+    // Expect 2 unique moe topk values (3, 6) with extra expert_union roots for rows {2, 3, 5}.
+    // Expect 2 hc_post shapes: trunk(topk=6, hidden) and MTP(topk=3, hidden), each for rows {1, 4}.
+    const size_t expected_moe_dispatches =
+        moe_fused::enabled() ? (moe_fused::batch_enabled() ? (3u * 2u + 2u + 2u * 3u) : 3u) : 0u;
+    const size_t expected_hc_dispatches = 2u * 2u;
     require_true(stats.affine_shapes == 7u, "expected 7 deduplicated affine shapes");
     require_true(stats.shared_shapes == 2u, "expected 2 deduplicated shared_ffn shapes");
-    require_true(stats.dispatches == stats.affine_shapes * 3u + stats.shared_shapes,
-                 "expected R={2,3,4} affine dispatches plus R=4 shared_ffn dispatches");
+    require_true(stats.dispatches ==
+                     stats.affine_shapes * 3u + stats.shared_shapes +
+                         expected_moe_dispatches + expected_hc_dispatches,
+                 "expected affine, shared_ffn, routed moe, and hc_post prewarm dispatches");
     require_true(affine_gemv::calls == 17u, "prewarm_decode must restore affine_gemv::calls");
     require_true(shared_ffn::calls == 23u, "prewarm_decode must restore shared_ffn::calls");
+    require_true(moe_fused::calls == 31u, "prewarm_decode must restore moe_fused::calls");
     require_true(active_after <= active_before,
                  "prewarm_decode must not leave residual temporary GPU memory");
 
-    // Verify 0-ULP numerical parity after prewarm for affine_gemv (R=2,3,4) and shared_ffn (R=4).
+    // Verify 0-ULP numerical parity after prewarm for affine_gemv (R=2,3,4), shared_ffn (R=4),
+    // routed moe_fused (2-bit and 3-bit at R=1 and R=4), and moe_sum_routed_shared_hc_post (R=1).
     for (const int rows : {2, 3, 4}) {
         auto x = synth_array({rows, 1024}, mx::bfloat16, 9200u + static_cast<uint32_t>(rows), 0.5f);
         mx::eval(x);
@@ -7514,6 +7559,53 @@ void test_decode_kernel_prewarm() {
         require_true(compare_exact_bf16(*got_sh, ref_sh, "prewarm shared_ffn R=4").equal,
                      "post-prewarm shared_ffn 0 ULP");
     }
+    for (const int layer_idx : {2, 20}) {
+        const std::string ep = model.layer_key(layer_idx) + ".ffn.experts";
+        for (const int rows : {1, 4}) {
+            auto x = synth_array({rows, 1024}, mx::bfloat16, 9400u + static_cast<uint32_t>(layer_idx * 10 + rows), 0.5f);
+            std::vector<uint32_t> idx_vals(static_cast<size_t>(rows * model.config.moe_topk));
+            std::vector<float> sw_vals(idx_vals.size());
+            for (size_t i = 0; i < idx_vals.size(); ++i) {
+                idx_vals[i] = static_cast<uint32_t>(i % 2u);
+                sw_vals[i] = 0.1f + 0.05f * static_cast<float>(i % 5u);
+            }
+            Array sidx(idx_vals.data(), {rows, model.config.moe_topk}, mx::uint32);
+            Array sw(sw_vals.data(), {rows, model.config.moe_topk}, mx::float32);
+            mx::eval(x, sidx, sw);
+            auto got_moe = moe_fused::project_routed(x, sidx, sw, model.weights, ep, model.config.swiglu_limit);
+            require_true(got_moe.has_value(), "post-prewarm moe_fused hit");
+            auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+            auto g = model.weights.expert(x_exp, sidx, ep + ".w1");
+            auto u = model.weights.expert(x_exp, sidx, ep + ".w3");
+            auto act = swiglu_clamped(g, u, model.config.swiglu_limit);
+            auto weighted = mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(sw, -1), -1)), mx::bfloat16);
+            auto ref_moe = mx::squeeze(model.weights.expert(weighted, sidx, ep + ".w2"), 2);
+            require_true(compare_exact_bf16(*got_moe, ref_moe,
+                                            "prewarm moe layer=" + std::to_string(layer_idx) +
+                                                " R=" + std::to_string(rows))
+                             .equal,
+                         "post-prewarm moe_fused 0 ULP");
+        }
+    }
+    for (const int rows : {1, 4}) {
+        const int topk = model.config.moe_topk;
+        const int dim = model.config.hidden_size;
+        const uint32_t seed_base = 9500u + static_cast<uint32_t>(rows) * 10u;
+        auto down = synth_array({rows, topk, dim}, mx::bfloat16, seed_base + 1u, 0.25f);
+        auto shared = synth_array({rows, dim}, mx::bfloat16, seed_base + 2u, 0.25f);
+        auto residual = synth_array({rows, dsv41_prefill_seg::hc_post_streams, dim}, mx::bfloat16, seed_base + 3u, 0.25f);
+        auto post = synth_array({rows, dsv41_prefill_seg::hc_post_streams}, mx::float32, seed_base + 4u, 0.5f);
+        auto comb = synth_array({rows, dsv41_prefill_seg::hc_post_streams, dsv41_prefill_seg::hc_post_streams},
+                                mx::float32, seed_base + 5u, 0.5f);
+        mx::eval(down, shared, residual, post, comb);
+        auto got_hc = moe_sum_routed_shared_hc_post(down, shared, residual, post, comb);
+        require_true(got_hc.has_value(), "post-prewarm moe_sum_routed_shared_hc_post hit");
+        auto ref_hc = hc_post(moe_sum_routed_shared(down, shared), residual, post, comb);
+        require_true(compare_exact_bf16(*got_hc, ref_hc,
+                                        "prewarm moe_sum_routed_shared_hc_post R=" + std::to_string(rows))
+                         .equal,
+                     "post-prewarm moe_sum_routed_shared_hc_post 0 ULP");
+    }
 
     // Non-GPU device must bypass prewarm_decode with zero work.
     {
@@ -7535,6 +7627,7 @@ void test_decode_kernel_prewarm() {
 
     affine_gemv::calls = saved_affine_calls;
     shared_ffn::calls = saved_shared_calls;
+    moe_fused::calls = saved_moe_calls;
 
     std::printf("[Decode Kernel Prewarm] PASS (affine_shapes=%zu shared_shapes=%zu dispatches=%zu prewarm=%.2fms)\n",
                 stats.affine_shapes, stats.shared_shapes, stats.dispatches, prewarm_ms);
