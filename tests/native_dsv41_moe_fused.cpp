@@ -512,7 +512,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
         require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
     };
 
-    for (int width : {1, 2, 6, 16, 17, 32, 64, 96, 128}) {
+    for (int width : {1, 2, 4, 6, 8, 16, 17, 32, 64, 96, 128}) {
         if (width * topk <= num_experts) {
             run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
         } else {
@@ -659,8 +659,10 @@ void run_exhaustive_codes_and_guards() {
                     x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
                 require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
                 if (w2_qbits == 2 || w2_qbits == 3) {
-                    auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, w2_qbits);
-                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+                    auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, w2_qbits, true);
+                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2_lut");
+                    auto union_down_nolut = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, w2_qbits, false);
+                    require_zero_diff(compare_bf16(down, union_down_nolut), tag + "_w2_nolut");
                 }
             } else {
                 const auto table = fused::expert_union_compact(ids, num_experts);
@@ -668,8 +670,11 @@ void run_exhaustive_codes_and_guards() {
                     x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
                 require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
                 if (w2_qbits == 2 || w2_qbits == 3) {
-                    auto union_down = fused::project_w2_union_compact(actual, w2_w, w2_s, w2_b, table, w2_qbits);
-                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2");
+                    auto union_down = fused::project_w2_union_compact(actual, w2_w, w2_s, w2_b, table, w2_qbits, true);
+                    require_zero_diff(compare_bf16(down, union_down), tag + "_w2_lut");
+                    auto union_down_nolut =
+                        fused::project_w2_union_compact(actual, w2_w, w2_s, w2_b, table, w2_qbits, false);
+                    require_zero_diff(compare_bf16(down, union_down_nolut), tag + "_w2_nolut");
                 }
             }
             const auto output = fused::project_routed(x, ids, sw, weights, ep, lim);

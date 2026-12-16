@@ -667,10 +667,11 @@ if (h < count) {
 }
 
 inline constexpr const char* kW2UnionHeader = R"metal(
-template <int BITS, int V, int K, int RPS, int H>
+template <int BITS, int V, int K, int RPS, int H, bool USE_LUT>
 inline void dsv41_w2_block(const device bfloat* x, const device uint8_t* w,
                            const device bfloat* s, const device bfloat* b,
-                           const thread uint (&inputs)[H], uint k, thread float (&acc)[H][RPS]) {
+                           const thread uint (&inputs)[H], uint k, thread float (&acc)[H][RPS],
+                           const threadgroup float2* lut6) {
     constexpr uint W_STRIDE = K * BITS / 8;
     constexpr uint G_STRIDE = K / 64;
     float values[H][V];
@@ -687,16 +688,16 @@ inline void dsv41_w2_block(const device bfloat* x, const device uint8_t* w,
         const float bias = float(b[r * G_STRIDE]);
         #pragma unroll
         for (uint h = 0; h < H; ++h) {
-            acc[h][r] += packed.dot(values[h], scale, bias, sums[h], nullptr, nullptr, false);
+            acc[h][r] += packed.dot(values[h], scale, bias, sums[h], nullptr, lut6, USE_LUT);
         }
     }
 }
 
-template <int BITS, int V, int K, int N, int RPS, int H>
+template <int BITS, int V, int K, int N, int RPS, int H, bool USE_LUT>
 inline void dsv41_w2_tile(const device bfloat* x, const device uint32_t* w,
                           const device bfloat* s, const device bfloat* b,
                           const device uint* hits, uint expert, uint col, uint lane,
-                          device bfloat* out) {
+                          device bfloat* out, const threadgroup float2* lut6) {
     constexpr uint STEP = 32 * V;
     constexpr uint K_ALIGNED = K / STEP * STEP;
     const size_t row = size_t(expert) * N + col;
@@ -711,14 +712,14 @@ inline void dsv41_w2_tile(const device bfloat* x, const device uint32_t* w,
         inputs[h] = routes[h] * K + lane * V;
     }
     for (uint k = 0; k < K_ALIGNED; k += STEP) {
-        dsv41_w2_block<BITS, V, K, RPS, H>(
-            x, wl + k * BITS / 8, s + group + k / 64, b + group + k / 64, inputs, k, acc);
+        dsv41_w2_block<BITS, V, K, RPS, H, USE_LUT>(
+            x, wl + k * BITS / 8, s + group + k / 64, b + group + k / 64, inputs, k, acc, lut6);
     }
     if constexpr (K_ALIGNED < K) {
         if (lane * V < K - K_ALIGNED) {
-            dsv41_w2_block<BITS, V, K, RPS, H>(
+            dsv41_w2_block<BITS, V, K, RPS, H, USE_LUT>(
                 x, wl + K_ALIGNED * BITS / 8, s + group + K_ALIGNED / 64,
-                b + group + K_ALIGNED / 64, inputs, K_ALIGNED, acc);
+                b + group + K_ALIGNED / 64, inputs, K_ALIGNED, acc, lut6);
         }
     }
     #pragma unroll
@@ -733,22 +734,32 @@ inline void dsv41_w2_tile(const device bfloat* x, const device uint32_t* w,
 )metal";
 
 inline Array project_w2_union(const Array& wact, const Array& w, const Array& s,
-                              const Array& b, const Array& table, int bits) {
+                              const Array& b, const Array& table, int bits, bool use_lut = true) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_w2_union", {"x", "w", "s", "b", "table"}, {"out"}, R"metal(
 const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
 const uint count = entry[0];
 if (count == 0) return;
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if constexpr (USE_LUT && BITS == 3) {
+    const uint tid = thread_index_in_threadgroup;
+    if (tid < 64) {
+        lut6[tid] = float2(tid & 7, tid & 56);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
 const uint lane = thread_index_in_simdgroup;
 const uint expert = entry[1];
 const device uint* hits = entry + 2;
 uint h = 0;
 for (; h + 1 < count; h += 2) {
-    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 2>(x, w, s, b, hits + h, expert, col, lane, out);
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 2, USE_LUT>(
+        x, w, s, b, hits + h, expert, col, lane, out, lut6);
 }
 if (h < count) {
-    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 1>(x, w, s, b, hits + h, expert, col, lane, out);
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 1, USE_LUT>(
+        x, w, s, b, hits + h, expert, col, lane, out, lut6);
 }
 )metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW2UnionHeader);
     const int rows = wact.shape(0);
@@ -757,33 +768,45 @@ if (h < count) {
     const int n = w.shape(1);
     // MLX uses an eight-value lane on 3-bit generic qmv, including K=2304.
     const int v = (bits == 3 && k % 512 != 0) ? 8 : 16;
-    constexpr int sg = 2;
+    const bool w2_lut = use_lut && bits == 3 && v == 16;
     constexpr int rps = 4;
+    const int sg = w2_lut ? 4 : ((n % (8 * rps) == 0) ? 8 : 4);
     return kernel({wact, w, s, b, table}, {{rows, topk, n}}, {mx::bfloat16},
                   {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w.shape(0))},
                   {sg * 32, 1, 1},
                   {{"BITS", bits}, {"V", v}, {"K_IN", k}, {"N_OUT", n},
-                   {"TABLE_STRIDE", kMaxTableStride}, {"SG", sg}, {"RPS", rps}},
+                   {"TABLE_STRIDE", kMaxTableStride}, {"SG", sg}, {"RPS", rps}, {"USE_LUT", w2_lut}},
                   std::nullopt, false, {})[0];
 }
 
 inline Array project_w2_union_compact(const Array& wact, const Array& w, const Array& s,
-                                      const Array& b, const CompactRouteTable& table, int bits) {
+                                      const Array& b, const CompactRouteTable& table, int bits,
+                                      bool use_lut = true) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_w2_union_compact", {"x", "w", "s", "b", "meta", "route_hits"}, {"out"}, R"metal(
 const uint base = threadgroup_position_in_grid.z * 3u;
 const uint count = meta[base];
 if (count == 0) return;
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if constexpr (USE_LUT && BITS == 3) {
+    const uint tid = thread_index_in_threadgroup;
+    if (tid < 64) {
+        lut6[tid] = float2(tid & 7, tid & 56);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
 const uint lane = thread_index_in_simdgroup;
 const uint expert = meta[base + 1u];
 const device uint* hits = route_hits + meta[base + 2u];
 uint h = 0;
 for (; h + 1 < count; h += 2) {
-    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 2>(x, w, s, b, hits + h, expert, col, lane, out);
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 2, USE_LUT>(
+        x, w, s, b, hits + h, expert, col, lane, out, lut6);
 }
 if (h < count) {
-    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 1>(x, w, s, b, hits + h, expert, col, lane, out);
+    dsv41_w2_tile<BITS, V, K_IN, N_OUT, RPS, 1, USE_LUT>(
+        x, w, s, b, hits + h, expert, col, lane, out, lut6);
 }
 )metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW2UnionHeader);
     const int rows = wact.shape(0);
@@ -792,13 +815,14 @@ if (h < count) {
     const int n = w.shape(1);
     // MLX uses an eight-value lane on 3-bit generic qmv, including K=2304.
     const int v = (bits == 3 && k % 512 != 0) ? 8 : 16;
-    constexpr int sg = 2;
+    const bool w2_lut = use_lut && bits == 3 && v == 16;
     constexpr int rps = 4;
+    const int sg = w2_lut ? 4 : ((n % (8 * rps) == 0) ? 8 : 4);
     return kernel({wact, w, s, b, table.meta, table.hits}, {{rows, topk, n}}, {mx::bfloat16},
                   {n / (sg * rps) * sg * 32, 1, table.meta.shape(0)},
                   {sg * 32, 1, 1},
                   {{"BITS", bits}, {"V", v}, {"K_IN", k}, {"N_OUT", n},
-                   {"SG", sg}, {"RPS", rps}},
+                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", w2_lut}},
                   std::nullopt, false, {})[0];
 }
 
@@ -938,9 +962,9 @@ inline std::optional<Array> project_routed(const Array& x,
                 const auto& w2_s = weights.get(k2 + ".scales");
                 const auto& w2_b = weights.get(k2 + ".biases");
                 if (table) {
-                    return project_w2_union(wact, w2_w, w2_s, w2_b, *table, q.bits);
+                    return project_w2_union(wact, w2_w, w2_s, w2_b, *table, q.bits, use_lut);
                 }
-                return project_w2_union_compact(wact, w2_w, w2_s, w2_b, *compact_table, q.bits);
+                return project_w2_union_compact(wact, w2_w, w2_s, w2_b, *compact_table, q.bits, use_lut);
             }
         }
         return mx::squeeze(weights.expert(wact, sorted_idx, k2), 2);
