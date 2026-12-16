@@ -342,19 +342,15 @@ Array attention_single_row_cohort(const Model& model,
         profile_eval(ProfilePhase::indexer_query, *iq_rot, *iw);
     }
 
+    auto globals = attention_select_globals_single_row_cohort(
+        iq_rot ? &*iq_rot : nullptr, iw ? &*iw : nullptr, starts, layer,
+        sessions, shared_attns, shard_prefill, profile_roots);
     std::vector<SparseAttnLane> split_lanes;
     split_lanes.reserve(width);
     for (int i = 0; i < width; ++i) {
-        std::optional<Array> iq_row, iw_row;
-        if (iq_rot && starts[i] + 1 >= ratio) {
-            iq_row = mx::slice(*iq_rot, {i, 0, 0}, {i + 1, cfg.index_n_heads, cfg.index_head_dim});
-            iw_row = mx::slice(*iw, {i, 0}, {i + 1, cfg.index_n_heads});
-        }
         const auto& session = *sessions[i];
-        auto& shared = shared_attns[i];
-        auto [global, topk, has_global] = attention_select_globals(
-            iq_row ? &*iq_row : nullptr, iw_row ? &*iw_row : nullptr, starts[i], 1, layer,
-            session, shared, shard_prefill, profile_roots);
+        const auto& shared = shared_attns[i];
+        auto& [global, topk, has_global] = globals[static_cast<size_t>(i)];
         split_lanes.push_back({
             mx::slice(q_rot, {i, 0, 0}, {i + 1, cfg.num_heads, cfg.head_dim}),
             std::move(swa_sources[i]), std::move(global), std::move(topk), inv_freqs,

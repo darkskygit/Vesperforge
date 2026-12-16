@@ -1672,11 +1672,26 @@ inline Array pack_candidate_bitmask_gpu(const Array& top_blocks,   // [q_len, k_
                   {}, 0.0f, false, {})[0];
 }
 
+struct SelectTopkStats {
+    uint64_t calls = 0;
+    uint64_t rows = 0;
+    uint64_t batched_calls = 0;
+    uint64_t batched_rows = 0;
+};
+
+inline thread_local SelectTopkStats g_select_topk_stats{};
+
 // GPU deterministic Top-K selection using unique uint64 sortable keys -> argpartition -> sort ascending.
 // Invalid (-inf) positions become -1. Zero CPU loops, zero mx::eval().
 inline Array select_topk_gpu(const Array& scores, const Array& keys, int k_limit) {
     const int q_len = scores.shape(0);
     const int width = scores.shape(1);
+    ++g_select_topk_stats.calls;
+    g_select_topk_stats.rows += static_cast<uint64_t>(q_len);
+    if (q_len > 1) {
+        ++g_select_topk_stats.batched_calls;
+        g_select_topk_stats.batched_rows += static_cast<uint64_t>(q_len);
+    }
     const int k = std::min(k_limit, width);
     if (k <= 0) {
         return mx::full({q_len, 1}, -1, mx::int32);
@@ -3551,6 +3566,156 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
     }
 
     return {std::move(global_main), std::move(topk_arg), has_global};
+}
+
+inline void update_single_row_candidates(const Array& sc_t,
+                                         int start_pos,
+                                         int max_vis_len,
+                                         int ratio,
+                                         const Config& cfg,
+                                         LaneSharedAttn& shared) {
+    const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos, ratio, cfg.candidate_block_size);
+    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
+    Array top_b = (k_blk < num_blocks)
+                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}), mx::int32)
+                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {1, num_blocks});
+    shared.cand_mask = pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks);
+    if (use_compact_cone(cfg, max_vis_len)) {
+        shared.cand_blocks = mx::sort(top_b, -1);
+    }
+}
+
+// Batch single-row select_topk_gpu across cohort lanes sharing an identical visible length.
+// Special lanes (empty visibility, compact cone, sharded prefill) keep the per-lane path untouched.
+inline std::vector<std::tuple<Array, Array, bool>> attention_select_globals_single_row_cohort(
+    const Array* iq_rot,
+    const Array* iw,
+    const std::vector<int>& starts,
+    int layer,
+    const std::vector<Session*>& sessions,
+    std::vector<LaneSharedAttn>& shared_attns,
+    bool shard_prefill,
+    std::vector<Array>* profile_roots = nullptr) {
+    const int width = static_cast<int>(sessions.size());
+    std::vector<std::optional<std::tuple<Array, Array, bool>>> slots(static_cast<size_t>(width));
+    const Config& cfg = sessions.front()->config;
+    const int ratio = cfg.compress_ratio(layer);
+    const bool is_index_src = (ratio > 0 && cfg.is_index_source(layer));
+    const bool is_cand_src = (layer == cfg.candidate_source_layer);
+    const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
+    const int owner_idx = ratio > 0 ? cfg.kv_source_index(layer) : -1;
+
+    struct PendingTopkGroup {
+        int max_vis_len = 0;
+        std::vector<int> lanes;
+        std::vector<Array> scores;
+        std::vector<Array> keys;
+    };
+    std::vector<PendingTopkGroup> groups;
+
+    for (int i = 0; i < width; ++i) {
+        const auto& session = *sessions[static_cast<size_t>(i)];
+        auto& shared = shared_attns[static_cast<size_t>(i)];
+        const int start_pos = starts[static_cast<size_t>(i)];
+        const int max_vis_len = (ratio > 0) ? ((start_pos + 1) / ratio) : 0;
+
+        std::optional<Array> iq_row, iw_row;
+        if (iq_rot && max_vis_len > 0) {
+            iq_row = mx::slice(*iq_rot, {i, 0, 0}, {i + 1, cfg.index_n_heads, cfg.index_head_dim});
+            iw_row = mx::slice(*iw, {i, 0}, {i + 1, cfg.index_n_heads});
+        }
+
+        const bool compact_cone = uses_cands && shared.cand_blocks && shared.cand_mask &&
+                                  use_compact_cone(cfg, max_vis_len);
+        const bool sharded = !is_cand_src && shard_prefill && iq_row &&
+                             iq_row->dtype() == mx::bfloat16 &&
+                             use_sharded_indexer(1, max_vis_len, cfg.index_topk);
+        const bool eligible = is_index_src && max_vis_len > 0 && iq_row && iw_row &&
+                              !compact_cone && !sharded;
+        if (!eligible) {
+            slots[static_cast<size_t>(i)] = attention_select_globals(
+                iq_row ? &*iq_row : nullptr, iw_row ? &*iw_row : nullptr, start_pos, 1, layer,
+                session, shared, shard_prefill, profile_roots);
+            continue;
+        }
+
+        const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
+        Array idx_k_view = pool.index_view(max_vis_len);
+        std::optional<Array> pre_dequant_k;
+        if (max_vis_len >= 256 && max_vis_len <= 262144 &&
+            !indexer_nax_route(iq_row->dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
+            pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_view, cfg.index_head_dim, cfg.index_k_group_size);
+        }
+
+        const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
+        Array cm_t = uses_cands && shared.cand_mask ? *shared.cand_mask : mx::zeros({1, 1}, mx::uint32);
+
+        if (is_cand_src) shared.cand_blocks.reset();
+        auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
+            *iq_row, *iw_row, idx_k_view, cm_t, start_pos, ratio,
+            cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
+            pre_dequant_k ? &*pre_dequant_k : nullptr);
+        if (is_cand_src) {
+            update_single_row_candidates(sc_t, start_pos, max_vis_len, ratio, cfg, shared);
+        }
+
+        auto it = std::find_if(groups.begin(), groups.end(),
+                               [max_vis_len](const PendingTopkGroup& g) { return g.max_vis_len == max_vis_len; });
+        if (it == groups.end()) {
+            groups.push_back(PendingTopkGroup{max_vis_len, {}, {}, {}});
+            it = std::prev(groups.end());
+        }
+        it->lanes.push_back(i);
+        it->scores.push_back(std::move(sc_t));
+        it->keys.push_back(std::move(keys_t));
+    }
+
+    for (auto& group : groups) {
+        if (group.lanes.size() == 1) {
+            const int lane = group.lanes[0];
+            shared_attns[static_cast<size_t>(lane)].topk_idxs =
+                select_topk_gpu(group.scores[0], group.keys[0], cfg.index_topk);
+        } else {
+            Array batched_scores = mx::concatenate(group.scores, 0);
+            Array batched_keys = mx::concatenate(group.keys, 0);
+            Array batched_topk = select_topk_gpu(batched_scores, batched_keys, cfg.index_topk);
+            const int topk_w = batched_topk.shape(1);
+            for (int pos = 0; pos < static_cast<int>(group.lanes.size()); ++pos) {
+                const int lane = group.lanes[static_cast<size_t>(pos)];
+                shared_attns[static_cast<size_t>(lane)].topk_idxs =
+                    mx::slice(batched_topk, {pos, 0}, {pos + 1, topk_w});
+            }
+        }
+
+        for (const int lane : group.lanes) {
+            const auto& session = *sessions[static_cast<size_t>(lane)];
+            auto& shared = shared_attns[static_cast<size_t>(lane)];
+            Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_view(group.max_vis_len);
+            Array topk_arg = *shared.topk_idxs;
+            if (active_profile) {
+                if (is_cand_src && shared.cand_mask) {
+                    if (shared.cand_blocks) {
+                        profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                           *shared.cand_mask, *shared.cand_blocks);
+                    } else {
+                        profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg,
+                                           *shared.cand_mask);
+                    }
+                } else {
+                    profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg);
+                }
+            }
+            slots[static_cast<size_t>(lane)].emplace(std::move(global_main), std::move(topk_arg), true);
+        }
+    }
+
+    std::vector<std::tuple<Array, Array, bool>> results;
+    results.reserve(static_cast<size_t>(width));
+    for (auto& slot : slots) {
+        results.push_back(std::move(*slot));
+    }
+    return results;
 }
 
 // Execute per-lane RoPE, SWA ring write, compressor and indexer, and return the sparse attention

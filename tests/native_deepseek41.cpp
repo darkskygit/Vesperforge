@@ -4186,6 +4186,148 @@ void test_single_row_cohort_rollback_zero_ulp() {
     }
 }
 
+void test_single_row_indexer_topk_batching_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.engram_layers.clear();
+    auto model = build_mini_model(cfg, 6079u);
+    const SnapshotIdentity identity{6079u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const uint64_t source_layers = static_cast<uint64_t>(cfg.index_sources.size());
+
+    auto make_snapshots = [&](const std::vector<int>& lengths) {
+        std::vector<std::vector<std::vector<uint8_t>>> blocks(lengths.size());
+        std::vector<std::vector<uint8_t>> anchors(lengths.size());
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            Session s(cfg);
+            std::vector<Session*> single{&s};
+            std::vector<Array> logits;
+            std::vector<int32_t> prompt(static_cast<size_t>(lengths[i]));
+            std::iota(prompt.begin(), prompt.end(), 17 + static_cast<int>(i) * 19);
+            forward_prefill_cohort(model, single, {{prompt, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, logits);
+            blocks[i] = export_blocks(s, identity);
+            anchors[i] = export_anchor(s, identity);
+        }
+        return std::pair{std::move(blocks), std::move(anchors)};
+    };
+
+    auto run_case = [&](const std::string& label,
+                        const std::vector<int>& unique_lengths,
+                        const std::vector<size_t>& lane_length_idx,
+                        uint64_t expected_calls,
+                        uint64_t expected_batched_calls,
+                        uint64_t expected_batched_rows,
+                        uint64_t expected_total_rows,
+                        bool test_transactions) {
+        const int width = static_cast<int>(lane_length_idx.size());
+        auto [blocks, anchors] = make_snapshots(unique_lengths);
+        std::vector<Session> serial, cohort;
+        serial.reserve(static_cast<size_t>(width));
+        cohort.reserve(static_cast<size_t>(width));
+        std::vector<Session*> lanes;
+        lanes.reserve(static_cast<size_t>(width));
+        std::vector<uint64_t> serial_turn, cohort_turn, serial_step, cohort_step;
+        for (int i = 0; i < width; ++i) {
+            const size_t idx = lane_length_idx[static_cast<size_t>(i)];
+            serial.emplace_back(cfg);
+            cohort.emplace_back(cfg);
+            import_snapshot(serial.back(), blocks[idx], anchors[idx], identity);
+            import_snapshot(cohort.back(), blocks[idx], anchors[idx], identity);
+            lanes.push_back(&cohort.back());
+            if (test_transactions) {
+                serial_turn.push_back(serial.back().save_turn_mark());
+                cohort_turn.push_back(cohort.back().save_turn_mark());
+                serial_step.push_back(serial.back().save_step_mark());
+                cohort_step.push_back(cohort.back().save_step_mark());
+            }
+        }
+
+        auto step_and_verify = [&](int token_base, vf::precision::Plan plan, bool check_counts) {
+            std::vector<int32_t> tokens(static_cast<size_t>(width));
+            for (int i = 0; i < width; ++i) tokens[static_cast<size_t>(i)] = (token_base + i * 11) % cfg.vocab_size;
+
+            g_select_topk_stats = {};
+            Array got(0.0f);
+            forward_decode_batch(model, lanes, tokens, nullptr, nullptr, plan, got);
+            const auto batch_stats = g_select_topk_stats;
+            if (check_counts) {
+                require_true(batch_stats.calls == expected_calls,
+                             label + " select_topk_gpu calls=" + std::to_string(batch_stats.calls) +
+                             " expected=" + std::to_string(expected_calls));
+                require_true(batch_stats.batched_calls == expected_batched_calls,
+                             label + " batched_calls=" + std::to_string(batch_stats.batched_calls) +
+                             " expected=" + std::to_string(expected_batched_calls));
+                require_true(batch_stats.batched_rows == expected_batched_rows,
+                             label + " batched_rows=" + std::to_string(batch_stats.batched_rows) +
+                             " expected=" + std::to_string(expected_batched_rows));
+                require_true(batch_stats.rows == expected_total_rows,
+                             label + " total_rows=" + std::to_string(batch_stats.rows) +
+                             " expected=" + std::to_string(expected_total_rows));
+            }
+
+            for (int i = 0; i < width; ++i) {
+                Array expected(0.0f);
+                std::vector<Session*> single{&serial[static_cast<size_t>(i)]};
+                forward_decode_batch(model, single, {tokens[static_cast<size_t>(i)]}, nullptr, nullptr, plan, expected);
+                const auto row = mx::slice(got, {i, 0}, {i + 1, cfg.vocab_size});
+                require_true(compare_exact_f32(expected, row, label + " lane " + std::to_string(i)).equal,
+                             label + " logits diverged from serial");
+            }
+        };
+
+        step_and_verify(41, vf::precision::exact, true);
+        if (test_transactions) {
+            for (int i = 0; i < width; ++i) {
+                serial[static_cast<size_t>(i)].rollback_step(serial_step[static_cast<size_t>(i)]);
+                cohort[static_cast<size_t>(i)].rollback_step(cohort_step[static_cast<size_t>(i)]);
+                require_true(export_anchor(cohort[static_cast<size_t>(i)], identity) ==
+                                 export_anchor(serial[static_cast<size_t>(i)], identity),
+                             label + " anchor diverged after step rollback");
+            }
+            step_and_verify(73, vf::precision::c_ds41_prefill, true);
+            for (int i = 0; i < width; ++i) {
+                serial[static_cast<size_t>(i)].commit_step(serial_step[static_cast<size_t>(i)]);
+                cohort[static_cast<size_t>(i)].commit_step(cohort_step[static_cast<size_t>(i)]);
+                serial[static_cast<size_t>(i)].rollback_turn(serial_turn[static_cast<size_t>(i)]);
+                cohort[static_cast<size_t>(i)].rollback_turn(cohort_turn[static_cast<size_t>(i)]);
+                require_true(export_anchor(cohort[static_cast<size_t>(i)], identity) ==
+                                 export_anchor(serial[static_cast<size_t>(i)], identity),
+                             label + " anchor diverged after turn rollback");
+            }
+            step_and_verify(97, vf::precision::exact, true);
+            for (int i = 0; i < width; ++i) {
+                serial[static_cast<size_t>(i)].commit_turn(serial_turn[static_cast<size_t>(i)]);
+                cohort[static_cast<size_t>(i)].commit_turn(cohort_turn[static_cast<size_t>(i)]);
+            }
+        }
+        std::printf("[single-row topk batch] %s 0-ULP (calls=%llu batched=%llu/%llu rows)\n",
+                    label.c_str(),
+                    static_cast<unsigned long long>(expected_calls),
+                    static_cast<unsigned long long>(expected_batched_rows),
+                    static_cast<unsigned long long>(expected_total_rows));
+    };
+
+    // 1. W=32 same-length decode (V > topk on all 3 index source layers): 96 -> 3 calls.
+    run_case("W=32 same-len V>topk", {30}, std::vector<size_t>(32, 0),
+             source_layers, source_layers, 32 * source_layers, 32 * source_layers, true);
+
+    // 2. W=32 same-length decode (V <= topk boundary on all 3 index source layers): 96 -> 3 calls.
+    run_case("W=32 same-len V<=topk", {4}, std::vector<size_t>(32, 0),
+             source_layers, source_layers, 32 * source_layers, 32 * source_layers, false);
+
+    // 3. W=32 mixed-length decode: 16x len=26 + 12x len=18 + 4 distinct lengths (1, 5, 11, 23)
+    // spanning both V <= topk and V > topk, with distinct max_vis_len per group on every source layer.
+    std::vector<size_t> mixed_idx;
+    mixed_idx.reserve(32);
+    for (int i = 0; i < 16; ++i) mixed_idx.push_back(0);
+    for (int i = 0; i < 12; ++i) mixed_idx.push_back(1);
+    mixed_idx.push_back(2);
+    mixed_idx.push_back(3);
+    mixed_idx.push_back(4);
+    mixed_idx.push_back(5);
+    run_case("W=32 mixed 16+12+4", {26, 18, 1, 5, 11, 23}, mixed_idx,
+             6 * source_layers, 2 * source_layers, 28 * source_layers, 32 * source_layers, true);
+}
+
 void test_compact_candidate_cone() {
     constexpr int rows = 32771;
     constexpr int heads = 32;
@@ -5256,6 +5398,10 @@ int main(int argc, char** argv) {
             test_sampled_copy_residual_distribution();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--batched-topk") {
+            test_single_row_indexer_topk_batching_zero_ulp();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
@@ -5274,6 +5420,7 @@ int main(int argc, char** argv) {
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
         test_single_row_cohort_rollback_zero_ulp();
+        test_single_row_indexer_topk_batching_zero_ulp();
         test_sampled_copy_residual_distribution();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
