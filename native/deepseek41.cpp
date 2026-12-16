@@ -346,20 +346,24 @@ Array attention_single_row_cohort(const Model& model,
         sessions, shared_attns, shard_prefill, profile_roots);
     std::vector<SparseAttnLane> split_lanes;
     split_lanes.reserve(width);
+    const Array empty_q(0.0f);
     for (int i = 0; i < width; ++i) {
         const auto& session = *sessions[i];
         const auto& shared = shared_attns[i];
-        auto& [global, topk, has_global] = globals[static_cast<size_t>(i)];
+        auto& [global, topk, has_global] = globals.lanes[static_cast<size_t>(i)];
         split_lanes.push_back({
-            mx::slice(q_rot, {i, 0, 0}, {i + 1, cfg.num_heads, cfg.head_dim}),
+            empty_q,
             std::move(swa_sources[i]), std::move(global), std::move(topk), inv_freqs,
             starts[i], cfg.window_size, session.swa_rings[static_cast<size_t>(layer)].ring_size(),
             std::max(swa_valid_start, shared.swa_valid_start), 0, true, has_global});
     }
     if (profile_roots && !roots.empty()) profile_eval(ProfilePhase::indexer_score_topk, roots);
 
-    return rotate(sparse_attn_split_gpu(split_lanes, weights.get(attn_prefix + ".attn_sink"),
-                                       cfg.swa_main_group_size, cfg.global_kv_group_size), true);
+    return sparse_attn_split_gpu(
+        split_lanes, weights.get(attn_prefix + ".attn_sink"),
+        cfg.swa_main_group_size, cfg.global_kv_group_size,
+        &q_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
+        &inv_freqs, cfg.rope_head_dim);
 }
 
 std::pair<Array, Array> run_layer_cohort(const Model& model,
@@ -518,8 +522,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                           shared_attns[i], model.weights, lp,
                                                           exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill);
                 const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
-                                                           cfg.swa_main_group_size, cfg.global_kv_group_size);
-                o_parts.push_back(attention_finish_lane(o_lane, lane, cfg));
+                                                           cfg.swa_main_group_size, cfg.global_kv_group_size,
+                                                           nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim);
+                o_parts.push_back(o_lane);
             } else {
                 o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                           start_positions[i], layer, *sessions[i],
@@ -530,17 +535,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             offset += len;
         }
         if (cohort_split) {
-            const Array o_split = sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
-                                                        cfg.swa_main_group_size, cfg.global_kv_group_size);
-            int row = 0;
-            for (const int len : lane_lengths) {
-                if (len <= 0) continue;
-                const Array o_lane = len == total_n
-                    ? o_split
-                    : mx::slice(o_split, {row, 0, 0}, {row + len, cfg.num_heads, cfg.head_dim});
-                o_parts.push_back(attention_finish_lane(o_lane, split_lanes[static_cast<size_t>(row)], cfg));
-                row += len;
-            }
+            return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
+                                         cfg.swa_main_group_size, cfg.global_kv_group_size,
+                                         nullptr, nullptr, &split_lanes.front().inv_freqs, cfg.rope_head_dim);
         }
         return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     }();

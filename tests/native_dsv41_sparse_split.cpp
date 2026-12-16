@@ -441,6 +441,67 @@ void test_ragged_lanes() {
     std::puts("[split] up to 32 sessions and 128 rows match independent attention at 0 ULP");
 }
 
+// Verify fused inverse RoPE and zero-copy batched Q/TopK (including SWA-only !any_has_global
+// and short topk_k < 64) match the reference split + separate inverse RoPE at 0 ULP across
+// all QK_TILE (8/16/32/64) and H_PER_T (1/2/4) regimes.
+void test_fused_inv_rope_and_zero_copy() {
+    for (const Geometry& g : {kProduction, kMini}) {
+        const int rope_dim = (g.head_dim >= 512) ? 64 : 16;
+        const Array inv_freqs = rope::inv_freqs_array(
+            rope::compute_inv_freqs(rope_dim, 10000.0f, 0, 1.0f, 32, 1));
+        const Array sink = synth_array({g.num_heads}, mx::float32, 4751u, 0.4f);
+
+        for (int width : {1, 4, 8, 13, 14, 16, 32}) {
+            const int pool_rows = 1024;
+            std::vector<LaneData> data;
+            std::vector<int32_t> positions;
+            data.reserve(static_cast<size_t>(width));
+            positions.reserve(static_cast<size_t>(width));
+            for (int i = 0; i < width; ++i) {
+                data.push_back(make_lane_data(g, pool_rows, 4760u + static_cast<uint32_t>(i) * 9u));
+                positions.push_back(2047 - i * 5);
+            }
+            const Array pos_arr(positions.data(), {width}, mx::int32);
+            const Array q_batched = synth_array({width, g.num_heads, g.head_dim}, mx::bfloat16, 4799u + uint32_t(width), 0.4f);
+            mx::eval(q_batched);
+
+            for (int topk_mode : {0, 1, 2}) {
+                // mode 0: !any_has_global (SWA-only like L0/L1)
+                // mode 1: short topk_k = 13 (< 64)
+                // mode 2: full topk_k = 512
+                const bool has_global = (topk_mode != 0);
+                const int topk_k = (topk_mode == 0) ? 1 : (topk_mode == 1 ? 13 : 512);
+                std::vector<Array> topk_rows;
+                std::vector<SparseAttnLane> lanes;
+                topk_rows.reserve(static_cast<size_t>(width));
+                lanes.reserve(static_cast<size_t>(width));
+                for (int i = 0; i < width; ++i) {
+                    Array tk = has_global ? make_topk(topk_k, pool_rows, i * 17 + topk_mode)
+                                          : mx::full({1, 1}, -1, mx::int32);
+                    topk_rows.push_back(tk);
+                    auto lane = make_lane(data[static_cast<size_t>(i)], tk, positions[static_cast<size_t>(i)],
+                                          0, has_global, g);
+                    lane.q = mx::slice(q_batched, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim});
+                    lanes.push_back(std::move(lane));
+                }
+                const Array topk_batched = (width == 1) ? topk_rows[0] : mx::contiguous(mx::concatenate(topk_rows, 0));
+
+                const Array ref_unrot = sparse_attn_split_gpu(lanes, sink, g.swa_gs, g.global_gs);
+                const Array ref_rot = rope::apply_partial_traditional_gpu(
+                    ref_unrot, inv_freqs, pos_arr, rope_dim, true);
+                const Array fused = sparse_attn_split_gpu(
+                    lanes, sink, g.swa_gs, g.global_gs,
+                    &q_batched, has_global ? &topk_batched : nullptr,
+                    &inv_freqs, rope_dim);
+                const std::string label = "fused inv_rope + zero_copy D=" + std::to_string(g.head_dim) +
+                                          " W=" + std::to_string(width) + " mode=" + std::to_string(topk_mode);
+                require_equal_bits(ref_rot, fused, label);
+            }
+        }
+    }
+    std::puts("[split] fused inverse RoPE and zero-copy Q/TopK (W=1..32, SWA-only/short/full) are 0-ULP");
+}
+
 // Decode timing on production geometry. Each layer feeds the previous output in as Q, so the
 // layers run back to back like the decoder. The graph is built first and one timed eval covers
 // all layers, so the numbers hold encode and GPU time without graph construction.
@@ -601,28 +662,57 @@ void bench_w32_wide_pv() {
     }
     require_equal_bits(*pv_last_old, *pv_last_new, "bench_w32 PV old vs new");
 
-    // 3. Full 40-layer chain (QK + PV back-to-back, AB/BA interleaved).
+    // 3. Full 40-layer chain (AB/BA interleaved):
+    //    old = per-lane Q/TopK + 8-head 3-chunk PV + separate inverse RoPE
+    //    new = zero-copy Q/TopK + H_PER_T=4 1-chunk PV with fused inverse RoPE
+    const int rope_dim = 64;
+    const Array inv_freqs = rope::inv_freqs_array(
+        rope::compute_inv_freqs(rope_dim, 10000.0f, 0, 1.0f, 32, 1));
+    std::vector<int32_t> pos_vec(kWidth);
+    std::vector<Array> q_init_rows;
+    std::vector<Array> topk_init_rows;
+    q_init_rows.reserve(kWidth);
+    topk_init_rows.reserve(kWidth);
+    for (int i = 0; i < kWidth; ++i) {
+        pos_vec[static_cast<size_t>(i)] = lanes[static_cast<size_t>(i)].start_pos;
+        q_init_rows.push_back(lanes[static_cast<size_t>(i)].q);
+        topk_init_rows.push_back(lanes[static_cast<size_t>(i)].topk_idxs);
+    }
+    const Array pos_arr(pos_vec.data(), {kWidth}, mx::int32);
+    const Array q_batched_init = mx::contiguous(mx::concatenate(q_init_rows, 0));
+    const Array topk_batched = mx::contiguous(mx::concatenate(topk_init_rows, 0));
+    mx::eval(inv_freqs, pos_arr, q_batched_init, topk_batched);
+
     std::array<std::vector<double>, 2> chain_ms;
     std::optional<Array> chain_last_old;
     std::optional<Array> chain_last_new;
     for (int rep = -3; rep < kReps; ++rep) {
         const std::array<int, 2> order = (rep & 1) == 0 ? std::array{0, 1} : std::array{1, 0};
         for (int mode : order) {
-            const bool wide = (mode == 1);
+            const bool is_new = (mode == 1);
             std::vector<SparseAttnLane> cur = lanes;
+            Array q_cur = q_batched_init;
             std::optional<Array> o;
             for (int l = 0; l < kLayers; ++l) {
-                auto chunks = sparse_attn_split_qk_chunks(cur, g.swa_gs, g.global_gs);
-                o = sparse_attn_split_pv_chunks(chunks, sink, g.num_heads, g.head_dim, wide);
-                for (int i = 0; i < kWidth; ++i) {
-                    cur[static_cast<size_t>(i)].q = mx::slice(*o, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim});
+                if (is_new) {
+                    auto chunks = sparse_attn_split_qk_chunks(cur, g.swa_gs, g.global_gs, &q_cur, &topk_batched);
+                    q_cur = sparse_attn_split_pv_chunks(chunks, sink, g.num_heads, g.head_dim, true,
+                                                        &inv_freqs, rope_dim);
+                    o = q_cur;
+                } else {
+                    auto chunks = sparse_attn_split_qk_chunks(cur, g.swa_gs, g.global_gs);
+                    Array raw = sparse_attn_split_pv_chunks(chunks, sink, g.num_heads, g.head_dim, false);
+                    o = rope::apply_partial_traditional_gpu(raw, inv_freqs, pos_arr, rope_dim, true);
+                    for (int i = 0; i < kWidth; ++i) {
+                        cur[static_cast<size_t>(i)].q = mx::slice(*o, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim});
+                    }
                 }
             }
             const auto t0 = std::chrono::steady_clock::now();
             mx::eval(*o);
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (rep >= 0) chain_ms[static_cast<size_t>(mode)].push_back(ms);
-            if (wide) chain_last_new = *o;
+            if (is_new) chain_last_new = *o;
             else chain_last_old = *o;
         }
     }
@@ -666,6 +756,7 @@ int main(int argc, char** argv) {
         test_wide_pv_full_selection();
         test_single_lane_table();
         test_ragged_lanes();
+        test_fused_inv_rope_and_zero_copy();
         std::printf("ALL DSV41 SPARSE SPLIT CASES PASSED\n");
         return 0;
     } catch (const std::exception& e) {
