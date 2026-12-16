@@ -33,13 +33,11 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Enable W=2..128 for all qualifying shapes because single-read and 16-lane
-// tiled weight sharing avoids W-way DRAM re-reads. Leave W=1 on stock MLX
-// fp_qmv_fast, which already saturates DRAM bandwidth across the DeepSeek-V4.1
-// projections.
+// Keep the stock single-row route. Small projections share weights across up to
+// eight rows before the single-SIMD kernel's register pressure outweighs reuse.
 inline bool shape_qualified(int lanes, int k, int n) {
-    return lanes >= 2 && lanes <= 128 &&
-           n >= 512 && k >= 1024 && (k % 256) == 0;
+    if (lanes < 2 || n < 32 || (k % 256) != 0) return false;
+    return n < 512 ? lanes <= 8 && k >= 512 : lanes <= 128 && k >= 1024;
 }
 
 inline bool supports(const Array& x, const Array& w, const Array& scales,
@@ -82,7 +80,7 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         const int k_u2 = K_IN / 8;
         const int k_g = K_IN / 32;
         const int k4 = K_IN / 4;
-        const device bfloat4* x4 = (const device bfloat4*)x + lid * 2;
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + lid * 2;
 
         float res[RPS][W_LANES];
         #pragma unroll
@@ -96,10 +94,10 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         const int valid_rows = max(0, min(RPS, N_OUT - base_row));
         if (RPS == 1 && W_LANES > 4 && SG >= 2) {
             const int safe_row = min(base_row, N_OUT - 1);
-            const device uint2* w2 = (const device uint2*)w + size_t(safe_row) * k_u2 + lid;
+            const device packed_uint2* w2 = (const device packed_uint2*)w + size_t(safe_row) * k_u2 + lid;
             const device uint8_t* scs = sc + size_t(safe_row) * k_g + (lid >> 2);
             for (int k = 0; k < K_IN; k += 256) {
-                const uint2 words = w2[0];
+                const uint2 words = uint2(w2[0]);
                 const float s = decode_e8m0_f(scs[0]);
                 const float4 wa = decode_e4m3x4_f(words.x);
                 const float4 wb = decode_e4m3x4_f(words.y);
@@ -107,9 +105,9 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
                 for (int lb = 0; lb < W_LANES; lb += SG) {
                     const int load_l = lb + sg;
                     if (load_l < W_LANES) {
-                        const device bfloat4* xl = x4 + size_t(load_l) * k4;
-                        x_tg[sg][lid * 2] = xl[0];
-                        x_tg[sg][lid * 2 + 1] = xl[1];
+                        const device packed_bfloat4* xl = x4 + size_t(load_l) * k4;
+                        x_tg[sg][lid * 2] = bfloat4(xl[0]);
+                        x_tg[sg][lid * 2 + 1] = bfloat4(xl[1]);
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     #pragma unroll
@@ -138,20 +136,20 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         } else if (base_row >= N_OUT) {
             return;
         } else if (valid_rows == RPS) {
-            const device uint2* w2 = (const device uint2*)w + size_t(base_row) * k_u2 + lid;
+            const device packed_uint2* w2 = (const device packed_uint2*)w + size_t(base_row) * k_u2 + lid;
             const device uint8_t* scs = sc + size_t(base_row) * k_g + (lid >> 2);
             for (int k = 0; k < K_IN; k += 256) {
                 float4 xa[W_LANES];
                 float4 xb[W_LANES];
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
-                    const device bfloat4* xl = x4 + size_t(l) * k4;
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
                     xa[l] = float4(xl[0]);
                     xb[l] = float4(xl[1]);
                 }
                 #pragma unroll
                 for (int r = 0; r < RPS; ++r) {
-                    const uint2 words = w2[size_t(r) * k_u2];
+                    const uint2 words = uint2(w2[size_t(r) * k_u2]);
                     const float s = decode_e8m0_f(scs[size_t(r) * k_g]);
                     const float4 wa = decode_e4m3x4_f(words.x);
                     const float4 wb = decode_e4m3x4_f(words.y);
@@ -174,19 +172,19 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
                 x4 += 64;
             }
         } else {
-            const device uint2* w2 = (const device uint2*)w + size_t(base_row) * k_u2 + lid;
+            const device packed_uint2* w2 = (const device packed_uint2*)w + size_t(base_row) * k_u2 + lid;
             const device uint8_t* scs = sc + size_t(base_row) * k_g + (lid >> 2);
             for (int k = 0; k < K_IN; k += 256) {
                 float4 xa[W_LANES];
                 float4 xb[W_LANES];
                 #pragma unroll
                 for (int l = 0; l < W_LANES; ++l) {
-                    const device bfloat4* xl = x4 + size_t(l) * k4;
+                    const device packed_bfloat4* xl = x4 + size_t(l) * k4;
                     xa[l] = float4(xl[0]);
                     xb[l] = float4(xl[1]);
                 }
                 for (int r = 0; r < valid_rows; ++r) {
-                    const uint2 words = w2[size_t(r) * k_u2];
+                    const uint2 words = uint2(w2[size_t(r) * k_u2]);
                     const float s = decode_e8m0_f(scs[size_t(r) * k_g]);
                     const float4 wa = decode_e4m3x4_f(words.x);
                     const float4 wb = decode_e4m3x4_f(words.y);
@@ -274,9 +272,9 @@ inline Array launch_tiled(const Array& x, const Array& w, const Array& scales, i
         const int k_u2 = K_IN / 8;
         const int k_g = K_IN / 32;
         const int k4 = K_IN / 4;
-        const device bfloat4* x4 = (const device bfloat4*)x + size_t(first_l) * k4 + lid * 2;
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(first_l) * k4 + lid * 2;
         const int safe_row = min(base_row, N_OUT - 1);
-        const device uint2* w2 = (const device uint2*)w + size_t(safe_row) * k_u2 + lid;
+        const device packed_uint2* w2 = (const device packed_uint2*)w + size_t(safe_row) * k_u2 + lid;
         const device uint8_t* scs = sc + size_t(safe_row) * k_g + (lid >> 2);
 
         float res[TILE_R];
@@ -287,15 +285,15 @@ inline Array launch_tiled(const Array& x, const Array& w, const Array& scales, i
 
         if (active_l == TILE_R) {
             for (int k = 0; k < K_IN; k += 256) {
-                const uint2 words = w2[0];
+                const uint2 words = uint2(w2[0]);
                 const float s = decode_e8m0_f(scs[0]);
                 const float4 wa = decode_e4m3x4_f(words.x);
                 const float4 wb = decode_e4m3x4_f(words.y);
                 #pragma unroll
                 for (int lb = 0; lb < TILE_R; lb += SG) {
-                    const device bfloat4* xl = x4 + size_t(lb + sg) * k4;
-                    x_tg[sg][lid * 2] = xl[0];
-                    x_tg[sg][lid * 2 + 1] = xl[1];
+                    const device packed_bfloat4* xl = x4 + size_t(lb + sg) * k4;
+                    x_tg[sg][lid * 2] = bfloat4(xl[0]);
+                    x_tg[sg][lid * 2 + 1] = bfloat4(xl[1]);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     #pragma unroll
                     for (int dl = 0; dl < SG; ++dl) {
@@ -320,7 +318,7 @@ inline Array launch_tiled(const Array& x, const Array& w, const Array& scales, i
             }
         } else {
             for (int k = 0; k < K_IN; k += 256) {
-                const uint2 words = w2[0];
+                const uint2 words = uint2(w2[0]);
                 const float s = decode_e8m0_f(scs[0]);
                 const float4 wa = decode_e4m3x4_f(words.x);
                 const float4 wb = decode_e4m3x4_f(words.y);
@@ -328,9 +326,9 @@ inline Array launch_tiled(const Array& x, const Array& w, const Array& scales, i
                 for (int lb = 0; lb < TILE_R; lb += SG) {
                     const int load_l = lb + sg;
                     if (load_l < active_l) {
-                        const device bfloat4* xl = x4 + size_t(load_l) * k4;
-                        x_tg[sg][lid * 2] = xl[0];
-                        x_tg[sg][lid * 2 + 1] = xl[1];
+                        const device packed_bfloat4* xl = x4 + size_t(load_l) * k4;
+                        x_tg[sg][lid * 2] = bfloat4(xl[0]);
+                        x_tg[sg][lid * 2 + 1] = bfloat4(xl[1]);
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     #pragma unroll
@@ -412,13 +410,12 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
     }
     const int lanes = x.shape(0);
     const int n = w.shape(0);
+    const int sg = n < 128 ? 1 : (n >= 2048 ? 8 : 4);
     if (lanes > 16) {
-        const int sg = (n >= 2048) ? 8 : 4;
         return launch_tiled(x, w, scales, sg);
     }
-    const int sg = (lanes > 4) ? ((n >= 2048) ? 8 : 4) : 1;
     const int rps = (lanes == 4 && n >= 5120) ? 2 : 1;
-    return launch(x, w, scales, sg, rps);
+    return launch(x, w, scales, lanes > 4 ? sg : 1, rps);
 }
 
 }  // namespace vf::dsv41::mxfp8_gemv

@@ -12,11 +12,13 @@
 //   /tmp/native_dsv41_gemv --bench-w16
 //   /tmp/native_dsv41_gemv --bench-w128
 //   /tmp/native_dsv41_gemv --bench-act-quant
+//   /tmp/native_dsv41_gemv --bench-engram-indexer
 //   /tmp/native_dsv41_gemv --woa8-diag
 
 #include "deepseek41.hpp"
 #include "deepseek41_attention.hpp"
 #include "deepseek41_block.hpp"
+#include "deepseek41_engram.hpp"
 #include "deepseek41_profile.hpp"
 #include "deepseek41_quant.hpp"
 #include "dsv41_bf16_gemv.hpp"
@@ -1785,6 +1787,253 @@ void run_bench_act_quant() {
     }
 }
 
+array offset_bf16(const array& x) {
+    auto padded = mx::concatenate({mx::zeros({1}, mx::bfloat16), mx::flatten(x)}, 0);
+    auto offset = mx::reshape(mx::slice(padded, {1}, {static_cast<int>(x.size()) + 1}), x.shape());
+    mx::eval(offset);
+    if (reinterpret_cast<uintptr_t>(offset.data<mx::bfloat16_t>()) % 8 != 2) {
+        throw std::runtime_error("expected a contiguous BF16 input at a two-byte offset");
+    }
+    return offset;
+}
+
+array stock_mxfp8_rows(const array& x, const array& w, const array& sc) {
+    return mx::squeeze(mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(w, 0),
+                                           mx::expand_dims(sc, 0), std::nullopt, true, 32, 8, "mxfp8"), 1);
+}
+
+void test_mxfp8_indexer_parity() {
+    using namespace vf::dsv41;
+    for (const auto& [n, k] : {std::pair{32, 5120}, std::pair{128, 512}, std::pair{512, 1024}}) {
+        auto q = mx::quantize(make_rand_bf16({n, k}, 90211 + n), 32, 8, "mxfp8");
+        mx::eval(q);
+        vf::Weights weights;
+        weights.defaults = {32, 8};
+        weights.default_mode = vf::QuantMode::mxfp8;
+        weights.tensors.emplace("indexer.weight", q[0]);
+        weights.tensors.emplace("indexer.scales", q[1]);
+        auto w_padded = mx::concatenate({mx::zeros({1}, mx::uint32), mx::flatten(q[0])}, 0);
+        const auto w_offset = mx::reshape(
+            mx::slice(w_padded, {1}, {static_cast<int>(q[0].size()) + 1}), q[0].shape());
+        mx::eval(w_offset);
+        if (!w_offset.flags().row_contiguous || reinterpret_cast<uintptr_t>(w_offset.data<uint32_t>()) % 8 != 4) {
+            throw std::runtime_error("expected contiguous MXFP8 weights at a four-byte offset");
+        }
+        for (int w : {2, 4, 8, 16, 32}) {
+            auto x = make_distinct_lanes_bf16(w, k, 90231 + w);
+            auto unaligned = offset_bf16(x);
+            auto ref = stock_mxfp8_rows(x, q[0], q[1]);
+            const bool expect_fused = n >= 512 || w <= 8;
+            for (const auto& [input, packed] : {std::pair{x, q[0]}, std::pair{unaligned, q[0]},
+                                                 std::pair{unaligned, w_offset}}) {
+                weights.tensors.at("indexer.weight") = packed;
+                const auto calls = mxfp8_gemv::calls;
+                auto got = decode_linear(weights, input, "indexer", true);
+                const auto label = "indexer_mxfp8_n" + std::to_string(n) + "_w" + std::to_string(w);
+                if (mxfp8_gemv::calls - calls != static_cast<uint64_t>(expect_fused)) {
+                    throw std::runtime_error(label + ": unexpected decode route");
+                }
+                require_zero_diff(compare_bf16(ref, got), label);
+            }
+        }
+    }
+    std::puts("PASS [mxfp8_indexer_parity]: small W=2/4/8 fused, W=16/32 stock, wide tiled, 2-byte activation and 4-byte weight offsets");
+}
+
+void test_engram_merge_parity() {
+    using namespace vf::dsv41;
+    Config cfg;
+    cfg.hidden_size = 5120;
+    cfg.hc_mult = 4;
+    cfg.norm_eps = 1e-20f;
+    const int dim = cfg.hidden_size;
+    const int hc = cfg.hc_mult;
+    constexpr int emb_dim = 32;
+    vf::Weights weights;
+    weights.tensors.emplace("layer.engram.wkv.weight",
+                            make_rand_bf16({(hc + 1) * dim, emb_dim}, 91000));
+    const auto& qw = weights.tensors.emplace("layer.engram.q_weight",
+                                             make_rand_bf16({hc, dim}, 91001)).first->second;
+    const auto& kw = weights.tensors.emplace("layer.engram.k_weight",
+                                             make_rand_bf16({hc, dim}, 91002)).first->second;
+    for (int w : {1, 4, 16, 32}) {
+        const auto h = offset_bf16(make_rand_bf16({w, hc, dim}, 91003 + w));
+        EngramLayerInput in;
+        in.embeddings_bf16 = make_rand_bf16({w, emb_dim}, 91040 + w);
+        const auto kv = decode_linear(weights, *in.embeddings_bf16, "layer.engram.wkv", true);
+        const auto mask = mx::equal(mx::remainder(mx::arange(w), array(2)), array(1));
+        for (const auto& token_mask : {std::optional<array>{}, std::optional<array>{mask}}) {
+            in.token_mask = token_mask;
+            auto got = apply_engram(h, in, weights, "layer", cfg, true);
+            if (std::string_view(got.primitive().name()) != "CustomKernel") {
+                throw std::runtime_error("apply_engram declined fusion");
+            }
+            auto ref = detail::engram_merge_stock(h, kv, qw, kw, token_mask, hc, dim, cfg.norm_eps);
+            require_zero_diff(compare_bf16(ref, got), "apply_engram_w" + std::to_string(w));
+        }
+    }
+
+    // A lazy slice of a row-contiguous parent uses the row reduction after its
+    // layout is packed. A dense transpose preserves a different reduction layout.
+    {
+        constexpr int w = 4;
+        auto padded = make_rand_bf16({w, hc, dim + 4}, 91080);
+        mx::eval(padded);
+        const auto sliced = mx::slice(padded, {0, 0, 0}, {w, hc, dim});
+        const auto transposed = mx::transpose(make_rand_bf16({dim, hc, w}, 91081), {2, 1, 0});
+        mx::eval(transposed);
+        if (sliced.status() != array::unscheduled || transposed.flags().row_contiguous ||
+            !transposed.flags().col_contiguous) {
+            throw std::runtime_error("expected a lazy slice and a dense column-contiguous transpose");
+        }
+        EngramLayerInput in;
+        in.embeddings_bf16 = make_rand_bf16({w, emb_dim}, 91082);
+        const auto kv = decode_linear(weights, *in.embeddings_bf16, "layer.engram.wkv", true);
+        for (const auto& [h, expect_fused] : {std::pair{sliced, true}, std::pair{transposed, false}}) {
+            auto got = apply_engram(h, in, weights, "layer", cfg, true);
+            const bool fused = std::string_view(got.primitive().name()) == "CustomKernel";
+            const char* label = expect_fused ? "apply_engram_lazy_slice" : "apply_engram_dense_transpose";
+            if (fused != expect_fused) throw std::runtime_error(std::string(label) + ": unexpected merge route");
+            auto ref = detail::engram_merge_stock(h, kv, qw, kw, std::nullopt, hc, dim, cfg.norm_eps);
+            require_zero_diff(compare_bf16(ref, got), label);
+        }
+    }
+
+    // A large value in each norm at disjoint positions makes the scaled dot
+    // underflow for stream 1. The positive/negative small dots in streams 2/3
+    // remain nonzero. Channel 3 places the residual on a BF16 rounding midpoint.
+    std::vector<float> query(static_cast<size_t>(hc) * dim, 0.0f);
+    std::vector<float> projection(static_cast<size_t>(hc + 1) * dim, 0.0f);
+    const float q_small[] = {0.0f, -0x1p-50f, 0x1p-10f, -0x1p-10f};
+    for (int c = 0; c < hc; ++c) {
+        query[c * dim] = 0x1p53f;
+        query[c * dim + 2] = q_small[c];
+        query[c * dim + 3] = 0.03125f;
+        projection[c * dim + 1] = 0x1p53f;
+        projection[c * dim + 2] = c < 2 ? 0x1p-50f : 0x1p-10f;
+    }
+    projection[hc * dim + 3] = 16.0f;
+    weights.tensors.at("layer.engram.wkv.weight") =
+        mx::astype(array(projection.data(), {(hc + 1) * dim, 1}), mx::bfloat16);
+    weights.tensors.at("layer.engram.q_weight") = mx::ones({hc, dim}, mx::bfloat16);
+    weights.tensors.at("layer.engram.k_weight") = mx::ones({hc, dim}, mx::bfloat16);
+    const auto h = offset_bf16(mx::astype(array(query.data(), {1, hc, dim}), mx::bfloat16));
+    EngramLayerInput in;
+    in.embeddings_bf16 = mx::ones({1, 1}, mx::bfloat16);
+    auto got = apply_engram(h, in, weights, "layer", cfg, true);
+    const auto kv = decode_linear(weights, *in.embeddings_bf16, "layer.engram.wkv", true);
+    auto ref = detail::engram_merge_stock(h, kv, qw, kw, std::nullopt, hc, dim, cfg.norm_eps);
+    require_zero_diff(compare_bf16(ref, got), "apply_engram_signed_small_dot");
+    auto f32 = mx::astype(ref, mx::float32);
+    mx::eval(f32);
+    const auto* val = f32.data<float>();
+    if (val[3] != 8.0625f || val[dim + 3] != 8.0f ||
+        val[2 * dim + 3] != 8.0625f || val[3 * dim + 3] != 8.0f) {
+        throw std::runtime_error("stock Engram did not distinguish the signed zero and small dot cases");
+    }
+    std::puts("PASS [engram_merge_parity]: W=1/4/16/32, token mask, signed zero and small dots, 2-byte offset, lazy slice and dense transpose");
+}
+
+void test_engram_fp8_dequant_parity() {
+    constexpr int cols = 256;
+    std::vector<uint8_t> bytes(cols + 1);
+    std::vector<uint8_t> scales(cols / 32);
+    std::vector<float> expected(cols);
+    for (int i = 0; i < cols; ++i) {
+        const int b = (i & 127) == 127 ? i - 1 : i;
+        bytes[i + 1] = static_cast<uint8_t>(b);
+        scales[i / 32] = static_cast<uint8_t>(124 + i / 32);
+        const int exp = (b >> 3) & 15;
+        const int mant = b & 7;
+        const float mag = std::ldexp(static_cast<float>(exp == 0 ? mant : mant + 8),
+                                     (exp == 0 ? -9 : exp - 10) + scales[i / 32] - 127);
+        expected[i] = b & 128 ? -mag : mag;
+    }
+    auto x = mx::reshape(mx::slice(array(bytes.data(), {cols + 1}, mx::uint8), {1}, {cols + 1}), {1, cols});
+    auto s = array(scales.data(), {1, cols / 32}, mx::uint8);
+    auto got = vf::dsv41::detail::dequantize_engram_fp8_gpu(x, s);
+    require_zero_diff(compare_bf16(array(expected.data(), {1, cols}), got), "engram_fp8_dequant");
+    constexpr int large_rows = 1 << 20;
+    constexpr int large_cols = 8192;
+    const auto oversized = mx::broadcast_to(array(0, mx::uint8), {large_rows, large_cols});
+    const auto oversized_scales = mx::broadcast_to(array(127, mx::uint8), {large_rows, large_cols / 32});
+    bool grid_rejected = false;
+    try {
+        (void)vf::dsv41::detail::dequantize_engram_fp8_gpu(oversized, oversized_scales);
+    } catch (const std::length_error&) {
+        grid_rejected = true;
+    }
+    if (!grid_rejected) throw std::runtime_error("engram fp8 accepted an oversized grid");
+    std::puts("PASS [engram_fp8_dequant_parity]: all finite FP8 codes, 1-byte offset, oversized grid rejected");
+}
+
+void run_bench_engram_indexer() {
+    using namespace vf::dsv41;
+    const auto report = [](const char* op, int w, const std::function<array(int)>& stock,
+                           const std::function<array(int)>& candidate) {
+        (void)bench_gpu_us(stock, 1, 3, 3);
+        (void)bench_gpu_us(candidate, 1, 3, 3);
+        for (bool reverse : {false, true}) {
+            const double first = bench_gpu_us(reverse ? candidate : stock, 1, 3, 21);
+            const double second = bench_gpu_us(reverse ? stock : candidate, 1, 3, 21);
+            const double a = reverse ? second : first;
+            const double b = reverse ? first : second;
+            if (a <= 0.0 || b <= 0.0) throw std::runtime_error("missing GPU timestamps");
+            std::printf("%s W=%d %s stock=%.6f ms candidate=%.6f ms delta=%+.2f%%\n",
+                        op, w, reverse ? "BA" : "AB", a / 1e3, b / 1e3, 100.0 * (b - a) / a);
+        }
+    };
+
+    constexpr int dim = 5120;
+    constexpr int hc = 4;
+    constexpr int emb_dim = 24 * 256;
+    Config cfg;
+    cfg.hidden_size = dim;
+    cfg.hc_mult = hc;
+    cfg.norm_eps = 1e-20f;
+    vf::Weights weights;
+    auto q = mx::quantize(make_rand_bf16({(hc + 1) * dim, emb_dim}, 92100), 32, 8, "mxfp8");
+    auto w_proj = mx::quantize(make_rand_bf16({32, dim}, 92101), 32, 8, "mxfp8");
+    const auto qw = make_rand_bf16({hc, dim}, 92102);
+    const auto kw = make_rand_bf16({hc, dim}, 92103);
+    mx::eval(q);
+    mx::eval(w_proj);
+    mx::eval(qw, kw);
+    weights.defaults = {32, 8};
+    weights.default_mode = vf::QuantMode::mxfp8;
+    weights.tensors.emplace("layer.engram.wkv.weight", q[0]);
+    weights.tensors.emplace("layer.engram.wkv.scales", q[1]);
+    weights.tensors.emplace("layer.engram.q_weight", qw);
+    weights.tensors.emplace("layer.engram.k_weight", kw);
+    weights.tensors.emplace("indexer.weight", w_proj[0]);
+    weights.tensors.emplace("indexer.scales", w_proj[1]);
+
+    for (int w : {1, 4, 16, 32}) {
+        const auto h = make_rand_bf16({w, hc, dim}, 92110 + w);
+        EngramLayerInput in;
+        in.embeddings_bf16 = make_rand_bf16({w, emb_dim}, 92150 + w);
+        in.token_mask = mx::full({w}, true, mx::bool_);
+        auto kv = decode_linear(weights, *in.embeddings_bf16, "layer.engram.wkv", w > 1);
+        mx::eval(h, kv, *in.embeddings_bf16, *in.token_mask);
+        report("engram_merge", w,
+               [&](int) { return detail::engram_merge_stock(h, kv, qw, kw, in.token_mask, hc, dim, cfg.norm_eps); },
+               [&](int) { return detail::engram_merge(h, kv, qw, kw, in.token_mask, hc, dim, cfg.norm_eps); });
+        report("apply_engram", w,
+               [&](int) {
+                   auto projected = decode_linear(weights, *in.embeddings_bf16, "layer.engram.wkv", w > 1);
+                   return detail::engram_merge_stock(h, projected, qw, kw, in.token_mask, hc, dim, cfg.norm_eps);
+               },
+               [&](int) { return apply_engram(h, in, weights, "layer", cfg, w > 1); });
+    }
+    for (int w : {2, 4, 8, 16, 32}) {
+        auto x = make_rand_bf16({w, dim}, 92200 + w);
+        mx::eval(x);
+        report("mxfp8_n32_k5120", w,
+               [&](int) { return stock_mxfp8_rows(x, w_proj[0], w_proj[1]); },
+               [&](int) { return decode_linear(weights, x, "indexer", true); });
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1800,7 +2049,10 @@ int main(int argc, char** argv) {
         bool woa8_diag = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
-            if (arg == "--bench-bf16") {
+            if (arg == "--bench-engram-indexer") {
+                run_bench_engram_indexer();
+                return 0;
+            } else if (arg == "--bench-bf16") {
                 bench_bf16 = true;
             } else if (arg == "--bench-mxfp8") {
                 bench_mxfp8 = true;
@@ -1820,6 +2072,9 @@ int main(int argc, char** argv) {
             }
         }
         test_router_four_row_parity();
+        test_engram_fp8_dequant_parity();
+        test_engram_merge_parity();
+        test_mxfp8_indexer_parity();
         test_bf16_head_parity();
         test_bf16_woa_grouped_parity();
         test_mxfp8_special_codes_parity();
