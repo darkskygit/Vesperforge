@@ -83,11 +83,27 @@ async fn next_delta(stream: &mut EventStream) -> Delta {
             ServerEvent::ReasoningDelta { delta, .. } => return Delta::Reasoning(delta),
             ServerEvent::TokenDelta { delta, .. } => return Delta::Text(delta),
             ServerEvent::RunState { phase, .. } => assert_eq!(phase, RunPhase::Running),
+            event @ ServerEvent::Error { .. } => panic!("member stream failed: {event:?}"),
             _ => {}
         }
     }
 }
 
+async fn expect_terminal(stream: &mut EventStream, expected: RunPhase) {
+    loop {
+        match stream.next().await.expect("live member stream").ev {
+            ServerEvent::RunState { phase, .. } if phase != RunPhase::Running => {
+                assert_eq!(phase, expected);
+                return;
+            }
+            event @ ServerEvent::Error { .. } => panic!("member stream failed: {event:?}"),
+            _ => {}
+        }
+    }
+}
+
+// The synchronous snapshot reads exercise the read pool's block_in_place path
+// while the Tokio workers also drive the live member streams.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn twelve_concurrent_member_streams_never_block_tokio_workers() {
     let dir = tempfile::tempdir().unwrap();
@@ -234,13 +250,7 @@ async fn twelve_concurrent_member_streams_never_block_tokio_workers() {
         })
         .await
         .unwrap();
-    while !matches!(
-        reconnected.next().await.unwrap().ev,
-        ServerEvent::RunState {
-            phase: RunPhase::Aborted,
-            ..
-        }
-    ) {}
+    expect_terminal(&mut reconnected, RunPhase::Aborted).await;
     let final_path = kernel.snapshot(addr).unwrap();
     assert!(
         final_path
@@ -253,13 +263,7 @@ async fn twelve_concurrent_member_streams_never_block_tokio_workers() {
     drop(senders);
     for other in &members[1..] {
         let stream = streams.get_mut(&other.session).unwrap();
-        while !matches!(
-            stream.next().await.unwrap().ev,
-            ServerEvent::RunState {
-                phase: RunPhase::Done,
-                ..
-            }
-        ) {}
+        expect_terminal(stream, RunPhase::Done).await;
     }
     kernel.shutdown().await;
 }

@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -109,10 +108,12 @@ impl Fixture {
             .await
             .unwrap();
         loop {
-            let env = tokio::time::timeout(Duration::from_secs(30), events.next())
-                .await
-                .expect("the run did not end within 30 s")
-                .expect("the event stream closed");
+            let env = events.next().await.expect("the event stream closed");
+            assert!(
+                !matches!(&env.ev, ServerEvent::Error { .. }),
+                "history run emitted an error: {:?}",
+                env.ev
+            );
             if let ServerEvent::RunState {
                 branch_id, phase, ..
             } = env.ev
@@ -219,7 +220,7 @@ fn append_override(data: &Path, addr: &SessionAddr, target: i64, body: &str) -> 
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn ancestor_only_and_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

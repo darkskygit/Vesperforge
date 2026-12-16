@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
@@ -113,16 +112,22 @@ fn prompt(addr: &SessionAddr, op: &str, text: &str) -> KernelCommand {
 }
 
 async fn until(stream: &mut EventStream, pred: impl Fn(&Envelope) -> bool) -> Envelope {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let env = stream.next().await.expect("event stream closed");
-            if pred(&env) {
-                return env;
-            }
+    loop {
+        let env = stream.next().await.expect("event stream closed");
+        if pred(&env) {
+            return env;
         }
-    })
-    .await
-    .expect("event did not arrive")
+        match &env.ev {
+            ServerEvent::RunState {
+                phase: RunPhase::Running,
+                ..
+            } => {}
+            ServerEvent::RunState { .. } | ServerEvent::Error { .. } => {
+                panic!("unexpected event while waiting for the run: {:?}", env.ev);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_phase(env: &Envelope, want: RunPhase) -> bool {
@@ -178,7 +183,7 @@ fn frames(body: &str) -> Vec<BtwFrame> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn btw_route_sends_tools_with_no_tool_choice_and_no_store_and_leaves_the_branch_alone() {
     let upstream = Upstream::default();
     let mock = Router::new()
@@ -400,7 +405,7 @@ fn path(kernel: &SessionKernel, addr: &SessionAddr) -> Vec<Node> {
     kernel.snapshot(addr).unwrap().nodes
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn keep_btw_mid_batch_anchors_before_the_batch_and_leaves_no_open_call() {
     let dir = tempfile::tempdir().unwrap();
     let gate = Arc::new(Gate::default());

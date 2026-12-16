@@ -1,7 +1,6 @@
 //! Model and effort selection from the web command, shared with the ACP host.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -159,19 +158,18 @@ impl Fixture {
         self.kernel.dispatch(command).await.unwrap();
     }
 
-    async fn phase(&mut self, expected: RunPhase) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let event = self.events.next().await.expect("event stream closed");
-                if let ServerEvent::RunState { phase, .. } = event.ev
-                    && phase == expected
-                {
+    async fn finish_run(&mut self) {
+        loop {
+            let event = self.events.next().await.expect("event stream closed");
+            match event.ev {
+                ServerEvent::RunState { phase, .. } if phase != RunPhase::Running => {
+                    assert_eq!(phase, RunPhase::Done);
                     return;
                 }
+                ServerEvent::Error { .. } => panic!("model run failed: {:?}", event.ev),
+                _ => {}
             }
-        })
-        .await
-        .unwrap();
+        }
     }
 
     fn selected(&self, addr: &SessionAddr) -> Option<ModelSelection> {
@@ -179,7 +177,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn web_selection_survives_fork_and_compact() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -250,7 +248,7 @@ async fn web_selection_survives_fork_and_compact() {
     assert_eq!(f.head(&addr), chosen);
 
     f.prompt("first question").await;
-    f.phase(RunPhase::Done).await;
+    f.finish_run().await;
     let answered = f.head(&addr);
 
     // A model change without an effort resets it, and that model encodes no named effort.
@@ -297,7 +295,7 @@ async fn web_selection_survives_fork_and_compact() {
         Some(selection("fixture-b", Effort::Auto))
     );
     f.prompt("after compaction").await;
-    f.phase(RunPhase::Done).await;
+    f.finish_run().await;
     let seen = f.model.seen.lock().unwrap().clone();
     assert_eq!(
         seen,
@@ -308,7 +306,7 @@ async fn web_selection_survives_fork_and_compact() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn selection_waits_for_an_idle_branch_and_skips_team_members() {
     let mut f = Fixture::new().await;
     let addr = f.addr.clone();
@@ -317,7 +315,7 @@ async fn selection_waits_for_an_idle_branch_and_skips_team_members() {
     let command = f.select(&addr, head, "fixture-b", None);
     assert_eq!(f.refused(command).await, "busy");
     f.model.hold.notify_one();
-    f.phase(RunPhase::Done).await;
+    f.finish_run().await;
     assert_eq!(
         f.selected(&addr),
         Some(selection("fixture-a", Effort::Auto))

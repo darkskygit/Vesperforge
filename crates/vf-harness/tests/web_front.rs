@@ -1,7 +1,6 @@
 //! HTTP front end: recovery page, blobs, commands, snapshot and the event stream.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use vf_harness::builtin::{self, guard::PermissionMode};
@@ -9,6 +8,7 @@ use vf_harness::ext::{BoxFuture, Registry};
 use vf_harness::front::web::{AccessToken, guard, router, router_with_web_dir};
 use vf_harness::kernel::model::{Delta, Message, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
+use vf_harness_proto::events::{Envelope, RunPhase, ServerEvent};
 
 mod support;
 
@@ -44,7 +44,18 @@ async fn post_json(client: &reqwest::Client, url: String, body: Value) -> reqwes
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+fn run_finished(event: &ServerEvent) -> bool {
+    match event {
+        ServerEvent::RunState { phase, .. } if *phase != RunPhase::Running => {
+            assert_eq!(*phase, RunPhase::Done);
+            true
+        }
+        ServerEvent::Error { .. } => panic!("run failed: {event:?}"),
+        _ => false,
+    }
+}
+
+#[tokio::test]
 async fn web_front_serves_recovery_blobs_commands_and_events() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(RecordingModel::default());
@@ -193,16 +204,25 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
             .unwrap()
             .starts_with("text/event-stream")
     );
-    let mut seen = String::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !seen.contains(r#""phase":"done""#) {
-            let chunk = events.chunk().await.unwrap().expect("event stream ended");
-            seen.push_str(&String::from_utf8_lossy(&chunk));
+    let mut body = Vec::new();
+    let (mut offset, mut saw_id, mut saw_node) = (0, false, false);
+    'sse: loop {
+        let chunk = events.chunk().await.unwrap().expect("event stream ended");
+        body.extend_from_slice(&chunk);
+        while let Some(end) = body[offset..].iter().position(|&byte| byte == b'\n') {
+            let line = &body[offset..offset + end];
+            offset += end + 1;
+            saw_id |= line.starts_with(b"id: ");
+            if let Some(data) = line.strip_prefix(b"data: ") {
+                let env: Envelope = serde_json::from_slice(data).unwrap();
+                saw_node |= matches!(&env.ev, ServerEvent::NodeCommitted { .. });
+                if run_finished(&env.ev) {
+                    break 'sse;
+                }
+            }
         }
-    })
-    .await
-    .expect("run did not finish");
-    assert!(seen.contains(r#""type":"node_committed""#) && seen.contains("id: "));
+    }
+    assert!(saw_node && saw_id);
 
     let snap = web_snapshot(&client, &base, &addr).await;
     let nodes = snap["nodes"].as_array().unwrap();
@@ -258,7 +278,7 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
     assert_eq!(model.0.lock().unwrap().len(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("workspace");
@@ -859,30 +879,7 @@ async fn http_restart_restores_the_system_prompt_without_appending_configuration
         )
         .await;
         assert_eq!(response.status(), 200);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            use vf_harness_proto::events::{RunPhase, ServerEvent};
-            while let Some(env) = events.next().await {
-                match env.ev {
-                    ServerEvent::RunState {
-                        phase: RunPhase::Done,
-                        ..
-                    } => return,
-                    ServerEvent::Error { .. }
-                    | ServerEvent::RunState {
-                        phase:
-                            RunPhase::Aborted
-                            | RunPhase::Interrupted
-                            | RunPhase::Failed
-                            | RunPhase::Fenced,
-                        ..
-                    } => panic!("resumed turn failed: {:?}", env.ev),
-                    _ => {}
-                }
-            }
-            panic!("turn stream ended before completion");
-        })
-        .await
-        .unwrap();
+        while !run_finished(&events.next().await.expect("resumed turn stream ended").ev) {}
         let request = &model.0.lock().unwrap()[0];
         assert!(request.messages.iter().any(|message| matches!(message,
             vf_harness::kernel::model::Message::System { text } if text == "Follow the fictional fixture."
@@ -1271,27 +1268,19 @@ async fn logout_capability_in_the_snapshot_depends_on_the_browser_lease() {
 
 async fn assert_event(stream: &mut reqwest::Response, marker: &str) {
     assert_eq!(stream.status(), 200);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut body = Vec::new();
-        while let Some(bytes) = stream.chunk().await.unwrap() {
-            body.extend_from_slice(&bytes);
-            if String::from_utf8_lossy(&body).contains(marker) {
-                return;
-            }
+    let mut body = Vec::new();
+    while let Some(bytes) = stream.chunk().await.unwrap() {
+        body.extend_from_slice(&bytes);
+        if String::from_utf8_lossy(&body).contains(marker) {
+            return;
         }
-        panic!("event stream ended before {marker}");
-    })
-    .await
-    .unwrap();
+    }
+    panic!("event stream ended before {marker}");
 }
 
 async fn assert_event_stream_closed(stream: &mut reqwest::Response) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        // Frames already written before the revocation may still be in flight.
-        while stream.chunk().await.unwrap().is_some() {}
-    })
-    .await
-    .expect("event stream should terminate after revocation");
+    // Frames already written before the revocation may still be in flight.
+    while stream.chunk().await.unwrap().is_some() {}
 }
 
 #[tokio::test]

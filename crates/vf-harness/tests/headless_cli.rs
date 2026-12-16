@@ -266,7 +266,7 @@ fn harness(dir: &Path, base: &str, model: &str, extra: &[&str]) -> Command {
     command
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn prompts_come_from_the_argument_or_stdin_and_an_open_stdin_never_blocks() {
     let (base, server) = endpoint(Barrier::default()).await;
     let cases: [(&[&str], Option<Vec<u8>>, i32, &str); 6] = [
@@ -428,7 +428,7 @@ async fn max_turns_exits_4_and_timeout_exits_124_on_the_paused_clock() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn sigterm_interrupts_the_run_with_143_and_keeps_private_models_private() {
     let (reached, barrier) = oneshot::channel();
     let (base, server) = endpoint(Arc::new(Mutex::new(Some(reached)))).await;

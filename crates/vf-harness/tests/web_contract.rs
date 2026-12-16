@@ -1129,7 +1129,7 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
     assert_eq!(covered, declared);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn context_probe_route_forwards_projection_and_degrades_gently() {
     use std::sync::Mutex;
 

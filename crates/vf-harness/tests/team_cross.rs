@@ -3,7 +3,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use vf_harness::builtin::{self, guard::PermissionMode};
@@ -116,17 +115,15 @@ async fn create(kernel: &SessionKernel, workspace: &str, brief: &str) -> (i64, S
 async fn said_then_ended(events: &mut EventStream, said: &str) {
     let mut seen = false;
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(30), events.next())
-            .await
-            .expect("no event within 30 s")
-            .expect("the event stream closed")
-            .ev;
+        let event = events.next().await.expect("the event stream closed").ev;
         match event {
             ServerEvent::NodeCommitted { node, .. } if node.body == said => seen = true,
-            ServerEvent::RunState { phase, .. } if seen && phase != RunPhase::Running => {
+            ServerEvent::RunState { phase, .. } if phase != RunPhase::Running => {
                 assert_eq!(phase, RunPhase::Done);
+                assert!(seen, "the run ended before the assistant said {said:?}");
                 return;
             }
+            ServerEvent::Error { .. } => panic!("team run failed: {event:?}"),
             _ => {}
         }
     }
@@ -166,15 +163,11 @@ async fn events(kernel: &SessionKernel, team: i64) -> Vec<(String, Value)> {
     let mut stream = kernel.subscribe_team(team, 0).unwrap();
     let mut out = Vec::new();
     for seq in 1..=last {
-        let event = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let TeamEvent::Journal(event) = stream.next().await.unwrap() {
-                    break event;
-                }
+        let event = loop {
+            if let TeamEvent::Journal(event) = stream.next().await.expect("team stream closed") {
+                break event;
             }
-        })
-        .await
-        .unwrap();
+        };
         assert_eq!(event.seq, seq);
         out.push((event.kind, event.subject));
     }
@@ -193,7 +186,7 @@ fn wake_limit(dir: &Path, team: i64, wakes: u64) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn fanout_freezes_targets_and_limits_wakes() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

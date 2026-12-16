@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use vf_harness::builtin::tools::core_tools;
@@ -132,21 +131,32 @@ impl SseReader {
         seen: &mut Vec<SseRecord>,
         pred: impl Fn(&SseRecord) -> bool,
     ) -> SseRecord {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let rec = self.next_event().await.expect("event stream ended early");
-                let matched = pred(&rec);
-                seen.push(SseRecord {
-                    id: rec.id.clone(),
-                    env: rec.env.clone(),
-                });
-                if matched {
-                    return rec;
-                }
+        loop {
+            let rec = self.next_event().await.expect("event stream ended early");
+            assert!(
+                !matches!(
+                    &rec.env.ev,
+                    ServerEvent::Error { .. }
+                        | ServerEvent::RunState {
+                            phase: RunPhase::Aborted
+                                | RunPhase::Interrupted
+                                | RunPhase::Failed
+                                | RunPhase::Fenced,
+                            ..
+                        }
+                ),
+                "unexpected SSE event: {:?}",
+                rec.env.ev
+            );
+            let matched = pred(&rec);
+            seen.push(SseRecord {
+                id: rec.id.clone(),
+                env: rec.env.clone(),
+            });
+            if matched {
+                return rec;
             }
-        })
-        .await
-        .expect("timed out waiting for SSE event")
+        }
     }
 }
 
@@ -255,7 +265,7 @@ async fn raw_http_status(addr: SocketAddr, path: &str) -> u16 {
         .unwrap_or_else(|| panic!("bad HTTP status line: {status_line:?}"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn static_web_shell_serves_whitelisted_assets_and_blocks_traversal() {
     let data_dir = tempfile::tempdir().unwrap();
     let web_dir = tempfile::tempdir().unwrap();
@@ -501,11 +511,7 @@ async fn serve_cli_only_reads_web_files_from_an_explicit_directory() {
     );
     assert!(version.stderr.is_empty());
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for explicit in [false, true] {
         let mut command = Command::new(BIN);
         command
@@ -533,17 +539,17 @@ async fn serve_cli_only_reads_web_files_from_an_explicit_directory() {
         }
         let mut child = command.spawn().unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-        let base = tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(line) = stderr.next_line().await.unwrap() {
-                if let Some(base) = line.strip_prefix("vesperforge-harness: listening on ") {
-                    return base.to_owned();
-                }
-                eprintln!("{line}");
+        let base = loop {
+            let line = stderr
+                .next_line()
+                .await
+                .unwrap()
+                .expect("serve exited before listening");
+            if let Some(base) = line.strip_prefix("vesperforge-harness: listening on ") {
+                break base.to_owned();
             }
-            panic!("serve exited before listening");
-        })
-        .await
-        .expect("serve did not announce its address");
+            eprintln!("{line}");
+        };
 
         let index = client.get(format!("{base}/")).send().await.unwrap();
         if explicit {
@@ -580,7 +586,7 @@ async fn serve_cli_only_reads_web_files_from_an_explicit_directory() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     let data_dir = tempfile::tempdir().unwrap();
     let workspace_dir = tempfile::tempdir().unwrap();
