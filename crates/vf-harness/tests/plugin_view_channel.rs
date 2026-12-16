@@ -11,7 +11,7 @@ use axum::{ServiceExt, body::{Body, to_bytes}, http::{Request, StatusCode}};
 use serde_json::{Value, json};
 use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::{BoxFuture, Registry, reload::{PluginHost, PluginPreview}, trust::TrustStore};
-use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, jobs::{BackendError, BackendImage, BackendJob, ImageAction, ImageBackend}, model::{Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq}};
+use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, KernelError, SessionKernel, jobs::{BackendError, BackendImage, BackendJob, ImageAction, ImageBackend}, model::{Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq}};
 use vf_harness_proto::events::{ApprovalDecision, ContentPart, KernelCommand, RunPhase, RunProgressStage, ServerEvent};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
@@ -653,16 +653,34 @@ async fn studio_call(kernel: &SessionKernel, serial: &mut u32, tool: &str, args:
     reply
 }
 
-async fn studio_view(kernel: &SessionKernel, events: &mut vf_harness::kernel::EventStream,
-    ready: impl Fn(&Value) -> bool) -> Value
+async fn reference_view(
+    kernel: &SessionKernel,
+    addr: &SessionAddr,
+    plugin: &str,
+    snapshot: impl AsyncFn() -> Result<Value, KernelError>,
+    ready: impl Fn(&Value) -> bool,
+) -> Value
 {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Subscribe before the first snapshot. Keep this stream separate from the run stream,
+    // whose bounded queue may fill while a series of UI calls is in progress.
+    let mut events = kernel.subscribe(addr, Cursor::Live).unwrap();
+    loop {
+        let state = snapshot().await.unwrap();
+        if ready(&state) { return state; }
+        let health = &state["service_health"];
+        assert!(matches!(health["state"].as_str(), Some("starting" | "running")),
+            "{plugin} stopped publishing its view: {health}");
         loop {
-            let state = kernel.global_plugin_view_state(STUDIO).await.unwrap();
-            if ready(&state) { return state; }
-            events.next().await.expect("global plugin view event");
+            let event = events.next().await.expect("reference plugin view stream closed");
+            if matches!(event.ev, ServerEvent::PluginViewPatch(ref patch) if patch.plugin_id == plugin) {
+                break;
+            }
         }
-    }).await.expect("Image Studio did not publish its view")
+    }
+}
+
+async fn studio_view(kernel: &SessionKernel, addr: &SessionAddr, ready: impl Fn(&Value) -> bool) -> Value {
+    reference_view(kernel, addr, STUDIO, async || kernel.global_plugin_view_state(STUDIO).await, ready).await
 }
 
 fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, local: &Value, split: Option<bool>) {
@@ -794,10 +812,12 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     const CHILD: &str = "VF_TEST_REFERENCE_PLUGIN_HOME";
     let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "reference_plugins_match_canonical_fixture_and_bindings", "--nocapture"])
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "reference_plugins_match_canonical_fixture_and_bindings", "--nocapture"])
             .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
-            .output().unwrap();
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(180), child.output()).await
+            .expect("reference plugin fixture subprocess did not exit").unwrap();
         assert!(output.status.success(), "{}\n{}",
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
@@ -841,7 +861,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         assert!(declarations.iter().any(|tool| tool["name"] == name && tool["confirm"] == true));
     }
 
-    let gallery_empty = studio_view(&kernel, &mut events, |state| {
+    let gallery_empty = studio_view(&kernel, &addr, |state| {
         let live = &state["live_state"];
         live["workbench"]["recipe_name"] == "Untitled"
             && live["library"].is_object()
@@ -909,7 +929,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"portraits"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":"Seated by a rain-streaked window"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_pick","path":"Scene","value":"market"})).await;
-    let full = studio_view(&kernel, &mut events, |state|
+    let full = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["recipe_id"] == "portraits" &&
         state["live_state"]["workbench"]["positive"].as_str().is_some_and(|text| text.contains("paper lanterns"))
     ).await;
@@ -977,7 +997,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_call(&kernel, &mut serial, "save", json!({"target":"item","path":"outfit=coat","item":{"positive":"coarse wool coat"}})).await;
     studio_call(&kernel, &mut serial, "delete", json!({"target":"item","path":"scene=market"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"use_settings","image":"#1"})).await;
-    let restored = studio_view(&kernel, &mut events, |state|
+    let restored = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["draft"]["locked_from_image"] == "#1"
     ).await;
     assert!(restored["live_state"]["workbench"]["slot_rows"].as_array().unwrap().iter()
@@ -997,15 +1017,15 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert!(backend.submitted.lock().unwrap()[2]["input"].as_str().unwrap().starts_with("data:image/gif;base64,"));
 
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"fixed"})).await;
-    let fixed = studio_view(&kernel, &mut events, |state|
+    let fixed = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["fixed_message"] == "Fixed at 8 steps"
     ).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"pinned"})).await;
-    let pinned = studio_view(&kernel, &mut events, |state|
+    let pinned = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["recipe_id"] == "pinned"
     ).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"steps","value":99})).await;
-    let blocked = studio_view(&kernel, &mut events, |state|
+    let blocked = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["primary_issue"]["pointer"] == "/steps"
     ).await;
     assert_eq!(blocked["live_state"]["workbench"]["summary"], "This model accepts at most 50 steps");
@@ -1014,7 +1034,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"mode","value":"compare"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_target","value":"Hat"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_values","value":["beret","none"]})).await;
-    studio_view(&kernel, &mut events, |state|
+    studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["length"] == 2 && state["live_state"]["workbench"]["ready"] == true
     ).await;
     kernel.dispatch(run("studio-compare", "generate", json!({"from_workbench":true}))).await.unwrap();
@@ -1030,7 +1050,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"item","path":"character=mira"}})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"edit_attached_adapter","file":"fixture.safetensors",
         "field":"scale","value":0.7})).await;
-    let library = studio_view(&kernel, &mut events, |state|
+    let library = studio_view(&kernel, &addr, |state|
         state["live_state"]["detail"]["adapter_rows"][0]["scale"] == 0.7
     ).await;
     assert_eq!(library["live_state"]["detail"]["adapter_rows"][1]["words_mode"], "custom");
@@ -1090,7 +1110,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         "name":"Accessories","slots":[{"slot_id":"accessory"}]
     }})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"accessories"})).await;
-    let multi = studio_view(&kernel, &mut events, |state|
+    let multi = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["slot_rows"][0]["row_kind"] == "multi"
     ).await;
     kernel.dispatch(KernelCommand::Prompt {
@@ -1100,7 +1120,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         }], expected_head: None, turn_key: None, plan_implement: false,
     }).await.unwrap();
     next_done(&mut events).await;
-    let agent = studio_view(&kernel, &mut events, |state| state["live_state"]["changes"][0]["caller"] == "Agent").await;
+    let agent = studio_view(&kernel, &addr, |state| state["live_state"]["changes"][0]["caller"] == "Agent").await;
     let change_id = agent["live_state"]["changes"][0]["id"].clone();
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open_change","value":change_id})).await;
     let agent = kernel.global_plugin_view_state(STUDIO).await.unwrap();
@@ -1126,15 +1146,10 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert!(docs.get("workbench", "draft-collision-0").unwrap().unwrap().value
         ["adapter_overrides"].get("fixture.safetensors").is_some());
 
-    let ha = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let state = kernel.plugin_view_state(&addr.session, HOME).await.unwrap();
-            if state["recent_records"]["events"].as_array().is_some_and(|rows| rows.len() == 64) {
-                break state;
-            }
-            events.next().await.expect("home plugin view event");
-        }
-    }).await.unwrap();
+    let ha = reference_view(&kernel, &addr, HOME,
+        async || kernel.plugin_view_state(&addr.session, HOME).await,
+        |state| state["recent_records"]["events"].as_array().is_some_and(|rows| rows.len() == 64),
+    ).await;
     let mut plugins = kernel.snapshot(&addr).unwrap().plugins;
     for plugin in &mut plugins {
         let entry = plugin.as_object_mut().unwrap();

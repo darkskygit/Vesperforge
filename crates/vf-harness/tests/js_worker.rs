@@ -231,11 +231,16 @@ fn shell_path(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
     if !sandbox_available() {
         return;
     }
+    // Keep the paused clock from auto-advancing while the sandboxed child answers over stdio.
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || {
+        held.recv_timeout(std::time::Duration::from_secs(120))
+    });
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     let other = root.path().join("other");
@@ -316,6 +321,11 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
         )
         .await
         .is_error
+    );
+    drop(clock);
+    assert_eq!(
+        clock_guard.await.unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     );
 }
 

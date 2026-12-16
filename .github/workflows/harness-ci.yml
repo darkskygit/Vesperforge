@@ -192,9 +192,39 @@ jobs:
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
 
+      - name: Cache the CJK font package
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        id: cjk-fonts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cjk-font-package
+          key: cjk-font-package-v1-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install CJK fonts for Chromium
         if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk && fc-cache -fv
+        timeout-minutes: 3
+        env:
+          CACHE_HIT: ${{ steps.cjk-fonts.outputs.cache-hit }}
+        run: |
+          package_dir="$RUNNER_TEMP/cjk-font-package"
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15
+                       -o Acquire::https::Timeout=15 -o Acquire::ForceIPv4=true)
+          shopt -s nullglob
+          debs=("$package_dir"/fonts-noto-cjk_*.deb)
+          if [[ "$CACHE_HIT" != 'true' ]] || (( ${#debs[@]} == 0 )) || ! sudo dpkg -i "${debs[@]}"; then
+            rm -rf -- "$package_dir"
+            mkdir -p "$package_dir"
+            sudo apt-get "${apt_options[@]}" update
+            if (cd "$package_dir" && apt-get "${apt_options[@]}" download fonts-noto-cjk); then
+              debs=("$package_dir"/fonts-noto-cjk_*.deb)
+            else
+              debs=()
+            fi
+            if (( ${#debs[@]} == 0 )) || ! sudo dpkg -i "${debs[@]}"; then
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends -f fonts-noto-cjk
+            fi
+          fi
+          fc-cache -f
 
       - name: Run the browser checks
         if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
