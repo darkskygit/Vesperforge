@@ -272,17 +272,6 @@ impl PrefillChunks {
     }
 }
 
-fn should_evict_after_reclaim(
-    mut sample_tight: impl FnMut() -> bool,
-    mut reclaim: impl FnMut(),
-) -> bool {
-    if !sample_tight() {
-        return false;
-    }
-    reclaim();
-    sample_tight()
-}
-
 fn resolve_decode_batch_plan(plans: &[Plan], guard_nax: impl Fn(usize) -> bool) -> Result<Plan, TextError> {
     let effective = crate::precision::effective_decode_plans_with_nax_guard(plans, guard_nax);
     let Some(&first) = effective.first() else {
@@ -3648,12 +3637,14 @@ impl TextModel {
         projected_kv_growth: u64,
         mut memory_pressure: impl FnMut() -> Option<(u64, u64)>,
         mut metal_headroom: impl FnMut() -> Option<(u64, u64)>,
-        reclaim: impl FnMut(),
+        reclaim: impl FnOnce(),
     ) -> Result<(), TextError> {
-        if self.deepseek_engram.is_none() && (!self.has_standby_tables
-            || self.resident_tables_evicted.load(Ordering::Acquire)
-            || self.stream_mode != StreamMode::Auto)
-        {
+        let gpu_tables = self.has_standby_tables
+            && !self.resident_tables_evicted.load(Ordering::Acquire)
+            && self.stream_mode == StreamMode::Auto;
+        let host_engram_cache = self.deepseek_engram.as_ref()
+            .is_some_and(|engram| engram.rows.cache_memory() != (0, 0));
+        if !gpu_tables && !host_engram_cache {
             return Ok(());
         }
         let bucket = kv_capacity_bucket(projected_tokens);
@@ -3672,31 +3663,35 @@ impl TextModel {
         if bucket_grew {
             self.last_kv_probe_bucket.store(bucket, Ordering::Relaxed);
         }
-        let stream_mode = if self.deepseek_engram.is_some() {
-            StreamMode::Auto
-        } else {
-            self.stream_mode
-        };
         let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
             + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
         let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
-        let is_tight = || {
+        let mut sample_pressure = || {
             let host_tight = memory_pressure().is_some_and(|(reclaimable, pressure)| {
                 engram_stream::should_evict_at_runtime(
-                    stream_mode,
+                    StreamMode::Auto,
                     reclaimable.saturating_sub(projected_kv_growth),
                     pressure,
                     self.low_watermark_bytes,
                 )
             });
-            let metal_tight = metal_headroom().is_some_and(|(allocated, recommended)| {
+            let metal_tight = gpu_tables && metal_headroom().is_some_and(|(allocated, recommended)| {
                 let projected_allocated = allocated.saturating_add(projected_kv_growth);
                 projected_allocated.saturating_add(metal_margin) > recommended
             });
-            host_tight || metal_tight
+            (host_tight, metal_tight)
         };
-        if should_evict_after_reclaim(is_tight, reclaim) {
-            let _ = self.evict_resident_tables()?;
+        let (host_tight, metal_tight) = sample_pressure();
+        if !host_tight && !metal_tight {
+            return Ok(());
+        }
+        reclaim();
+        let (host_tight, metal_tight) = sample_pressure();
+        if host_engram_cache && host_tight {
+            self.shrink_host_cache(0);
+        }
+        if gpu_tables && (host_tight || metal_tight) {
+            self.evict_gpu_resident_tables_bytes()?;
         }
         Ok(())
     }
@@ -3722,9 +3717,13 @@ impl TextModel {
     }
 
     pub fn evict_resident_tables_bytes(&self) -> Result<u64, TextError> {
-        if let Some(engram) = &self.deepseek_engram {
-            return Ok(engram.rows.evict_to(0));
+        if self.deepseek_engram.is_some() {
+            return Ok(self.shrink_host_cache(0));
         }
+        self.evict_gpu_resident_tables_bytes()
+    }
+
+    fn evict_gpu_resident_tables_bytes(&self) -> Result<u64, TextError> {
         if !self.has_standby_tables || self.resident_tables_evicted.load(Ordering::Acquire) {
             return Ok(0);
         }
@@ -11216,46 +11215,54 @@ mod tests {
     }
 
     #[test]
+    fn runtime_deepseek_engram_eviction_requires_host_pressure() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let gib = 1_u64 << 30;
+        for (host, warm, evict) in [
+            ((16 * gib, 1), true, false),
+            ((16 * gib, 2), true, true),
+            ((4 * gib, 1), false, true),
+        ] {
+            let mut model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+            model.low_watermark_bytes = 8 * gib;
+            let rows = &model.deepseek_engram.as_ref().unwrap().rows;
+            if warm {
+                rows.fetch_rows_ordered(0, 1, &[0]).unwrap();
+            }
+            let cache_before = rows.cache_memory();
+            assert!(cache_before.0 > 0);
+            assert_eq!(cache_before.1 > 0, warm);
+            let mut reclaim_calls = 0;
+            let mut metal_samples = 0;
+            model.probe_resident_tables_with_reclaim(
+                true,
+                1,
+                0,
+                || Some(host),
+                || {
+                    metal_samples += 1;
+                    Some((60 * gib, 64 * gib))
+                },
+                || reclaim_calls += 1,
+            ).unwrap();
+            assert_eq!(metal_samples, 0);
+            assert_eq!(reclaim_calls, usize::from(evict));
+            assert_eq!(rows.cache_memory(), if evict { (0, 0) } else { cache_before });
+            if evict {
+                model.probe_resident_tables_with_reclaim(
+                    true,
+                    2,
+                    gib,
+                    || panic!("the empty cache must skip the host sample"),
+                    || panic!("the empty cache must skip the Metal sample"),
+                    || panic!("the empty cache must skip reclaim"),
+                ).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn runtime_ple_eviction_reclaims_mlx_cache_before_resampling() {
-        let mut reclaim_calls = 0usize;
-        let mut idx = 0usize;
-        let not_tight = should_evict_after_reclaim(
-            || {
-                idx += 1;
-                false
-            },
-            || reclaim_calls += 1,
-        );
-        assert!(!not_tight);
-        assert_eq!(reclaim_calls, 0);
-        assert_eq!(idx, 1);
-
-        let mut reclaim_calls = 0usize;
-        let mut idx = 0usize;
-        let recovered = should_evict_after_reclaim(
-            || {
-                idx += 1;
-                idx == 1
-            },
-            || reclaim_calls += 1,
-        );
-        assert!(!recovered);
-        assert_eq!(reclaim_calls, 1);
-        assert_eq!(idx, 2);
-
-        let mut reclaim_calls = 0usize;
-        let mut idx = 0usize;
-        let still_tight = should_evict_after_reclaim(
-            || {
-                idx += 1;
-                true
-            },
-            || reclaim_calls += 1,
-        );
-        assert!(still_tight);
-        assert_eq!(reclaim_calls, 1);
-        assert_eq!(idx, 2);
-
         let checkpoint = TableCheckpoint::new("reclaim-guard");
         let gib = 1_u64 << 30;
         let model_relaxed = ple_stream_model(&checkpoint, checkpoint.pin(), false);
