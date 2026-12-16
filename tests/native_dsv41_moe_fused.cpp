@@ -598,6 +598,9 @@ void run_exhaustive_codes_and_guards() {
             const std::string tag = "exhaustive_b" + std::to_string(w13_bits) + "_" +
                                     std::to_string(w2_bits) + "_W1";
             require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid");
+            array wact_got_nolut = vf::dsv41::moe_fused::project_w13_swiglu_single(
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sidx, sw, w13_bits, lim, false);
+            require_zero_diff(compare_bf16(wact_ref, wact_got_nolut), tag + "_mid_nolut");
 
             auto fused = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
             setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
@@ -658,6 +661,9 @@ void run_exhaustive_codes_and_guards() {
                 actual = fused::project_w13_swiglu_union(
                     x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
                 require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
+                auto actual_nolut = fused::project_w13_swiglu_union(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, false);
+                require_zero_diff(compare_bf16(expected, actual_nolut), tag + "_w13_nolut");
                 if (w2_qbits == 2 || w2_qbits == 3) {
                     auto union_down = fused::project_w2_union(actual, w2_w, w2_s, w2_b, table, w2_qbits, true);
                     require_zero_diff(compare_bf16(down, union_down), tag + "_w2_lut");
@@ -669,6 +675,9 @@ void run_exhaustive_codes_and_guards() {
                 actual = fused::project_w13_swiglu_union_compact(
                     x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, true);
                 require_zero_diff(compare_bf16(expected, actual), tag + "_w13");
+                auto actual_nolut = fused::project_w13_swiglu_union_compact(
+                    x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sw, table, w13_bits, lim, false);
+                require_zero_diff(compare_bf16(expected, actual_nolut), tag + "_w13_nolut");
                 if (w2_qbits == 2 || w2_qbits == 3) {
                     auto union_down = fused::project_w2_union_compact(actual, w2_w, w2_s, w2_b, table, w2_qbits, true);
                     require_zero_diff(compare_bf16(down, union_down), tag + "_w2_lut");

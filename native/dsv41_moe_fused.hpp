@@ -55,18 +55,7 @@ inline float dsv41_load_vec_b2_v16(const device bfloat* x, thread float* xt) {
     return sum;
 }
 
-inline float dsv41_qdot_b2_v16_reg(uchar4 wb, const thread float* xt, float s, float b, float sum,
-                                 const threadgroup float4* lut, bool use_lut) {
-    if (use_lut) {
-        float accum = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float4 q = lut[wb[i]];
-            const thread float* xv = xt + 4 * i;
-            accum += xv[0] * q.x + xv[1] * q.y + xv[2] * q.z + xv[3] * q.w;
-        }
-        return s * accum + sum * b;
-    }
+inline float dsv41_qdot_b2_v16_reg(uchar4 wb, const thread float* xt, float s, float b, float sum) {
     float accum = 0.0f;
     accum += (xt[0]  * (wb[0] & 0x03) + xt[1]  * (wb[0] & 0x0c) +
               xt[2]  * (wb[0] & 0x30) + xt[3]  * (wb[0] & 0xc0));
@@ -145,15 +134,10 @@ const int lane = route / TOPK;
 const int sg = int(simdgroup_index_in_threadgroup);
 const int lid = int(thread_index_in_simdgroup);
 const int out_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
-threadgroup float4 byte_lut[(USE_LUT && BITS == 2) ? 256 : 1];
 threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
-if (USE_LUT) {
+if constexpr (USE_LUT && BITS == 3) {
     const uint tid = thread_index_in_threadgroup;
-    if (BITS == 2) {
-        for (uint code = tid; code < 256u; code += SG * 32u) {
-            byte_lut[code] = float4(code & 3u, code & 12u, code & 48u, code & 192u);
-        }
-    } else if (tid < 64u) {
+    if (tid < 64u) {
         lut6[tid] = float2(tid & 7u, tid & 56u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -199,8 +183,8 @@ for (int k = 0; k < K_IN; k += 512) {
             if (BITS == 2) {
                 const uchar4 w1b = as_type<uchar4>(*(const device uint32_t*)(w1p + rw_off));
                 const uchar4 w3b = as_type<uchar4>(*(const device uint32_t*)(w3p + rw_off));
-                acc1[r] += dsv41_qdot_b2_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum, byte_lut, USE_LUT);
-                acc3[r] += dsv41_qdot_b2_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum, byte_lut, USE_LUT);
+                acc1[r] += dsv41_qdot_b2_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum);
+                acc3[r] += dsv41_qdot_b2_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum);
             } else {
                 uint8_t w1b[6];
                 uint8_t w3b[6];
@@ -263,6 +247,7 @@ inline Array project_w13_swiglu_single(const Array& x,
     const int n = w1_w.shape(1);
     constexpr int sg = 4;
     constexpr int rps = 2;
+    const bool w13_lut = use_lut && bits == 3;
     const int tg_x = (n + sg * rps - 1) / (sg * rps);
     const Array x_c = x.flags().row_contiguous ? x : mx::contiguous(x);
     return kernel(
@@ -274,7 +259,7 @@ inline Array project_w13_swiglu_single(const Array& x,
         {mx::bfloat16},
         {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(w * topk)},
         {static_cast<uint32_t>(32 * sg), 1u, 1u},
-        {{"BITS", bits}, {"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}, {"USE_LUT", use_lut}},
+        {{"BITS", bits}, {"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}, {"USE_LUT", w13_lut}},
         std::nullopt,
         false,
         {})[0];
@@ -470,11 +455,10 @@ struct Dsv41Packed {
     }
 
     float dot(const thread float* values, float s, float b, float sum,
-              const threadgroup float4* byte_lut, const threadgroup float2* lut6,
-              bool use_lut) const thread {
+              const threadgroup float2* lut6, bool use_lut) const thread {
         if constexpr (BITS == 2) {
             return dsv41_qdot_b2_v16_reg(uchar4(bytes[0], bytes[1], bytes[2], bytes[3]),
-                                         values, s, b, sum, byte_lut, use_lut);
+                                         values, s, b, sum);
         } else {
             return dsv41_qdot_b3_reg<V>(bytes, values, s, b, sum, lut6, use_lut);
         }
@@ -492,7 +476,7 @@ inline void dsv41_w13_tile(const device bfloat* x, const device uint32_t* w1,
                           const device bfloat* b3, float2 route_weights,
                           const device uint* hits, uint expert, uint col, uint lane,
                           float limit, device bfloat* out,
-                          const threadgroup float4* byte_lut, const threadgroup float2* lut6) {
+                          const threadgroup float2* lut6) {
     constexpr uint V = 16;
     constexpr uint STEP = 32 * V;
     constexpr uint W_STRIDE = K * BITS / 8;
@@ -531,8 +515,8 @@ inline void dsv41_w13_tile(const device bfloat* x, const device uint32_t* w1,
             u.load((const device uint8_t*)w3 + offset);
             #pragma unroll
             for (uint h = 0; h < H; ++h) {
-                gate[h][r] += g.dot(values[h], gs, gb, sums[h], byte_lut, lut6, USE_LUT);
-                up[h][r] += u.dot(values[h], us, ub, sums[h], byte_lut, lut6, USE_LUT);
+                gate[h][r] += g.dot(values[h], gs, gb, sums[h], lut6, USE_LUT);
+                up[h][r] += u.dot(values[h], us, ub, sums[h], lut6, USE_LUT);
             }
         }
     }
@@ -561,15 +545,10 @@ inline Array project_w13_swiglu_union(const Array& x,
 const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
 const uint count = entry[0];
 if (count == 0) return;
-threadgroup float4 byte_lut[(USE_LUT && BITS == 2) ? 256 : 1];
 threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
-if constexpr (USE_LUT) {
+if constexpr (USE_LUT && BITS == 3) {
     const uint tid = thread_index_in_threadgroup;
-    if constexpr (BITS == 2) {
-        for (uint code = tid; code < 256; code += SG * 32) {
-            byte_lut[code] = float4(code & 3, code & 12, code & 48, code & 192);
-        }
-    } else if (tid < 64) {
+    if (tid < 64) {
         lut6[tid] = float2(tid & 7, tid & 56);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -584,13 +563,13 @@ for (; h + 1 < count; h += 2) {
     const float2 route_weights(sw[hits[h]], sw[hits[h + 1]]);
     dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
         x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
-        limit_arr, out, byte_lut, lut6);
+        limit_arr, out, lut6);
 }
 if (h < count) {
     const float2 route_weights(sw[hits[h]], 0.0f);
     dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
         x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
-        limit_arr, out, byte_lut, lut6);
+        limit_arr, out, lut6);
 }
 )metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW13UnionHeader);
     const int rows = sorted_w.shape(0);
@@ -599,12 +578,13 @@ if (h < count) {
     const int n = w1.shape(1);
     constexpr int sg = 4;
     constexpr int rps = 2;
+    const bool w13_lut = use_lut && bits == 3;
     return kernel({x, w1, s1, b1, w3, s3, b3, sorted_w, table, Array(limit, mx::float32)},
                   {{rows, topk, 1, n}}, {mx::bfloat16},
                   {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w1.shape(0))},
                   {sg * 32, 1, 1},
                   {{"BITS", bits}, {"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"TABLE_STRIDE", kMaxTableStride},
-                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", use_lut}},
+                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", w13_lut}},
                   std::nullopt, false, {})[0];
 }
 
@@ -620,15 +600,10 @@ inline Array project_w13_swiglu_union_compact(const Array& x,
 const uint base = threadgroup_position_in_grid.z * 3u;
 const uint count = meta[base];
 if (count == 0) return;
-threadgroup float4 byte_lut[(USE_LUT && BITS == 2) ? 256 : 1];
 threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
-if constexpr (USE_LUT) {
+if constexpr (USE_LUT && BITS == 3) {
     const uint tid = thread_index_in_threadgroup;
-    if constexpr (BITS == 2) {
-        for (uint code = tid; code < 256; code += SG * 32) {
-            byte_lut[code] = float4(code & 3, code & 12, code & 48, code & 192);
-        }
-    } else if (tid < 64) {
+    if (tid < 64) {
         lut6[tid] = float2(tid & 7, tid & 56);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -642,13 +617,13 @@ for (; h + 1 < count; h += 2) {
     const float2 route_weights(sw[hits[h]], sw[hits[h + 1]]);
     dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 2, USE_LUT>(
         x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
-        limit_arr, out, byte_lut, lut6);
+        limit_arr, out, lut6);
 }
 if (h < count) {
     const float2 route_weights(sw[hits[h]], 0.0f);
     dsv41_w13_tile<BITS, K_IN, N_OUT, TOPK, RPS, 1, USE_LUT>(
         x, w1, s1, b1, w3, s3, b3, route_weights, hits + h, expert, col, lane,
-        limit_arr, out, byte_lut, lut6);
+        limit_arr, out, lut6);
 }
 )metal", std::string(kMoeQuantHeader) + kPackedQuantHeader + kW13UnionHeader);
     const int rows = sorted_w.shape(0);
@@ -657,12 +632,13 @@ if (h < count) {
     const int n = w1.shape(1);
     constexpr int sg = 4;
     constexpr int rps = 2;
+    const bool w13_lut = use_lut && bits == 3;
     return kernel({x, w1, s1, b1, w3, s3, b3, sorted_w, table.meta, table.hits, Array(limit, mx::float32)},
                   {{rows, topk, 1, n}}, {mx::bfloat16},
                   {n / (sg * rps) * sg * 32, 1, table.meta.shape(0)},
                   {sg * 32, 1, 1},
                   {{"BITS", bits}, {"K_IN", k}, {"N_OUT", n}, {"TOPK", topk},
-                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", use_lut}},
+                   {"SG", sg}, {"RPS", rps}, {"USE_LUT", w13_lut}},
                   std::nullopt, false, {})[0];
 }
 
@@ -688,7 +664,7 @@ inline void dsv41_w2_block(const device bfloat* x, const device uint8_t* w,
         const float bias = float(b[r * G_STRIDE]);
         #pragma unroll
         for (uint h = 0; h < H; ++h) {
-            acc[h][r] += packed.dot(values[h], scale, bias, sums[h], nullptr, lut6, USE_LUT);
+            acc[h][r] += packed.dot(values[h], scale, bias, sums[h], lut6, USE_LUT);
         }
     }
 }
