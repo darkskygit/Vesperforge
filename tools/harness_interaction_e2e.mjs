@@ -1838,8 +1838,13 @@ async function main() {
     check(await hasText("app/web") && await hasText("lib/web"), "same-named workspace labels include their parent");
     const sourceHeader = await group(appWeb);
     await move(sourceHeader.rect.x + 24, sourceHeader.rect.y + sourceHeader.rect.h / 2);
-    await until("workspace tooltip shows the full path", () => evaluate(
-      `vfObserved.frame?.scene.overlay.some(c => c.op === "text" && c.text === ${JSON.stringify(appWeb)})`));
+    await until("workspace tooltip shows the path", () => evaluate(`(() => {
+      const scene = vfObserved.frame?.scene;
+      const path = ${JSON.stringify(appWeb)};
+      return scene?.tooltips?.[${JSON.stringify(sourceHeader.id)}]?.label === path &&
+        scene.overlay.some(c => c.op === "text" && (c.text === path ||
+          (c.text.endsWith("…") && c.text.length >= 20 && path.startsWith(c.text.slice(0, -1)))));
+    })()`));
     await shot("rail-workspace-tooltip");
     const isolatedBefore = await listed(isolated);
     check(isolatedBefore.source_workspace === appWeb && isolatedBefore.workspace !== appWeb &&
