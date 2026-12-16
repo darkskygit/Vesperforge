@@ -305,7 +305,7 @@ function browser(fetchResponse, onUiEvent = () => []) {
   vm.runInContext([
     source("function jsonBody(", "function syncLocalClock("),
     source("async function dispatchAndExecute(", "async function fetchTurnDetail("),
-    source("async function getText(", "function abortAddressLoad("),
+    source("async function readHttpText(", "function abortAddressLoad("),
     source("function abortAddressLoad(", "// Open `/btw` streams"),
     source("const btwStreams", "let sessionListRequest"),
     source("async function postJsonWithStatus(", "// The address whose stream"),

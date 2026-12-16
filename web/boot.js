@@ -282,6 +282,14 @@ function jsonBody(value) {
   return JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? Number(v) : v));
 }
 
+function jsonRequest(method, body) {
+  return { method, headers: { "content-type": "application/json" }, body: jsonBody(body) };
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
 function syncLocalClock() {
   const offsetMs = -new Date().getTimezoneOffset() * 60000;
   client.set_local_clock_ms(Date.now() + offsetMs, offsetMs);
@@ -379,11 +387,8 @@ async function writeGlobalPlugin(intent, generation) {
   try {
     const reload = intent.kind === "reload_global_plugin";
     const url = reload ? `/v1/plugins/${encodeURIComponent(plugin)}/reload` : "/v1/settings";
-    const response = await fetch(url, {
-      method: "POST", credentials: "same-origin",
-      ...(reload ? {} : { headers: { "content-type": "application/json" },
-        body: jsonBody({ plugin_id: plugin, enabled: intent.enabled }) }),
-    }).catch(() => null);
+    const request = reload ? { method: "POST" } : jsonRequest("POST", { plugin_id: plugin, enabled: intent.enabled });
+    const response = await fetch(url, { ...request, credentials: "same-origin" }).catch(() => null);
     if (generation !== addressGeneration || !client) return;
     if (response?.status === 401) requireSignIn(generation);
     else if (response?.ok) await readGlobalSettings(generation);
@@ -691,7 +696,7 @@ function syncSceneImages(...layers) {
   for (const hash of visible) {
     if (!sceneImages.has(hash)) sceneImages.set(hash, { state: "queued" });
     const entry = sceneImages.get(hash);
-    if (full?.has(hash) && entry.downscaled && !entry.full && !entry.fullLoading) {
+    if (full?.has(hash) && entry.downscaled && !entry.full && !entry.controller) {
       entry.fullWanted = true;
     }
   }
@@ -743,39 +748,8 @@ async function loadSceneImages() {
   loadingSceneImages = true;
   try {
     for (const [hash, entry] of sceneImages) {
-      if (entry.state === "ready" && entry.fullWanted && !entry.full) {
-        await loadFullImage(hash, entry);
-        continue;
-      }
-      if (entry.state !== "queued") continue;
-      entry.state = "loading";
-      const controller = new AbortController();
-      entry.controller = controller;
-      try {
-        const blob = await fetchSceneBlob(hash, controller.signal);
-        if (!blob) {
-          entry.state = "failed";
-          continue;
-        }
-        if (sceneImages.get(hash) !== entry) continue;
-        const decoded = await decodeBounded(blob);
-        if (sceneImages.get(hash) === entry) {
-          entry.bitmap = decoded.bitmap;
-          entry.loadedAt = performance.now();
-          entry.downscaled = decoded.downscaled;
-          entry.state = "ready";
-        } else {
-          decoded.bitmap.close();
-        }
-      } catch (_) {
-        entry.state = "failed";
-      } finally {
-        entry.controller = null;
-        if (sceneImages.get(hash) === entry) {
-          imagesDirty = true;
-          scheduleRender();
-        }
-      }
+      const full = entry.state === "ready" && entry.fullWanted && !entry.full;
+      if (full || entry.state === "queued") await loadSceneImage(hash, entry, full);
     }
   } finally {
     loadingSceneImages = false;
@@ -785,27 +759,34 @@ async function loadSceneImages() {
   }
 }
 
-// The viewer draws an image larger than the bounded bitmap, so it gets the original pixels.
-async function loadFullImage(hash, entry) {
-  entry.fullLoading = true;
+async function loadSceneImage(hash, entry, full) {
+  if (!full) entry.state = "loading";
   const controller = new AbortController();
   entry.controller = controller;
+  const current = () => sceneImages.get(hash) === entry;
   try {
     const blob = await fetchSceneBlob(hash, controller.signal);
-    if (!blob || sceneImages.get(hash) !== entry) return;
-    const bitmap = await createImageBitmap(blob);
-    if (sceneImages.get(hash) === entry && entry.fullWanted) {
+    if (!blob && !full) entry.state = "failed";
+    if (!blob || !current()) return;
+    const { bitmap, downscaled } = full ? { bitmap: await createImageBitmap(blob) } : await decodeBounded(blob);
+    if (!current() || (full && !entry.fullWanted)) {
+      bitmap.close();
+    } else if (full) {
       entry.full = bitmap;
       imagesDirty = true;
       scheduleRender();
     } else {
-      bitmap.close();
+      Object.assign(entry, { bitmap, downscaled, loadedAt: performance.now(), state: "ready" });
     }
   } catch (_) {
-    entry.fullWanted = false;
+    if (full) entry.fullWanted = false;
+    else entry.state = "failed";
   } finally {
-    entry.fullLoading = false;
     entry.controller = null;
+    if (!full && current()) {
+      imagesDirty = true;
+      scheduleRender();
+    }
   }
 }
 
@@ -931,26 +912,22 @@ function drawShadow(c, { rect, radius, offset_y: offsetY, blur, color }) {
   c.restore();
 }
 
-function drawGradientFill(c, { rect, top, bottom }) {
-  const horizontal = rect.w <= 48 && rect.h > rect.w;
+function drawGradient(c, { op, rect, radius, top, bottom }) {
+  const stroke = op === "gradient_stroke";
+  const horizontal = !stroke && rect.w <= 48 && rect.h > rect.w;
   const gradient = horizontal
     ? c.createLinearGradient(rect.x, 0, rect.x + rect.w, 0)
     : c.createLinearGradient(0, rect.y, 0, rect.y + rect.h);
   gradient.addColorStop(0, top);
   gradient.addColorStop(1, bottom);
   c.fillStyle = gradient;
-  c.fillRect(rect.x, rect.y, rect.w, rect.h);
-}
-
-function drawGradientStroke(c, { rect, radius, top, bottom }) {
-  const gradient = c.createLinearGradient(0, rect.y, 0, rect.y + rect.h);
-  gradient.addColorStop(0, top);
-  gradient.addColorStop(1, bottom);
-  c.fillStyle = gradient;
+  if (!stroke) {
+    c.fillRect(rect.x, rect.y, rect.w, rect.h);
+    return;
+  }
   drawRoundedRect(c, rect, radius);
   if (rect.w > 2 && rect.h > 2) {
-    const inner = { x: rect.x + 1, y: rect.y + 1, w: rect.w - 2, h: rect.h - 2 };
-    traceRoundedRect(c, inner, Math.max(0, radius - 1));
+    c.roundRect(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2, Math.max(0, radius - 1));
   }
   c.fill("evenodd");
 }
@@ -1028,9 +1005,6 @@ function drawCommand(c, cmd) {
       c.rect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
       c.clip();
       break;
-    case "pop_clip":
-      c.restore();
-      break;
     case "push_layer":
       c.save();
       if (cmd.alpha < 1) c.globalAlpha *= Math.max(0, cmd.alpha);
@@ -1041,6 +1015,7 @@ function drawCommand(c, cmd) {
         c.translate(-cmd.origin_x, -cmd.origin_y);
       }
       break;
+    case "pop_clip":
     case "pop_layer":
       c.restore();
       break;
@@ -1067,10 +1042,8 @@ function drawCommand(c, cmd) {
       c.stroke();
       break;
     case "text":
-      drawText(c, cmd);
-      break;
     case "text_run":
-      if (cmd.background) {
+      if (cmd.op === "text_run" && cmd.background) {
         c.fillStyle = cmd.background.color;
         drawRoundedRect(c, cmd.background.rect, 4.0);
         c.fill();
@@ -1084,10 +1057,8 @@ function drawCommand(c, cmd) {
       drawShadow(c, cmd);
       break;
     case "gradient_fill":
-      drawGradientFill(c, cmd);
-      break;
     case "gradient_stroke":
-      drawGradientStroke(c, cmd);
+      drawGradient(c, cmd);
       break;
     case "path": {
       const path = new Path2D(cmd.d);
@@ -1162,27 +1133,24 @@ function drawDot(c, { cx, cy, radius, color, fill, width }) {
   c.save();
   c.fillStyle = color;
   c.strokeStyle = color;
-  if (fill >= 1) {
-    c.beginPath();
-    c.arc(cx, cy, radius, 0, Math.PI * 2);
-    c.fill();
-  } else {
-    if (fill > 0) {
+  const solid = fill >= 1;
+  if (fill > 0) {
+    if (!solid) {
       c.save();
       c.beginPath();
       c.rect(cx - radius, cy - radius, radius * 2 * fill, radius * 2);
       c.clip();
-      c.beginPath();
-      c.arc(cx, cy, radius, 0, Math.PI * 2);
-      c.fill();
-      c.restore();
     }
-    if (width > 0) {
-      c.lineWidth = width;
-      c.beginPath();
-      c.arc(cx, cy, Math.max(0, radius - width / 2), 0, Math.PI * 2);
-      c.stroke();
-    }
+    c.beginPath();
+    c.arc(cx, cy, radius, 0, Math.PI * 2);
+    c.fill();
+    if (!solid) c.restore();
+  }
+  if (!solid && width > 0) {
+    c.lineWidth = width;
+    c.beginPath();
+    c.arc(cx, cy, Math.max(0, radius - width / 2), 0, Math.PI * 2);
+    c.stroke();
   }
   c.restore();
 }
@@ -1487,7 +1455,10 @@ async function dispatchAndExecute(uiEvent, requestFrame = true, runIntents = tru
        "composer_attachment_state", "composer_paste_files", "stage_drop_files",
        "pointer_down", "touch_end", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
   if (!runIntents) return;
-  const generation = addressGeneration;
+  return executeIntents(intents, addressGeneration);
+}
+
+async function executeIntents(intents, generation) {
   for (const intent of intents) {
     await executeIntent(intent, generation);
   }
@@ -1543,10 +1514,10 @@ async function sessionTree(req, generation) {
     url = `${base}/tree/preview?${query}`;
   } else if (req.operation === "navigate") {
     url = `${base}/tree/navigate?${query}`;
-    options = { method: "POST", headers: { "content-type": "application/json" }, body: jsonBody(req.navigation) };
+    options = jsonRequest("POST", req.navigation);
   } else if (req.operation === "label") {
     url = `${base}/nodes/${req.target}/label`;
-    options = { method: "PUT", headers: { "content-type": "application/json" }, body: jsonBody({ label: req.label }) };
+    options = jsonRequest("PUT", { label: req.label });
   }
   let status = 0, ok = false, body = "";
   try {
@@ -1574,39 +1545,44 @@ async function sessionTree(req, generation) {
   scheduleRender();
 }
 
+async function readHttpText(url, options, maxBytes = null) {
+  const res = await fetch(url, options);
+  if (res.ok && maxBytes !== null && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (maxBytes > 0) {
+      const { value, done } = await reader.read();
+      if (done) return { ok: true, status: res.status, text: text + decoder.decode() };
+      text += decoder.decode(value.subarray(0, maxBytes), { stream: true });
+      maxBytes -= value.length;
+    }
+    await reader.cancel();
+    return { ok: true, status: res.status, text };
+  }
+  return { ok: res.ok, status: res.status, text: await res.text() };
+}
+
 async function getText(url, maxBytes = null) {
   try {
-    const res = await fetch(url);
-    if (res.ok && maxBytes !== null && res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let text = "";
-      while (maxBytes > 0) {
-        const { value, done } = await reader.read();
-        if (done) return { ok: true, status: res.status, text: text + decoder.decode() };
-        text += decoder.decode(value.subarray(0, maxBytes), { stream: true });
-        maxBytes -= value.length;
-      }
-      await reader.cancel();
-      return { ok: true, status: res.status, text };
-    }
-    return { ok: res.ok, status: res.status, text: await res.text() };
+    return await readHttpText(url, undefined, maxBytes);
   } catch (err) {
     return { ok: false, status: 0, text: jsonBody({ code: "transport", message: String(err) }) };
   }
 }
 
 function errorMessage(text, status) {
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && parsed.message) return parsed.message;
-  } catch (_) {}
-  return status ? `HTTP ${status}` : "request failed";
+  return parseJson(text)?.message || (status ? `HTTP ${status}` : "request failed");
 }
 
 // A command reply the host took: no error code and not rejected.
 const commandAccepted = (resp) => Boolean(resp) && !resp.code && resp.status !== "rejected";
 const commandFailure = (resp) => !resp ? "Request failed" : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
+
+function rejectedCommand(status = 0) {
+  return { status: "rejected", code: status ? `http_${status}` : "transport",
+    message: status ? `HTTP ${status}` : "Request failed" };
+}
 
 // Sends a command whose answer a dedicated handler settles instead of the action response path.
 async function sendSettledCommand(command, settle) {
@@ -1656,11 +1632,7 @@ async function sendCommand(command) {
       if (status === 401) requireSignIn(sentFrom);
       return resp;
     }
-    const effective = resp || {
-      status: "rejected",
-      code: "transport",
-      message: "Request failed",
-    };
+    const effective = resp || rejectedCommand();
     try {
       client.handle_action_response_json(jsonBody(effective));
       if (sentFrom === addressGeneration && !addressLoad && effective.status === "stale_view" && command.addr &&
@@ -1711,17 +1683,16 @@ function showConnectionError(target, generation, status, text) {
 }
 
 async function readAddressSnapshot(url, target, generation, signal, current, matchesAddress, apply) {
-  let response;
   let raw;
   let snapshot;
   try {
-    response = await fetch(url, { signal });
-    raw = await response.text();
+    const { ok, status, text } = await readHttpText(url, { signal });
     if (!current()) return null;
-    if (!response.ok) {
-      showConnectionError(target, generation, response.status, raw);
+    if (!ok) {
+      showConnectionError(target, generation, status, text);
       return null;
     }
+    raw = text;
     snapshot = JSON.parse(raw);
   } catch (err) {
     if (current()) showConnectionError(target, generation, 0, String(err));
@@ -1762,7 +1733,7 @@ async function loadBranchSnapshot(sessionUid, branchId) {
   fetchSessionDiffAndWorktree(sessionUid);
   dispatchAndExecute({ type: "sessions_stale" });
   if (!Array.isArray(snap.models) || snap.models.length === 0 || !lastModelsReachable) {
-    readModelCatalog(() => fetch("/v1/models"), generation);
+    readModelCatalog(generation);
   }
   scheduleRender();
   return true;
@@ -1845,15 +1816,13 @@ async function requestHttp(spec, intent, generation, activeSid) {
 
   let result;
   try {
-    const options = { method: spec.method || "GET", credentials: "same-origin", cache: "no-store" };
-    if (spec.body) {
-      options.headers = { "content-type": "application/json" };
-      options.body = jsonBody(spec.body(intent));
-    }
-    const response = await fetch(spec.url(intent), options);
-    const text = await response.text();
-    result = { ok: response.ok, status: response.status, text, get data() {
-      try { return text ? JSON.parse(text) : null; } catch { return null; }
+    const method = spec.method || "GET";
+    const request = spec.body ? jsonRequest(method, spec.body(intent)) : { method };
+    const { ok, status, text } = await readHttpText(spec.url(intent), {
+      ...request, credentials: "same-origin", cache: "no-store",
+    });
+    result = { ok, status, text, get data() {
+      return parseJson(text);
     } };
   } catch (err) {
     result = { ok: false, status: 0, text: "", data: null, transportError: String(err) };
@@ -1920,9 +1889,7 @@ const newSession = {
     if (i.kind === "compose_new_session") writeGlobalRoute(null);
     const loaded = await loadBranchSnapshot(opened.session, opened.branch || "main");
     if (loaded && i.kind === "compose_new_session") {
-      const generation = addressGeneration;
-      const intents = JSON.parse(client.settle_compose_new_session(i.text, i.submit));
-      for (const intent of intents) await executeIntent(intent, generation);
+      await executeIntents(JSON.parse(client.settle_compose_new_session(i.text, i.submit)), addressGeneration);
       scheduleRender();
     }
     if (loaded && i.kind === "new_team_launchpad" && client?.activate_team_launchpad(opened.session)) {
@@ -1977,10 +1944,7 @@ const branchCommand = {
   async settle(i, res) {
     const { ok, status, data } = res;
     const reply = data && (ok || data.code || data.message || data.status) ? data : null;
-    const effective = reply || {
-      status: "rejected", code: status ? `http_${status}` : "transport",
-      message: status ? `HTTP ${status}` : "Request failed",
-    };
+    const effective = reply || rejectedCommand(status);
     try {
       client.handle_action_response_json(jsonBody(effective));
       scheduleRender();
@@ -2306,18 +2270,14 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         requireSignIn(intentGeneration);
         break;
       }
-      await readModelCatalog(() => fetch("/v1/models"), intentGeneration);
+      await readModelCatalog(intentGeneration);
       break;
     }
     case "evict_model":
-      await readModelCatalog(
-        () => fetch(`/v1/models/${encodeURIComponent(intent.model)}/evict`, { method: "POST" }),
-        intentGeneration,
-        `Could not unload ${intent.model}`,
-      );
+      await readModelCatalog(intentGeneration, intent.model);
       break;
     case "refresh_models":
-      await readModelCatalog(() => fetch("/v1/models"), intentGeneration);
+      await readModelCatalog(intentGeneration);
       break;
     case "retry_attachment":
       await uploadAttachment(intent.id);
@@ -2403,14 +2363,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       const { status, data } = await postJsonWithStatus("/v1/commands", intent.command);
       if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
       const ok = status >= 200 && status < 300 && !data?.code && data?.status !== "rejected";
+      if (ok) await loadTeamSnapshot(team, true);
       if (intent.kind === "team_post") {
-        if (ok) await loadTeamSnapshot(team, true);
         if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
         client.settle_team_post(team, intent.command.op, ok ? data?.message : undefined,
           ok ? undefined : data?.message || "Unable to send the post");
-      } else if (ok) {
-        await loadTeamSnapshot(team, true);
-      } else {
+      } else if (!ok) {
         client.report_team_error(data?.message || "Unable to change the team");
       }
       if (status === 401) requireSignIn(intentGeneration);
@@ -2429,8 +2387,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       else {
         const snap = JSON.parse(res.text);
         if (snap.team === intent.team_id && snap.lead === intent.lead) {
-          const next = JSON.parse(client.check_archive_team_json(res.text, intent.meta_rev));
-          for (const action of next) await executeIntent(action, intentGeneration);
+          await executeIntents(JSON.parse(client.check_archive_team_json(res.text, intent.meta_rev)), intentGeneration);
         }
       }
       scheduleRender();
@@ -2629,12 +2586,7 @@ async function loadSessionList(generation, archived = false) {
     await dispatchAndExecute({ type: "session_list_aborted", archived });
     return;
   }
-  let page;
-  if (res.ok) {
-    try {
-      page = JSON.parse(res.text);
-    } catch (_) {}
-  }
+  const page = res.ok ? parseJson(res.text) : null;
   await dispatchAndExecute(page ? {
     type: archived ? "archived_sessions_loaded" : "sessions_loaded",
     page,
@@ -2655,13 +2607,8 @@ async function updateSession(
   let res = null;
   let data = null;
   try {
-    res = await fetch(`/v1/sessions/${encodeURIComponent(sessionUid)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: jsonBody(body),
-    });
-    const text = await res.text();
-    data = text ? JSON.parse(text) : null;
+    res = await fetch(`/v1/sessions/${encodeURIComponent(sessionUid)}`, jsonRequest("PATCH", body));
+    data = parseJson(await res.text());
   } catch (_) {}
   if (generation !== addressGeneration) {
     if (res?.ok) await dispatchAndExecute({
@@ -2741,29 +2688,11 @@ async function fetchSessionDiffAndWorktree(sessionUid) {
 
 async function postJsonWithStatus(url, body) {
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: jsonBody(body),
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed === "object" && (parsed.code || parsed.message || parsed.status)) {
-          return { status: res.status, data: parsed };
-        }
-      } catch (_) {}
-      return {
-        status: res.status,
-        data: {
-          status: "rejected",
-          code: `http_${res.status}`,
-          message: `HTTP ${res.status}`,
-        },
-      };
-    }
-    return { status: res.status, data: text ? JSON.parse(text) : null };
+    const { ok, status, text } = await readHttpText(url, jsonRequest("POST", body));
+    if (ok) return { status, data: text ? JSON.parse(text) : null };
+    const data = parseJson(text);
+    if (data && typeof data === "object" && (data.code || data.message || data.status)) return { status, data };
+    return { status, data: rejectedCommand(status) };
   } catch (err) {
     console.error("postJson failed", url, err);
     return { status: 0, data: null };
@@ -2837,23 +2766,16 @@ function returnToPage() {
   const address = cachedAddress;
   cachedAddress = null;
   if (!client || !address) return;
-  if (typeof address.team === "number") {
-    if (address.load) {
-      loadTeamSnapshot(address.team);
-    } else {
-      connectTeamEventStream(address.team);
-      dispatchAndExecute({ type: "sessions_stale" });
-    }
+  if (address.load) {
+    if (typeof address.team === "number") loadTeamSnapshot(address.team);
+    else if (address.session) loadBranchSnapshot(address.session, address.branch);
     return;
   }
-  if (!address.session) return;
-  if (address.load) {
-    loadBranchSnapshot(address.session, address.branch);
-  } else {
-    connectEventStream(address.session, address.branch);
-    // Sessions may have changed while the page was away.
-    dispatchAndExecute({ type: "sessions_stale" });
-  }
+  if (typeof address.team === "number") connectTeamEventStream(address.team);
+  else if (address.session) connectEventStream(address.session, address.branch);
+  else return;
+  // Sessions may have changed while the page was away.
+  dispatchAndExecute({ type: "sessions_stale" });
 }
 
 // The cursor is committed at the frame boundary, including an id-only frame.
@@ -3210,10 +3132,7 @@ async function dispatchShortcutEvent(ev, modPrimary) {
     if (res.handled) {
       ev.preventDefault();
       scheduleRender();
-      const generation = addressGeneration;
-      for (const intent of res.intents || []) {
-        await executeIntent(intent, generation);
-      }
+      await executeIntents(res.intents || [], addressGeneration);
       return true;
     }
   } catch (err) {
@@ -3684,11 +3603,7 @@ function postBlob(file, meta, onProgress) {
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) onProgress(Math.floor((ev.loaded / ev.total) * 100));
     };
-    xhr.onload = () => {
-      let data = null;
-      try { data = JSON.parse(xhr.responseText); } catch (_) {}
-      resolveUpload({ status: xhr.status, data });
-    };
+    xhr.onload = () => resolveUpload({ status: xhr.status, data: parseJson(xhr.responseText) });
     xhr.onerror = () => resolveUpload({ status: 0, data: null, error: "network error" });
     xhr.onabort = () => resolveUpload({ status: 0, data: null, error: "aborted" });
     xhr.send(file);
@@ -3723,9 +3638,14 @@ let modelCatalogSeq = 0;
 let modelCatalogApplied = 0;
 let lastModelsReachable = true;
 
-async function readModelCatalog(request, generation, failure = null) {
+async function readModelCatalog(generation, evictModel = null) {
   const seq = ++modelCatalogSeq;
-  const res = await request().catch(() => null);
+  const evict = evictModel !== null;
+  const request = evict
+    ? fetch(`/v1/models/${encodeURIComponent(evictModel)}/evict`, { method: "POST" })
+    : fetch("/v1/models");
+  const res = await request.catch(() => null);
+  const failure = evict ? `Could not unload ${evictModel}` : null;
   if (res?.status === 401) {
     requireSignIn(generation);
     return;
@@ -3863,7 +3783,7 @@ async function boot() {
     else if (route) {
       client.set_connection_connected();
       dispatchAndExecute({ type: "sessions_stale" });
-      readModelCatalog(() => fetch("/v1/models"), addressGeneration);
+      readModelCatalog(addressGeneration);
     } else await openInitialSession();
     if (route) await dispatchAndExecute({ type: "global_route", route });
     void readGlobalSettings();
