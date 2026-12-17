@@ -11,10 +11,10 @@ use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
 use crate::tokens::{
-    HAIRLINE, PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
-    STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
+    HAIRLINE, PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_AXIS_GAP, SPINE_OFFSET_X,
+    SPINE_W, STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, KeycapStyle, Keycaps, MetaOverflow, button, hit, hit_styled, hit_with_tooltip, icon_button, keycap, keycap_width, label_in, meta_row, split_button};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, KeycapStyle, Keycaps, MetaOverflow, hit, hit_styled, hit_with_tooltip, icon_button, keycap, keycap_width, label_in, meta_row, split_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -131,6 +131,13 @@ pub(crate) fn format_receipt_duration(ms: u64) -> String {
 
 /// Space between a turn's last block and its receipt line.
 const RECEIPT_GAP: f32 = 6.0;
+/// Step-row disclosure chevron box width and gap to the step icon.
+const STEP_CHEVRON_BOX: f32 = 12.0;
+const STEP_CHEVRON_GAP: f32 = 6.0;
+/// Total horizontal slot reserved for a step row's disclosure chevron.
+const STEP_CHEVRON_SLOT: f32 = STEP_CHEVRON_BOX + STEP_CHEVRON_GAP;
+/// Horizontal padding inside embedded output and preview wells.
+const WELL_PAD_X: f32 = 12.0;
 
 /// One piece of a reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -1080,8 +1087,8 @@ pub fn render_work_stream(
     }
 
     // Draw continuous causal spine, turn nodes, and end marks (3.5px visual gap around nodes)
-    let spine_x = axis_x - if narrow { 16.0 } else { SPINE_OFFSET_X };
-    let node_cx = spine_x + 1.0;
+    let spine_x = axis_x - if narrow { SPINE_AXIS_GAP } else { SPINE_OFFSET_X };
+    let node_cx = spine_x + SPINE_W * 0.5;
     let spine_view = stage.y - 24.0..=stage.bottom() + 24.0;
     for (idx, info) in spine_infos.iter().enumerate().filter(|_| !read_only) {
         let next_node_cy = spine_infos.get(idx + 1).map(|n| n.node_cy);
@@ -1542,7 +1549,7 @@ fn render_sticky_prompt_bar(
     scene.fill_rect(bar, pal.bg1, 0.0);
     scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, HAIRLINE);
 
-    let spine_x = axis_x - if narrow { 16.0 } else { SPINE_OFFSET_X } + 1.0;
+    let spine_x = axis_x - if narrow { SPINE_AXIS_GAP } else { SPINE_OFFSET_X } + SPINE_W * 0.5;
     let cy = bar.y + bar.h * 0.5;
     if turn.is_fork {
         let r = 5.0;
@@ -1719,7 +1726,7 @@ fn render_thought_row(
             ICON_STROKE,
         );
     }
-    lx += 18.0;
+    lx += STEP_CHEVRON_SLOT;
     // The spine end carries the turn's only spinner.
     scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     lx += 22.0;
@@ -2023,15 +2030,15 @@ fn render_step(
                     if !detail.is_empty() {
                         scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                         detail_key(scene, y, *node_id);
-                        let width = (w - key_size - 18.0).min(PROSE_MAX_W);
+                        let width = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W);
                         let tm = TypeRole::Ui.metrics();
                         let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false).count().saturating_sub(40);
-                        y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, width);
+                        y = render_step_detail(scene, pal, measurer, detail, x + STEP_CHEVRON_SLOT, y, width);
                         if hidden > 0 {
                             let meta_tm = TypeRole::Meta.metrics();
                             let h = key_size.max(20.0);
-                            scene.text(x + 18.0, y + (h - meta_tm.line_height) * 0.5, format!("{hidden} more lines"), pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-                            hit(scene, Rect::new(x + 18.0, y, width, h), "turn:details", format!("{}:{node_id}", turn.node_id));
+                            scene.text(x + STEP_CHEVRON_SLOT, y + (h - meta_tm.line_height) * 0.5, format!("{hidden} more lines"), pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
+                            hit(scene, Rect::new(x + STEP_CHEVRON_SLOT, y, width, h), "turn:details", format!("{}:{node_id}", turn.node_id));
                             y += h;
                         }
                     }
@@ -2077,14 +2084,14 @@ fn render_step(
                         if let Some(preview) = &step.request_preview {
                             let expand_key = format!("step:{}", step.node_id);
                             let expanded = fold.expanded_previews.contains(&expand_key);
-                            let box_w = w - 18.0 - key_size;
+                            let box_w = w - STEP_CHEVRON_SLOT - key_size;
                             let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
-                            y = render_preview_box(scene, pal, measurer, &layout, pal.well, x + 18.0, y + 2.0, box_w, &expand_key, narrow) + 6.0;
+                            y = render_preview_box(scene, pal, measurer, &layout, pal.well, x + STEP_CHEVRON_SLOT, y + 2.0, box_w, &expand_key, narrow) + 6.0;
                         }
                         if !step.output.is_empty() {
                             let detail = format!("{}:{}", turn.node_id, step.node_id);
                             y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash",
-                                x + 18.0, y, w - 18.0 - key_size, Some(&detail), key_size.max(20.0));
+                                x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size, Some(&detail), key_size.max(20.0));
                         }
                         y
                     })
@@ -2100,7 +2107,7 @@ fn render_step(
                 let top = y;
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
                     scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
-                    crate::prose::render(scene, pal, measurer, text, x + 18.0, top + 2.0, (w - 18.0).min(PROSE_MAX_W), None, crate::prose::Surface::Stream) + 6.0
+                    crate::prose::render(scene, pal, measurer, text, x + STEP_CHEVRON_SLOT, top + 2.0, (w - STEP_CHEVRON_SLOT).min(PROSE_MAX_W), None, crate::prose::Surface::Stream) + 6.0
                 })
                 .0;
             }
@@ -2162,12 +2169,12 @@ fn render_summary_row(
     let mut right = axis_x + axis_w;
     match summary.handoff {
         Some(HandoffRow::Writing) => {
-            scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+            scene.icon(IconId::Handoff, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
             label(scene, axis_x + 40.0, "Writing handoff");
             return row.bottom();
         }
         Some(HandoffRow::Failed(reason)) => {
-            scene.icon(IconId::Warning, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.amber, ICON_STROKE);
+            scene.icon(IconId::Warning, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.amber, ICON_STROKE);
             let lx = label(scene, axis_x + 40.0, "Hand off failed");
             let retry_w = measurer.measure_width("Retry", ui_tm.size, false) + 16.0;
             let retry = Rect::new(right - retry_w, cy - 11.0, retry_w, 22.0);
@@ -2182,7 +2189,7 @@ fn render_summary_row(
         None => {}
     }
     scene.icon(if expanded { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(axis_x, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
-    scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    scene.icon(IconId::Handoff, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     let lx = label(scene, axis_x + 40.0, "Summary");
     if let Some((before, after)) = summary.tokens {
         let drop = format!("{} → {}", crate::composer::format_tokens(before), crate::composer::format_tokens(after));
@@ -2246,8 +2253,8 @@ fn render_step_list(
     fold: &mut StreamFold,
     now_ms: u64,
 ) -> f32 {
-    let x0 = axis_x + 18.0;
-    let w = axis_w - 18.0;
+    let x0 = axis_x + STEP_CHEVRON_SLOT;
+    let w = axis_w - STEP_CHEVRON_SLOT;
     let mut y = top;
     for &i in items {
         y = if matches!(turn.blocks[i], TurnBlock::Prose(_)) {
@@ -2315,7 +2322,7 @@ fn render_work_row(
         pal.fg3,
         ICON_STROKE,
     );
-    scene.icon(IconId::Steps, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    scene.icon(IconId::Steps, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     let mut lx = axis_x + 40.0;
     let count = seg.steps.to_string();
     scene.text(lx, cy - ui_tm.line_height * 0.5, &count, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
@@ -2490,7 +2497,7 @@ fn render_tool_row(
             ICON_STROKE,
         );
     }
-    lx += 18.0;
+    lx += STEP_CHEVRON_SLOT;
     let icon_col = if step.status == ToolStatus::Failed { pal.red } else { pal.fg2 };
     scene.icon(tool_icon(&step.tool), Rect::new(lx, cy - 8.0, 16.0, 16.0), icon_col, ICON_STROKE);
     lx += 22.0;
@@ -2607,23 +2614,23 @@ fn render_tool_output(
     scene.push_clip(card.inset(1.0, 1.0));
     let mut ly = card.y + 6.0;
     if tail && let Some(n) = &note {
-        scene.text(card.x + 12.0, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-        if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
+        scene.text(card.x + WELL_PAD_X, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
+        if let Some(id) = detail { hit(scene, Rect::new(card.x + WELL_PAD_X, ly, w - WELL_PAD_X * 2.0, note_h), "turn:details", id); }
         ly += note_h;
     }
     let start = scene.selectable_len();
     for line in shown {
         let line_start = scene.selectable_len();
-        let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
-        scene.selectable_text(Rect::new(card.x + 12.0, ly, 0.0, mono_tm.line_height), &clipped,
+        let clipped = truncate_end(measurer, line, mono_tm.size, true, w - WELL_PAD_X * 2.0);
+        scene.selectable_text(Rect::new(card.x + WELL_PAD_X, ly, 0.0, mono_tm.line_height), &clipped,
             pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
         scene.selectable_break(line_start, SpanBreak::Line);
         ly += 20.0;
     }
     scene.selectable_break(start, SpanBreak::Block);
     if !tail && let Some(n) = &note {
-        scene.text(card.x + 12.0, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-        if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
+        scene.text(card.x + WELL_PAD_X, ly + note_y_offset, n, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
+        if let Some(id) = detail { hit(scene, Rect::new(card.x + WELL_PAD_X, ly, w - WELL_PAD_X * 2.0, note_h), "turn:details", id); }
     }
     scene.pop_clip();
     card.bottom() + 6.0
@@ -2729,7 +2736,7 @@ fn render_job_card(
             scene.push_clip(inset);
             scene.fill_rect(inset, pal.well, 0.0);
             let line_bottom = if state.expanded { state.offset_from_bottom } else { 0.0 };
-            let text_top = inset.bottom() - 5.0 - (tail.len() as f32) * 20.0 + line_bottom;
+            let text_top = card.bottom() - 6.0 - (tail.len() as f32) * 20.0 + line_bottom;
             let lines_to_draw = if state.expanded {
                 max_lines + (line_bottom / 20.0).ceil() as usize
             } else {
@@ -2741,10 +2748,10 @@ fn render_job_card(
             for (idx, line) in tail.iter().enumerate().skip(first) {
                 let ly = text_top + idx as f32 * tm.line_height;
                 if ly + tm.line_height > inset.y && ly < inset.bottom() {
-                    let clipped = truncate_end(measurer, line, tm.size, true, w - 24.0);
+                    let clipped = truncate_end(measurer, line, tm.size, true, w - WELL_PAD_X * 2.0);
                     let line_start = scene.selectable_len();
-                    scene.selectable_text(Rect::new(x + 12.0, ly, 0.0, tm.line_height), &clipped,
-                        pal.fg2, measurer, tm, FontWeight::Regular, false, Some(w - 24.0));
+                    scene.selectable_text(Rect::new(x + WELL_PAD_X, ly, 0.0, tm.line_height), &clipped,
+                        pal.fg2, measurer, tm, FontWeight::Regular, false, Some(w - WELL_PAD_X * 2.0));
                     scene.selectable_break(line_start, SpanBreak::Line);
                 }
             }
@@ -2822,9 +2829,10 @@ fn render_job_card(
         scene.icon(icon, Rect::new(right, cy - 6.0, 12.0, 12.0), status_color, ICON_STROKE);
     }
     scene.icon(IconId::Terminal, Rect::new(x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    let cmd_w = (right - x - 44.0).max(0.0);
+    let cmd_x = x + 11.0 + 16.0 + 8.0;
+    let cmd_w = (right - cmd_x - 8.0).max(0.0);
     let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, cmd_w);
-    scene.text(x + 36.0, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
+    scene.text(cmd_x, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
     card.bottom()
 }
 
@@ -2885,11 +2893,11 @@ fn render_stream_card(
 
             let cy = card.y + 18.0;
             scene.icon(IconId::Terminal, Rect::new(card.x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(card.x + 36.0, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some((w - 180.0).max(60.0)));
+            scene.text(card.x + 11.0 + 16.0 + 8.0, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some((w - 180.0).max(60.0)));
 
             let mut rx = card.right() - 11.0;
             scene.icon(IconId::ChevRight, Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-            rx -= 25.0;
+            rx -= 12.0 + 12.0;
             let ew = measurer.measure_width(elapsed, meta_tm.size, true);
             scene.text(rx - ew, cy - meta_tm.line_height * 0.5, elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             rx -= ew + 8.0;
@@ -2911,9 +2919,9 @@ fn render_stream_card(
                 for (idx, line) in tail.iter().take(5).enumerate() {
                     let line_start = scene.selectable_len();
                     let ly = card.y + head_h + 6.0 + (idx as f32) * 20.0;
-                    let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
-                    scene.selectable_text(Rect::new(card.x + 12.0, ly, 0.0, mono_tm.line_height), &clipped,
-                        pal.fg2, measurer, mono_tm, FontWeight::Regular, false, Some(w - 24.0));
+                    let clipped = truncate_end(measurer, line, mono_tm.size, true, w - WELL_PAD_X * 2.0);
+                    scene.selectable_text(Rect::new(card.x + WELL_PAD_X, ly, 0.0, mono_tm.line_height), &clipped,
+                        pal.fg2, measurer, mono_tm, FontWeight::Regular, false, Some(w - WELL_PAD_X * 2.0));
                     scene.selectable_break(line_start, SpanBreak::Line);
                 }
                 scene.selectable_break(start, SpanBreak::Block);
@@ -3102,7 +3110,7 @@ fn render_stream_card(
                     let hdr_tm = TypeRole::Meta.metrics();
                     let vp_w = scene.viewport_width().max(240.0);
                     let max_menu_w = (vp_w - 16.0).min(440.0).max(200.0);
-                    let kbd2_w = if !show_keycap { 0.0 } else { measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 18.0 };
+                    let kbd2_w = if !show_keycap { 0.0 } else { keycap_width(measurer, &keys.chord("Mod+Shift+Enter")) + 8.0 };
                     let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
                     let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
@@ -3136,18 +3144,17 @@ fn render_stream_card(
             }
             bx = full_allow_r.right() + 8.0;
 
-            let deny_w = 22.0 + measurer.measure_width("Deny", ui_tm.size, false);
-            let deny_r = Rect::new(bx, by, deny_w, 28.0);
-            button(scene, pal, deny_r, ButtonKind::Secondary.style(), "Deny",
-                ButtonHit { target: Some(hit_btn(deny_r)), ..ButtonHit::new("approval:deny", approval_id) });
+            let deny = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny");
+            let deny_r = Rect::new(bx, by, deny.width(measurer), 28.0);
+            deny.render(scene, pal, measurer, deny_r,
+                Some(ButtonHit { target: Some(hit_btn(deny_r)), ..ButtonHit::new("approval:deny", approval_id) }));
             bx = deny_r.right() + 8.0;
 
             if fold.has_draft {
-                let ds_lbl = "Deny and steer";
-                let ds_w = 22.0 + measurer.measure_width(ds_lbl, ui_tm.size, false);
-                let ds_r = Rect::new(bx, by, ds_w, 28.0);
-                button(scene, pal, ds_r, ButtonKind::Secondary.style(), ds_lbl,
-                    ButtonHit { target: Some(hit_btn(ds_r)), ..ButtonHit::new("approval:deny_and_steer", approval_id) });
+                let ds = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny and steer");
+                let ds_r = Rect::new(bx, by, ds.width(measurer), 28.0);
+                ds.render(scene, pal, measurer, ds_r,
+                    Some(ButtonHit { target: Some(hit_btn(ds_r)), ..ButtonHit::new("approval:deny_and_steer", approval_id) }));
             }
 
             card.bottom()
@@ -3304,7 +3311,7 @@ fn wrap_segments(measurer: &dyn TextMeasurer, line: &str, first_w: f32, cont_w: 
 
 fn layout_preview_box(pal: &Palette2026, measurer: &dyn TextMeasurer, preview: &ApprovalPreview, box_w: f32, narrow: bool, expanded: bool) -> PreviewLayout {
     let mono_tm = TypeRole::Mono.metrics();
-    let inner_w = (box_w - 22.0).max(40.0);
+    let inner_w = (box_w - WELL_PAD_X * 2.0).max(40.0);
     let two_sp = measurer.measure_width("  ", mono_tm.size, true);
     let gutter_w = measurer.measure_width("+ ", mono_tm.size, true);
     let char_w = measurer.measure_width("M", mono_tm.size, true).max(1.0);
@@ -3371,10 +3378,10 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let mut ry = box_r.y + 6.0;
     for (i, (line, brk)) in layout.head_lines.iter().enumerate() {
         let ls = scene.selectable_len();
-        scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), line, pal.fg1, measurer, mono_tm, FontWeight::Regular, false, None);
+        scene.selectable_text(Rect::new(box_r.x + WELL_PAD_X, ry, 0.0, mono_tm.line_height), line, pal.fg1, measurer, mono_tm, FontWeight::Regular, false, None);
         if i + 1 == layout.head_lines.len() && let Some((verb, true)) = &layout.head_verb {
             scene.selectable_break(ls, SpanBreak::Whitespace("  ".to_owned()));
-            let vx = box_r.x + 11.0 + measurer.measure_width(line, mono_tm.size, true) + two_sp;
+            let vx = box_r.x + WELL_PAD_X + measurer.measure_width(line, mono_tm.size, true) + two_sp;
             scene.selectable_text(Rect::new(vx, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
         }
         scene.selectable_break(ls, brk.clone());
@@ -3382,20 +3389,20 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     }
     if let Some((verb, false)) = &layout.head_verb {
         let ls = scene.selectable_len();
-        scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
+        scene.selectable_text(Rect::new(box_r.x + WELL_PAD_X, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
         scene.selectable_break(ls, SpanBreak::Line);
         ry += mono_tm.line_height;
     }
     for row in &layout.rows[..layout.rows.len() - layout.hidden] {
         let ls = scene.selectable_len();
         if let Some((sym, col, sep)) = &row.left {
-            scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), sym, *col, measurer, mono_tm, FontWeight::Regular, false, None);
+            scene.selectable_text(Rect::new(box_r.x + WELL_PAD_X, ry, 0.0, mono_tm.line_height), sym, *col, measurer, mono_tm, FontWeight::Regular, false, None);
             if !row.right.is_empty() {
                 scene.selectable_break(ls, sep.clone());
             }
         }
         if !row.right.is_empty() {
-            scene.selectable_text(Rect::new(box_r.x + 11.0 + row.right_offset, ry, 0.0, mono_tm.line_height), &row.right, row.right_color, measurer, mono_tm, FontWeight::Regular, false, None);
+            scene.selectable_text(Rect::new(box_r.x + WELL_PAD_X + row.right_offset, ry, 0.0, mono_tm.line_height), &row.right, row.right_color, measurer, mono_tm, FontWeight::Regular, false, None);
         }
         scene.selectable_break(ls, row.end_break.clone());
         ry += mono_tm.line_height;
@@ -3403,7 +3410,7 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     scene.selectable_break(start, SpanBreak::Block);
     if layout.hidden > 0 {
         let more_lbl = format!("{} more lines", layout.hidden);
-        scene.text(box_r.x + 11.0, ry, &more_lbl, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(box_r.x + WELL_PAD_X, ry, &more_lbl, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         let more_r = if narrow {
             Rect::new(box_r.x + 1.0, (ry + mono_tm.line_height - 44.0).max(box_r.y), box_r.w - 2.0, 44.0)
         } else {
@@ -3427,11 +3434,10 @@ pub(crate) fn render_deferred_split_menu(
     let approval_id = &menu.approval_id;
     let rule = &menu.rule;
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let hdr_lbl = "Allow in this session";
     let session_key = keys.chord("Mod+Shift+Enter");
     let show_keycap = !keys.hide_shortcuts && !menu.narrow;
-    let kbd2_w = if !show_keycap { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
+    let kbd2_w = if !show_keycap { 0.0 } else { keycap_width(measurer, &session_key) };
     let row_h = crate::menu::menu_row_height(menu.touch);
 
     let prev_layer = scene.layer();
@@ -3466,7 +3472,7 @@ pub(crate) fn render_deferred_split_menu(
     let label_max_w = if !show_keycap {
         (row1.right() - 8.0 - label_x).max(40.0)
     } else {
-        let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);
+        let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - KEYCAP_H * 0.5, kbd2_w, KEYCAP_H);
         crate::ui::keycap(scene, pal, kbd2_r, &session_key, crate::ui::KeycapStyle::Default);
         (kbd2_r.x - 8.0 - label_x).max(40.0)
     };
@@ -3996,6 +4002,94 @@ mod tests {
             assert!(live_turn.is_live && !live_turn.is_approval);
             assert_eq!(spine_color(&render(&[live_turn])), Some(pal.activity.to_css()));
         }
+    }
+
+    #[test]
+    fn stream_minor_card_spacing_and_well_padding_stay_aligned() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 600.0);
+        let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, false);
+
+        // Command card header: 8 px icon-to-title gap and 12 px elapsed-to-chevron gap.
+        let mut cmd_turn = turn(&[], false);
+        cmd_turn.blocks = vec![TurnBlock::Card(StreamCard::Command {
+            call_node_id: 1,
+            job: None,
+            cmd: "cargo test".to_owned(),
+            passed_label: Some("passed".to_owned()),
+            elapsed: "1.2s".to_owned(),
+            running: false,
+            tail: Vec::new(),
+        })];
+        let mut scene = SceneBuilder::new(1280.0, 640.0, 1.0);
+        render_work_stream(
+            &mut scene, &pal, &Fixed, stage, 0.0, &[cmd_turn], None, None,
+            &mut StreamFold::default(), &mut Vec::new(), 0,
+            false, 100.0, false, false, Keycaps::default(), false, None,
+        );
+        let frame = scene.finish();
+        let cmd_text_x = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "cargo test" => Some(*x),
+            _ => None,
+        }).expect("command text");
+        assert!((cmd_text_x - (axis_x + 11.0 + 16.0 + 8.0)).abs() < 0.01);
+
+        let elapsed_x = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "1.2s" => Some(*x),
+            _ => None,
+        }).expect("elapsed text");
+        let elapsed_w = Fixed.measure_width("1.2s", TypeRole::mono_meta().size, true);
+        let chev_x = axis_x + axis_w - 11.0 - 12.0;
+        assert!(((chev_x - (elapsed_x + elapsed_w)) - 12.0).abs() < 0.01);
+
+        // Job card header (8 px icon-to-title gap) and tail bottom inset (6 px from card bottom).
+        let mut job_turn = turn(&[], false);
+        job_turn.blocks = vec![TurnBlock::Card(StreamCard::Command {
+            call_node_id: 2,
+            job: Some(CommandJob {
+                id: "job-1".to_owned(),
+                status: vf_harness_proto::jobs::JobStatus::Running,
+                tail_base: 0,
+            }),
+            cmd: "cargo watch".to_owned(),
+            passed_label: None,
+            elapsed: "3s".to_owned(),
+            running: true,
+            tail: vec!["line 1".to_owned()],
+        })];
+        let mut jscene = SceneBuilder::new(1280.0, 640.0, 1.0);
+        render_work_stream(
+            &mut jscene, &pal, &Fixed, stage, 0.0, &[job_turn], None, None,
+            &mut StreamFold::default(), &mut Vec::new(), 0,
+            false, 100.0, false, false, Keycaps::default(), false, None,
+        );
+        let jframe = jscene.finish();
+        let job_cmd_x = jframe.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "cargo watch" => Some(*x),
+            _ => None,
+        }).expect("job command text");
+        assert!((job_cmd_x - (axis_x + 11.0 + 16.0 + 8.0)).abs() < 0.01);
+        let tail_x = jframe.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "line 1" => Some(*x),
+            _ => None,
+        }).expect("job tail text");
+        assert!((tail_x - (axis_x + WELL_PAD_X)).abs() < 0.01);
+
+        // PreviewBox horizontal padding is 12 px.
+        let preview = ApprovalPreview {
+            head: Some(("bash".to_owned(), "run".to_owned())),
+            rows: vec![PreviewRow::Line { mark: None, text: "echo ok".to_owned() }],
+            cap: None,
+        };
+        let layout = layout_preview_box(&pal, &Fixed, &preview, 400.0, false, false);
+        let mut pscene = SceneBuilder::new(600.0, 200.0, 1.0);
+        render_preview_box(&mut pscene, &pal, &Fixed, &layout, pal.well, 20.0, 10.0, 400.0, "k", false);
+        let pframe = pscene.finish();
+        let line_x = pframe.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "echo ok" => Some(*x),
+            _ => None,
+        }).expect("preview line");
+        assert!((line_x - (20.0 + WELL_PAD_X)).abs() < 0.01);
     }
 
 }

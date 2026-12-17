@@ -1556,7 +1556,7 @@ fn craft_ratchet_monospace_uses() {
             ("review_card.rs", 3),
             ("ring0.rs", 3),
             ("rollback.rs", 19),
-            ("stream.rs", 79),
+            ("stream.rs", 76),
             ("team_feed.rs", 9),
             ("team_strip.rs", 6),
             ("team_tab.rs", 9),

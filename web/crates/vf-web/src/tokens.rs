@@ -54,8 +54,9 @@ pub(crate) fn pointer_size(size: f32, coarse: bool) -> f32 {
 pub const AXIS_MAX_W: f32 = 760.0;
 pub const AXIS_MARGIN_SUM: f32 = 88.0;
 pub const PROSE_MAX_W: f32 = 680.0;
-pub const SPINE_OFFSET_X: f32 = 18.0;
+pub const SPINE_AXIS_GAP: f32 = 16.0;
 pub const SPINE_W: f32 = 2.0;
+pub const SPINE_OFFSET_X: f32 = SPINE_AXIS_GAP + SPINE_W;
 pub const STICKY_HEADER_H: f32 = 36.0;
 pub const PULSE_BAR_H: f32 = 28.0;
 pub const DECK_BOTTOM_GAP: f32 = 16.0;
