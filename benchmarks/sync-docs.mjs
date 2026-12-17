@@ -206,8 +206,9 @@ function generate(store) {
   const images = [...imageHeader];
   const docs = [];
   for (const machine of machines) {
+    const hasText = machine.panels.some((panel) => panel.modality !== "image");
     const text = [...textHeader];
-    docs.push("### " + machine.chip + " (" + machine.memoryGiB + " GB)");
+    if (hasText) docs.push("### " + machine.chip + " (" + machine.memoryGiB + " GB)");
     for (const panel of machine.panels) {
       const result = results.get(machine.id + "/" + panel.id);
       const image = panel.modality === "image";
@@ -215,8 +216,10 @@ function generate(store) {
       (image ? images : text).push(...readmeRows(machine, panel, result, engines, recordedNames));
       if (!image) docs.push("", "#### " + panel.name, "", ...docsHeader, ...docRows(machine, panel, result, engines, recordedNames));
     }
-    docs.push("");
-    readme[machine.id + "-text"] = text;
+    if (hasText) {
+      docs.push("");
+      readme[machine.id + "-text"] = text;
+    }
   }
   docs.pop();
   return {

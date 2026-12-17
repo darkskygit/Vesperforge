@@ -22,7 +22,7 @@ from tools.vf_bench.receipt import Content, PUBLIC_ID, Receipt, check_public, di
 from tools.vf_bench.release import fetch_release, owned_directory, sha256_model_file, validate_release
 
 
-MACHINES = ("auto", "m5-ultra", "m5-max", "m5-pro")
+MACHINES = ("auto", "m5-ultra", "m5-max", "m5-pro", "m6")
 SERIES = ("vf", "vf_gguf", "vf_bf16")
 HF_REPO_ID = re.compile(r"\w(?:[\w.-]*\w)?/\w(?:[\w.-]*\w)?", re.ASCII)
 RELEASE_SCOPE = ("machine", "model", "series")

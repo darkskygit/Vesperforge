@@ -1366,6 +1366,94 @@
           "capExcludedSeconds": 1200
         }
       ]
+    },
+    {
+      "id": "m6",
+      "name": "Mac mini",
+      "chip": "Apple M6",
+      "spec": "16 GB unified memory",
+      "readmeHost": "M6 (16 GiB)",
+      "memoryGiB": 16,
+      "abortGiB": 13,
+      "hwMatch": {
+        "chip": "Apple M6",
+        "memoryGiB": 16,
+        "modelIdentifier": "Mac18,5"
+      },
+      "panels": [
+        {
+          "id": "anima-turbo",
+          "name": "Anima Turbo",
+          "shortFamily": "Anima Turbo",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 10 steps (CFG 1) on 16 GB unified memory",
+          "checkpoint": "Anima Turbo SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers"
+            ]
+          },
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge uses tiled VAE decoding."
+          ],
+          "readme": {
+            "readmeModel": "Anima Turbo, 10 steps"
+          }
+        },
+        {
+          "id": "anima-base",
+          "name": "Anima Base",
+          "shortFamily": "Anima Base",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 2048², 30 steps (CFG 4) on 16 GB unified memory",
+          "checkpoint": "Anima Base SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "circlestone-labs/Anima-Base-v1.0-Diffusers"
+            ]
+          },
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024",
+            "1536×1536",
+            "2048×2048"
+          ],
+          "streamTargets": {
+            "1": "2048×2048"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "Vesperforge uses tiled VAE decoding."
+          ],
+          "readme": {
+            "readmeModel": "Anima Base, 30 steps"
+          }
+        }
+      ]
     }
   ]
 }

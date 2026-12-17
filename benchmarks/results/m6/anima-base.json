@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "machine": "m6",
+  "model": "anima-base",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "metrics": {
+              "seconds": 17.097969417,
+              "memory": 4.414417184889317
+            },
+            "status": "ok",
+            "engineVersion": "0.0.58",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.58",
+              "tarballSha256": "52cd79be297e56d4350b2e72add80f7c7943d1d9cc37ef227ddc3bab56e2580a",
+              "binarySha256": "7612904f484320570c47a5c78462ecc8e20559cbafcef989cde8973f6b74e109",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 17.688370083000336,
+              "measuredAt": "2026-12-17T22:29:07.161048Z",
+              "cellDigest": "d6c5ab416c222f72168d7a2d107e43a7b01339a2e52a6bd9666d3583ba591596"
+            }
+          },
+          "768×768": {
+            "metrics": {
+              "seconds": 38.810720292,
+              "memory": 4.592060074210167
+            },
+            "status": "ok",
+            "engineVersion": "0.0.58",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.58",
+              "tarballSha256": "52cd79be297e56d4350b2e72add80f7c7943d1d9cc37ef227ddc3bab56e2580a",
+              "binarySha256": "7612904f484320570c47a5c78462ecc8e20559cbafcef989cde8973f6b74e109",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 39.20885441700011,
+              "measuredAt": "2026-12-17T22:29:46.436445Z",
+              "cellDigest": "13c17fe38599cbde6a42e1a1aeedfbc354fb9809310ae76acdaba56301ef36fc"
+            }
+          },
+          "1024×1024": {
+            "metrics": {
+              "seconds": 75.652227458,
+              "memory": 4.690403059124947
+            },
+            "status": "ok",
+            "engineVersion": "0.0.58",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.58",
+              "tarballSha256": "52cd79be297e56d4350b2e72add80f7c7943d1d9cc37ef227ddc3bab56e2580a",
+              "binarySha256": "7612904f484320570c47a5c78462ecc8e20559cbafcef989cde8973f6b74e109",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 76.10594337500152,
+              "measuredAt": "2026-12-17T22:31:02.603601Z",
+              "cellDigest": "900b811fd6d22fbca4aa43197d52ef6738b94e0dc8c6fcc2ad7590f0788e9bde"
+            }
+          },
+          "1536×1536": {
+            "metrics": {
+              "seconds": 220.493854292,
+              "memory": 5.004138730466366
+            },
+            "status": "ok",
+            "engineVersion": "0.0.58",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.58",
+              "tarballSha256": "52cd79be297e56d4350b2e72add80f7c7943d1d9cc37ef227ddc3bab56e2580a",
+              "binarySha256": "7612904f484320570c47a5c78462ecc8e20559cbafcef989cde8973f6b74e109",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 221.04928799999834,
+              "measuredAt": "2026-12-17T22:34:43.695910Z",
+              "cellDigest": "7334da755b1586c4c91795c861441eb338d3f4d36aebec100cf86acff284ba4d"
+            }
+          },
+          "2048×2048": {
+            "metrics": {
+              "seconds": 555.953147666,
+              "memory": 5.691211394965649
+            },
+            "status": "ok",
+            "engineVersion": "0.0.58",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.58",
+              "tarballSha256": "52cd79be297e56d4350b2e72add80f7c7943d1d9cc37ef227ddc3bab56e2580a",
+              "binarySha256": "7612904f484320570c47a5c78462ecc8e20559cbafcef989cde8973f6b74e109",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 556.2438927080002,
+              "measuredAt": "2026-12-17T22:44:00.000954Z",
+              "cellDigest": "664d9e16f7cf18eebf48ffe7025667d84814e0f98ee2d13f6016061aafeb7ac1"
+            }
+          }
+        }
+      }
+    }
+  }
+}
