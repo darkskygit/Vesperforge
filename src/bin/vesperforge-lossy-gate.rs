@@ -2385,10 +2385,106 @@ mod fast_gate {
         }
     }
 
-    struct Batch<'a> {
-        arm: &'a Arm<'a>,
+    fn prefill<'a>(
+        arm: &Arm<'a>,
+        prompt: &[u32],
+        context: usize,
+    ) -> Result<(TextSession<'a>, Vec<f32>)> {
+        let mut session = arm.gate.session(context, arm.plan()?)?;
+        let logits = session.prefill(prompt)?.logits;
+        Ok((session, logits))
+    }
+
+    struct NeighborPool<'a, 't> {
+        tokens: &'t [NeighborTokens],
         sessions: Vec<TextSession<'a>>,
-        neighbors: &'a [NeighborTokens],
+        marks: Vec<SavepointId>,
+        budget: usize,
+        warmed_steps: usize,
+        #[cfg(test)]
+        prefills: usize,
+    }
+
+    impl<'a, 't> NeighborPool<'a, 't> {
+        fn new(gate: &'a Gate, tokens: &'t [NeighborTokens], budget: usize) -> Result<Self> {
+            let mut sessions = Vec::with_capacity(tokens.len());
+            let mut marks = Vec::with_capacity(tokens.len());
+            for lane in tokens {
+                let context = lane
+                    .prompt
+                    .len()
+                    .checked_add(budget)
+                    .ok_or("neighbor context budget overflows")?;
+                let mut session = gate.session(context, Plan::EXACT)?;
+                session.prefill(&lane.prompt)?;
+                let mark = session.savepoint()?;
+                sessions.push(session);
+                marks.push(mark);
+            }
+            Ok(Self {
+                tokens,
+                sessions,
+                marks,
+                budget,
+                warmed_steps: 0,
+                #[cfg(test)]
+                prefills: tokens.len(),
+            })
+        }
+
+        fn restore(&mut self, plan: Plan) -> Result<()> {
+            if plan.for_prefill() != Plan::EXACT {
+                return Err("neighbor pool requires an exact prefill plan".into());
+            }
+            for (session, &mark) in self.sessions.iter_mut().zip(&self.marks) {
+                session.rollback(mark)?;
+                // Sampling and arm switches change the decode plan outside the session transaction.
+                session.set_plan(plan)?;
+            }
+            Ok(())
+        }
+
+        fn prepare(&mut self, plan: Plan, neighbor_budget: usize) -> Result<()> {
+            if neighbor_budget > self.budget {
+                return Err("neighbor budget exceeds the prepared neighbor pool".into());
+            }
+            self.restore(plan)
+        }
+    }
+
+    struct LazyNeighborPool<'a, 't> {
+        gate: &'a Gate,
+        tokens: &'t [NeighborTokens],
+        budget: usize,
+        pool: Option<NeighborPool<'a, 't>>,
+    }
+
+    impl<'a, 't> LazyNeighborPool<'a, 't> {
+        fn new(gate: &'a Gate, tokens: &'t [NeighborTokens], budget: usize) -> Self {
+            Self {
+                gate,
+                tokens,
+                budget,
+                pool: None,
+            }
+        }
+
+        fn tokens(&self) -> &'t [NeighborTokens] {
+            self.tokens
+        }
+
+        fn get_or_init(&mut self) -> Result<&mut NeighborPool<'a, 't>> {
+            if self.pool.is_none() {
+                self.pool = Some(NeighborPool::new(self.gate, self.tokens, self.budget)?);
+            }
+            Ok(self.pool.as_mut().unwrap())
+        }
+    }
+
+    struct Batch<'a, 'b, 't> {
+        arm: Arm<'a>,
+        victim: TextSession<'a>,
+        pool: &'b mut NeighborPool<'a, 't>,
         tick: usize,
     }
 
@@ -2398,60 +2494,37 @@ mod fast_gate {
         hits: u64,
     }
 
-    impl<'a> Batch<'a> {
+    impl<'a, 'b, 't> Batch<'a, 'b, 't> {
         fn new(
-            arm: &'a Arm<'a>,
-            neighbors: &'a [NeighborTokens],
+            arm: &Arm<'a>,
+            pool: &'b mut NeighborPool<'a, 't>,
             prompt: &[u32],
             context: usize,
             neighbor_budget: usize,
         ) -> Result<(Self, Vec<f32>)> {
-            let mut batch = Self {
-                arm,
-                sessions: Vec::with_capacity(neighbors.len() + 1),
-                neighbors,
-                tick: 0,
-            };
-            let (victim, logits) = batch.prefill(prompt, context)?;
-            batch.sessions.push(victim);
-            for lane in neighbors {
-                let context = lane
-                    .prompt
-                    .len()
-                    .checked_add(neighbor_budget)
-                    .ok_or("neighbor context budget overflows")?;
-                batch.sessions.push(batch.prefill(&lane.prompt, context)?.0);
-            }
-            Ok((batch, logits))
+            pool.prepare(arm.plan()?, neighbor_budget)?;
+            let (victim, logits) = prefill(arm, prompt, context)?;
+            Ok((
+                Self {
+                    arm: *arm,
+                    victim,
+                    pool,
+                    tick: 0,
+                },
+                logits,
+            ))
         }
 
-        fn prefill(&self, prompt: &[u32], context: usize) -> Result<(TextSession<'a>, Vec<f32>)> {
-            let mut session = self.arm.gate.session(context, self.arm.plan()?)?;
-            let logits = session.prefill(prompt)?.logits;
-            Ok((session, logits))
+        fn savepoint(&mut self) -> Result<SavepointId> {
+            Ok(self.victim.savepoint()?)
         }
 
-        fn replace_victim(&mut self, prompt: &[u32], context: usize) -> Result<Vec<f32>> {
-            drop(self.sessions.remove(0));
-            let (session, logits) = self.prefill(prompt, context)?;
-            self.sessions.insert(0, session);
-            Ok(logits)
-        }
-
-        fn savepoints(&mut self) -> Result<Vec<SavepointId>> {
-            self.sessions
-                .iter_mut()
-                .map(|session| Ok(session.savepoint()?))
-                .collect()
-        }
-
-        fn restore(&mut self, marks: &[SavepointId]) -> Result<()> {
+        fn restore(&mut self, victim_mark: SavepointId) -> Result<()> {
             let plan = self.arm.plan()?;
-            for (session, &mark) in self.sessions.iter_mut().zip(marks) {
-                session.rollback(mark)?;
-                // Sampling changes the decode plan outside the session transaction.
-                session.set_plan(plan)?;
-            }
+            self.victim.rollback(victim_mark)?;
+            // Sampling changes the decode plan outside the session transaction.
+            self.victim.set_plan(plan)?;
+            self.pool.restore(plan)?;
             self.tick = 0;
             Ok(())
         }
@@ -2463,11 +2536,15 @@ mod fast_gate {
             sampling: &SamplingSpec,
         ) -> Result<DecodeTick> {
             let inputs = std::iter::once(token).chain(
-                self.neighbors
+                self.pool
+                    .tokens
                     .iter()
                     .map(|lane| lane.continuation[self.tick % lane.continuation.len()]),
             );
-            let mut lanes: Vec<_> = self.sessions.iter_mut().zip(inputs).collect();
+            let mut lanes: Vec<_> = std::iter::once(&mut self.victim)
+                .chain(self.pool.sessions.iter_mut())
+                .zip(inputs)
+                .collect();
             let width = lanes.len();
             let prior = dsv41_verify_nax_hits();
             let token = if sampling.is_greedy_unconstrained() {
@@ -2624,11 +2701,11 @@ mod fast_gate {
         }
     }
 
-    fn exact_teacher(
-        exact: &Arm<'_>,
-        candidate: &Arm<'_>,
+    fn exact_teacher<'a>(
+        exact: &Arm<'a>,
+        candidate: &Arm<'a>,
         work: &ComparisonWork<'_>,
-        neighbors: &[NeighborTokens],
+        pool: &mut NeighborPool<'a, '_>,
         perturbation: &mut Perturbation,
         coverage: &mut Coverage,
         spool: &mut impl Write,
@@ -2637,7 +2714,7 @@ mod fast_gate {
         let exact_seed = exact.prefill(&work.prompt)?.logits;
         let (mut candidate, candidate_seed) = Batch::new(
             candidate,
-            neighbors,
+            pool,
             &work.prompt,
             work.context,
             work.fixture.max_output_tokens,
@@ -2664,11 +2741,8 @@ mod fast_gate {
             exact.decode_greedy_capture(token, 0)?;
             let tick = candidate.decode(token, Some(1), &greedy)?;
             coverage.observe(tick.hits);
-            let stats = TextSession::compare_captured(
-                &mut exact,
-                &mut candidate.sessions[0],
-                Some(target),
-            )?;
+            let stats =
+                TextSession::compare_captured(&mut exact, &mut candidate.victim, Some(target))?;
             if stats.finite == 0
                 || !stats.kl_full.is_finite()
                 || stats.kl_full < -1e-6
@@ -2715,31 +2789,68 @@ mod fast_gate {
         Ok(totals)
     }
 
-    fn timed_decode(
-        arm: &Arm<'_>,
+    fn timed_decode<'a>(
+        arm: &Arm<'a>,
         work: &ComparisonWork<'_>,
-        neighbors: &[NeighborTokens],
+        pool: &mut NeighborPool<'a, '_>,
     ) -> Result<(f64, usize, Coverage)> {
+        let greedy = SamplingSpec::default();
+        let inputs = &work.targets[..work.targets.len() - 1];
+        // Pre-grow pooled neighbor global KV slabs with a throwaway victim so
+        // every arm starts the timed decode with an identical fresh victim.
+        if inputs.len() > pool.warmed_steps {
+            let (mut warmup_batch, _) = Batch::new(
+                arm,
+                pool,
+                &work.prompt,
+                work.context,
+                work.fixture.max_output_tokens,
+            )?;
+            for &token in inputs {
+                warmup_batch.decode(token, None, &greedy)?;
+            }
+            warmup_batch.pool.restore(arm.plan()?)?;
+            warmup_batch.pool.warmed_steps = inputs.len();
+        }
         let (mut batch, _) = Batch::new(
             arm,
-            neighbors,
+            pool,
             &work.prompt,
             work.context,
             work.fixture.max_output_tokens,
         )?;
-        let greedy = SamplingSpec::default();
-        let inputs = &work.targets[..work.targets.len() - 1];
-        let marks = batch
+        let victim_mark = batch.savepoint()?;
+        // Take a nested step savepoint on each pooled neighbor so warmup detaches
+        // COW pages and step rollback keeps them detached across the timed loop.
+        let neighbor_marks = batch
+            .pool
             .sessions
             .iter_mut()
-            .map(TextSession::savepoint)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(|session| Ok(session.savepoint()?))
+            .collect::<Result<Vec<_>>>()?;
         batch.decode(inputs[0], None, &greedy)?;
-        for (session, mark) in batch.sessions.iter_mut().zip(marks) {
+        batch.victim.rollback(victim_mark)?;
+        batch.victim.commit(victim_mark)?;
+        for (session, mark) in batch.pool.sessions.iter_mut().zip(neighbor_marks) {
             session.rollback(mark)?;
             session.commit(mark)?;
         }
         batch.tick = 0;
+        let expected_plan = arm.plan()?;
+        if batch.victim.savepoint_depth() != 0
+            || batch
+                .pool
+                .sessions
+                .iter()
+                .zip(batch.pool.tokens)
+                .any(|(session, lane)| {
+                    session.savepoint_depth() != 1
+                        || session.consumed() != lane.prompt.len()
+                        || session.plan() != expected_plan
+                })
+        {
+            return Err("timed decode warmup left unexpected session state".into());
+        }
         let arbiter = WiredLimitArbiter::global();
         arbiter.sync_before_unload()?;
         let mut coverage = Coverage::default();
@@ -2780,7 +2891,7 @@ mod fast_gate {
         )?)
     }
 
-    impl Batch<'_> {
+    impl Batch<'_, '_, '_> {
         fn generate(
             &mut self,
             mut logits: Vec<f32>,
@@ -2790,17 +2901,19 @@ mod fast_gate {
             evidence: &mut Evidence<'_>,
             mut stop_after: impl FnMut(u32) -> Result<bool>,
         ) -> Result<Generation> {
-            if limit == 0 || limit > self.sessions[0].context_left() {
+            if limit == 0 || limit > self.victim.context_left() {
                 return Err("generation budget exceeds the prepared victim context".into());
             }
             let mut ids = Vec::new();
             let mut coverage = Coverage::default();
             if !sampling.is_greedy_unconstrained() {
-                for session in &mut self.sessions {
+                self.victim
+                    .set_plan(self.victim.plan().for_sampled_decode())?;
+                for session in &mut self.pool.sessions {
                     session.set_plan(session.plan().for_sampled_decode())?;
                 }
             }
-            let mut token = draw(&mut logits, sampling, self.sessions[0].consumed(), evidence)?;
+            let mut token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
             let stop = loop {
                 ids.push(token);
                 if eos.contains(&token) {
@@ -2815,7 +2928,7 @@ mod fast_gate {
                 let exact = evidence
                     .perturbation
                     .is_some()
-                    .then(|| peek_exact(&mut self.sessions[0], token))
+                    .then(|| peek_exact(&mut self.victim, token))
                     .transpose()?;
                 let next = self.decode(token, None, sampling)?;
                 evidence.width = evidence.width.max(next.width);
@@ -2824,7 +2937,7 @@ mod fast_gate {
                 }
                 token = match exact {
                     Some(mut logits) => {
-                        draw(&mut logits, sampling, self.sessions[0].consumed(), evidence)?
+                        draw(&mut logits, sampling, self.victim.consumed(), evidence)?
                     }
                     None => next.token,
                 };
@@ -2883,22 +2996,22 @@ mod fast_gate {
         }
     }
 
-    fn comparison_observation(
-        arm: &Arm<'_>,
+    fn comparison_observation<'a>(
+        arm: &Arm<'a>,
         work: &ComparisonWork<'_>,
         chat: &chat::Chat,
-        neighbors: &[NeighborTokens],
+        pool: &mut NeighborPool<'a, '_>,
         seeds: &[u64],
         mut evidence: Evidence<'_>,
         totals: Totals,
     ) -> Result<Value> {
-        // Keep timed decode on its own fresh batch without capture or retained savepoints.
-        let (speed, width, timing) = timed_decode(arm, work, neighbors)?;
+        // Keep timed decode on its own fresh victim without capture or retained victim savepoints.
+        let (speed, width, timing) = timed_decode(arm, work, pool)?;
         evidence.width = width;
         let budget = work.fixture.max_output_tokens;
-        let (mut batch, logits) = Batch::new(arm, neighbors, &work.prompt, work.context, budget)?;
-        let marks = batch.savepoints()?;
-        let generate = |batch: &mut Batch<'_>,
+        let (mut batch, logits) = Batch::new(arm, pool, &work.prompt, work.context, budget)?;
+        let victim_mark = batch.savepoint()?;
+        let generate = |batch: &mut Batch<'_, '_, '_>,
                         sampling: &SamplingSpec,
                         evidence: &mut Evidence<'_>|
          -> Result<(bool, bool)> {
@@ -2925,7 +3038,7 @@ mod fast_gate {
         let sampled = seeds
             .iter()
             .map(|&seed| {
-                batch.restore(&marks)?;
+                batch.restore(victim_mark)?;
                 let spec = SamplingSpec {
                     seed,
                     temperature: work.fixture.temperature,
@@ -3081,11 +3194,11 @@ mod fast_gate {
         Ok(result)
     }
 
-    fn replay(
+    fn replay<'a>(
         fixture: &Replay,
-        arm: &Arm<'_>,
+        arm: &Arm<'a>,
         chat: &chat::Chat,
-        neighbors: &[NeighborTokens],
+        pool: &mut LazyNeighborPool<'a, '_>,
         bucket: usize,
     ) -> Result<Value> {
         let kind = DialectKind::DeepSeek41;
@@ -3107,7 +3220,8 @@ mod fast_gate {
             .map_err(|error| error.to_string())?;
             chat_tokens(chat.encode_deepseek41_prompt(&prompt))
         };
-        let mut batch = None::<Batch<'_>>;
+        let mut victim = None::<TextSession<'_>>;
+        let mut tick = 0usize;
         let mut evidence = arm.evidence(bucket)?;
         let greedy = SamplingSpec::default();
         let result = play_replay(
@@ -3121,19 +3235,23 @@ mod fast_gate {
                     context,
                     prompt,
                     REPLAY_TOKEN_BUDGET,
-                    neighbors,
+                    pool.tokens(),
                 )?;
-                let logits = match &mut batch {
-                    Some(batch) => batch.replace_victim(prompt, context)?,
-                    slot @ None => {
-                        let (new, logits) =
-                            Batch::new(arm, neighbors, prompt, context, REPLAY_TOKEN_BUDGET)?;
-                        *slot = Some(new);
-                        logits
-                    }
+                let initialized = victim.take().is_some();
+                let pool = pool.get_or_init()?;
+                if !initialized {
+                    pool.prepare(arm.plan()?, REPLAY_TOKEN_BUDGET)?;
+                    tick = 0;
+                }
+                let (session, logits) = prefill(arm, prompt, context)?;
+                let mut batch = Batch {
+                    arm: *arm,
+                    victim: session,
+                    pool,
+                    tick,
                 };
                 evidence.context_bucket = precision::context_bucket(context);
-                let mut generation = batch.as_mut().unwrap().generate(
+                let mut generation = batch.generate(
                     logits,
                     budget,
                     &greedy,
@@ -3144,6 +3262,8 @@ mod fast_gate {
                         Ok(feed(id, &bytes) == Step::StopAfterFirstCall)
                     },
                 )?;
+                tick = batch.tick;
+                victim = Some(batch.victim);
                 evidence
                     .coverage
                     .merge(std::mem::take(&mut generation.coverage));
@@ -3269,20 +3389,51 @@ mod fast_gate {
         Replay(&'a Replay),
     }
 
-    fn for_cases(
+    fn cell_neighbor_budget(
+        cell: &MatrixCell,
+        fixtures: &CellFixture,
+        neighbors: &[NeighborTokens],
+        max_context: usize,
+    ) -> usize {
+        let fits = |budget: usize| {
+            neighbors.iter().all(|lane| {
+                lane.prompt
+                    .len()
+                    .checked_add(budget)
+                    .is_some_and(|size| size <= max_context)
+            })
+        };
+        let mut max_budget = 0usize;
+        for id in &cell.comparison_case_ids {
+            let budget = fixtures.comparison[id].max_output_tokens;
+            if fits(budget) {
+                max_budget = max_budget.max(budget);
+            }
+        }
+        if !cell.replay_case_ids.is_empty() && fits(REPLAY_TOKEN_BUDGET) {
+            max_budget = max_budget.max(REPLAY_TOKEN_BUDGET);
+        }
+        max_budget
+    }
+
+    fn for_cases<'a>(
+        gate: &'a Gate,
         matrix: &Matrix,
         suite: &Suite,
         chat: &chat::Chat,
-        mut observe: impl FnMut(&str, &str, &[NeighborTokens], Case<'_>) -> Result<()>,
+        mut observe: impl FnMut(&str, &str, &mut LazyNeighborPool<'a, '_>, Case<'_>) -> Result<()>,
     ) -> Result<()> {
+        let max_context = gate.model()?.max_context();
         for cell in &matrix.cells {
             let fixtures = &suite.cells[&cell.neighbor];
             let neighbors = encode_neighbors(chat, &fixtures.neighbors)?;
+            let budget = cell_neighbor_budget(cell, fixtures, &neighbors, max_context);
+            let mut pool = LazyNeighborPool::new(gate, &neighbors, budget);
             for id in &cell.comparison_case_ids {
                 observe(
                     &cell.neighbor,
                     id,
-                    &neighbors,
+                    &mut pool,
                     Case::Comparison(&fixtures.comparison[id]),
                 )
                 .map_err(|error| format!("comparison {} / {id}: {error}", cell.neighbor))?;
@@ -3291,7 +3442,7 @@ mod fast_gate {
                 observe(
                     &cell.neighbor,
                     id,
-                    &neighbors,
+                    &mut pool,
                     Case::Replay(&fixtures.replay[id]),
                 )
                 .map_err(|error| format!("replay {} / {id}: {error}", cell.neighbor))?;
@@ -3357,11 +3508,12 @@ mod fast_gate {
             };
             let mut reference = BufWriter::new(&mut spool);
             let mut exact_done = 0usize;
-            for_cases(matrix, &suite, &chat, |neighbor, id, neighbors, case| {
+            for_cases(gate, matrix, &suite, &chat, |neighbor, id, pool, case| {
                 let row = match case {
                     Case::Comparison(fixture) => {
                         let work = ComparisonWork::new(fixture, &chat, bucket)?;
-                        work.validate(model, neighbors)?;
+                        work.validate(model, pool.tokens())?;
+                        let pool = pool.get_or_init()?;
                         let observed_bucket = precision::context_bucket(work.context);
                         let exact_evidence = exact.evidence(observed_bucket)?;
                         let mut ulp_evidence = one_ulp.evidence(observed_bucket)?;
@@ -3370,17 +3522,17 @@ mod fast_gate {
                             &exact,
                             &candidate,
                             &work,
-                            neighbors,
+                            pool,
                             ulp_evidence.perturbation.as_mut().unwrap(),
                             &mut candidate_evidence.coverage,
                             &mut reference,
                         )?;
-                        let observe = |arm: &Arm<'_>, evidence, totals| {
+                        let mut observe = |arm, evidence, totals| {
                             comparison_observation(
                                 arm,
                                 &work,
                                 &chat,
-                                neighbors,
+                                pool,
                                 &scope.sampling_seeds,
                                 evidence,
                                 totals,
@@ -3399,8 +3551,7 @@ mod fast_gate {
                         )
                     }
                     Case::Replay(fixture) => {
-                        let observe =
-                            |arm: &Arm<'_>| replay(fixture, arm, &chat, neighbors, bucket);
+                        let mut observe = |arm| replay(fixture, arm, &chat, pool, bucket);
                         record(
                             neighbor,
                             id,
@@ -3457,25 +3608,26 @@ mod fast_gate {
             let mut reference = BufReader::new(&mut spool);
             let mut receipts = rows.iter_mut();
             let mut lower_done = 0usize;
-            for_cases(matrix, &suite, &chat, |neighbor, id, neighbors, case| {
+            for_cases(gate, matrix, &suite, &chat, |neighbor, id, pool, case| {
                 let row = receipts.next().ok_or("missing phase A observation")?;
                 row["arms"]["lower_quant"] = match case {
                     Case::Comparison(fixture) => {
                         let work = ComparisonWork::new(fixture, &chat, bucket)?;
-                        work.validate(model, neighbors)?;
+                        work.validate(model, pool.tokens())?;
                         let evidence = lower.evidence(precision::context_bucket(work.context))?;
                         let totals = lower_teacher(&lower, &work, &mut reference)?;
+                        let pool = pool.get_or_init()?;
                         comparison_observation(
                             &lower,
                             &work,
                             &chat,
-                            neighbors,
+                            pool,
                             &scope.sampling_seeds,
                             evidence,
                             totals,
                         )?
                     }
-                    Case::Replay(fixture) => replay(fixture, &lower, &chat, neighbors, bucket)?,
+                    Case::Replay(fixture) => replay(fixture, &lower, &chat, pool, bucket)?,
                 };
                 lower_done += 1;
                 if lower_done.is_multiple_of(PROGRESS_INTERVAL) {
@@ -3692,7 +3844,7 @@ mod fast_gate {
                 };
                 for prompt in [(16..52).collect::<Vec<_>>(), (50..91).collect()] {
                     let context = prompt.len() + budget;
-                    let run = |batch: &mut Batch<'_>, logits, sampling| {
+                    let run = |batch: &mut Batch<'_, '_, '_>, logits, sampling| {
                         let mut evidence = arm.evidence(0).unwrap();
                         let outcome = batch
                             .generate(logits, budget, sampling, &[], &mut evidence, |_| Ok(false))
@@ -3703,24 +3855,35 @@ mod fast_gate {
                         .iter()
                         .chain([&greedy])
                         .map(|sampling| {
+                            let mut fresh_pool =
+                                NeighborPool::new(arm.gate, &neighbors, budget).unwrap();
                             let (mut fresh, logits) =
-                                Batch::new(&arm, &neighbors, &prompt, context, budget).unwrap();
+                                Batch::new(&arm, &mut fresh_pool, &prompt, context, budget)
+                                    .unwrap();
                             let outcome = run(&mut fresh, logits.clone(), sampling);
                             (logits, outcome)
                         })
                         .collect();
+                    let mut pool = NeighborPool::new(arm.gate, &neighbors, budget).unwrap();
                     let (mut batch, logits) =
-                        Batch::new(&arm, &neighbors, &prompt, context, budget).unwrap();
-                    let marks = batch.savepoints().unwrap();
+                        Batch::new(&arm, &mut pool, &prompt, context, budget).unwrap();
+                    let victim_mark = batch.savepoint().unwrap();
                     for (trial, (sampling, (cold_logits, (cold, mut cold_evidence)))) in
                         specs.iter().chain([&greedy]).zip(expected).enumerate()
                     {
                         if trial != 0 {
-                            batch.restore(&marks).unwrap();
+                            batch.restore(victim_mark).unwrap();
                         }
                         assert_eq!(batch.tick, 0);
                         let plan = arm.plan().unwrap();
-                        assert!(batch.sessions.iter().all(|session| session.plan() == plan));
+                        assert_eq!(batch.victim.plan(), plan);
+                        assert!(
+                            batch
+                                .pool
+                                .sessions
+                                .iter()
+                                .all(|session| session.plan() == plan)
+                        );
                         assert_eq!(logits.len(), cold_logits.len());
                         assert!(
                             logits
@@ -3738,8 +3901,600 @@ mod fast_gate {
                         cold_evidence.coverage = cold.coverage;
                         assert_eq!(evidence.fields().unwrap(), cold_evidence.fields().unwrap());
                     }
+                    assert_eq!(pool.prefills, neighbors.len());
                 }
             }
+        }
+
+        #[test]
+        fn neighbor_pool_matches_fresh_batches_across_cases_and_arms() {
+            struct FreshBatch<'a, 't> {
+                arm: Arm<'a>,
+                sessions: Vec<TextSession<'a>>,
+                neighbors: &'t [NeighborTokens],
+                tick: usize,
+            }
+
+            impl<'a, 't> FreshBatch<'a, 't> {
+                fn new(
+                    arm: &Arm<'a>,
+                    neighbors: &'t [NeighborTokens],
+                    prompt: &[u32],
+                    context: usize,
+                    neighbor_budget: usize,
+                ) -> (Self, Vec<f32>) {
+                    let mut sessions = Vec::with_capacity(neighbors.len() + 1);
+                    let (victim, logits) = prefill(arm, prompt, context).unwrap();
+                    sessions.push(victim);
+                    for lane in neighbors {
+                        let lane_context = lane.prompt.len() + neighbor_budget;
+                        sessions.push(prefill(arm, &lane.prompt, lane_context).unwrap().0);
+                    }
+                    assert!(sessions.iter().all(|s| s.savepoint_depth() == 0));
+                    (
+                        Self {
+                            arm: *arm,
+                            sessions,
+                            neighbors,
+                            tick: 0,
+                        },
+                        logits,
+                    )
+                }
+
+                fn replace_victim(&mut self, prompt: &[u32], context: usize) -> Vec<f32> {
+                    drop(self.sessions.remove(0));
+                    let (session, logits) = prefill(&self.arm, prompt, context).unwrap();
+                    assert_eq!(session.savepoint_depth(), 0);
+                    self.sessions.insert(0, session);
+                    logits
+                }
+
+                fn decode(
+                    &mut self,
+                    token: u32,
+                    capture: Option<i32>,
+                    sampling: &SamplingSpec,
+                ) -> DecodeTick {
+                    let inputs = std::iter::once(token).chain(
+                        self.neighbors
+                            .iter()
+                            .map(|lane| lane.continuation[self.tick % lane.continuation.len()]),
+                    );
+                    let mut lanes: Vec<_> = self.sessions.iter_mut().zip(inputs).collect();
+                    let width = lanes.len();
+                    let prior = dsv41_verify_nax_hits();
+                    let token = if sampling.is_greedy_unconstrained() {
+                        self.arm
+                            .gate
+                            .batch_decode(&mut lanes, None, capture)
+                            .unwrap()[0]
+                    } else {
+                        let greedy = SamplingSpec::default();
+                        let reads: Vec<_> = std::iter::once((sampling, None))
+                            .chain(std::iter::repeat_n((&greedy, None), width - 1))
+                            .collect();
+                        self.arm
+                            .gate
+                            .model()
+                            .unwrap()
+                            .decode_sampled_batch(&mut lanes, &reads)
+                            .unwrap()
+                            .into_iter()
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .unwrap()[0]
+                    };
+                    let hits = dsv41_verify_nax_hits().wrapping_sub(prior);
+                    self.tick += 1;
+                    DecodeTick { token, width, hits }
+                }
+
+                fn generate(
+                    &mut self,
+                    mut logits: Vec<f32>,
+                    limit: usize,
+                    sampling: &SamplingSpec,
+                    eos: &[u32],
+                    evidence: &mut Evidence<'_>,
+                ) -> Generation {
+                    let mut ids = Vec::new();
+                    let mut coverage = Coverage::default();
+                    if !sampling.is_greedy_unconstrained() {
+                        for session in &mut self.sessions {
+                            session
+                                .set_plan(session.plan().for_sampled_decode())
+                                .unwrap();
+                        }
+                    }
+                    let mut token =
+                        draw(&mut logits, sampling, self.sessions[0].consumed(), evidence).unwrap();
+                    let stop = loop {
+                        ids.push(token);
+                        if eos.contains(&token) {
+                            break StopReason::EndTurn;
+                        }
+                        if ids.len() == limit {
+                            break StopReason::MaxOutputTokens;
+                        }
+                        let exact = evidence
+                            .perturbation
+                            .is_some()
+                            .then(|| peek_exact(&mut self.sessions[0], token).unwrap());
+                        let next = self.decode(token, None, sampling);
+                        evidence.width = evidence.width.max(next.width);
+                        if sampling.is_greedy_unconstrained() {
+                            coverage.observe(next.hits);
+                        }
+                        token = match exact {
+                            Some(mut logits) => {
+                                draw(&mut logits, sampling, self.sessions[0].consumed(), evidence)
+                                    .unwrap()
+                            }
+                            None => next.token,
+                        };
+                    };
+                    Generation {
+                        ids,
+                        stop,
+                        coverage,
+                    }
+                }
+            }
+
+            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
+            let lower = super::super::deepseek_fixture::Fixture::with_affine_dense(64);
+            let chat = chat::Chat::load(&primary.0).unwrap();
+            let width = 16;
+            let neighbors: Vec<_> = (1..width)
+                .map(|lane| NeighborTokens {
+                    prompt: (16..32 + lane as u32).collect(),
+                    continuation: vec![32 + lane as u32, 49, 53, 61, 72],
+                })
+                .collect();
+            let greedy = SamplingSpec::default();
+            let seeds = [7_u64, 8];
+            let case_specs = [
+                ((16..52).collect::<Vec<_>>(), vec![60, 61, 62], 4usize),
+                ((50..91).collect::<Vec<_>>(), vec![63, 64, 65, 66], 6usize),
+            ];
+            // Keep pool_budget strictly larger than every comparison case budget.
+            let pool_budget = 24usize;
+
+            let gate = load(primary.0.clone(), width).unwrap();
+            let has_nax = gate.model().unwrap().has_dsv41_verify_nax();
+            let exact = Arm {
+                gate: &gate,
+                quant: "q6",
+                candidate_plan: None,
+                one_ulp: false,
+            };
+            let one_ulp = Arm {
+                one_ulp: true,
+                ..exact
+            };
+            let candidate = Arm {
+                candidate_plan: Some("C_DS41_VERIFY_NAX"),
+                ..exact
+            };
+
+            let mut lazy = LazyNeighborPool::new(&gate, &neighbors, pool_budget);
+            assert!(lazy.pool.is_none());
+
+            let mut reference_spools = Vec::new();
+            let mut fixtures = Vec::new();
+
+            for (case_idx, (prompt, targets, budget)) in case_specs.iter().enumerate() {
+                let context = prompt.len() + *budget;
+                let (mut fresh_greedy, fresh_logits) =
+                    FreshBatch::new(&exact, &neighbors, prompt, context, *budget);
+                let mut greedy_ev = exact.evidence(0).unwrap();
+                let baseline_greedy =
+                    fresh_greedy.generate(fresh_logits, *budget, &greedy, chat.eos_ids(), &mut greedy_ev);
+                let end = baseline_greedy.ids.len()
+                    - usize::from(baseline_greedy.stop == StopReason::EndTurn);
+                let expected_answer = chat
+                    .tokenizer
+                    .decode(&baseline_greedy.ids[..end], true)
+                    .unwrap();
+                assert!(!expected_answer.trim().is_empty());
+
+                let fixture: Comparison = serde_json::from_value(json!({
+                    "prompt_ids": prompt,
+                    "reference_ids": targets,
+                    "expected_answer": expected_answer,
+                    "context_tokens": 256,
+                    "max_output_tokens": budget,
+                    "temperature": 0.8,
+                }))
+                .unwrap();
+                let work = ComparisonWork::new(&fixture, &chat, 0).unwrap();
+                let pool = lazy.get_or_init().unwrap();
+
+                // 1. Compare exact_teacher against a zero-savepoint FreshBatch teacher.
+                let mut pooled_ulp_ev = one_ulp.evidence(0).unwrap();
+                let mut pooled_cand_ev = candidate.evidence(0).unwrap();
+                let mut pooled_spool = Vec::new();
+                let [e_tot, u_tot, c_tot] = if has_nax {
+                    let totals = exact_teacher(
+                        &exact,
+                        &candidate,
+                        &work,
+                        pool,
+                        pooled_ulp_ev.perturbation.as_mut().unwrap(),
+                        &mut pooled_cand_ev.coverage,
+                        &mut pooled_spool,
+                    )
+                    .unwrap();
+
+                    let mut fresh_exact = exact.gate.session(work.context, Plan::EXACT).unwrap();
+                    let fresh_exact_seed = fresh_exact.prefill(&work.prompt).unwrap().logits;
+                    let (mut fresh_cand, fresh_cand_seed) =
+                        FreshBatch::new(&candidate, &neighbors, &work.prompt, work.context, *budget);
+                    let mut fresh_totals: [Totals; 3] = std::array::from_fn(|_| Totals::default());
+                    let mut fresh_spool = Vec::new();
+                    let mut fresh_bytes = Vec::new();
+                    let mut fresh_ulp = Perturbation::default();
+                    let mut fresh_cov = Coverage::default();
+                    let mut record_ref = |logits: &[f32], target| {
+                        write_reference(&mut fresh_spool, &mut fresh_bytes, logits).unwrap();
+                        fresh_totals[0].add(score(logits, logits, target).unwrap());
+                        let mut perturbed = logits.to_vec();
+                        fresh_ulp.apply(&mut perturbed).unwrap();
+                        fresh_totals[1].add(score(logits, &perturbed, target).unwrap());
+                    };
+                    let mut fresh_cand_total = Totals::default();
+                    fresh_cand_total
+                        .add(score(&fresh_exact_seed, &fresh_cand_seed, work.targets[0]).unwrap());
+                    record_ref(&fresh_exact_seed, work.targets[0]);
+                    for pair in work.targets.windows(2) {
+                        let (token, target) = (pair[0], pair[1]);
+                        record_ref(&peek_exact(&mut fresh_exact, token).unwrap(), target);
+                        fresh_exact.decode_greedy_capture(token, 0).unwrap();
+                        let tick = fresh_cand.decode(token, Some(1), &greedy);
+                        fresh_cov.observe(tick.hits);
+                        let stats = TextSession::compare_captured(
+                            &mut fresh_exact,
+                            &mut fresh_cand.sessions[0],
+                            Some(target),
+                        )
+                        .unwrap();
+                        fresh_cand_total
+                            .add((f64::from(stats.kl_full.max(0.0)), f64::from(stats.nll_cand)));
+                    }
+                    fresh_totals[2] = fresh_cand_total;
+                    assert_eq!(pooled_spool, fresh_spool, "case {case_idx} teacher spool");
+                    assert_eq!(pooled_cand_ev.coverage.hits, fresh_cov.hits);
+                    assert_eq!(pooled_cand_ev.coverage.fallback, fresh_cov.fallback);
+                    for i in 0..3 {
+                        assert_eq!(
+                            totals[i].kl.to_bits(),
+                            fresh_totals[i].kl.to_bits(),
+                            "case {case_idx} teacher kl[{i}]"
+                        );
+                        assert_eq!(
+                            totals[i].nll.to_bits(),
+                            fresh_totals[i].nll.to_bits(),
+                            "case {case_idx} teacher nll[{i}]"
+                        );
+                    }
+                    totals
+                } else {
+                    // Build a real reference spool for lower_teacher even on non-NAX hosts.
+                    let mut ref_session = exact.gate.session(work.context, Plan::EXACT).unwrap();
+                    let mut ref_logits = ref_session.prefill(&work.prompt).unwrap().logits;
+                    let mut bytes = Vec::new();
+                    for (idx, _) in work.targets.iter().enumerate() {
+                        if idx != 0 {
+                            ref_logits = ref_session.decode(work.targets[idx - 1]).unwrap().logits;
+                        }
+                        write_reference(&mut pooled_spool, &mut bytes, &ref_logits).unwrap();
+                    }
+                    std::array::from_fn(|_| Totals::default())
+                };
+
+                // 2. Verify timed_decode step-by-step tokens after nested StepMark warmup
+                //    against a zero-savepoint FreshBatch, plus raw greedy & sampled token IDs.
+                let inputs = &work.targets[..work.targets.len() - 1];
+                for (arm_name, arm, tot, ev_template) in [
+                    ("exact", &exact, e_tot, exact.evidence(0).unwrap()),
+                    ("one_ulp", &one_ulp, u_tot, pooled_ulp_ev),
+                    ("candidate", &candidate, c_tot, pooled_cand_ev),
+                ] {
+                    let (speed, obs_w, timing_cov) = timed_decode(arm, &work, pool).unwrap();
+                    assert!(speed.is_finite() && speed > 0.0);
+                    assert_eq!(obs_w, width);
+
+                    // Step-by-step timed_decode token parity after nested StepMark warmup.
+                    let (mut step_batch, _) =
+                        Batch::new(arm, pool, &work.prompt, work.context, *budget).unwrap();
+                    let v_mark = step_batch.savepoint().unwrap();
+                    let n_marks: Vec<_> = step_batch
+                        .pool
+                        .sessions
+                        .iter_mut()
+                        .map(|s| s.savepoint().unwrap())
+                        .collect();
+                    step_batch.decode(inputs[0], None, &greedy).unwrap();
+                    step_batch.victim.rollback(v_mark).unwrap();
+                    step_batch.victim.commit(v_mark).unwrap();
+                    for (s, m) in step_batch.pool.sessions.iter_mut().zip(n_marks) {
+                        s.rollback(m).unwrap();
+                        s.commit(m).unwrap();
+                    }
+                    step_batch.tick = 0;
+                    assert_eq!(step_batch.victim.savepoint_depth(), 0);
+                    let expected_plan = arm.plan().unwrap();
+                    for (s, lane) in step_batch.pool.sessions.iter().zip(&neighbors) {
+                        assert_eq!(s.savepoint_depth(), 1);
+                        assert_eq!(s.consumed(), lane.prompt.len());
+                        assert_eq!(s.plan(), expected_plan);
+                    }
+                    let (mut fresh_timed, _) =
+                        FreshBatch::new(arm, &neighbors, &work.prompt, work.context, *budget);
+                    let mut fresh_timing_cov = Coverage::default();
+                    for &tok in inputs {
+                        let p_tick = step_batch.decode(tok, None, &greedy).unwrap();
+                        let f_tick = fresh_timed.decode(tok, None, &greedy);
+                        assert_eq!(p_tick.token, f_tick.token, "case {case_idx} {arm_name} timed token");
+                        assert_eq!(p_tick.hits, f_tick.hits, "case {case_idx} {arm_name} timed hits");
+                        fresh_timing_cov.observe(f_tick.hits);
+                    }
+                    assert_eq!(timing_cov.hits, fresh_timing_cov.hits);
+                    assert_eq!(timing_cov.fallback, fresh_timing_cov.fallback);
+                    drop(step_batch);
+
+                    // Raw greedy + sampled token IDs vs zero-savepoint FreshBatch.
+                    let (mut pooled_batch, pooled_logits) =
+                        Batch::new(arm, pool, &work.prompt, work.context, *budget).unwrap();
+                    let victim_mark = pooled_batch.savepoint().unwrap();
+                    let trials: Vec<SamplingSpec> = std::iter::once(greedy.clone())
+                        .chain(seeds.iter().map(|&seed| SamplingSpec {
+                            seed,
+                            temperature: work.fixture.temperature,
+                            ..SamplingSpec::default()
+                        }))
+                        .collect();
+                    for (trial, spec) in trials.iter().enumerate() {
+                        if trial != 0 {
+                            pooled_batch.restore(victim_mark).unwrap();
+                        }
+                        let mut p_ev = arm.evidence(0).unwrap();
+                        let p_gen = pooled_batch
+                            .generate(
+                                pooled_logits.clone(),
+                                *budget,
+                                spec,
+                                chat.eos_ids(),
+                                &mut p_ev,
+                                |_| Ok(false),
+                            )
+                            .unwrap();
+                        let (mut f_batch, f_logits) =
+                            FreshBatch::new(arm, &neighbors, &work.prompt, work.context, *budget);
+                        let mut f_ev = arm.evidence(0).unwrap();
+                        let f_gen =
+                            f_batch.generate(f_logits, *budget, spec, chat.eos_ids(), &mut f_ev);
+                        assert_eq!(
+                            p_gen.ids, f_gen.ids,
+                            "case {case_idx} {arm_name} trial {trial} ids"
+                        );
+                        assert_eq!(p_gen.stop, f_gen.stop);
+                        assert_eq!(p_gen.coverage.hits, f_gen.coverage.hits);
+                        assert_eq!(p_gen.coverage.fallback, f_gen.coverage.fallback);
+                    }
+                    drop(pooled_batch);
+
+                    // Full comparison_observation with real expected_answer (non-constant grade).
+                    let row = comparison_observation(
+                        arm,
+                        &work,
+                        &chat,
+                        pool,
+                        &seeds,
+                        ev_template,
+                        tot,
+                    )
+                    .unwrap();
+                    if arm_name == "exact" {
+                        assert_eq!(row["task_correct"], true, "case {case_idx} exact must grade true");
+                        assert_eq!(row["format_ok"], true, "case {case_idx} exact format_ok");
+                    }
+                }
+
+                reference_spools.push(pooled_spool);
+                fixtures.push(fixture);
+            }
+
+            // 3. Multi-turn replay progression + arm switches on the same LazyNeighborPool
+            //    compared against zero-savepoint FreshBatch::replace_victim.
+            let replay_prompts = [
+                (16..40).collect::<Vec<_>>(),
+                (20..48).collect::<Vec<_>>(),
+                (24..54).collect::<Vec<_>>(),
+            ];
+            let replay_turn_budget = 3usize;
+            for (arm_name, arm) in [("exact", &exact), ("candidate", &candidate), ("exact_again", &exact)] {
+                let mut victim = None::<TextSession<'_>>;
+                let mut tick = 0usize;
+                let mut fresh_replay = None::<FreshBatch<'_, '_>>;
+                for (turn, prompt) in replay_prompts.iter().enumerate() {
+                    let context = prompt.len() + replay_turn_budget;
+                    let initialized = victim.take().is_some();
+                    let pool = lazy.get_or_init().unwrap();
+                    if !initialized {
+                        pool.prepare(arm.plan().unwrap(), replay_prompts.len() * replay_turn_budget)
+                            .unwrap();
+                        tick = 0;
+                    }
+                    let (session, p_logits) = prefill(arm, prompt, context).unwrap();
+                    let mut p_batch = Batch {
+                        arm: *arm,
+                        victim: session,
+                        pool,
+                        tick,
+                    };
+                    let mut p_ev = arm.evidence(0).unwrap();
+                    let p_gen = p_batch
+                        .generate(p_logits, replay_turn_budget, &greedy, &[], &mut p_ev, |_| {
+                            Ok(false)
+                        })
+                        .unwrap();
+                    tick = p_batch.tick;
+                    let p_neighbor_consumed: Vec<usize> =
+                        p_batch.pool.sessions.iter().map(TextSession::consumed).collect();
+                    victim = Some(p_batch.victim);
+
+                    let f_logits = match &mut fresh_replay {
+                        Some(batch) => batch.replace_victim(prompt, context),
+                        slot @ None => {
+                            let (batch, logits) = FreshBatch::new(
+                                arm,
+                                &neighbors,
+                                prompt,
+                                context,
+                                replay_prompts.len() * replay_turn_budget,
+                            );
+                            *slot = Some(batch);
+                            logits
+                        }
+                    };
+                    let f_batch = fresh_replay.as_mut().unwrap();
+                    let mut f_ev = arm.evidence(0).unwrap();
+                    let f_gen = f_batch.generate(f_logits, replay_turn_budget, &greedy, &[], &mut f_ev);
+                    let f_neighbor_consumed: Vec<usize> = f_batch.sessions[1..]
+                        .iter()
+                        .map(TextSession::consumed)
+                        .collect();
+
+                    assert_eq!(p_gen.ids, f_gen.ids, "replay {arm_name} turn {turn} ids");
+                    assert_eq!(tick, f_batch.tick, "replay {arm_name} turn {turn} tick");
+                    assert_eq!(tick, (turn + 1) * (replay_turn_budget - 1));
+                    assert_eq!(
+                        p_neighbor_consumed, f_neighbor_consumed,
+                        "replay {arm_name} turn {turn} neighbor consumed"
+                    );
+                    for (&c, lane) in p_neighbor_consumed.iter().zip(&neighbors) {
+                        assert_eq!(c, lane.prompt.len() + tick);
+                    }
+                }
+            }
+
+            let pool = lazy.pool.as_ref().unwrap();
+            assert_eq!(pool.prefills, neighbors.len());
+            assert!(pool.sessions.iter().all(|s| s.savepoint_depth() == 1));
+            let cand_plan = candidate.plan().unwrap();
+            lazy.get_or_init()
+                .unwrap()
+                .prepare(cand_plan, pool_budget)
+                .unwrap();
+            for (session, lane) in lazy.pool.as_ref().unwrap().sessions.iter().zip(&neighbors) {
+                assert_eq!(session.plan(), cand_plan);
+                assert_eq!(session.consumed(), lane.prompt.len());
+                assert_eq!(session.savepoint_depth(), 1);
+            }
+
+            // 4. lower_quant arm with real lower_teacher totals (non-zero KL) vs zero-savepoint FreshBatch.
+            let lower_gate = load(lower.0.clone(), width).unwrap();
+            let lower_arm = Arm {
+                gate: &lower_gate,
+                quant: "q4",
+                candidate_plan: None,
+                one_ulp: false,
+            };
+            let mut lower_lazy = LazyNeighborPool::new(&lower_gate, &neighbors, pool_budget);
+            for (case_idx, (fixture, spool)) in fixtures.iter().zip(&reference_spools).enumerate() {
+                let work = ComparisonWork::new(fixture, &chat, 0).unwrap();
+                let budget = work.fixture.max_output_tokens;
+                let mut reader = spool.as_slice();
+                let totals = lower_teacher(&lower_arm, &work, &mut reader).unwrap();
+                assert!(reader.is_empty());
+                assert!(totals.kl > 0.0 && totals.kl.is_finite(), "case {case_idx} lower kl");
+                assert!(totals.nll.is_finite());
+
+                let pool = lower_lazy.get_or_init().unwrap();
+                let inputs = &work.targets[..work.targets.len() - 1];
+                let (lower_speed, lower_w, lower_timing_cov) =
+                    timed_decode(&lower_arm, &work, pool).unwrap();
+                assert!(lower_speed.is_finite() && lower_speed > 0.0);
+                assert_eq!(lower_w, width);
+                assert!(pool.warmed_steps >= inputs.len());
+
+                let (mut lower_step_batch, _) =
+                    Batch::new(&lower_arm, pool, &work.prompt, work.context, budget).unwrap();
+                let lv_mark = lower_step_batch.savepoint().unwrap();
+                let ln_marks: Vec<_> = lower_step_batch
+                    .pool
+                    .sessions
+                    .iter_mut()
+                    .map(|s| s.savepoint().unwrap())
+                    .collect();
+                lower_step_batch.decode(inputs[0], None, &greedy).unwrap();
+                lower_step_batch.victim.rollback(lv_mark).unwrap();
+                lower_step_batch.victim.commit(lv_mark).unwrap();
+                for (s, m) in lower_step_batch.pool.sessions.iter_mut().zip(ln_marks) {
+                    s.rollback(m).unwrap();
+                    s.commit(m).unwrap();
+                }
+                lower_step_batch.tick = 0;
+                let (mut fresh_lower_timed, _) =
+                    FreshBatch::new(&lower_arm, &neighbors, &work.prompt, work.context, budget);
+                let mut fresh_lower_cov = Coverage::default();
+                for &tok in inputs {
+                    let p_tick = lower_step_batch.decode(tok, None, &greedy).unwrap();
+                    let f_tick = fresh_lower_timed.decode(tok, None, &greedy);
+                    assert_eq!(p_tick.token, f_tick.token, "lower case {case_idx} timed token");
+                    assert_eq!(p_tick.hits, f_tick.hits, "lower case {case_idx} timed hits");
+                    fresh_lower_cov.observe(f_tick.hits);
+                }
+                assert_eq!(lower_timing_cov.hits, fresh_lower_cov.hits);
+                assert_eq!(lower_timing_cov.fallback, fresh_lower_cov.fallback);
+                drop(lower_step_batch);
+
+                let (mut p_batch, p_logits) =
+                    Batch::new(&lower_arm, pool, &work.prompt, work.context, budget).unwrap();
+                let v_mark = p_batch.savepoint().unwrap();
+                for (trial, spec) in [
+                    greedy.clone(),
+                    SamplingSpec {
+                        seed: seeds[0],
+                        temperature: work.fixture.temperature,
+                        ..SamplingSpec::default()
+                    },
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if trial != 0 {
+                        p_batch.restore(v_mark).unwrap();
+                    }
+                    let mut p_ev = lower_arm.evidence(0).unwrap();
+                    let p_gen = p_batch
+                        .generate(p_logits.clone(), budget, spec, chat.eos_ids(), &mut p_ev, |_| {
+                            Ok(false)
+                        })
+                        .unwrap();
+                    let (mut f_batch, f_logits) =
+                        FreshBatch::new(&lower_arm, &neighbors, &work.prompt, work.context, budget);
+                    let mut f_ev = lower_arm.evidence(0).unwrap();
+                    let f_gen =
+                        f_batch.generate(f_logits, budget, spec, chat.eos_ids(), &mut f_ev);
+                    assert_eq!(p_gen.ids, f_gen.ids, "lower case {case_idx} trial {trial}");
+                }
+                drop(p_batch);
+
+                let row = comparison_observation(
+                    &lower_arm,
+                    &work,
+                    &chat,
+                    pool,
+                    &seeds,
+                    lower_arm.evidence(0).unwrap(),
+                    totals,
+                )
+                .unwrap();
+                assert!(row["kl"].as_f64().unwrap() > 0.0);
+            }
+            assert_eq!(lower_lazy.pool.as_ref().unwrap().prefills, neighbors.len());
         }
 
         #[test]
