@@ -74,14 +74,19 @@ impl ImageGeometry {
     }
 }
 
+const COMPARE_GAP: f32 = 8.0;
+
+fn compare_columns(avail: Rect, count: usize) -> usize {
+    if count == 2 && avail.w < avail.h { 1 } else { 2 }
+}
+
 fn compare_cell(avail: Rect, count: usize, slot: usize) -> Rect {
-    const GAP: f32 = 8.0;
-    let columns = if count == 2 && avail.w < avail.h { 1 } else { 2 };
+    let columns = compare_columns(avail, count);
     let rows = count.div_ceil(columns);
-    let w = ((avail.w - (columns - 1) as f32 * GAP) / columns as f32).max(1.0);
-    let h = ((avail.h - (rows - 1) as f32 * GAP) / rows as f32).max(1.0);
-    Rect::new(avail.x + (slot % columns) as f32 * (w + GAP),
-        avail.y + (slot / columns) as f32 * (h + GAP), w, h)
+    let w = ((avail.w - (columns - 1) as f32 * COMPARE_GAP) / columns as f32).max(1.0);
+    let h = ((avail.h - (rows - 1) as f32 * COMPARE_GAP) / rows as f32).max(1.0);
+    Rect::new(avail.x + (slot % columns) as f32 * (w + COMPARE_GAP),
+        avail.y + (slot / columns) as f32 * (h + COMPARE_GAP), w, h)
 }
 
 fn pan_fraction(pixels: f32, overflow: f32) -> f32 {
@@ -349,27 +354,44 @@ impl ViewerState {
         let inset = if narrow { 12.0 } else { 32.0 };
         let inset_rect = |r: Rect| Rect::new(r.x + inset, r.y + inset,
             (r.w - inset * 2.0).max(1.0), (r.h - inset * 2.0).max(1.0));
-        let (room, cell) = if self.compare.is_empty() {
+        let natural = |index: usize, fallback: f32| self.items.get(index).map(|item| {
+            item.size.map_or((fallback, fallback), |[w, h]| (w.max(1) as f32, h.max(1) as f32))
+        });
+        if self.compare.is_empty() {
             let fit_viewport = if coarse && self.items.len() > 1 {
                 let footer = viewer_footer_top(viewport, narrow, false);
                 Rect { h: (footer - viewport.y + inset - 4.0).max(1.0), ..viewport }
             } else { viewport };
-            (inset_rect(fit_viewport), if fit { fit_viewport } else { viewport })
-        } else {
-            let top = viewport.y + 16.0 + TOUCH_TARGET + 8.0;
-            let avail = Rect::new(viewport.x + inset, top, (viewport.w - inset * 2.0).max(1.0),
-                (viewer_footer_top(viewport, narrow, true) - 8.0 - top).max(1.0));
-            let slot = self.compare.iter().position(|&i| i == index)?;
-            let cell = compare_cell(avail, self.compare.len(), slot);
-            let body = Rect::new(cell.x, cell.y + VIEWER_TITLE_H, cell.w, (cell.h - VIEWER_TITLE_H).max(1.0));
-            (body, body)
+            let room = inset_rect(fit_viewport);
+            let (iw, ih) = natural(index, room.w.min(room.h))?;
+            let fit_scale = (room.w / iw).min(room.h / ih).min(1.0);
+            let cell = if fit { fit_viewport } else { viewport };
+            return Some(ImageGeometry { cell, fit_scale, natural: (iw, ih) });
+        }
+        let top = viewport.y + 16.0 + TOUCH_TARGET + 8.0;
+        let avail = Rect::new(viewport.x + inset, top, (viewport.w - inset * 2.0).max(1.0),
+            (viewer_footer_top(viewport, narrow, true) - 8.0 - top).max(1.0));
+        let slot = self.compare.iter().position(|&i| i == index)?;
+        let max_cell = compare_cell(avail, self.compare.len(), slot);
+        let max_body_h = (max_cell.h - VIEWER_TITLE_H).max(1.0);
+        let image = |index| {
+            let (iw, ih) = natural(index, max_cell.w.min(max_body_h))?;
+            let fit_scale = (max_cell.w / iw).min(max_body_h / ih);
+            Some(((iw, ih), fit_scale, (ih * fit_scale).clamp(1.0, max_body_h)))
         };
-        let fallback = room.w.min(room.h);
-        let (iw, ih) = self.items.get(index)?.size.map_or((fallback, fallback), |[w, h]| {
-            (w.max(1) as f32, h.max(1) as f32)
-        });
-        let fit_scale = (room.w / iw).min(room.h / ih);
-        let fit_scale = if self.compare.is_empty() { fit_scale.min(1.0) } else { fit_scale };
+        let ((iw, ih), fit_scale, body_h) = image(index)?;
+        let columns = compare_columns(avail, self.compare.len());
+        let row = slot / columns;
+        let mut group_h = 0.0;
+        let mut row_y = 0.0;
+        for (i, cells) in self.compare.chunks(columns).enumerate() {
+            let height = cells.iter().filter_map(|&index| image(index).map(|(_, _, h)| h)).fold(1.0, f32::max);
+            if i > 0 { group_h += COMPARE_GAP; }
+            if i == row { row_y = group_h; }
+            group_h += VIEWER_TITLE_H + height;
+        }
+        let y = avail.y + (avail.h - group_h) * 0.5 + row_y + VIEWER_TITLE_H;
+        let cell = Rect::new(max_cell.x, y, max_cell.w, body_h);
         Some(ImageGeometry { cell, fit_scale, natural: (iw, ih) })
     }
 
@@ -470,7 +492,8 @@ impl ViewerState {
                 close
             };
             hit_with_tooltip(scene, close_hit, "viewer:close", "", "Close", Some("esc"));
-            let zoom = self.zoom.zip(self.geometry(self.index, false))
+            let zoom = (self.zoom.is_some() || comparing).then_some(self.zoom.unwrap_or(1.0))
+                .zip(self.geometry(self.index, false))
                 .map(|(zoom, geometry)| 100.0 * zoom * geometry.fit_scale / self.actual_scale());
             if self.items.len() > 1 {
                 viewer_navigation(scene, measurer, viewport, narrow, self.index + 1, self.items.len(), coarse || comparing, comparing, zoom.filter(|_| comparing));
@@ -703,6 +726,46 @@ mod tests {
                 assert_eq!(cell.x, first.x + (first.w + 8.0) * (slot % columns) as f32);
                 assert_eq!(cell.y, first.y + (first.h + 8.0) * (slot / columns) as f32);
             }
+        }
+    }
+
+    #[test]
+    fn compare_rows_fit_their_images_and_keep_the_same_bounds_at_actual_size() {
+        use vf_gpui::scene::DrawCommand;
+        for (width, height, count, narrow) in [
+            (1440.0, 900.0, 2, false), (1024.0, 768.0, 4, false), (390.0, 844.0, 2, true),
+        ] {
+            let mut v = ViewerState::default();
+            let square = ViewerItem { size: Some([1024, 1024]), ..item("Square") };
+            let wide = ViewerItem { size: Some([1024, 768]), ..item("Wide") };
+            let items = (0..count).map(|i| if i % 2 == 0 { square.clone() } else { wide.clone() }).collect();
+            v.open_compare(items, 0, None, 0, true);
+            let viewport = Rect::new(0.0, 0.0, width, height);
+            let render = |v: &mut ViewerState| {
+                let mut scene = SceneBuilder::new(width, height, 2.0);
+                v.render(&mut scene, &Palette2026::dark(), &FixedMeasurer, viewport, narrow, narrow, 0);
+                scene.finish()
+            };
+            let fit = render(&mut v);
+            let cells: Vec<_> = (0..count).map(|i| {
+                let g = v.geometry(i, true).unwrap();
+                let image = g.image(1.0, (0.0, 0.0));
+                assert!((g.cell.y - image.y).abs() < 0.001);
+                assert!((g.cell.bottom() - image.bottom()).abs() < 0.001);
+                g.cell
+            }).collect();
+            let top = 16.0 + TOUCH_TARGET + 8.0;
+            let bottom = viewer_footer_top(viewport, narrow, true) - 8.0;
+            let cells_bottom = cells.iter().map(|rect| rect.bottom()).fold(0.0, f32::max);
+            assert!((cells[0].y - VIEWER_TITLE_H - top - (bottom - cells_bottom)).abs() < 0.001);
+            if width == 1440.0 {
+                assert_eq!((cells[0].w, cells[0].h), (684.0, 684.0));
+                assert!(fit.overlay.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "1 / 2  134%")));
+            }
+            v.toggle_zoom();
+            let actual = render(&mut v);
+            assert!(actual.overlay.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.ends_with("  100%"))));
+            for (i, cell) in cells.into_iter().enumerate() { assert_eq!(v.geometry(i, false).unwrap().cell, cell); }
         }
     }
 

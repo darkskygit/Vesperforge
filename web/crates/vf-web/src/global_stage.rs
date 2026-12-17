@@ -521,12 +521,17 @@ pub(crate) fn render_body(
     touch: bool,
 ) {
     let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-    if let Some(uid) = app.global_origin() {
+    let origin = app.global_origin();
+    if let Some(uid) = origin
+        && !matches!(app.global.route, Some(GlobalRoute::Page { param: Some(_), .. }))
+    {
         let row = Rect {
             h: pointer_size(32.0, touch),
             ..body
         };
-        return_strip(app, scene, pal, &measure, row, uid);
+        let face = Rect::new(row.x + 6.0, row.y, row.w - 12.0, row.h);
+        return_button(app, scene, pal, &measure, face, uid, IconId::ChevLeft);
+        divider(scene, pal, row);
         body.y += row.h;
         body.h = (body.h - row.h).max(0.0);
     }
@@ -587,6 +592,11 @@ pub(crate) fn render_body(
                     local: &serde_json::Value::Null,
                     item: None,
                 });
+                let mut tabs = entry.views.iter().filter(|view| view.param.is_none());
+                let parent = match &app.global.parent_view {
+                    Some(id) => tabs.find(|view| &view.id == id),
+                    None => tabs.next(),
+                };
                 let h = pointer_size(32.0, touch);
                 let back = Rect::new(body.x + 6.0, body.y, pointer_size(28.0, touch), h);
                 ui::button_face(
@@ -605,13 +615,17 @@ pub(crate) fn render_body(
                     pal.fg2,
                     vf_gpui::scene::ICON_STROKE,
                 );
-                line(
-                    scene,
-                    Rect::new(body.x + 30.0, body.y, body.w - 46.0, h),
-                    &title,
-                    pal.fg1,
-                    FontWeight::Medium,
-                );
+                let mut right = body.right() - 12.0;
+                if let Some(uid) = origin {
+                    let title = app.current_title_string();
+                    let tm = TypeRole::Ui.metrics();
+                    let w = (measure.measure_width(&title, tm.size, false) + 56.0).min(body.w * 0.40);
+                    return_button(app, scene, pal, &measure, Rect::new(right - w, body.y, w, h), uid, IconId::Chat);
+                    right -= w + 8.0;
+                }
+                let x = back.right() + 4.0;
+                ui::row::breadcrumb(scene, pal, &measure, Rect::new(x, body.y, (right - x).max(0.0), h),
+                    parent.map(|view| view.title.as_str()), &title);
                 body.y += h;
                 body.h = (body.h - h).max(0.0);
             }
@@ -659,13 +673,14 @@ pub(crate) fn render_body(
     );
 }
 
-fn return_strip(
+fn return_button(
     app: &VfWebApp,
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measure: &dyn TextMeasurer,
-    row: Rect,
+    face: Rect,
     uid: &str,
+    icon: IconId,
 ) {
     let title = app.current_title_string();
     let status = app
@@ -690,7 +705,6 @@ fn return_strip(
     } else {
         (None, "Return to session")
     };
-    let face = Rect::new(row.x + 6.0, row.y, row.w - 12.0, row.h);
     ui::button_face(
         scene,
         pal,
@@ -701,9 +715,9 @@ fn return_strip(
             ..ButtonHit::new("global:return", "").tip(tip, None)
         }),
     );
-    let cy = row.y + row.h * 0.5;
+    let cy = face.y + face.h * 0.5;
     scene.icon(
-        IconId::ChevLeft,
+        icon,
         Rect::new(face.x + 6.0, cy - 8.0, 16.0, 16.0),
         pal.fg2,
         vf_gpui::scene::ICON_STROKE,
@@ -731,14 +745,6 @@ fn return_strip(
             dot,
         );
     }
-    scene.line(
-        row.x,
-        row.bottom() - 0.5,
-        row.right(),
-        row.bottom() - 0.5,
-        pal.line,
-        1.0,
-    );
 }
 
 fn general(

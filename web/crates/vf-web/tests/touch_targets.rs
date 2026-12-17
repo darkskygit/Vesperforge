@@ -280,7 +280,7 @@ fn pg8_coarse_pointer_targets() {
             "active-process-popover" => &["proc:locate", "proc:stop", "proc:stop_all"],
             "model-menu-3-states" => &["composer:select_model", "composer:select_effort"],
             "plugin-view-studio-gallery" => &["view:button"],
-            "plugin-view-studio-image" => &["view:image"],
+            "plugin-view-studio-image" => &["view:image", "global:back", "global:return"],
             "global-draft-replaced" => &["toast:action", "toast:dismiss"],
             "global-rail-safe" | "global-settings-empty" => &["global:settings"],
             "global-page-return" => &["global:return", "view:compose_new"],
@@ -682,6 +682,39 @@ fn touch_image_navigation_steps_and_wraps() {
     let single = touch_app("stream-tool-image-viewer").render_frame(390.0, 844.0, 2.0);
     assert!(single.scene.hit_regions.iter().any(|hit| hit.action == "viewer:close"));
     assert!(single.scene.hit_regions.iter().all(|hit| !matches!(hit.action.as_str(), "viewer:next" | "viewer:previous")));
+}
+
+#[test]
+fn global_child_back_and_return_share_one_touch_row() {
+    use vf_gpui::scene::DrawCommand;
+    use vf_web::state::ClientIntent;
+    for (w, h) in [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)] {
+        let mut app = touch_app("plugin-view-studio-image");
+        let frame = app.render_frame(w, h, 2.0);
+        let hit = |action| {
+            let mut hits = frame.scene.hit_regions.iter().filter(|hit| hit.action == action);
+            let first = hits.next().unwrap();
+            assert!(hits.next().is_none());
+            let (x, y) = center(first.rect);
+            assert_eq!(hit_test_touch(&frame.scene.hit_regions, x, y), Some(first));
+            first.rect
+        };
+        let back = hit("global:back");
+        let origin = hit("global:return");
+        assert_eq!((back.h, back.y), (44.0, origin.y));
+        assert_eq!(origin.h, 44.0);
+        assert!(back.x + back.w <= origin.x && origin.w <= w * 0.40);
+        for text in ["Gallery / ", "#1"] {
+            assert!(frame.scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text: s, y, .. }
+                if s == text && *y >= back.y && *y < back.y + back.h)));
+        }
+        let (x, y) = center(origin);
+        assert!(app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 }).is_empty());
+        let intents = app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: false });
+        assert!(matches!(intents.as_slice(), [ClientIntent::ReturnFromGlobal]));
+        let frame = app.render_frame(w, h, 2.0);
+        assert!(frame.scene.hit_regions.iter().all(|hit| !matches!(hit.action.as_str(), "global:back" | "global:return")));
+    }
 }
 
 #[test]

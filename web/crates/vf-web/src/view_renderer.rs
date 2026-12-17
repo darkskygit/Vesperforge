@@ -141,7 +141,7 @@ pub(crate) fn instance(plugin: &str, view: &str, param: Option<&str>) -> String 
 }
 
 fn is_tile_list(node: &ViewNode) -> bool {
-    matches!(node, ViewNode::List { layout: ListLayout::Tiles, .. })
+    matches!(node, ViewNode::List { layout, .. } if layout.is_tiles())
 }
 
 fn section_has_tiles(section: &ViewNode) -> bool {
@@ -349,6 +349,7 @@ enum ControlPlacement {
     Field { options: Option<Rect> },
     Inline,
     Lead,
+    PairedNumber,
     Tile { selected: bool },
 }
 
@@ -630,6 +631,14 @@ impl Draw<'_, '_> {
         let mut rows = rows.iter().copied().peekable();
         let mut after_text = false;
         while let Some((i, child)) = rows.next() {
+            if let Some(&(j, next)) = rows.peek()
+                && self.number_pair([(i, child), (j, next)], row, id, metrics.label)
+            {
+                rows.next();
+                row.y += row.h;
+                after_text = false;
+                continue;
+            }
             let text = text_block(child);
             let gap = if text && after_text { 12.0 } else { 0.0 };
             let h = self.node(child, Rect { y: row.y + gap, ..row }, &format!("{id}/{i}"), None, metrics);
@@ -644,6 +653,52 @@ impl Draw<'_, '_> {
             after_text = text;
         }
         row.y
+    }
+
+    fn number_pair(&mut self, fields: [(usize, &ViewNode); 2], row: Rect, id: &str, label_w: f32) -> bool {
+        let pair = fields.map(|(slot, field)| {
+            let ViewNode::Field { label, control, notice: None, modified, on_reset, indent: None, .. } = field
+                else { return None };
+            let ViewNode::Number { min, max, step, unit, .. } = control.as_ref() else { return None };
+            number_slider(*min, *max, *step).is_none().then_some((slot, label, control.as_ref(), unit, modified, on_reset))
+        });
+        let [Some(first), Some(second)] = pair else { return false };
+        if !self.text(first.1, None).is_empty() || first.3.is_some() || self.text(second.1, None) != "×" {
+            return false;
+        }
+        const BOX: f32 = 64.0;
+        const SIGN: f32 = 20.0;
+        let (x, cy) = (row.x + label_w, row.y + row.h * 0.5);
+        let tm = TypeRole::Ui.metrics();
+        let unit = second.3.as_deref().map_or(String::new(), |unit| self.text(unit, None));
+        let unit_x = x + 2.0 * BOX + SIGN + 8.0;
+        let unit_w = self.measure.measure_width(&unit, tm.size, false);
+        let mark_size = crate::tokens::pointer_size(20.0, self.touch());
+        let mut mark_x = unit_x + unit_w;
+        let changed = [first, second].map(|number| self.test(number.4.as_deref(), None, false));
+        let marks = changed.iter().filter(|&&changed| changed).count() as f32;
+        let spare = row.right() - mark_x - mark_size * marks;
+        if spare < 0.0 {
+            return false;
+        }
+        let mark_gap = (spare / marks.max(1.0)).min(4.0);
+        self.scene.label(Rect::new(x + BOX, row.y, SIGN, row.h), "×", self.pal.fg2,
+            tm.size, false, FontWeight::Regular, vf_gpui::scene::TextAlign::Center);
+        ui::label(self.scene, unit_x, cy - tm.line_height * 0.5, &unit, self.pal.fg3, tm, FontWeight::Regular, unit_w);
+        for (index, (slot, _, control, _, _, on_reset)) in [first, second].into_iter().enumerate() {
+            let id = format!("{id}/{slot}");
+            self.control_in(control, Rect { x: x + index as f32 * (BOX + SIGN), w: BOX, ..row },
+                &id, None, ControlPlacement::PairedNumber);
+            if changed[index] {
+                let hit = Rect::new(mark_x + mark_gap, cy - mark_size * 0.5, mark_size, mark_size);
+                let reset_id = format!("{id}/reset");
+                let reset = scroll_hit_visible(self.touch(), self.body, hit)
+                    && on_reset.as_ref().is_some_and(|action| self.bind(&reset_id, action, None, Value::Null, None));
+                ui::row::workbench_modified(self.scene, self.pal, hit, cy, reset.then_some(reset_id.as_str()));
+                mark_x = hit.right();
+            }
+        }
+        true
     }
 
     fn number_after_choice(&self, first: &ViewNode, next: &ViewNode, row: Rect, metrics: RowMetrics) -> Option<Rect> {
@@ -746,7 +801,11 @@ impl Draw<'_, '_> {
             let first = parts.first().map(part).cloned().unwrap_or_default();
             if parts.iter().all(|row| *part(row) == first) { first } else { String::new() }
         };
-        (shared(|row| &row.0), shared(|row| &row.1))
+        let left = shared(|row| &row.0);
+        let valid_count = left.split_once(' ').is_some_and(|(count, unit)| {
+            count.parse::<usize>() == Ok(rows.len()) && !matches!(unit.trim(), "image" | "images")
+        });
+        (if valid_count { left } else { String::new() }, shared(|row| &row.1))
     }
 
     /// Gives consecutive sidebar sections that hold only read-only captions one label column, so their values
@@ -896,7 +955,7 @@ impl Draw<'_, '_> {
                     });
                     groups[index].1.push((identity, item, row));
                 }
-                let tiles = *layout == ListLayout::Tiles;
+                let tiles = layout.is_tiles();
                 if groups.is_empty() {
                     return empty.as_deref().map_or(0.0, |text| {
                         let label = self.text(text, None);
@@ -928,6 +987,17 @@ impl Draw<'_, '_> {
                 });
                 let mut y = rect.y;
                 for (group_index, (group, rows)) in groups.into_iter().enumerate() {
+                    let n = rows.len();
+                    let hero = *layout == ListLayout::HeroTiles && group_index == 0;
+                    let (columns, w) = if *layout != ListLayout::HeroTiles {
+                        (columns, w)
+                    } else if hero && (2..=4).contains(&n) {
+                        if rect.w >= 212.0 { (2, ((rect.w - ui::row::TILE_GAP) * 0.5).min(512.0)) }
+                        else { (1, rect.w) }
+                    } else {
+                        let (columns, w) = ui::row::tile_columns(rect.w, n);
+                        (columns, if hero { w } else { w.min(280.0) })
+                    };
                     if card && group_index > 0 { y += 8.0; }
                     let top = y;
                     if card { y += 8.0; }
@@ -939,10 +1009,10 @@ impl Draw<'_, '_> {
                                 self.scene.line(rect.x, y + 0.5, rect.right(), y + 0.5, self.pal.line, 1.0);
                                 y += 13.0;
                             }
-                            let count = format!("{} {}", rows.len(), if rows.len() == 1 { "image" } else { "images" });
+                            let count = format!("{n} {}", if n == 1 { "image" } else { "images" });
                             let (count, right) = match meta.as_ref() {
                                 Some((left, right)) => (if left.is_empty() { count.as_str() } else { left.as_str() }, right.as_str()),
-                                None => ("", ""),
+                                None => (count.as_str(), ""),
                             };
                             ui::row::tile_group(self.scene, self.pal, self.measure, Rect { y, h: 28.0, ..rect },
                                 &group, count, right);
@@ -965,9 +1035,12 @@ impl Draw<'_, '_> {
                             };
                             let native = image_ratio(item).unwrap_or(1.0);
                             let fitted = aspect.unwrap_or_else(|| native.clamp(2.0 / 3.0, 3.0 / 2.0));
+                            let w = if hero && n == 1 {
+                                rect.w.min(640.0).min(0.70 * self.body.h * fitted)
+                            } else { w };
                             let image_h = w / fitted;
-                            let h = if rows.len() == 1 && aspect.is_none() { image_h.min(self.body.h * 0.70) } else { image_h };
-                            self.tile(row, Rect { h, ..cell }, &id, item, aspect.is_some() || fitted == native && h == image_h,
+                            let h = if !hero && n == 1 && aspect.is_none() { image_h.min(self.body.h * 0.70) } else { image_h };
+                            self.tile(row, Rect { w, h, ..cell }, &id, item, aspect.is_some() || fitted == native && h == image_h,
                                 any_selected)
                         } else if matches!(row, ViewNode::Item { .. }) {
                             let h = self.item_height(row, Some(item));
@@ -1117,12 +1190,17 @@ impl Draw<'_, '_> {
                 let pad = if self.canvas { 8.0 } else { 0.0 };
                 let w = if self.scene.viewport_width() < PHONE_BREAKPOINT { rect.w }
                     else { rect.w.min((self.body.h - 48.0).max(1.0) * ratio) };
-                let rect = Rect::new(rect.x + (rect.w - w) * 0.5, rect.y + pad, w, w / ratio);
+                let h = w / ratio;
+                let top = rect.y;
+                let y = if self.canvas && self.scene.viewport_width() >= PHONE_BREAKPOINT {
+                    top.max(self.body.y + (self.body.h - h) * 0.5)
+                } else { top + pad };
+                let rect = Rect::new(rect.x + (rect.w - w) * 0.5, y, w, h);
                 self.scene.image_contain(&hash, rect, crate::tokens::R_CARD);
                 if scroll_hit_visible(self.touch(), self.body, rect) {
                     ui::hit(self.scene, rect, "view:image", &hash);
                 }
-                rect.h + pad
+                rect.bottom() - top
             }
             ViewNode::Input { .. } => {
                 let height = self.input_height(node, rect.w, id, item);
@@ -1533,7 +1611,9 @@ impl Draw<'_, '_> {
                 let search = options.len() > 8;
                 let query = self.page.interaction.menu_query.to_lowercase();
                 let mut rows: Vec<_> = options.iter().enumerate()
-                    .filter(|(_, o)| query.is_empty() || o.label.to_lowercase().contains(&query))
+                    .filter(|(_, o)| query.is_empty() || o.label.to_lowercase().contains(&query)
+                        || o.value.to_lowercase().contains(&query)
+                        || o.badge.as_ref().is_some_and(|badge| badge.to_lowercase().contains(&query)))
                     .map(|(i, o)| ChoiceRow { label: o.label.clone(), badge: o.badge.clone(), key: format!("{id}/option/{i}"),
                         selected: selected(&o.value), option: Some(o.value.clone()) })
                     .collect();
@@ -1556,7 +1636,8 @@ impl Draw<'_, '_> {
                 let slider_range = number_slider(*min, *max, *step);
                 let step = step.filter(|s| *s > 0.0 && s.is_finite()).unwrap_or(1.0);
                 let in_field = matches!(placement, ControlPlacement::Field { .. });
-                let unit = unit.as_deref().map_or(String::new(), |s| self.text(s, item));
+                let unit = if matches!(placement, ControlPlacement::PairedNumber) { String::new() }
+                    else { unit.as_deref().map_or(String::new(), |s| self.text(s, item)) };
                 let named_inline = matches!(placement, ControlPlacement::Inline) && !unit.is_empty();
                 let number = if named_inline {
                     let tm = TypeRole::Ui.metrics();
@@ -2543,12 +2624,120 @@ mod tests {
     }
 
     #[test]
+    fn dimension_pair_keeps_both_inputs_and_reset_on_one_row() {
+        let reset = json!({"kind":"set_local","key":"width","value":"1000"});
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"size","title":"Size","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"field","label":"","modified":"true","on_reset":reset,
+                 "control":{"kind":"number","value":"1000","on_change":{"kind":"set_local","key":"width"}}},
+                {"kind":"field","label":"×","modified":"true","on_reset":{"kind":"set_local","key":"height","value":"1400"},
+                 "control":{"kind":"number","value":"1400","unit":"px","on_change":{"kind":"set_local","key":"height"}}}
+            ]}]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        for viewport in [390.0, 1024.0, 1440.0] {
+            let scene = draw_at_width(&mut app, view.clone(), false, viewport);
+            let hit = |id| scene.hit_regions.iter().find(|hit| hit.payload == id && !hit.action.is_empty()).unwrap().rect;
+            let (wide, high) = (hit("s0/0"), hit("s0/1"));
+            let (reset_w, reset_h) = (hit("s0/0/reset"), hit("s0/1/reset"));
+            assert_eq!((wide.w, high.w, high.x - wide.right(), wide.y), (64.0, 64.0, 20.0, high.y));
+            assert!(high.right() < reset_w.x && reset_w.right() <= reset_h.x && reset_h.right() <= viewport);
+            if viewport == 390.0 {
+                assert_eq!((wide.h, high.h, reset_w.h, reset_h.h), (44.0, 44.0, 44.0, 44.0));
+            }
+            let count = |label| scene.commands.iter()
+                .filter(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label)).count();
+            for label in ["×", "1000", "1400", "px"] { assert_eq!(count(label), 1, "{label}"); }
+            assert_eq!(count("1400 px"), 0);
+        }
+    }
+
+    #[test]
+    fn menu_search_matches_label_value_and_badge_without_case() {
+        let mut options = vec![
+            json!({"label":"R12 style","value":"other"}),
+            json!({"label":"Harbor","value":"r12-style.safetensors"}),
+            json!({"label":"Vivid","value":"vivid","badge":"Bundle R12"}),
+        ];
+        options.extend((0..6).map(|i| json!({"label":format!("File {i}"),"value":format!("file{i}")})));
+        let view = serde_json::from_value(json!({
+            "id":"options","title":"Options","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"field","label":"Adapter","control":{"kind":"choice","value":"null","options":options,
+                 "on_change":{"kind":"set_local","key":"adapter"}}}
+            ]}]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.page_interaction.menu = Some("s0/0".into());
+        app.page_interaction.menu_query = "r12".into();
+        let scene = draw(&mut app, view, false);
+        let options: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.payload.starts_with("s0/0/option/"))
+            .map(|hit| hit.payload.as_str()).collect();
+        assert_eq!(options, ["s0/0/option/0", "s0/0/option/1", "s0/0/option/2"]);
+    }
+
+    #[test]
+    fn hero_tiles_expand_the_latest_group_and_keep_history_compact() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"tiles","title":"Tiles","data":{"images":"records.images"},
+            "spec":{"sections":[{"kind":"section","children":[
+                {"kind":"list","layout":"hero_tiles","source":"$doc.images","group_by":"$item.group",
+                 "template":{"kind":"item","title":"{$item.title}","image":"{$item.hash}"}}
+            ]}]}
+        })).unwrap();
+        assert!(has_tiles(&view));
+        for (width, count, expected_cols, expected_w) in [
+            (788.0, 1, 1, 579.6), (788.0, 2, 2, 364.0), (788.0, 4, 2, 364.0),
+            (788.0, 5, 4, 176.0), (248.0, 2, 1, 200.0),
+        ] {
+            let history = usize::from(count <= 2);
+            let images: Vec<_> = (0..count + history).map(|i| json!({
+                "title":format!("#{i}"),"hash":format!("{i:064x}"),"width":1024,"height":1024,
+                "group":if i < count { "Latest" } else { "History" },
+            })).collect();
+            app.state.plugin_view_data.insert("studio".into(), json!({"recent_records":{"images":images}}));
+            let scene = draw_page(&mut app, view.clone(), false, width, 828.0, true);
+            let tiles: Vec<_> = scene.commands.iter().filter_map(|command| match command {
+                DrawCommand::Image { rect, .. } => Some(*rect), _ => None,
+            }).collect();
+            assert_eq!(tiles.len(), count + history);
+            assert_eq!(tiles.iter().take_while(|r| r.y == tiles[0].y).count(), expected_cols);
+            for tile in &tiles[..count] {
+                assert!((tile.w - expected_w).abs() <= 0.5 && (tile.h - tile.w).abs() <= 0.5);
+            }
+            if let Some(tile) = tiles.get(count) {
+                assert_eq!(tile.w, (width - 48.0_f32).min(280.0));
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_canvas_image_is_vertically_centered_on_desktop() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"image","title":"Image","spec":{"sections":[{"kind":"section","children":[
+                {"kind":"image","src":"ab".repeat(32),"aspect":"1:1"}
+            ]}]}
+        })).unwrap();
+        for (width, top) in [(788.0, 44.0 + 44.0), (390.0, 44.0 + 24.0)] {
+            let scene = draw_page(&mut app, view.clone(), false, width, 828.0, true);
+            let image = scene.commands.iter().find_map(|command| match command {
+                DrawCommand::Image { rect, .. } => Some(*rect), _ => None,
+            }).unwrap();
+            assert_eq!(image.y, top);
+            if width == 788.0 { assert_eq!(image.y - 44.0, 44.0 + 828.0 - image.bottom()); }
+        }
+    }
+
+    #[test]
     fn group_header_shows_only_meta_that_every_row_shares() {
         let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
         app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"rows":[
             {"group":"Same","title":"a1","meta":"model-a"}, {"group":"Same","title":"a2","meta":"model-a"},
             {"group":"Mixed","title":"b1","meta":"2×"}, {"group":"Mixed","title":"b2"},
-            {"group":"Seeds","title":"c1","meta":["2 values","seed 1"]}, {"group":"Seeds","title":"c2","meta":["2 values","seed 2"]}
+            {"group":"Seeds","title":"c1","meta":["2 values","seed 1"]}, {"group":"Seeds","title":"c2","meta":["2 values","seed 2"]},
+            {"group":"Repeated","title":"d1","meta":["1 image","same seed"]}, {"group":"Repeated","title":"d2","meta":["1 image","same seed"]},
+            {"group":"Edited","title":"e1","meta":["3 values","seed 3"]}
         ]}}));
         let view = serde_json::from_value(json!({
             "id":"groups","title":"Groups","data":{"rows":"state.rows"},"spec":{"sections":[
@@ -2561,7 +2750,10 @@ mod tests {
             .filter(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label)).count();
         assert_eq!(count("model-a"), 1);
         assert_eq!(count("2×"), 0);
-        assert_eq!(count("2 images"), 2);
+        assert_eq!(count("2 images"), 3);
+        assert_eq!(count("1 image"), 1);
+        assert_eq!(count("3 values"), 0);
+        assert_eq!(count("same seed"), 1);
         assert_eq!(count("2 values"), 1);
         assert_eq!((count("seed 1"), count("seed 2")), (0, 0));
     }

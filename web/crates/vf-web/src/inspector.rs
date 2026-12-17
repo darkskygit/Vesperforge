@@ -386,12 +386,25 @@ pub(crate) fn render_right_stage(
                 };
                 let back_w = crate::tokens::pointer_size(28.0, touch_drawer);
                 let heading = Rect::new(x, body.y, w, crate::tokens::pointer_size(32.0, touch_drawer));
-                if !app.plugin_views.parents.is_empty() {
+                let parent = app.plugin_views.parents.last();
+                if parent.is_some() {
                     let back = Rect { w: back_w, ..heading };
                     icon_button(scene, pal, back, ButtonKind::Ghost.style(), IconId::ChevLeft,
                         ButtonHit { target: touch_drawer.then_some(back), ..ButtonHit::new("view:back", "") }, ("Back to plugin page", None));
                 }
-                crate::ui::row::section_header(scene, pal, Rect { x: heading.x + back_w + 8.0, w: heading.w - back_w - 8.0, ..heading }, &title);
+                let parent_title = parent.and_then(|parent| {
+                    let RightStageMode::PluginPanel { plugin_id, view_id, param } = parent else { return None };
+                    let (_, view) = app.state.plugin_pages().find(|(plugin, view)|
+                        &plugin.plugin_id == plugin_id && &view.id == view_id)?;
+                    let param = param.as_deref();
+                    let doc = crate::view_renderer::document(&app.state, plugin_id, view, param);
+                    let local = app.state.local_states.get(&crate::view_renderer::instance(plugin_id, view_id, param))
+                        .unwrap_or(&serde_json::Value::Null);
+                    Some(view.resolved_title(&vf_harness_proto::expr::EvalContext { doc: &doc, local, item: None }).into_owned())
+                });
+                crate::ui::row::breadcrumb(scene, pal, measurer, Rect {
+                    x: heading.x + back_w + 8.0, w: (heading.w - back_w - 8.0).max(0.0), ..heading
+                }, parent_title.as_deref(), &title);
                 body.y += heading.h;
                 body.h = (body.h - heading.h).max(0.0);
             }

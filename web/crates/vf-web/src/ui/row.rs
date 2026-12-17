@@ -564,12 +564,31 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
     let label_w = (label_end - label_x).max(0.0);
     let title = truncate_end(measure, title, tm.size, false, label_w);
     label(scene, label_x, y, title, pal.fg3, tm, FontWeight::Regular, label_w);
-    label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular, (text_end - value_x).max(0.0));
+    let value_w = (text_end - value_x).max(0.0);
+    let shortened;
+    let value = if opens {
+        shortened = crate::lightbox::truncate_middle_with(measure, value, tm.size, false, value_w);
+        shortened.as_str()
+    } else { value };
+    label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular, value_w);
     label(scene, right - badge_w, y + tm.line_height - mono.line_height, badge,
         pal.fg3, mono, FontWeight::Regular, badge_w);
     if opens {
         scene.icon(IconId::ChevRight, Rect::new(right + 6.0, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
+}
+
+pub(crate) fn breadcrumb(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, parent: Option<&str>, title: &str,
+) {
+    let (legacy_parent, leaf) = title.rsplit_once(" / ").map_or((None, title), |(parent, leaf)| (Some(parent), leaf));
+    let prefix = parent.or(legacy_parent).filter(|title| !title.is_empty())
+        .map_or(String::new(), |title| format!("{title} / "));
+    let tm = TypeRole::Ui.metrics();
+    let y = rect.y + (rect.h - tm.line_height) * 0.5;
+    let prefix_w = measure.measure_width(&prefix, tm.size, false).min(rect.w * 0.65);
+    label(scene, rect.x, y, &prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
+    label(scene, rect.x + prefix_w, y, leaf, pal.fg1, tm, FontWeight::Medium, rect.w - prefix_w);
 }
 
 pub(crate) fn workbench_canvas(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
@@ -630,5 +649,37 @@ mod tests {
             }
             assert_eq!(layout.max_scroll, layout.row_h * count as f32 - layout.rows.h);
         }
+    }
+    #[test]
+    fn breadcrumb_uses_the_parent_and_keeps_the_legacy_leaf() {
+        use vf_gpui::scene::DrawCommand;
+        let pal = Palette2026::light();
+        let measure = vf_gpui::text::CachedTextMeasurer::new();
+        for (parent, title, expected) in [
+            (Some("Create"), "Gallery / #1", "Create / "),
+            (Some("Gallery"), "Gallery / #1", "Gallery / "),
+            (Some("Gallery"), "#1", "Gallery / "),
+            (None, "Gallery / #1", "Gallery / "),
+        ] {
+            let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
+            breadcrumb(&mut scene, &pal, &measure, Rect::new(48.0, 50.0, 180.0, 44.0), parent, title);
+            let scene = scene.finish();
+            let texts: Vec<_> = scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, weight, color, .. } => Some((text.as_str(), *weight, color.clone())),
+                _ => None,
+            }).collect();
+            assert_eq!(texts, [(expected, 400, pal.fg3.to_css()), ("#1", 500, pal.fg1.to_css())]);
+        }
+    }
+
+    #[test]
+    fn opening_caption_keeps_both_ends_of_a_long_value() {
+        use vf_gpui::scene::DrawCommand;
+        let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
+        let value = "Morning tide with the full harbor photo series 2048";
+        workbench_caption(&mut scene, &Palette2026::light(), &vf_gpui::text::CachedTextMeasurer::new(),
+            Rect::new(16.0, 40.0, 220.0, 44.0), 16.0, 100.0, "Conversation", value, "", true);
+        assert!(scene.finish().commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+            if text.starts_with("Morning") && text.contains('…') && text.ends_with("2048"))));
     }
 }

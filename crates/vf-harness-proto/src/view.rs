@@ -120,6 +120,13 @@ pub enum ListLayout {
     #[default]
     Rows,
     Tiles,
+    HeroTiles,
+}
+
+impl ListLayout {
+    pub fn is_tiles(self) -> bool {
+        !matches!(self, Self::Rows)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,7 +540,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                     return Err(invalid(&format!("{path}/template/title"), "expected a data binding"));
                 }
             }
-            let kinds: &[_] = if *layout == ListLayout::Tiles { &["item"] }
+            let kinds: &[_] = if layout.is_tiles() { &["item"] }
                 else { &["field", "item", "notice", "text", "caption"] };
             for (i, template) in templates.iter().enumerate() {
                 child(template, &format!("templates/{i}"), kinds, counts)?;
@@ -903,6 +910,20 @@ mod tests {
             let spec = serde_json::from_value(json!({"sections":[section]})).unwrap();
             assert_eq!(validate_view_spec(&spec).unwrap_err().pointer, pointer);
         }
+    }
+
+    #[test]
+    fn hero_tiles_round_trip_and_require_item_templates() {
+        let mut wire = json!({"sections":[{"kind":"section","children":[
+            {"kind":"list","source":"$doc.items","layout":"hero_tiles","templates":[{"kind":"item","title":"{$item.name}"}]}
+        ]}]});
+        let spec: ViewSpec = serde_json::from_value(wire.clone()).unwrap();
+        validate_view_spec(&spec).unwrap();
+        assert_eq!(serde_json::to_value(spec).unwrap().pointer("/sections/0/children/0/layout"), Some(&json!("hero_tiles")));
+        let path = "/sections/0/children/0/templates/0";
+        *wire.pointer_mut(path).unwrap() = json!({"kind":"text","value":"$item.name"});
+        let spec = serde_json::from_value(wire).unwrap();
+        assert_eq!(validate_view_spec(&spec).unwrap_err().pointer, path);
     }
 
     #[test]
