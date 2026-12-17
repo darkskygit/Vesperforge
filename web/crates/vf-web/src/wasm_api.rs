@@ -641,7 +641,7 @@ impl WasmClient {
     pub fn set_local_clock_ms(&mut self, local_ms: f64, offset_ms: f64) {
         let clamp = |v: f64| if v.is_finite() { v } else { 0.0 };
         self.app.set_local_clock_ms(clamp(local_ms).max(0.0) as u64);
-        self.app.state.clock_offset_ms = clamp(offset_ms) as i64;
+        self.app.set_clock_offset_ms(clamp(offset_ms) as i64);
     }
 
     /// Opens the rollback review for a preflight plan.

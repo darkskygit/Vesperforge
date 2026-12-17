@@ -5870,6 +5870,15 @@ impl VfWebApp {
         self.local_clock_ms = local_ms;
     }
 
+    /// Browser time zone offset. A loaded visual fixture keeps it at zero so captures match in every zone.
+    pub fn set_clock_offset_ms(&mut self, offset_ms: i64) {
+        #[cfg(feature = "visual-fixture")]
+        if self.fixture_wall_ms.is_some() {
+            return;
+        }
+        self.state.clock_offset_ms = offset_ms;
+    }
+
 
     /// The last prompt on the active path.
     fn last_user_turn(&self) -> Option<i64> {
@@ -6334,3 +6343,25 @@ fn find_plugin_group(data: &Value, hash: &str) -> Option<(Vec<Value>, usize)> {
 mod tests;
 #[cfg(test)]
 mod menu_tests;
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod fixture_clock_tests {
+    use super::*;
+
+    #[test]
+    fn loaded_fixture_ignores_the_browser_time_zone_offset() {
+        for offset_ms in [-28_800_000_i64, 0, 19_800_000] {
+            let mut app = VfWebApp::new(ThemeMode::Dark, false);
+            app.load_demo_state("active");
+            let wall_ms = app.job_wall_ms();
+            app.set_local_clock_ms(4_242);
+            app.set_clock_offset_ms(offset_ms);
+            assert_eq!(app.state.clock_offset_ms, 0, "offset {offset_ms}");
+            assert_eq!(app.job_wall_ms(), wall_ms, "offset {offset_ms}");
+            assert_eq!(wall_ms, crate::demo::SEARCH_WALL_MS);
+        }
+        let mut live = VfWebApp::new(ThemeMode::Dark, false);
+        live.set_clock_offset_ms(-28_800_000);
+        assert_eq!(live.state.clock_offset_ms, -28_800_000);
+    }
+}

@@ -75,6 +75,11 @@ pub struct DeckViewModel {
 const LABEL_GAP: f32 = 6.0;
 /// Width of the context ruler button.
 const RULER_W: f32 = 50.0;
+/// Space after the model and permission buttons. Tight buttons sit closer, so a model name is cut only when they
+/// still leave it too little room.
+fn control_space(tight: bool) -> f32 {
+    if tight { 1.0 } else { 4.0 }
+}
 
 /// `handing_off` fills the ruler in `accent` while a requested hand off is written.
 pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, used: f32, handoff: f32, handing_off: bool) {
@@ -254,6 +259,10 @@ pub(crate) fn render_command_deck_with_pointer(
     let control_hit = |action, rect| ButtonHit {
         target: coarse.then_some(rect), ..ButtonHit::new(action, "")
     };
+    // A tight button keeps the full row height as its target.
+    let row_hit = |action, rect, tight: bool| ButtonHit {
+        target: (coarse || tight).then_some(rect), ..ButtonHit::new(action, "")
+    };
     let button_y = ctl.y + if coarse { 0.0 } else { 2.0 };
     let cy = button_y + button_h * 0.5;
     let ui_tm = TypeRole::Ui.metrics();
@@ -352,6 +361,7 @@ pub(crate) fn render_command_deck_with_pointer(
         .leading(ButtonLeading::Icon { id: IconId::Branch, color: Some(if vm.workspace_worktree { pal.active } else { pal.fg2 }), size: 16.0 })
         .trailing(ButtonTrailing::Chevron);
     let show_workspace = vm.is_launchpad && !vm.team_launchpad && vm.workspace_git;
+    let mut tight_row = false;
     if !vm.is_team && vm.show_model_controls {
         let primary_width = |show_keycap| primary_spec(vm.running, show_keycap).width(measurer);
         let ws_w_est = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
@@ -368,58 +378,76 @@ pub(crate) fn render_command_deck_with_pointer(
             Some(leading) => model_base.leading(leading),
             None => model_base,
         };
-        let model_space = |perm_w: f32, show_keycap| {
-            let left_limit = ctl.right() - 6.0 - primary_width(show_keycap) - 8.0;
-            (left_limit - lx - perm_w - 4.0 - ws_w_est - 4.0).max(0.0)
-        };
-        let mut avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
-        let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
-        let with_effort = if eff_text.is_empty() { model_base } else { model_base.detail(eff_text, pal.fg3) };
-        let show_effort = ButtonSpec { text: &vm.model_name, ..with_effort }.width(measurer) + ruler_need <= avail_model_and_ruler;
-        let model_base = if show_effort { with_effort } else { model_base };
-        // Width of the model button around its name: everything but the name and the gap before it.
-        let model_overhead = model_base.width(measurer) + LABEL_GAP;
-        let model_need = model_overhead + full_nm_w.min(120.0);
-        if !narrow && !perm_spec.text.is_empty() && model_need > avail_model_and_ruler {
-            show_context_ruler = false;
-            perm_spec = perm_base;
-            avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
-            if show_keycap && model_need > avail_model_and_ruler {
-                show_keycap = false;
+        // Lays out the model button, the permission button and the ruler with regular or tight padding.
+        let fit = |tight: bool| {
+            let style_of = |style: ButtonStyle| if tight { style.compact() } else { style };
+            let space = control_space(tight);
+            let model_base = ButtonSpec { style: style_of(model_base.style), ..model_base };
+            let perm_base = ButtonSpec { style: style_of(perm_base.style), ..perm_base };
+            let mut perm_spec = ButtonSpec { style: style_of(perm_spec.style), ..perm_spec };
+            let mut show_context_ruler = show_context_ruler;
+            let mut show_keycap = show_keycap;
+            let model_space = |perm_w: f32, show_keycap| {
+                let left_limit = ctl.right() - 6.0 - primary_width(show_keycap) - 8.0;
+                (left_limit - lx - perm_w - space - ws_w_est - space).max(0.0)
+            };
+            let mut avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
+            let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
+            let with_effort = if eff_text.is_empty() { model_base } else { model_base.detail(eff_text, pal.fg3) };
+            let show_effort = ButtonSpec { text: &vm.model_name, ..with_effort }.width(measurer) + ruler_need <= avail_model_and_ruler;
+            let model_base = if show_effort { with_effort } else { model_base };
+            // Width of the model button around its name: everything but the name and the gap before it.
+            let model_overhead = model_base.width(measurer) + LABEL_GAP;
+            let model_need = model_overhead + full_nm_w.min(120.0);
+            if !narrow && !perm_spec.text.is_empty() && model_need > avail_model_and_ruler {
+                show_context_ruler = false;
+                perm_spec = perm_base;
                 avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
+                if show_keycap && model_need > avail_model_and_ruler {
+                    show_keycap = false;
+                    avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
+                }
             }
-        }
-        let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
-        let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
-            (vm.model_name.clone(), full_nm_w)
-        } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
-            show_context_ruler = false;
-            (vm.model_name.clone(), full_nm_w)
-        } else if show_context_ruler && (avail_model_and_ruler - model_overhead - RULER_W) >= 48.0 {
-            let max_nm = avail_model_and_ruler - model_overhead - RULER_W;
-            let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
-            let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
-            (clipped, w)
-        } else {
-            show_context_ruler = false;
-            let min_nm = if narrow { 48.0 } else { 0.0 };
-            let max_nm = (avail_model_and_ruler - model_overhead).max(min_nm);
-            let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
-            let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
-            (clipped, w)
+            let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
+            let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
+                (vm.model_name.clone(), full_nm_w)
+            } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
+                show_context_ruler = false;
+                (vm.model_name.clone(), full_nm_w)
+            } else if show_context_ruler && (avail_model_and_ruler - model_overhead - RULER_W) >= 48.0 {
+                let max_nm = avail_model_and_ruler - model_overhead - RULER_W;
+                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
+                let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+                (clipped, w)
+            } else {
+                show_context_ruler = false;
+                let min_nm = if narrow { 48.0 } else { 0.0 };
+                let max_nm = (avail_model_and_ruler - model_overhead).max(min_nm);
+                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
+                let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+                (clipped, w)
+            };
+            (model_base, model_overhead, perm_spec, show_context_ruler, show_keycap, shown_model_name, nm_w, tight)
         };
+        let regular = fit(false);
+        let (model_base, model_overhead, fitted_perm, fitted_ruler, fitted_keycap, shown_model_name, nm_w, tight) =
+            if regular.5 == vm.model_name { regular } else { fit(true) };
+        perm_spec = fitted_perm;
+        show_context_ruler = fitted_ruler;
+        show_keycap = fitted_keycap;
+        tight_row = tight;
         let mr = Rect::new(lx, button_y, model_overhead + nm_w, button_h);
         ButtonSpec { text: &shown_model_name, ..model_base }.render(scene, pal, measurer, mr,
-            Some(control_hit("composer:model_menu", mr)));
+            Some(row_hit("composer:model_menu", mr, tight_row)));
         if vm.model_menu.is_some() {
             menu_anchor = Some((DeckMenuKind::Model, mr));
         }
-        lx = mr.right() + 4.0;
+        lx = mr.right() + control_space(tight_row);
     }
 
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
     let pr = Rect::new(lx, button_y, perm_spec.width(measurer), button_h);
-    let mut perm_hit = control_hit("composer:perm_menu", pr);
+    let mut perm_hit = row_hit("composer:perm_menu", pr, tight_row);
     if vm.wider_project_guards {
         perm_hit = perm_hit.tip("Project guards allow wider access than this preset.", None);
     } else if !narrow && perm_spec.text.is_empty() && !vm.permission_label.is_empty() {
@@ -429,7 +457,7 @@ pub(crate) fn render_command_deck_with_pointer(
     if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
         menu_anchor = Some((DeckMenuKind::Permission, pr));
     }
-    lx = pr.right() + 4.0;
+    lx = pr.right() + control_space(tight_row);
 
     // Launchpad-only Workspace capsule (`In place` / `Worktree`, git workspaces only)
     if show_workspace {

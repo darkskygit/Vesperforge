@@ -127,6 +127,7 @@ fn check_centered(frame: &SceneFrame, labels_to_check: &[&str], min_face_h: f32,
 mod scenes {
     use super::assert_centered_in;
     use crate::app::VfWebApp;
+    use crate::tokens::RectExt;
     use vf_gpui::scene::SceneFrame;
     use vf_gpui::theme::ThemeMode;
 
@@ -183,5 +184,50 @@ mod scenes {
             }
         }
         assert!(failures.is_empty(), "{} off-center controls:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// Space between the model chevron and the permission icon, and between the permission chevron and the
+    /// context ruler gauge, in an empty session at `width`.
+    fn deck_row_gaps(width: f32, height: f32, coarse: bool) -> (bool, f32, f32) {
+        use vf_gpui::scene::DrawCommand;
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: coarse, can_hover: !coarse });
+        app.load_demo_state("empty");
+        let _ = app.render_frame(width, height, 2.0);
+        let frame = app.render_frame(width, height, 2.0).scene;
+        let hit = |action: &str| frame.hit_regions.iter().find(|h| h.action == action)
+            .unwrap_or_else(|| panic!("{width} coarse {coarse}: no {action}")).rect;
+        let (model, perm, ruler) = (hit("composer:model_menu"), hit("composer:perm_menu"), hit("composer:usage_menu"));
+        assert!(model.right() <= perm.x && perm.right() <= ruler.x, "{width} coarse {coarse}: {model:?} {perm:?} {ruler:?}");
+        let icons_in = |r: vf_gpui::layout::Rect| -> Vec<vf_gpui::layout::Rect> {
+            frame.all_commands().filter_map(|cmd| match cmd {
+                DrawCommand::Icon { rect, .. } if (rect.x + rect.w * 0.5) > r.x && (rect.x + rect.w * 0.5) < r.right() => Some(*rect),
+                _ => None,
+            }).collect()
+        };
+        let model_chevron = icons_in(model).into_iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+        let perm_icons = icons_in(perm);
+        let shield = perm_icons.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        let perm_chevron = perm_icons.iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+        let gauge = frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.h <= 4.0 && rect.x >= ruler.x && rect.right() <= ruler.right() => Some(rect.x),
+            _ => None,
+        }).fold(f32::MAX, f32::min);
+        let full = !super::labels(&frame, "Qwen3.8-27B").is_empty();
+        (full, shield - model_chevron, gauge - perm_chevron)
+    }
+
+    #[test]
+    fn narrow_deck_tightens_its_buttons_before_it_cuts_the_model_name() {
+        for coarse in [false, true] {
+            let (full, model_gap, ruler_gap) = deck_row_gaps(390.0, 844.0, coarse);
+            assert!(full, "390 coarse {coarse}: model name cut");
+            assert!((0.0..=18.0).contains(&model_gap) && (0.0..=18.0).contains(&ruler_gap), "390 coarse {coarse}: gaps {model_gap} {ruler_gap}");
+        }
+        let (full, model_gap, ruler_gap) = deck_row_gaps(1440.0, 900.0, false);
+        assert!(full);
+        assert_eq!((model_gap, ruler_gap), (26.0, 22.5), "1440 keeps regular buttons");
     }
 }
