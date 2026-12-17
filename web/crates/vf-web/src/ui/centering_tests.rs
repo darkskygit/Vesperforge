@@ -231,3 +231,63 @@ mod scenes {
         assert_eq!((model_gap, ruler_gap), (26.0, 22.5), "1440 keeps regular buttons");
     }
 }
+
+#[test]
+fn plugin_page_tabs_center_labels_and_counted_builtins_keep_left_alignment() {
+    use crate::tokens::Palette2026;
+    use crate::ui::tabs::{self, PageTab};
+    use vf_gpui::scene::SceneBuilder;
+    use vf_gpui::theme::ThemeMode;
+
+    let measurer = CachedTextMeasurer::new();
+    let pal = Palette2026::for_mode(ThemeMode::Light);
+    let head = Rect::new(0.0, 0.0, 600.0, 44.0);
+    let pages = [
+        PageTab { plugin: "image-studio", plugin_title: "Image Studio", view: "create", title: "Create" },
+        PageTab { plugin: "image-studio", plugin_title: "Image Studio", view: "library", title: "Library" },
+        PageTab { plugin: "image-studio", plugin_title: "Image Studio", view: "gallery", title: "Gallery" },
+    ];
+
+    for dpr in [1.0_f32, 2.0] {
+        let v_tol = if dpr >= 2.0 { 0.25 } else { 0.5 };
+        for active in [None, Some(0), Some(1), Some(2)] {
+            let mut scene = SceneBuilder::new(600.0, 44.0, dpr);
+            let _ = tabs::page_tabs(&mut scene, &pal, &measurer, head, 12.0, 588.0, &pages, active, false, 3, false, "view:page");
+            let frame = scene.finish();
+            for (index, page) in pages.iter().enumerate() {
+                let target = format!("{}/{}", page.plugin, page.view);
+                let face = frame.hit_regions.iter()
+                    .find(|h| h.action == "view:page" && h.payload == target)
+                    .unwrap_or_else(|| panic!("@{dpr}x active={active:?}: missing hit for {}", page.title))
+                    .rect;
+                let found = labels(&frame, page.title);
+                assert_eq!(found.len(), 1, "@{dpr}x active={active:?}: expected one label for {}", page.title);
+                let part = found[0];
+                let dy = part.cy - face.center_y();
+                assert!(dy.abs() <= v_tol, "@{dpr}x active={active:?}: {} is {dy:+.2}px off vertical center of {face:?}", page.title);
+                let skew = (part.left - face.x) - (face.right() - part.right);
+                assert!(skew.abs() <= 1.0 / dpr + 0.01,
+                    "@{dpr}x active={active:?}: {} margins differ by {skew:+.2}px in {face:?} ({part:?})", page.title);
+                if active == Some(index) {
+                    assert_centered(&frame, &[page.title], dpr, true, &format!("page-tab-selected-{}", page.title));
+                }
+            }
+        }
+
+        let mut scene = SceneBuilder::new(600.0, 44.0, dpr);
+        let _ = tabs::builtins(&mut scene, &pal, &measurer, head, 12.0, 588.0, &[("team", "Team", 3)], Some("team"));
+        let frame = scene.finish();
+        let team = labels(&frame, "Team");
+        let count = labels(&frame, "3");
+        assert_eq!((team.len(), count.len()), (1, 1), "@{dpr}x: Team 3 should paint label and count");
+        let face = face_of(&frame, team[0]).expect("selected Team 3 tab has a face");
+        let left_margin = team[0].left - face.x;
+        let right_margin = face.right() - team[0].right;
+        assert!((left_margin - 10.0).abs() <= 1.0 / dpr + 0.01,
+            "@{dpr}x: Team 3 label should stay left-aligned at pad=10, got left={left_margin:.2}");
+        assert!(right_margin > left_margin + 5.0,
+            "@{dpr}x: Team 3 count should sit to the right of label (left={left_margin:.2}, right={right_margin:.2})");
+        assert!(count[0].left > team[0].right + 4.0,
+            "@{dpr}x: count {:?} should follow Team {:?}", count[0], team[0]);
+    }
+}

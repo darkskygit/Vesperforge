@@ -1819,7 +1819,6 @@ pub(crate) fn render_irreversible_revert_dialog(
     let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let confirm_key = keys.chord("Mod+Enter");
-    // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
     let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
     let cancel_w = cancel.width(measurer);
     let plain = ButtonSpec::new(ButtonKind::Reversed.style().disabled(!armed), "Revert");

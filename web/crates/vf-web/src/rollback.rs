@@ -1292,7 +1292,6 @@ fn footer_buttons(
             .clamp(0.0, 1.0);
         approve_spec = approve_spec.arm_progress(p);
     }
-    // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
     let approve_w = approve_spec.width(ctx.measurer).max(120.0);
     let approve = Rect::new(right - approve_w, y, approve_w, 32.0);
     let cancel = cancel_spec.render(scene, &pal, ctx.measurer, Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0),

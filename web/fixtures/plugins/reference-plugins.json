@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "9548e6c56e4397f7ff545c20bbec341833efae8bbe512f4fcdac94705107f023",
+      "content_hash": "77790c4b0cb8d1b2dae1f845ac4b8777ae265f45c458e47070efce18081ea405",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -4006,7 +4006,7 @@
                     ],
                     "value": "$doc.gallery.kept ? \"kept\" : \"all\""
                   },
-                  "summary": "{($doc.gallery.kept || $doc.gallery.recipe || $doc.gallery.model) && $doc.gallery.images != null ? `${len($doc.gallery.images)} images` : ($doc.gallery.live_count == ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0) ? `${$doc.gallery.total_count} images` : ($doc.gallery.images != null ? `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} recent, ${len($doc.gallery.images)} older` : `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} images`))}",
+                  "summary": "{($doc.gallery.kept || $doc.gallery.recipe || $doc.gallery.model) && $doc.gallery.images != null ? `${len($doc.gallery.images)} ${len($doc.gallery.images) == 1 ? \"image\" : \"images\"}` : ($doc.gallery.live_count == ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0) ? `${$doc.gallery.total_count} ${$doc.gallery.total_count == 1 ? \"image\" : \"images\"}` : ($doc.gallery.images != null ? `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} recent, ${len($doc.gallery.images)} older` : `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} ${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0) == 1 ? \"image\" : \"images\"}`))}",
                   "title": null
                 },
                 {

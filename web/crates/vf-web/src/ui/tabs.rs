@@ -1,7 +1,7 @@
-use vf_gpui::{layout::Rect, scene::{FontWeight, IconId, LayerId, SceneBuilder}, text::TextMeasurer};
+use vf_gpui::{layout::Rect, scene::{FontWeight, IconId, LayerId, SceneBuilder, TextAlign}, text::TextMeasurer};
 
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use super::{ButtonHit, ButtonKind, hit, hit_with_tooltip, icon_button, label, menu, surface};
+use super::{ButtonHit, ButtonKind, hit, hit_with_tooltip, icon_button, label, label_in, menu, surface};
 
 const GAP: f32 = 2.0;
 const MIN_PLUGIN_W: f32 = 64.0;
@@ -28,12 +28,15 @@ fn tab(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, pad: f32, title:
     }
     scene.mark_hit_styled(&hit_id);
     let tm = TypeRole::Ui.metrics();
-    label(scene, rect.x + pad, cy - tm.line_height * 0.5, title, if selected { pal.fg1 } else { pal.fg2 },
-        tm, weight(selected), (rect.w - pad * 2.0).max(0.0));
+    let ink = if selected { pal.fg1 } else { pal.fg2 };
     if let Some(count) = count {
+        label(scene, rect.x + pad, cy - tm.line_height * 0.5, title, ink,
+            tm, weight(selected), (rect.w - pad * 2.0).max(0.0));
         let tm = TypeRole::mono_meta();
         label(scene, rect.x + pad + title_w + 5.0, cy - tm.line_height * 0.5, count, pal.fg3,
             tm, FontWeight::Regular, rect.w - title_w - 5.0 - pad);
+    } else {
+        label_in(scene, rect.pad_x(pad, pad), title, ink, tm, weight(selected), TextAlign::Center);
     }
     if let Some(tooltip) = tooltip { hit_with_tooltip(scene, rect, action, id, tooltip, None); }
     else { hit(scene, rect, action, id); }
