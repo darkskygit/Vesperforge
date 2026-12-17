@@ -41,6 +41,7 @@ void ProfileTotals::merge(const ProfileTotals& other) {
     prompt_tokens += other.prompt_tokens;
     chunk_count += other.chunk_count;
     cone_replay_rows += other.cone_replay_rows;
+    cone_replay_layer_rows += other.cone_replay_layer_rows;
     steps += other.steps;
     total_verify_rows += other.total_verify_rows;
     committed_tokens += other.committed_tokens;
@@ -63,6 +64,7 @@ std::string ProfileTotals::json(bool prefill, int prefill_chunk_rows, bool dspar
             << ",\"chunk_count\":" << chunk_count
             << ",\"prefill_chunk_rows\":" << prefill_chunk_rows
             << ",\"cone_replay_rows\":" << cone_replay_rows
+            << ",\"cone_replay_layer_rows\":" << cone_replay_layer_rows
             << ",\"encoder_ms\":" << encoder_ms
             << ",\"decoder_ms\":" << decoder_ms;
     } else {
@@ -807,13 +809,24 @@ void adopt_cone(Session& session) {
     session.cone.active.reset();
 }
 
+// Attention at every layer expands its input dependency by window_size - 1.
+// An SWA write and a DSpark tap both consume the input of their own layer.
+int cone_input_rows(const Config& cfg, int layer) {
+    const int halo = cfg.window_size - 1;
+    const int swa_rows = cfg.window_size + (cfg.num_layers - 1 - layer) * halo;
+    const int last_tap = cfg.has_dspark() ? cfg.dspark_target_layer_ids.back() : -1;
+    return last_tap < layer ? swa_rows
+                            : std::max(swa_rows, cfg.dspark_ring_size + (last_tap - layer) * halo);
+}
+
 std::optional<size_t> expired_cone_chunks(const Config& cfg, const ConeCohort& cohort,
                                          const std::vector<int>& heads) {
+    const int keep_rows = std::max(cfg.cone_rows, cone_input_rows(cfg, cfg.candidate_source_layer));
     size_t expired = 0;
     for (const auto& chunk : cohort.chunks) {
         bool all_expired = true;
         for (size_t i = 0; i < heads.size(); ++i) {
-            all_expired &= chunk[i].end <= heads[i] - cfg.cone_rows;
+            all_expired &= chunk[i].end <= heads[i] - keep_rows;
         }
         if (!all_expired) break;
         ++expired;
@@ -829,8 +842,8 @@ std::optional<size_t> expired_cone_chunks(const Config& cfg, const ConeCohort& c
     return expired;
 }
 
-// Replay the exact original grids. A lane with an evicted prefix masks its
-// missing SWA rows until its causal cone has propagated through the upper trunk.
+// Replay each needed layer on the original grid. The Indexer and MoE choose
+// their arithmetic from that grid. Mask missing SWA history at each layer.
 void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                          const std::vector<PrefillSegment>* segments = nullptr,
                          std::vector<Array>* out_logits = nullptr,
@@ -840,13 +853,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
     const int mid = cfg.candidate_source_layer;
     const size_t width = cohort.lanes.size();
     std::vector<Session*> sessions;
-    std::vector<int> swa_valid_starts(width, 0);
-    for (size_t i = 0; i < width; ++i) {
-        auto& decoder = cohort.lanes[i].decoder;
-        sessions.push_back(&decoder);
-        const int start = cohort.chunks.front()[i].start;
-        if (decoder.swa_rings[mid].length() != start) swa_valid_starts[i] = start;
-    }
+    std::vector<std::vector<int>> swa_valid_starts(cfg.num_layers - mid, std::vector<int>(width));
+    for (auto& lane : cohort.lanes) sessions.push_back(&lane.decoder);
 
     std::vector<int> final_ends(width, 0);
     for (size_t i = 0; i < width; ++i) {
@@ -854,6 +862,14 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
     }
 
     for (const auto& chunk : cohort.chunks) {
+        int distance_to_end = final_ends.front() - chunk.front().end;
+        for (size_t i = 1; i < width; ++i) {
+            distance_to_end = std::min(distance_to_end, final_ends[i] - chunk[i].end);
+        }
+        int layer_end = cfg.num_layers;
+        while (layer_end > mid && distance_to_end >= cone_input_rows(cfg, layer_end - 1)) --layer_end;
+        if (layer_end == mid) continue;
+
         std::vector<Array> h_parts, pre_parts;
         std::vector<int> starts, lengths;
         std::vector<std::vector<uint8_t>> image_masks(width);
@@ -869,14 +885,15 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             pre_parts.emplace_back(0.0f);
             cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), image_masks[i]);
             if (rows.has_image_mask) masks[i] = &image_masks[i];
-            shared[i].swa_valid_start = swa_valid_starts[i];
             if (cfg.has_dspark() && rows.end > final_ends[i] - cfg.dspark_ring_size) {
                 need_dspark_taps = true;
             }
         }
 
         if (active_profile) {
-            active_profile->totals.cone_replay_rows += std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
+            const auto rows = std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
+            active_profile->totals.cone_replay_rows += rows;
+            active_profile->totals.cone_replay_layer_rows += rows * static_cast<uint64_t>(layer_end - mid);
         }
         auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
         auto pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
@@ -894,7 +911,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             chunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
         const rope::LayerInvFreqs rope_freqs(cfg);
-        for (int l = mid; l < cfg.num_layers; ++l) {
+        for (int l = mid; l < layer_end; ++l) {
+            auto& valid = swa_valid_starts[l - mid];
+            for (size_t i = 0; i < width; ++i) {
+                if (sessions[i]->swa_rings[l].length() != starts[i]) valid[i] = starts[i];
+                shared[i].swa_valid_start = valid[i];
+            }
             Array* tap_ptr = nullptr;
             if (need_dspark_taps) {
                 const int tap_idx = cfg.dspark_tap_index(l);
@@ -909,7 +931,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
+            if (((l + 1 - mid) % 8) == 0 && l + 1 < layer_end) {
                 std::vector<Array> roots{h, pre_mix};
                 append_rings(roots);
                 vf::async_eval(std::move(roots));

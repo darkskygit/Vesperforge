@@ -1660,7 +1660,7 @@ void test_cone_chunk_grid() {
     cfg.index_head_dim = 64;
     cfg.index_topk = 16;
     cfg.candidate_topk_blocks = 32;
-    cfg.max_position_embeddings = 16384;
+    cfg.max_position_embeddings = 32768;
     const auto model = build_mini_model(cfg, 3501u);
     const auto run = [&](const Model& model, int chunk, int rows, int width, int evicted = 0, bool rotate = false) {
         const auto& cfg = model.config;
@@ -1749,6 +1749,13 @@ void test_cone_chunk_grid() {
         for (int lane = 0; lane < width; ++lane) {
             require_true(compare_exact_f32(stock_logits[lane], cone_logits[lane], "40-layer cone prefill").equal,
                          "cone changed final logits");
+            for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                const auto& expected = stock[lane].dspark_rings[s];
+                const auto& actual = cone[lane].dspark_rings[s];
+                require_true(expected.length() == actual.length() &&
+                                 compare_exact_bf16(expected.ring_array(), actual.ring_array(), "DSpark ring").equal,
+                             "cone changed the DSpark ring");
+            }
             require_true(cone[lane].cone.evicted_chunks == static_cast<uint64_t>(evicted) &&
                          cone[lane].cone.skipped_upper_rows == static_cast<uint64_t>(evicted * chunk),
                          "cone did not skip the expected whole prefill chunks");
@@ -1757,7 +1764,7 @@ void test_cone_chunk_grid() {
             const auto anchor = export_anchor(cone[lane], identity);
             require_true(blocks == export_blocks(stock[lane], identity) &&
                          anchor == export_anchor(stock[lane], identity),
-                         "cone changed saved prefill state");
+                         "cone changed saved prefill state, including the live SWA windows");
             restored_lanes.push_back(&restored.emplace_back(cfg));
             import_snapshot(restored.back(), blocks, anchor, identity);
         }
@@ -1776,7 +1783,7 @@ void test_cone_chunk_grid() {
                          "cone changed suffix logits after snapshot restore");
         }
 
-        for (int step = 0; step < 2; ++step) {
+        for (int step = 0; step < 8; ++step) {
             std::vector<int32_t> tokens;
             for (int lane = 0; lane < width; ++lane) tokens.push_back(step * 11 + lane * 19 + 3);
             Array expected(0.0f), actual(0.0f), resumed(0.0f);
@@ -1808,6 +1815,27 @@ void test_cone_chunk_grid() {
     }
     run(model, 512, 8 * 512 + 17, 4, 2, true);
     run(model, 1024, 8192 + 17, 1, 5);
+
+    // Cover the three late target taps and all physical draft ring slots.
+    cfg.dspark_num_stages = 3;
+    cfg.dspark_noise_token_id = cfg.vocab_size - 1;
+    cfg.dspark_target_layer_ids = {37, 38, 39};
+    cfg.dspark_n_routed_experts = cfg.moe_experts;
+    cfg.dspark_num_experts_per_tok = cfg.moe_topk;
+    auto draft = build_mini_model(cfg, 3501u);
+    const auto attn = draft.layer_key(0) + ".attn";
+    const auto mtp = draft.key("mtp.");
+    for (int stage = 0; stage < cfg.dspark_num_stages; ++stage) {
+        const auto name = mtp + std::to_string(stage) + ".attn";
+        insert_tensor(draft.weights, name + ".wkv.weight", draft.weights.get(attn + ".wkv.weight"));
+        insert_tensor(draft.weights, name + ".kv_norm.weight", draft.weights.get(attn + ".kv_norm.weight"));
+    }
+    insert_tensor(draft.weights, mtp + "0.main_proj.weight",
+                  synth_array({cfg.hidden_size, 3 * cfg.hidden_size}, mx::bfloat16, 3502u, 0.08f));
+    insert_tensor(draft.weights, mtp + "0.main_norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    run(draft, 2048, 4732, 1, 1);
+    run(draft, 2048, 8192, 2, 2);
+    run(draft, 1024, 16384, 4, 13);
 
     // Dropping a pending lane must leave enough state to replay its peers'
     // original grids. A lagging lane can also force an early grouped flush.

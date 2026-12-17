@@ -15233,6 +15233,55 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_deferred_replay_restores_the_same_decode_frontier() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let model = TextModel::load_deepseek41(&fixture.0, 1, None).unwrap();
+        let tokens: Vec<u32> = (0..769).map(|i| 9 + i % 101).collect();
+        let open = || {
+            let mut session = model.session(1024).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session
+        };
+        let mut uninterrupted = open();
+        uninterrupted.start_text_prefill(tokens.clone()).unwrap();
+        let mut seed = loop {
+            if let Some(seed) = uninterrupted.prefill_step_greedy().unwrap() {
+                break seed;
+            }
+        };
+
+        let mut prefix = open();
+        prefix.start_text_prefill(tokens.clone()).unwrap();
+        assert_eq!(prefix.prefill_step_greedy().unwrap(), None);
+        assert_eq!(prefix.prefill_step_greedy().unwrap(), None);
+        let mut blocks = Vec::new();
+        let mut anchor = Vec::new();
+        prefix.export_snapshot(512, &[256, 512], true, |record| {
+            match record {
+                SnapshotRecord::Block { bytes, .. } => blocks.push(bytes.to_vec()),
+                SnapshotRecord::Anchor { bytes, .. } => anchor.extend_from_slice(bytes),
+            }
+            true
+        }).unwrap();
+
+        let mut restored = open();
+        let block_refs: Vec<_> = blocks.iter().map(Vec::as_slice).collect();
+        restored.start_text_prefill_restored(tokens, 512, &block_refs, &anchor).unwrap();
+        assert_eq!(restored.prefill_step_greedy().unwrap(), None);
+        assert_eq!(restored.prefill_step_greedy().unwrap(), Some(seed));
+        for _ in 0..8 {
+            let expected = uninterrupted.decode(seed).unwrap();
+            let actual = restored.decode(seed).unwrap();
+            assert_eq!(actual.token_id, expected.token_id);
+            assert_eq!(
+                actual.logits.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                expected.logits.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+            seed = expected.token_id;
+        }
+    }
+
+    #[test]
     fn deepseek41_prefill_chunk_sizes_have_distinct_cache_domains() {
         let weights = [0x43_u8; 32];
         let layout_1024 = TextLayout {

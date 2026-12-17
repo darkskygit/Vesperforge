@@ -56,6 +56,7 @@ struct ProfileTotals {
     uint64_t prompt_tokens = 0;
     uint64_t chunk_count = 0;
     uint64_t cone_replay_rows = 0;
+    uint64_t cone_replay_layer_rows = 0;
     uint64_t steps = 0;
     uint64_t total_verify_rows = 0;
     uint64_t committed_tokens = 0;

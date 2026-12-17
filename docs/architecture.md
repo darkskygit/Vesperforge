@@ -193,7 +193,10 @@ projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `shared_experts` and admitte
 batches keep exact projections. DSpark drafting, sampled lanes and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
-midpoint ring before a canonical anchor, decode or a savepoint. Set
+midpoint ring before a canonical anchor, decode or a savepoint. Each replay
+keeps the original cohort chunk grid and stops that chunk once every lane is
+outside the remaining layers' SWA and DSpark dependencies. A layer masks any
+gap before its first replayed chunk. Set
 `VESPERFORGE_DSV41_CONE=0` to evaluate the full trunk on every chunk for A/B
 comparison. DeepSeek anchors store the SWA rings, unfinished ratio-2 rows,
 Engram history and RNG state. Global attention blocks and anchors both carry a
