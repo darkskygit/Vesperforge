@@ -3,15 +3,27 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK, R_DECK_BTN, RectExt, TypeRole};
+use vf_gpui::theme::Color;
+
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK, RectExt, TypeRole};
 
 const FIELD_FOCUS_STROKE: f32 = 1.0;
+const FIELD_FOCUS_HALO: f32 = 2.0;
+/// The halo's centerline sits this far outside the field, so its inner edge meets the line's outer edge.
+const FIELD_FOCUS_HALO_OFFSET: f32 = (FIELD_FOCUS_STROKE + FIELD_FOCUS_HALO) * 0.5;
+const FIELD_FOCUS_HALO_ALPHA: f32 = 0.22;
+
+/// The one focus look of every text input: a full color line on the field and a faint halo
+/// outside it that touches the line. The halo keeps the field's corner, so its radius grows by its offset.
+fn field_focus(scene: &mut SceneBuilder, rect: Rect, ink: Color, radius: f32) {
+    scene.stroke_rect(rect, ink, FIELD_FOCUS_STROKE, radius, false);
+    scene.stroke_rect(rect.inset(-FIELD_FOCUS_HALO_OFFSET, -FIELD_FOCUS_HALO_OFFSET), ink.faded(FIELD_FOCUS_HALO_ALPHA),
+        FIELD_FOCUS_HALO, radius + FIELD_FOCUS_HALO_OFFSET, false);
+}
 
 pub(crate) fn text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, invalid: bool) {
-    let border = if invalid { pal.red } else { pal.accent };
     scene.fill_rect(rect, pal.bg1, R_CHIP);
-    scene.stroke_rect(rect, border, FIELD_FOCUS_STROKE, R_CHIP, false);
-    scene.stroke_rect(rect.inset(-2.0, -2.0), border.faded(0.22), 2.0, R_DECK_BTN, false);
+    field_focus(scene, rect, if invalid { pal.red } else { pal.accent }, R_CHIP);
 }
 
 pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, focused: bool, drop_target: bool, pulse: f32) {
@@ -19,7 +31,7 @@ pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect:
     if drop_target {
         scene.stroke_rect(rect, accent, 2.0, R_DECK, true);
     } else if focused {
-        scene.stroke_rect(rect, accent, 2.0, R_DECK, false);
+        field_focus(scene, rect, accent, R_DECK);
     } else {
         scene.stroke_rect(rect, pal.line2, HAIRLINE, R_DECK, false);
     }
@@ -181,6 +193,56 @@ mod tests {
                     if *face == rect && color == &expected.to_css()));
                 assert!(!frame.commands.iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRect { .. })));
             }
+        }
+    }
+
+    fn strokes(frame: &vf_gpui::scene::SceneFrame) -> Vec<(Rect, String, f32, f32, bool)> {
+        frame.commands.iter().filter_map(|cmd| match cmd {
+            DrawCommand::StrokeRect { rect, color, width, radius, dashed } => Some((*rect, color.clone(), *width, *radius, *dashed)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn focused_composer_and_text_field_share_one_line_and_halo() {
+        for pal in [Palette2026::light(), Palette2026::dark()] {
+            let line = pal.accent.to_css();
+            let halo = pal.accent.faded(0.22).to_css();
+            let deck = Rect::new(20.0, 20.0, 600.0, 120.0);
+            let mut scene = SceneBuilder::new(700.0, 200.0, 2.0);
+            deck_focus_ring(&mut scene, &pal, deck, true, false, 0.0);
+            assert_eq!(strokes(&scene.finish()), [
+                (deck, line.clone(), 1.0, R_DECK, false),
+                (deck.inset(-1.5, -1.5), halo.clone(), 2.0, R_DECK + 1.5, false),
+            ]);
+
+            let field = Rect::new(30.0, 30.0, 200.0, 28.0);
+            let mut scene = SceneBuilder::new(300.0, 100.0, 2.0);
+            text_field(&mut scene, &pal, field, false);
+            assert_eq!(strokes(&scene.finish()), [
+                (field, line, 1.0, R_CHIP, false),
+                (field.inset(-1.5, -1.5), halo, 2.0, R_CHIP + 1.5, false),
+            ]);
+        }
+    }
+
+    #[test]
+    fn composer_rest_drop_and_pulse_rings_keep_their_own_strokes() {
+        let pal = Palette2026::light();
+        let deck = Rect::new(20.0, 20.0, 600.0, 120.0);
+        let rest = (pal.line2, HAIRLINE, false);
+        for (focused, drop, pulse, expected) in [
+            (false, false, 0.0, vec![rest]),
+            (true, true, 0.0, vec![(pal.accent, 2.0, true)]),
+            (false, false, 1.0, vec![rest, (pal.accent.faded(0.60), 1.5, false)]),
+        ] {
+            let mut scene = SceneBuilder::new(700.0, 200.0, 2.0);
+            deck_focus_ring(&mut scene, &pal, deck, focused, drop, pulse);
+            let mut reference = SceneBuilder::new(700.0, 200.0, 2.0);
+            for (ink, width, dashed) in expected {
+                reference.stroke_rect(deck, ink, width, R_DECK, dashed);
+            }
+            assert_eq!(strokes(&scene.finish()), strokes(&reference.finish()));
         }
     }
 }

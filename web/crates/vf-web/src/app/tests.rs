@@ -548,7 +548,7 @@ fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
         let pal = Palette2026::for_mode(mode);
         let accent = pal.accent.to_css();
 
-        // Composer focused without modal or pause card: deck draws 2px accent ring.
+        // Composer focused without modal or pause card: deck draws the 1px accent field focus line.
         let mut app = VfWebApp::new(mode, true);
         app.composer.focused = true;
         let vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, false, false);
@@ -560,7 +560,7 @@ fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
         let deck_frame = scene.finish();
         assert!(deck_frame.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::StrokeRect { rect, color, width, dashed: false, .. }
-                if *rect == deck_rect && *color == accent && (*width - 2.0).abs() < 0.01)));
+                if *rect == deck_rect && *color == accent && (*width - 1.0).abs() < 0.01)));
 
         // Pause card owns focus: deck loses focus ring, PlanCard draws one outer ring (no button ring).
         app.fold.pause_focus = Some(crate::stream::PauseFocus::Plan(7));

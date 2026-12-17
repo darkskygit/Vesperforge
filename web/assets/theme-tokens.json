@@ -188,8 +188,8 @@
         "oklch": "oklch(0.772 0.115 263.8)"
       },
       "accent-fill": {
-        "hex": "#3A74F2",
-        "oklch": "oklch(0.591 0.199 263.1)"
+        "hex": "#3468DA",
+        "oklch": "oklch(0.547 0.184 263.2)"
       },
       "on-accent": {
         "hex": "#FFFFFF",
@@ -1407,8 +1407,8 @@
           "fg": "on-accent",
           "bg": "accent-fill",
           "fg_hex": "#FFFFFF",
-          "bg_hex": "#3A74F2",
-          "ratio": 4.23,
+          "bg_hex": "#3468DA",
+          "ratio": 5.07,
           "min": 4.0,
           "role": "text (primary button label, weight 500)",
           "pass": true

@@ -149,17 +149,17 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
 }
 
 /// Paint feedback on the visible face and register the independent pointer/touch target.
-fn activate(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: ButtonStyle, hit: ButtonHit<'_>, solid: bool) {
+fn activate(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: ButtonStyle, hit: ButtonHit<'_>) {
     let id = hit_id(&hit);
     if let Some((text, keycap)) = hit.tooltip {
         scene.tooltip(&id, text, keycap);
     }
     if !style.disabled {
         let motion = scene.motion(&id);
-        let (hover, press) = if solid {
-            (Color::rgba(255, 255, 255, 26), Color::rgba(0, 0, 0, 26))
-        } else {
-            (if style.tinted { pal.sel } else { pal.hover }, pal.sel)
+        let (hover, press) = match style.kind {
+            ButtonKind::Primary => (pal.accent_bg_hover, pal.accent_bg_press),
+            ButtonKind::Reversed => (Color::rgba(255, 255, 255, 26), Color::rgba(0, 0, 0, 26)),
+            ButtonKind::Secondary | ButtonKind::Ghost => (if style.tinted { pal.sel } else { pal.hover }, pal.sel),
         };
         let hover_alpha = motion.hover * (1.0 - motion.press);
         if hover_alpha > 0.001 {
@@ -184,7 +184,7 @@ pub fn button_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, styl
     let r = button_height(rect, style.size);
     let fg = button_fill(scene, pal, r, style);
     if let Some(hit) = hit {
-        activate(scene, pal, r, style, hit, matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed));
+        activate(scene, pal, r, style, hit);
     }
     (r, fg)
 }
@@ -508,8 +508,7 @@ pub(crate) fn page_icon_button(scene: &mut SceneBuilder, pal: &Palette2026, face
 ) {
     let style = style.compact();
     let fg = button_fill(scene, pal, face, style);
-    let solid = matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed);
-    activate(scene, pal, face, style, hit.tip(tooltip, None), solid);
+    activate(scene, pal, face, style, hit.tip(tooltip, None));
     let glyph = icon_rect(face, style.size);
     if let Some(icon) = icon {
         scene.icon(icon, glyph, fg, ICON_STROKE);
@@ -530,8 +529,8 @@ pub fn split_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, sty
     let fg = button_fill(scene, pal, r, style);
     let main_rect = Rect::new(r.x, r.y, r.w - 24.0, r.h);
     let end = Rect::new(main_rect.right(), r.y, 24.0, r.h);
-    activate(scene, pal, main_rect, style, main, true);
-    activate(scene, pal, end, style, split.tip("More approval options", None), true);
+    activate(scene, pal, main_rect, style, main);
+    activate(scene, pal, end, style, split.tip("More approval options", None));
     scene.fill_rect(Rect::new(end.x, end.y, 1.0, end.h), fg.faded(0.32), 0.0);
     scene.icon(IconId::ChevDown, icon_rect(end, ButtonSize::Compact), fg, ICON_STROKE);
     (main_rect, fg)
@@ -695,6 +694,29 @@ mod tests {
                 let frame = spec_frame(ButtonSpec::new(style, "Hand off now").meta(), Rect::new(0.0, 0.0, 96.0, 22.0), mode);
                 assert!(frame.commands.iter().any(|cmd| matches!(cmd,
                     DrawCommand::Text { text, color, .. } if text == "Hand off now" && *color == ink.to_css())));
+            }
+        }
+    }
+
+    #[test]
+    fn solid_buttons_paint_their_own_hover_and_press_washes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let rect = Rect::new(8.0, 8.0, 96.0, 28.0);
+            for (kind, hover, press) in [
+                (ButtonKind::Primary, pal.accent_bg_hover, pal.accent_bg_press),
+                (ButtonKind::Reversed, Color::rgba(255, 255, 255, 26), Color::rgba(0, 0, 0, 26)),
+            ] {
+                for (motion, wash) in [(ControlMotion { hover: 1.0, press: 0.0 }, hover), (ControlMotion { hover: 1.0, press: 1.0 }, press)] {
+                    let mut scene = SceneBuilder::new(120.0, 60.0, 2.0);
+                    scene.set_interaction([("send".to_owned(), motion)].into());
+                    button_face(&mut scene, &pal, rect, kind.style(), Some(ButtonHit::new("send", "")));
+                    let fills: Vec<_> = scene.finish().commands.iter().filter_map(|cmd| match cmd {
+                        DrawCommand::FillRect { color, .. } => Some(color.clone()),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(fills[1..], [wash.to_css()], "{mode:?}");
+                }
             }
         }
     }

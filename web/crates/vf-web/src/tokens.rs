@@ -102,6 +102,9 @@ pub struct Palette2026 {
     pub sel: Color,
     pub accent: Color,
     pub accent_bg: Color,
+    /// The wash a primary button lays over `accent_bg` on hover and on press.
+    pub accent_bg_hover: Color,
+    pub accent_bg_press: Color,
     pub accent_ink: Color,
     pub active: Color,
     pub accent_soft: Color,
@@ -176,6 +179,8 @@ impl Palette2026 {
             sel: Color::rgba(0, 0, 0, 17),
             accent,
             accent_bg: accent,
+            accent_bg_hover: Color::rgba(0, 0, 0, 20),
+            accent_bg_press: Color::rgba(0, 0, 0, 41),
             accent_ink: Color::rgb(0x1D, 0x4E, 0xD8),
             active: accent,
             accent_soft: Color::rgba(0x24, 0x63, 0xEB, 26),
@@ -235,7 +240,9 @@ impl Palette2026 {
             hover: Color::rgba(255, 255, 255, 13),
             sel: Color::rgba(255, 255, 255, 22),
             accent,
-            accent_bg: Color::rgb(0x3A, 0x74, 0xF2),
+            accent_bg: Color::rgb(0x34, 0x68, 0xDA),
+            accent_bg_hover: Color::rgba(255, 255, 255, 13),
+            accent_bg_press: Color::rgba(0, 0, 0, 26),
             accent_ink: Color::rgb(0x8F, 0xB4, 0xFF),
             active: accent,
             accent_soft: Color::rgba(0x6B, 0x9D, 0xFF, 41),
@@ -439,4 +446,69 @@ fn month_day_from_unix_days(z: i64) -> (u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT_MIN: f64 = 4.5;
+
+    /// `wash` laid over the opaque `base` at its own alpha.
+    fn over(wash: Color, base: Color) -> Color {
+        Color::rgb(wash.r, wash.g, wash.b).mix(base, f32::from(wash.a) / 255.0)
+    }
+
+    #[test]
+    fn blue_text_and_primary_button_labels_meet_text_contrast() {
+        let white = Color::rgb(255, 255, 255);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let soft = |base| over(pal.accent_soft, base);
+            let soft_bases: [(&str, Color); 3] = match mode {
+                ThemeMode::Light => [
+                    ("accent_ink on soft over bg1", pal.bg1),
+                    ("accent_ink on soft over bg0", pal.bg0),
+                    ("accent_ink on soft over float", pal.float),
+                ],
+                ThemeMode::Dark => [
+                    ("accent_ink on soft over bg1", pal.bg1),
+                    ("accent_ink on soft over raised", pal.raised),
+                    ("accent_ink on soft over float", pal.float),
+                ],
+            };
+            let mut cases = vec![
+                ("white on primary at rest", white, pal.accent_bg),
+                ("white on primary hover", white, over(pal.accent_bg_hover, pal.accent_bg)),
+                ("white on primary press", white, over(pal.accent_bg_press, pal.accent_bg)),
+                ("link on bg0", pal.link, pal.bg0),
+                ("link on bg1", pal.link, pal.bg1),
+                ("link on bg2", pal.link, pal.bg2),
+                ("link on raised", pal.link, pal.raised),
+                ("link on float", pal.link, pal.float),
+                ("accent_ink on float_2", pal.accent_ink, pal.float_2),
+            ];
+            cases.extend(soft_bases.map(|(name, base)| (name, pal.accent_ink, soft(base))));
+            for (case, fg, bg) in cases {
+                let ratio = fg.contrast_ratio(bg);
+                assert!(ratio >= TEXT_MIN, "{mode:?} {case}: {ratio:.2} < {TEXT_MIN}");
+            }
+        }
+    }
+
+    #[test]
+    fn primary_button_states_match_the_specified_fills() {
+        for (mode, rest, hover, press) in [
+            (ThemeMode::Light, "#2463EB", "#215BD9", "#1E53C5"),
+            (ThemeMode::Dark, "#3468DA", "#3E70DC", "#2F5DC4"),
+        ] {
+            let pal = Palette2026::for_mode(mode);
+            assert_eq!(
+                [pal.accent_bg, over(pal.accent_bg_hover, pal.accent_bg), over(pal.accent_bg_press, pal.accent_bg)]
+                    .map(Color::to_hex),
+                [rest, hover, press],
+                "{mode:?}",
+            );
+        }
+    }
 }

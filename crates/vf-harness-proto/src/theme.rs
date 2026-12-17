@@ -1229,7 +1229,7 @@ mod tests {
             (ThemeMode::Dark, "paper", "#151618"),
             (ThemeMode::Dark, "card-raised", "#232528"),
             (ThemeMode::Dark, "accent", "#6B9DFF"),
-            (ThemeMode::Dark, "accent-fill", "#3A74F2"),
+            (ThemeMode::Dark, "accent-fill", "#3468DA"),
             (ThemeMode::Dark, "err", "#F47067"),
         ];
         for (mode, token, hex) in cases {
