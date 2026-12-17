@@ -1394,6 +1394,8 @@ pub struct ClientState {
     pub branches: BTreeMap<String, Branch>,
     pub(crate) tree_rev: u64,
     pub(crate) turn_summaries: BTreeMap<i64, TurnSummary>,
+    /// Speed sums over every model call of the session, as the kernel reports them.
+    pub(crate) session_speed: Option<vf_harness_proto::session::SpeedTotals>,
     pub nodes: BTreeMap<i64, Node>,
     pub execs: BTreeMap<i64, ExecOverlay>,
     external_approval_call: Option<i64>,
@@ -1534,6 +1536,7 @@ impl ClientState {
             branches: BTreeMap::new(),
             tree_rev: 0,
             turn_summaries: BTreeMap::new(),
+            session_speed: None,
             nodes: BTreeMap::new(),
             execs: BTreeMap::new(),
             approval_scope_tags: BTreeMap::new(),
@@ -1793,6 +1796,7 @@ impl ClientState {
         self.nodes.clear();
         self.tree_rev = 0;
         self.turn_summaries.clear();
+        self.session_speed = None;
         self.wait_for = None;
         self.plan = None;
         self.pending_questions.clear();
@@ -2099,6 +2103,7 @@ impl ClientState {
         let questions = snap.questions;
         let review = snap.review;
         let turn_summaries = snap.turn_summaries;
+        let session_speed = snap.session_speed;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -2117,6 +2122,7 @@ impl ClientState {
             models: Vec::new(),
         });
         self.turn_summaries = turn_summaries.into_iter().map(|s| (s.turn_node_id, s)).collect();
+        self.session_speed = session_speed;
         self.jobs = snap.jobs.into_iter().map(|job| (job.job_id.clone(), job)).collect();
         self.stage_layout_saved = stage_layout;
         self.usage = context
@@ -2563,11 +2569,17 @@ impl ClientState {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                session_speed,
                 ..
             } => {
-                if !self.matches_session(&session_uid)
-                    || self.active_branch_id() != Some(branch_id.as_str())
-                {
+                if !self.matches_session(&session_uid) {
+                    return;
+                }
+                // The sums cover the whole session, so a call on any branch moves them.
+                if session_speed.is_some() {
+                    self.session_speed = session_speed;
+                }
+                if self.active_branch_id() != Some(branch_id.as_str()) {
                     return;
                 }
                 self.usage = Some((used, size));
@@ -4885,6 +4897,7 @@ mod tests {
             jobs: Vec::new(),
             review: None,
             turn_summaries: Vec::new(),
+            session_speed: None,
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -4950,6 +4963,7 @@ mod tests {
                 prefill_tok_s: None,
                 decode_ms: None,
                 decode_tok_s: None,
+                session_speed: None,
             },
         });
         assert_eq!(st.usage, Some((1200, Some(8192))));
@@ -5124,6 +5138,7 @@ mod tests {
             jobs: Vec::new(),
             review: None,
             turn_summaries: Vec::new(),
+            session_speed: None,
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5319,6 +5334,7 @@ mod tests {
             jobs: Vec::new(),
             review: None,
             turn_summaries: Vec::new(),
+            session_speed: None,
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {

@@ -167,6 +167,70 @@ pub struct UsageView {
     pub decode_tok_s: Option<f32>,
 }
 
+/// Token weighted speed sums over model calls. A call adds its prefill pair only when it
+/// prefilled tokens in measured time, and its decode pair only when it wrote tokens in measured
+/// time, so each rate divides tokens by the time those same tokens took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedTotals {
+    /// Prompt tokens the engine prefilled, without tokens read from the cache.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub prefill_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub prefill_ms: u64,
+    /// Output tokens.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub decode_tokens: u64,
+    /// Time from the first output token to the last one.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub decode_ms: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+impl SpeedTotals {
+    /// Adds one model call.
+    pub fn add_call(&mut self, prefill_tokens: u64, prefill_ms: u64, tokens_out: u64, decode_ms: u64) {
+        if prefill_tokens > 0 && prefill_ms > 0 {
+            self.prefill_tokens = self.prefill_tokens.saturating_add(prefill_tokens);
+            self.prefill_ms = self.prefill_ms.saturating_add(prefill_ms);
+        }
+        if tokens_out > 0 && decode_ms > 0 {
+            self.decode_tokens = self.decode_tokens.saturating_add(tokens_out);
+            self.decode_ms = self.decode_ms.saturating_add(decode_ms);
+        }
+    }
+
+    /// `None` when no call added a pair.
+    pub fn nonzero(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
+    /// Prefill tokens per second, rounded to one decimal.
+    pub fn prefill_tok_s(&self) -> Option<f64> {
+        rate_tok_s(self.prefill_tokens, self.prefill_ms)
+    }
+
+    /// Decode tokens per second, rounded to one decimal.
+    pub fn decode_tok_s(&self) -> Option<f64> {
+        rate_tok_s(self.decode_tokens, self.decode_ms)
+    }
+}
+
+fn rate_tok_s(tokens: u64, ms: u64) -> Option<f64> {
+    (tokens > 0 && ms > 0).then(|| (tokens as f64 / (ms as f64 / 1000.0) * 10.0).round() / 10.0)
+}
+
+impl std::ops::AddAssign for SpeedTotals {
+    fn add_assign(&mut self, rhs: Self) {
+        self.prefill_tokens = self.prefill_tokens.saturating_add(rhs.prefill_tokens);
+        self.prefill_ms = self.prefill_ms.saturating_add(rhs.prefill_ms);
+        self.decode_tokens = self.decode_tokens.saturating_add(rhs.decode_tokens);
+        self.decode_ms = self.decode_ms.saturating_add(rhs.decode_ms);
+    }
+}
+
 /// Read-only team membership metadata attached when a session belongs to a team.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberDetailMeta {
@@ -581,6 +645,9 @@ pub struct PathSnapshot<P = Value> {
     /// Per-turn telemetry and file change summaries along this branch path.
     #[serde(default)]
     pub turn_summaries: Vec<TurnSummary>,
+    /// Speed sums over every model call of the session, on any branch and before any compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_speed: Option<SpeedTotals>,
 }
 
 #[cfg(test)]
@@ -636,6 +703,38 @@ mod tests {
         let _: KeybindingSpec = roundtrip(json!({
             "command":"example","chord":{"mod_primary":true,"key":"N"}
         }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn speed_totals_pair_each_rate_weigh_by_tokens_and_omit_zero_fields() -> Result<(), serde_json::Error> {
+        assert_eq!(serde_json::to_value(SpeedTotals::default())?, json!({}));
+        assert_eq!(
+            serde_json::to_value(SpeedTotals { decode_tokens: 7, ..SpeedTotals::default() })?,
+            json!({"decode_tokens": 7})
+        );
+        assert_eq!(serde_json::from_value::<SpeedTotals>(json!({}))?, SpeedTotals::default());
+        assert_eq!(SpeedTotals::default().nonzero(), None);
+        // `(prefill_tokens, prefill_ms, tokens_out, decode_ms)` of each call.
+        let mut speed = SpeedTotals::default();
+        for (prefill_tokens, prefill_ms, tokens_out, decode_ms) in [
+            (200, 1_000, 50, 500),
+            (40_000, 10_000, 4_000, 80_000),
+            (0, 900, 0, 700),
+            (300, 0, 20, 0),
+        ] {
+            speed.add_call(prefill_tokens, prefill_ms, tokens_out, decode_ms);
+        }
+        let expected = SpeedTotals { prefill_tokens: 40_200, prefill_ms: 11_000, decode_tokens: 4_050, decode_ms: 80_500 };
+        assert_eq!(speed, expected);
+        // A mean of the two rates would give 2,100 tok/s prefill. The sums follow the long call.
+        assert_eq!((speed.prefill_tok_s(), speed.decode_tok_s()), (Some(3654.5), Some(50.3)));
+        let mut twice = speed;
+        twice += speed;
+        assert_eq!((twice.prefill_tok_s(), twice.decode_tok_s()), (speed.prefill_tok_s(), speed.decode_tok_s()));
+        let path: PathSnapshot = serde_json::from_value(json!({"addr":{"session":"example","branch":"main"},"rev":1}))?;
+        assert_eq!(path.session_speed, None);
+        assert!(serde_json::to_value(&path)?.get("session_speed").is_none());
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ use vf_harness_proto::tree::{
     ToolApprovalSource, TreeNavigateMode, TreeNavigatePlacement, TreeNavigatePreview,
     TreeNavigateRequest, TurnDetailView,
 };
+use vf_harness_proto::session::SpeedTotals;
 use vf_harness_proto::workspace::GitFileStatus;
 
 type ScriptedReply = Box<dyn FnOnce(ModelRequest) -> Result<ModelTurn, ModelError> + Send>;
@@ -429,8 +430,29 @@ async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_det
     assert_eq!(ts1.cache_write, 10);
     assert_eq!(ts1.tool_count, 2);
     assert_eq!(ts1.changed_files, vec!["notes.txt".to_owned()]);
-    assert!(ts1.prefill_tok_s.is_some());
-    assert!(ts1.decode_tok_s.is_some());
+    // Both steps of turn 1 measured prefill and decode, so their sums pair tokens with time.
+    let turn1_speed = SpeedTotals { prefill_tokens: 170, prefill_ms: 150, decode_tokens: 75, decode_ms: 800 };
+    assert_eq!(ts1.speed, Some(turn1_speed));
+    assert_eq!((ts1.prefill_tok_s, ts1.decode_tok_s), (Some(1133.3), Some(93.8)));
+    assert_eq!((ts1.prefill_tok_s, ts1.decode_tok_s), (turn1_speed.prefill_tok_s(), turn1_speed.decode_tok_s()));
+    // Turn 2 measured no time, so it adds nothing and shows no rate.
+    let ts2 = &snap2.turn_summaries[1];
+    assert_eq!((ts2.speed, ts2.prefill_tok_s, ts2.decode_tok_s), (None, None, None));
+    assert_eq!(snap2.session_speed, Some(turn1_speed));
+    // Each usage event carries the session sums after its own call.
+    let mut stmt = conn
+        .prepare(
+            "SELECT json_extract(payload_json, '$.ev.session_speed') FROM change_log
+             WHERE json_extract(payload_json, '$.ev.type') = 'usage_updated' ORDER BY seq",
+        )
+        .unwrap();
+    let live: Vec<Option<SpeedTotals>> = stmt
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .unwrap()
+        .map(|raw| raw.unwrap().map(|raw| serde_json::from_str(&raw).unwrap()))
+        .collect();
+    let step1 = SpeedTotals { prefill_tokens: 120, prefill_ms: 100, decode_tokens: 45, decode_ms: 500 };
+    assert_eq!(live, [Some(step1), Some(turn1_speed), Some(turn1_speed), Some(turn1_speed)]);
 
     // Verify TurnDetailView for Turn 1 returns untruncated output AND exact Turn 1 GitFileDiff
     // even though Turn 2 completely overwrote notes.txt on disk!

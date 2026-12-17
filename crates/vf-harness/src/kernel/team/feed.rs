@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::kernel::{TeamSignal, KernelError, SessionKernel, path_input, tree};
 use vf_harness_proto::events::{ServerEvent, TeamPreset};
+use vf_harness_proto::session::SpeedTotals;
 use vf_harness_proto::tree::{Node, SessionAddr};
 
 /// Posts each part of a snapshot shows at most, newest kept.
@@ -136,6 +137,17 @@ fn wave_started_ms(conn: &Connection, team: i64, archived: bool) -> Result<Optio
     Ok(wave_start)
 }
 
+/// Speed sums of every member session of `team`, retired members included, in one query.
+fn member_speeds(conn: &Connection, team: i64) -> Result<HashMap<i64, SpeedTotals>, KernelError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.session_id, {} FROM member m JOIN generation g ON g.session_id = m.session_id
+         WHERE m.team_id = ?1 GROUP BY m.session_id",
+        tree::SPEED_SUMS
+    ))?;
+    let rows = stmt.query_map([team], |row| Ok((row.get::<_, i64>(0)?, tree::speed_columns(row, 1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let lead = lead_of(conn, team)?;
     let (last_seq, receive_external, lead_title, preset, archived, workspace): (
@@ -170,6 +182,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let mut members = Vec::new();
     let mut member_contexts = Vec::new();
     let mut wait_for = Vec::new();
+    let speeds = member_speeds(conn, team)?;
     {
         let mut stmt = conn.prepare_cached(
             "SELECT s.id, s.uid, s.title, m.status, m.wait_for, r.id, r.epoch, r.status,
@@ -241,6 +254,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 context_effective: None,
                 role: row.get(9)?,
                 brief_summary,
+                speed: speeds.get(&session_id).copied().and_then(SpeedTotals::nonzero),
                 ..MemberView::default()
             });
         }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vf_harness_proto::{
     events::{ApprovalId, ApprovalSource, RunProgressStage}, models::Effort,
     plan::{AskUserQuestion, AskUserRequest, PlanItem, PlanSnapshot},
-    session::{ApprovalView, ModelSelection, RunFailure, RunView},
+    session::{ApprovalView, ModelSelection, RunFailure, RunView, SpeedTotals},
     tree::{BlobRef, Branch, Node, NodeKind, SiblingTurnRef, TurnSummary},
     workspace::{GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind},
 };
@@ -399,10 +399,15 @@ impl FixturePath {
             let id = if index + 1 == turn.sibling_idx { turn.node_id } else { -((index + 1) as i64) };
             SiblingTurnRef { turn_node_id: id, leaf_node_id: id, branch_id: None }
         }).collect();
+        let speed = demo_speed(receipt.prefill_tok_s, receipt.decode_tok_s);
+        if let Some(speed) = speed {
+            *self.snap.session_speed.get_or_insert(DEMO_EARLIER_SPEED) += speed;
+        }
         self.snap.turn_summaries.push(TurnSummary {
             turn_node_id: turn.node_id, tip_node_id: self.snap.head.unwrap_or(turn.node_id),
             prompt_tokens: 100, cache_read: u64::from(receipt.cached_percent.unwrap_or(0)),
-            prefill_tok_s: receipt.prefill_tok_s, decode_tok_s: receipt.decode_tok_s, siblings,
+            prefill_tok_s: speed.and_then(|s| s.prefill_tok_s()), decode_tok_s: speed.and_then(|s| s.decode_tok_s()),
+            speed, siblings,
             ..Default::default()
         });
     }
@@ -3312,6 +3317,23 @@ struct StreamStepRow {
     detail: String,
 }
 
+/// Model calls of the session before the shown turns, such as compacted ones.
+const DEMO_EARLIER_SPEED: SpeedTotals =
+    SpeedTotals { prefill_tokens: 22_000, prefill_ms: 12_000, decode_tokens: 2_800, decode_ms: 62_000 };
+
+/// Speed sums that reproduce a receipt's rates over ten seconds of prefill and of decode.
+fn demo_speed(prefill: Option<f64>, decode: Option<f64>) -> Option<SpeedTotals> {
+    let tokens = |rate: Option<f64>| rate.map_or(0, |r| (r * 10.0).round() as u64);
+    let (prefill_tokens, decode_tokens) = (tokens(prefill), tokens(decode));
+    SpeedTotals {
+        prefill_tokens,
+        prefill_ms: if prefill_tokens > 0 { 10_000 } else { 0 },
+        decode_tokens,
+        decode_ms: if decode_tokens > 0 { 10_000 } else { 0 },
+    }
+    .nonzero()
+}
+
 /// A finished turn's receipt with fixed figures.
 fn demo_receipt(duration_ms: u64, prefill: Option<f64>, decode: Option<f64>, cached: Option<u8>) -> TurnReceipt {
     TurnReceipt {
@@ -4027,7 +4049,11 @@ mod workbench_tests {
                 if anchor == "viewer:scrim" {
                     checked.commands.clear();
                 }
-                assert_chrome_copy_whitelist(&checked, Some(region), &data, allowed);
+                // The context popover always ends with its `Speed` group.
+                let speed = ["Speed", "Session", "Last turn", "Prefill", "Decode", "Tokens"];
+                let allowed: Vec<&str> = allowed.iter().copied()
+                    .chain(speed.into_iter().filter(|_| anchor == "composer:usage_popover")).collect();
+                assert_chrome_copy_whitelist(&checked, Some(region), &data, &allowed);
                 // The copy this slice removed stays gone anywhere on the page.
                 let all = texts_of(&frame.scene);
                 for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::rollback::FileRollbackDiffLine;
-use vf_harness_proto::session::BranchSummary;
+use vf_harness_proto::session::{BranchSummary, SpeedTotals};
 use vf_harness_proto::tree::{
     BlobRef, Branch, Node, NodeKind, SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES, SessionAddr,
     SessionTreeView, SiblingTurnRef, TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES, ToolApprovalSource,
@@ -916,6 +916,35 @@ fn load_changed_files_by_call(
     Ok(map)
 }
 
+/// The four `SpeedTotals` sums over `generation g`, paired as `SpeedTotals::add_call` pairs them.
+pub(crate) const SPEED_SUMS: &str = "
+    COALESCE(SUM(CASE WHEN g.prefill_tokens > 0 AND g.prefill_ms > 0 THEN g.prefill_tokens END), 0),
+    COALESCE(SUM(CASE WHEN g.prefill_tokens > 0 AND g.prefill_ms > 0 THEN g.prefill_ms END), 0),
+    COALESCE(SUM(CASE WHEN g.tokens_out > 0 AND g.decode_ms > 0 THEN g.tokens_out END), 0),
+    COALESCE(SUM(CASE WHEN g.tokens_out > 0 AND g.decode_ms > 0 THEN g.decode_ms END), 0)";
+
+/// Reads the `SPEED_SUMS` columns that start at `first`.
+pub(crate) fn speed_columns(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SpeedTotals> {
+    let sum = |at: usize| -> rusqlite::Result<u64> {
+        Ok(u64::try_from(row.get::<_, i64>(first + at)?).unwrap_or(0))
+    };
+    Ok(SpeedTotals {
+        prefill_tokens: sum(0)?,
+        prefill_ms: sum(1)?,
+        decode_tokens: sum(2)?,
+        decode_ms: sum(3)?,
+    })
+}
+
+/// Speed sums over every model call of the session. Compaction and rollback keep generation
+/// rows, so the sums cover turns that left the path.
+pub(crate) fn session_speed(conn: &Connection, session_id: i64) -> Result<Option<SpeedTotals>, KernelError> {
+    let speed = conn
+        .prepare_cached(&format!("SELECT {SPEED_SUMS} FROM generation g WHERE g.session_id = ?1"))?
+        .query_row([session_id], |row| speed_columns(row, 0))?;
+    Ok(speed.nonzero())
+}
+
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
@@ -955,10 +984,7 @@ fn summarize_turn_slice(
     let mut cache_read = 0u64;
     let mut cache_write = 0u64;
     let mut ttft_ms: Option<u64> = None;
-    let mut prefill_tokens_sum = 0u64;
-    let mut prefill_ms_sum = 0u64;
-    let mut decode_tokens_sum = 0u64;
-    let mut decode_ms_sum = 0u64;
+    let mut speed = SpeedTotals::default();
     let mut duration_ms = 0u64;
     let mut tool_count = 0u32;
     let mut changed_files: Vec<String> = Vec::new();
@@ -981,19 +1007,12 @@ fn summarize_turn_slice(
             if ttft_ms.is_none() {
                 ttft_ms = g.ttft_ms;
             }
-            if let (Some(pt), Some(pm)) = (g.prefill_tokens, g.prefill_ms)
-                && pm > 0
-            {
-                prefill_tokens_sum = prefill_tokens_sum.saturating_add(pt);
-                prefill_ms_sum = prefill_ms_sum.saturating_add(pm);
-            }
-            if let Some(dm) = g.decode_ms
-                && dm > 0
-                && g.tokens_out > 0
-            {
-                decode_tokens_sum = decode_tokens_sum.saturating_add(g.tokens_out);
-                decode_ms_sum = decode_ms_sum.saturating_add(dm);
-            }
+            speed.add_call(
+                g.prefill_tokens.unwrap_or(0),
+                g.prefill_ms.unwrap_or(0),
+                g.tokens_out,
+                g.decode_ms.unwrap_or(0),
+            );
             let step_dur = g.duration_ms.unwrap_or_else(|| {
                 g.prefill_ms
                     .unwrap_or(0)
@@ -1028,8 +1047,9 @@ fn summarize_turn_slice(
         cache_read,
         cache_write,
         ttft_ms,
-        prefill_tok_s: rate_tok_s(prefill_tokens_sum, prefill_ms_sum),
-        decode_tok_s: rate_tok_s(decode_tokens_sum, decode_ms_sum),
+        prefill_tok_s: speed.prefill_tok_s(),
+        decode_tok_s: speed.decode_tok_s(),
+        speed: speed.nonzero(),
         duration_ms,
         tool_count,
         changed_files,

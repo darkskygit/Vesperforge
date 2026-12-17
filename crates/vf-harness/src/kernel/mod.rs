@@ -4235,6 +4235,7 @@ impl SessionKernel {
                     jobs: self.session_jobs(conn, s.id)?,
                     turn_summaries,
                     last_seq,
+                    session_speed: tree::session_speed(conn, s.id)?,
                 },
                 s.workspace_root,
             ))

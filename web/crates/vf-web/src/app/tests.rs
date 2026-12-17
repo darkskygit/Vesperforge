@@ -1762,6 +1762,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
 
     app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -2010,6 +2011,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
 
     assert!(app.dialogs.is_open());
@@ -2116,6 +2118,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     };
 
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
@@ -2690,6 +2693,7 @@ fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
                 prefill_tok_s: None,
                 decode_ms: None,
                 decode_tok_s: None,
+                session_speed: None,
             },
         });
         assert_eq!(app.telemetry.cached_percent, percent);
@@ -3756,6 +3760,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
     let rule = vf_harness_proto::events::SessionRuleView {
         id: "cmd:cargo test".to_owned(),
@@ -5568,6 +5573,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
     assert!(app.state.plan_is_pending());
 
@@ -5760,6 +5766,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
 
     // Pending `ask_user` triggers AwayMark::Waiting (`●`).
@@ -5883,6 +5890,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
 
     // Directly shows "Answer" placeholder when allow_custom is true.
@@ -8519,6 +8527,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
         jobs: Vec::new(),
         review: None,
         turn_summaries: Vec::new(),
+        session_speed: None,
     });
     let solo_items = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/mem", false);
     assert!(solo_items.iter().any(|i| i.label == "/memory"));
@@ -8663,7 +8672,7 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
             branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
             wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
-            workspace: None, member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
+            workspace: None, member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(), session_speed: None,
         });
         app.state.apply_server_event(ServerEventEnvelope {
             seq: 2,
@@ -8933,7 +8942,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
             branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
             wired_limit_bytes: None, selection: None, context: None, can_sign_out: None, steer: Vec::new(), branch_map: Vec::new(),
-            workspace: ws.map(str::to_owned), member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
+            workspace: ws.map(str::to_owned), member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(), session_speed: None,
         });
         app.state.apply_server_event(ServerEventEnvelope {
             seq: 2,

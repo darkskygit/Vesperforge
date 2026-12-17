@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use vf_harness_proto::team::{
     TeamActivityKind, TeamDiffStats, TeamMemberActivity, TeamMemberActivityUpdate,
 };
+use vf_harness_proto::session::SpeedTotals;
 use vf_harness_proto::tree::SessionAddr;
 
 use crate::kernel::driver::RunStart;
-use crate::kernel::{SessionKernel, TeamSignal, db, lock};
+use crate::kernel::{SessionKernel, TeamSignal, db, lock, tree};
 
 #[derive(Clone)]
 struct Pulse {
@@ -40,6 +41,7 @@ impl Pulses {
         run: i64,
         activity: Option<(TeamActivityKind, &str)>,
         stats: Option<TeamDiffStats>,
+        speed: Option<SpeedTotals>,
     ) -> Option<TeamMemberActivityUpdate> {
         let mut states = lock(&self.states);
         let pulse = states
@@ -53,6 +55,7 @@ impl Pulses {
                     member: name.to_owned(),
                     activity: None,
                     diff_stats: TeamDiffStats::default(),
+                    speed: None,
                 },
             });
         if pulse.run > run {
@@ -83,6 +86,7 @@ impl Pulses {
         if let Some(stats) = stats {
             pulse.update.diff_stats = stats;
         }
+        pulse.update.speed = speed;
         (previous != pulse.update).then(|| pulse.update.clone())
     }
 }
@@ -98,16 +102,18 @@ impl SessionKernel {
         if addr.branch != "main" {
             return;
         }
-        if let Ok(Some((team, name))) = self.with_db(|conn| {
+        if let Ok(Some((team, name, speed))) = self.with_db(|conn| {
             use rusqlite::OptionalExtension as _;
-            Ok(conn.query_row(
+            let member = conn.query_row(
                 "SELECT m.team_id, CASE WHEN t.lead_session_id = s.id THEN 'lead' ELSE s.title END
                  FROM member m JOIN team t ON t.id = m.team_id JOIN session s ON s.id = m.session_id
                  WHERE m.session_id = ?1",
                 [start.session_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            ).optional()?)
+            ).optional()?;
+            let Some((team, name)) = member else { return Ok(None) };
+            Ok(Some((team, name, tree::session_speed(conn, start.session_id)?)))
         }) {
-            if let Some(update) = self.inner.team_pulses.set(team, &addr.session, &name, start.run_id, activity, stats) {
+            if let Some(update) = self.inner.team_pulses.set(team, &addr.session, &name, start.run_id, activity, stats, speed) {
                 self.inner.bus.teams.send(&team, || TeamSignal::Pulse(update));
             }
         }

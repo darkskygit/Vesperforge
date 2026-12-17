@@ -739,6 +739,7 @@ mod tests {
                         prefill_tok_s: None,
                         decode_ms: None,
                         decode_tok_s: None,
+                        session_speed: None,
                     },
                 )
                 .unwrap();

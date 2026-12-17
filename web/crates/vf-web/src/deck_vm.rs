@@ -286,6 +286,30 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
         hard: ctx.and_then(|c| c.hard),
         cache,
         running,
+        speed: speed_section(app),
+    }
+}
+
+/// A single session reads the kernel's session sums. A team adds the sums of every member,
+/// the lead and retired members included. `Last turn` is the newest turn on the path with a
+/// measured call, the turn whose receipt shows rates.
+pub(crate) fn speed_section(app: &VfWebApp) -> crate::deck_popovers::SpeedSection {
+    let session = match &app.team {
+        Some(team) => team
+            .snapshot
+            .members
+            .iter()
+            .filter_map(|member| member.speed)
+            .reduce(|mut sum, speed| {
+                sum += speed;
+                sum
+            }),
+        None => app.state.session_speed,
+    };
+    crate::deck_popovers::SpeedSection {
+        session,
+        last_turn: app.state.active_branch_path().into_iter().rev()
+            .find_map(|node| app.state.turn_summaries.get(&node.id)?.speed),
     }
 }
 
@@ -382,3 +406,6 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
     None
 }
 
+
+#[cfg(test)]
+mod speed_tests;

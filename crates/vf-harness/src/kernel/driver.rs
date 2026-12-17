@@ -3306,6 +3306,7 @@ impl SessionKernel {
                         prefill_tok_s,
                         decode_ms,
                         decode_tok_s,
+                        session_speed: tree::session_speed(tx, start.session_id)?,
                     },
                 )?);
             }

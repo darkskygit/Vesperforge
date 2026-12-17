@@ -284,6 +284,9 @@ pub struct TurnSummary {
     pub prefill_tok_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_tok_s: Option<f64>,
+    /// The speed sums behind `prefill_tok_s` and `decode_tok_s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<crate::session::SpeedTotals>,
     pub duration_ms: u64,
     pub tool_count: u32,
     #[serde(default)]

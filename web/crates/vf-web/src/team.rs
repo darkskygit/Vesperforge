@@ -434,6 +434,7 @@ impl TeamState {
                 {
                     member.activity = pulse.subject.activity.clone();
                     member.diff_stats = pulse.subject.diff_stats;
+                    member.speed = pulse.subject.speed.or(member.speed);
                 }
                 self.note_run_starts();
                 return false;

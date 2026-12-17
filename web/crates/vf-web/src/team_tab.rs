@@ -538,7 +538,35 @@ pub(crate) fn preview_header(
             0.0,
         );
     }
-    title.bottom() + if subbar { 40.0 } else { 0.0 }
+    let top = title.bottom() + if subbar { 40.0 } else { 0.0 };
+    let speed = team.snapshot.members.iter().find(|m| m.session == uid).and_then(|m| m.speed);
+    speed.map_or(top, |speed| member_speed(scene, pal, measure, speed, Rect::new(body.x, top, body.w, MEMBER_SPEED_H)))
+}
+
+/// Height of a member's `Prefill` and `Decode` rows under the detail header.
+const MEMBER_SPEED_H: f32 = 53.0;
+
+/// The member's token weighted `Prefill` and `Decode` rates over all of its model calls, with
+/// the same cells as the context popover's `Session` column. Returns the bottom.
+fn member_speed(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    speed: vf_harness_proto::session::SpeedTotals,
+    r: Rect,
+) -> f32 {
+    let label_tm = TypeRole::Meta.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let cells = crate::deck_popovers::speed_cells(Some(speed));
+    for (row, (label, value)) in ["Prefill", "Decode"].iter().zip(&cells).enumerate() {
+        let y = r.y + 9.0 + 18.0 * row as f32;
+        scene.text(r.x + 16.0, y, *label, pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+        let w = measure.measure_width(value, meta_tm.size, true);
+        let fg = if value == crate::deck_popovers::NO_SPEED { pal.fg3 } else { pal.fg1 };
+        scene.text(r.right() - 16.0 - w, y, value.as_str(), fg, meta_tm.size, label_tm.line_height, true, FontWeight::Regular, false, None);
+    }
+    crate::menu::menu_separator(scene, pal, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), r.bottom() - 5.0);
+    r.bottom()
 }
 
 pub(crate) fn changes(

@@ -594,3 +594,91 @@ async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollbac
     assert_eq!(streamed_posts, 3);
     assert_eq!(main, ["post", "run_closed", "member_retired"]);
 }
+
+#[tokio::test]
+async fn speed_sums_cover_every_call_of_each_member_and_the_session() {
+    use vf_harness_proto::session::SpeedTotals;
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, addrs, mut conn) = sessions(dir.path(), 3).await;
+    let [lead, worker, retired] = [0, 1, 2].map(|index| id_of(&conn, &addrs[index].session));
+    let start = append(&mut conn, lead, "tool_call", "", json!({"tool": "start_member"}));
+    let prompt = append(&mut conn, lead, "user", "Count the files.", Value::Null);
+    // `(session, prefill_tokens, prefill_ms, tokens_out, decode_ms)`. A NULL prefill is a full
+    // cache hit, and a zero time is a call the engine did not measure.
+    let calls: [(i64, Option<i64>, i64, i64, i64); 7] = [
+        (lead, Some(200), 1_000, 50, 500),
+        (lead, Some(40_000), 10_000, 4_000, 80_000),
+        (worker, Some(1_000), 500, 100, 2_000),
+        (worker, None, 300, 0, 400),
+        (worker, Some(700), 0, 60, 0),
+        (retired, Some(3_000), 1_000, 300, 6_000),
+        (retired, Some(0), 200, 10, 100),
+    ];
+    let gens = db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![worker, lead, start],
+        )?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node, status)
+             VALUES (?1, 1, ?2, ?3, 'exited')",
+            params![retired, lead, start],
+        )?;
+        let mut gens = Vec::new();
+        for (session, prefill_tokens, prefill_ms, tokens_out, decode_ms) in calls {
+            tx.execute(
+                "INSERT INTO generation (session_id, registry_rev, provider, protocol, model,
+                     tokens_out, prefill_tokens, prefill_ms, decode_ms)
+                 VALUES (?1, 1, 'local', 'responses', 'fixture', ?2, ?3, ?4, ?5)",
+                params![session, tokens_out, prefill_tokens, prefill_ms, decode_ms],
+            )?;
+            gens.push(tx.last_insert_rowid());
+        }
+        Ok(gens)
+    })
+    .unwrap();
+    // Only the first lead call stays on the path. The long call left it, as after a rollback
+    // or a compaction, and still counts for the session.
+    let reply = append(&mut conn, lead, "assistant", "Two files.", Value::Null);
+    db::write_tx(&mut conn, |tx| {
+        tx.execute("UPDATE node SET gen_id = ?1 WHERE id = ?2", params![gens[0], reply])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let short = SpeedTotals { prefill_tokens: 200, prefill_ms: 1_000, decode_tokens: 50, decode_ms: 500 };
+    let lead_speed = SpeedTotals { prefill_tokens: 40_200, prefill_ms: 11_000, decode_tokens: 4_050, decode_ms: 80_500 };
+    let path = kernel.snapshot(&addrs[0]).unwrap();
+    assert_eq!(path.session_speed, Some(lead_speed));
+    // The sums weigh by tokens: the long call pulls the rate far from the short call's rate.
+    assert_eq!((lead_speed.prefill_tok_s(), short.prefill_tok_s()), (Some(3654.5), Some(200.0)));
+    assert_eq!((lead_speed.decode_tok_s(), short.decode_tok_s()), (Some(50.3), Some(100.0)));
+    let turn = path.turn_summaries.iter().find(|turn| turn.turn_node_id == prompt).unwrap();
+    assert_eq!(turn.speed, Some(short));
+    assert_eq!((turn.prefill_tok_s, turn.decode_tok_s), (short.prefill_tok_s(), short.decode_tok_s()));
+
+    let team = kernel.team_snapshot(1).unwrap();
+    let speeds: Vec<_> = team
+        .members
+        .iter()
+        .map(|member| (member.session.as_str(), member.status.as_str(), member.speed))
+        .collect();
+    let worker_speed = SpeedTotals { prefill_tokens: 1_000, prefill_ms: 500, decode_tokens: 100, decode_ms: 2_000 };
+    let retired_speed = SpeedTotals { prefill_tokens: 3_000, prefill_ms: 1_000, decode_tokens: 310, decode_ms: 6_100 };
+    assert_eq!(
+        speeds,
+        [
+            (addrs[0].session.as_str(), "active", Some(lead_speed)),
+            (addrs[1].session.as_str(), "active", Some(worker_speed)),
+            (addrs[2].session.as_str(), "exited", Some(retired_speed)),
+        ]
+    );
+    for (index, speed) in [lead_speed, worker_speed, retired_speed].into_iter().enumerate() {
+        assert_eq!(kernel.snapshot(&addrs[index]).unwrap().session_speed, Some(speed));
+    }
+}

@@ -5,6 +5,7 @@ use crate::jobs::JobView;
 use crate::layout::StageLayoutRef;
 use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use crate::review::ReviewView;
+use crate::session::SpeedTotals;
 use crate::rollback::{FileRollbackOutcomeEntry, FileRollbackSelection};
 use crate::tree::{ExecStatus, Node, OpId, SessionAddr, TurnSiblingsUpdate, TurnSummary};
 
@@ -199,6 +200,9 @@ pub enum ServerEvent {
         decode_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decode_tok_s: Option<f32>,
+        /// Speed sums over every model call of the session, this one included.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_speed: Option<SpeedTotals>,
     },
     ApprovalRequested {
         session_uid: String,
@@ -874,6 +878,7 @@ mod tests {
                 prefill_tok_s: Some(12_800.0),
                 decode_ms: Some(10_240),
                 decode_tok_s: Some(100.0),
+                session_speed: None,
             },
             ServerEvent::ApprovalRequested {
                 session_uid: "s1".to_owned(),

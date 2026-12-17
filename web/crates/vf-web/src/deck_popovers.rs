@@ -5,6 +5,7 @@ use vf_gpui::text::TextMeasurer;
 
 use crate::deck::DeckMenu;
 use crate::launchpad::{ModelResidency, draw_half_dot};
+use vf_harness_proto::session::SpeedTotals;
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, icon_button};
 use crate::ui::{block_hits, hit};
@@ -63,6 +64,18 @@ pub struct ContextPopover {
     /// The `Cached` line. `None` before the first model call and while the cache is unknown.
     pub cache: Option<CacheLine>,
     pub running: bool,
+    /// The `Speed` group under a hairline.
+    pub speed: SpeedSection,
+}
+
+/// Token weighted rates of the whole session and of its last turn. A `None` column has no
+/// measured model call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeedSection {
+    /// Every model call of the session. In a team, every call of the lead and all members.
+    pub session: Option<SpeedTotals>,
+    /// The newest turn on the path with a measured call, the same sums as its receipt line.
+    pub last_turn: Option<SpeedTotals>,
 }
 
 /// What the next request finds in the context cache.
@@ -78,11 +91,12 @@ pub enum CacheLine {
 
 impl ContextPopover {
     pub fn height(&self) -> f32 {
-        match (self.window, self.cache) {
+        let context = match (self.window, self.cache) {
             (None, _) => 38.0,
             (Some(_), None) => 86.0,
             (Some(_), Some(_)) => 104.0,
-        }
+        };
+        context + SPEED_H
     }
 }
 
@@ -348,6 +362,7 @@ fn draw_context_popover(
         // Without a window there is no fraction, no line and nothing to pick.
         let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
         scene.text(hx, pop.y + 9.0, &used, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+        draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
         return;
     };
     let ctx_s = format!("{}%", (ctx.fraction * 100.0).round() as u32);
@@ -412,6 +427,86 @@ fn draw_context_popover(
 
     if let Some(line) = ctx.cache {
         draw_cache_line(scene, pal, measurer, pop, line);
+    }
+    draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
+}
+
+/// Height of the `Speed` group: the hairline, a header row and three rows.
+const SPEED_H: f32 = 88.0;
+const SPEED_ROW_H: f32 = 18.0;
+const SPEED_COL_GAP: f32 = 16.0;
+/// A cell without a measured call.
+pub(crate) const NO_SPEED: &str = "\u{2013}";
+
+/// The `Prefill`, `Decode` and `Tokens` cells of one column.
+pub(crate) fn speed_cells(speed: Option<SpeedTotals>) -> [String; 3] {
+    let prefill = speed
+        .and_then(|s| s.prefill_tok_s())
+        .map_or_else(|| NO_SPEED.to_owned(), |r| format!("{} tok/s", crate::pulse::format_prefill_rate(r as f32)));
+    let decode = speed
+        .and_then(|s| s.decode_tok_s())
+        .map_or_else(|| NO_SPEED.to_owned(), |r| format!("{r:.1} tok/s"));
+    let side = |n: u64| if n == 0 { NO_SPEED.to_owned() } else { crate::composer::format_tokens(n) };
+    let tokens = match speed {
+        Some(s) if s.prefill_tokens > 0 || s.decode_tokens > 0 => {
+            format!("{} / {}", side(s.prefill_tokens), side(s.decode_tokens))
+        }
+        _ => NO_SPEED.to_owned(),
+    };
+    [prefill, decode, tokens]
+}
+
+/// Which columns fit in `inner_w` beside the row labels. `Last turn` leaves first.
+pub(crate) fn speed_columns_fit(label_w: f32, session_w: f32, last_w: f32, inner_w: f32) -> bool {
+    label_w + SPEED_COL_GAP + session_w + SPEED_COL_GAP + last_w <= inner_w
+}
+
+/// The `Speed` group at the bottom of the popover: `Session` and `Last turn` columns of
+/// right aligned tabular figures under a hairline.
+fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, pop: Rect, speed: &SpeedSection) {
+    let label_tm = TypeRole::Meta.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let top = pop.bottom() - SPEED_H;
+    let (left, right) = (pop.x + 12.0, pop.right() - 12.0);
+    crate::menu::menu_separator(scene, pal, Rect::new(left - 8.0, top, right - left + 16.0, SPEED_H), top - 4.0);
+    let labels = ["Speed", "Prefill", "Decode", "Tokens"];
+    let session = speed_cells(speed.session);
+    let last = speed_cells(speed.last_turn);
+    let col_w = |head: &str, cells: &[String; 3]| {
+        cells
+            .iter()
+            .map(|c| measurer.measure_width(c, meta_tm.size, true))
+            .fold(measurer.measure_width(head, label_tm.size, false), f32::max)
+    };
+    let label_w = labels
+        .iter()
+        .map(|l| measurer.measure_width(l, label_tm.size, false))
+        .fold(0.0, f32::max);
+    let session_w = col_w("Session", &session);
+    let last_w = col_w("Last turn", &last);
+    let show_last = speed_columns_fit(label_w, session_w, last_w, right - left);
+    let session_right = if show_last { right - last_w - SPEED_COL_GAP } else { right };
+    let y0 = top + 9.0;
+    for (row, label) in labels.iter().enumerate() {
+        let y = y0 + SPEED_ROW_H * row as f32;
+        scene.text(left, y, *label, pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+        let mut cell = |text: &str, col_right: f32, head: bool| {
+            let (size, mono) = if head { (label_tm.size, false) } else { (meta_tm.size, true) };
+            let w = measurer.measure_width(text, size, mono);
+            let fg = if head || text == NO_SPEED { pal.fg3 } else { pal.fg1 };
+            scene.text(col_right - w, y, text, fg, size, label_tm.line_height, mono, FontWeight::Regular, false, None);
+        };
+        if row == 0 {
+            cell("Session", session_right, true);
+            if show_last {
+                cell("Last turn", right, true);
+            }
+        } else {
+            cell(&session[row - 1], session_right, false);
+            if show_last {
+                cell(&last[row - 1], right, false);
+            }
+        }
     }
 }
 

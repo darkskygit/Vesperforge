@@ -82,6 +82,9 @@ pub struct TeamMemberView {
     pub patch_state: TeamPatchState,
     #[serde(default)]
     pub has_copy: bool,
+    /// Speed sums over every model call of the member session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<crate::session::SpeedTotals>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,4 +291,6 @@ pub struct TeamMemberActivityUpdate {
     pub member: String,
     pub activity: Option<TeamMemberActivity>,
     pub diff_stats: TeamDiffStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<crate::session::SpeedTotals>,
 }
