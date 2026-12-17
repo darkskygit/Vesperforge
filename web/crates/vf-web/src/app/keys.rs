@@ -182,6 +182,7 @@ impl VfWebApp {
                 && let Some(ov) = self.state.execs.get(&cid)
                 && ov.session_rule.is_some()
                 && let Some(approval) = &self.focused_approval
+                && self.approval_allow_visible_in_last_frame(approval)
                 && let Some(intent) = self.approval_intent(approval, ApprovalDecision::AllowSession)
             {
                 self.fold.split_menu_for = None;
@@ -548,6 +549,7 @@ impl VfWebApp {
                     Some(CardFocusItem::AllowOnce) => {
                         if self.card_focused_for_500ms(cid)
                             && let Some(approval) = &self.focused_approval
+                            && self.approval_allow_visible_in_last_frame(approval)
                             && let Some(intent) =
                                 self.approval_intent(approval, ApprovalDecision::Allow)
                         {
@@ -608,6 +610,7 @@ impl VfWebApp {
                     return (true, intents);
                 }
                 if let Some(approval) = &self.focused_approval
+                    && self.approval_allow_visible_in_last_frame(approval)
                     && let Some(intent) = self.approval_intent(approval, ApprovalDecision::Allow)
                 {
                     intents.push(intent);
@@ -729,6 +732,16 @@ impl VfWebApp {
         match self.focused_card_at_ms {
             Some((id, at_ms)) if id == cid => self.now_ms.saturating_sub(at_ms) >= 500,
             _ => false,
+        }
+    }
+
+    pub(super) fn approval_allow_visible_in_last_frame(&self, approval: &ApprovalId) -> bool {
+        match &self.last_frame {
+            Some(frame) => {
+                let target = format!("{}:{}", approval.call_node_id, approval.fingerprint);
+                frame.hit_regions.iter().any(|r| r.action == "approval:allow_once" && r.payload == target)
+            }
+            None => true,
         }
     }
 

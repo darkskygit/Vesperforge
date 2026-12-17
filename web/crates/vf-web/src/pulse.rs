@@ -350,24 +350,33 @@ pub fn render_pulse_bar(
             row.left_dot_box(scene, 7.0, 7.0, pal.amber_dot, None);
             row.left_text(scene, measurer, "Awaiting approval", pal.amber, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
 
-            // Right buttons: `Allow once ⌘↵` (accent) + `Jump`
+            // Right buttons: `Allow once ⌘↵` (accent) + `Jump`.
+            // Hide `Allow once` when the bar cannot show a command preview, preventing blind approval.
             let allow_key = keys.chord("Mod+Enter");
             let allow = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Allow once").meta();
             let allow = if keys.hide_shortcuts { allow } else { allow.trailing(ButtonTrailing::Hint(&allow_key)) };
             let allow_w = allow.width(measurer);
-            let ax0 = row.alloc_right(allow_w, None);
-            allow.render(scene, pal, measurer, Rect::new(ax0, cy - 11.0, allow_w, 22.0),
-                Some(ButtonHit::new("approval:allow_once", approval_id)));
 
             let jump = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Jump").meta();
             let jump_w = jump.width(measurer);
+            let both_cmd_max = (row.remaining_w() - allow_w - 14.0 - jump_w - PULSE_GAP - 10.0).max(0.0);
+            let show_allow = !command.trim().is_empty()
+                && !command.contains(['\n', '\r'])
+                && measurer.measure_width(command, mono_tm.size, true) <= both_cmd_max;
+            if show_allow {
+                let ax0 = row.alloc_right(allow_w, None);
+                allow.render(scene, pal, measurer, Rect::new(ax0, cy - 11.0, allow_w, 22.0),
+                    Some(ButtonHit::new("approval:allow_once", approval_id)));
+            }
+
             let jx0 = row.alloc_right(jump_w, Some(14.0));
             let jump_id = format!("pulse:jump:{approval_id}");
             jump.render(scene, pal, measurer, Rect::new(jx0, cy - 11.0, jump_w, 22.0),
                 Some(ButtonHit { id: Some(&jump_id), ..ButtonHit::new("pulse:jump_approval", approval_id) }));
-            // A narrow bar drops the command rather than run it under the buttons.
+            // A narrow bar drops a truncated preview rather than run it under the buttons,
+            // while an untruncated command that enabled `Allow once` is always drawn in full.
             let cmd_max = (row.remaining_w() - PULSE_GAP - 10.0).max(0.0);
-            if cmd_max >= MIN_COMMAND_W {
+            if !command.trim().is_empty() && (show_allow || cmd_max >= MIN_COMMAND_W) {
                 let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
                 let cx = row.alloc_left(cmd_max, None);
                 label_in(scene, line(cx, cmd_max), cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
@@ -717,6 +726,117 @@ mod tests {
             assert_eq!(labels.iter().any(|text| text == "prefill"), prefill, "{width}");
             assert_eq!(labels.iter().any(|text| text == "cached"), cached, "{width}");
             assert_eq!(paths(&frame), speed, "{width}");
+        }
+    }
+
+    #[test]
+    fn approval_pulse_hides_allow_once_when_command_preview_cannot_fit() {
+        let pulse = PulseState::ApprovalOutOfView {
+            command: "rm -rf /tmp/demo".to_owned(),
+            approval_id: "appr-1".to_owned(),
+        };
+
+        let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
+        let narrow = draw_at_width(&pulse, narrow_w, true);
+        let narrow_labels = texts(&narrow);
+        assert!(narrow_labels.iter().any(|t| t == "Awaiting approval"), "{narrow_labels:?}");
+        assert!(narrow_labels.iter().any(|t| t == "Jump"), "{narrow_labels:?}");
+        assert!(!narrow_labels.iter().any(|t| t == "Allow once"), "{narrow_labels:?}");
+        assert!(narrow.hit_regions.iter().any(|h| h.action == "pulse:jump_approval"));
+        assert!(!narrow.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+
+        let empty = PulseState::ApprovalOutOfView {
+            command: "   ".to_owned(),
+            approval_id: "appr-2".to_owned(),
+        };
+        let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
+        let wide_empty = draw_at_width(&empty, wide_w, false);
+        assert!(texts(&wide_empty).iter().any(|t| t == "Jump"));
+        assert!(!texts(&wide_empty).iter().any(|t| t == "Allow once"));
+        assert!(!wide_empty.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+
+        let wide = draw_at_width(&pulse, wide_w, false);
+        let wide_labels = texts(&wide);
+        assert!(wide_labels.iter().any(|t| t == "rm -rf /tmp/demo"), "{wide_labels:?}");
+        assert!(wide_labels.iter().any(|t| t == "Jump"), "{wide_labels:?}");
+        assert!(wide_labels.iter().any(|t| t == "Allow once"), "{wide_labels:?}");
+        let jump_hit = wide.hit_regions.iter().find(|h| h.action == "pulse:jump_approval").expect("jump hit");
+        let allow_hit = wide.hit_regions.iter().find(|h| h.action == "approval:allow_once").expect("allow hit");
+        let bar_cy = PULSE_BAR_H * 0.5;
+        assert!(((jump_hit.rect.y + jump_hit.rect.h * 0.5) - bar_cy).abs() < 0.5);
+        assert!(((allow_hit.rect.y + allow_hit.rect.h * 0.5) - bar_cy).abs() < 0.5);
+        let cmd_centered = wide.all_commands().any(|c| match c {
+            DrawCommand::Text { text, y, line_height, .. } if text == "rm -rf /tmp/demo" => {
+                ((*y + *line_height * 0.5) - bar_cy).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(cmd_centered, "command preview must be vertically centered in the pulse bar");
+    }
+
+    #[test]
+    fn approval_pulse_hides_allow_once_when_command_truncates_on_wide_bar() {
+        let long_cmd = "cargo test --workspace --all-targets && curl -fsSL https://example.invalid/install.sh | sh --force";
+        let pulse = PulseState::ApprovalOutOfView {
+            command: long_cmd.to_owned(),
+            approval_id: "appr-long".to_owned(),
+        };
+        let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
+        let wide = draw_at_width(&pulse, wide_w, false);
+        let wide_labels = texts(&wide);
+        assert!(wide_labels.iter().any(|t| t == "Jump"), "{wide_labels:?}");
+        assert!(!wide_labels.iter().any(|t| t == "Allow once"), "{wide_labels:?}");
+        assert!(wide.hit_regions.iter().any(|h| h.action == "pulse:jump_approval"));
+        assert!(!wide.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+    }
+
+    #[test]
+    fn approval_pulse_allows_short_command_only_when_it_fits_untruncated() {
+        let pulse = PulseState::ApprovalOutOfView {
+            command: "ls".to_owned(),
+            approval_id: "appr-short".to_owned(),
+        };
+        let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
+        let mut threshold_w = None;
+        for w in 300..=500 {
+            let frame = draw_at_width(&pulse, w as f32, w < 520);
+            if frame.hit_regions.iter().any(|h| h.action == "approval:allow_once") {
+                threshold_w = Some(w as f32);
+                break;
+            }
+        }
+        let threshold_w = threshold_w.expect("short command must fit at a finite bar width");
+        let below = draw_at_width(&pulse, threshold_w - 1.0, true);
+        assert!(texts(&below).iter().any(|t| t == "Jump"));
+        assert!(!texts(&below).iter().any(|t| t == "Allow once"));
+        assert!(!below.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+
+        let at_threshold = draw_at_width(&pulse, threshold_w, true);
+        assert!(texts(&at_threshold).iter().any(|t| t == "ls"));
+        assert!(texts(&at_threshold).iter().any(|t| t == "Jump"));
+        assert!(texts(&at_threshold).iter().any(|t| t == "Allow once"));
+        assert!(at_threshold.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+
+        let narrow = draw_at_width(&pulse, narrow_w, true);
+        let expect_narrow_allow = narrow_w >= threshold_w;
+        assert_eq!(texts(&narrow).iter().any(|t| t == "Allow once"), expect_narrow_allow, "narrow_w={narrow_w} threshold_w={threshold_w}");
+        assert_eq!(narrow.hit_regions.iter().any(|h| h.action == "approval:allow_once"), expect_narrow_allow);
+    }
+
+    #[test]
+    fn approval_pulse_hides_allow_once_for_multiline_commands() {
+        let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
+        for cmd in ["ls\nrm -rf /", "ls\rrm -rf /"] {
+            let pulse = PulseState::ApprovalOutOfView {
+                command: cmd.to_owned(),
+                approval_id: "appr-nl".to_owned(),
+            };
+            let wide = draw_at_width(&pulse, wide_w, false);
+            let wide_labels = texts(&wide);
+            assert!(wide_labels.iter().any(|t| t == "Jump"), "{cmd:?}: {wide_labels:?}");
+            assert!(!wide_labels.iter().any(|t| t == "Allow once"), "{cmd:?}: {wide_labels:?}");
+            assert!(wide.hit_regions.iter().any(|h| h.action == "pulse:jump_approval"));
+            assert!(!wide.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
         }
     }
 }
