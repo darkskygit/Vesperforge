@@ -502,11 +502,9 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
     const int n = w.shape(0);
     const int fast = fast_flag_for(k, params.bits);
     // For wide g64 Q8 decode, share activation prescaling across two output rows.
-    // Smaller output projections also benefit at lower lane counts.
-    if (params.bits == 8 && params.group_size == 64 && fast == 1 && n >= 576) {
+    if (params.bits == 8 && params.group_size == 64 && fast == 1 && n >= 1024) {
         const bool wide = lanes == 32 || (lanes == 16 && n <= 5120);
-        const bool small = n == 576 && (lanes == 2 || lanes == 4 || lanes == 8);
-        if (wide || small) {
+        if (wide) {
             return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                    8, 2, std::min(lanes, 4));
         }
@@ -520,10 +518,20 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
                                sg, rps, 2);
     }
     if (lanes <= 4) {
-        const int rps = (n >= 1024) ? 2 : 1;
-        const int sg = (n >= 1024) ? 2 : 1;
+        const int rps = (n >= 128) ? 2 : 1;
+        const int sg = (lanes >= 3 && n >= 8192) ? 4 : ((n >= 128) ? 2 : 1);
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                sg, rps, lanes);
+    }
+    if (lanes == 5 &&
+        ((params.bits == 4 && fast == 0 && n >= 1024) ||
+         (params.bits == 8 && fast == 1 && k <= 4096 && (n >= 5120 || n == 128)))) {
+        return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                               4, 2, 5);
+    }
+    if (lanes == 8 && params.bits == 4 && fast == 0 && n >= 1024 && n <= 8192) {
+        return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                               4, 2, 4);
     }
     const int sg = (n >= 256) ? 4 : 2;
     const int tile_r = pick_stream_tile(lanes);

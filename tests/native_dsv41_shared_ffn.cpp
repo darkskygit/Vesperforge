@@ -497,8 +497,39 @@ void run_parity_tests() {
             throw std::runtime_error("project_shared_w13_swiglu must bypass at W=1");
         }
         auto x2 = make_distinct_lanes_bf16(2, 512, 14005u);
-        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x2, sp, 7.0f, true, false)) {
-            throw std::runtime_error("project_shared_w13_swiglu must bypass at W=2");
+        auto got2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x2, sp, 7.0f, true, false);
+        if (!got2) {
+            throw std::runtime_error("project_shared_w13_swiglu must dispatch 4-bit at W=2");
+        }
+        assert_zero_ulp("weights_dispatch_b4_W2", run_stock_w13_swiglu(x2, w1, w3, 64, 4, 7.0f), *got2);
+        auto x3 = make_distinct_lanes_bf16(3, 512, 14006u);
+        auto got3 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights, x3, sp, 7.0f, true, false);
+        if (!got3) {
+            throw std::runtime_error("project_shared_w13_swiglu must dispatch 4-bit at W=3");
+        }
+        assert_zero_ulp("weights_dispatch_b4_W3", run_stock_w13_swiglu(x3, w1, w3, 64, 4, 7.0f), *got3);
+
+        vf::Weights weights8;
+        auto w1_8 = make_quant_linear(128, 512, 64, 8, 14011u);
+        auto w3_8 = make_quant_linear(128, 512, 64, 8, 14012u);
+        weights8.tensors.emplace(sp + ".w1.weight", w1_8.w);
+        weights8.tensors.emplace(sp + ".w1.scales", w1_8.s);
+        weights8.tensors.emplace(sp + ".w1.biases", w1_8.b);
+        weights8.tensors.emplace(sp + ".w3.weight", w3_8.w);
+        weights8.tensors.emplace(sp + ".w3.scales", w3_8.s);
+        weights8.tensors.emplace(sp + ".w3.biases", w3_8.b);
+        weights8.overrides[sp + ".w1"] = {64, 8};
+        weights8.overrides[sp + ".w3"] = {64, 8};
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x1, sp, 7.0f, true, false)) {
+            throw std::runtime_error("project_shared_w13_swiglu must bypass 8-bit at W=1");
+        }
+        auto got8_2 = vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x2, sp, 7.0f, true, false);
+        if (!got8_2) {
+            throw std::runtime_error("project_shared_w13_swiglu must dispatch 8-bit at W=2");
+        }
+        assert_zero_ulp("weights_dispatch_b8_W2", run_stock_w13_swiglu(x2, w1_8, w3_8, 64, 8, 7.0f), *got8_2);
+        if (vf::dsv41::shared_ffn::project_shared_w13_swiglu(weights8, x3, sp, 7.0f, true, false)) {
+            throw std::runtime_error("project_shared_w13_swiglu must bypass 8-bit at W=3");
         }
     }
 

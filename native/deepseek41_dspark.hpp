@@ -643,11 +643,11 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
         const std::string lp = dspark_key(prefix, "mtp." + std::to_string(s));
         const std::string ap = lp + ".attn";
 
-        auto attn_mix = hc_mixes(h, weights.get(lp + ".hc_attn_fn"),
-                                 weights.get(lp + ".hc_attn_scale"),
-                                 weights.get(lp + ".hc_attn_base"), stage_cfg, exact_lanes);
-        auto x_attn = rms_norm(hc_pre(h, pre_mix),
-                               weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+        auto [attn_mix, x_attn] = hc_mixes_and_pre_norm(
+            h, weights.get(lp + ".hc_attn_fn"),
+            weights.get(lp + ".hc_attn_scale"),
+            weights.get(lp + ".hc_attn_base"),
+            pre_mix, weights.get(lp + ".attn_norm.weight"), stage_cfg, exact_lanes);
 
         auto qr = rms_norm(decode_linear(weights, x_attn, ap + ".wq_a", exact_lanes),
                            weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
@@ -914,11 +914,11 @@ inline std::vector<DsparkProposal> propose_dspark_block_batch(
         const std::string lp = dspark_key(prefix, "mtp." + std::to_string(s));
         const std::string ap = lp + ".attn";
 
-        auto attn_mix = hc_mixes(h, weights.get(lp + ".hc_attn_fn"),
-                                 weights.get(lp + ".hc_attn_scale"),
-                                 weights.get(lp + ".hc_attn_base"), stage_cfg, exact_lanes);
-        auto x_attn = rms_norm(hc_pre(h, pre_mix),
-                               weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+        auto [attn_mix, x_attn] = hc_mixes_and_pre_norm(
+            h, weights.get(lp + ".hc_attn_fn"),
+            weights.get(lp + ".hc_attn_scale"),
+            weights.get(lp + ".hc_attn_base"),
+            pre_mix, weights.get(lp + ".attn_norm.weight"), stage_cfg, exact_lanes);
 
         auto qr = rms_norm(decode_linear(weights, x_attn, ap + ".wq_a", exact_lanes),
                            weights.get(ap + ".q_norm.weight"), cfg.norm_eps);

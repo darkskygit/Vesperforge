@@ -621,7 +621,7 @@ void test_mxfp8_shapes_parity() {
         auto w = mx::contiguous(q[0]);
         auto sc = mx::contiguous(q[1]);
         mx::eval(w, sc);
-        for (int width : {1, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
+        for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
             auto x = make_distinct_lanes_bf16(width, s.k, 7850u + static_cast<uint64_t>(width));
             mx::eval(x);
             std::vector<array> ref_lanes;
@@ -765,7 +765,7 @@ void test_woa8_special_codes_parity() {
         mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
     mx::eval(w_u32, sc_u8, w_bf16);
 
-    for (int width : {1, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
+    for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 5100u + static_cast<uint64_t>(width)),
                              {width, groups, k});
         mx::eval(x);

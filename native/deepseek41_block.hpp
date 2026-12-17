@@ -673,7 +673,7 @@ struct HcMixAndPreNorm {
     Array x_norm;
 };
 
-// Single-dispatch fused hc_mixes + hc_pre_norm for narrow decode batches (1 <= N <= 4).
+// Single-dispatch fused hc_mixes + hc_pre_norm for narrow decode batches (1 <= N <= 8).
 // Falls back to separate hc_mixes + hc_pre_norm for wider batches and non-production shapes.
 inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
                                              const Array& hc_fn,
@@ -687,7 +687,7 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
     constexpr int dim = 5120;
     constexpr int k_dim = hc * dim;
     const int n = validate_hc_mixes_inputs(h, hc_fn, hc_scale, hc_base, cfg);
-    if (n <= 0 || n > 4 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
+    if (n <= 0 || n > 8 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
         mx::default_device() != mx::Device::gpu ||
         h.dtype() != mx::bfloat16 ||
         (pre_in.dtype() != mx::bfloat16 && pre_in.dtype() != mx::float32) ||

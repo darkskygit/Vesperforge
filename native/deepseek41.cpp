@@ -403,11 +403,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         *tap_out = fold_tap_mean_bf16(h);
     }
 
-    auto attn_mix = hc_mixes(h, model.weights.get(lp + ".hc_attn_fn"),
-                             model.weights.get(lp + ".hc_attn_scale"),
-                             model.weights.get(lp + ".hc_attn_base"), cfg, exact_lanes);
-    auto x_attn = hc_pre_norm(h, pre_mix_in,
-                              model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+    auto [attn_mix, x_attn] = hc_mixes_and_pre_norm(
+        h, model.weights.get(lp + ".hc_attn_fn"),
+        model.weights.get(lp + ".hc_attn_scale"),
+        model.weights.get(lp + ".hc_attn_base"),
+        pre_mix_in, model.weights.get(lp + ".attn_norm.weight"), cfg, exact_lanes);
 
     profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";

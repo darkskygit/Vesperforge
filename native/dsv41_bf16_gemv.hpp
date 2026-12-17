@@ -540,22 +540,7 @@ for (int r = 0; r < RPS; ++r) {
 }
 
 const int valid_rows = min(RPS, N_OUT - base_row);
-if (RPS == 1 && W_LANES > 4) {
-    for (int k = lid; k < k4; k += 32) {
-        const int gcol = k >> 3;
-        const uint32_t word = w_base[size_t(k)];
-        const float s = woa_decode_e8m0_f(sc_base[size_t(gcol)]);
-        const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
-        #pragma unroll
-        for (int l = 0; l < W_LANES; ++l) {
-            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
-            acc[0][l] += float(wv.x) * xv.x;
-            acc[0][l] += float(wv.y) * xv.y;
-            acc[0][l] += float(wv.z) * xv.z;
-            acc[0][l] += float(wv.w) * xv.w;
-        }
-    }
-} else if (valid_rows == RPS) {
+if (valid_rows == RPS) {
     for (int k = lid; k < k4; k += 32) {
         float4 xv[W_LANES];
         #pragma unroll
@@ -775,8 +760,8 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
             false,
             {})[0];
     }
-    const int sg = (lanes == 1) ? 1 : 2;
-    const int rps = (lanes <= 4) ? 2 : 1;
+    const int sg = (lanes == 1) ? 1 : ((lanes >= 3) ? 4 : 2);
+    const int rps = 2;
     const int rows_per_tg = sg * rps;
     const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
     ++woa8_calls;

@@ -81,7 +81,7 @@ array stock_m1_reference(const array& x, const array& w, const array& scales,
 
 void test_matrix_0ulp() {
     int cases = 0;
-    const std::vector<int> widths = {2, 3, 4, 7, 9, 12, 16, 20, 32, 64};
+    const std::vector<int> widths = {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 32, 64};
     const std::vector<int> groups = {32, 64, 128};
     const std::vector<int> bits_list = {4, 8};
 
@@ -159,21 +159,22 @@ void test_matrix_0ulp() {
 
     // Production projection shapes and additional output sizes and K alignment.
     const std::vector<CaseShape> prod_shapes = {
-        {1536, 5120},   // wq_a
-        {16384, 1536},  // wq_b
-        {576, 5120},    // wkv
-        {1536, 8192},   // wo_a
-        {5120, 1536},   // wo_b
-        {5120, 2048},   // shared_w2
+        {128, 512},     // indexer.wk
+        {512, 5120},    // wkv / comp.wkv
+        {1280, 5120},   // wq_a
+        {32768, 1280},  // wq_b (4-bit FAST=0)
+        {1024, 4096},   // wo_a per-group
+        {5120, 8192},   // wo_b
+        {5120, 2048},
         {3072, 1536},
-        {5120, 2304},
+        {5120, 2304},   // shared_w2 (4-bit FAST=0)
     };
     for (const auto& sp : prod_shapes) {
         for (int bits : {4, 8}) {
             auto wf = make_values(sp.n, sp.k, mx::bfloat16, sp.n + sp.k + bits);
             auto q = mx::quantize(wf, 64, bits);
             mx::eval(q);
-            for (int r : {2, 4, 8, 12, 16, 32}) {
+            for (int r : {2, 3, 4, 5, 6, 8, 12, 16, 32}) {
                 auto x = (r == 4) ? make_2b_offset_slice(r, sp.k, r + sp.n)
                                   : make_values(r, sp.k, mx::bfloat16, r * 17 + sp.n);
                 auto got = vf::dsv41::affine_gemv::project(x, q[0], q[1], q[2], Quant{64, bits});

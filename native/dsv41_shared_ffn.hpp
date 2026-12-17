@@ -348,9 +348,9 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
                                                       float swiglu_limit,
                                                       bool exact_lanes,
                                                       bool use_verify_nax) {
-    // Production dispatch starts at W >= 4 where fused w1+w3+SwiGLU beats row_exact_qmv
-    // across both 4-bit and 8-bit without W=1/W=2 encoder-switch regressions.
-    if (!enabled() || !exact_lanes || use_verify_nax || x.ndim() != 2 || x.shape(0) < 4) {
+    // Production dispatch starts at W >= 2 for 4-bit and W == 2 or W >= 4 for 8-bit,
+    // bypassing W == 1 (stock M=1 qmv_fast wins) and 8-bit W == 3 (unfused affine_gemv wins).
+    if (!enabled() || !exact_lanes || use_verify_nax || x.ndim() != 2 || x.shape(0) < 2) {
         return std::nullopt;
     }
     const std::string k1 = sp + ".w1";
@@ -365,6 +365,9 @@ inline std::optional<Array> project_shared_w13_swiglu(const Weights& weights,
     const auto q1 = weights.quant(k1);
     const auto q3 = weights.quant(k3);
     if (q1.group_size != q3.group_size || q1.bits != q3.bits) {
+        return std::nullopt;
+    }
+    if (q1.bits == 8 && x.shape(0) == 3) {
         return std::nullopt;
     }
     const auto& ctx = precision::current();
