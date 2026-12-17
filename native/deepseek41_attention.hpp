@@ -2499,7 +2499,7 @@ inline bool use_compact_cone(const Config& cfg, int max_vis) {
 }
 
 // Eight SIMD groups share a dequantized KV tile through both matrix products.
-// The shared tile, scores, probabilities and online softmax state take 24,144 bytes.
+// The shared tile, scores, probabilities and online softmax state take 24,656 bytes.
 inline constexpr auto kSparseAttnNaxSource = R"metal(
 #if __METAL_VERSION__ >= 400
     using namespace mpp::tensor_ops;
@@ -2507,6 +2507,7 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
     using Strides = metal::array<int32_t, 2>;
     using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
     using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+    using ShFloat = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
 
     constexpr int H = 16, BK = 16, BD = 64, QK_K = 64;
     constexpr int HEAD_DIM = 512;
@@ -2535,12 +2536,12 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
 
     threadgroup bfloat kv_tile[BK][HEAD_DIM];
     threadgroup float partial_scores[7][H][BK];
-    threadgroup bfloat prob[H][BK];
+    threadgroup float prob[H][BK];
     threadgroup float alpha_sh[H];
     threadgroup uchar row_valid[BK];
 
     auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, ShBf, float>();
+    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShFloat, ShBf, float>();
     auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
     float scores_max = -INFINITY;
     float sum_exp = 0.0f;
@@ -2561,7 +2562,7 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
     init(q_ct, o_acc, h0);
     ShBf keys(&kv_tile[0][d_base], Extents(QK_K, BK), Strides{1, HEAD_DIM});
     ShBf values(&kv_tile[0][d_base], Extents(BD, BK), Strides{1, HEAD_DIM});
-    ShBf probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
+    ShFloat probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
     const auto advance = [&](auto& qt, auto& acc, thread float& scores_max, thread float& sum_exp) {
         #pragma clang loop unroll(full)
         for (uint16_t e = 0; e < score.get_capacity(); ++e) {
@@ -2609,7 +2610,8 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
                 // A live NaN can leave the max reduction at negative infinity.
                 const float p = row_valid[k] == 0 || (empty && logit == -INFINITY)
                     ? 0.0f : exp(logit - next);
-                prob[h][k] = bfloat(p);
+                // Keep the numerator weights as precise as the softmax mass.
+                prob[h][k] = p;
                 mass += p;
             }
             mass += simd_shuffle_xor(mass, ushort(1));

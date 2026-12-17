@@ -3153,9 +3153,6 @@ void test_sparse_nax_prefill() {
             return sparse_attn_gpu(q, swa, values, selected, sink, 0, 0, ring,
                                    0, 0, false, true, swa_gs, global_gs, false, true);
         };
-        const auto q = first_query_dim(seq, 10.0f);
-        const float p = std::exp(-10.0f / std::sqrt(float(dim)));
-        const float mass = 1.0f + p + 16.0f * p * p;
         const auto ordered_bf16_ulp_diff = [](mx::bfloat16_t actual, mx::bfloat16_t expected) {
             const auto ordered = [](mx::bfloat16_t value) {
                 const uint16_t bits = std::bit_cast<uint16_t>(value);
@@ -3164,16 +3161,28 @@ void test_sparse_nax_prefill() {
             };
             return std::abs(ordered(actual) - ordered(expected));
         };
-        struct LastKey { uint8_t packed; float v1; };
-        for (const auto& [packed, v1] : {LastKey{0x04, 0.0f}, LastKey{0xd4, -3.0f}}) {
+        struct TailCase {
+            const char* label;
+            uint8_t packed;
+            float v1;
+            float query;
+        };
+        const std::array cases{
+            TailCase{"FP4 tail 0x04", 0x04, 0.0f, 10.0f},
+            TailCase{"FP4 tail 0xD4", 0xd4, -3.0f, 10.0f},
+            TailCase{"FP4 tail cancellation", 0xd4, -3.0f, 30.625f},
+        };
+        for (const auto& [label, packed, v1, query] : cases) {
             packed_global[(live_keys - 1) * global_stride] = packed;
             const Array global(packed_global.data(), {live_keys, global_stride}, mx::uint8);
             const auto before = calls();
-            auto output = attend(q, global, indices);
+            auto output = attend(first_query_dim(seq, query), global, indices);
             mx::eval(output);
             require_true(calls() - before == 1, "FP4 tile maximum must launch NAX");
-            // The last key raises the maximum after the first 16-key tile rounds its probabilities.
-            // Stock MQA16 uses the same rounding with 64-key tiles.
+            // The last key raises the softmax maximum. Rounding the earlier tile's
+            // probabilities to BF16 can flip the sign of the cancellation case.
+            const float p = std::exp(-query / std::sqrt(float(dim)));
+            const float mass = 1.0f + p + 16.0f * p * p;
             const std::array<mx::bfloat16_t, 2> expected{
                 mx::bfloat16_t((2.0f + p) / mass), mx::bfloat16_t((45.0f * p * p + v1) / mass),
             };
@@ -3185,7 +3194,6 @@ void test_sparse_nax_prefill() {
                 within_ulp &= std::isfinite(float(actual))
                     && (d < 2 ? ordered_bf16_ulp_diff(actual, expected[d]) <= 1 : float(actual) == 0.0f);
             }
-            const auto label = v1 == 0.0f ? "FP4 tail 0x04" : "FP4 tail 0xD4";
             require_true(within_ulp, std::string(label) + " must stay within one step of the rounded BF16 oracle");
         }
 
