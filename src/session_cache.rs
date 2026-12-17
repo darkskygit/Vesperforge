@@ -40,6 +40,11 @@ const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-non-nax";
 const ANCHOR_HEADER: usize = 8;
 const QSA_CELLS_PER_LAYER: usize = 8;
 
+/// Early canonical boundaries where diverging prompts can reuse the same anchor.
+pub(crate) fn shared_prefix_boundary(end: usize) -> bool {
+    matches!(end, 2048 | 4096)
+}
+
 unsafe extern "C" {
     fn vf_mlx_is_nax_available() -> bool;
     fn vf_mlx_use_nax_tf32() -> bool;
@@ -694,11 +699,10 @@ impl CacheScope {
         cache.store.restore(key).ok().flatten()
     }
 
-    /// Make a used chain the most recent records of a memory store, in an order that evicts its
-    /// deepest records first: the anchor at the end, then each block from the deepest to the
-    /// root, every shallower anchor just before the block it ends on. A deeper snapshot needs
-    /// every shallower block, so evicting a few records falls back to the previous anchor
-    /// instead of dropping the whole prefix.
+    /// Refresh a used memory chain. Reclaim older anchors first when the chain has both a newer
+    /// snapshot and a fallback. Keep early shared prefix anchors and the deepest canonical
+    /// anchor of a ragged chain with their blocks. Reclaim the remaining records from the
+    /// deepest snapshot toward the root so deeper snapshots never outlive their blocks.
     fn refresh(&self, chain: &ChainKeys<'_>) {
         let Records::Memory { store, scope } = &self.records else { return };
         if self.read_only {
@@ -710,20 +714,39 @@ impl CacheScope {
         let slots: Vec<Option<usize>> = std::iter::once(None).chain((0..count).rev().map(Some)).collect();
         let key = |slot: Option<usize>, part| slot.map_or_else(|| chain.tip(part), |index| chain.anchor(index, part));
         let firsts: Vec<BlockKey> = slots.iter().map(|&slot| key(slot, 0)).collect();
+        let tip = firsts[0];
         let mut found = store.peek_many(&scopes, &firsts).into_iter();
         let mut keys = Vec::with_capacity(2 * count + 1);
+        let mut older_anchors = Vec::new();
+        let mut recent_anchors = 0;
+        let mut kept_canonical = false;
         let mut push_anchor = |keys: &mut Vec<BlockKey>, slot: Option<usize>| {
             let Some(Some(first)) = found.next() else { return };
+            if slot.is_some_and(|index| chain.anchors[index] == tip) {
+                return;
+            }
+            let end = slot.map_or(count, |index| index + 1) * SNAPSHOT_BLOCK;
+            let early_shared = shared_prefix_boundary(end);
+            let canonical_fallback = chain.canonical != chain.domain
+                && slot.is_some_and(|index| index < chain.canonical_blocks)
+                && !std::mem::replace(&mut kept_canonical, true);
+            let destination = if early_shared || canonical_fallback || recent_anchors < 2 {
+                keys
+            } else {
+                &mut older_anchors
+            };
+            recent_anchors += usize::from(!early_shared);
             let bytes: &[u8] = (*first).as_ref();
             let parts = bytes.get(..ANCHOR_HEADER).map_or(1, |head| u64::from_le_bytes(head.try_into().unwrap()));
-            keys.extend([0, RAGGED_META_PART].into_iter().chain(1..parts).map(|part| key(slot, part)));
+            destination.extend([0, RAGGED_META_PART].into_iter().chain(1..parts).map(|part| key(slot, part)));
         };
         push_anchor(&mut keys, None);
         for index in (0..count).rev() {
             push_anchor(&mut keys, Some(index));
             keys.push(chain.blocks[index]);
         }
-        store.touch_many(&scopes, &keys);
+        older_anchors.extend(keys);
+        store.touch_many(&scopes, &older_anchors);
     }
 
     /// Locate the deepest canonical snapshot of `tokens` that ends at one of `boundaries`
@@ -2910,6 +2933,88 @@ mod tests {
     }
 
     #[test]
+    fn memory_reclaims_old_anchors_before_the_previous_prompt_snapshot() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let lengths = [
+            4283, 4493, 4714, 4924, 5145, 5355, 5576, 5786, 6007, 6217, 6438, 6648, 6869, 7079,
+            9182, 11211, 13385, 15458, 17534, 19611, 21743, 23829, 25917, 27957, 30076, 32166, 34243,
+        ];
+        // Scale a 17 MiB attention block to one page and a 147 MiB anchor to nine pages.
+        const PREFILL_CHUNK: usize = 1024;
+        let page = PAGE_BYTES as u64;
+        let store = MemoryStore::new(482 * page);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([19; 32], vec![1]);
+        let block = [5; PAGE_BYTES];
+        let anchor = vec![7; 9 * PAGE_BYTES - ANCHOR_HEADER];
+        let mut previous = 0;
+        let mut hits = Vec::new();
+        let mut expected = Vec::new();
+        let tokens: Vec<u32> = (0..lengths[lengths.len() - 1] as u32).collect();
+        for (turn, length) in lengths.into_iter().enumerate() {
+            // Admission can reclaim bytes even when the store has room for another snapshot.
+            // These bursts are large enough to evict two anchors under deepest-first eviction.
+            if [20, 22, 24, 26].contains(&turn) {
+                assert!(store.reclaim(25 * page) >= 25 * page);
+            }
+            let prompt = &tokens[..length];
+            let boundaries: Vec<_> = (PREFILL_CHUNK..length).step_by(PREFILL_CHUNK).collect();
+            let tip = *boundaries.last().unwrap();
+            let restored = scope.probe(&domain, prompt, &boundaries).map_or(0, |plan| {
+                let restored = scope.load(&plan).unwrap();
+                assert_eq!(restored.anchor(), anchor);
+                assert!((0..restored.block_count()).all(|index| restored.read_block(index).is_some()));
+                plan.end
+            });
+            hits.push(restored);
+            expected.push(previous);
+            let mut chain = BlockChain::default();
+            for end in boundaries.into_iter().filter(|&end| end > restored) {
+                let write_anchor = end == tip || shared_prefix_boundary(end);
+                let capture = scope.store_parts(
+                    &domain, Some(&mut chain), None, prompt, end, write_anchor,
+                    |missing, sink| {
+                        missing.iter().all(|&end| {
+                            sink(SnapshotRecord::Block { end: end as usize, bytes: &block, cells: 0 })
+                        }) && (!write_anchor || sink(SnapshotRecord::Anchor { end, bytes: &anchor }))
+                    },
+                );
+                assert!(capture.is_some(), "capture at {end} for {length} tokens");
+            }
+            previous = tip;
+        }
+        assert_eq!(hits, expected);
+        let mut branch = tokens[..6144].to_vec();
+        branch[4096..].fill(u32::MAX);
+        assert_eq!(scope.probe(&domain, &branch, &[2048, 4096, 5120]).unwrap().end, 4096);
+    }
+
+    #[test]
+    fn memory_reclaims_old_anchors_before_the_latest_snapshot_and_its_blocks() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let page = PAGE_BYTES as u64;
+        let store = MemoryStore::new(8 * page);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([20; 32], vec![1]);
+        let tokens: Vec<u32> = (0..1024).collect();
+        let boundaries = [256, 512, 768, 1024];
+        let anchors = boundaries.map(|end| store_snapshot(&scope, &domain, &tokens[..end], b"anchor").unwrap());
+        assert_eq!(scope.probe(&domain, &tokens, &boundaries).unwrap().end, 1024);
+        assert_eq!(store.stats().records, 8);
+
+        for (step, evicted) in [1, 0, 3].into_iter().enumerate() {
+            assert_eq!(store.reclaim(page), page);
+            assert_eq!(store.stats().records, 7 - step as u64);
+            assert!(!store.contains(SHARED_SCOPE, anchors[evicted]), "anchor {}", boundaries[evicted]);
+        }
+        let plan = scope.probe(&domain, &tokens, &boundaries).unwrap();
+        assert_eq!(plan.end, 768);
+        assert_eq!(scope.load(&plan).unwrap().anchor(), b"anchor");
+    }
+
+    #[test]
     fn memory_restore_reads_leave_the_root_block_last_in_eviction_order() {
         use crate::context_store::segment::PAGE_BYTES;
 
@@ -3027,6 +3132,40 @@ mod tests {
             let auto = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).map(|plan| plan.end);
             assert_eq!((exact, auto), (canonical_hit, ragged_hit), "after reclaiming {reclaimed} records");
         }
+    }
+
+    #[test]
+    fn memory_reclaims_old_canonical_anchors_before_a_ragged_snapshot() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let page = PAGE_BYTES as u64;
+        let store = MemoryStore::new(1 << 30);
+        let scope = CacheScope::memory(store.clone());
+        let canonical = Domain::new([21; 32], b"canonical".to_vec());
+        let ragged = Domain::new([21; 32], b"ragged".to_vec());
+        let canonical_prefix = 19456;
+        let ragged_end = 21504;
+        let tokens: Vec<u32> = (0..ragged_end as u32).collect();
+        let anchor = vec![7; 9 * PAGE_BYTES - ANCHOR_HEADER];
+        let older = [5120, 9216, 15360].map(|end| {
+            store_snapshot(&scope, &canonical, &tokens[..end], &anchor).unwrap()
+        });
+        assert!(store_snapshot(&scope, &canonical, &tokens[..canonical_prefix], &anchor).is_some());
+        let export = |missing: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+            missing.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: ragged_end, bytes: &anchor })
+        };
+        assert!(scope.store_ragged(&canonical, &ragged, canonical_prefix, &tokens, ragged_end, export).is_some());
+        assert_eq!(store.reclaim(25 * page), 27 * page);
+        assert!(older.into_iter().all(|key| !store.contains(SHARED_SCOPE, key)));
+
+        let boundaries = [canonical_prefix, ragged_end];
+        let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).unwrap();
+        assert_eq!((plan.end, plan.canonical_prefix), (ragged_end, canonical_prefix));
+        assert_eq!(scope.load(&plan).unwrap().anchor(), anchor);
+        let exact = scope.probe(&canonical, &tokens, &boundaries).unwrap();
+        assert_eq!(exact.end, canonical_prefix);
+        assert_eq!(scope.load(&exact).unwrap().anchor(), anchor);
     }
 
     #[test]

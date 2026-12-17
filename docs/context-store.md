@@ -67,11 +67,13 @@ before the first capture. When a record does not fit, the store evicts whole
 records in least recently used order by bytes, but never a record of the chain
 that the capture extends. A capture stores an anchor with its metadata and
 parts at once, and only while every block of its chain is still stored. Reads
-leave the order alone. A probe hit, a restore or a capture refreshes its chain
-from the deepest record to the root, each anchor just before the block it ends
-on, so eviction drops the deepest snapshot first and falls back to the next
-shallower one. A lease keeps an evicted record
-readable until the lease ends, and its bytes count as freed only then. A prefill
+leave the order alone. A probe hit, a restore or a capture refreshes its chain.
+Older anchors go first when the chain has a newer snapshot and a fallback.
+Early shared prefix anchors and the deepest canonical anchor used by a ragged
+chain stay with their blocks. Eviction then works from the deepest remaining
+record toward the root, with each anchor just before the block it ends on. A lease
+keeps an evicted record readable until the lease ends, and its bytes count as
+freed only then. A prefill
 exports each record at most once. When the store evicts one of its records or a
 record does not fit, the lane stops capturing until its prefill restarts, so a
 prompt longer than the limit never copies its chain again and again. A record larger than the limit, or any failed

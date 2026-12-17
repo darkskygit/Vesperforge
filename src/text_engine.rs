@@ -37,7 +37,7 @@ use crate::{
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
-    session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan},
+    session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
         CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
         SavepointId, StreamingWeights, TextError, TextModel, TextSession,
@@ -1165,10 +1165,7 @@ impl Capture {
     }
 
     fn writes_anchor(&self, at: usize, is_canonical_boundary: impl FnOnce() -> bool) -> bool {
-        const SHARED_PREFIX_STRIDE: usize = 2048;
-        const SHARED_PREFIX_LIMIT: usize = 4096;
-        Some(at) == self.anchor_at
-            || (at <= SHARED_PREFIX_LIMIT && at.is_multiple_of(SHARED_PREFIX_STRIDE) && is_canonical_boundary())
+        Some(at) == self.anchor_at || (shared_prefix_boundary(at) && is_canonical_boundary())
     }
 
     pub fn write_boundary(
