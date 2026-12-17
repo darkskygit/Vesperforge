@@ -180,7 +180,22 @@ class CopyDraftWindow {
 public:
     int drafts() const { return drafts_; }
 
-    void settle(int proposed, int accepted) {
+    std::optional<size_t> unanchored_prefix(int dspark_limit) const {
+        if (dspark_limit <= 0) return 0;
+        if (cooldown_ > 0) return std::nullopt;
+        return 12;
+    }
+
+    void settle(int proposed, int accepted, bool preempted_dspark = false) {
+        if (cooldown_ > 0) {
+            --cooldown_;
+        } else if (preempted_dspark) {
+            first_draft_misses_ = accepted > 0 ? 0 : first_draft_misses_ + 1;
+            if (first_draft_misses_ == 4) {
+                first_draft_misses_ = 0;
+                cooldown_ = 8;
+            }
+        }
         if (proposed == 0 || accepted < proposed) {
             drafts_ = 4;
         } else if (proposed == drafts_) {
@@ -190,6 +205,8 @@ public:
 
 private:
     int drafts_ = 4;
+    int first_draft_misses_ = 0;
+    int cooldown_ = 0;
 };
 
 static_assert(MAX_SINGLE_VERIFY_ROWS <= moe_fused::kMaxRows);

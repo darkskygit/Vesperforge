@@ -30,7 +30,7 @@ struct DsparkProposal {
 };
 
 // Drafts to keep under the confidence head: draft j survives verification with probability
-// S_j = prob_0 * ... * prob_j, so the block stops at the first j with S_j < threshold.
+// S_j = prob_0 * ... * prob_j. A nonempty block always keeps the first valid token.
 // A threshold of 0 or less, or NaN, keeps every draft. A NaN product stops the block.
 inline int dspark_confident_drafts(const std::vector<float>& probs, float threshold) {
     if (!(threshold > 0.0f)) {
@@ -40,7 +40,7 @@ inline int dspark_confident_drafts(const std::vector<float>& probs, float thresh
     for (size_t j = 0; j < probs.size(); ++j) {
         survival *= probs[j];
         if (!(survival >= threshold)) {
-            return static_cast<int>(j);
+            return std::max(1, static_cast<int>(j));
         }
     }
     return static_cast<int>(probs.size());

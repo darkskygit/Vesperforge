@@ -596,10 +596,11 @@ void test_confident_drafts_cumulative_product() {
     require(dspark_confident_drafts(probs, 0.49f) == 3, "the fourth product 0.4788 stops at draft 3");
     require(dspark_confident_drafts(probs, 0.55f) == 2, "the third product 0.504 stops at draft 2");
     require(dspark_confident_drafts(probs, 0.75f) == 1, "the second product 0.72 stops at draft 1");
-    require(dspark_confident_drafts(probs, 0.95f) == 0, "the first prob below the threshold keeps no draft");
+    require(dspark_confident_drafts(probs, 0.95f) == 1, "low confidence keeps the first valid draft");
+    require(dspark_confident_drafts({0.0f, 0.9f}, 0.5f) == 1, "zero confidence keeps the first valid draft");
     require(dspark_confident_drafts({}, 0.5f) == 0, "an empty block keeps no draft");
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    require(dspark_confident_drafts({nan, 0.9f}, 0.5f) == 0, "a NaN first confidence keeps no draft");
+    require(dspark_confident_drafts({nan, 0.9f}, 0.5f) == 1, "a NaN first confidence keeps only the valid first draft");
     require(dspark_confident_drafts({0.9f, nan, 0.0f}, 0.5f) == 1, "a NaN confidence stops the block at its step");
     require(dspark_confident_drafts(probs, nan) == 4, "a NaN threshold keeps every draft");
 }
@@ -752,7 +753,7 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     uint32_t spec_cur = 0;
     std::vector<uint32_t> spec_out = spec_loop(spec_sess, 0.0f, spec_cur);
     require(spec_out == ref_out, "end-to-end DSpark speculative sequence diverged from 1-by-1 decode");
-    for (float threshold : {0.15f, 0.4f, 0.75f}) {
+    for (float threshold : {0.15f, 0.4f, 0.75f, 1.0f}) {
         Session gated_sess(cfg);
         std::vector<Session*> gated_v{&gated_sess};
         std::vector<Array> gated_pref;

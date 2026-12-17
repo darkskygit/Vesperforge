@@ -8105,36 +8105,42 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const int draft_limit = multimodal ? 0
             : std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1});
 
-        std::array<uint32_t, vf::dsv41::MAX_SINGLE_VERIFY_ROWS> u32_tokens{};
-        u32_tokens[0] = token;
-        const auto drafts = std::span{u32_tokens}.subspan(1);
-        int draft_count = 0;
-        bool used_dspark = false;
-        if (draft_limit > 0 && state.deepseek_copy && !ds.active_step.has_value()) {
-            draft_count = state.deepseek_copy->propose_unanchored(
-                token, draft_limit, drafts, [&](uint32_t t) { return state.stops(t); });
-        }
-
         const bool dspark_ready = !sampled && !multimodal && ds.config.has_dspark() &&
                                   vf::deepseek_dspark_enabled() && ds.dspark_warm() && !ds.active_step;
         const int dspark_limit = dspark_ready
             ? std::min({vf::deepseek_dspark_k(ds.cursor), ds.config.dspark_block_size,
                         max_emit - 1, cap_left - 1, ring_slack - 1, 5})
             : 0;
+        std::array<uint32_t, vf::dsv41::MAX_SINGLE_VERIFY_ROWS> u32_tokens{};
+        u32_tokens[0] = token;
+        const auto drafts = std::span{u32_tokens}.subspan(1);
+        const auto stops = [&](uint32_t t) { return state.stops(t); };
+        int draft_count = 0;
+        if (draft_limit > 0 && state.deepseek_copy && !ds.active_step) {
+            if (const auto prefix = state.deepseek_copy_window.unanchored_prefix(dspark_limit)) {
+                draft_count = state.deepseek_copy->propose_unanchored(
+                    token, draft_limit, drafts, stops, *prefix);
+            }
+        }
+
+        int dspark_count = 0;
         if (draft_count == 0 && dspark_limit > 0) {
             auto proposal = vf::dsv41::forward_dspark_propose(
                 *state.model.deepseek, ds, token, dspark_limit,
                 vf::deepseek_dspark_conf_threshold(), dspark_limit > 1);
             for (uint32_t dt : proposal.draft_tokens) {
-                if (state.stops(dt)) {
+                if (stops(dt) || dspark_count == dspark_limit) {
                     break;
                 }
-                drafts[static_cast<size_t>(draft_count++)] = dt;
-                if (draft_count >= dspark_limit) {
-                    break;
-                }
+                drafts[static_cast<size_t>(dspark_count++)] = dt;
             }
-            used_dspark = draft_count > 0;
+            draft_count = dspark_count;
+            const int extension = std::min(draft_limit, dspark_limit) - dspark_count;
+            if (extension > 0 && dspark_count > 0 && state.deepseek_copy &&
+                static_cast<size_t>(dspark_count) == proposal.draft_tokens.size()) {
+                draft_count += state.deepseek_copy->propose(
+                    token, drafts.first(dspark_count), extension, drafts.subspan(dspark_count), stops);
+            }
         }
 
         if (state.deepseek_copy && !multimodal) state.deepseek_copy->prepare_append();
@@ -8190,7 +8196,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             }
             out_emitted[0] = next;
             *out_emitted_count = 1;
-            state.deepseek_copy_window = {};
+            state.deepseek_copy_window.settle(0, 0);
             ++state.deepseek_copy_stats.steps;
             ++state.deepseek_copy_stats.committed;
             return;
@@ -8224,14 +8230,14 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             out_emitted[i] = result.emitted[i];
         }
         *out_emitted_count = result.emitted.size();
-        if (used_dspark) {
-            state.deepseek_copy_window = {};
+        if (dspark_count > 0) {
+            state.deepseek_copy_window.settle(0, 0);
             ++state.deepseek_dspark_stats.steps;
-            state.deepseek_dspark_stats.draft_tokens += static_cast<uint64_t>(draft_count);
-            state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+            state.deepseek_dspark_stats.draft_tokens += static_cast<uint64_t>(dspark_count);
+            state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(std::min(dspark_count, result.accepted_drafts));
             state.deepseek_dspark_stats.committed += static_cast<uint64_t>(result.emitted.size());
         } else {
-            state.deepseek_copy_window.settle(draft_count, result.accepted_drafts);
+            state.deepseek_copy_window.settle(draft_count, result.accepted_drafts, dspark_limit > 0);
             ++state.deepseek_copy_stats.steps;
             ++state.deepseek_copy_stats.draft_steps;
             state.deepseek_copy_stats.draft_tokens += static_cast<uint64_t>(draft_count);

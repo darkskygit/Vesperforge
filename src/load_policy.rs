@@ -630,8 +630,8 @@ fn select_wired_bytes_up_to(candidates: &[u64], limits: [u64; 4], floor: u64, ma
 }
 
 /// Fixed host-side ring and hash table retained per DeepSeek lane when CopyHistory is active.
-/// Matches `vf::flash_mtp::CopyHistory` (`(2^17 + 2^18) * sizeof(uint32_t) = 1,572,864 B`).
-pub const DEEPSEEK41_COPY_HISTORY_HOST_BYTES: u64 = ((1u64 << 17) + (1u64 << 18)) * 4;
+/// Matches `vf::flash_mtp::CopyHistory` (`(2^18 + 2^19) * sizeof(uint32_t) = 3,145,728 B`).
+pub const DEEPSEEK41_COPY_HISTORY_HOST_BYTES: u64 = ((1u64 << 18) + (1u64 << 19)) * 4;
 
 /// Per-lane DeepSeek buffers for the checkpoint's supported native geometry.
 #[derive(Clone, Copy, Debug)]
@@ -2308,7 +2308,7 @@ mod tests {
         let with_copy = deepseek41_lane_memory_with_copy(&prod_cfg, false, true, 4);
         assert_eq!(no_copy.base, with_copy.base);
         assert_eq!(no_copy.copy_history_host_bytes(), 0);
-        assert_eq!(with_copy.copy_history_host_bytes(), 1_572_864);
+        assert_eq!(with_copy.copy_history_host_bytes(), 3_145_728);
     }
 
     #[test]

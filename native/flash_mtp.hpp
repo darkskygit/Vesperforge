@@ -399,11 +399,11 @@ inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
 // never change the output, only how many rows a step commits.
 class CopyHistory {
 public:
-    static constexpr int64_t window = int64_t{1} << 17;  // Most recent tokens kept.
+    static constexpr int64_t window = int64_t{1} << 18;  // Most recent tokens kept.
     static constexpr int ngram = 6;                      // Default n-gram length for anchored copy.
     static constexpr int min_ngram = 2;
     static constexpr int max_ngram = 8;
-    static constexpr int slot_bits = 18;                 // Index slots (newest match each).
+    static constexpr int slot_bits = 19;                 // Index slots (newest match each).
     static constexpr size_t slots = size_t{1} << slot_bits;
     // Row counts of a copy step. Fixed even widths keep every multi-row kernel shape warm.
     static constexpr std::array<int, 3> levels{4, 6, 8};
@@ -466,15 +466,27 @@ public:
     // most `limit` tokens to `out` and stops before the first token `stops` accepts.
     template<class Stops>
     int propose(uint32_t tok0, uint32_t draft1, int limit, std::span<uint32_t> out, Stops&& stops) const {
-        const auto match = find_match(tok0, 2);
+        return propose(tok0, std::span{&draft1, 1}, limit, out, std::forward<Stops>(stops));
+    }
+
+    // Extend only when every leading draft token matches the historical continuation.
+    template<class Stops>
+    int propose(uint32_t tok0, std::span<const uint32_t> anchor, int limit,
+                std::span<uint32_t> out, Stops&& stops) const {
+        if (anchor.empty() || limit <= 0) {
+            return 0;
+        }
+        const auto match = find_match(tok0, static_cast<int64_t>(anchor.size()) + 1);
         if (!match) {
             return 0;
         }
-        const int64_t end = *match;
-        if (limit <= 0 || at(end + 1) != draft1) {
-            return 0;
+        int64_t next = *match + 1;
+        for (uint32_t token : anchor) {
+            if (at(next++) != token) {
+                return 0;
+            }
         }
-        return copy_from(end + 2, limit, out, std::forward<Stops>(stops));
+        return copy_from(next, limit, out, std::forward<Stops>(stops));
     }
 
     // Copy rows after [tok0] without a draft anchor: tokens that followed the newest earlier
@@ -515,7 +527,7 @@ public:
 private:
     uint32_t at(int64_t i) const { return ring_[static_cast<size_t>(i % window)]; }
 
-    std::optional<int64_t> find_match(uint32_t tok0, int min_suffix) const {
+    std::optional<int64_t> find_match(uint32_t tok0, int64_t min_suffix) const {
         if (length_ < ngram_ - 1 || ring_.empty()) {
             return std::nullopt;
         }

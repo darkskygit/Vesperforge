@@ -4044,7 +4044,7 @@ void test_copy_history_unanchored() {
                      "CopyHistory rebuild must restore index");
     }
 
-    // 2. Ring wrap-around past 128K evicts old matches while keeping recent matches.
+    // 2. Ring wrap-around evicts old matches while keeping recent matches.
     {
         CopyHistory h(4);
         const std::vector<uint32_t> old_pat{11u, 12u, 13u, 14u, 501u, 502u};
@@ -4058,7 +4058,7 @@ void test_copy_history_unanchored() {
         h.append(query_prefix);
         std::array<uint32_t, 2> out{};
         require_true(h.propose_unanchored(14u, 2, out, never_stop) == 0,
-                     "evicted n-gram outside 128K ring must not match");
+                     "evicted n-gram outside the ring must not match");
     }
 
     // 3. Anchored n=6 propose semantics remain intact.
@@ -4102,6 +4102,68 @@ void test_copy_history_unanchored() {
     }
 
     std::puts("[CopyHistory] suffix confirmation, wrap, stop, reset and anchored parity PASS");
+}
+
+void test_dspark_copy_priority() {
+    const std::array<uint32_t, 12> prefix{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto never_stop = [](uint32_t) { return false; };
+    for (const size_t distance : {64'000, 200'000}) {
+        flash_mtp::CopyHistory history(3);
+        history.append(prefix);
+        history.append(std::array<uint32_t, 4>{70, 71, 72, 73});
+        std::vector<uint32_t> filler(distance, 900);
+        for (size_t i = 0; i < filler.size(); i += 4) {
+            filler[i] = 10;
+            filler[i + 1] = 11;
+            filler[i + 2] = 12;
+        }
+        history.append(filler);
+        history.append(std::span{prefix}.subspan(0, 11));
+        CopyDraftWindow width;
+        std::array<uint32_t, 4> out{};
+        const auto copy = [&](int dspark_limit) {
+            const auto min_prefix = width.unanchored_prefix(dspark_limit);
+            return min_prefix ? history.propose_unanchored(prefix.back(), 4, out, never_stop, *min_prefix) : 0;
+        };
+        require_true(copy(0) > 0 && out[0] == 900, "copy without DSpark must still use a short match");
+        require_true(copy(4) == 0, "a long history with short matches must leave the step to DSpark");
+
+        history.rebuild(prefix);
+        history.append(std::array<uint32_t, 4>{70, 71, 72, 73});
+        history.append(std::vector<uint32_t>(distance, 900));
+        history.append(std::span{prefix}.first(11));
+        const auto long_copy = [&] { return copy(4) == 4 && out[0] == 70; };
+        for (int i = 0; i < 3; ++i) width.settle(4, 0, true);
+        width.settle(4, 1, true);
+        for (int i = 0; i < 4; ++i) {
+            require_true(long_copy(), "four consecutive first-draft misses are required for cooldown");
+            width.settle(4, 0, true);
+        }
+        for (int i = 0; i < 8; ++i) {
+            require_true(copy(4) == 0, "long copy must defer to DSpark throughout cooldown");
+            require_true(copy(0) == 4, "cooldown must not suppress copy without DSpark");
+            width.settle(0, 0);
+        }
+        require_true(long_copy(), "long copy must resume after eight steps");
+
+        const std::array<uint32_t, 2> anchor{70, 71};
+        const std::array<uint32_t, 2> mismatch{70, 99};
+        require_true(history.propose(prefix.back(), anchor, 2, out, never_stop) == 2 &&
+                     out[0] == 72 && out[1] == 73, "copy must extend the full DSpark anchor");
+        require_true(history.propose(prefix.back(), mismatch, 2, out, never_stop) == 0,
+                     "copy must reject a mismatch anywhere in the DSpark anchor");
+        require_true(history.propose(prefix.back(), anchor, 2, out, [](uint32_t t) { return t == 73; }) == 1,
+                     "copy extension must stop before EOS");
+
+        flash_mtp::CopyHistory six_gram;
+        six_gram.append(prefix);
+        six_gram.append(std::array<uint32_t, 4>{70, 71, 72, 73});
+        six_gram.append(std::vector<uint32_t>(distance, 900));
+        six_gram.append(std::span{prefix}.first(11));
+        require_true(six_gram.propose_unanchored(prefix.back(), 4, out, never_stop) == 4 && out[3] == 73,
+                     "the six-gram index must retain the distant match");
+    }
+    std::puts("[DSpark copy priority] 64K and 200K short misses, cooldown and anchored continuation PASS");
 }
 
 void test_sampled_copy_residual_distribution() {
@@ -4329,6 +4391,26 @@ void test_single_stream_dspark_verify_zero_ulp() {
     vf::transaction::commit(candidate, mark);
     compare_proposals(anchor, "DSpark transaction rollback");
     compare_state("DSpark transaction rollback");
+
+    const auto tight = forward_dspark_propose(model, candidate, anchor, 4, 1.0f, true);
+    require_true(tight.confidence_probs.size() == 4 && tight.confidence_probs.front() < 1.0f &&
+                     tight.draft_tokens == std::vector<uint32_t>{drafts.front()},
+                 "a valid first draft must survive even when its confidence is below the cutoff");
+    require_true(forward_dspark_propose(model, candidate, anchor, 0, 1.0f, true).draft_tokens.empty(),
+                 "a zero draft budget must not create a draft");
+    Array plain_logits(0.0f), gated_logits(0.0f);
+    std::vector<Session*> plain{&reference};
+    forward_decode_batch(model, plain, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                         vf::precision::exact, plain_logits, false);
+    const auto gated = forward_verify_step(model, candidate, tokens, nullptr, nullptr,
+                                           vf::precision::exact, 1, {}, &gated_logits);
+    const auto plain_readout = vf::verify_readout(plain_logits);
+    mx::eval(plain_readout);
+    require_true(gated.emitted == std::vector<uint32_t>{plain_readout.data<uint32_t>()[1]} &&
+                     compare_exact_f32(plain_logits, mx::slice(gated_logits, {0, 0}, {1, cfg.vocab_size}),
+                                       "low confidence DSpark versus plain decode").equal,
+                 "verifying the retained first draft must match plain decode at 0 ULP");
+    std::puts("[DSpark confidence floor] retained first draft matches plain decode at 0 ULP");
 }
 
 void test_speculative_verify_zero_ulp() {
@@ -7852,6 +7934,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
             test_copy_history_unanchored();
+            test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
             return 0;
@@ -7898,6 +7981,7 @@ int main(int argc, char** argv) {
         test_split_attn_decode_batch();
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
+        test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_speculative_verify_zero_ulp();
         test_single_stream_dspark_verify_zero_ulp();
