@@ -9,6 +9,7 @@ The collector sends a versioned request to vesperforge-lossy-gate. See
 
 import argparse
 from contextlib import redirect_stdout
+import errno
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 if __package__:
     from . import fast_gate as gate
@@ -133,17 +135,87 @@ def run_probe(command, matrix, suite_data):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("VESPERFORGE_", "MLX_", "METAL_", "MTL_"))}
     request = json.dumps({"matrix": matrix, "suite_json": suite_data.decode("utf-8")}, allow_nan=False)
-    result = subprocess.run(command, input=request + "\n", text=True, encoding="utf-8",
-                            capture_output=True, env=env)
-    if result.returncode:
-        detail = result.stderr.strip()
+    request_bytes = (request + "\n").encode("utf-8")
+    stderr_chunks = []
+    thread_errors = []
+    errors_lock = threading.Lock()
+
+    def record_error(exc):
+        with errors_lock:
+            thread_errors.append(exc)
+
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    ) as proc:
+        def write_stdin():
+            try:
+                proc.stdin.write(request_bytes)
+            except BrokenPipeError:
+                pass
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    record_error(exc)
+            except BaseException as exc:
+                record_error(exc)
+            finally:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                except OSError as exc:
+                    if exc.errno != errno.EINVAL:
+                        record_error(exc)
+                except BaseException as exc:
+                    record_error(exc)
+
+        def drain_stderr():
+            forward = True
+            try:
+                for line_bytes in iter(proc.stderr.readline, b""):
+                    text = line_bytes.decode("utf-8", errors="replace")
+                    stderr_chunks.append(text)
+                    if forward:
+                        try:
+                            sys.stderr.write(text)
+                            sys.stderr.flush()
+                        except (BrokenPipeError, OSError, UnicodeEncodeError):
+                            forward = False
+            except BaseException as exc:
+                record_error(exc)
+            finally:
+                try:
+                    proc.stderr.close()
+                except BaseException as exc:
+                    record_error(exc)
+
+        stdin_thread = threading.Thread(target=write_stdin, daemon=True)
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stdin_thread.start()
+        stderr_thread.start()
+        try:
+            stdout_bytes = proc.stdout.read()
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            proc.stdout.close()
+            stdin_thread.join()
+            stderr_thread.join()
+        returncode = proc.wait()
+    if returncode:
+        detail = "".join(stderr_chunks).strip()
         if f"unknown option {PROBE_FLAG}" in detail:
             raise ValueError(f"{command[0]} lacks {PROBE_FLAG}: the 1-ULP, cross-quantization, "
                              "route telemetry and tool replay probes are required")
-        raise ValueError(f"{command[0]} exited {result.returncode}: {detail}")
-    if result.stderr:
-        print(result.stderr, file=sys.stderr, end="")
-    for line in result.stdout.split("\n"):
+        raise ValueError(f"{command[0]} exited {returncode}: {detail}")
+    if thread_errors:
+        raise thread_errors[0]
+    stdout_text = stdout_bytes.decode("utf-8")
+    for line in stdout_text.split("\n"):
         if line.strip():
             yield gate.decode_json(line)
 

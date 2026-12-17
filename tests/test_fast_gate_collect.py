@@ -2,13 +2,16 @@
 """Exercise receipt collection and the evaluator at their CLI boundaries."""
 
 import copy
+import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -252,13 +255,205 @@ for row in collector.mock_rows(matrix):
 
     def test_probe_preserves_dynamic_library_settings(self):
         pinned_lib = str(self.root / "mlx" / "lib")
-        result = subprocess.CompletedProcess(["probe"], 0, stdout="", stderr="")
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return self.returncode
+
         with patch.dict(os.environ, {"DYLD_LIBRARY_PATH": pinned_lib, "DYLD_FALLBACK_LIBRARY_PATH": pinned_lib}):
-            with patch.object(collector.subprocess, "run", return_value=result) as run:
+            with patch.object(collector.subprocess, "Popen", return_value=FakeProc()) as popen:
                 list(collector.run_probe(["probe"], {}, b"{}"))
-        env = run.call_args.kwargs["env"]
+        env = popen.call_args.kwargs["env"]
         self.assertEqual(env["DYLD_LIBRARY_PATH"], pinned_lib)
         self.assertEqual(env["DYLD_FALLBACK_LIBRARY_PATH"], pinned_lib)
+
+    def test_run_probe_streams_stderr_live_before_process_exit(self):
+        gate_fifo = self.root / "release.fifo"
+        os.mkfifo(gate_fifo)
+        probe = self.executable("live probe", f'''import json, os, select, sys
+json.load(sys.stdin)
+gate_fd = os.open({str(gate_fifo)!r}, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    sys.stderr.write("fast-gate progress: phase=exact done=25/100\\n")
+    sys.stderr.flush()
+    ready, _, _ = select.select([gate_fd], [], [], 10.0)
+    assert ready, "timed out waiting for release signal"
+    assert os.read(gate_fd, 64) == b"release\\n"
+finally:
+    os.close(gate_fd)
+sys.stderr.write("fast-gate progress: phase=lower_quant done=100/100\\n")
+sys.stderr.flush()
+sys.stdout.write(json.dumps({{"ok": True}}) + "\\n")
+sys.stdout.flush()
+''')
+        first_seen = threading.Event()
+        captured = []
+        flushes = [0]
+
+        class LiveStderr:
+            def write(self, text):
+                captured.append(text)
+                return len(text)
+
+            def flush(self):
+                flushes[0] += 1
+                if any("done=25/100" in chunk for chunk in captured):
+                    first_seen.set()
+
+        result = []
+        errors = []
+
+        def worker():
+            try:
+                result.extend(collector.run_probe([probe], {}, b"{}"))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.object(collector.sys, "stderr", LiveStderr()):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            seen = False
+            try:
+                seen = first_seen.wait(timeout=10)
+                self.assertTrue(
+                    seen,
+                    f"expected live stderr before probe exit, captured={captured!r}",
+                )
+                self.assertTrue(thread.is_alive())
+            finally:
+                try:
+                    fd = os.open(gate_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    if seen or exc.errno != errno.ENXIO:
+                        raise
+                else:
+                    try:
+                        os.write(fd, b"release\n")
+                    finally:
+                        os.close(fd)
+                thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(result, [{"ok": True}])
+        self.assertGreaterEqual(flushes[0], 2)
+        self.assertEqual(
+            "".join(captured),
+            "fast-gate progress: phase=exact done=25/100\n"
+            "fast-gate progress: phase=lower_quant done=100/100\n",
+        )
+
+    def test_run_probe_reports_unknown_option_even_on_early_exit(self):
+        probe = self.executable(
+            "legacy probe",
+            f"import sys\nsys.stderr.write('unknown option {collector.PROBE_FLAG}\\n')\nsys.exit(2)\n",
+        )
+        large_suite = json.dumps({"pad": "x" * 200_000}).encode("utf-8")
+        stderr_buf = io.StringIO()
+        with patch.object(collector.sys, "stderr", stderr_buf):
+            with self.assertRaisesRegex(ValueError, f"lacks {collector.PROBE_FLAG}"):
+                list(collector.run_probe([probe], {}, large_suite))
+        self.assertIn(f"unknown option {collector.PROBE_FLAG}", stderr_buf.getvalue())
+
+    def test_run_probe_handles_invalid_utf8_on_stderr(self):
+        probe = self.executable(
+            "invalid utf8 probe",
+            "import sys\n"
+            "sys.stdin.buffer.read()\n"
+            "sys.stderr.buffer.write(b'progress \\xff\\xfe invalid\\nfatal: bad bytes\\n')\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.exit(1)\n",
+        )
+        stderr_buf = io.StringIO()
+        with patch.object(collector.sys, "stderr", stderr_buf):
+            with self.assertRaises(ValueError) as ctx:
+                list(collector.run_probe([probe], {}, b"{}"))
+        message = str(ctx.exception)
+        self.assertIn("exited 1:", message)
+        self.assertIn("\ufffd", message)
+        self.assertIn("fatal: bad bytes", message)
+
+    def test_run_probe_drains_stderr_when_host_stderr_breaks(self):
+        probe = self.executable(
+            "noisy probe",
+            "import json, sys\n"
+            "json.load(sys.stdin)\n"
+            "line = 'x' * 1024 + '\\n'\n"
+            "for _ in range(200):\n"
+            "    sys.stderr.write(line)\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n"
+            "sys.stdout.flush()\n",
+        )
+
+        class BrokenStderr:
+            def write(self, _text):
+                raise BrokenPipeError("host stderr closed")
+
+            def flush(self):
+                raise BrokenPipeError("host stderr closed")
+
+        with patch.object(collector.sys, "stderr", BrokenStderr()):
+            rows = list(collector.run_probe([probe], {}, b"{}"))
+        self.assertEqual(rows, [{"ok": True}])
+
+    def test_run_probe_kills_child_when_stdout_read_fails(self):
+        killed = threading.Event()
+        unblocked_by_kill = []
+
+        class BlockingStderr:
+            def readline(self):
+                unblocked_by_kill.append(killed.wait(timeout=10))
+                return b""
+
+            def close(self):
+                pass
+
+        class FailingStdout:
+            def read(self):
+                raise RuntimeError("stdout read failed")
+
+            def close(self):
+                pass
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = FailingStdout()
+                self.stderr = BlockingStderr()
+                self.returncode = -9
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def kill(self):
+                killed.set()
+
+            def wait(self):
+                return self.returncode
+
+        with patch.object(collector.subprocess, "Popen", return_value=FakeProc()):
+            with self.assertRaisesRegex(RuntimeError, "stdout read failed"):
+                list(collector.run_probe(["probe"], {}, b"{}"))
+        self.assertTrue(killed.is_set())
+        self.assertEqual(unblocked_by_kill, [True])
 
 
 if __name__ == "__main__":

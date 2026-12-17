@@ -1749,6 +1749,7 @@ mod fast_gate {
     ];
     const REPLAY_ROUNDS: usize = 20;
     const REPLAY_TOKEN_BUDGET: usize = 4096;
+    const PROGRESS_INTERVAL: usize = 25;
     const PLAN: Plan = Plan::C_DS41_VERIFY_NAX;
 
     #[derive(Deserialize)]
@@ -3299,6 +3300,25 @@ mod fast_gate {
         Ok(())
     }
 
+    fn log_phase_progress(
+        phase: &str,
+        event: &str,
+        done: usize,
+        total: usize,
+        case_id: Option<(&str, &str)>,
+        started: Instant,
+    ) {
+        let wall = started.elapsed().as_secs_f64();
+        match case_id {
+            Some((neighbor, id)) => eprintln!(
+                "fast-gate progress: phase={phase} done={done}/{total} case={neighbor}/{id} wall={wall:.1}s"
+            ),
+            None => eprintln!(
+                "fast-gate progress: phase={phase} event={event} done={done}/{total} wall={wall:.1}s"
+            ),
+        }
+    }
+
     pub(super) fn run(input: impl BufRead, mut output: impl Write) -> Result<()> {
         let request: Request = serde_json::from_reader(input)?;
         let (suite, exact_path, lower_path) = request.validate()?;
@@ -3308,8 +3328,15 @@ mod fast_gate {
         let chat = shared_chat(&exact_path, &lower_path)?;
         let mut spool = reference_spool()?;
         let mut rows = Vec::new();
+        let total_cases: usize = matrix
+            .cells
+            .iter()
+            .map(|cell| cell.comparison_case_ids.len() + cell.replay_case_ids.len())
+            .sum();
+        let started = Instant::now();
 
         let width = scope.exact_width;
+        log_phase_progress("exact+one_ulp+candidate", "start", 0, total_cases, None, started);
         // Teacher scoring needs one exact victim alongside the candidate batch.
         let exact_vocab = with_checkpoint(exact_path, width, width + 1, |gate| {
             let model = gate.model()?;
@@ -3329,6 +3356,7 @@ mod fast_gate {
                 ..exact
             };
             let mut reference = BufWriter::new(&mut spool);
+            let mut exact_done = 0usize;
             for_cases(matrix, &suite, &chat, |neighbor, id, neighbors, case| {
                 let row = match case {
                     Case::Comparison(fixture) => {
@@ -3387,13 +3415,33 @@ mod fast_gate {
                     }
                 };
                 rows.push(row);
+                exact_done += 1;
+                if exact_done.is_multiple_of(PROGRESS_INTERVAL) {
+                    log_phase_progress(
+                        "exact+one_ulp+candidate",
+                        "case",
+                        exact_done,
+                        total_cases,
+                        Some((neighbor, id)),
+                        started,
+                    );
+                }
                 Ok(())
             })?;
             reference.flush()?;
             Ok(model.vocab_size())
         })?;
+        log_phase_progress(
+            "exact+one_ulp+candidate",
+            "end",
+            rows.len(),
+            total_cases,
+            None,
+            started,
+        );
 
         spool.rewind()?;
+        log_phase_progress("lower_quant", "start", 0, total_cases, None, started);
         with_checkpoint(lower_path, width, width, |gate| {
             let model = gate.model()?;
             let quant = checkpoint_quant(&suite, model, &scope.lower_quant)?;
@@ -3408,7 +3456,8 @@ mod fast_gate {
             };
             let mut reference = BufReader::new(&mut spool);
             let mut receipts = rows.iter_mut();
-            for_cases(matrix, &suite, &chat, |_, _, neighbors, case| {
+            let mut lower_done = 0usize;
+            for_cases(matrix, &suite, &chat, |neighbor, id, neighbors, case| {
                 let row = receipts.next().ok_or("missing phase A observation")?;
                 row["arms"]["lower_quant"] = match case {
                     Case::Comparison(fixture) => {
@@ -3428,6 +3477,17 @@ mod fast_gate {
                     }
                     Case::Replay(fixture) => replay(fixture, &lower, &chat, neighbors, bucket)?,
                 };
+                lower_done += 1;
+                if lower_done.is_multiple_of(PROGRESS_INTERVAL) {
+                    log_phase_progress(
+                        "lower_quant",
+                        "case",
+                        lower_done,
+                        total_cases,
+                        Some((neighbor, id)),
+                        started,
+                    );
+                }
                 Ok(())
             })?;
             if !reference.fill_buf()?.is_empty() || receipts.next().is_some() {
@@ -3435,6 +3495,7 @@ mod fast_gate {
             }
             Ok(())
         })?;
+        log_phase_progress("lower_quant", "end", rows.len(), total_cases, None, started);
         for row in rows {
             writeln!(output, "{row}")?;
         }
