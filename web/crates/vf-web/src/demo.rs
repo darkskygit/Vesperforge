@@ -274,7 +274,7 @@ pub(crate) fn session_uid(name: &str) -> &str {
     match name {
         "active" | "narrow" | "changes" | "map" | "danger" | "context" => "demo-fetch",
         "cmdk-error" => "demo-glass",
-        "tree-reply-heading" => "demo-tree",
+        "tree-reply-heading" | "tree-steps" => "demo-tree",
         "perm-menu-rules" | "at-empty-query" | "at-files" | "at-folder-drill" | "slash-with-skills" => "s-demo",
         _ => "demo-session",
     }
@@ -391,7 +391,10 @@ impl FixturePath {
                         "approved_by_rule": step.approved_by_rule, "policy_blocked": step.policy_blocked.then_some("plan"),
                     }))), ms);
                 }
-                TurnBlock::Summary { node_id, text } => { self.node(Some(*node_id), NodeKind::Compaction, text, Value::Null, ms); }
+                TurnBlock::Summary { node_id, text, tokens, .. } => {
+                    let meta = tokens.map_or(Value::Null, |(before, after)| json!({"before": before, "after": after}));
+                    self.node(Some(*node_id), NodeKind::Compaction, text, meta, ms);
+                }
                 TurnBlock::Card(card) => self.card(card, turn.hide_prompt, ms),
             }
         }
@@ -728,6 +731,38 @@ pub(crate) fn tree_reply_view() -> vf_harness_proto::tree::SessionTreeView {
     }
 }
 
+/// A turn of sixteen tool calls and a reply, then the hand off that followed it.
+pub(crate) fn tree_steps_view() -> vf_harness_proto::tree::SessionTreeView {
+    use vf_harness_proto::tree::{NodeKind, TreeItemSkeleton};
+    let mut view = tree_reply_view();
+    let Some(mut turn) = view.nodes.pop() else { return view };
+    turn.prompt_preview = "Analyze the retry module and its tests".to_owned();
+    turn.tip_node_id = 18;
+    turn.last_reply_node_id = Some(18);
+    turn.steps = 16;
+    let paths = ["src/net.rs", "src/retry.rs", "tests/net_retry.rs", "Cargo.toml"];
+    turn.items = (2..18).map(|id| TreeItemSkeleton {
+        node_id: id, kind: NodeKind::ToolCall,
+        summary: paths.get(id as usize % paths.len()).map_or_else(String::new, |p| (*p).to_owned()),
+        bookmark_label: None,
+    }).chain([TreeItemSkeleton { node_id: 18, kind: NodeKind::Assistant, summary: "## Retry behavior".to_owned(), bookmark_label: None }])
+        .collect();
+    let mut summary = turn.clone();
+    summary.kind = NodeKind::Compaction;
+    summary.turn_node_id = 19;
+    summary.tip_node_id = 19;
+    summary.parent_node_id = Some(18);
+    summary.user_parent_node_id = Some(1);
+    summary.prompt_preview = "## Goal and acceptance".to_owned();
+    summary.last_reply_node_id = None;
+    summary.steps = 0;
+    summary.items = Vec::new();
+    view.active_head_node_id = Some(19);
+    view.total_nodes = 19;
+    view.nodes = vec![turn, summary];
+    view
+}
+
 fn rewind_plan(untracked: bool) -> serde_json::Value {
     serde_json::json!({
         "kind": "file_rollback_plan",
@@ -1027,7 +1062,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "global-settings-plugins", "global-settings-plugins-direct", "global-workbench",
     "global-workbench-folded", "global-workbench-menu", "global-workbench-multiselect",
     "global-workbench-running", "global-workbench-search", "global-workbench-search-empty",
-    "global-workbench-single-select",
+    "global-workbench-single-select", "handoff-done", "handoff-failed", "handoff-writing",
     "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
     "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
     "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
@@ -1078,7 +1113,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
-    "tray-queue-editing", "tray-queue-paused", "tree-reply-heading", "viewer-100", "viewer-fit", "work-row-open",
+    "tray-queue-editing", "tray-queue-paused", "tree-reply-heading", "tree-steps", "viewer-100", "viewer-fit", "work-row-open",
 ];
 
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
@@ -1453,6 +1488,20 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
         "ctx-popover-no-window" => DemoOverride {
             context: Some(demo_context(None, false, false)),
             context_popover_open: true,
+            ..idle()
+        },
+        "handoff-done" => {
+            let mut d = idle();
+            if let Some(turn) = d.turns.last_mut() {
+                turn.blocks.push(TurnBlock::Summary {
+                    node_id: 900, text: "## Goal and acceptance\nKeep the retry limit in the config file.".to_owned(),
+                    tokens: Some((540_000, 2_100)), handoff: None,
+                });
+            }
+            DemoOverride { context: Some(demo_context(Some(507_000), true, false)), ..d }
+        }
+        "handoff-failed" | "handoff-writing" => DemoOverride {
+            context: Some(demo_context(Some(507_000), true, false)),
             ..idle()
         },
         "ctx-popover-pending" => DemoOverride {
@@ -1851,7 +1900,7 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             host_menu_open: name == "dialog-host-menu",
             ..base(mode)
         },
-        "tree-reply-heading" => DemoOverride { pulse: None, ..base(mode) },
+        "tree-reply-heading" | "tree-steps" => DemoOverride { pulse: None, ..base(mode) },
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
         "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
         "rail-archive-undo" => DemoOverride {
@@ -3866,6 +3915,7 @@ fn render_deck_states_showcase(
             has_session_rules: false,
             context_fraction: if is_loading { 0.0 } else { 0.31 },
             handoff_fraction: 0.60,
+            handing_off: false,
             context_popover_open: false,
             context_popover: crate::deck_popovers::ContextPopover::default(),
             menu: None,
@@ -3993,12 +4043,12 @@ mod workbench_tests {
             ("model-menu-no-state", "composer:menu_bg", &[], true),
             ("model-menu-evict-busy", "composer:menu_bg", &[], false),
             ("launchpad-resident", "composer:select_model", &["Warm"], true),
-            ("ctx-popover-full", "composer:usage_popover", &["Context", "Cached"], true),
-            ("ctx-popover-no-kv", "composer:usage_popover", &["Context"], true),
-            ("ctx-popover-zero", "composer:usage_popover", &["Context", "Cached"], true),
-            ("ctx-popover-off", "composer:usage_popover", &["Context", "Cached"], true),
+            ("ctx-popover-full", "composer:usage_popover", &["Context", "Cached", "Hand off at", "Hand off now"], true),
+            ("ctx-popover-no-kv", "composer:usage_popover", &["Context", "Hand off at", "Hand off now"], true),
+            ("ctx-popover-zero", "composer:usage_popover", &["Context", "Cached", "Hand off at", "Hand off now"], true),
+            ("ctx-popover-off", "composer:usage_popover", &["Context", "Cached", "Hand off at", "Hand off now"], true),
             ("ctx-popover-no-window", "composer:usage_popover", &["Context"], true),
-            ("ctx-popover-pending", "composer:usage_popover", &["Context", "Cached"], false),
+            ("ctx-popover-pending", "composer:usage_popover", &["Context", "Cached", "Hand off at", "Hand off now"], false),
         ];
         let long = "DeepSeek-V4.1-Terminus-Long-Context-Preview";
         // A long model name is data in any of its shortened forms.
@@ -4057,7 +4107,7 @@ mod workbench_tests {
                 assert_chrome_copy_whitelist(&checked, Some(region), &data, &allowed);
                 // The copy this slice removed stays gone anywhere on the page.
                 let all = texts_of(&frame.scene);
-                for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
+                for cut in ["Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
                     "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write", "KV"] {
                     assert!(!all.iter().any(|t| t == cut), "{name} at {vw} draws removed copy {cut:?}");
                 }

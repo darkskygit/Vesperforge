@@ -2554,17 +2554,14 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       scheduleRender();
       break;
     case "file_rollback":
-      await sendSettledCommand(
-        {
-          type: "file_rollback",
-          addr: { session: intent.session_uid, branch: intent.branch_id },
-          op: intent.op_id,
-          plan_id: intent.plan_id,
-          plan_fp: intent.plan_fp,
-          choices: intent.choices,
-        },
-        (ok, body) => client.handle_rollback_apply_response_json(intent.op_id, ok, body),
-      );
+      await sendSettledCommand({ type: "file_rollback", addr: { session: intent.session_uid, branch: intent.branch_id },
+        op: intent.op_id, plan_id: intent.plan_id, plan_fp: intent.plan_fp, choices: intent.choices },
+      (ok, body) => client.handle_rollback_apply_response_json(intent.op_id, ok, body));
+      break;
+    case "copy_image": // A bitmap that is not PNG goes through a canvas, the one type every browser writes.
+      if (/^[0-9a-zA-Z_-]+$/.test(intent.hash || "")) await navigator.clipboard?.write([new ClipboardItem({ "image/png": fetch(`/blob/${encodeURIComponent(intent.hash)}`).then((r) => r.blob()).then(async (b) => {
+        if (b.type === "image/png") return b; const bmp = await createImageBitmap(b), c = new OffscreenCanvas(bmp.width, bmp.height);
+        c.getContext("2d").drawImage(bmp, 0, 0); return c.convertToBlob({ type: "image/png" }); }) })]).catch((err) => console.error("copy image failed", err));
       break;
     case "download_blob":
       if (typeof intent.hash === "string" && /^[0-9a-zA-Z_-]+$/.test(intent.hash)) {
@@ -3342,7 +3339,7 @@ function wireDomListeners() {
     });
   }, { passive: false });
   canvas.addEventListener("contextmenu", (ev) => {
-    if (InputAnchorPool.ephemeralPurpose.startsWith("tree-")) ev.preventDefault();
+    if (!ev.shiftKey) { ev.preventDefault(); dispatchAndExecute({ type: "context_menu", ...pointerFields(ev) }); }
   });
 
   document.addEventListener("copy", (ev) => {

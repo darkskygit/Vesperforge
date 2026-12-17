@@ -3,7 +3,7 @@ use crate::tokens::{Palette2026, RectExt, TypeRole};
 
 /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
 /// reads, a command, a file write, a denied call, a pending approval and a failed run.
-fn rich_app(narrow: bool) -> VfWebApp {
+pub(super) fn rich_app(narrow: bool) -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let snap = serde_json::from_value(json!({
         "addr": {"session": "rich", "branch": "main"}, "head": 9, "rev": 3,
@@ -357,19 +357,22 @@ fn tree_keeps_the_handoff_head_and_the_reply_before_it_selectable() {
             for (id, kind) in [(10, NodeKind::Summary), (11, NodeKind::Compaction)] {
                 let off_path = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.id == id).unwrap();
                 assert_eq!((off_path.kind, off_path.placement()), (kind, After));
-                assert_eq!(off_path.text, "Goal and acceptance");
+                assert_eq!(off_path.text, "Summary  Goal and acceptance");
                 app.tree_action("nav:row", &id.to_string(), &mut intents);
                 intents.clear();
                 assert!(app.tree_key(" ", false, false, &mut intents));
                 assert!(intents.is_empty());
                 assert!(app.tree_nav.is_visible());
             }
-            app.tree_action("nav:row", "9", &mut intents);
         }
+        if !loaded {
+            assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(7), "the tree opens on the latest prompt");
+        }
+        app.tree_action("nav:row", "9", &mut intents);
         assert_eq!(app.tree_nav.open.as_ref().unwrap().selected, Some(9));
         let row = rows(&app.tree_nav, &app.state).into_iter().find(|r| r.current).unwrap();
         assert_eq!((row.id, row.kind), (9, NodeKind::Compaction));
-        assert_eq!(row.text, "Goal and acceptance");
+        assert_eq!(row.text, "Summary  Goal and acceptance");
         intents.clear();
         assert!(app.tree_key(" ", false, false, &mut intents));
         assert!(intents.is_empty());
@@ -3302,7 +3305,7 @@ fn signout_keeps_draft_and_fences_stream() {
         .find(|h| h.id == "host_menu:bg")
         .map(|h| h.rect)
         .unwrap_or_else(|| panic!("no host menu"));
-    assert_eq!((menu.w, menu.h), (256.0, 107.0));
+    assert_eq!((menu.w, menu.h), (256.0, 146.0), "Hand off and its separator add 39 px for an open session");
     // The hard cap moved to the hover of the context popover's used figure.
     app.host_menu_open = false;
     app.composer.usage_popover_open = true;
@@ -7835,6 +7838,12 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
             });
         }
         SurfaceId::TreeNavigator => app.tree_nav.open = Some(Default::default()),
+        SurfaceId::ContextMenu => app.context_menu = Some(crate::context_menu::ContextMenu {
+            at: (10.0, 10.0), active: None, touch: false,
+            items: vec![crate::context_menu::Item {
+                label: "Copy".to_owned(), shortcut: None, group: 0, command: crate::context_menu::Command::Copy("x".to_owned()),
+            }],
+        }),
         SurfaceId::Viewer => open_test_viewer(app),
         SurfaceId::WorkspaceEditor => open_test_workspace_editor(app),
         SurfaceId::CommandPalette => app.command_palette_open = true,
@@ -9140,7 +9149,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
 
 /// A one-branch session `sum` built from `nodes`, with an optional run, seen at server wall
 /// time `1_000_000` by a page that has been open for 62.4 s.
-fn summary_session(head: i64, nodes: serde_json::Value, run: serde_json::Value, wait_for: serde_json::Value) -> VfWebApp {
+pub(super) fn summary_session(head: i64, nodes: serde_json::Value, run: serde_json::Value, wait_for: serde_json::Value) -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_local_clock_ms(1_000_000);
     app.now_ms = 62_400;
@@ -9175,7 +9184,7 @@ fn a_summary_alone_draws_one_row_that_opens_to_its_whole_text() {
     ]), json!(null), json!([]));
     let turns = crate::bridge::build_stream_turns(&app.state, 0);
     assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].blocks, [TurnBlock::Summary { node_id: 1, text: body.to_owned() }]);
+    assert_eq!(turns[0].blocks, [TurnBlock::Summary { node_id: 1, text: body.to_owned(), tokens: None, handoff: None }]);
     let closed = frame_texts(&mut app, 1440.0);
     assert!(closed.iter().any(|t| t == "Summary") && closed.iter().any(|t| t == "Kept the parser fix."), "{closed:?}");
     assert!(!closed.iter().any(|t| t.contains("long lines")), "the row starts closed");

@@ -74,6 +74,8 @@ pub(crate) struct TreePanel {
     pub query: String,
     pub filter: usize,
     pub expanded: BTreeSet<i64>,
+    /// Turns whose tool calls show one by one under `All`.
+    pub expanded_steps: BTreeSet<i64>,
     pub scroll: f32,
     pub scroll_limit: f32,
     pub keep_selected_visible: bool,
@@ -104,6 +106,11 @@ pub(crate) struct Row {
     pub line: Option<i64>,
     pub hidden: usize,
     pub time: i64,
+    /// A row inside its turn, one level in: a reply, a step or the folded steps.
+    pub inner: bool,
+    /// The folded tool calls of the turn `turn` this row stands for. Its `id` is `-turn`, so it
+    /// is never a rewind target.
+    pub steps: usize,
 }
 
 impl Row {
@@ -124,7 +131,8 @@ pub(crate) fn siblings(state: &ClientState, turn: i64) -> Option<(usize, &[vf_ha
 
 fn row_preview(kind: NodeKind, text: &str) -> String {
     match kind {
-        NodeKind::Assistant | NodeKind::Summary | NodeKind::Compaction => super::plain_preview_line(text),
+        NodeKind::Assistant => super::plain_preview_line(text),
+        NodeKind::Summary | NodeKind::Compaction => format!("Summary  {}", super::plain_preview_line(text)),
         _ => text.to_owned(),
     }
 }
@@ -155,7 +163,7 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
                 text: row_preview(node.kind, &super::first_line(&node.body)),
                 label: None, branch: None, active: true,
                 current: false, depth: 0, fork: false, line: None, hidden: 0,
-                time: node.created_ms,
+                time: node.created_ms, inner: false, steps: 0,
             });
         }
     }
@@ -222,18 +230,36 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
                 active: node.on_active_path, current: current && node.items.is_empty(),
                 depth, fork: children.get(&Some(node.turn_node_id)).is_some_and(|list| list.len() > 1),
                 line, hidden: if collapsed { counts.get(&Some(node.turn_node_id)).copied().unwrap_or(0) } else { 0 },
-                time: node.created_ms,
+                time: node.created_ms, inner: false, steps: 0,
             };
             let mut group = vec![base.clone()];
             if !collapsed {
                 let last = node.last_reply_node_id.or_else(|| node.items.last().map(|item| item.node_id));
+                // `All` folds a turn's tool calls into one row between its prompt and its reply.
+                let fold = panel.filter == 1 && !flat;
+                let steps = node.items.iter().filter(|item| item.kind == NodeKind::ToolCall).count();
+                let open = panel.expanded_steps.contains(&node.turn_node_id);
+                let mut folded = false;
                 for item in &node.items {
                     let end = last == Some(item.node_id) && (leaf || children[&Some(node.turn_node_id)].iter().any(|n| n.kind == NodeKind::Compaction));
                     if flat || panel.filter == 1 || end {
+                        let step = fold && item.kind == NodeKind::ToolCall;
+                        if step && !folded {
+                            folded = true;
+                            group.push(Row {
+                                id: -node.turn_node_id, kind: NodeKind::ToolCall,
+                                text: format!("{steps} {}", if steps == 1 { "step" } else { "steps" }),
+                                label: None, branch: None, current: false, fork: false, hidden: 0, inner: true, steps,
+                                ..base.clone()
+                            });
+                        }
+                        if step && !open && !end {
+                            continue;
+                        }
                         group.push(Row {
                             id: item.node_id, kind: item.kind, text: row_preview(item.kind, &item.summary),
                             label: item.bookmark_label.clone(), branch: if end { base.branch.clone() } else { None },
-                            current: current && end, fork: false, hidden: 0, ..base.clone()
+                            current: current && end, fork: false, hidden: 0, inner: fold, ..base.clone()
                         });
                     }
                 }

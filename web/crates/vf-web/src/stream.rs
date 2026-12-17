@@ -150,8 +150,19 @@ pub enum TurnBlock {
     Images(ToolImageBlock),
     Card(StreamCard),
     /// A summary that replaced earlier context: a hand off or a rewind that kept the
-    /// abandoned turns as a summary.
-    Summary { node_id: i64, text: String },
+    /// abandoned turns as a summary. `tokens` is the context before and after a hand off.
+    /// `handoff` marks the row of a hand off whose checkpoint has not landed.
+    Summary { node_id: i64, text: String, tokens: Option<(u64, u64)>, handoff: Option<HandoffRow> },
+}
+
+/// The node id of the row a requested hand off shows until its checkpoint lands.
+pub const HANDOFF_ROW: i64 = -1;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HandoffRow {
+    Writing,
+    /// The reason the request failed. The row offers `Retry`.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -947,7 +958,7 @@ pub fn render_work_stream(
                         TurnBlock::Prose(text) => {
                             let caret = (turn.show_caret && Some(bi) == last_prose && bi + 1 == turn.blocks.len())
                                 .then_some(turn.caret_alpha);
-                            y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret, crate::prose::Surface::Stream);
+                            y = render_reply(scene, pal, measurer, (turn.node_id, bi), text, axis_x, y, prose_w, caret);
                         }
                         TurnBlock::Images(images) => y = render_tool_images(
                             scene, pal, measurer, images, Rect::new(axis_x, y, prose_w, 0.0), narrow,
@@ -988,7 +999,7 @@ pub fn render_work_stream(
                     {
                         y += gap(PieceKind::Prose);
                         scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None, crate::prose::Surface::Stream);
+                        y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
                     }
                 }
                 TurnPiece::Work(seg) => {
@@ -1013,7 +1024,7 @@ pub fn render_work_stream(
                     {
                         y += gap(PieceKind::Prose);
                         scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None, crate::prose::Surface::Stream);
+                        y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
                     }
                 }
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
@@ -2053,8 +2064,9 @@ fn render_step(
                 }
             }
         }
-        TurnBlock::Summary { node_id, text } => {
-            y = render_summary_row(scene, pal, measurer, *node_id, text, x, y, w, opened, row_h);
+        TurnBlock::Summary { node_id, text, tokens, handoff } => {
+            let row = SummaryRow { node_id: *node_id, text, tokens: *tokens, handoff: handoff.as_ref() };
+            y = render_summary_row(scene, pal, measurer, &row, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
                 let top = y;
@@ -2070,14 +2082,40 @@ fn render_step(
     y
 }
 
-/// The row of a summary: its first line, and the whole text when opened.
+/// Paints a reply block and marks it for `Copy message` and `Rewind to here…`.
+#[allow(clippy::too_many_arguments)]
+fn render_reply(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    (turn, block): (i64, usize),
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    caret: Option<f32>,
+) -> f32 {
+    let z = scene.hit_count();
+    let bottom = crate::prose::render(scene, pal, measurer, text, x, y, w, caret, crate::prose::Surface::Stream);
+    scene.push_context(Rect::new(x, y, w, bottom - y), vf_gpui::scene::ContextKind::Message, format!("{turn}:{block}"), z);
+    bottom
+}
+
+struct SummaryRow<'a> {
+    node_id: i64,
+    text: &'a str,
+    tokens: Option<(u64, u64)>,
+    handoff: Option<&'a HandoffRow>,
+}
+
+/// The row of a summary: its first line, the context a hand off left, and the whole text when
+/// opened. A requested hand off shows `Writing handoff` here, or why it failed with `Retry`.
 #[allow(clippy::too_many_arguments)]
 fn render_summary_row(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
-    node_id: i64,
-    text: &str,
+    summary: &SummaryRow<'_>,
     axis_x: f32,
     y: f32,
     axis_w: f32,
@@ -2086,19 +2124,54 @@ fn render_summary_row(
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let ui_tm = TypeRole::Ui.metrics();
+    let mono = TypeRole::mono_meta();
     let cy = row.y + row.h * 0.5;
+    let ty = cy - ui_tm.line_height * 0.5;
+    let label = |scene: &mut SceneBuilder, x: f32, text: &str| {
+        scene.text(x, ty, text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        x + measurer.measure_weighted(text, ui_tm.size, false, FontWeight::Medium) + 8.0
+    };
+    let mut right = axis_x + axis_w;
+    match summary.handoff {
+        Some(HandoffRow::Writing) => {
+            scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+            label(scene, axis_x + 40.0, "Writing handoff");
+            return row.bottom();
+        }
+        Some(HandoffRow::Failed(reason)) => {
+            scene.icon(IconId::Warning, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.amber, ICON_STROKE);
+            let lx = label(scene, axis_x + 40.0, "Hand off failed");
+            let retry_w = measurer.measure_width("Retry", ui_tm.size, false) + 16.0;
+            let retry = Rect::new(right - retry_w, cy - 11.0, retry_w, 22.0);
+            crate::ui::button(scene, pal, retry, ButtonKind::Ghost.style().compact(), "Retry", ButtonHit::new("composer:handoff_now", ""));
+            right = retry.x - 8.0;
+            if right - lx > 24.0 {
+                let shown = truncate_end(measurer, reason, ui_tm.size, false, right - lx);
+                scene.text(lx, ty, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(right - lx));
+            }
+            return row.bottom();
+        }
+        None => {}
+    }
     scene.icon(if expanded { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(axis_x, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
     scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    let mut lx = axis_x + 40.0;
-    scene.text(lx, cy - ui_tm.line_height * 0.5, "Summary", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    lx += measurer.measure_weighted("Summary", ui_tm.size, false, FontWeight::Medium) + 8.0;
-    let avail = axis_x + axis_w - lx;
+    let lx = label(scene, axis_x + 40.0, "Summary");
+    if let Some((before, after)) = summary.tokens {
+        let drop = format!("{} → {}", crate::composer::format_tokens(before), crate::composer::format_tokens(after));
+        let w = measurer.measure_width(&drop, mono.size, true);
+        if right - w - lx > 24.0 {
+            right -= w;
+            scene.text(right, cy - mono.line_height * 0.5, &drop, pal.fg3, mono.size, mono.line_height, true, FontWeight::Regular, false, None);
+            right -= 12.0;
+        }
+    }
+    let avail = right - lx;
     // Opened, the whole text shows below, so the row does not repeat its first line.
     if avail > 24.0 && !expanded {
-        let shown = truncate_end(measurer, &crate::bridge::plain_preview_line(text), ui_tm.size, false, avail);
-        scene.text(lx, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
+        let shown = truncate_end(measurer, &crate::bridge::plain_preview_line(summary.text), ui_tm.size, false, avail);
+        scene.text(lx, ty, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
     }
-    hit(scene, row, "turn:toggle_step", node_id.to_string());
+    hit(scene, row, "turn:toggle_step", summary.node_id.to_string());
     row.bottom()
 }
 

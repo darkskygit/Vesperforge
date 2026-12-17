@@ -139,6 +139,7 @@ pub(crate) fn build_deck_vm(
         has_session_rules: !app.state.session_rules.is_empty(),
         context_fraction: ctx_frac,
         handoff_fraction: handoff_frac,
+        handing_off: app.state.handoff_writing(),
         context_popover_open: app.composer.usage_popover_open,
         context_popover: build_context_popover(app, ctx_frac, running),
         menu: build_deck_menu(app, is_team, is_launchpad),
@@ -293,6 +294,7 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
         hard: ctx.and_then(|c| c.hard),
         cache,
         running,
+        hand_off: app.can_hand_off(),
         speed: speed_section(app),
     }
 }

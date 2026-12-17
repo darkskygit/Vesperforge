@@ -72,6 +72,8 @@ impl StreamPaint {
 fn append_frame(frame: &mut SceneFrame, mut part: SceneFrame) {
     frame.commands.append(&mut part.commands);
     frame.overlay.append(&mut part.overlay);
+    let base = frame.hit_regions.len();
+    frame.context_regions.extend(part.context_regions.drain(..).map(|region| vf_gpui::scene::ContextRegion { z: region.z + base, ..region }));
     frame.hit_regions.append(&mut part.hit_regions);
     frame.dom_anchors.append(&mut part.dom_anchors);
     frame.tooltips.append(&mut part.tooltips);
@@ -1132,6 +1134,7 @@ pub fn render_workbench_frame(
     }
     let menu_top = topbar_h + 4.0;
     let previous_layer = scene.layer();
+    app.host_menu_controls.hand_off = app.can_hand_off() && !app.has_blocking_dialog();
     app.sync_presence(PresenceKey::HostMenu, app.host_menu_open.then_some(PresenceSnapshot::Unit),
         false, SpringSpec::OVERLAY);
     if let Some(entry) = app.presence.get(&PresenceKey::HostMenu) {
@@ -1269,6 +1272,21 @@ pub fn render_workbench_frame(
     {
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         app.viewer.render(&mut scene, &pal, &measurer, Rect::new(0.0, 0.0, vw, vh), narrow, coarse, app.now_ms);
+    }
+    // The context menu sits over every surface it can open on, the viewer included.
+    let context_menu = app.context_menu.clone().map(|menu| PresenceSnapshot::ContextMenu(Box::new(menu)));
+    app.sync_presence(PresenceKey::ContextMenu, context_menu, false, SpringSpec::OVERLAY);
+    if let Some(entry) = app.presence.get(&PresenceKey::ContextMenu)
+        && let PresenceSnapshot::ContextMenu(menu) = entry.snapshot
+    {
+        let motion = SurfaceMotion::new(&entry, menu.at, 0.0, true, &scene);
+        let previous = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        let first = plates.glass.len();
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        motion.paint(&mut scene, |scene| crate::context_menu::render(scene, &pal, &measurer, menu, (vw, vh), &mut plates));
+        motion.plates(&mut plates, first, dpr);
+        scene.set_layer(previous);
     }
 
     if let Some(prev) = app.last_frame.as_ref() {

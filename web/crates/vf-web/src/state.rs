@@ -769,6 +769,10 @@ pub enum ClientIntent {
         hash: String,
         file_name: String,
     },
+    /// Writes the image blob `hash` to the clipboard as PNG.
+    CopyImage {
+        hash: String,
+    },
     /// Saves `text` as a file named `file_name` without a dialog.
     DownloadText {
         file_name: String,
@@ -955,6 +959,16 @@ pub enum ClientIntent {
 }
 
 /// Version fence binding a context cache probe to one exact `(session, branch, head, rev, model)`.
+/// A hand off this client asked for on `branch_id`, whose head was `head` at the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffRequest {
+    pub session_uid: String,
+    pub branch_id: String,
+    pub head: Option<i64>,
+    /// Why the request failed. The row offers `Retry`.
+    pub failed: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextProbeFence {
     pub session_uid: String,
@@ -1341,6 +1355,7 @@ impl ClientIntent {
             | Self::RollbackDiff { .. }
             | Self::FileRollback { .. }
             | Self::DownloadBlob { .. }
+            | Self::CopyImage { .. }
             | Self::RevokeSessionRule { .. }
             | Self::RestoreSessionRule { .. }
             | Self::FetchWorkspaceFiles { .. }
@@ -1409,6 +1424,8 @@ pub struct ClientState {
     /// Turn keys of runs this client started, from the prompt acknowledgement.
     pub run_turn_keys: BTreeMap<i64, String>,
     pub pending_summary_branch: Option<String>,
+    /// The hand off asked for here, from the request until its checkpoint lands or it fails.
+    pub handoff: Option<HandoffRequest>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
     pub plugin_view_data: BTreeMap<String, Value>,
     pub local_states: BTreeMap<String, Value>,
@@ -1548,6 +1565,7 @@ impl ClientState {
             wait_for: None,
             run_turn_keys: BTreeMap::new(),
             pending_summary_branch: None,
+            handoff: None,
             plugin_docs: BTreeMap::new(),
             plugin_view_data: BTreeMap::new(),
             local_states: BTreeMap::new(),
@@ -1768,6 +1786,9 @@ impl ClientState {
             .session
             .as_ref()
             .is_some_and(|prev| prev.uid != snap.session.uid);
+        if switching_session {
+            self.handoff = None;
+        }
         let same_plugin_scope = self.session.as_ref().is_some_and(|prev| {
             prev.uid == snap.session.uid && prev.workspace_root == snap.session.workspace_root
         });
@@ -2194,6 +2215,7 @@ impl ClientState {
             self.approval_scope_tags.insert(av.approval.call_node_id, av.scope_tags);
             self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule, av.reason);
         }
+        self.settle_handoff();
     }
 
     pub(crate) fn apply_job_update(&mut self, job: vf_harness_proto::jobs::JobView) {
@@ -2323,6 +2345,7 @@ impl ClientState {
                         run.streaming_text.clear();
                     }
                 }
+                self.settle_handoff();
             }
             ServerEvent::BranchMoved {
                 session_uid,
@@ -2346,6 +2369,7 @@ impl ClientState {
                 {
                     self.head_state = HeadState::Idle;
                 }
+                self.settle_handoff();
             }
             ServerEvent::DocPatch {
                 session_uid,
@@ -2803,6 +2827,9 @@ impl ClientState {
                 let msg = format!(
                     "View updated (rev {expected_revision} -> {current_revision}). Refresh and retry."
                 );
+                if self.fail_handoff(&msg) {
+                    return;
+                }
                 if let Some((_, pid, _)) = self.pending_trust_op.take() {
                     self.last_trust_error = Some((pid, "stale_view".to_owned(), msg.clone()));
                 }
@@ -2814,6 +2841,9 @@ impl ClientState {
                 });
             }
             ActionResponse::Rejected { code, message } => {
+                if self.fail_handoff(&message) {
+                    return;
+                }
                 if let Some((_, pid, _)) = self.pending_trust_op.take() {
                     let stage = if code.is_empty() {
                         "reload".to_owned()
@@ -3207,10 +3237,12 @@ impl ClientState {
         })
     }
 
-    /// Requests a manual handoff compaction checkpoint on an idle branch.
+    /// Requests a manual handoff compaction checkpoint on an idle branch. The stream shows the
+    /// hand off at once and keeps it until its checkpoint lands or the request fails.
     pub fn request_handoff(&mut self) -> Option<ClientIntent> {
         let session_uid = self.session.as_ref()?.uid.clone();
-        let branch_id = self.active_branch_id()?.to_owned();
+        let branch = self.active_branch()?;
+        let (branch_id, head) = (branch.id.clone(), branch.head_node_id);
         if self.active_runs.contains_key(&branch_id) {
             self.toast = Some(ToastMessage {
                 text: "Wait for the current run to finish before handing off.".to_owned(),
@@ -3218,12 +3250,44 @@ impl ClientState {
             });
             return None;
         }
+        if self.handoff_writing() {
+            return None;
+        }
+        self.handoff = Some(HandoffRequest { session_uid: session_uid.clone(), branch_id: branch_id.clone(), head, failed: None });
         let op_id = self.next_op_id();
         Some(ClientIntent::Compact {
             session_uid,
             branch_id,
             op_id,
         })
+    }
+
+    /// The hand off of the active branch while its checkpoint has not landed: `Some(None)` while
+    /// it is written, `Some(Some(reason))` after it failed.
+    pub fn visible_handoff(&self) -> Option<Option<&str>> {
+        let request = self.handoff.as_ref()?;
+        let branch = self.active_branch()?;
+        let current = self.session.as_ref().is_some_and(|s| s.uid == request.session_uid) && branch.id == request.branch_id;
+        (current && !self.handoff_landed(request)).then_some(request.failed.as_deref())
+    }
+
+    pub fn handoff_writing(&self) -> bool {
+        self.visible_handoff() == Some(None)
+    }
+
+    fn handoff_landed(&self, request: &HandoffRequest) -> bool {
+        self.branch_path(&request.branch_id).iter()
+            .any(|node| node.kind == NodeKind::Compaction && request.head.is_none_or(|head| node.id > head))
+    }
+
+    /// Forgets the request once its checkpoint is on the branch, or once a failed request's
+    /// branch moved on, so a later rewind cannot bring the row back.
+    fn settle_handoff(&mut self) {
+        let moved = |request: &HandoffRequest| request.failed.is_some()
+            && self.branches.get(&request.branch_id).is_some_and(|branch| branch.head_node_id != request.head);
+        if self.handoff.as_ref().is_some_and(|request| self.handoff_landed(request) || moved(request)) {
+            self.handoff = None;
+        }
     }
 
     /// Drops late events and probes when the stream can no longer update this address.
@@ -3298,18 +3362,12 @@ impl ClientState {
         Some(probe)
     }
 
-    /// Reports a failed handoff compaction while keeping the branch's existing context, usage,
-    /// and timeline nodes intact.
-    pub fn report_handoff_failure(&mut self, message: &str) {
-        let detail = if message.trim().is_empty() {
-            "Handoff failed; existing context kept.".to_owned()
-        } else {
-            format!("Handoff failed ({message}); existing context kept.")
-        };
-        self.toast = Some(ToastMessage {
-            text: detail,
-            tone: ToastTone::Danger,
-        });
+    /// Marks the hand off in flight as failed. The branch keeps its context, and the stream row
+    /// shows `reason` with `Retry`. Returns false when no hand off was waiting.
+    fn fail_handoff(&mut self, reason: &str) -> bool {
+        let Some(request) = self.handoff.as_mut().filter(|request| request.failed.is_none()) else { return false };
+        request.failed = Some(if reason.trim().is_empty() { "Hand off failed".to_owned() } else { reason.trim().to_owned() });
+        true
     }
 
     /// Returns true when the ancestor prefix up to `parent_node_id` already reaches or exceeds

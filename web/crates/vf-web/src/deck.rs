@@ -44,6 +44,8 @@ pub struct DeckViewModel {
     pub has_session_rules: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
+    /// A hand off asked for here is being written: the ruler shows it in progress.
+    pub handing_off: bool,
     pub context_popover_open: bool,
     pub context_popover: ContextPopover,
     pub menu: Option<DeckMenu>,
@@ -64,12 +66,13 @@ pub struct DeckViewModel {
     pub input_extra_h: f32,
 }
 
-pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, used: f32, handoff: f32) {
+/// `handing_off` fills the ruler in `accent` while a requested hand off is written.
+pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, used: f32, handoff: f32, handing_off: bool) {
     let radius = crate::tokens::capsule_radius(rect.h);
     scene.fill_rect(rect, pal.line2, radius);
     if used > 0.001 {
         let fill = (rect.w * used.clamp(0.0, 1.0)).max(2.0);
-        let color = if used >= handoff { pal.amber } else { pal.fg2 };
+        let color = if handing_off { pal.accent } else if used >= handoff { pal.amber } else { pal.fg2 };
         scene.fill_rect(Rect::new(rect.x, rect.y, fill, rect.h), color, radius);
     }
     crate::ui::input::track_marker(scene, pal, rect, rect.x + rect.w * handoff.clamp(0.1, 0.95), true);
@@ -491,7 +494,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let ruler_btn = Rect::new(lx, button_y, 50.0, button_h);
         button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(control_hit("composer:usage_menu", ruler_btn)));
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
-        context_ruler(scene, pal, r_rect, vm.context_fraction, vm.handoff_fraction);
+        context_ruler(scene, pal, r_rect, vm.context_fraction, vm.handoff_fraction, vm.handing_off);
 
         if vm.context_popover_open {
             overlays.context = Some(ruler_btn);
@@ -710,6 +713,7 @@ mod tests {
             has_session_rules: false,
             context_fraction: 0.25,
             handoff_fraction: 0.6,
+            handing_off: false,
             context_popover_open: false,
             context_popover: ContextPopover::default(),
             menu: None,
@@ -801,6 +805,7 @@ mod tests {
             permission_mode: Some(crate::state::PermissionMode::Ask),
             context_fraction: 0.2,
             handoff_fraction: 0.6,
+            handing_off: false,
             context_popover_open: false,
             context_popover: ContextPopover::default(),
             menu: None,

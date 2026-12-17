@@ -64,6 +64,8 @@ pub struct ContextPopover {
     /// The `Cached` line. `None` before the first model call and while the cache is unknown.
     pub cache: Option<CacheLine>,
     pub running: bool,
+    /// `Hand off now` can act: a single session the user writes to, not a team.
+    pub hand_off: bool,
     /// The `Speed` group under a hairline.
     pub speed: SpeedSection,
 }
@@ -322,8 +324,11 @@ pub(crate) fn render_deck_menu(
     );
 }
 
-/// Renders the context popover above `anchor`: the fill, the cached prefix, the handoff
-/// presets with a key that hands off now, and the cache reuse line.
+/// Width of the context popover. Its fourth row fits `Hand off at`, the presets and `Hand off now`.
+const CONTEXT_POPOVER_W: f32 = 300.0;
+
+/// Renders the context popover above `anchor`: the fill, the cached prefix, the labeled handoff
+/// presets with a text key that hands off now, and the cache reuse line.
 pub(crate) fn render_context_popover(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -347,8 +352,8 @@ fn draw_context_popover(
     plates: &mut crate::ui::surface::Plates,
 ) {
     let h = ctx.height();
-    let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - 262.0).max(8.0);
-    let pop = Rect::new(x, anchor.y - h - 7.0, 262.0, h);
+    let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - CONTEXT_POPOVER_W).max(8.0);
+    let pop = Rect::new(x, anchor.y - h - 7.0, CONTEXT_POPOVER_W, h);
     float(scene, pal, pop, FloatKind::DeckMenu, FloatDepth::Base, plates);
     block_hits(scene, pop, "composer:usage_popover");
 
@@ -396,9 +401,11 @@ fn draw_context_popover(
     crate::ui::input::track_marker(scene, pal, bar, tick_x, true);
 
     let py = pop.y + 50.5;
-    let mut px = pop.x + 12.0;
+    scene.text(pop.x + 12.0, py + (22.0 - label_tm.line_height) * 0.5, "Hand off at", pal.fg3, label_tm.size,
+        label_tm.line_height, false, FontWeight::Regular, false, None);
+    let mut px = pop.x + 12.0 + measurer.measure_width("Hand off at", label_tm.size, false) + 8.0;
     for val in [40u8, 60, 80] {
-        let pw = 38.0;
+        let pw = 34.0;
         let pr = Rect::new(px, py, pw, 22.0);
         let active = ctx.preset == val;
         let id = format!("composer:set_handoff:{val}");
@@ -419,11 +426,14 @@ fn draw_context_popover(
         let strong = active || ctx.pending == Some(val);
         scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, &lbl, if strong { pal.fg1 } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         hit(scene, pr, "composer:set_handoff", val.to_string());
-        px += pw + 6.0;
+        px += pw + 4.0;
     }
-    let hr = Rect::new(pop.right() - 12.0 - 22.0, py, 22.0, 22.0);
-    icon_button(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(ctx.running), IconId::Handoff,
-        ButtonHit::new("composer:handoff_now", ""), ("Hand off now", None));
+    // A text key needs no tooltip, so nothing covers the numbers above it.
+    let now_w = measurer.measure_width("Hand off now", TypeRole::Ui.metrics().size, false) + 16.0;
+    let hr = Rect::new(pop.right() - 6.0 - now_w, py, now_w, 22.0);
+    let now_hit = ButtonHit::new("composer:handoff_now", "");
+    crate::ui::button(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off), "Hand off now",
+        if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit });
 
     if let Some(line) = ctx.cache {
         draw_cache_line(scene, pal, measurer, pop, line);

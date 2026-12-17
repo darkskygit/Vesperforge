@@ -80,6 +80,12 @@ impl VfWebApp {
             self.needs_rerender = true;
             return (true, intents);
         }
+        if !mod_primary && !ctrl && !alt && !shift {
+            let mut intents = Vec::new();
+            if self.context_menu_key(&key, &mut intents) {
+                return (true, intents);
+            }
+        }
         if !mod_primary && !ctrl && !alt {
             if self.viewer.is_open() && key.eq_ignore_ascii_case("c") && !prefer_text
                 && !self.composer.focused && self.page_interaction.edit.is_none()

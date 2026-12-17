@@ -307,6 +307,8 @@ async fn manual_handoff_fences_changed_head() {
     assert_eq!(meta["covered_through"], json!(before.head));
     assert_eq!(meta["model"], "fixture-a");
     assert_eq!(meta["before"], json!(before.usage.clone().unwrap().used));
+    let estimate = vf_harness::kernel::context::measure(&[(note().len() as u64, None)], true).0;
+    assert_eq!(meta["after"], json!(estimate), "the input the checkpoint leaves");
     // The request is a generation like any model step. Its counts live there and nowhere else,
     // and the context usage of the branch still reports the last run step.
     assert!(meta.get("usage").is_none());
@@ -499,6 +501,7 @@ async fn automatic_handoff_preserves_pending_input() {
     assert_eq!(meta["refs"]["last_user"], json!(at(NodeKind::User).id));
     assert_eq!(meta["model"], "fixture-a");
     assert!(meta["before"].as_u64().unwrap() > 5_000);
+    assert!(meta["after"].as_u64().unwrap() < meta["before"].as_u64().unwrap());
     assert!(checkpoint.gen_id.is_some());
     assert_eq!(f.compactions(&addr), 1, "one handoff for one input");
 }

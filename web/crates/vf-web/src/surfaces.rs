@@ -71,6 +71,7 @@ surfaces! {
     ArchiveWorktreeDialog,
     RetireTeamMember,
     ArchiveTeam,
+    ContextMenu,
     Viewer,
     TreeNavigator,
     WorkspaceEditor,
@@ -120,6 +121,8 @@ impl SurfaceId {
             | Self::ArchiveTeam => spec(BlockingDialog, Answer, true, None),
             Self::TreeNavigator => spec(ModalOverlay, OtherAction, true, Some(21)),
             Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(22)),
+            // Above the viewer it can open on. The composer takes no input under it.
+            Self::ContextMenu => spec(TransientMenu, OtherAction, true, Some(23)),
             Self::WorkspaceEditor => spec(TransientMenu, OtherAction, false, Some(19)),
             Self::CommandPalette => spec(ModalOverlay, OtherAction, true, Some(18)),
             Self::Shortcuts => spec(ModalOverlay, OtherAction, true, Some(17)),
@@ -156,6 +159,7 @@ impl SurfaceId {
             Self::ArchiveTeam => app.archive_team.is_some(),
             Self::TreeNavigator => app.tree_nav.is_visible(),
             Self::Viewer => app.viewer.is_open(),
+            Self::ContextMenu => app.context_menu.is_some(),
             Self::WorkspaceEditor => app.workspace_editor.is_some(),
             Self::CommandPalette => app.command_palette_open,
             Self::Shortcuts => app.shortcuts_open,
@@ -197,6 +201,7 @@ impl SurfaceId {
             Self::ArchiveTeam => app.archive_team = None,
             Self::TreeNavigator => app.close_tree(),
             Self::Viewer => app.viewer.close(app.now_ms),
+            Self::ContextMenu => app.context_menu = None,
             Self::WorkspaceEditor => app.workspace_editor = None,
             Self::CommandPalette => app.command_palette_open = false,
             Self::Shortcuts => app.shortcuts_open = false,
@@ -243,6 +248,7 @@ impl SurfaceId {
             | Self::SlashMenu
             | Self::HostMenu => true,
             Self::TreeNavigator => action.starts_with("nav:"),
+            Self::ContextMenu => matches!(action, "ctx:item" | "ctx:noop"),
             Self::WorkspaceEditor => matches!(
                 action,
                 "launchpad:workspace_edit" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg" | "launchpad:ws_pick"

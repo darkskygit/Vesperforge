@@ -55,7 +55,7 @@ pub(crate) fn gauge(scene: &mut SceneBuilder, pal: &Palette2026, card: &BentoAge
     if !card.has_context_window {
         return;
     }
-    crate::deck::context_ruler(scene, pal, bar, card.context_fraction, card.handoff_fraction);
+    crate::deck::context_ruler(scene, pal, bar, card.context_fraction, card.handoff_fraction, false);
 }
 
 pub(crate) fn stats(

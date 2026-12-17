@@ -565,6 +565,31 @@ pub struct SceneFrame {
     pub host: HostGeometry,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tooltips: BTreeMap<String, TooltipSpec>,
+    /// Passive areas a context menu reads. They take no clicks and never reach the browser.
+    #[serde(skip)]
+    pub context_regions: Vec<ContextRegion>,
+}
+
+/// A passive area whose content a context menu can act on, such as a reply, a code block or a
+/// table. It stays out of `hit_regions`, so it never blocks a touch target or a text drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextRegion {
+    pub rect: Rect,
+    pub kind: ContextKind,
+    pub payload: String,
+    /// The number of hit regions pushed before the area's content. A hit region at or above this
+    /// index lies inside or over the area.
+    pub z: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextKind {
+    /// A reply block, with the payload `turn:block`.
+    Message,
+    /// A code block, with its source as the payload.
+    Code,
+    /// A table, with its Markdown as the payload.
+    Table,
 }
 
 impl SceneFrame {
@@ -587,6 +612,7 @@ enum Scope {
 pub struct SceneCheckpoint {
     queue_lens: [usize; 2],
     hit_regions_len: usize,
+    context_regions_len: usize,
     dom_anchors_len: usize,
     layer: LayerId,
     scopes: Vec<Scope>,
@@ -634,6 +660,7 @@ pub struct SceneBuilder {
     layer: LayerId,
     queues: [Vec<DrawCommand>; 2],
     hit_regions: Vec<HitRegion>,
+    context_regions: Vec<ContextRegion>,
     dom_anchors: Vec<DomAnchor>,
     /// Clips and layers open on the active canvas. Only the active canvas has open scopes.
     scopes: Vec<Scope>,
@@ -663,6 +690,7 @@ impl SceneBuilder {
             layer: LayerId::Content,
             queues: [Vec::new(), Vec::new()],
             hit_regions: Vec::new(),
+            context_regions: Vec::new(),
             dom_anchors: Vec::new(),
             scopes: Vec::new(),
             cursor: CursorKind::Default,
@@ -904,6 +932,7 @@ impl SceneBuilder {
         SceneCheckpoint {
             queue_lens: [self.queues[0].len(), self.queues[1].len()],
             hit_regions_len: self.hit_regions.len(),
+            context_regions_len: self.context_regions.len(),
             dom_anchors_len: self.dom_anchors.len(),
             layer: self.layer,
             scopes: self.scopes.clone(),
@@ -927,6 +956,7 @@ impl SceneBuilder {
             queue.truncate(len);
         }
         self.hit_regions.truncate(cp.hit_regions_len);
+        self.context_regions.truncate(cp.context_regions_len);
         self.dom_anchors.truncate(cp.dom_anchors_len);
         self.layer = cp.layer;
         self.scopes = cp.scopes;
@@ -1461,6 +1491,18 @@ impl SceneBuilder {
         self.hit_regions.push(region);
     }
 
+    /// Registers a passive context area clipped like a hit region. `z` is `hit_count()` from
+    /// before the area's content was painted.
+    pub fn push_context(&mut self, rect: Rect, kind: ContextKind, payload: impl Into<String>, z: usize) {
+        if self.inert_hit_depth != 0 {
+            return;
+        }
+        let rect = self.active_clip().map_or(rect, |clip| rect.intersect(clip));
+        if rect.w > 0.0 && rect.h > 0.0 {
+            self.context_regions.push(ContextRegion { rect, kind, payload: payload.into(), z });
+        }
+    }
+
     /// Number of hit regions pushed so far.
     pub fn hit_count(&self) -> usize {
         self.hit_regions.len()
@@ -1476,6 +1518,9 @@ impl SceneBuilder {
                 idx += 1;
             } else {
                 self.hit_regions.remove(idx);
+                for region in self.context_regions.iter_mut().filter(|region| region.z > idx) {
+                    region.z -= 1;
+                }
             }
         }
     }
@@ -1521,6 +1566,7 @@ impl SceneBuilder {
             cursor: self.cursor,
             host: self.host,
             tooltips: self.tooltips,
+            context_regions: self.context_regions,
         }
     }
 }
@@ -1540,6 +1586,26 @@ fn round2(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_regions_stay_out_of_hits_and_follow_clip_inert_and_rollback() {
+        let mut scene = SceneBuilder::new(200.0, 100.0, 1.0);
+        scene.push_clip(Rect::new(0.0, 0.0, 200.0, 50.0));
+        let z = scene.hit_count();
+        scene.push_context(Rect::new(0.0, 40.0, 100.0, 40.0), ContextKind::Code, "fn main() {}", z);
+        scene.push_context(Rect::new(0.0, 60.0, 100.0, 10.0), ContextKind::Table, "| a |", z);
+        scene.with_hits_inert(|scene| scene.push_context(Rect::new(0.0, 0.0, 10.0, 10.0), ContextKind::Message, "1:0", 0));
+        let cp = scene.checkpoint();
+        scene.push_context(Rect::new(0.0, 0.0, 10.0, 10.0), ContextKind::Message, "2:0", 0);
+        scene.rollback(cp);
+        scene.pop_clip();
+        let frame = scene.finish();
+        assert!(frame.hit_regions.is_empty(), "a context area takes no clicks");
+        assert_eq!(frame.context_regions, vec![ContextRegion {
+            rect: Rect::new(0.0, 40.0, 100.0, 10.0), kind: ContextKind::Code, payload: "fn main() {}".to_owned(), z: 0,
+        }]);
+        assert!(!serde_json::to_string(&frame).unwrap().contains("fn main"), "the browser never receives it");
+    }
 
     #[test]
     fn hit_hover_styles_paint_by_class() {

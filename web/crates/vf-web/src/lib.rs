@@ -32,6 +32,7 @@ pub mod recovery;
 pub mod review_card;
 pub mod ring0;
 pub mod rollback;
+pub(crate) mod context_menu;
 pub(crate) mod surfaces;
 pub mod state;
 pub mod stream;

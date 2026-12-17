@@ -53,8 +53,9 @@ impl VfWebApp {
         self.last_escape_ms = None;
         self.close_transient_overlays();
         self.composer.slash_completed();
+        // The panel opens scrolled to its end, where the current position is.
         self.tree_nav.open = Some(TreePanel {
-            selected, direct_rewind: direct, restore_files: true, keep_selected_visible: true, ..Default::default()
+            selected, direct_rewind: direct, restore_files: true, keep_selected_visible: true, scroll: f32::MAX, ..Default::default()
         });
         if self.tree_nav.cache.is_none() {
             self.tree_request(RequestKind::Load, intents);
@@ -99,7 +100,9 @@ impl VfWebApp {
     fn refresh_tree_selection(&mut self, intents: &mut Vec<ClientIntent>) {
         let rows = tree::rows(&self.tree_nav, &self.state);
         let Some(panel) = &mut self.tree_nav.open else { return };
+        // The latest prompt on the line is the most common rewind target.
         let row = rows.iter().find(|r| Some(r.id) == panel.selected)
+            .or_else(|| rows.iter().rev().find(|r| r.active && r.kind == NodeKind::User))
             .or_else(|| rows.iter().find(|r| r.current))
             .or_else(|| rows.first());
         let Some(row) = row else {
@@ -115,6 +118,11 @@ impl VfWebApp {
         if panel.selected.replace(row.id) != Some(row.id) {
             panel.pending_commit = None;
             panel.keep_selected_visible = true;
+        }
+        if row.steps > 0 {
+            panel.preview = None;
+            self.tree_nav.previewing = None;
+            return;
         }
         let rev = self.state.active_branch().map(|b| b.rev);
         if row.current && row.kind != NodeKind::User {
@@ -181,6 +189,13 @@ impl VfWebApp {
             if key == "Tab" { panel.filter = (panel.filter + if shift { 2 } else { 1 }) % 3; return true; }
             return false;
         };
+        if row.steps > 0 && matches!(key, "Enter" | " " | "ArrowLeft" | "ArrowRight") {
+            let open = panel.expanded_steps.contains(&row.turn);
+            if key == "ArrowRight" && !open || key == "ArrowLeft" && open || matches!(key, "Enter" | " ") {
+                if !panel.expanded_steps.remove(&row.turn) { panel.expanded_steps.insert(row.turn); }
+            }
+            return true;
+        }
         let next = match key {
             "ArrowUp" => index.saturating_sub(1),
             "ArrowDown" => (index + 1).min(rows.len() - 1),
@@ -247,6 +262,9 @@ impl VfWebApp {
             "nav:touch_menu" => if let Some(id) = id {
                 self.tree_select(id, intents);
                 if let Some(panel) = &mut self.tree_nav.open { panel.touch_menu = true; }
+            },
+            "nav:steps" => if let (Some(id), Some(panel)) = (id, &mut self.tree_nav.open) {
+                if !panel.expanded_steps.remove(&id) { panel.expanded_steps.insert(id); }
             },
             "nav:toggle" => if let (Some(id), Some(panel)) = (id, &mut self.tree_nav.open) {
                 if !panel.expanded.remove(&id) { panel.expanded.insert(id); }

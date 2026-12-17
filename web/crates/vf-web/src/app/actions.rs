@@ -940,10 +940,7 @@ impl VfWebApp {
                 }
             }
             "composer:handoff" => {
-                if let Some(intent) = self.state.request_handoff() {
-                    self.composer.usage_popover_open = false;
-                    intents.push(intent);
-                }
+                self.hand_off(intents);
             }
             "composer:select_model" => {
                 if let Some(intent) = self.state.select_model(payload.to_owned(), None) {
@@ -1181,6 +1178,7 @@ impl VfWebApp {
                 }
             }
             "ring0:toggle_sidebar" => self.toggle_sidebar_left(),
+            "ring0:hand_off" => self.hand_off(intents),
             "sessions:noop" => {}
             "sessions:new_menu" => {
                 self.sessions_new_menu_open = !self.sessions_new_menu_open;
@@ -1693,10 +1691,7 @@ impl VfWebApp {
                 }
             }
             "composer:handoff_now" => {
-                if self.team.is_none() && let Some(intent) = self.state.request_handoff() {
-                    self.composer.usage_popover_open = false;
-                    intents.push(intent);
-                }
+                self.hand_off(intents);
             }
             "composer:evict_model" | "launchpad:evict_model" => {
                 let blocked = self
@@ -1887,7 +1882,12 @@ impl VfWebApp {
                     self.transcript_scroll.follow_tail = false;
                 }
             }
-            "step:plan_blocked" => {}
+            "step:plan_blocked" | "ctx:noop" => {}
+            "ctx:item" => {
+                if let Ok(index) = payload.parse::<usize>() {
+                    self.run_context_item(index, intents);
+                }
+            }
             "prose:link" => {
                 intents.push(ClientIntent::OpenTarget {
                     target_kind: "url".to_owned(),

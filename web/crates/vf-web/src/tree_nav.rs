@@ -143,7 +143,7 @@ pub(crate) fn render(
     let body = Rect::new(x, body_y, width, (rect.bottom() - body_y - footer_h - menu_h).max(0.0));
     block_hits(scene, body, "nav:list");
     let max_scroll = (rows.len() as f32 * row_h - body.h).max(0.0);
-    let mut scroll = panel.scroll;
+    let mut scroll = panel.scroll.min(max_scroll);
     if panel.keep_selected_visible && let Some(index) = selection {
         let y = index as f32 * row_h;
         scroll = scroll.max(y + row_h - body.h).min(y);
@@ -167,7 +167,11 @@ pub(crate) fn render(
         let hit_id = format!("nav:row:{payload}");
         let hover = if hittable { scene.motion(&hit_id).hover } else { 0.0 };
         crate::ui::menu::menu_row(scene, pal, r, &hit_id, selected, hover);
-        if hittable { hit(scene, r, "nav:row", payload); }
+        if hittable && row.steps > 0 {
+            hit(scene, r, "nav:steps", row.turn.to_string());
+        } else if hittable {
+            hit(scene, r, "nav:row", payload);
+        }
         let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
         let nx = spine(if flat { 0 } else { row.depth });
         let color = if row.current { pal.accent } else if row.active { pal.fg1 } else { pal.fg3 };
@@ -181,7 +185,15 @@ pub(crate) fn render(
             scene.line(nx, if start { cy } else { r.y }, nx, if continues { r.bottom() } else { cy },
                 if row.active { pal.line3 } else { pal.line2 }, 1.5);
         }
-        if row.kind == NodeKind::User {
+        // The steps and the reply of a turn sit one level in from its prompt.
+        let nx = if row.inner && !flat { nx + 16.0 } else { nx };
+        if row.steps > 0 {
+            let open = app.tree_nav.open.as_ref().is_some_and(|p| p.expanded_steps.contains(&row.turn));
+            scene.icon(if open { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(nx - 5.5, cy - 5.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+        } else if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) && !row.inner {
+            // A summary replaced everything above it, so it reads as a divider, not a reply.
+            scene.line(nx - 6.0, cy, nx + 6.0, cy, color, 1.5);
+        } else if row.kind == NodeKind::User {
             if row.fork {
                 scene.path(&PathData::new().move_to(nx, cy - 4.5).line_to(nx + 4.5, cy)
                     .line_to(nx, cy + 4.5).line_to(nx - 4.5, cy).close(), color, None);
@@ -256,7 +268,8 @@ pub(crate) fn render(
         }
         scene.push_clip(Rect::new(tx, r.y, width, r.h));
         let tm = TypeRole::Ui.metrics();
-        let ink = if indices.is_empty() && row.active && row.kind == NodeKind::User { pal.fg1 } else { pal.fg2 };
+        let ink = if indices.is_empty() && row.active && (row.kind == NodeKind::User || row.steps == 0 && !row.inner
+            && matches!(row.kind, NodeKind::Summary | NodeKind::Compaction)) { pal.fg1 } else { pal.fg2 };
         match_label(
             scene, &measurer, Rect::new(tx, cy - 9.0, width, tm.line_height), &title, tm,
             &match_spans(&title, &indices), (ink, pal.fg1),

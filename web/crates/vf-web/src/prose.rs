@@ -12,7 +12,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{ContextKind, FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, TextRun, TypeMetrics, wrap_text_runs};
 use vf_gpui::theme::Color;
@@ -135,6 +135,8 @@ pub struct ProseLayout {
     items: Vec<Item>,
     /// End of the last text line, for the streaming caret: `(x, y, line height)`.
     caret: Option<(f32, f32, f32)>,
+    /// Each table's box and its Markdown source, for `Copy table`.
+    tables: Vec<(Rect, String)>,
 }
 
 // ----- inline -----
@@ -870,7 +872,9 @@ impl Ctx<'_> {
                     y += h;
                 }
                 Block::Table { header, align, rows } => {
+                    let top = y;
                     y = self.table(header, align, rows, x, y, width, role);
+                    self.out.tables.push((Rect::new(x, top, width, y - top), table_markdown(header, align, rows)));
                 }
                 Block::Rule => {
                     y += 6.0;
@@ -1102,6 +1106,18 @@ fn column_widths(natural: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
     widths
 }
 
+/// The GFM source of a parsed table.
+fn table_markdown(header: &[String], align: &[Align], rows: &[Vec<String>]) -> String {
+    let line = |cells: &[String]| format!("| {} |", cells.iter().map(|cell| cell.replace('|', "\\|")).collect::<Vec<_>>().join(" | "));
+    let rule: Vec<String> = (0..header.len()).map(|c| match align.get(c) {
+        Some(Align::Center) => ":---:",
+        Some(Align::Right) => "---:",
+        _ => "---",
+    }.to_owned()).collect();
+    std::iter::once(line(header)).chain(std::iter::once(line(&rule))).chain(rows.iter().map(|row| line(row)))
+        .collect::<Vec<_>>().join("\n")
+}
+
 /// Lays out `text` at `width`.
 fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> ProseLayout {
     let blocks = parse_blocks(text);
@@ -1193,6 +1209,10 @@ pub(crate) fn render(
 
 fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: f32, oy: f32) {
     let mono = TypeRole::Mono.metrics();
+    for (rect, source) in &layout.tables {
+        let z = scene.hit_count();
+        scene.push_context(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), ContextKind::Table, source.as_str(), z);
+    }
     for item in &layout.items {
         match item {
             Item::Fill { rect, role, radius } => {
@@ -1247,6 +1267,8 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
             }
             Item::Code { rect, lang, source, segments } => {
                 let card = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
+                let z = scene.hit_count();
+                scene.push_context(card, ContextKind::Code, source.as_str(), z);
                 scene.fill_rect(card, pal.well, R_CHIP);
                 scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
                 let meta = TypeRole::mono_meta();
@@ -1368,6 +1390,8 @@ mod tests {
         assert_eq!(align, &vec![Align::Left, Align::Center, Align::Right]);
         assert_eq!(rows[0][2], "执行了 `pwd`、`ls`");
         assert_eq!(rows[1][2], "a | b");
+        assert_eq!(table_markdown(header, align, &rows[1..]),
+            "| 工具 | 状态 | 说明 |\n| --- | :---: | ---: |\n| **read** | ✅ | a \\| b |", "Copy table round-trips the source");
         assert!(matches!(&blocks[2], Block::Item { level: 0, marker: Marker::Bullet, .. }));
         assert!(matches!(&blocks[3], Block::Item { level: 1, marker: Marker::Bullet, .. }));
         assert!(matches!(&blocks[4], Block::Item { marker: Marker::Number(n), .. } if n == "1."));

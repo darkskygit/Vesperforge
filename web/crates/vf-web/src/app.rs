@@ -121,6 +121,7 @@ pub(crate) enum PresenceKey {
     RightDrawer,
     Toast,
     Btw,
+    ContextMenu,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +143,7 @@ pub(crate) enum PresenceSnapshot {
     Right(crate::inspector::RightStageMode),
     Btw(Rect, Box<crate::btw_card::BtwCard>),
     Toast(crate::state::ToastMessage, Option<crate::state::ToastAction>),
+    ContextMenu(Box<crate::context_menu::ContextMenu>),
 }
 
 impl PresenceSnapshot {
@@ -154,6 +156,7 @@ impl PresenceSnapshot {
             (Self::Mention(_, a, _, _), Self::Mention(_, b, _, _)) => a == b,
             (Self::Btw(_, a), Self::Btw(_, b)) => a.req == b.req,
             (Self::Toast(a, ax), Self::Toast(b, bx)) => a == b && ax == bx,
+            (Self::ContextMenu(a), Self::ContextMenu(b)) => a.at == b.at,
             _ => true,
         }
     }
@@ -175,6 +178,8 @@ struct TouchScroll {
     samples: std::collections::VecDeque<(u64, f32, f32)>,
     clicks: u8,
     hold_at: Option<u64>,
+    /// The long press opened a context menu, so the release is not a tap.
+    held: bool,
 }
 
 fn scroll_region(id: &str, rect: Rect, axes: ScrollAxes, offset: f32, max: f32, modal: bool) -> ScrollRegion {
@@ -221,6 +226,13 @@ pub enum UiEvent {
         y: f32,
     },
     TouchStart { x: f32, y: f32, clicks: u8 },
+    /// A right click on the canvas, or a long press when `touch`.
+    ContextMenu {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        touch: bool,
+    },
     TouchMove { x: f32, y: f32 },
     TouchEnd { x: f32, y: f32, cancelled: bool },
     /// The pointer left the window.
@@ -794,6 +806,8 @@ pub struct VfWebApp {
     pub hovered_turn: Option<i64>,
     /// Prompt whose actions a narrow layout shows after a tap on its `···` button.
     pub turn_menu: Option<i64>,
+    /// The menu a right click or a long press opened.
+    pub(crate) context_menu: Option<crate::context_menu::ContextMenu>,
     /// Top of each prompt in the work stream, relative to the start of the stream content.
     pub turn_tops: Vec<(i64, f32)>,
     pub fold: crate::stream::StreamFold,
@@ -1117,6 +1131,7 @@ impl VfWebApp {
             hovered_hit_id: None,
             hovered_turn: None,
             turn_menu: None,
+            context_menu: None,
             turn_tops: Vec::new(),
             fold: crate::stream::StreamFold::default(),
             inspector_drag: None,
@@ -1381,6 +1396,18 @@ impl VfWebApp {
                 filter: 1,
                 selected: Some(2),
                 ..Default::default()
+            });
+        }
+        if name == "tree-steps" {
+            self.tree_nav.cache = Some(crate::demo::tree_steps_view());
+            self.tree_nav.open = Some(crate::bridge::tree::TreePanel { filter: 1, selected: Some(1), ..Default::default() });
+        }
+        if let (true, Some(session), Some(branch)) = (name.starts_with("handoff-") && name != "handoff-done",
+            self.state.session.as_ref(), self.state.active_branch())
+        {
+            self.state.handoff = Some(crate::state::HandoffRequest {
+                session_uid: session.uid.clone(), branch_id: branch.id.clone(), head: branch.head_node_id,
+                failed: (name == "handoff-failed").then(|| "The note missed the Next step section".to_owned()),
             });
         }
         if let Some((node, index, actual, compare)) = self.demo.viewer {
@@ -3556,6 +3583,9 @@ impl VfWebApp {
         if let Some(team) = &self.team {
             return team.running_count() > 0;
         }
+        if self.state.handoff_writing() {
+            return true;
+        }
         let Some(branch) = self.state.active_branch_id() else {
             return false;
         };
@@ -3816,7 +3846,7 @@ impl VfWebApp {
         }
     }
 
-    fn clear_text_selection(&mut self) {
+    pub(crate) fn clear_text_selection(&mut self) {
         self.selection.clear();
         self.detail_selection.clear();
         self.selection_pointer = None;
@@ -4136,7 +4166,8 @@ impl VfWebApp {
             pressed: hit.map(|h| h.id.clone()),
             axis: None, region: None,
             samples: [(self.now_ms, x, y)].into(),
-            hold_at: hit.filter(|hit| hit.action == "nav:row").map(|_| self.now_ms + 500),
+            hold_at: Some(self.now_ms + 500),
+            held: false,
         });
     }
 
@@ -4159,6 +4190,7 @@ impl VfWebApp {
                     (!preferred, self.touch_region(touch.origin, !preferred, if preferred { dy } else { dx }))
                 };
                 touch.axis = Some(horizontal);
+                self.context_menu = None;
                 touch.region = region;
                 touch.hold_at = None;
                 touch.pressed = None;
@@ -4183,7 +4215,7 @@ impl VfWebApp {
 
     fn touch_end(&mut self, x: f32, y: f32, cancelled: bool) -> Option<UiEvent> {
         let touch = self.touch_scroll.take()?;
-        if cancelled { return None; }
+        if cancelled || touch.held { return None; }
         if let Some(horizontal) = touch.axis {
             let Some(id) = touch.region else { return None };
             let (start, from_x, from_y) = *touch.samples.iter().find(|(ms, _, _)| self.now_ms.saturating_sub(*ms) <= 100)?;
@@ -4322,8 +4354,13 @@ impl VfWebApp {
                     self.sessions.hovered_row = None;
                 }
                 self.last_shift_down = shift;
+                // Only the primary button presses. A right click acts through `ContextMenu`, so
+                // it neither clears the selection nor runs the action under it.
+                if button != 0 {
+                    return intents;
+                }
                 let hit = self.pointer_hit(x, y, touch || !self.modality.can_hover).cloned();
-                if button == 0 && !touch && self.start_page_slide(x, y, &mut intents) { return intents; }
+                if !touch && self.start_page_slide(x, y, &mut intents) { return intents; }
                 if self.page_interaction.menu.is_some()
                     && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:menu_search" | "view:button"))
                 {
@@ -4367,14 +4404,11 @@ impl VfWebApp {
                     }
                     self.close_transient_menus(&region.action);
                     if !self.dismiss_host_menu_for_action(&region.action) {
-                        let action = if region.action == "nav:row" && button == 2 { "nav:touch_menu" } else { region.action.as_str() };
-                        self.handle_hit_action(action, &region.payload, &mut intents);
-                        if action == "nav:row" && clicks == 2 { self.tree_key("Enter", false, false, &mut intents); }
+                        self.handle_hit_action(&region.action, &region.payload, &mut intents);
+                        if region.action == "nav:row" && clicks == 2 { self.tree_key("Enter", false, false, &mut intents); }
                     }
                 } else {
-                    if button == 0 {
-                        self.clear_text_selection();
-                    }
+                    self.clear_text_selection();
                     if !self.dialogs.is_open() {
                         self.close_transient_overlays();
                     }
@@ -4400,9 +4434,16 @@ impl VfWebApp {
             }
             UiEvent::Wheel { x, y, delta_x, delta_y, delta_mode } => {
                 self.tooltip.dismiss(self.now_ms);
+                self.context_menu = None;
                 self.wheel_scroll(WheelInput {
                     x, y, delta_x, delta_y, delta_mode: delta_mode.into(), now_ms: self.now_ms,
                 });
+            }
+            UiEvent::ContextMenu { x, y, touch } => {
+                // A browser menu event during a touch repeats the long press.
+                if touch || self.touch_scroll.is_none() {
+                    self.open_context_menu(x, y, touch, &mut intents);
+                }
             }
             UiEvent::TouchStart { x, y, clicks } => {
                 let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
@@ -4463,10 +4504,9 @@ impl VfWebApp {
                 {
                     touch.hold_at = None;
                     touch.pressed = None;
+                    touch.held = true;
                     let (x, y) = touch.origin;
-                    intents.extend(self.dispatch_ui_event(UiEvent::PointerDown {
-                        x, y, clicks: 1, shift: false, button: 2, touch: true,
-                    }));
+                    intents.extend(self.dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: true }));
                 }
                 if self
                     .state
@@ -4887,6 +4927,7 @@ impl VfWebApp {
             }
             UiEvent::Visibility { hidden } => {
                 self.page_hidden = hidden;
+                self.context_menu = None;
                 self.away = None;
                 self.away_busy = self.run_busy();
                 if hidden {
@@ -5537,6 +5578,15 @@ impl VfWebApp {
         }
         match *event {
             UiEvent::PointerDown { x, y, button: 0, touch, .. } => {
+                // A press beside the context menu closes only the menu.
+                if self.context_menu.is_some() {
+                    let on_menu = self.pointer_hit(x, y, touch || !self.modality.can_hover)
+                        .is_some_and(|hit| matches!(hit.action.as_str(), "ctx:item" | "ctx:noop"));
+                    if on_menu { return false; }
+                    self.context_menu = None;
+                    self.needs_rerender = true;
+                    return true;
+                }
                 let Some(hit) = self.pointer_hit(x, y, touch || !self.modality.can_hover) else { return false };
                 let cell = match hit.action.as_str() {
                     "viewer:image" => None,
@@ -5830,7 +5880,7 @@ impl VfWebApp {
     }
 
     /// The turns the stream shows, as the copy and export actions read them.
-    fn stream_turns(&self) -> Vec<crate::stream::StreamTurn> {
+    pub(crate) fn stream_turns(&self) -> Vec<crate::stream::StreamTurn> {
         crate::bridge::build_stream_turns(&self.state, self.job_wall_ms())
     }
 
@@ -6280,3 +6330,5 @@ fn find_plugin_group(data: &Value, hash: &str) -> Option<(Vec<Value>, usize)> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod menu_tests;

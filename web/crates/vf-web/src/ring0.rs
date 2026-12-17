@@ -345,6 +345,8 @@ pub fn layout_host_islands(
 #[derive(Clone, Debug)]
 pub struct HostMenuControls {
     pub safe: crate::deck_popovers::TickTween,
+    /// The open session can hand off: a single session the user writes to.
+    pub hand_off: bool,
 }
 
 impl Default for HostMenuControls {
@@ -352,6 +354,7 @@ impl Default for HostMenuControls {
         let tween = || crate::deck_popovers::TickTween::new(crate::tokens::M_HOVER);
         Self {
             safe: tween(),
+            hand_off: false,
         }
     }
 }
@@ -455,7 +458,7 @@ fn draw_host_menu(
     let px = (anchor.x + anchor.w - pop_w).clamp(8.0, (viewport_w - pop_w - 8.0).max(8.0));
     let py = top;
     let max_h = (viewport_h - py - 16.0).max(160.0);
-    let rows_h = host_menu_rows_height(state, coarse);
+    let rows_h = host_menu_rows_height(state, motion.hand_off, coarse);
 
     if !with_plugins {
         let rect = Rect::new(px, py, pop_w, rows_h.min(max_h));
@@ -565,10 +568,13 @@ fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {
 }
 
 /// Height of the rows above the plugin list, with the padding at both ends.
-fn host_menu_rows_height(state: &ClientState, coarse: bool) -> f32 {
+fn host_menu_rows_height(state: &ClientState, hand_off: bool, coarse: bool) -> f32 {
     use crate::menu::{MENU_PAD, MENU_SEP_H, menu_row_height};
     let row_h = menu_row_height(coarse);
     let mut h = 2.0 * MENU_PAD + 3.0 * row_h + MENU_SEP_H;
+    if hand_off {
+        h += row_h + MENU_SEP_H;
+    }
     if connection_issue(state).is_some() {
         h += MENU_SEP_H + row_h;
     }
@@ -624,6 +630,13 @@ fn render_menu_rows(
     };
 
     let mut y = rect.y + MENU_PAD;
+
+    if motion.hand_off {
+        let row = row_at(y);
+        pressable(scene, row, "host_menu:hand_off", "ring0:hand_off");
+        label(scene, row, "Hand off", pal.fg1);
+        y = menu_separator(scene, pal, rect, y + row_h);
+    }
 
     let row = row_at(y);
     pressable(scene, row, "host_menu:safe_mode", "ring0:toggle_safe_mode");

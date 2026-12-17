@@ -908,10 +908,7 @@ impl VfWebApp {
             }
             "/review" => self.start_review(None, intents),
             "/handoff" => {
-                if let Some(intent) = self.state.request_handoff() {
-                    self.composer.usage_popover_open = false;
-                    intents.push(intent);
-                }
+                self.hand_off(intents);
             }
             _ => {}
         }
@@ -1053,5 +1050,27 @@ impl VfWebApp {
             until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
             tone: ToastTone::Success,
         });
+    }
+}
+
+impl VfWebApp {
+    /// Asks for a hand off from any entry. The popover and menus close, and the stream follows
+    /// its end, where the hand off shows until its checkpoint lands.
+    pub(crate) fn can_hand_off(&self) -> bool {
+        self.team.is_none() && !self.state.is_read_only_member() && self.state.active_branch().is_some()
+            && self.state.session.as_ref().is_some_and(|s| !s.uid.is_empty())
+    }
+
+    pub(super) fn hand_off(&mut self, intents: &mut Vec<ClientIntent>) {
+        if !self.can_hand_off() {
+            return;
+        }
+        if let Some(intent) = self.state.request_handoff() {
+            self.composer.usage_popover_open = false;
+            self.host_menu_open = false;
+            self.transcript_scroll.follow_tail = true;
+            self.needs_rerender = true;
+            intents.push(intent);
+        }
     }
 }

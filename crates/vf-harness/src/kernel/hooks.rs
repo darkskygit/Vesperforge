@@ -505,12 +505,14 @@ fn compactor_input(path: &[vf_harness_proto::tree::Node]) -> Vec<Value> {
     messages
 }
 
-/// The meta of a checkpoint: its author, the last node it covers, the input before it and the
-/// records the history after it no longer shows.
+/// The meta of a checkpoint: its author, the last node it covers, the input before and after it
+/// and the records the history after it no longer shows. The checkpoint opens the model path
+/// after it, so the input after it is the estimate of its own text.
 fn checkpoint_meta(base: &HandoffBase, note: &HandoffNote<'_>) -> Value {
     let mut meta = note.author.clone();
     meta["covered_through"] = json!(base.head);
     meta["before"] = json!(base.before);
+    meta["after"] = json!(super::context::measure(&[(note.body.len() as u64, None)], true).0);
     meta["refs"] = json!({ "last_user": base.last_user });
     if let Some(wait) = &base.wait_for {
         meta["refs"]["wait_for"] = wait.clone();
@@ -579,7 +581,9 @@ impl SessionKernel {
                     .rev()
                     .find(|node| node.kind == NodeKind::User)
                     .map(|node| node.id),
-                before: tree::latest_usage(&tx, session, &addr.branch)?.map(|usage| usage.used),
+                before: tree::latest_usage(&tx, session, &addr.branch)?
+                    .map(|usage| usage.used)
+                    .or(super::path_input(&tx, addr, branch.head)?.0),
                 wait_for: None,
             }))
         })?;

@@ -259,7 +259,9 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
             }
             // A hand off inside a run stays in its turn. Any other summary stands between turns.
             NodeKind::Summary | NodeKind::Compaction => {
-                let block = TurnBlock::Summary { node_id: node.id, text: node.body.trim().to_owned() };
+                let tokens = node.meta.as_ref().filter(|_| node.kind == NodeKind::Compaction)
+                    .and_then(|meta| Some((meta["before"].as_u64()?, meta["after"].as_u64()?)));
+                let block = TurnBlock::Summary { node_id: node.id, text: node.body.trim().to_owned(), tokens, handoff: None };
                 let rest = &nodes[idx + 1..];
                 let next_turn = rest.iter().position(|n| matches!(n.kind, NodeKind::User | NodeKind::Summary | NodeKind::Compaction));
                 let in_turn = node.kind == NodeKind::Compaction && rest[..next_turn.unwrap_or(rest.len())].iter().any(|n| matches!(n.kind,
@@ -319,6 +321,16 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
         }
         note_end(&mut last, 0);
         turns.push(last);
+    }
+    // The hand off asked for here shows at the end of the stream until its checkpoint lands.
+    if let Some(failed) = state.visible_handoff() {
+        let handoff = Some(failed.map_or(crate::stream::HandoffRow::Writing, |reason| crate::stream::HandoffRow::Failed(reason.to_owned())));
+        turns.push(StreamTurn {
+            node_id: crate::stream::HANDOFF_ROW, is_fork: false, is_live: failed.is_none(), is_error: false, is_approval: false,
+            hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(), sibling_idx: 1, sibling_total: 1,
+            blocks: vec![TurnBlock::Summary { node_id: crate::stream::HANDOFF_ROW, text: String::new(), tokens: None, handoff }],
+            start_ms: 0, ends_ms: Vec::new(), show_caret: false, caret_alpha: 0.0, receipt: None,
+        });
     }
 
     // Older snapshots can supply only the latest call's cache usage.
