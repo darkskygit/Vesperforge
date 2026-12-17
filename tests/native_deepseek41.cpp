@@ -3241,6 +3241,108 @@ void test_sparse_nax_prefill() {
         }
     }
 
+    // NaN-poisoned KV pool, non-aligned tail lengths, empty middle tiles and H=64 multi-tile parity.
+    {
+        constexpr int seq = 37, h64 = 64, window = 48, bank_rows = 256;
+        auto q64 = synth_array({seq, h64, dim}, mx::bfloat16, 8110u, 0.8f);
+        auto sink64 = synth_array({h64}, mx::float32, 8111u, 1.5f);
+        auto swa_clean = quant::pack_fp8_ue8m0_gpu(
+            synth_array({seq + 16, dim}, mx::bfloat16, 8112u, 0.6f), swa_gs);
+        auto global_clean = quant::pack_fp4_e4m3_gpu(
+            synth_array({bank_rows, dim}, mx::bfloat16, 8113u, 0.5f), global_gs);
+        mx::eval(q64, sink64, swa_clean, global_clean);
+
+        // Poison unreferenced global rows (>= 128) and future/unseen SWA rows (>= seq).
+        std::vector<uint8_t> swa_poison_vec(
+            swa_clean.data<uint8_t>(), swa_clean.data<uint8_t>() + swa_clean.size());
+        for (int row = seq; row < seq + 16; ++row) {
+            std::fill_n(swa_poison_vec.data() + static_cast<size_t>(row) * swa_stride, swa_stride, uint8_t{0x7f});
+        }
+        const Array swa_poison(swa_poison_vec.data(), {seq + 16, swa_stride}, mx::uint8);
+
+        std::vector<uint8_t> global_poison_vec(
+            global_clean.data<uint8_t>(), global_clean.data<uint8_t>() + global_clean.size());
+        for (int row = 128; row < bank_rows; ++row) {
+            std::fill_n(global_poison_vec.data() + static_cast<size_t>(row) * global_stride,
+                        global_stride, uint8_t{0xff});
+        }
+        const Array global_poison(global_poison_vec.data(), {bank_rows, global_stride}, mx::uint8);
+
+        for (int top : {1, 15, 17, 31, 33, 37}) {
+            std::vector<int32_t> ids(static_cast<size_t>(seq) * top, -1);
+            for (int t = 0; t < seq; ++t) {
+                for (int i = 0; i < top; ++i) {
+                    // Leave a full 16-slot masked gap [16..31] when top > 32 to test empty-tile skipping.
+                    if (top > 32 && i >= 16 && i < 32) continue;
+                    if ((i + t) % 5 != 0) {
+                        ids[static_cast<size_t>(t) * top + i] = (31 * i + 7 * t) % 128;
+                    }
+                }
+            }
+            const Array indices(ids.data(), {seq, top}, mx::int32);
+            const auto before = calls();
+            auto clean_out = sparse_attn_gpu(q64, swa_clean, global_clean, indices, sink64,
+                                             0, window, ring, 0, 0, false, true, swa_gs, global_gs, false, true);
+            auto poison_out = sparse_attn_gpu(q64, swa_poison, global_poison, indices, sink64,
+                                              0, window, ring, 0, 0, false, true, swa_gs, global_gs, false, true);
+            mx::eval(clean_out, poison_out);
+            const std::string tag = "H=64 NaN-poisoned tail top=" + std::to_string(top);
+            require_true(calls() - before == 2, tag + " must launch NAX");
+            require_true(compare_exact_bf16(clean_out, poison_out, tag).equal, tag + " exact parity");
+            const auto* pdata = poison_out.data<mx::bfloat16_t>();
+            bool finite = true;
+            for (size_t i = 0; i < poison_out.size(); ++i) finite &= std::isfinite(float(pdata[i]));
+            require_true(finite, tag + " must stay finite");
+
+            if (top == 37) {
+                // Compare against compact {seq, 21} indices (omitting the all-masked [16..31] tile)
+                // to verify empty-tile skipping continues to trailing live keys at 0 ULP.
+                std::vector<int32_t> compact_ids(static_cast<size_t>(seq) * 21, -1);
+                for (int t = 0; t < seq; ++t) {
+                    std::copy_n(ids.data() + static_cast<size_t>(t) * top, 16,
+                                compact_ids.data() + static_cast<size_t>(t) * 21);
+                    std::copy_n(ids.data() + static_cast<size_t>(t) * top + 32, 5,
+                                compact_ids.data() + static_cast<size_t>(t) * 21 + 16);
+                }
+                const Array compact_indices(compact_ids.data(), {seq, 21}, mx::int32);
+                auto compact_out = sparse_attn_gpu(q64, swa_poison, global_poison, compact_indices, sink64,
+                                                   0, window, ring, 0, 0, false, true, swa_gs, global_gs, false, true);
+                require_true(compare_exact_bf16(poison_out, compact_out, tag + " compact empty-tile parity").equal,
+                             tag + " compact empty-tile parity");
+
+                // Unaligned contiguous slice views (+2 B SWA, +4 B global) must match aligned buffers at 0 ULP.
+                auto swa_padded = mx::concatenate(
+                    {mx::full({2}, uint8_t{0x7f}, mx::uint8), mx::reshape(swa_poison, {-1})}, 0);
+                auto global_padded = mx::concatenate(
+                    {mx::full({4}, uint8_t{0xff}, mx::uint8), mx::reshape(global_poison, {-1})}, 0);
+                mx::eval(swa_padded, global_padded);
+                auto swa_unaligned = mx::reshape(
+                    mx::slice(swa_padded, {2}, {2 + static_cast<int>(swa_poison.size())}), swa_poison.shape());
+                auto global_unaligned = mx::reshape(
+                    mx::slice(global_padded, {4}, {4 + static_cast<int>(global_poison.size())}), global_poison.shape());
+                require_true(swa_unaligned.flags().row_contiguous && global_unaligned.flags().row_contiguous,
+                             tag + " unaligned views must remain row-contiguous");
+                auto unaligned_out = sparse_attn_gpu(q64, swa_unaligned, global_unaligned, indices, sink64,
+                                                     0, window, ring, 0, 0, false, true, swa_gs, global_gs, false, true);
+                require_true(compare_exact_bf16(poison_out, unaligned_out, tag + " unaligned slice parity").equal,
+                             tag + " unaligned slice parity");
+
+                for (int g_tile = 0; g_tile < 4; ++g_tile) {
+                    const int h_lo = g_tile * 16;
+                    auto slice_out = sparse_attn_gpu(
+                        mx::slice(q64, {0, h_lo, 0}, {seq, h_lo + 16, dim}),
+                        swa_poison, global_poison, indices,
+                        mx::slice(sink64, {h_lo}, {h_lo + 16}),
+                        0, window, ring, 0, 0, false, true, swa_gs, global_gs, false, true);
+                    require_true(compare_exact_bf16(
+                        mx::slice(poison_out, {0, h_lo, 0}, {seq, h_lo + 16, dim}),
+                        slice_out, tag + " tile=" + std::to_string(g_tile)).equal,
+                        tag + " multi-tile parity");
+                }
+            }
+        }
+    }
+
     {
         constexpr int seq = 16, width = 64;
         auto q = synth_array({seq, heads, width}, mx::bfloat16, 8108u, 0.8f);

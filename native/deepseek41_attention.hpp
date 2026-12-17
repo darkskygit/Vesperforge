@@ -2504,8 +2504,9 @@ inline bool use_compact_cone(const Config& cfg, int max_vis) {
 // Gathering and dequantizing per row pays off for large prefill chunks with a long prefix.
 inline constexpr int compact_cone_prefill_min_rows = 16;
 
-// Eight SIMD groups share a dequantized KV tile through both matrix products.
-// The shared tile, scores, probabilities and online softmax state take 24,656 bytes.
+// Eight SIMD groups share per-group dequantized KV tiles through both matrix products
+// and run online softmax in parallel across two heads per SIMD group.
+// The shared slices, partial scores, FP32 probabilities and scaling state take 24,640 bytes.
 inline constexpr auto kSparseAttnNaxSource = R"metal(
 #if __METAL_VERSION__ >= 400
     using namespace mpp::tensor_ops;
@@ -2525,10 +2526,10 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
 
     const int t = int(threadgroup_position_in_grid.x);
     const int h0 = int(threadgroup_position_in_grid.y) * H;
-    const uint tid = thread_index_in_threadgroup;
     const int sg = int(simdgroup_index_in_threadgroup);
     const int lane = int(thread_index_in_simdgroup);
     const int d_base = sg * BD;
+    const int h_base = sg * 2;
     const int start_pos = params[0], window_size = params[1], ring_size = params[2];
     const int swa_valid_start = params[3], swa_base = params[4];
     const bool use_ring = params[5] != 0, has_global = params[6] != 0;
@@ -2540,108 +2541,42 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
     const auto row_idxs = topk_idxs + size_t(t) * size_t(topk_k);
     const float sm_scale = rsqrt(float(HEAD_DIM));
 
-    threadgroup bfloat kv_tile[BK][HEAD_DIM];
+    alignas(16) threadgroup bfloat kv_slice[8][BK][BD];
     threadgroup float partial_scores[7][H][BK];
     threadgroup float prob[H][BK];
     threadgroup float alpha_sh[H];
-    threadgroup uchar row_valid[BK];
+    static_assert(sizeof(kv_slice) + sizeof(partial_scores) + sizeof(prob) + sizeof(alpha_sh) < 32 * 1024);
 
     auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto o_acc = pv_op.template get_destination_cooperative_tensor<ShFloat, ShBf, float>();
     auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < q_ct.get_capacity(); ++e) {
+        if (q_ct.is_valid_element(e)) {
+            const auto xy = q_ct.get_multidimensional_index(e);
+            const int head = h0 + int(xy[1]);
+            q_ct[e] = q[(size_t(t) * NUM_HEADS + size_t(head)) * HEAD_DIM + size_t(d_base + int(xy[0]))];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+        o_acc[e] = 0.0f;
+    }
+
+    // Two 16-lane halves per SIMD group reduce two heads in parallel over BK=16 keys.
+    const int sub_half = lane >> 4;
+    const int kl = lane & 15;
     float scores_max = -INFINITY;
     float sum_exp = 0.0f;
-    const auto init = [&](auto& qt, auto& acc, int first_head) {
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < qt.get_capacity(); ++e) {
-            if (qt.is_valid_element(e)) {
-                const auto xy = qt.get_multidimensional_index(e);
-                const int head = first_head + int(xy[1]);
-                qt[e] = q[(size_t(t) * NUM_HEADS + size_t(head)) * HEAD_DIM + size_t(d_base + int(xy[0]))];
-            }
-        }
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-            acc[e] = 0.0f;
-        }
-    };
-    init(q_ct, o_acc, h0);
-    ShBf keys(&kv_tile[0][d_base], Extents(QK_K, BK), Strides{1, HEAD_DIM});
-    ShBf values(&kv_tile[0][d_base], Extents(BD, BK), Strides{1, HEAD_DIM});
+
+    ShBf kv_view(&kv_slice[sg][0][0], Extents(BD, BK), Strides{1, BD});
     ShFloat probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
-    const auto advance = [&](auto& qt, auto& acc, thread float& scores_max, thread float& sum_exp) {
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-            score[e] = 0.0f;
-        }
-        qk_op.run(qt, keys, score);
-        if (sg != 0) {
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                if (score.is_valid_element(e)) {
-                    const auto xy = score.get_multidimensional_index(e);
-                    partial_scores[sg - 1][xy[1]][xy[0]] = score[e];
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sg == 0) {
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                if (score.is_valid_element(e)) {
-                    const auto xy = score.get_multidimensional_index(e);
-                    const int h = int(xy[1]), k = int(xy[0]);
-                    const float lower = (score[e] + partial_scores[0][h][k]) +
-                                        (partial_scores[1][h][k] + partial_scores[2][h][k]);
-                    const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
-                                        (partial_scores[5][h][k] + partial_scores[6][h][k]);
-                    partial_scores[0][h][k] = row_valid[k] != 0 ? (lower + upper) * sm_scale : -INFINITY;
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            const int h = lane >> 1;
-            float next = scores_max;
-            #pragma unroll
-            for (int k = lane & 1; k < BK; k += 2) {
-                next = max(next, partial_scores[0][h][k]);
-            }
-            next = max(next, simd_shuffle_xor(next, ushort(1)));
-            const bool empty = (next == -INFINITY);
-            const float keep = empty ? 1.0f : exp(scores_max - next);
-            float mass = 0.0f;
-            #pragma unroll
-            for (int k = lane & 1; k < BK; k += 2) {
-                const float logit = partial_scores[0][h][k];
-                // A live NaN can leave the max reduction at negative infinity.
-                const float p = row_valid[k] == 0 || (empty && logit == -INFINITY)
-                    ? 0.0f : exp(logit - next);
-                // Keep the numerator weights as precise as the softmax mass.
-                prob[h][k] = p;
-                mass += p;
-            }
-            mass += simd_shuffle_xor(mass, ushort(1));
-            scores_max = next;
-            sum_exp = sum_exp * keep + mass;
-            if ((lane & 1) == 0) {
-                alpha_sh[h] = keep;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-            if (acc.is_valid_element(e)) {
-                acc[e] *= alpha_sh[acc.get_multidimensional_index(e)[1]];
-            }
-        }
-        pv_op.run(probabilities, values, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    };
-
-    constexpr int D_COOP = 32;
-    const int r = int(tid >> 4);
-    const int c = int(tid & 15u);
-    const int first_d = c * D_COOP;
+    const int r = kl;
+    const int c_off = sub_half * 32;
+    const int d_off = d_base + c_off;
+    auto dst4 = reinterpret_cast<threadgroup bfloat4*>(&kv_slice[sg][r][c_off]);
     for (int blk = 0; blk < total_slots; blk += BK) {
         const int sub_n = min(BK, total_slots - blk);
         if (blk + sub_n <= swa_slots &&
@@ -2649,6 +2584,7 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
             continue;
         }
         bool valid = false;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         if (r < sub_n) {
             const int slot = blk + r;
             if (slot < swa_slots) {
@@ -2657,10 +2593,16 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
                     valid = true;
                     const int row_idx = use_ring ? kp % ring_size : kp - swa_base;
                     const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
-                    const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + first_d / 32]);
+                    const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + (d_off >> 5)]);
+                    const auto src4 = reinterpret_cast<const device packed_uchar4*>(row + d_off);
                     #pragma unroll
-                    for (int d = first_d; d < first_d + D_COOP; ++d) {
-                        kv_tile[r][d] = bfloat(dsv41_e4m3fn_to_f32(row[d]) * scale);
+                    for (int v = 0; v < 8; ++v) {
+                        const uchar4 b = uchar4(src4[v]);
+                        dst4[v] = bfloat4(
+                            bfloat(dsv41_e4m3fn_to_f32(b.x) * scale),
+                            bfloat(dsv41_e4m3fn_to_f32(b.y) * scale),
+                            bfloat(dsv41_e4m3fn_to_f32(b.z) * scale),
+                            bfloat(dsv41_e4m3fn_to_f32(b.w) * scale));
                     }
                 }
             } else {
@@ -2668,59 +2610,148 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
                 if (g >= 0) {
                     valid = true;
                     const auto row = global_main + size_t(g) * MAIN_STRIDE;
-                    #pragma unroll
-                    for (int group_off = 0; group_off < D_COOP; group_off += 16) {
-                        const int d0 = first_d + group_off;
-                        const float scale = dsv41_e4m3fn_to_f32(row[HEAD_DIM / 2 + d0 / 16]);
+                    const uchar2 sc2 = uchar2(*reinterpret_cast<const device packed_uchar2*>(row + HEAD_DIM / 2 + (d_off >> 4)));
+                    const float sc0 = dsv41_e4m3fn_to_f32(sc2.x);
+                    const float sc1 = dsv41_e4m3fn_to_f32(sc2.y);
+                    const auto pk_ptr = row + (d_off >> 1);
+                    uint words[4];
+                    if ((reinterpret_cast<uintptr_t>(pk_ptr) & 15u) == 0u) {
+                        const uint4 pk = *reinterpret_cast<const device uint4*>(pk_ptr);
+                        words[0] = pk.x; words[1] = pk.y; words[2] = pk.z; words[3] = pk.w;
+                    } else {
+                        const auto pk4 = reinterpret_cast<const device packed_uchar4*>(pk_ptr);
                         #pragma unroll
-                        for (int d = d0; d < d0 + 16; d += 2) {
-                            const uchar packed = row[d >> 1];
-                            kv_tile[r][d] = bfloat(dsv41_e2m1fn_to_f32(packed & 0xFu) * scale);
-                            kv_tile[r][d + 1] = bfloat(dsv41_e2m1fn_to_f32(packed >> 4) * scale);
+                        for (int w = 0; w < 4; ++w) {
+                            words[w] = as_type<uint>(uchar4(pk4[w]));
                         }
+                    }
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const float sc = w < 2 ? sc0 : sc1;
+                        const uint u = words[w];
+                        dst4[w * 2] = bfloat4(
+                            bfloat(dsv41_e2m1fn_to_f32(u & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 4) & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 8) & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 12) & 0xFu) * sc));
+                        dst4[w * 2 + 1] = bfloat4(
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 16) & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 20) & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 24) & 0xFu) * sc),
+                            bfloat(dsv41_e2m1fn_to_f32((u >> 28) & 0xFu) * sc));
                     }
                 }
             }
         }
+        // valid depends only on (t, blk, r), so simd_any(valid) is uniform across all 8 SIMD groups.
+        if (!simd_any(valid)) {
+            continue;
+        }
         if (!valid) {
             #pragma unroll
-            for (int d = first_d; d < first_d + D_COOP; ++d) {
-                kv_tile[r][d] = bfloat(0.0f);
+            for (int v = 0; v < 8; ++v) {
+                dst4[v] = bfloat4(bfloat(0.0f));
             }
         }
-        if (c == 0) {
-            row_valid[r] = valid ? 1 : 0;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+            score[e] = 0.0f;
         }
+        qk_op.run(q_ct, kv_view, score);
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+            if (score.is_valid_element(e)) {
+                const auto xy = score.get_multidimensional_index(e);
+                const int h = int(xy[1]);
+                const int owner = h >> 1;
+                if (sg != owner) {
+                    const int slot = sg < owner ? sg : sg - 1;
+                    partial_scores[slot][h][xy[0]] = score[e];
+                }
+            }
+        }
+        // Barrier 1 retires the prior tile's PV reads of prob/alpha_sh and publishes partial_scores.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        advance(q_ct, o_acc, scores_max, sum_exp);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+            if (score.is_valid_element(e)) {
+                const auto xy = score.get_multidimensional_index(e);
+                const int h = int(xy[1]);
+                if ((h >> 1) == sg) {
+                    const int k = int(xy[0]);
+                    const float lower = (score[e] + partial_scores[0][h][k]) +
+                                        (partial_scores[1][h][k] + partial_scores[2][h][k]);
+                    const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
+                                        (partial_scores[5][h][k] + partial_scores[6][h][k]);
+                    prob[h][k] = lower + upper;
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int h = h_base + sub_half;
+        const float logit = valid ? prob[h][kl] * sm_scale : -INFINITY;
+        float m = logit;
+        m = max(m, simd_shuffle_xor(m, ushort(1)));
+        m = max(m, simd_shuffle_xor(m, ushort(2)));
+        m = max(m, simd_shuffle_xor(m, ushort(4)));
+        m = max(m, simd_shuffle_xor(m, ushort(8)));
+        const float next = max(scores_max, m);
+        const bool empty = (next == -INFINITY);
+        const float keep = empty ? 1.0f : exp(scores_max - next);
+        // A live NaN can leave the max reduction at negative infinity.
+        const float p = (!valid || (empty && logit == -INFINITY))
+            ? 0.0f : exp(logit - next);
+        // Keep the numerator weights as precise as the softmax mass.
+        prob[h][kl] = p;
+        float mass = p;
+        mass += simd_shuffle_xor(mass, ushort(1));
+        mass += simd_shuffle_xor(mass, ushort(2));
+        mass += simd_shuffle_xor(mass, ushort(4));
+        mass += simd_shuffle_xor(mass, ushort(8));
+        scores_max = next;
+        sum_exp = sum_exp * keep + mass;
+        if (kl == 0) {
+            alpha_sh[h] = keep;
+        }
+        // Barrier 2 retires softmax reads of partial_scores and publishes prob/alpha_sh for PV.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+            if (o_acc.is_valid_element(e)) {
+                o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
+            }
+        }
+        pv_op.run(probabilities, kv_view, o_acc);
     }
 
-    const auto finish = [&](auto& acc, float scores_max, float sum_exp, int first_head) {
-        if (sg == 0 && (lane & 1) == 0) {
-            const int h = lane >> 1;
-            const float sink = attn_sink[first_head + h];
-            // The sink adds softmax mass with a zero value vector.
-            float inv_sum = 1.0f;
-            if (sum_exp > 0.0f) {
-                const float pivot = max(scores_max, sink);
-                const float scale = exp(scores_max - pivot);
-                inv_sum = scale / (sum_exp * scale + exp(sink - pivot));
-            }
-            alpha_sh[h] = inv_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kl == 0) {
+        const int h = h_base + sub_half;
+        const float sink = attn_sink[h0 + h];
+        // The sink adds softmax mass with a zero value vector.
+        float inv_sum = 1.0f;
+        if (sum_exp > 0.0f) {
+            const float pivot = max(scores_max, sink);
+            const float scale = exp(scores_max - pivot);
+            inv_sum = scale / (sum_exp * scale + exp(sink - pivot));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-            if (acc.is_valid_element(e)) {
-                const auto xy = acc.get_multidimensional_index(e);
-                const int h = int(xy[1]);
-                const size_t off = (size_t(t) * NUM_HEADS + size_t(first_head + h)) * HEAD_DIM;
-                out[off + size_t(d_base + int(xy[0]))] = bfloat(acc[e] * alpha_sh[h]);
-            }
+        alpha_sh[h] = inv_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+        if (o_acc.is_valid_element(e)) {
+            const auto xy = o_acc.get_multidimensional_index(e);
+            const int h = int(xy[1]);
+            const size_t off = (size_t(t) * NUM_HEADS + size_t(h0 + h)) * HEAD_DIM;
+            out[off + size_t(d_base + int(xy[0]))] = bfloat(o_acc[e] * alpha_sh[h]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    };
-    finish(o_acc, scores_max, sum_exp, h0);
+    }
 #endif
 )metal";
 
@@ -2766,8 +2797,8 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
     Array params(std::move(pbuf), {9}, mx::int32);
 
     if (nax_prefill && seqlen >= 1 && num_heads % 16 == 0 && head_dim == 512 &&
-        swa_gs == 32 && global_gs == 16 && mx::default_device() == mx::Device::gpu &&
-        mx::metal::is_nax_available()) {
+        swa_gs == 32 && global_gs == 16 &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
         static const auto nax_kernel = vf::metal_kernel(
             "vf_dsv41_sparse_attn_nax",
             {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"}, {"out"},
