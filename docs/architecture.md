@@ -194,11 +194,15 @@ that created them. Decode and DSpark keep their exact attention paths. The expli
 enabled by default `--precision auto` without an explicit candidate override, and never
 enabled by `--precision exact`) uses Metal 4 NAX split sparse attention
 (`H = 64, D = 512`) on NAX GPUs from the first target row in greedy decode, copy
-and DSpark verification. At 16 or more target rows it also enables matrix
+and DSpark verification. For compatible group-64 affine weights it also uses
+MLX's narrow NAX projection for `wq_a`, `wq_b`, `wkv`, `wo_b` and
+`shared_experts` at four to fifteen Q4 rows or six to fifteen Q8 rows, on the
+measured projection shapes. Unqualified narrow projections keep their exact
+paths. At 16 or more target rows the candidate enables the wider set of matrix
 projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `shared_experts` and admitted
 `WOA8` layers) and segmented NAX routed MoE (`gate_up`, optional down rotation,
-`seg_down` and `indexed_sum` for eligible 2- and 3-bit group-64 banks). Smaller
-batches keep exact projections. DSpark drafting, sampled lanes and zero-copy
+`seg_down` and `indexed_sum` for eligible 2- and 3-bit group-64 banks).
+DSpark drafting, sampled lanes and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
 midpoint ring before a canonical anchor, decode or a savepoint. Each replay

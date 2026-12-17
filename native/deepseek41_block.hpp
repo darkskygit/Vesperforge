@@ -1749,8 +1749,9 @@ inline Array moe_forward_routed(const Array& x,
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
     const int dim = x.shape(1);
-    const bool use_verify_nax = verify_nax && n >= kVerifyNaxMinRows &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    const bool can_verify_nax = verify_nax && mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_nax_available();
+    const bool use_verify_nax = can_verify_nax && n >= kVerifyNaxMinRows;
 
     const std::string ep = ffn_prefix + ".experts";
     // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: w1 and w3 rotate x
@@ -1918,19 +1919,23 @@ inline Array moe_forward_routed(const Array& x,
         }
     }
 
-    const auto shared_linear = [&](const Array& in, const std::string& key) {
-        return use_verify_nax ? weights.linear(in, key, false)
-                              : decode_linear(weights, in, key, exact_lanes);
-    };
     const std::string sp = ffn_prefix + ".shared_experts";
+    const std::string w1 = sp + ".w1";
+    const std::string w3 = sp + ".w3";
+    const bool narrow_nax_w13 = can_verify_nax && !use_verify_nax &&
+        narrow_verify_nax_supported(weights, x, w1) && narrow_verify_nax_supported(weights, x, w3) &&
+        weights.quant(w1).bits == weights.quant(w3).bits;
     auto sh_act = shared_ffn::project_shared_w13_swiglu(
-        weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax);
+        weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
     if (!sh_act) {
-        auto sh_g = shared_linear(x, sp + ".w1");
-        auto sh_u = shared_linear(x, sp + ".w3");
-        sh_act = swiglu_clamped_bf16(sh_g, sh_u, cfg.swiglu_limit, x.dtype());
+        const auto shared_gate_up = [&](const std::string& key) {
+            return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
+                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax);
+        };
+        sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
+                                     cfg.swiglu_limit, x.dtype());
     }
-    auto shared_out = shared_linear(*sh_act, sp + ".w2");
+    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax);
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
         auto out = down_inverse

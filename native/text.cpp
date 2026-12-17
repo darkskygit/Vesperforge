@@ -8057,11 +8057,13 @@ extern "C" uint64_t vf_dsv41_nax_sparse_prefill_calls() noexcept {
 }
 
 extern "C" uint64_t vf_dsv41_verify_nax_hits() noexcept {
-    return vf::dsv41::verify_nax_seg_calls + vf::dsv41::woa8_qmm_calls +
+    return vf::dsv41::verify_nax_dense_calls + vf::dsv41::verify_nax_seg_calls +
+           vf::dsv41::woa8_qmm_calls +
            vf::dsv41::nax_sparse_split_calls();
 }
 
 extern "C" void vf_dsv41_reset_verify_nax_hits() noexcept {
+    vf::dsv41::verify_nax_dense_calls = 0;
     vf::dsv41::verify_nax_seg_calls = 0;
     vf::dsv41::woa8_qmm_calls = 0;
     vf::dsv41::nax_sparse_split_calls() = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "deepseek41_quant.hpp"
 #include "dsv41_affine_gemv.hpp"
 #include "dsv41_bf16_gemv.hpp"
 #include "dsv41_mxfp8_gemv.hpp"
@@ -8,8 +9,59 @@
 
 namespace vf::dsv41 {
 
+inline thread_local uint64_t verify_nax_dense_calls = 0;
+
+// These affine group-64 shapes beat row-exact GEMV over the full narrow range.
+// Match the stock MLX affine NAX kernel's minimum of four Q4 or six Q8 rows.
+inline bool narrow_verify_nax_supported(const Weights& weights, const Array& x,
+                                       const std::string& key) {
+    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(0) < 4 ||
+        x.shape(0) >= kVerifyNaxMinRows || !weights.affine(key) ||
+        (x.shape(0) == 4 && weights.has_fast(key)) || !weights.has(key + ".biases")) {
+        return false;
+    }
+    const auto params = weights.quant(key);
+    if (params.group_size != 64 || (params.bits != 4 && params.bits != 8) ||
+        (params.bits == 8 && x.shape(0) < 6)) {
+        return false;
+    }
+    const auto& w = weights.get(key + ".weight");
+    const auto& scales = weights.get(key + ".scales");
+    if (w.ndim() != 2 || scales.dtype() != mx::bfloat16 ||
+        weights.get(key + ".biases").dtype() != mx::bfloat16 ||
+        x.offset() % (8 * x.itemsize()) || w.offset() % 16 || scales.offset() % 2) {
+        return false;
+    }
+    const int n = w.shape(0);
+    switch (x.shape(1)) {
+        case 1280: return n == 32768;
+        case 5120: return n == 512 || n == 1280 || n == 2304;
+        case 8192: return n == 5120;
+        case 2304: return n == 5120;
+        default: return false;
+    }
+}
+
+inline Array narrow_verify_nax_project(const Weights& weights, const Array& x,
+                                       const std::string& key) {
+    const auto& w = weights.get(key + ".weight");
+    const auto& scales = weights.get(key + ".scales");
+    const auto& biases = weights.get(key + ".biases");
+    const auto params = weights.quant(key);
+    ++verify_nax_dense_calls;
+    return mx::quantized_matmul(x, w, scales, biases, true, params.group_size, params.bits);
+}
+
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
-                           bool exact_lanes) {
+                           bool exact_lanes, bool verify_nax = false) {
+    if (verify_nax && mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
+        if (x.shape(0) >= kVerifyNaxMinRows) {
+            return weights.linear(x, key, false);
+        }
+        if (narrow_verify_nax_supported(weights, x, key)) {
+            return narrow_verify_nax_project(weights, x, key);
+        }
+    }
     const bool fast_companion = x.ndim() == 2 && x.shape(0) <= 4 && weights.has_fast(key);
     if (exact_lanes && !fast_companion && !weights.is_iq4_nl(key)) {
         if (!weights.has(key + ".scales")) {

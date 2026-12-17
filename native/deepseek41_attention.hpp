@@ -6645,8 +6645,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
-        return use_verify_nax ? weights.linear(in, attn_prefix + ".wo_b", false)
-                              : decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes);
+        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax);
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;

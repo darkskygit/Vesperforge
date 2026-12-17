@@ -238,7 +238,7 @@ impl Plan {
         self.without(Self::DECODE_ONLY)
     }
 
-    /// Minimum target row count for DeepSeek NAX weight projections.
+    /// Minimum target row count for the wide DeepSeek NAX projection and routed MoE paths.
     pub const DSV41_VERIFY_NAX_MIN_ROWS: usize = 16;
 
     /// Strip `C_DS41_VERIFY_NAX` when there are no target rows.

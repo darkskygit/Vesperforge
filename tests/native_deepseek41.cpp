@@ -7243,6 +7243,71 @@ void test_verify_nax_readout_engram_indexer() {
     std::puts("[VerifyNAX] head, Engram and indexer projection routes and precision passed");
 }
 
+void test_verify_nax_narrow_projection_and_rollback() {
+    auto cfg = Config::mini_4();
+    cfg.num_layers = 1;
+    cfg.num_heads = 64;
+    cfg.head_dim = 512;
+    cfg.q_lora_rank = 1280;
+    cfg.o_groups = 8;
+    cfg.compress_ratios = {0};
+    cfg.kv_sources.clear();
+    cfg.index_sources.clear();
+    cfg.engram_layers.clear();
+    cfg.candidate_source_layer = -1;
+    auto model = build_mini_model(cfg, 9059u);
+    const auto key = model.layer_key(0) + ".attn.wq_b";
+    const auto source = model.weights.get(key + ".weight");
+    const bool has_nax = verify_nax_active(vf::precision::c_ds41_verify_nax);
+    const SnapshotIdentity identity{7331u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    for (int bits : {4, 8}) {
+        auto packed = mx::quantize(source, 64, bits);
+        mx::eval(packed);
+        model.weights.tensors.insert_or_assign(key + ".weight", packed[0]);
+        model.weights.tensors.insert_or_assign(key + ".scales", packed[1]);
+        model.weights.tensors.insert_or_assign(key + ".biases", packed[2]);
+        model.weights.overrides.insert_or_assign(key, vf::Quant{64, bits});
+
+        Session prefix(cfg);
+        std::vector<Session*> prefill_lanes{&prefix};
+        std::vector<Array> prefill_logits;
+        const std::vector<int32_t> prompt{1, 2, 3, 4};
+        forward_prefill_cohort(model, prefill_lanes, {{prompt, {}, true, false, false}},
+                               nullptr, vf::precision::exact, false, prefill_logits);
+        const auto blocks = export_blocks(prefix, identity);
+        const auto anchor = export_anchor(prefix, identity);
+        for (int rows : {3, 4, 5, 6, 15}) {
+            const auto label = "Q" + std::to_string(bits) + " R=" + std::to_string(rows);
+            const bool expect_nax = has_nax && rows >= (bits == 4 ? 4 : 6);
+            std::vector<int32_t> tokens(static_cast<size_t>(rows));
+            std::iota(tokens.begin(), tokens.end(), 11);
+            Session exact(cfg), candidate(cfg);
+            import_snapshot(exact, blocks, anchor, identity);
+            import_snapshot(candidate, blocks, anchor, identity);
+            const auto mark = vf::transaction::savepoint(candidate, model, false);
+            const auto before = verify_nax_dense_calls;
+            Array exact_logits(0.0f), candidate_logits(0.0f), replay_logits(0.0f);
+            (void)forward_verify_step(model, exact, tokens, nullptr, nullptr, vf::precision::exact,
+                                      1, {}, &exact_logits, false, nullptr);
+            require_true(verify_nax_dense_calls == before, "exact projection hit NAX: " + label);
+            (void)forward_verify_step(model, candidate, tokens, nullptr, nullptr,
+                                      vf::precision::c_ds41_verify_nax, 1, {}, &candidate_logits, false, nullptr);
+            require_true(verify_nax_dense_calls == before + expect_nax, "wrong narrow NAX route: " + label);
+            require_true(mx::all(mx::isfinite(candidate_logits)).item<bool>(),
+                         "non-finite candidate logits: " + label);
+            vf::transaction::rollback(candidate, mark);
+            vf::transaction::commit(candidate, mark);
+            require_true(export_anchor(candidate, identity) == anchor &&
+                         export_blocks(candidate, identity) == blocks, "rollback changed snapshot: " + label);
+            (void)forward_verify_step(model, candidate, tokens, nullptr, nullptr, vf::precision::exact,
+                                      1, {}, &replay_logits, false, nullptr);
+            require_true(compare_exact_f32(exact_logits, replay_logits, label).equal,
+                         "narrow projection rollback changed exact replay: " + label);
+        }
+    }
+    std::puts("[VerifyNAX] narrow affine projection row boundaries and rollback passed");
+}
+
 void test_verify_nax_wide_decode_and_rollback() {
     std::printf("[VerifyNAX] Testing C_DS41_VERIFY_NAX (R=15/16/32/64/128, WOA8, oQh, rollback)...\n");
     const bool has_nax = mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
@@ -8213,6 +8278,7 @@ int main(int argc, char** argv) {
         test_sparse_split_nax_decode();
         test_verify_nax_affine_woa_row_boundary();
         test_verify_nax_readout_engram_indexer();
+        test_verify_nax_narrow_projection_and_rollback();
         test_verify_nax_wide_decode_and_rollback();
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
         test_decode_kernel_prewarm();

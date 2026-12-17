@@ -253,11 +253,12 @@ Array final_readout(const Model& model,
                     const Array& h,
                     const Array& final_pre_mix,
                     bool exact_lanes,
-                    bool use_verify_nax = false) {
+                    bool verify_nax = false) {
     const Config& cfg = model.config;
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
-    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !use_verify_nax);
+    const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
+    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax);
     auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
     profile_eval(ProfilePhase::lm_head, result);
     return result;
@@ -368,7 +369,6 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool shard_prefill = false,
                                          HessianTap* hessian_tap = nullptr,
                                          bool verify_nax = false,
-                                         bool sparse_attn_nax = false,
                                          const Array* batch_positions = nullptr) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
@@ -381,8 +381,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }
     ProfileTimer layer_timer(layer_ms);
 
-    const bool use_verify_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
         const auto eng_in = [&] {
@@ -391,7 +390,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }();
         if (eng_in) {
             profile_materialize(h);
-            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, use_verify_nax);
+            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax);
             profile_eval(ProfilePhase::engram_merge, h);
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
@@ -413,8 +412,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
-        return use_verify_nax ? model.weights.linear(in, key, false)
-                              : decode_linear(model.weights, in, key, exact_lanes);
+        return decode_linear(model.weights, in, key, exact_lanes, verify_nax);
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
@@ -493,7 +491,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
                                                shared_attns, swa_valid_start,
-                                               shard_prefill, sparse_attn_nax);
+                                               shard_prefill, verify_nax);
         }
         std::optional<Array> q_all_rot;
         std::vector<Array> batched_swa_sources;
@@ -622,7 +620,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 split_lanes, model.weights.get(ap + ".attn_sink"),
                 cfg.swa_main_group_size, cfg.global_kv_group_size,
                 &*q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
-                &inv_freqs, cfg.rope_head_dim, sparse_attn_nax);
+                &inv_freqs, cfg.rope_head_dim, verify_nax);
         }
         const Array& q_src = q_all_rot ? *q_all_rot : q_all;
         std::vector<Array> o_parts;
@@ -668,7 +666,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         model.weights, lp, inv_freqs);
                     o_parts.push_back(attention_run_exact_rows(
                         rows, start_positions[i], cfg, model.weights.get(ap + ".attn_sink"),
-                        single_row_mqa8, verify_split, sparse_attn_nax));
+                        single_row_mqa8, verify_split, verify_nax));
                 } else if (verify_split && len == 1) {
                     const auto lane = attention_prepare_lane_after_swa(
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
@@ -678,7 +676,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     const auto o_lane = sparse_attn_split_gpu(
                         {&lane, 1}, model.weights.get(ap + ".attn_sink"),
                         cfg.swa_main_group_size, cfg.global_kv_group_size,
-                        nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim, sparse_attn_nax);
+                        nullptr, nullptr, &lane.inv_freqs, cfg.rope_head_dim, verify_nax);
                     o_parts.push_back(o_lane);
                 } else {
                     const auto lane = attention_prepare_lane_after_swa(
@@ -709,7 +707,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                     o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                                    start_positions[i], layer, *sessions[i],
                                                                    shared_attns[i], model.weights, lp, inv_freqs,
-                                                                   single_row_mqa8, verify_split, sparse_attn_nax));
+                                                                   single_row_mqa8, verify_split, verify_nax));
                 } else if (verify_split && len == 1) {
                     const auto lane = attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                                              start_positions[i], layer, *sessions[i],
@@ -718,7 +716,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              shard_prefill);
                     const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
                                                               cfg.swa_main_group_size, cfg.global_kv_group_size, nullptr,
-                                                              nullptr, &lane.inv_freqs, cfg.rope_head_dim, sparse_attn_nax);
+                                                              nullptr, &lane.inv_freqs, cfg.rope_head_dim, verify_nax);
                     o_parts.push_back(o_lane);
                 } else {
                     o_parts.push_back(attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
@@ -737,7 +735,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          : nullptr;
             return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
                                          cfg.swa_main_group_size, cfg.global_kv_group_size, batched_q, nullptr,
-                                         &split_lanes.front().inv_freqs, cfg.rope_head_dim, sparse_attn_nax);
+                                         &split_lanes.front().inv_freqs, cfg.rope_head_dim, verify_nax);
         }
         return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     }();
@@ -755,12 +753,12 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                              cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
     }();
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
-                                                  model.woa8_policy(layer), use_verify_nax, fused_woa_input);
+                                                  model.woa8_policy(layer), verify_nax, fused_woa_input);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
-                            model.weights, lp, cfg, exact_lanes, hessian_tap, use_verify_nax);
+                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -1478,8 +1476,7 @@ void forward_decode_batch(const Model& model,
     const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
     const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
     const bool exact_lanes = w > 1;
-    const bool verify_nax = verify_nax_active(plan, w);
-    const bool sparse_attn_nax = verify_nax_sparse_attn_active(plan);
+    const bool verify_nax = verify_nax_active(plan);
 
     std::vector<int> start_positions(static_cast<size_t>(w), 0);
     std::vector<int> lane_lengths(static_cast<size_t>(w), 1);
@@ -1535,7 +1532,7 @@ void forward_decode_batch(const Model& model,
                                                    lane_image_masks, shared_attns,
                                                    engram_inputs, exact_lanes, false, 0, single_row_mqa8,
                                                    {}, split_attn, tap_ptr, false, false, nullptr,
-                                                   verify_nax, sparse_attn_nax, &positions);
+                                                   verify_nax, &positions);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
         const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1629,8 +1626,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
         const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
         const bool exact_lanes = rows > 1;
-        const bool verify_nax = !sample && verify_nax_active(plan, rows);
-        const bool sparse_attn_nax = !sample && verify_nax_sparse_attn_active(plan);
+        const bool verify_nax = !sample && verify_nax_active(plan);
 
         const int start_pos = session.cursor;
         std::vector<Session*> sessions{&session};
@@ -1672,7 +1668,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax, sparse_attn_nax);
+                                                       false, false, nullptr, verify_nax);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1888,8 +1884,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
         const bool single_row_mqa8 = mqa8_env == nullptr || std::strcmp(mqa8_env, "0") != 0;
         const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
         const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
-        const bool verify_nax = verify_nax_active(plan, total_rows);
-        const bool sparse_attn_nax = verify_nax_sparse_attn_active(plan);
+        const bool verify_nax = verify_nax_active(plan);
 
         auto tok_buf = mx::allocator::malloc(static_cast<size_t>(total_rows) * sizeof(int32_t));
         std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), static_cast<size_t>(total_rows) * sizeof(int32_t));
@@ -1927,7 +1922,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                                                        h, pre_mix, sessions, starts, lengths,
                                                        masks, shared_attns, engram_inputs, true, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax, sparse_attn_nax,
+                                                       false, false, nullptr, verify_nax,
                                                        &positions);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
