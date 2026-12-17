@@ -62,6 +62,7 @@ function reset() {
   fixture.planIssues = null
   fixture.countBatches = 0
   selectedDetail = null
+  shownImage = []
   selectedChange = false
   autoSelect = true
   olderGallery = null
@@ -994,6 +995,79 @@ test("older gallery images carry the session title for the Conversation row", ()
   receiptFrom({ request: { seed: 2 }, provenance: { recipe_id: "r" } }, 2)
   wb("gallery_more", { value: { before_ms: 3, before_node_id: 3 } })
   eq(fixture.state.gallery.images.map(image => image.receipt.summary), [{ session_title: null }, { session_title: "Harbor run" }])
+})
+test("Upscales record scale, parent and origin request and label their tiles", () => {
+  composition()
+  const generated = ok("generate", { recipe: "portraits", picks: { Outfit: ["cape"] }, params: { seed: 503 } }).backend_task.items[0]
+  const origin = receiptFrom(generated, 1)
+  const plain = ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0]
+  eq(plain.request, { operation: "upscale", model: "upscale-a" })
+  const { provenance } = plain
+  eq([provenance.upscale_scale, provenance.cell_label, provenance.group_meta, provenance.parent_ordinal, provenance.parent_blob_hash],
+    [2, "2× / Cape", ["", "2×"], 1, origin])
+  eq([provenance.origin_request.prompt, provenance.origin_request.seed], [generated.request.prompt, 503])
+  receiptFrom(plain, 2)
+  const twice = ok("upscale", { image: "#2", model: "upscale-a", scale: 4 }).backend_task.items[0].provenance
+  eq([twice.upscale_scale, twice.cell_label, twice.group_meta, twice.parent_ordinal, twice.origin_request],
+    [4, "4× / Cape", ["", "4×"], 2, provenance.origin_request])
+  eq([provenance.origin_blob_hash, twice.origin_blob_hash], [origin, origin])
+  receiptFrom({ request: { seed: 1 }, provenance: { frozen_request: { operation: "upscale" }, derivation: "upscale",
+    parent_blob_hash: "f".repeat(64) } }, 3)
+  wb("open", { value: { target: "image", path: "#3" } })
+  const legacy = fixture.state.image
+  eq([legacy.parent_available, legacy.parent_label, legacy.upscale_scale, legacy.settings_available, legacy.replay_available],
+    [false, "Unavailable", 2, false, false])
+  eq(legacy.replay_note, "Original image is unavailable")
+  receiptFrom({ request: { operation: "upscale", model: "upscale-a" }, provenance: { frozen_request: { operation: "upscale" },
+    derivation: "upscale", parent_blob_hash: origin } }, 4)
+  const replayed = ok("generate", { replay_of: "#4" }).backend_task.items[0]
+  eq([replayed.input_blob, replayed.provenance.parent_ordinal], [origin, 1])
+})
+test("Upscale details follow a 2× chain back to the original for settings, recipes and replay", () => {
+  composition()
+  const generated = ok("generate", { recipe: "portraits", params: { seed: 700 } }).backend_task.items[0]
+  const origin = receiptFrom(generated, 1)
+  const first = receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0], 2)
+  const second = receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }).backend_task.items[0], 3)
+  wb("open", { value: { target: "image", path: second } })
+  const shown = fixture.state.image
+  eq([shown.parent_available, shown.parent_hash, shown.parent_label, shown.upscale_scale],
+    [true, first, "#2", 2])
+  eq([shown.settings_available, shown.replay_available, shown.replay_note], [true, true, ""])
+  wb("use_settings", { image: "#3" })
+  const draft = fixture.collections.workbench["draft-portraits"].value
+  eq([draft.locked_from_image, draft.source_blob, draft.param_overrides.seed], ["#1", origin, 700])
+  wb("save_as_recipe", { image: second, value: "From upscale" })
+  const recipe = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "From upscale").value
+  eq([recipe.model, recipe.prefix.positive], ["image-a", generated.request.prompt])
+  const again = ok("generate", { replay_of: "#3" }).backend_task.items[0]
+  eq([again.input_blob, again.provenance.derivation, again.provenance.parent_ordinal, again.provenance.group_meta],
+    [first, "upscale", 2, ["", "2×"]])
+})
+test("Deleting an original clears its shown detail and turns off settings and replay", () => {
+  composition()
+  receiptFrom(ok("generate", { recipe: "portraits", params: { seed: 700 } }).backend_task.items[0], 1)
+  receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0], 2)
+  receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }).backend_task.items[0], 3)
+  wb("open", { value: { target: "image", path: "#3" } })
+  ok("delete_images", { ordinals: [1] })
+  eq(fixture.state.image, {})
+  wb("open", { value: { target: "image", path: "#3" } })
+  eq([fixture.state.image.parent_available, fixture.state.image.settings_available, fixture.state.image.replay_available],
+    [true, false, true])
+  bad("workbench", { op: "use_settings", image: "#3" }, /Original image is unavailable/, "ui")
+  bad("workbench", { op: "save_as_recipe", image: "#3", value: "Lost" }, /Original image is unavailable/, "ui")
+  ok("delete_images", { ordinals: [2] })
+  eq(fixture.state.image, {})
+  wb("open", { value: { target: "image", path: "#3" } })
+  const shown = fixture.state.image
+  eq([shown.parent_available, shown.parent_hash, shown.parent_label, shown.settings_available, shown.replay_available],
+    [false, null, "#2 unavailable", false, false])
+  eq(shown.replay_note, "Original image is unavailable")
+  bad("generate", { replay_of: "#3" }, /Original image is unavailable/)
+  receiptFrom({ request: { seed: 9 }, provenance: { recipe_id: "r" } }, 4)
+  ok("delete_images", { ordinals: [4] })
+  eq(fixture.state.image, shown)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

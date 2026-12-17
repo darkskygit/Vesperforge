@@ -1481,14 +1481,41 @@ function* imageCatalog(optional = false) {
     return { models: [], loras: [], error: error.message }
   }
 }
-function* lookupImage(image) {
+function* lookupImageOptional(image) {
   if (typeof image !== "string") fail("Enter an image number or blob hash")
   const ordinal = /^#([1-9]\d*)$/.exec(image)
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
   const reply = yield rpc("receipts.lookup", ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() })
-  if (!reply.found || !reply.attachment) fail(`Image '${image}' is unavailable`)
+  if (!reply.found || !reply.attachment) return null
   const meta = reply.meta ?? reply.attachment.meta
   return { ...reply.attachment, ...meta, receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
+}
+function* lookupImage(image) {
+  const found = yield* lookupImageOptional(image)
+  if (!found) fail(`Image '${image}' is unavailable`)
+  return found
+}
+// An upscale names its direct parent and the first generated image up its chain. A deleted link resolves to null.
+function* resolveUpscaleLineage(image) {
+  const parentOf = function* (child) {
+    const hash = child.provenance?.parent_blob_hash
+    return hash ? yield* lookupImageOptional(hash) : null
+  }
+  const parent = yield* parentOf(image)
+  const seen = new Set([image.blob_hash])
+  let origin = parent
+  while (origin?.provenance?.derivation === "upscale") {
+    if (seen.size > 8 || seen.has(origin.blob_hash)) return { parent, origin: null }
+    seen.add(origin.blob_hash)
+    origin = yield* parentOf(origin)
+  }
+  return { parent, origin }
+}
+function* lineageSource(image) {
+  if (image.provenance?.derivation !== "upscale") return image
+  const { origin } = yield* resolveUpscaleLineage(image)
+  if (!origin) fail("Original image is unavailable")
+  return origin
 }
 function* imageCount() {
   let cursor = {}
@@ -1626,13 +1653,19 @@ function* deleteImages(args) {
   if (!Array.isArray(args.ordinals) || !args.ordinals.length || args.ordinals.length > 64) fail("Select 1 to 64 images")
   const ordinals = [...new Set(args.ordinals.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
   const selectors = []
+  const hashes = new Set()
   for (const ordinal of ordinals) {
     const image = yield* lookupImage(`#${ordinal}`)
     if (!image.mime.startsWith("image/")) fail("Select an image")
     if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
     selectors.push({ ordinal })
+    hashes.add(image.blob_hash)
   }
   yield rpc("receipts.delete_attachments", { selectors })
+  if (shownImage.some(hash => hashes.has(hash))) {
+    shownImage = []
+    yield rpc("state.publish", { entity_id: "image", state: {} })
+  }
   for (const ordinal of ordinals) gallerySelection.delete(ordinal)
   yield* publishGallerySelection()
   if (olderGallery) {
@@ -1647,15 +1680,22 @@ function* historicalItems(args, catalog, preview) {
   const replay = Boolean(args.replay_of)
   const image = yield* lookupImage(args.replay_of ?? args.vary_of)
   const request = frozenRequest(image)
-  if (!replay && request.operation === "upscale") fail("Vary a generated image")
-  if (replay && request.operation !== "upscale") seed(request.seed)
+  const upscale = request.operation === "upscale"
+  if (!replay && upscale) fail("Vary a generated image")
+  if (replay && !upscale) seed(request.seed)
+  const input = upscale ? image.provenance?.parent_blob_hash : undefined
+  const parent = upscale && input ? yield* lookupImageOptional(input) : null
+  if (upscale && !parent) fail("Original image is unavailable")
   const images = replay ? 1 : count(args.params?.count ?? 4)
   const cells = Array.from({ length: images }, () => {
     const copy = replay ? { ...request } : { ...request, seed: preview ? undefined : randomSeed() }
+    // A replayed upscale is another upscale of the same parent, so it keeps that lineage.
     return { item: {
-      request: copy, input_blob: request.operation === "upscale" ? image.provenance?.parent_blob_hash : undefined,
-      provenance: { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
-        derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null },
+      request: copy, input_blob: input,
+      provenance: upscale ? { ...image.provenance, frozen_request: copy, derivation: "upscale",
+        parent_ordinal: image.provenance?.parent_ordinal ?? parent.ordinal ?? null }
+        : { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
+          derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null },
     } }
   })
   const issues = replay ? replayBlockers(image, catalog) : []
@@ -1734,7 +1774,7 @@ function backendTask(items, summary) {
   const sharedSeed = items[0].request.seed
   const groupMeta = [
     derivation === "compare" ? `${count} values` : "",
-    derivation === "upscale" ? (items[0].request.scale ? `${items[0].request.scale}×` : "")
+    derivation === "upscale" ? `${items[0].provenance.upscale_scale ?? items[0].request.scale ?? 2}×`
       : sharedSeed != null && (count === 1 || items.every(item => item.request.seed === sharedSeed)) ? `seed ${sharedSeed}` : "",
   ]
   for (const item of items) item.provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
@@ -1747,11 +1787,19 @@ function* upscaleImage(args) {
   const image = yield* lookupImage(args.image)
   if (args.scale != null && ![2, 4].includes(args.scale)) fail("Choose 2× or 4×")
   const request = { operation: "upscale", model: args.model, scale: args.scale }
+  const source = image.provenance ?? {}
+  const generated = source.frozen_request?.operation !== "upscale"
+    && Boolean(image.result?.effective?.prompt ?? source.frozen_request?.prompt)
   const item = { request, input_blob: image.blob_hash, provenance: {
-    ...image.provenance, frozen_request: request, parent_blob_hash: image.blob_hash, derivation: "upscale",
+    ...source, frozen_request: request, parent_blob_hash: image.blob_hash, parent_ordinal: image.ordinal ?? null,
+    origin_blob_hash: source.derivation === "upscale" ? source.origin_blob_hash ?? null : image.blob_hash,
+    derivation: "upscale", origin_request: source.origin_request ?? (generated ? frozenRequest(image) : null),
   } }
   const report = yield* planItems({ cells: [{ item }], issues: [] })
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
+  const scale = args.scale ?? report.reports[0]?.effective?.scale ?? 2
+  const base = source.cell_label?.replace(/^[24]×(?: \/ )?/, "") || null
+  item.provenance = { ...item.provenance, upscale_scale: scale, cell_label: base ? `${scale}× / ${base}` : `${scale}×` }
   return backendTask([item], `Upscale ${image.label}${args.scale ? ` ×${args.scale}` : ""}`)
 }
 
@@ -2158,6 +2206,7 @@ function imageRows(data, image) {
   return rows
 }
 let selectedDetail = null
+let shownImage = []
 let selectedChange = false
 let autoSelect = true
 function* detail(data, args, catalog) {
@@ -2167,9 +2216,18 @@ function* detail(data, args, catalog) {
     const image = yield* lookupImage(path)
     catalog ??= yield* imageCatalog(true)
     const blockers = replayBlockers(image, catalog)
-    value = { ...image, rows: imageRows(data, image), replay_note: blockers.map(row => row.message).join("\n"),
-      replay_available: !blockers.length && Boolean(image.provenance?.frozen_request || image.result?.effective?.prompt),
-      settings_available: image.provenance?.derivation !== "upscale",
+    const provenance = image.provenance ?? {}
+    const upscale = provenance.derivation === "upscale"
+    const { parent, origin } = upscale ? yield* resolveUpscaleLineage(image) : { parent: null, origin: image }
+    const missing = upscale && !parent
+    const notes = [...(missing ? ["Original image is unavailable"] : []), ...blockers.map(row => row.message)]
+    shownImage = [image, parent, origin].filter(Boolean).map(row => row.blob_hash)
+    value = { ...image, rows: imageRows(data, image), replay_note: notes.join("\n"),
+      replay_available: !notes.length && Boolean(provenance.frozen_request || image.result?.effective?.prompt),
+      settings_available: Boolean(origin), parent_available: Boolean(parent), parent_hash: parent?.blob_hash ?? null,
+      parent_label: parent?.label ?? (!upscale ? null
+        : provenance.parent_ordinal ? `#${provenance.parent_ordinal} unavailable` : "Unavailable"),
+      upscale_scale: upscale ? provenance.upscale_scale ?? provenance.frozen_request?.scale ?? 2 : null,
     }
   } else if (target === "new_item") {
     const slot = assetPath(data, path, "slot")
@@ -2284,7 +2342,7 @@ function* editWorkbench(data, args, caller) {
   }, caller)
   const mutation = new Mutation(data)
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
-    const image = yield* lookupImage(args.image)
+    const image = yield* lineageSource(yield* lookupImage(args.image))
     const draft = settingsFromImage(data, image)
     if (args.op === "save_as_recipe") {
       const request = frozenRequest(image)

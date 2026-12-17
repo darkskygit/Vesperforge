@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "e1db5ce1d994eecf8460b67b361e83f459a7c507cc9409bb21997086d57b8f2a",
+      "content_hash": "9548e6c56e4397f7ff545c20bbec341833efae8bbe512f4fcdac94705107f023",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -675,7 +675,7 @@
                           "kind": "item",
                           "progress": null,
                           "status": null,
-                          "subtitle": "{$item.meta.provenance.cell_label}",
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
                           "title": "#{$item.meta.ordinal}"
                         }
                       ]
@@ -4103,7 +4103,7 @@
                         "progress": null,
                         "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
                         "status": null,
-                        "subtitle": "{$item.meta.provenance.cell_label}",
+                        "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
                         "title": "#{$item.meta.ordinal}"
                       }
                     }
@@ -4166,7 +4166,7 @@
                         "progress": null,
                         "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
                         "status": null,
-                        "subtitle": "{$item.meta.provenance.cell_label}",
+                        "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
                         "title": "#{$item.meta.ordinal}"
                       }
                     }
@@ -4219,7 +4219,7 @@
                     "kind": "invoke",
                     "tool": "studio.workbench"
                   },
-                  "disabled": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation == \"upscale\"",
+                  "disabled": "!($doc.image.blob_hash == $doc.hash ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`)))",
                   "kind": "button",
                   "label": "Use settings",
                   "primary": true
@@ -4251,7 +4251,7 @@
                     "variant": "ghost"
                   }
                 ],
-                "summary": ""
+                "summary": "{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\" && !($doc.image.blob_hash == $doc.hash ? ($doc.image.parent_available == true && $doc.image.settings_available == true) : (contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`) && contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`))) ? \"Original image unavailable\" : \"\"}"
               },
               "sections": [
                 {
@@ -4318,12 +4318,45 @@
                       "label": "Conversation",
                       "value": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != null && (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != \"\" ? (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title : \"New session\"}",
                       "when": "(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id != null"
+                    },
+                    {
+                      "key": "$item.meta.ordinal",
+                      "kind": "list",
+                      "layout": "rows",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "templates": [
+                        {
+                          "action": {
+                            "kind": "open",
+                            "target": {
+                              "id": "image",
+                              "kind": "page",
+                              "param": "{$item.meta.provenance.parent_blob_hash}"
+                            }
+                          },
+                          "badge": "{($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×",
+                          "indent": null,
+                          "kind": "caption",
+                          "label": "Original",
+                          "value": "{$doc.image.blob_hash == $doc.hash && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal}` : \"View original\")}",
+                          "when": "$item.meta.provenance.derivation == \"upscale\" && ($doc.image.blob_hash == $doc.hash ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
+                        },
+                        {
+                          "action": null,
+                          "badge": "{($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×",
+                          "indent": null,
+                          "kind": "caption",
+                          "label": "Original",
+                          "value": "{$doc.image.blob_hash == $doc.hash && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal} unavailable` : \"Unavailable\")}",
+                          "when": "$item.meta.provenance.derivation == \"upscale\" && !($doc.image.blob_hash == $doc.hash ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
+                        }
+                      ]
                     }
                   ],
                   "collapsible": false,
                   "emphasis": "title",
                   "kind": "section",
-                  "summary": "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}",
+                  "summary": "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\" ? ` / ${(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.upscale_scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.upscale_scale : (concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.frozen_request.scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.frozen_request.scale : 2))}×` : \"\"}",
                   "title": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name : \"Image\"}"
                 },
                 {
@@ -4490,6 +4523,23 @@
                           "badge": null,
                           "indent": null,
                           "kind": "caption",
+                          "label": "Scale",
+                          "value": "{($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×",
+                          "when": "$item.meta.provenance.derivation == \"upscale\""
+                        }
+                      ]
+                    },
+                    {
+                      "key": "$item.meta.ordinal",
+                      "kind": "list",
+                      "layout": "rows",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "templates": [
+                        {
+                          "action": null,
+                          "badge": null,
+                          "indent": null,
+                          "kind": "caption",
                           "label": "Seed",
                           "value": "{($item.meta.result.seed != null ? $item.meta.result.seed : ($item.meta.result.effective.seed != null ? $item.meta.result.effective.seed : $item.meta.provenance.frozen_request.seed))}",
                           "when": "($item.meta.result.seed != null ? $item.meta.result.seed : ($item.meta.result.effective.seed != null ? $item.meta.result.effective.seed : $item.meta.provenance.frozen_request.seed)) != null"
@@ -4581,8 +4631,8 @@
                         {
                           "kind": "text",
                           "label": "Prompt",
-                          "value": "$item.meta.provenance.frozen_request.prompt",
-                          "when": "$item.meta.provenance.frozen_request.prompt != null && $item.meta.provenance.frozen_request.prompt != \"\""
+                          "value": "($item.meta.provenance.frozen_request.prompt != null ? $item.meta.provenance.frozen_request.prompt : $item.meta.provenance.origin_request.prompt)",
+                          "when": "($item.meta.provenance.frozen_request.prompt != null ? $item.meta.provenance.frozen_request.prompt : $item.meta.provenance.origin_request.prompt) != null && ($item.meta.provenance.frozen_request.prompt != null ? $item.meta.provenance.frozen_request.prompt : $item.meta.provenance.origin_request.prompt) != \"\""
                         }
                       ]
                     },
@@ -4595,8 +4645,8 @@
                         {
                           "kind": "text",
                           "label": "Negative",
-                          "value": "$item.meta.provenance.frozen_request.negative_prompt",
-                          "when": "$item.meta.provenance.frozen_request.negative_prompt != null && $item.meta.provenance.frozen_request.negative_prompt != \"\""
+                          "value": "($item.meta.provenance.frozen_request.negative_prompt != null ? $item.meta.provenance.frozen_request.negative_prompt : $item.meta.provenance.origin_request.negative_prompt)",
+                          "when": "($item.meta.provenance.frozen_request.negative_prompt != null ? $item.meta.provenance.frozen_request.negative_prompt : $item.meta.provenance.origin_request.negative_prompt) != null && ($item.meta.provenance.frozen_request.negative_prompt != null ? $item.meta.provenance.frozen_request.negative_prompt : $item.meta.provenance.origin_request.negative_prompt) != \"\""
                         }
                       ]
                     }
@@ -4623,7 +4673,7 @@
                       },
                       "kind": "field",
                       "label": "",
-                      "when": "!($doc.image.blob_hash == $doc.hash) || $doc.image.replay_available"
+                      "when": "$doc.image.blob_hash == $doc.hash ? $doc.image.replay_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`))"
                     },
                     {
                       "control": {
@@ -4639,7 +4689,7 @@
                       },
                       "kind": "field",
                       "label": "",
-                      "when": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation != \"upscale\""
+                      "when": "($doc.image.blob_hash == $doc.hash ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`)))"
                     },
                     {
                       "kind": "input",
@@ -5223,7 +5273,7 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "Night market",
+                  "cell_label": "2× / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
@@ -5235,8 +5285,28 @@
                     "2×"
                   ],
                   "height": 1152,
+                  "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_request": {
+                    "loras": [
+                      {
+                        "path": "fixture.safetensors",
+                        "scale": 0.85
+                      }
+                    ],
+                    "model": "image-model",
+                    "negative_prompt": "flat light",
+                    "operation": "generate",
+                    "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
+                    "seed": 8208,
+                    "size": {
+                      "height": 3,
+                      "mode": "exact",
+                      "width": 2
+                    }
+                  },
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -5433,6 +5503,7 @@
                   "recipe_rev": 1,
                   "run_negative": "",
                   "run_positive": "Seated by a rain-streaked window",
+                  "upscale_scale": 2,
                   "width": 896
                 },
                 "result": {
@@ -7374,7 +7445,7 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "Night market",
+                  "cell_label": "2× / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
@@ -7386,8 +7457,28 @@
                     "2×"
                   ],
                   "height": 1152,
+                  "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_request": {
+                    "loras": [
+                      {
+                        "path": "fixture.safetensors",
+                        "scale": 0.85
+                      }
+                    ],
+                    "model": "image-model",
+                    "negative_prompt": "flat light",
+                    "operation": "generate",
+                    "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
+                    "seed": 8208,
+                    "size": {
+                      "height": 3,
+                      "mode": "exact",
+                      "width": 2
+                    }
+                  },
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -7584,6 +7675,7 @@
                   "recipe_rev": 1,
                   "run_negative": "",
                   "run_positive": "Seated by a rain-streaked window",
+                  "upscale_scale": 2,
                   "width": 896
                 },
                 "result": {
@@ -8215,7 +8307,7 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "Night market",
+                  "cell_label": "2× / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
@@ -8227,8 +8319,28 @@
                     "2×"
                   ],
                   "height": 1152,
+                  "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_request": {
+                    "loras": [
+                      {
+                        "path": "fixture.safetensors",
+                        "scale": 0.85
+                      }
+                    ],
+                    "model": "image-model",
+                    "negative_prompt": "flat light",
+                    "operation": "generate",
+                    "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
+                    "seed": 8208,
+                    "size": {
+                      "height": 3,
+                      "mode": "exact",
+                      "width": 2
+                    }
+                  },
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -8425,6 +8537,7 @@
                   "recipe_rev": 1,
                   "run_negative": "",
                   "run_positive": "Seated by a rain-streaked window",
+                  "upscale_scale": 2,
                   "width": 896
                 },
                 "result": {
@@ -9583,7 +9696,7 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "Night market",
+                  "cell_label": "2× / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
@@ -9595,8 +9708,28 @@
                     "2×"
                   ],
                   "height": 1152,
+                  "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_request": {
+                    "loras": [
+                      {
+                        "path": "fixture.safetensors",
+                        "scale": 0.85
+                      }
+                    ],
+                    "model": "image-model",
+                    "negative_prompt": "flat light",
+                    "operation": "generate",
+                    "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
+                    "seed": 8208,
+                    "size": {
+                      "height": 3,
+                      "mode": "exact",
+                      "width": 2
+                    }
+                  },
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -9793,6 +9926,7 @@
                   "recipe_rev": 1,
                   "run_negative": "",
                   "run_positive": "Seated by a rain-streaked window",
+                  "upscale_scale": 2,
                   "width": 896
                 },
                 "result": {
@@ -12207,7 +12341,7 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "Night market",
+                  "cell_label": "2× / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
@@ -12219,8 +12353,28 @@
                     "2×"
                   ],
                   "height": 1152,
+                  "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_request": {
+                    "loras": [
+                      {
+                        "path": "fixture.safetensors",
+                        "scale": 0.85
+                      }
+                    ],
+                    "model": "image-model",
+                    "negative_prompt": "flat light",
+                    "operation": "generate",
+                    "prompt": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
+                    "seed": 8208,
+                    "size": {
+                      "height": 3,
+                      "mode": "exact",
+                      "width": 2
+                    }
+                  },
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -12417,6 +12571,7 @@
                   "recipe_rev": 1,
                   "run_negative": "",
                   "run_positive": "Seated by a rain-streaked window",
+                  "upscale_scale": 2,
                   "width": 896
                 },
                 "result": {
@@ -13884,6 +14039,9 @@
           },
           "mime": "image/gif",
           "ordinal": 1,
+          "parent_available": false,
+          "parent_hash": null,
+          "parent_label": null,
           "pinned": true,
           "provenance": {
             "adapter_overrides": {},
@@ -14208,6 +14366,7 @@
             }
           ],
           "settings_available": true,
+          "upscale_scale": null,
           "width": 896
         }
       }
@@ -26185,6 +26344,9 @@
           },
           "mime": "image/gif",
           "ordinal": 5,
+          "parent_available": false,
+          "parent_hash": null,
+          "parent_label": null,
           "pinned": false,
           "provenance": {
             "adapter_overrides": {},
@@ -26295,6 +26457,7 @@
             }
           ],
           "settings_available": true,
+          "upscale_scale": null,
           "width": 1024
         }
       }
