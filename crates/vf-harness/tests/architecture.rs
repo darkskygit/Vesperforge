@@ -774,8 +774,7 @@ struct CraftCounts {
     non_hairline_strokes: usize,
     demo_motion: usize,
     accent_uses: usize,
-    link_uses: usize,
-    selection_wash_uses: usize,
+    literal_blues: usize,
 }
 
 #[derive(Default)]
@@ -962,14 +961,54 @@ macro_rules! visit_production {
     };
 }
 
+fn is_literal_blue(r: u8, g: u8, b: u8) -> bool {
+    b > r.saturating_add(24) && b > g.saturating_add(16)
+}
+
+fn u8_literal(expr: &syn::Expr) -> Option<u8> {
+    match expr {
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => int.base10_parse::<u8>().ok(),
+            _ => None,
+        },
+        syn::Expr::Group(group) => u8_literal(&group.expr),
+        syn::Expr::Paren(paren) => u8_literal(&paren.expr),
+        _ => None,
+    }
+}
+
+fn count_hex_blues(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let rest = &bytes[i + 1..];
+            let hex_len = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex_len == 6 || hex_len == 8 {
+                let hex = &text[i + 1..i + 7];
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&hex[0..2], 16),
+                    u8::from_str_radix(&hex[2..4], 16),
+                    u8::from_str_radix(&hex[4..6], 16),
+                ) && is_literal_blue(r, g, b)
+                {
+                    count += 1;
+                }
+            }
+            i += 1 + hex_len;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 impl CraftScan {
     fn count_theme_field(&mut self, member: &syn::Member) {
         if !self.demo && let syn::Member::Named(name) = member {
-            match name.to_string().as_str() {
-                "accent" | "accent_bg" => self.counts.accent_uses += 1,
-                "link" => self.counts.link_uses += 1,
-                "selection_wash" => self.counts.selection_wash_uses += 1,
-                _ => {}
+            if matches!(name.to_string().as_str(), "accent" | "accent_bg") {
+                self.counts.accent_uses += 1;
             }
         }
     }
@@ -1026,6 +1065,30 @@ impl<'ast> Visit<'ast> for CraftScan {
                     .as_ref()
                     .is_some_and(|(_, guard)| demo_condition(guard));
             scan.scoped_demo(demo, |scan| visit::visit_arm(scan, arm));
+        });
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        self.production(&call.attrs, |scan| {
+            if !scan.demo
+                && let syn::Expr::Path(path) = &*call.func
+            {
+                let mut segments = path.path.segments.iter().rev();
+                let method = segments.next().map(|s| s.ident.to_string());
+                let ty = segments.next().map(|s| s.ident.to_string());
+                if ty.as_deref() == Some("Color")
+                    && matches!(method.as_deref(), Some("rgb" | "rgba"))
+                    && let (Some(r), Some(g), Some(b)) = (
+                        call.args.first().and_then(u8_literal),
+                        call.args.iter().nth(1).and_then(u8_literal),
+                        call.args.iter().nth(2).and_then(u8_literal),
+                    )
+                    && is_literal_blue(r, g, b)
+                {
+                    scan.counts.literal_blues += 1;
+                }
+            }
+            visit::visit_expr_call(scan, call);
         });
     }
 
@@ -1106,7 +1169,10 @@ impl<'ast> Visit<'ast> for CraftScan {
     fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
         let value = lit.value();
         self.counts.middledot += value.matches(MIDDLE_DOTS).count();
-        self.counts.accent_uses += usize::from(!self.demo && (value == "accent" || value.starts_with("accent-")));
+        if !self.demo {
+            self.counts.accent_uses += usize::from(value == "accent" || value.starts_with("accent-"));
+            self.counts.literal_blues += count_hex_blues(&value);
+        }
     }
 
     fn visit_lit_char(&mut self, lit: &'ast syn::LitChar) {
@@ -1131,8 +1197,9 @@ fn may_hold_craft_nodes(text: &str) -> bool {
         || text.contains(r"\u{")
         || text.contains(r"\x")
         || text.contains("accent")
+        || text.contains('#')
         || idents(text).any(|word| {
-            matches!(word, "TypeRole" | "Semibold" | "link" | "selection_wash")
+            matches!(word, "TypeRole" | "Semibold" | "Color")
                 || is_motion_method(word)
                 || corner_slot(word).is_some()
                 || stroke_width_slot(word).is_some()
@@ -1264,24 +1331,26 @@ fn craft_ratchet_no_middledot() {
 
 #[test]
 fn craft_ratchet_accent_scope() {
-    // The static recovery page checks its CSS against the theme store in recovery.rs.
+    // Direct accent tokens belong only in tokens.rs and the four core UI primitives.
     assert_craft_ceiling(
-        "production accent references",
-        BTreeMap::from([("tokens.rs", 4), ("ui/button.rs", 3), ("ui/input.rs", 3)]),
-        |_, c| c.accent_uses,
+        "production accent references outside tokens and primitives",
+        BTreeMap::new(),
+        |file, c| {
+            if matches!(
+                file,
+                "tokens.rs" | "ui/button.rs" | "ui/input.rs" | "ui/toggle.rs" | "ui/chip.rs"
+            ) {
+                0
+            } else {
+                c.accent_uses
+            }
+        },
     );
+    // Literal blue colors belong only in tokens.rs.
     assert_craft_ceiling(
-        "prose link fields",
-        // The syntax scan counts the URL fields in prose alongside its palette access.
-        BTreeMap::from([("tokens.rs", 2), ("prose.rs", 7)]),
-        |_, c| c.link_uses,
-    );
-    assert_craft_ceiling(
-        "text selection wash fields",
-        BTreeMap::from([
-            ("tokens.rs", 2), ("workbench.rs", 1), ("app/turn_detail.rs", 1), ("launchpad.rs", 1),
-        ]),
-        |_, c| c.selection_wash_uses,
+        "literal blue colors outside tokens.rs",
+        BTreeMap::new(),
+        |file, c| if file == "tokens.rs" { 0 } else { c.literal_blues },
     );
 }
 
@@ -1292,7 +1361,7 @@ fn craft_ratchet_component_boundaries() {
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
             ("deck.rs", 10),
-            ("deck_popovers.rs", 10),
+            ("deck_popovers.rs", 9),
             ("dialogs.rs", 7),
             ("inspector.rs", 17),
             ("launchpad.rs", 9),
@@ -1308,7 +1377,7 @@ fn craft_ratchet_component_boundaries() {
             ("ring0.rs", 10),
             ("rollback.rs", 9),
             ("stream.rs", 32),
-            ("team_feed.rs", 8),
+            ("team_feed.rs", 6),
             ("team_strip.rs", 5),
             ("team_tab.rs", 3),
             ("topbar.rs", 2),
@@ -1368,7 +1437,7 @@ fn craft_ban_demo_only_motion() {
 #[test]
 fn craft_scan_counts_production_nodes_and_demo_branches() {
     let file = syn::parse_file(
-        r#"
+        r##"
         enum TypeRole { A, B }
 
         /// A literal doc example with ·
@@ -1386,7 +1455,9 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             let _ = (pal.accent, Palette { accent_bg: c("accent-fill") });
             theme.color(mode, if running { "accent" } else { "ink" });
             custom!(pair => ("accent-ink"));
-            let Palette { accent, link: ink, selection_wash, .. } = pal;
+            let Palette { accent, .. } = pal;
+            let _ = (Color::rgb(0x24, 0x63, 0xEB), Color::rgba(0x6B, 0x9D, 0xFF, 41), Color::rgb(255, 255, 255));
+            let _ = ("#2463EB", "#1B1B1A", "#6B9DFF29");
             if action.starts_with("demo:") {
                 anim.trigger(true);
             } else {
@@ -1408,7 +1479,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
         }
 
         #[cfg(feature = "visual-fixture")]
-        fn demo() { anim.start(); c("accent"); }
+        fn demo() { anim.start(); c("accent"); let _ = (Color::rgb(0x24, 0x63, 0xEB), "#2463EB"); }
 
         #[cfg(test)]
         mod test_helpers {
@@ -1417,7 +1488,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
                 let _ = (FontWeight::Semibold, "·", pal.accent_bg);
             }
         }
-    "#,
+    "##,
     )
     .unwrap();
     let mut scan = CraftScan::default();
@@ -1430,6 +1501,5 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.raw_draws, 4);
     assert_eq!(scan.counts.demo_motion, 8);
     assert_eq!(scan.counts.accent_uses, 6);
-    assert_eq!(scan.counts.link_uses, 1);
-    assert_eq!(scan.counts.selection_wash_uses, 1);
+    assert_eq!(scan.counts.literal_blues, 4);
 }

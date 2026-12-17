@@ -11,7 +11,7 @@ use crate::app::team::{TeamMainEntry, TeamState};
 use crate::state::ClientState;
 use crate::stream::{StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
 use crate::tokens::{
-    HAIRLINE, PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
+    PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
 use crate::ui::{format_clock, hit, hit_with_tooltip};
 use vf_harness_proto::events::{RunPhase, RunProgressStage};
@@ -650,7 +650,7 @@ fn render_post(
         if elapsed < 400 {
             scene.fill_rect(
                 Rect::new(x - 4.0, y - 3.0, width + 8.0, 28.0),
-                pal.sel.faded(1.0 - elapsed as f32 / 400.0),
+                pal.accent_soft.faded(1.0 - elapsed as f32 / 400.0),
                 crate::tokens::R_CHIP,
             );
         }
@@ -1077,14 +1077,7 @@ fn question(
             let center_y = row.y + (row_h - 18.0) * 0.5;
             let icon = Rect::new(row.x + 7.0, center_y + 2.0, 14.0, 14.0);
             if post.multiple && i < post.options.len() {
-                if picked {
-                    scene.fill_rect(icon, pal.fg1, crate::tokens::R_CHIP - 3.0);
-                } else {
-                    scene.stroke_rect(icon, pal.line3, HAIRLINE, crate::tokens::R_CHIP - 3.0, false);
-                }
-                if picked {
-                    scene.icon(IconId::Check, icon, pal.bg1, ICON_STROKE);
-                }
+                crate::ui::toggle::option_checkbox(scene, pal, icon, picked);
             } else if i < 4 && i < post.options.len() {
                 scene.fill_rect(icon, pal.bg2, crate::tokens::R_CHIP - 3.0);
                 label(

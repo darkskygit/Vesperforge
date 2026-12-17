@@ -14,16 +14,28 @@ pub(crate) fn text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect
     scene.stroke_rect(rect.inset(-2.0, -2.0), border.faded(0.22), 2.0, R_DECK_BTN, false);
 }
 
-pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, drop_target: bool, pulse: f32) {
+pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, focused: bool, drop_target: bool, pulse: f32) {
     let accent = pal.accent;
     if drop_target {
         scene.stroke_rect(rect, accent, 2.0, R_DECK, true);
+    } else if focused {
+        scene.stroke_rect(rect, accent, 2.0, R_DECK, false);
     } else {
         scene.stroke_rect(rect, pal.line2, HAIRLINE, R_DECK, false);
     }
     if pulse > 0.001 {
         scene.stroke_rect(rect, accent.faded(0.60 * pulse.clamp(0.0, 1.0)), 1.5, R_DECK, false);
     }
+}
+
+pub(crate) fn card_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, card: Rect, radius: f32) {
+    scene.stroke_rect(
+        Rect::new(card.x - 3.0, card.y - 3.0, card.w + 6.0, card.h + 6.0),
+        pal.accent,
+        2.0,
+        radius + 3.0,
+        false,
+    );
 }
 
 pub(crate) fn search_field(

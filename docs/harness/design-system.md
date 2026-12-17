@@ -16,11 +16,11 @@ Interaction density, foldable tool cards and branch navigation take cues from ex
 
 ## 2. Palette
 
-The palette is neutral. Brand blue marks the primary action and focus. Amber means a person must act, red means something failed and green means an explicit pass. Control selection uses neutral colors. Surfaces, the topbar, the rail and the run dock are solid. Menus and panels also use solid plates by default. General settings offers Auto for surfaces that support glass. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
+The palette is neutral. Brand blue marks the primary action, running activity, progress, focus and active values. Amber means a person must act, red means something failed and green means an explicit pass. Row selection and hover use neutral grays. Surfaces, the topbar, the rail and the run dock are solid. Menus and panels also use solid plates by default. General settings offers Auto for surfaces that support glass. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
 
 | Color | Used only for |
 |---|---|
-| Accent blue | Primary CTA, keyboard focus and drag target rings, prose links (`pal.link`), and text selection wash (`pal.selection_wash`) |
+| Accent blue | Primary CTA, keyboard focus and drag target rings, running activity, progress, active values/pills, prose links (`pal.link`), and text selection wash (`pal.selection_wash`) |
 | Amber | Waiting on a person: approval cards, the waiting dot, the high risk permission chip |
 | Red | Failure and removed lines |
 | Green | An explicit pass, added lines and a resident model |
@@ -51,13 +51,16 @@ The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry 
 | `ink` | `#1B1B1A` | `#ECECEA` | Primary text, the strong reversed button fill |
 | `ink-2` | `#5F5F5B` | `#A3A4A0` | Secondary text |
 | `ink-3` | `#9A9A94` | `#6E6F6C` | Faint meta: receipts, shortcut hints, placeholders, skipped state |
-| `accent` | `#2463EB` | `#6B9DFF` | Focus rings and drag target rings |
-| `accent-ink` / `link` | `#2463EB` | `#6B9DFF` | Prose links |
-| `accent-fill` | `#2463EB` | `#3A74F2` | The one primary button (`Send`, `Allow once`) |
+| `accent` | `#2463EB` | `#6B9DFF` | Focus rings, drag target rings and core UI toggle primitives |
+| `accent-ink` | `#1D4ED8` | `#8FB4FF` | High-contrast blue text on soft blue capsules |
+| `link` | `#2463EB` | `#6B9DFF` | Prose links and inline text recovery actions |
+| `accent-fill` | `#2463EB` | `#3A74F2` | The one primary button (`Send`, `Allow once`, `Rewind…`, `Switch`) |
 | `on-accent` | `#FFFFFF` | `#FFFFFF` | Labels on `accent-fill` |
-| `progress` | `#1B1B1A` | `#ECECEA` | Measured progress, active phase, hand off ruler and cursors |
-| `activity` | `#5F5F5B` | `#A3A4A0` | Spinners, loading, sparklines, active spine and running jobs |
-| `marker` | `#5F5F5B` | `#A3A4A0` | Modified fields, diff hover ranges and mention location flashes |
+| `active` | `#2463EB` | `#6B9DFF` | Current branch/position, active modes, selected media borders and match highlights |
+| `accent_soft` | `#2463EB` at 10% alpha | `#6B9DFF` at 16% alpha | Active capsules, selected presets and location flashes |
+| `progress` | `#2463EB` | `#6B9DFF` | Measured progress, active phase, hand off ruler and cursors |
+| `activity` | `#2463EB` | `#6B9DFF` | Spinners, loading, sparklines, active spine and running jobs |
+| `marker` | `#2463EB` | `#6B9DFF` | Modified fields, diff hover ranges and mention location flashes |
 | `selection_wash` | `#2463EB` at 56/255 alpha | `#6B9DFF` at 56/255 alpha | Text drag selection |
 | `ok` | `#1A7F37` | `#57AB5A` | Explicit pass, model resident |
 | `warn` | `#B45309` | `#E3B341` | Waiting on a person: approval cards, high risk permission chip |
@@ -97,7 +100,7 @@ Denial and error share the red. They stay apart by icon and word: denial means t
 
 ### 3.3 Plugin item status
 
-An available item has no status mark. Busy uses the neutral activity spinner, attention uses an amber dot and failure uses a red cross. Inactive uses a hollow grey dot and dims the row text.
+An available item has no status mark. Busy uses the brand-blue activity spinner, attention uses an amber dot and failure uses a red cross. Inactive uses a hollow grey dot and dims the row text.
 
 ### 3.4 Syntax palette
 

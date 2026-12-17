@@ -58,7 +58,7 @@ pub(crate) fn list_row(
         if let Some((detail, (active, icon))) = row.detail {
             tail -= 12.0;
             scene.icon(icon, Rect::new(tail, cy - 6.0, 12.0, 12.0),
-                if active { pal.fg1 } else { pal.fg2 }, ICON_STROKE);
+                if active { pal.active } else { pal.fg2 }, ICON_STROKE);
             let width = measure.measure_width(detail, tm.size, true);
             tail -= width + 7.0;
             scene.text(tail, cy - tm.line_height * 0.5, detail, pal.fg3, tm.size, tm.line_height,
@@ -330,7 +330,7 @@ pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
     if cover { scene.image_cover(hash, rect, R_CARD); }
     else { scene.image_contain(hash, rect, R_CARD); }
     if selected {
-        scene.stroke_rect(rect.inset(1.0, 1.0), pal.fg1, 2.0, R_CARD - 1.0, false);
+        scene.stroke_rect(rect.inset(1.0, 1.0), pal.active, 2.0, R_CARD - 1.0, false);
     } else {
         scene.stroke_rect(rect, pal.line, HAIRLINE, R_CARD, false);
     }

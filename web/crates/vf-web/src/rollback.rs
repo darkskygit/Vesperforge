@@ -1606,7 +1606,8 @@ fn file_row(
     if selected && dialog.focus == RollbackFocus::FileList {
         focus_ring(scene, ctx.theme, ctx.mode, row.inset(3.0, 3.0));
     }
-    let text_fg = ctx.c("ink");
+    let pal = crate::tokens::Palette2026::for_mode(ctx.mode);
+    let text_fg = if highlight { pal.active } else { ctx.c("ink") };
     let muted_fg = if highlight {
         text_fg
     } else {
@@ -2189,9 +2190,10 @@ fn render_compare_pane(
             tw,
         );
         if active {
+            let pal = crate::tokens::Palette2026::for_mode(ctx.mode);
             scene.fill_rect(
                 Rect::new(tr.x, tr.y + 30.0, tr.w, 2.0),
-                ctx.c("ink"),
+                pal.active,
                 0.0,
             );
             if dialog.focus == RollbackFocus::DiffTabs {
@@ -2503,13 +2505,13 @@ pub fn outcome_word(
                     },
                     "err",
                 ),
-                FileRollbackOutcome::Pending => ("pending".to_owned(), "ink-2"),
+                FileRollbackOutcome::Pending => ("pending".to_owned(), "activity"),
             };
         }
     }
     match choice {
         FileRollbackChoice::KeepCurrent => ("kept".to_owned(), "ink-3"),
-        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "ink-2"),
+        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "activity"),
     }
 }
 
@@ -2744,7 +2746,8 @@ pub fn render_record_card(
     let u = geom.space_unit;
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
-    let c = |t: &str| theme.color(mode, t);
+    let pal = crate::tokens::Palette2026::for_mode(mode);
+    let c = |t: &str| if t == "activity" { pal.activity } else { theme.color(mode, t) };
     scene.fill_rect(bounds, c("card"), geom.radius_card);
     if focused {
         crate::ui::focus_ring_with_radius(scene, theme, mode, bounds.inset(3.0, 3.0), geom.radius_card - 3.0);

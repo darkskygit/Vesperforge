@@ -193,7 +193,7 @@ pub(crate) fn render_model_menu(
         if let Some(value) = &row.value {
             let vx = rr.right() - 4.0 - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
             let vw = measurer.measure_width(value, mono_tm.size, true);
-            let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.fg2 } else { pal.fg3 };
+            let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.activity } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         }
         hit(scene, rr, "composer:select_model", row.id.clone());
@@ -410,20 +410,23 @@ fn draw_context_popover(
         let id = format!("composer:set_handoff:{val}");
         let hover = scene.motion(&id).hover;
         if active {
-            scene.fill_rect(pr, pal.sel, R_CHIP);
+            scene.fill_rect(pr, pal.accent_soft, R_CHIP);
         } else if hover > 0.0 {
             scene.fill_rect(pr, pal.hover.faded(hover), R_CHIP);
         }
         scene.mark_hit_styled(&id);
-        if ctx.pending == Some(val) && !active {
-            scene.stroke_rect(pr, pal.fg3, HAIRLINE, R_CHIP, true);
+        let (border, dashed) = if ctx.pending == Some(val) && !active {
+            (pal.active, true)
+        } else if active {
+            (pal.active, false)
         } else {
-            scene.stroke_rect(pr, pal.line, HAIRLINE, R_CHIP, false);
-        }
+            (pal.line, false)
+        };
+        scene.stroke_rect(pr, border, HAIRLINE, R_CHIP, dashed);
         let lbl = format!("{val}%");
         let lw = measurer.measure_width(&lbl, meta_tm.size, true);
         let strong = active || ctx.pending == Some(val);
-        scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, &lbl, if strong { pal.fg1 } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, &lbl, if strong { pal.accent_ink } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         hit(scene, pr, "composer:set_handoff", val.to_string());
         px += pw + 4.0;
     }

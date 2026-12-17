@@ -275,7 +275,7 @@ pub fn render_launchpad(
             let chip_rect = Rect::new(sx, sy, chip_w, chip_h);
             let hit_id = format!("launchpad:starter:{idx}");
             let motion = scene.motion(&hit_id);
-            let fill = if team_selected { pal.sel } else {
+            let fill = if team_selected { pal.accent_soft } else {
                 pal.hover.mix(pal.card_well, motion.hover * f32::from(pal.hover.a) / 255.0)
             };
             scene.fill_rect(chip_rect, fill, R_CHIP);
@@ -293,14 +293,14 @@ pub fn render_launchpad(
                     StarterAction::StartTeam => IconId::Team,
                     StarterAction::SlashCommand { .. } => IconId::Terminal,
                 };
-                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.fg1 } else { pal.fg2 }, ICON_STROKE);
+                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
                 tx += 23.0;
             }
             scene.text(
                 tx,
                 cy - (if is_cmd { mono_tm.line_height } else { ui_tm.line_height }) * 0.5,
                 &label_text,
-                if is_cmd { pal.fg2 } else { pal.fg1 },
+                if team_selected { pal.accent_ink } else if is_cmd { pal.fg2 } else { pal.fg1 },
                 if is_cmd { 12.0 } else { ui_tm.size },
                 if is_cmd { mono_tm.line_height } else { ui_tm.line_height },
                 is_cmd,
@@ -344,7 +344,8 @@ pub fn render_launchpad(
             let inner = cell.inset(2.0, 2.0);
             let cell_r = R_CARD - 2.0;
             if model.selected {
-                let fill = if pal.bg1.r < 128 { pal.float } else { pal.bg1 };
+                let base = if pal.bg1.r < 128 { pal.float } else { pal.bg1 };
+                let fill = pal.accent_soft.mix(base, f32::from(pal.accent_soft.a) / 255.0);
                 crate::ui::surface::raised_control(scene, pal, inner, fill, cell_r);
             } else if motion.hover > 0.0 {
                 scene.fill_rect(inner, pal.hover.faded(motion.hover), cell_r);

@@ -160,6 +160,7 @@ pub(crate) fn build_deck_vm(
             crate::bridge::build_model_menu(&app.state, draft_has_image)
         }),
         send,
+        focused: app.composer.focused && !app.has_modal_overlay() && app.fold.pause_focus.is_none(),
         drop_target: app.composer.drop_target_active,
     }
 }

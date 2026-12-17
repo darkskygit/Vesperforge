@@ -1226,8 +1226,8 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
             Item::Check { rect, checked } => {
                 let r = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
                 if *checked {
-                    scene.fill_rect(r, pal.fg1, crate::tokens::R_CHIP - 3.0);
-                    scene.icon(IconId::Check, Rect::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), pal.bg1, 1.8);
+                    scene.fill_rect(r, pal.active, crate::tokens::R_CHIP - 3.0);
+                    scene.icon(IconId::Check, Rect::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), vf_gpui::theme::Color::rgb(255, 255, 255), 1.8);
                 } else {
                     scene.stroke_rect(r, pal.line3, 1.2, crate::tokens::R_CHIP - 3.0, false);
                 }

@@ -1576,8 +1576,8 @@ impl Draw<'_, '_> {
                         ui::row::tile_action_plate(self.scene, face);
                         style.selected = selected;
                         let white = vf_gpui::theme::Color::rgb(255, 255, 255);
-                        let ink = if selected { pal.bg1 } else { white };
-                        let face = if selected { pal.fg1 } else { white.faded(0.32) };
+                        let ink = white;
+                        let face = if selected { pal.active } else { white.faded(0.32) };
                         tile_pal = Palette2026 { fg1: ink, fg2: white, fg3: white.faded(0.5), sel: face,
                             hover: white.faded(0.22), ..*pal };
                         &tile_pal
@@ -2245,7 +2245,7 @@ mod tests {
         assert_eq!(select.rect.intersect(image), select.rect);
         assert_eq!(scene.tooltips[&select.id].label, "Select");
         assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRect { color, width: 2.0, .. }
-            if *color == Palette2026::light().fg1.to_css())));
+            if *color == Palette2026::light().active.to_css())));
     }
 
     #[test]

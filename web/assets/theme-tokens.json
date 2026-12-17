@@ -70,8 +70,8 @@
         "oklch": "oklch(0.546 0.215 262.7)"
       },
       "accent-ink": {
-        "hex": "#2463EB",
-        "oklch": "oklch(0.546 0.215 262.7)"
+        "hex": "#1D4ED8",
+        "oklch": "oklch(0.488 0.217 264.4)"
       },
       "accent-fill": {
         "hex": "#2463EB",
@@ -184,8 +184,8 @@
         "oklch": "oklch(0.705 0.154 262.7)"
       },
       "accent-ink": {
-        "hex": "#6B9DFF",
-        "oklch": "oklch(0.705 0.154 262.7)"
+        "hex": "#8FB4FF",
+        "oklch": "oklch(0.772 0.115 263.8)"
       },
       "accent-fill": {
         "hex": "#3A74F2",
@@ -634,9 +634,9 @@
         {
           "fg": "accent-ink",
           "bg": "paper",
-          "fg_hex": "#2463EB",
+          "fg_hex": "#1D4ED8",
           "bg_hex": "#FFFFFF",
-          "ratio": 5.17,
+          "ratio": 6.7,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -644,9 +644,9 @@
         {
           "fg": "accent-ink",
           "bg": "card",
-          "fg_hex": "#2463EB",
+          "fg_hex": "#1D4ED8",
           "bg_hex": "#FFFFFF",
-          "ratio": 5.17,
+          "ratio": 6.7,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -654,9 +654,9 @@
         {
           "fg": "accent-ink",
           "bg": "card-raised",
-          "fg_hex": "#2463EB",
+          "fg_hex": "#1D4ED8",
           "bg_hex": "#FFFFFF",
-          "ratio": 5.17,
+          "ratio": 6.7,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -664,9 +664,9 @@
         {
           "fg": "accent-ink",
           "bg": "bubble",
-          "fg_hex": "#2463EB",
+          "fg_hex": "#1D4ED8",
           "bg_hex": "#F4F4F2",
-          "ratio": 4.7,
+          "ratio": 6.09,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -678,7 +678,7 @@
           "bg_hex": "#FFFFFF",
           "ratio": 5.17,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -688,7 +688,7 @@
           "bg_hex": "#FFFFFF",
           "ratio": 5.17,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -698,7 +698,7 @@
           "bg_hex": "#FFFFFF",
           "ratio": 5.17,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -708,7 +708,7 @@
           "bg_hex": "#F3F3F1",
           "ratio": 4.66,
           "min": 3.0,
-          "role": "ui (focus ring)",
+          "role": "ui (focus ring, progress line, spine)",
           "pass": true
         },
         {
@@ -718,7 +718,7 @@
           "bg_hex": "#F4F4F2",
           "ratio": 4.7,
           "min": 3.0,
-          "role": "ui (focus ring)",
+          "role": "ui (focus ring, progress line, spine)",
           "pass": true
         },
         {
@@ -1316,9 +1316,9 @@
         {
           "fg": "accent-ink",
           "bg": "paper",
-          "fg_hex": "#6B9DFF",
+          "fg_hex": "#8FB4FF",
           "bg_hex": "#151618",
-          "ratio": 6.8,
+          "ratio": 8.74,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -1326,9 +1326,9 @@
         {
           "fg": "accent-ink",
           "bg": "card",
-          "fg_hex": "#6B9DFF",
+          "fg_hex": "#8FB4FF",
           "bg_hex": "#151618",
-          "ratio": 6.8,
+          "ratio": 8.74,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -1336,9 +1336,9 @@
         {
           "fg": "accent-ink",
           "bg": "card-raised",
-          "fg_hex": "#6B9DFF",
+          "fg_hex": "#8FB4FF",
           "bg_hex": "#232528",
-          "ratio": 5.77,
+          "ratio": 7.42,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -1346,9 +1346,9 @@
         {
           "fg": "accent-ink",
           "bg": "bubble",
-          "fg_hex": "#6B9DFF",
+          "fg_hex": "#8FB4FF",
           "bg_hex": "#1D1E21",
-          "ratio": 6.26,
+          "ratio": 8.05,
           "min": 4.5,
           "role": "text (accent, links)",
           "pass": true
@@ -1360,7 +1360,7 @@
           "bg_hex": "#151618",
           "ratio": 6.8,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -1370,7 +1370,7 @@
           "bg_hex": "#151618",
           "ratio": 6.8,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -1380,7 +1380,7 @@
           "bg_hex": "#232528",
           "ratio": 5.77,
           "min": 4.5,
-          "role": "ui (focus ring)",
+          "role": "text (running status, active branch)",
           "pass": true
         },
         {
@@ -1390,7 +1390,7 @@
           "bg_hex": "#0E0F11",
           "ratio": 7.21,
           "min": 3.0,
-          "role": "ui (focus ring)",
+          "role": "ui (focus ring, progress line, spine)",
           "pass": true
         },
         {
@@ -1400,7 +1400,7 @@
           "bg_hex": "#1D1E21",
           "ratio": 6.26,
           "min": 3.0,
-          "role": "ui (focus ring)",
+          "role": "ui (focus ring, progress line, spine)",
           "pass": true
         },
         {

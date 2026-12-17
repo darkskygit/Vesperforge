@@ -51,6 +51,8 @@ pub struct DeckViewModel {
     pub menu: Option<DeckMenu>,
     pub model_menu: Option<ModelMenu>,
     pub send: SendState,
+    /// The composer owns keyboard focus and no modal or pause card obscures it.
+    pub focused: bool,
     /// Files are dragged over the window.
     pub drop_target: bool,
     pub disabled: bool,
@@ -192,7 +194,7 @@ pub(crate) fn render_command_deck_with_pointer(
     };
     scene.shadow(deck_rect, R_DECK, 12.0, 22.0, deck_shadow);
     scene.fill_rect(deck_rect, pal.raised, R_DECK);
-    crate::ui::input::deck_focus_ring(scene, pal, deck_rect, vm.drop_target, vm.border_pulse);
+    crate::ui::input::deck_focus_ring(scene, pal, deck_rect, vm.focused, vm.drop_target, vm.border_pulse);
     block_hits(scene, deck_rect, "deck:bg");
 
     let tray_h = tray_h.max(0.0);
@@ -266,22 +268,32 @@ pub(crate) fn render_command_deck_with_pointer(
         let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - 34.0 - icon_w);
         let rw = 34.0 + icon_w + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
         let rr = Rect::new(lx, button_y, rw, button_h);
+        let non_lead = !vm.reply_bound && rcpt != "@Lead";
+        let label_ink = if non_lead { pal.accent_ink } else { pal.fg1 };
         if vm.reply_bound {
-            button_face(scene, pal, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
+            let mut reply_palette = *pal;
+            reply_palette.sel = pal.accent_soft;
+            button_face(scene, &reply_palette, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
                 Some(control_hit("team:cancel_reply", rr).tip("Cancel reply", None)));
-            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.active, ICON_STROKE);
             scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         } else {
             let flash = vm.recipient_flash;
             let mut recipient_palette = *pal;
-            recipient_palette.sel = pal.sel.faded(flash);
-            let style = ButtonStyle { selected: flash > 0.0, ..ButtonKind::Ghost.style() };
-            button_face(scene, if flash > 0.0 { &recipient_palette } else { pal }, rr, style,
+            let selected = non_lead || flash > 0.0;
+            if non_lead {
+                recipient_palette.sel = pal.accent_soft;
+            } else if flash > 0.0 {
+                recipient_palette.sel = pal.accent_soft.faded(flash);
+            }
+            let style = ButtonStyle { selected, ..ButtonKind::Ghost.style() };
+            button_face(scene, if selected { &recipient_palette } else { pal }, rr, style,
                 Some(control_hit("team:recipient_menu", rr)));
-            scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+            scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0),
+                if non_lead { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
             menu_anchor = Some((DeckMenuKind::Recipient, rr));
         }
-        scene.text(rr.x + 8.0 + icon_w, cy - ui_tm.line_height * 0.5, &label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        scene.text(rr.x + 8.0 + icon_w, cy - ui_tm.line_height * 0.5, &label, label_ink, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         lx = rr.right() + 4.0;
     }
 
@@ -415,7 +427,8 @@ pub(crate) fn render_command_deck_with_pointer(
         _ if vm.has_session_rules => IconId::ShieldCheck,
         _ => IconId::Shield,
     };
-    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    let shield_ink = if matches!(vm.permission_mode, Some(PermissionMode::Plan)) { pal.active } else { pal.fg2 };
+    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_ink, ICON_STROKE);
     if !perm_text.is_empty() {
         scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     }
@@ -444,7 +457,7 @@ pub(crate) fn render_command_deck_with_pointer(
         scene.icon(
             IconId::Branch,
             Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
-            if vm.workspace_worktree { pal.fg1 } else { pal.fg2 },
+            if vm.workspace_worktree { pal.active } else { pal.fg2 },
             ICON_STROKE,
         );
         if !ws_text.is_empty() {
@@ -703,6 +716,7 @@ mod tests {
             menu: None,
             model_menu: None,
             send: SendState::Ready,
+            focused: false,
             drop_target: false,
             disabled: false,
             is_launchpad: false,
@@ -795,6 +809,7 @@ mod tests {
             menu: None,
             model_menu: None,
             send: SendState::Ready,
+            focused: false,
             drop_target: false,
             disabled: false,
             has_session_rules: false,

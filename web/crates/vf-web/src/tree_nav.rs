@@ -138,7 +138,7 @@ pub(crate) fn render(
         text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0, false);
         let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
         if panel.label.is_none() {
-            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.fg1, 48.0, false);
+            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.link, 48.0, false);
             hit(scene, retry, "nav:retry", "");
         }
     }
@@ -176,7 +176,7 @@ pub(crate) fn render(
         }
         let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
         let nx = spine(if flat { 0 } else { row.depth });
-        let color = if row.active { pal.fg1 } else { pal.fg3 };
+        let color = if row.current { pal.active } else if row.active { pal.fg1 } else { pal.fg3 };
         if !flat {
             for depth in row.ancestor_depths().take(max_depth) {
                 scene.line(spine(depth), r.y, spine(depth), r.bottom(), if depth == 0 { pal.line3 } else { pal.line2 }, TREE_BRANCH_STROKE);
@@ -336,7 +336,7 @@ pub(crate) fn render(
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
-        let style = crate::ui::ButtonKind::Reversed.style().disabled(running || saving);
+        let style = crate::ui::ButtonKind::Primary.style().disabled(running || saving);
         if stale { scene.push_layer(alpha, 1.0, (button.x, button.y), (0.0, 0.0)); }
         crate::ui::button(scene, pal, button, style, &action,
             crate::ui::ButtonHit { target: Some(button), ..crate::ui::ButtonHit::new("nav:commit", "").tip(tip, None) });

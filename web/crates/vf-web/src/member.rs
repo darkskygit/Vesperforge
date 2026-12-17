@@ -140,9 +140,10 @@ impl MemberView {
             let bar_w = if has_bar { 44.0 } else { 0.0 };
             let bar_gap = if has_bar { 6.0 } else { 0.0 };
             let pill_w = tw + 14.0 + bar_w + bar_gap;
+            let pal = crate::tokens::Palette2026::for_mode(mode);
             if rx - pill_w >= lx + 100.0 {
                 let pill = Rect::new(rx - pill_w, cy - 10.0, pill_w, 20.0);
-                scene.fill_rect(pill, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(pill.h));
+                scene.fill_rect(pill, pal.well, geom.capsule(pill.h));
                 if has_bar && let Some(win) = window.filter(|&w| w > 0) {
                     let track = Rect::new(pill.x + 7.0, pill.y + 8.0, bar_w, 4.0);
                     scene.fill_rect(track, theme.color(mode, "sep"), crate::tokens::capsule_radius(4.0));
@@ -151,7 +152,7 @@ impl MemberView {
                     let past_eff = effective.is_some_and(|eff| used >= eff);
                     scene.fill_rect(
                         Rect::new(track.x, track.y, fill_w.min(track.w), track.h),
-                        theme.color(mode, if past_eff { "warn" } else { "ink-2" }),
+                        if past_eff { theme.color(mode, "warn") } else { pal.progress },
                         crate::tokens::capsule_radius(4.0),
                     );
                     if let Some(eff) = effective {
@@ -202,6 +203,7 @@ impl MemberView {
         );
         lx += name_w + 8.0;
 
+        let pal = crate::tokens::Palette2026::for_mode(mode);
         if meta.lead && lx + 44.0 <= rx {
             let lead_rect = Rect::new(lx, cy - 9.0, 40.0, 18.0);
             scene.fill_rect(
@@ -213,7 +215,7 @@ impl MemberView {
                 lead_rect.x + 7.0,
                 lead_rect.y + (lead_rect.h - xs.line_height) * 0.5,
                 "Lead",
-                theme.color(mode, "ink"),
+                pal.active,
                 xs.size,
                 xs.line_height,
                 false,
@@ -224,22 +226,22 @@ impl MemberView {
             lx = lead_rect.x + lead_rect.w + 6.0;
         }
 
-        let (status_lbl, status_tok) = match meta.status.as_str() {
-            "running" => ("Running", "ink-2"),
-            "parked" => ("Waiting", "warn"),
-            "exited" => ("Exited", "ink-3"),
-            _ => ("Active", "ok"),
+        let (status_lbl, status_color) = match meta.status.as_str() {
+            "running" => ("Running", pal.activity),
+            "parked" => ("Waiting", theme.color(mode, "warn")),
+            "exited" => ("Exited", theme.color(mode, "ink-3")),
+            _ => ("Active", theme.color(mode, "ok")),
         };
         let st_w = (measurer.measure_width(status_lbl, xs.size, false) + 12.0).max(44.0);
         if lx + st_w <= rx {
             let st_rect = Rect::new(lx, cy - 9.0, st_w, 18.0);
-            scene.fill_rect(st_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(st_rect.h));
+            scene.fill_rect(st_rect, pal.well, geom.capsule(st_rect.h));
             let slw = measurer.measure_width(status_lbl, xs.size, false);
             scene.text(
                 st_rect.x + ((st_rect.w - slw) * 0.5).max(4.0),
                 st_rect.y + (st_rect.h - xs.line_height) * 0.5,
                 status_lbl,
-                theme.color(mode, status_tok),
+                status_color,
                 xs.size,
                 xs.line_height,
                 false,

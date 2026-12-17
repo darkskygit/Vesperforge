@@ -82,8 +82,8 @@ pub(crate) fn section_choice(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
 fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
     leading: Option<IconId>, arrow: bool, emphasized: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
     let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
-    let fg = if placeholder { pal.fg3 } else if arrow || emphasized { pal.fg1 } else { pal.fg2 };
-    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if emphasized { pal.sel } else { pal.hover }, R_CHIP);
+    let fg = if placeholder { pal.fg3 } else if emphasized && !arrow { pal.accent_ink } else if arrow { pal.fg1 } else { pal.fg2 };
+    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if emphasized { pal.accent_soft } else { pal.hover }, R_CHIP);
     let mut x = r.x + 4.0;
     let mut right = r.right() - 4.0;
     if let Some(icon) = leading {

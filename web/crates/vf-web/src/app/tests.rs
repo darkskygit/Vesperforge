@@ -523,7 +523,170 @@ fn tree_current_chip_does_not_fill_the_unselected_row() {
         assert!(frame.scene.all_commands().any(|cmd| matches!(cmd,
             vf_gpui::scene::DrawCommand::Text { x, y, text, color, .. } if text == "Current"
                 && *x > current.x + current.w * 0.75 && *x < current.right()
-                && *y >= current.y && *y < current.bottom() && *color == pal.fg1.to_css())));
+                && *y >= current.y && *y < current.bottom() && *color == pal.accent_ink.to_css())));
+        assert!(frame.scene.all_commands().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. }
+                if rect.x > current.x + current.w * 0.70 && rect.right() <= current.right()
+                && rect.y >= current.y && rect.bottom() <= current.bottom()
+                && *color == pal.accent_soft.to_css())));
+        assert!(frame.scene.all_commands().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. }
+                if rect.w == 7.0 && rect.h == 7.0
+                && rect.y >= current.y && rect.bottom() <= current.bottom()
+                && *color == pal.active.to_css())));
+    }
+}
+
+#[test]
+fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
+    use crate::pause_card::{AskCardData, PlanCardData, render_ask_card, render_plan_card};
+    use vf_gpui::scene::{DrawCommand, SceneBuilder};
+    use vf_gpui::text::CachedTextMeasurer;
+
+    let measurer = CachedTextMeasurer::new();
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = Palette2026::for_mode(mode);
+        let accent = pal.accent.to_css();
+
+        // Composer focused without modal or pause card: deck draws 2px accent ring.
+        let mut app = VfWebApp::new(mode, true);
+        app.composer.focused = true;
+        let vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, false, false);
+        assert!(vm.focused);
+        let stage = vf_gpui::layout::Rect::new(232.0, 40.0, 1048.0, 760.0);
+        let deck_rect = crate::deck::bottom_deck_rect(stage, &vm.pulse, false);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        crate::deck::render_command_deck(&mut scene, &pal, &measurer, stage, deck_rect, 0.0, &vm, false, 0, false);
+        let deck_frame = scene.finish();
+        assert!(deck_frame.commands.iter().any(|cmd| matches!(cmd,
+            DrawCommand::StrokeRect { rect, color, width, dashed: false, .. }
+                if *rect == deck_rect && *color == accent && (*width - 2.0).abs() < 0.01)));
+
+        // Pause card owns focus: deck loses focus ring, PlanCard draws one outer ring (no button ring).
+        app.fold.pause_focus = Some(crate::stream::PauseFocus::Plan(7));
+        let vm_blur = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, false, false);
+        assert!(!vm_blur.focused);
+        let mut plan_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let plan = PlanCardData {
+            node_id: 7,
+            title: Some("Ship core".to_owned()),
+            summary: None,
+            items: Vec::new(),
+            armed: true,
+            focused: true,
+            implement_tooltip: None,
+            collapse_t: 1.0,
+        };
+        let _ = render_plan_card(&mut plan_scene, &pal, &measurer, &plan, 100.0, 100.0, 600.0, crate::ui::Keycaps::default(), false);
+        let plan_frame = plan_scene.finish();
+        let plan_rings: Vec<_> = plan_frame.commands.iter().filter(|cmd| matches!(cmd,
+            DrawCommand::StrokeRect { color, width, dashed: false, .. }
+                if *color == accent && (*width - 2.0).abs() < 0.01)).collect();
+        assert_eq!(plan_rings.len(), 1, "PlanCard must draw exactly one outer focus ring in {mode:?}");
+
+        // AskCard owns focus: draws one outer 2px accent ring.
+        let mut ask_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let ask = AskCardData {
+            call_node_id: 9,
+            fingerprint: "fp".to_owned(),
+            question: "Proceed?".to_owned(),
+            options: vec![vf_harness_proto::plan::AskUserOption {
+                id: "yes".to_owned(),
+                label: "Yes".to_owned(),
+                detail: None,
+                recommended: false,
+            }],
+            multiple: false,
+            allow_custom: false,
+            armed: true,
+            focused: true,
+            cursor: 0,
+            selected: std::collections::BTreeSet::new(),
+            has_draft: false,
+        };
+        let _ = render_ask_card(&mut ask_scene, &pal, &measurer, &ask, 100.0, 100.0, 600.0, false, false, true);
+        let ask_frame = ask_scene.finish();
+        let ask_rings: Vec<_> = ask_frame.commands.iter().filter(|cmd| matches!(cmd,
+            DrawCommand::StrokeRect { color, width, dashed: false, .. }
+                if *color == accent && (*width - 2.0).abs() < 0.01)).collect();
+        assert_eq!(ask_rings.len(), 1, "AskCard must draw exactly one outer focus ring in {mode:?}");
+    }
+}
+
+#[test]
+fn context_popover_active_preset_uses_brand_blue_capsule() {
+    use vf_gpui::scene::{DrawCommand, SceneBuilder};
+    use vf_gpui::text::CachedTextMeasurer;
+
+    let measurer = CachedTextMeasurer::new();
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = Palette2026::for_mode(mode);
+        let ctx = crate::deck_popovers::ContextPopover {
+            fraction: 0.42,
+            cached_fraction: None,
+            handoff_fraction: 0.60,
+            preset: 60,
+            pending: None,
+            used: Some(42_000),
+            window: Some(100_000),
+            hard: Some(90_000),
+            cache: None,
+            running: false,
+            hand_off: true,
+            speed: crate::deck_popovers::SpeedSection::default(),
+        };
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let anchor = vf_gpui::layout::Rect::new(400.0, 820.0, 80.0, 24.0);
+        let mut plates = crate::ui::surface::Plates::default();
+        crate::deck_popovers::render_context_popover(&mut scene, &pal, &measurer, anchor, &ctx, &mut plates);
+        let frame = scene.finish();
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::FillRect { color, .. } if *color == pal.accent_soft.to_css())));
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::StrokeRect { color, dashed: false, .. } if *color == pal.active.to_css())));
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, color, .. } if text == "60%" && *color == pal.accent_ink.to_css())));
+        let soft_bg = pal.accent_soft.mix(pal.float, f32::from(pal.accent_soft.a) / 255.0);
+        assert!(pal.accent_ink.contrast_ratio(soft_bg) >= 4.5,
+            "accent_ink contrast over accent_soft on float must be >= 4.5 in {mode:?}");
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, color, .. } if text == "40%" && *color == pal.fg2.to_css())));
+    }
+}
+
+#[test]
+fn team_recipient_pill_highlights_non_lead_and_keeps_lead_neutral() {
+    use vf_gpui::scene::{DrawCommand, SceneBuilder};
+    use vf_gpui::text::CachedTextMeasurer;
+
+    let measurer = CachedTextMeasurer::new();
+    let stage = vf_gpui::layout::Rect::new(232.0, 40.0, 1048.0, 760.0);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = Palette2026::for_mode(mode);
+        let mut app = VfWebApp::new(mode, true);
+        let mut lead_vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, true, false);
+        lead_vm.recipient_label = Some("@Lead".to_owned());
+        lead_vm.recipient_flash = 0.0;
+        let deck_rect = crate::deck::bottom_deck_rect(stage, &lead_vm.pulse, false);
+
+        let mut lead_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        crate::deck::render_command_deck(&mut lead_scene, &pal, &measurer, stage, deck_rect, 0.0, &lead_vm, false, 0, false);
+        let lead_frame = lead_scene.finish();
+        assert!(lead_frame.commands.iter().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, color, .. } if text == "@Lead" && *color == pal.fg1.to_css())));
+        assert!(!lead_frame.commands.iter().any(|cmd| matches!(cmd,
+            DrawCommand::FillRect { color, .. } if *color == pal.accent_soft.to_css())));
+
+        let mut peer_vm = lead_vm;
+        peer_vm.recipient_label = Some("@north".to_owned());
+        let mut peer_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        crate::deck::render_command_deck(&mut peer_scene, &pal, &measurer, stage, deck_rect, 0.0, &peer_vm, false, 0, false);
+        let peer_frame = peer_scene.finish();
+        assert!(peer_frame.commands.iter().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, color, .. } if text == "@north" && *color == pal.accent_ink.to_css())));
+        assert!(peer_frame.commands.iter().any(|cmd| matches!(cmd,
+            DrawCommand::FillRect { color, .. } if *color == pal.accent_soft.to_css())));
+        let _ = &mut app;
     }
 }
 

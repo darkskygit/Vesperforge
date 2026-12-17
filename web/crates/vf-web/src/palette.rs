@@ -522,7 +522,7 @@ fn draw_message_row(
     let x = row.x + 36.0;
     match_label(
         scene, measurer, Rect::new(x, rcy - ui_tm.line_height * 0.5, right - x, ui_tm.line_height),
-        &text, ui_tm, &spans, (pal.fg2, pal.fg1),
+        &text, ui_tm, &spans, (pal.fg2, pal.active),
     );
 }
 
@@ -566,7 +566,7 @@ fn draw_preview(
     let mut y = strip.y + 8.0 + lbl_tm.line_height + 4.0;
     for (line, local) in wrap_preview(measurer, text, &spans, max_w, ui_tm.size, 3) {
         match_label(
-            scene, measurer, Rect::new(x, y, max_w, ui_tm.line_height), &line, ui_tm, &local, (pal.fg2, pal.fg1),
+            scene, measurer, Rect::new(x, y, max_w, ui_tm.line_height), &line, ui_tm, &local, (pal.fg2, pal.active),
         );
         y += ui_tm.line_height;
     }
@@ -841,7 +841,7 @@ fn draw_local_row(
     let ink = if needle.is_empty() { pal.fg1 } else { pal.fg2 };
     rx_text = match_label(
         scene, measurer, Rect::new(rx_text, rcy - ui_tm.line_height * 0.5, f32::INFINITY, ui_tm.line_height),
-        title, ui_tm, &match_spans(title, &m.match_indices), (ink, pal.fg1),
+        title, ui_tm, &match_spans(title, &m.match_indices), (ink, pal.active),
     );
 
     // Optional capability tag (`image`)

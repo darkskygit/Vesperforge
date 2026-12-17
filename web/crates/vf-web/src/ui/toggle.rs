@@ -126,36 +126,32 @@ pub(crate) fn switch(scene: &mut SceneBuilder, pal: &Palette2026, surface: Contr
     let track = Rect::new(right - SWITCH_W, cy - SWITCH_H * 0.5, SWITCH_W, SWITCH_H);
     scene.fill_rect(track, pal.control_well.faded(opacity), SWITCH_H * 0.5);
     if on > 0.0 {
-        scene.fill_rect(track, pal.fg1.faded(on * opacity), SWITCH_H * 0.5);
+        scene.fill_rect(track, pal.accent_bg.faded(on * opacity), SWITCH_H * 0.5);
     }
     if on < 1.0 {
         scene.stroke_rect(track, pal.line2.faded((1.0 - on) * opacity), HAIRLINE, SWITCH_H * 0.5, false);
     }
     let knob_x = track.x + 2.0 + (SWITCH_W - 16.0) * on;
     let knob = Rect::new(knob_x, track.y + 2.0, 12.0, 12.0);
-    scene.fill_rect(knob, pal.bg1.mix(surface.color(pal), on).faded(opacity), R_CHIP);
+    scene.fill_rect(knob, Color::rgb(255, 255, 255).mix(surface.color(pal), on).faded(opacity), R_CHIP);
     if on < 1.0 {
         scene.stroke_rect(knob, pal.line2.faded((1.0 - on) * opacity), HAIRLINE, R_CHIP, false);
     }
 }
 
 pub fn checkbox(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMode, rect: Rect, checked: bool, disabled: bool) {
-    let outline = if mode == ThemeMode::Dark {
-        theme.color(mode, "ink").faded(0.6)
-    } else {
-        theme.color(mode, "ink-3")
-    };
+    let outline = theme.color(mode, "ink-3");
     let a = if disabled { 0.5 } else { 1.0 };
     if checked {
-        scene.fill_rect(rect, theme.color(mode, "ink").faded(a), R_CHIP - 2.0);
+        scene.fill_rect(rect, theme.color(mode, "accent").faded(a), R_CHIP - 2.0);
         scene.icon(
             IconId::Check,
             Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
-            theme.color(mode, "paper").faded(a),
+            theme.color(mode, "on-accent").faded(a),
             ICON_STROKE,
         );
     } else {
-        scene.stroke_rect(rect, outline.faded(a), HAIRLINE, R_CHIP - 2.0, false);
+        scene.stroke_rect(rect, outline.faded(a), DOT_STROKE, R_CHIP - 2.0, false);
     }
 }
 
@@ -163,18 +159,18 @@ pub(crate) fn radio(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, che
     scene.stroke_rect(rect, pal.fg3, DOT_STROKE, rect.w * 0.5, false);
     if checked {
         let center = rect.inset(4.0, 4.0);
-        scene.fill_rect(center, pal.fg1, center.w * 0.5);
+        scene.fill_rect(center, pal.accent, center.w * 0.5);
     }
 }
 
 pub(crate) fn option_checkbox(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, checked: bool) {
     let radius = R_CHIP - 3.0;
     if checked {
-        scene.fill_rect(rect, pal.fg1, radius);
+        scene.fill_rect(rect, pal.accent_bg, radius);
         scene.icon(IconId::Check, Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
-            pal.bg1, ICON_STROKE);
+            Color::rgb(255, 255, 255), ICON_STROKE);
     } else {
-        scene.stroke_rect(rect, pal.line2, HAIRLINE, radius, false);
+        scene.stroke_rect(rect, pal.fg3, DOT_STROKE, radius, false);
     }
 }
 

@@ -178,6 +178,9 @@ pub fn render_plan_card(
         R_CHIP + (R_CARD - R_CHIP) * t
     };
     scene.fill_rect(card, pal.pause_card, radius);
+    if data.focused && t >= 0.999 {
+        crate::ui::input::card_focus_ring(scene, pal, card, R_CARD);
+    }
 
     let paint_contents = |scene: &mut SceneBuilder| {
         if t < 0.999 {
@@ -261,7 +264,7 @@ pub fn render_plan_card(
         if let Some(tip) = &data.implement_tooltip {
             action = action.tip(tip, None);
         }
-        let (_, white) = button_face(scene, pal, impl_r, ButtonKind::Primary.style().disabled(!data.armed).focused(data.focused),
+        let (_, white) = button_face(scene, pal, impl_r, ButtonKind::Primary.style().disabled(!data.armed),
             Some(action));
         scene.text(
             impl_r.x + 11.0,
@@ -369,6 +372,9 @@ pub fn render_ask_card(
     let card = Rect::new(x, y, w, card_h);
 
     scene.fill_rect(card, pal.pause_card, R_CARD);
+    if data.focused {
+        crate::ui::input::card_focus_ring(scene, pal, card, R_CARD);
+    }
 
     // Card header: Chat icon (amber) + question + Skip X button.
     let hy = card.y + 12.0;

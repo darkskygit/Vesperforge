@@ -3921,6 +3921,7 @@ fn render_deck_states_showcase(
             menu: None,
             model_menu: None,
             send: crate::deck::SendState::Ready,
+            focused: false,
             drop_target: false,
             disabled: true,
             is_launchpad: false,
