@@ -359,7 +359,7 @@ pub fn draw_plan_step_status(
         }
         PlanStatus::InProgress => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(cx, cy, 4.5, pal.accent, phase);
+            scene.spinner(cx, cy, 4.5, pal.activity, phase);
         }
         PlanStatus::Completed => {
             scene.icon(

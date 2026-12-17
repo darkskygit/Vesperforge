@@ -1604,21 +1604,11 @@ fn file_row(
         scene.fill_rect(row, ctx.c("bubble"), ctx.theme.geometry().capsule(row.h));
     }
     if selected && dialog.focus == RollbackFocus::FileList {
-        scene.stroke_rect(
-            row,
-            ctx.c("accent"),
-            1.0,
-            ctx.theme.geometry().capsule(row.h),
-            false,
-        );
+        focus_ring(scene, ctx.theme, ctx.mode, row.inset(3.0, 3.0));
     }
-    let text_fg = if highlight {
-        ctx.c("accent-ink")
-    } else {
-        ctx.c("ink")
-    };
+    let text_fg = ctx.c("ink");
     let muted_fg = if highlight {
-        ctx.c("accent-ink")
+        text_fg
     } else {
         ctx.c("ink-3")
     };
@@ -2201,7 +2191,7 @@ fn render_compare_pane(
         if active {
             scene.fill_rect(
                 Rect::new(tr.x, tr.y + 30.0, tr.w, 2.0),
-                ctx.c("accent"),
+                ctx.c("ink"),
                 0.0,
             );
             if dialog.focus == RollbackFocus::DiffTabs {
@@ -2513,13 +2503,13 @@ pub fn outcome_word(
                     },
                     "err",
                 ),
-                FileRollbackOutcome::Pending => ("pending".to_owned(), "accent"),
+                FileRollbackOutcome::Pending => ("pending".to_owned(), "ink-2"),
             };
         }
     }
     match choice {
         FileRollbackChoice::KeepCurrent => ("kept".to_owned(), "ink-3"),
-        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "accent"),
+        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "ink-2"),
     }
 }
 
@@ -2756,13 +2746,11 @@ pub fn render_record_card(
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
     let c = |t: &str| theme.color(mode, t);
     scene.fill_rect(bounds, c("card"), geom.radius_card);
-    scene.stroke_rect(
-        bounds,
-        if focused { c("accent") } else { c("sep") },
-        1.0,
-        geom.radius_card,
-        false,
-    );
+    if focused {
+        crate::ui::focus_ring_with_radius(scene, theme, mode, bounds.inset(3.0, 3.0), geom.radius_card - 3.0);
+    } else {
+        scene.stroke_rect(bounds, c("sep"), 1.0, geom.radius_card, false);
+    }
     hit_styled(scene, bounds, "card:focus", node_id.to_string(), HitHoverStyle::None);
     let partial = rows.iter().any(|r| r.partial);
     let (cap_text, cap_color) = if partial {

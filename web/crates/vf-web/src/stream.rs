@@ -1088,7 +1088,7 @@ pub fn render_work_stream(
         let spine_h = (spine_end - spine_start).max(0.0);
         if spine_h > 0.0 && spine_start <= *spine_view.end() && spine_end >= *spine_view.start() {
             let spine_col = if (info.is_live || info.is_approval) && !info.is_error {
-                pal.accent
+                pal.activity
             } else {
                 pal.line2
             };
@@ -1130,7 +1130,7 @@ pub fn render_work_stream(
         } else if info.is_live && !fold.waiting_job {
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(node_cx, ey, 5.5, pal.accent, phase);
+            scene.spinner(node_cx, ey, 5.5, pal.activity, phase);
         }
     }
 
@@ -2508,7 +2508,7 @@ fn render_tool_row(
         ToolStatus::Running if step.tool == "job_wait" => {}
         ToolStatus::Running => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(rx - 6.0, cy, 4.5, pal.accent, phase);
+            scene.spinner(rx - 6.0, cy, 4.5, pal.activity, phase);
             rx -= 18.0;
         }
         ToolStatus::Failed => {
@@ -2767,9 +2767,9 @@ fn render_job_card(
     right -= elapsed_w + 8.0;
     let (status_icon, status_text, status_color) = match job.status {
         JobStatus::Running => {
-            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.accent, crate::tokens::capsule_radius(6.0));
+            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.activity, crate::tokens::capsule_radius(6.0));
             right -= 6.0;
-            (None, String::new(), pal.accent)
+            (None, String::new(), pal.activity)
         }
         JobStatus::Exited { exit_code: Some(0) } => (Some(IconId::Check), String::new(), pal.green),
         JobStatus::Exited { exit_code: Some(code) } => (Some(IconId::X), format!("exited {code}"), pal.red),
@@ -2868,7 +2868,7 @@ fn render_stream_card(
                 scene.icon(IconId::Check, Rect::new(rx - pw - 16.0, cy - 5.5, 12.0, 12.0), pal.green, ICON_STROKE);
             } else if *running {
                 let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-                scene.spinner(rx - 6.0, cy, 4.5, pal.accent, phase);
+                scene.spinner(rx - 6.0, cy, 4.5, pal.activity, phase);
             }
 
             if tail_h > 0.0 {

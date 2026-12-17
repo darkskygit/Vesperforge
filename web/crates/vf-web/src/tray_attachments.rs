@@ -306,7 +306,7 @@ fn draw_thumb(
         let track = r.w - 8.0;
         let w = track * f32::from(progress_pct.min(100)) / 100.0;
         if w > 0.0 {
-            scene.fill_rect(Rect::new(r.x + 4.0, r.bottom() - 4.0 - 2.0, w, 2.0), pal.accent, crate::tokens::capsule_radius(2.0));
+            scene.fill_rect(Rect::new(r.x + 4.0, r.bottom() - 4.0 - 2.0, w, 2.0), pal.progress, crate::tokens::capsule_radius(2.0));
         }
     }
     if unreadable {

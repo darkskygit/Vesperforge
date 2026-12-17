@@ -281,7 +281,7 @@ pub fn draw_review_key(
                 } else {
                     ((now_ms as f32 / 900.0) * 360.0) % 360.0
                 };
-                scene.spinner(rect.x + 14.0, rect.y + 14.0, 5.5, pal.accent, phase);
+                scene.spinner(rect.x + 14.0, rect.y + 14.0, 5.5, pal.activity, phase);
                 if can_cancel {
                     button_face(scene, pal, rect, ButtonKind::Ghost.style(),
                         Some(hit("review:cancel").tip("Stop review", None)));

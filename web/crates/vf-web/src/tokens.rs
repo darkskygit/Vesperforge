@@ -91,6 +91,11 @@ pub struct Palette2026 {
     pub sel: Color,
     pub accent: Color,
     pub accent_bg: Color,
+    pub progress: Color,
+    pub activity: Color,
+    pub marker: Color,
+    pub link: Color,
+    pub selection_wash: Color,
     pub amber: Color,
     pub amber_dot: Color,
     pub amber_bg: Color,
@@ -135,6 +140,8 @@ impl Palette2026 {
     pub const fn light() -> Self {
         let line2 = Color::rgba(0, 0, 0, 36);
         let control_well = Color::rgba(0, 0, 0, 13);
+        let fg1 = Color::rgb(0x1B, 0x1B, 0x1A);
+        let fg2 = Color::rgb(0x5F, 0x5F, 0x5B);
         Self {
             bg0: Color::rgb(0xF3, 0xF3, 0xF1),
             bg1: Color::rgb(0xFF, 0xFF, 0xFF),
@@ -146,13 +153,18 @@ impl Palette2026 {
             line: Color::rgba(0, 0, 0, 20),
             line2,
             line3: Color::rgba(0, 0, 0, 82),
-            fg1: Color::rgb(0x1B, 0x1B, 0x1A),
-            fg2: Color::rgb(0x5F, 0x5F, 0x5B),
+            fg1,
+            fg2,
             fg3: Color::rgb(0x9A, 0x9A, 0x94),
             hover: Color::rgba(0, 0, 0, 10),
             sel: Color::rgba(0, 0, 0, 17),
             accent: Color::rgb(0x24, 0x63, 0xEB),
             accent_bg: Color::rgb(0x24, 0x63, 0xEB),
+            progress: fg1,
+            activity: fg2,
+            marker: fg2,
+            link: Color::rgb(0x24, 0x63, 0xEB),
+            selection_wash: Color::rgba(0x24, 0x63, 0xEB, 56),
             amber: Color::rgb(0xB4, 0x53, 0x09),
             amber_dot: Color::rgb(0xD9, 0x77, 0x06),
             amber_bg: Color::rgba(217, 119, 6, 15),
@@ -183,6 +195,8 @@ impl Palette2026 {
     }
 
     pub const fn dark() -> Self {
+        let fg1 = Color::rgb(0xEC, 0xEC, 0xEA);
+        let fg2 = Color::rgb(0xA3, 0xA4, 0xA0);
         Self {
             bg0: Color::rgb(0x0E, 0x0F, 0x11),
             bg1: Color::rgb(0x15, 0x16, 0x18),
@@ -194,13 +208,18 @@ impl Palette2026 {
             line: Color::rgba(255, 255, 255, 20),
             line2: Color::rgba(255, 255, 255, 36),
             line3: Color::rgba(255, 255, 255, 92),
-            fg1: Color::rgb(0xEC, 0xEC, 0xEA),
-            fg2: Color::rgb(0xA3, 0xA4, 0xA0),
+            fg1,
+            fg2,
             fg3: Color::rgb(0x6E, 0x6F, 0x6C),
             hover: Color::rgba(255, 255, 255, 13),
             sel: Color::rgba(255, 255, 255, 22),
             accent: Color::rgb(0x6B, 0x9D, 0xFF),
             accent_bg: Color::rgb(0x3A, 0x74, 0xF2),
+            progress: fg1,
+            activity: fg2,
+            marker: fg2,
+            link: Color::rgb(0x6B, 0x9D, 0xFF),
+            selection_wash: Color::rgba(0x6B, 0x9D, 0xFF, 56),
             amber: Color::rgb(0xE3, 0xB3, 0x41),
             amber_dot: Color::rgb(0xE3, 0xB3, 0x41),
             amber_bg: Color::rgba(227, 179, 65, 18),

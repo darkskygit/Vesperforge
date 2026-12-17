@@ -237,12 +237,12 @@ pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu
         .iter()
         .map(|m| {
             let residency = model_residency(m, String::new);
-            let (value, value_accent) = match &residency {
-                Some(ModelResidency::Hot { .. }) => (m.status.resident_wired_bytes.map(format_gb), false),
+            let value = match &residency {
+                Some(ModelResidency::Hot { .. }) => m.status.resident_wired_bytes.map(format_gb),
                 Some(ModelResidency::Loading { percent: Some(p) }) => {
-                    (Some(format!("{:.0}%", p.clamp(0.0, 100.0))), true)
+                    Some(format!("{:.0}%", p.clamp(0.0, 100.0)))
                 }
-                _ => (None, false),
+                _ => None,
             };
             let slot = match &residency {
                 Some(ModelResidency::Hot { .. }) => Some(ModelSlot::Unload {
@@ -257,7 +257,6 @@ pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu
                 residency,
                 reads_images: draft_has_image && m.status.reads_images() == Some(true),
                 value,
-                value_accent,
                 slot,
             }
         })
@@ -269,7 +268,6 @@ pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu
             residency: None,
             reads_images: false,
             value: None,
-            value_accent: false,
             slot: None,
         });
     }

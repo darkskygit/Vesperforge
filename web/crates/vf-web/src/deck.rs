@@ -72,7 +72,7 @@ pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: R
     scene.fill_rect(rect, pal.line2, radius);
     if used > 0.001 {
         let fill = (rect.w * used.clamp(0.0, 1.0)).max(2.0);
-        let color = if handing_off { pal.accent } else if used >= handoff { pal.amber } else { pal.fg2 };
+        let color = if handing_off { pal.progress } else if used >= handoff { pal.amber } else { pal.fg2 };
         scene.fill_rect(Rect::new(rect.x, rect.y, fill, rect.h), color, radius);
     }
     crate::ui::input::track_marker(scene, pal, rect, rect.x + rect.w * handoff.clamp(0.1, 0.95), true);
@@ -192,20 +192,7 @@ pub(crate) fn render_command_deck_with_pointer(
     };
     scene.shadow(deck_rect, R_DECK, 12.0, 22.0, deck_shadow);
     scene.fill_rect(deck_rect, pal.raised, R_DECK);
-    if vm.drop_target {
-        scene.stroke_rect(deck_rect, pal.accent, 2.0, R_DECK, true);
-    } else {
-        scene.stroke_rect(deck_rect, pal.line2, 1.0, R_DECK, false);
-    }
-    if vm.border_pulse > 0.001 {
-        scene.stroke_rect(
-            deck_rect,
-            pal.accent.faded(0.60 * vm.border_pulse.clamp(0.0, 1.0)),
-            1.5,
-            R_DECK,
-            false,
-        );
-    }
+    crate::ui::input::deck_focus_ring(scene, pal, deck_rect, vm.drop_target, vm.border_pulse);
     block_hits(scene, deck_rect, "deck:bg");
 
     let tray_h = tray_h.max(0.0);
@@ -282,7 +269,7 @@ pub(crate) fn render_command_deck_with_pointer(
         if vm.reply_bound {
             button_face(scene, pal, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
                 Some(control_hit("team:cancel_reply", rr).tip("Cancel reply", None)));
-            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.accent, ICON_STROKE);
+            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.fg1, ICON_STROKE);
             scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         } else {
             let flash = vm.recipient_flash;
@@ -301,8 +288,7 @@ pub(crate) fn render_command_deck_with_pointer(
     let mut show_keycap = !vm.keys.hide_shortcuts && !narrow;
     let mut perm_text = if narrow { "" } else { vm.permission_label.as_str() };
     let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
-    let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
-    let perm_base_w = 8.0 + 16.0 + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
+    let perm_base_w = 8.0 + 16.0 + if perm_chevron { 24.0 } else { 8.0 };
     let perm_text_w = if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) };
     let mut perm_w = perm_base_w + perm_text_w;
     // Give the model name room before showing effort or the context ruler.
@@ -394,7 +380,7 @@ pub(crate) fn render_command_deck_with_pointer(
         match vm.model_residency {
             Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, crate::tokens::capsule_radius(7.0)),
             Some(ModelResidency::Loading { .. }) => {
-                crate::launchpad::draw_half_dot(scene, dot_r.x + 4.5, cy, 3.85, pal.accent);
+                crate::launchpad::draw_half_dot(scene, dot_r.x + 4.5, cy, 3.85, pal.activity);
             }
             Some(ModelResidency::Cold) => scene.stroke_rect(dot_r, pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
             None => {}
@@ -415,28 +401,26 @@ pub(crate) fn render_command_deck_with_pointer(
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
     let pr = Rect::new(lx, button_y, perm_w, button_h);
     let mut perm_hit = control_hit("composer:perm_menu", pr);
-    if !narrow && perm_text.is_empty() && !vm.permission_label.is_empty() {
+    if vm.wider_project_guards {
+        perm_hit = perm_hit.tip("Project guards allow wider access than this preset.", None);
+    } else if !narrow && perm_text.is_empty() && !vm.permission_label.is_empty() {
         perm_hit = perm_hit.tip(&vm.permission_label, None);
     }
     button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(perm_hit));
     use crate::state::PermissionMode;
-    let (shield_icon, shield_col) = match vm.permission_mode {
-        Some(PermissionMode::Plan) => (IconId::Eye, pal.accent),
-        Some(PermissionMode::SandboxAuto) => (IconId::Box, pal.fg2),
-        Some(PermissionMode::FullAccess) => (IconId::Shield, pal.amber),
-        None if vm.permission_label == "Full" => (IconId::Shield, pal.amber),
-        _ if vm.has_session_rules => (IconId::ShieldCheck, pal.fg2),
-        _ => (IconId::Shield, pal.fg2),
+    let shield_icon = match vm.permission_mode {
+        Some(PermissionMode::Plan) => IconId::Eye,
+        Some(PermissionMode::SandboxAuto) => IconId::Box,
+        Some(PermissionMode::FullAccess) => IconId::Shield,
+        _ if vm.has_session_rules => IconId::ShieldCheck,
+        _ => IconId::Shield,
     };
-    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_col, ICON_STROKE);
+    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     if !perm_text.is_empty() {
         scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     }
     if perm_chevron {
         scene.icon(IconId::ChevDown, Rect::new(pr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-    }
-    if warning_w > 0.0 {
-        scene.icon(IconId::Warning, Rect::new(pr.right() - 36.0, cy - 6.0, 12.0, 12.0), pal.amber, ICON_STROKE);
     }
     if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
         menu_anchor = Some((DeckMenuKind::Permission, pr));
@@ -460,7 +444,7 @@ pub(crate) fn render_command_deck_with_pointer(
         scene.icon(
             IconId::Branch,
             Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
-            if vm.workspace_worktree { pal.accent } else { pal.fg2 },
+            if vm.workspace_worktree { pal.fg1 } else { pal.fg2 },
             ICON_STROKE,
         );
         if !ws_text.is_empty() {

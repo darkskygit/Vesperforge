@@ -31,7 +31,6 @@ pub struct ModelMenuRow {
     pub reads_images: bool,
     /// Right column: wired memory of a resident model or the reported load percent.
     pub value: Option<String>,
-    pub value_accent: bool,
     pub slot: Option<ModelSlot>,
 }
 
@@ -178,7 +177,7 @@ pub(crate) fn render_model_menu(
         let dot_cx = rr.x + 30.0 + 3.5;
         match &row.residency {
             Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.green, crate::tokens::capsule_radius(7.0)),
-            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, 3.5, pal.accent),
+            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, 3.5, pal.activity),
             Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
             None => {}
         }
@@ -194,7 +193,7 @@ pub(crate) fn render_model_menu(
         if let Some(value) = &row.value {
             let vx = rr.right() - 4.0 - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
             let vw = measurer.measure_width(value, mono_tm.size, true);
-            let color = if row.value_accent { pal.accent } else { pal.fg3 };
+            let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.fg2 } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         }
         hit(scene, rr, "composer:select_model", row.id.clone());

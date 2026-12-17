@@ -36,7 +36,7 @@ pub(crate) fn shape(
             x + 6.0,
             y + 6.0,
             5.0,
-            pal.accent,
+            pal.activity,
             (now_ms % 900) as f32 * 0.4,
         ),
         MemberShape::Waiting => scene.stroke_rect(

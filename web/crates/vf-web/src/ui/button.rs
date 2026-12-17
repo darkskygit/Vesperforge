@@ -106,7 +106,11 @@ fn focus_outline(scene: &mut SceneBuilder, rect: Rect, ink: Color, radius: f32) 
 
 /// Draws the rounded focus ring of a non-button control.
 pub fn focus_ring(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMode, rect: Rect) {
-    focus_outline(scene, rect, theme.color(mode, "accent"), theme.geometry().capsule(rect.h));
+    focus_ring_with_radius(scene, theme, mode, rect, theme.geometry().capsule(rect.h));
+}
+
+pub(crate) fn focus_ring_with_radius(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMode, rect: Rect, radius: f32) {
+    focus_outline(scene, rect, theme.color(mode, "accent"), radius);
 }
 
 /// Width of a button with `text` at `tm` and horizontal padding of 2.5u. Labels are medium weight.

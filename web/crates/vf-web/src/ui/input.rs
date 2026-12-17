@@ -3,13 +3,25 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CHIP, R_DECK_BTN, RectExt, TypeRole};
+use crate::tokens::{Palette2026, R_CHIP, R_DECK, R_DECK_BTN, RectExt, TypeRole};
 
 pub(crate) fn text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, invalid: bool) {
     let border = if invalid { pal.red } else { pal.accent };
     scene.fill_rect(rect, pal.bg1, R_CHIP);
     scene.stroke_rect(rect, border, 1.0, R_CHIP, false);
     scene.stroke_rect(rect.inset(-2.0, -2.0), border.faded(0.22), 2.0, R_DECK_BTN, false);
+}
+
+pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, drop_target: bool, pulse: f32) {
+    let accent = pal.accent;
+    if drop_target {
+        scene.stroke_rect(rect, accent, 2.0, R_DECK, true);
+    } else {
+        scene.stroke_rect(rect, pal.line2, 1.0, R_DECK, false);
+    }
+    if pulse > 0.001 {
+        scene.stroke_rect(rect, accent.faded(0.60 * pulse.clamp(0.0, 1.0)), 1.5, R_DECK, false);
+    }
 }
 
 pub(crate) fn search_field(
@@ -24,7 +36,7 @@ pub(crate) fn search_field(
     super::label(scene, rect.x, cy - tm.line_height * 0.5, text, color, tm, FontWeight::Regular, rect.w);
     if !query.is_empty() {
         let width = measurer.measure_width(query, tm.size, false).min(rect.w - 2.5);
-        scene.fill_rect(Rect::new(rect.x + width + 1.0, cy - 8.5, 1.5, 17.0), pal.accent, crate::tokens::MARKER_RADIUS);
+        scene.fill_rect(Rect::new(rect.x + width + 1.0, cy - 8.5, 1.5, 17.0), pal.progress, crate::tokens::MARKER_RADIUS);
     }
 }
 

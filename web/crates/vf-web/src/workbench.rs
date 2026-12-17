@@ -9,7 +9,7 @@ use vf_gpui::scroll::ScrollAxes;
 use vf_gpui::selection::TextSpanBox;
 use vf_gpui::scene::{DrawCommand, FontWeight, HostGeometry, SceneBuilder, SceneFrame};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::{Color, ThemeMode};
+use vf_gpui::theme::ThemeMode;
 use vf_harness_proto::events::RunPhase;
 
 use crate::app::{ComposerDomTheme, PresenceKey, PresenceSnapshot, RenderedAppFrame, VfWebApp};
@@ -552,6 +552,7 @@ pub fn render_workbench_frame(
     };
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
     let active_deck_rect;
+    let mut toast_deck = None;
     let mut composer_pointer_inert = overlay_obscuring
         || app.sessions_new_menu_open
         || app.sessions.menu.is_some()
@@ -809,12 +810,13 @@ pub fn render_workbench_frame(
             _ => None,
         });
 
-        // The `/btw` card sits 8 px above the Deck. The stream keeps room for it below its end.
+        // The stream keeps room for the Deck, the `/btw` card and a notification at the tail.
         let btw_layout = (!has_team).then(|| app.btw.visible(session_uid, &branch_id)).flatten().map(|card| {
             crate::btw_card::layout(&crate::browser_measure::LiveMeasurer::new(&app.measurer), card, stage, deck_rect)
         });
-        let btw_room = btw_layout.map_or(0.0, |layout| layout.rect.h + crate::btw_card::BTW_GAP);
-        let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0 + btw_room;
+        let deck_top = btw_layout.map_or(deck_rect.y, |layout| layout.rect.y);
+        toast_deck = Some(Rect { y: deck_top, ..deck_rect });
+        let bottom_pad = stage.bottom() - deck_top + 48.0;
         if app.transcript_scroll.follow_tail && !app.last_transcript_metrics.is_empty() {
             let previous: f32 = app.last_transcript_metrics.iter().map(|item| item.height).sum();
             app.transcript_scroll.scroll_y = (previous - app.stream_bottom_pad + bottom_pad - stage.h).max(0.0);
@@ -825,7 +827,7 @@ pub fn render_workbench_frame(
         app.fold.waiting_job = matches!(draw_pulse, PulseState::WaitingJob { .. });
         app.fold.has_draft = !draft_text.trim().is_empty();
         // The approval split menu flips up from the card top while a card shows.
-        app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
+        app.fold.split_menu_deck_top = deck_top;
         app.locate_before_stream();
         let anchoring = !app.transcript_scroll.follow_tail;
         let align_moving_tail = app.transcript_scroll.follow_tail
@@ -969,7 +971,6 @@ pub fn render_workbench_frame(
 
         if selection_enabled {
             app.selection.set_spans(cached_spans.unwrap_or_else(|| scene.take_selectable_text()));
-            let deck_top = btw_layout.as_ref().map_or(deck_rect.y, |layout| layout.rect.y);
             app.selection_bounds = stage.intersect(Rect::new(
                 stage.x, layout.sticky_bottom, stage.w, (deck_top - layout.sticky_bottom).max(0.0),
             ));
@@ -979,7 +980,7 @@ pub fn render_workbench_frame(
             let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
             let sel_rects = app.selection.highlight_rects(&measurer);
             if !sel_rects.is_empty() {
-                let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
+                let sel_bg = pal.selection_wash;
                 scene.push_clip(stage);
                 for rect in sel_rects {
                     scene.fill_rect(rect.intersect(app.selection_bounds), sel_bg, 0.0);
@@ -1185,15 +1186,27 @@ pub fn render_workbench_frame(
         && let PresenceSnapshot::Toast(toast, action) = entry.snapshot
     {
         let archive = app.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive");
-        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), -8.0, false, &scene);
+        let drawer = narrow && (right_drawer_open || app.panels.drawer_left_open);
+        let deck = toast_deck.filter(|_| !drawer);
+        let (left, right, bottom) = if let Some(deck) = deck {
+            (deck.x, deck.right(), deck.y - 8.0)
+        } else {
+            let footer = app.page_frame.footer.filter(|rect| !drawer && (global.is_some() || rect.x < stage.right()));
+            (
+                if drawer { 16.0 } else { stage.x + 16.0 },
+                if drawer { vw - 16.0 } else { stage.right() - 16.0 },
+                footer.map_or(vh - 16.0, |rect| rect.y - 12.0),
+            )
+        };
+        let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 8.0, false, &scene);
         let first = plates.glass.len();
         let modal = app.presence.get(&PresenceKey::Dialog).is_some();
         let opaque = archive || modal || plates.has_drawer();
-        motion.paint(&mut scene, |scene| render_top_right_toast(
+        let top = topbar_h + 12.0;
+        let area = Rect::new(left, top, (right - left).max(1.0), bottom - top);
+        motion.paint(&mut scene, |scene| render_toast(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &toast.text, toast.tone, action.as_ref(), vw, vh, topbar_h, stage.right(),
-            narrow && (right_drawer_open || (archive && app.panels.drawer_left_open)),
-            touch,
+            &toast.text, toast.tone, action.as_ref(), area, touch,
             opaque, if modal { FloatDepth::Nested } else { FloatDepth::Base }, &mut plates,
         ));
         motion.plates(&mut plates, first, dpr);
@@ -1663,18 +1676,14 @@ fn paint_rail(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_top_right_toast(
+fn render_toast(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn vf_gpui::text::TextMeasurer,
     text: &str,
     tone: crate::state::ToastTone,
     action: Option<&crate::state::ToastAction>,
-    vw: f32,
-    vh: f32,
-    topbar_h: f32,
-    stage_right: f32,
-    narrow_drawer_open: bool,
+    area: Rect,
     touch_action: bool,
     opaque: bool,
     depth: FloatDepth,
@@ -1684,11 +1693,9 @@ fn render_top_right_toast(
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let ui_tm = TypeRole::Ui.metrics();
     let close_w = crate::tokens::pointer_size(24.0, touch_action);
-    let action_w = action
-        .map(|a| crate::tokens::pointer_size(measurer.measure_weighted(&a.label, ui_tm.size, false, FontWeight::Medium) + 20.0, touch_action) + if touch_action { 8.0 } else { 0.0 })
-        .unwrap_or(0.0);
-    let avail_w = if narrow_drawer_open { vw } else { stage_right };
-    let max_text_w = (avail_w - 32.0 - 28.0 - close_w - action_w).clamp(120.0, 440.0);
+    let btn_w = action.map_or(0.0, |a| crate::ui::button_width(measurer, &a.label, ui_tm, 4.0).ceil());
+    let action_w = action.map_or(0.0, |_| crate::tokens::pointer_size(btn_w, touch_action) + 8.0);
+    let max_text_w = (area.w - 28.0 - close_w - action_w).clamp(1.0, 440.0);
     let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false);
     let text_w = lines
         .iter()
@@ -1697,12 +1704,7 @@ fn render_top_right_toast(
     let tw = text_w + 28.0 + action_w + close_w;
     let text_h = ui_tm.line_height * lines.len().max(1) as f32;
     let th = (16.0 + text_h).max(close_w);
-    let (rx, ry) = if narrow_drawer_open {
-        ((vw - 16.0 - tw).max(16.0), (vh - 16.0 - th).max(topbar_h + 12.0))
-    } else {
-        ((stage_right - 16.0 - tw).max(16.0), topbar_h + 12.0)
-    };
-    let r = Rect::new(rx, ry, tw, th);
+    let r = Rect::new((area.right() - tw).max(area.x), (area.bottom() - th).max(area.y), tw, th);
     let is_danger = tone == crate::state::ToastTone::Danger;
     let text_col = if is_danger { pal.red } else { pal.fg1 };
     float(scene, pal, r, FloatKind::Toast { danger: is_danger, opaque }, depth, plates);
@@ -1722,13 +1724,13 @@ fn render_top_right_toast(
         );
     }
     if let Some(act) = action {
-        let btn_w = action_w - 8.0;
-        let btn_r = Rect::new(r.right() - close_w - 10.0 - btn_w, r.y + (th - 24.0) * 0.5, btn_w, 24.0);
-        let target = Rect::new(btn_r.x, r.y + (th - close_w) * 0.5, btn_w, close_w);
+        let target_w = action_w - 8.0;
+        let target = Rect::new(r.right() - close_w - 10.0 - target_w, r.y + (th - close_w) * 0.5, target_w, close_w);
+        let btn_r = Rect::new(target.x + (target.w - btn_w) * 0.5, r.y + (th - 24.0) * 0.5, btn_w, 24.0);
         crate::ui::button::button(scene, pal, btn_r, ButtonKind::Secondary.style().compact(), &act.label,
             ButtonHit { target: touch_action.then_some(target), ..ButtonHit::new(&act.action, act.payload.clone()) });
     }
-    let close = Rect::new(r.right() - close_w - 6.0, r.y + if touch_action { (th - close_w) * 0.5 } else { 6.0 }, close_w, close_w);
+    let close = Rect::new(r.right() - close_w - 6.0, r.y + (th - close_w) * 0.5, close_w, close_w);
     let face = if touch_action { close.inset(10.0, 10.0) } else { close };
     crate::ui::button::icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(),
         vf_gpui::scene::IconId::X, ButtonHit { target: touch_action.then_some(close), ..ButtonHit::new("toast:dismiss", "") }, ("Dismiss notification", None));
@@ -1739,7 +1741,7 @@ fn render_top_right_toast(
 mod selection_tests {
     use vf_gpui::input::CursorKind;
     use vf_gpui::scene::DrawCommand;
-    use vf_gpui::theme::{Color, ThemeMode};
+    use vf_gpui::theme::ThemeMode;
     use vf_harness_proto::rollback::FileRollbackPlan;
 
     use crate::app::{UiEvent, VfWebApp};
@@ -1773,6 +1775,85 @@ mod selection_tests {
 
     fn press(x: f32, y: f32) -> UiEvent {
         UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false }
+    }
+
+    #[test]
+    fn toast_action_faces_fit_labels_and_keep_independent_touch_targets() {
+        use vf_gpui::{scene::SceneBuilder, text::{CachedTextMeasurer, TextMeasurer}};
+        let measurer = CachedTextMeasurer::new();
+        let pal = Palette2026::light();
+        for touch in [false, true] {
+            for label in ["Undo", "Retry", "Open"] {
+                let area = super::Rect::new(16.0, 56.0, 288.0, 500.0);
+                let mut scene = SceneBuilder::new(320.0, 600.0, 2.0);
+                let action = crate::state::ToastAction {
+                    label: label.into(),
+                    action: "toast:action".into(),
+                    payload: String::new(),
+                    expires_at_ms: 6000,
+                };
+                super::render_toast(&mut scene, &pal, &measurer, "Switched",
+                    crate::state::ToastTone::Success, Some(&action), area, touch, false,
+                    super::FloatDepth::Base, &mut Default::default());
+                let frame = scene.finish();
+                let face = frame.all_commands().find_map(|cmd| match cmd {
+                    DrawCommand::Text { text, size, max_width: Some(width), weight, .. }
+                        if text == label => Some((*size, *width, *weight)),
+                    _ => None,
+                }).unwrap();
+                let medium = vf_gpui::scene::FontWeight::Medium;
+                assert!(face.1 >= measurer.measure_weighted(label, face.0, false, medium) + 4.0);
+                assert_eq!(face.2, vf_gpui::scene::FontWeight::Regular as u16);
+
+                let hit = |action| frame.hit_regions.iter().find(|h| h.action == action).unwrap().rect;
+                let target = hit("toast:action");
+                let close = hit("toast:dismiss");
+                assert!(target.right() < close.x);
+                assert_eq!(hit("toast:bg").right(), area.right());
+                if touch {
+                    assert!(target.w >= 44.0);
+                    assert_eq!((target.h, close.w, close.h), (44.0, 44.0, 44.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toast_tracks_the_deck_beside_the_right_stage_without_moving_the_transcript() {
+        use crate::inspector::RightStageMode;
+        let reply = format!("{}\n\nLast visible line", "A measured line in the transcript.\n\n".repeat(58));
+        let mut app = app(&reply, 800.0);
+        app.set_reduced_motion(true);
+        app.right_stage = RightStageMode::Details;
+        app.transcript_scroll.follow_tail = true;
+        app.render_frame(1024.0, 800.0, 2.0);
+        app.render_frame(1024.0, 800.0, 2.0);
+        let scroll = app.transcript_scroll.scroll_y;
+        assert!(scroll > 0.0);
+
+        app.state.toast = Some(crate::state::ToastMessage {
+            text: "Switched".into(),
+            tone: crate::state::ToastTone::Success,
+        });
+        app.state.toast_action = Some(crate::state::ToastAction {
+            label: "Undo".into(),
+            action: "nav:undo".into(),
+            payload: String::new(),
+            expires_at_ms: 6000,
+        });
+        let frame = app.render_frame(1024.0, 800.0, 2.0);
+        let toast = frame.scene.hit_regions.iter().find(|h| h.action == "toast:bg").unwrap().rect;
+        let deck = app.last_deck_rect.unwrap();
+        let last_line = app.selection.spans().iter().find(|span| span.text == "Last visible line").unwrap();
+        assert_eq!(toast.bottom(), deck.y - 8.0);
+        assert_eq!(toast.right(), deck.right());
+        assert!(last_line.rect.bottom() <= toast.y);
+        assert_eq!(app.transcript_scroll.scroll_y, scroll);
+
+        app.handle_hit_action("toast:dismiss", "", &mut Vec::new());
+        let frame = app.render_frame(1024.0, 800.0, 2.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.action.starts_with("toast:")));
+        assert_eq!(app.transcript_scroll.scroll_y, scroll);
     }
 
     #[test]
@@ -1879,7 +1960,7 @@ mod selection_tests {
         assert!(after.iter().zip(before).all(|(a, b)| (a.y - b.y + 90.0).abs() < 0.01));
 
         let pal = Palette2026::for_mode(ThemeMode::Dark);
-        let color = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56).to_css();
+        let color = pal.selection_wash.to_css();
         let mut clips = Vec::new();
         let mut count = 0;
         for cmd in &frame.scene.commands {

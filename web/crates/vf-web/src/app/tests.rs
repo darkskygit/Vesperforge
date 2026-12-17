@@ -424,6 +424,37 @@ fn tree_footer_describes_what_rewind_or_switch_leaves() {
 }
 
 #[test]
+fn tree_current_chip_does_not_fill_the_unselected_row() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut app = summary_session(3, json!([
+            {"id": 1, "session_uid": "sum", "kind": "user", "body": "First prompt", "created_ms": 1},
+            {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "First reply", "created_ms": 2},
+            {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "user", "body": "Current prompt", "created_ms": 3}
+        ]), Value::Null, json!([]));
+        app.set_theme_mode(mode);
+        app.set_reduced_motion(true);
+        let mut intents = Vec::new();
+        app.open_tree(None, false, &mut intents);
+        app.tree_action("nav:row", "1", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 2.0);
+        let row = |id| frame.scene.hit_regions.iter()
+            .find(|hit| hit.action == "nav:row" && hit.payload == id).unwrap().rect;
+        let (selected, current) = (row("1"), row("3"));
+        let pal = Palette2026::for_mode(mode);
+        let fill = |row| frame.scene.all_commands().find_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *rect == row => Some(color),
+            _ => None,
+        });
+        assert_eq!(fill(selected), Some(&pal.sel.to_css()));
+        assert!(fill(current).is_none(), "the current row has its own fill in {mode:?}");
+        assert!(frame.scene.all_commands().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::Text { x, y, text, color, .. } if text == "Current"
+                && *x > current.x + current.w * 0.75 && *x < current.right()
+                && *y >= current.y && *y < current.bottom() && *color == pal.fg1.to_css())));
+    }
+}
+
+#[test]
 fn the_tree_slash_command_names_the_session_tree() {
     let tree = crate::composer::BUILTIN_SLASH_COMMANDS.iter()
         .find(|item| item.command == "/tree").unwrap();

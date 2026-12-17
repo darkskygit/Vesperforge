@@ -106,6 +106,7 @@ pub(crate) struct PageFrame {
     pub choice_scroll: Option<(Rect, f32)>,
     pub live_choice: bool,
     pub sidebar_scroll: Option<(Rect, f32)>,
+    pub footer: Option<Rect>,
     pub overflow: Option<ui::tabs::Overflow>,
     pub first_visible: Option<(String, f32)>,
     pub anchor_position: Option<f32>,
@@ -250,6 +251,7 @@ impl Page<'_> {
         }
         if let Some((footer, rect)) = footer {
             draw.body = sidebar;
+            draw.frame.footer = Some(rect);
             draw.footer(footer, rect);
         }
         if let Some(menu) = draw.menu.take() {
@@ -618,7 +620,7 @@ impl Draw<'_, '_> {
                     if let Some(control) = lead {
                         self.control_in(control, Rect::new(x, y, lead_w, bar_h), &format!("{id}/lead"), None, ControlPlacement::Lead);
                         if modified {
-                            self.scene.dot(x + lead_w + 6.0, y + bar_h * 0.5, 3.0, self.pal.accent, 1.0, 0.0);
+                            self.scene.dot(x + lead_w + 6.0, y + bar_h * 0.5, 3.0, self.pal.marker, 1.0, 0.0);
                         }
                     }
                     let left = x + lead_w + lead_gap;
@@ -1578,7 +1580,9 @@ impl Draw<'_, '_> {
                         ui::row::tile_action_plate(self.scene, face);
                         style.selected = selected;
                         let white = vf_gpui::theme::Color::rgb(255, 255, 255);
-                        tile_pal = Palette2026 { fg1: white, fg2: white, fg3: white.faded(0.5), sel: pal.accent,
+                        let ink = if selected { pal.bg1 } else { white };
+                        let face = if selected { pal.fg1 } else { white.faded(0.32) };
+                        tile_pal = Palette2026 { fg1: ink, fg2: white, fg3: white.faded(0.5), sel: face,
                             hover: white.faded(0.22), ..*pal };
                         &tile_pal
                     } else { pal };
@@ -2244,7 +2248,7 @@ mod tests {
         assert_eq!(select.rect.intersect(image), select.rect);
         assert_eq!(scene.tooltips[&select.id].label, "Select");
         assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::StrokeRect { color, width: 2.0, .. }
-            if *color == Palette2026::light().accent.to_css())));
+            if *color == Palette2026::light().fg1.to_css())));
     }
 
     #[test]

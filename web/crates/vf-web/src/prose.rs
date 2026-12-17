@@ -51,7 +51,7 @@ impl Role {
             Self::Fg1 => pal.fg1,
             Self::Fg2 => pal.fg2,
             Self::Fg3 => pal.fg3,
-            Self::Accent => pal.accent,
+            Self::Accent => pal.link,
             Self::Line => pal.line,
             Self::Line2 => pal.line2,
             Self::Bg2 => pal.bg2,
@@ -1202,7 +1202,7 @@ pub(crate) fn render(
         let (cx, cy, h) = layout
             .caret
             .unwrap_or((0.0, layout.height.max(1.0) - line_height, line_height));
-        scene.fill_rect(Rect::new(x + cx + 1.0, y + cy + (h - 17.0) * 0.5, 2.0, 17.0), pal.accent.faded(alpha), crate::tokens::capsule_radius(2.0));
+        scene.fill_rect(Rect::new(x + cx + 1.0, y + cy + (h - 17.0) * 0.5, 2.0, 17.0), pal.progress.faded(alpha), crate::tokens::capsule_radius(2.0));
     }
     y + layout.height
 }
@@ -1224,7 +1224,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
             Item::Check { rect, checked } => {
                 let r = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
                 if *checked {
-                    scene.fill_rect(r, pal.accent, crate::tokens::R_CHIP - 3.0);
+                    scene.fill_rect(r, pal.fg1, crate::tokens::R_CHIP - 3.0);
                     scene.icon(IconId::Check, Rect::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), pal.bg1, 1.8);
                 } else {
                     scene.stroke_rect(r, pal.line3, 1.2, crate::tokens::R_CHIP - 3.0, false);

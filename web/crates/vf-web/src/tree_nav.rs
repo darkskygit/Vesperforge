@@ -136,7 +136,7 @@ pub(crate) fn render(
         text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0, false);
         let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
         if panel.label.is_none() {
-            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.accent, 48.0, false);
+            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.fg1, 48.0, false);
             hit(scene, retry, "nav:retry", "");
         }
     }
@@ -174,7 +174,7 @@ pub(crate) fn render(
         }
         let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
         let nx = spine(if flat { 0 } else { row.depth });
-        let color = if row.current { pal.accent } else if row.active { pal.fg1 } else { pal.fg3 };
+        let color = if row.active { pal.fg1 } else { pal.fg3 };
         if !flat {
             for depth in row.ancestor_depths().take(max_depth) {
                 scene.line(spine(depth), r.y, spine(depth), r.bottom(), if depth == 0 { pal.line3 } else { pal.line2 }, 1.5);
@@ -212,11 +212,6 @@ pub(crate) fn render(
             hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
         let mut right = r.right() - 8.0;
-        if selected && !narrow && row.time > 0 && panel.label.is_none() {
-            let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
-            right -= 45.0;
-            text(scene, right, cy - 9.0, &time, pal.fg3, 42.0, true);
-        }
         let tx = nx + 13.0;
         if let Some(label) = panel.label.as_ref().filter(|_| selected) {
             let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
@@ -237,15 +232,22 @@ pub(crate) fn render(
             scene.push_anchor(anchor);
             right = input.x - 5.0;
         } else {
-            for (value, accent) in row.label.as_deref().map(|s| (s, false)).into_iter()
-                .chain(row.branch.as_ref().map(|(name, active)| (name.as_str(), *active)))
+            let branch = row.branch.as_ref().map(|(name, active)| (name.as_str(), *active || row.current))
+                .or_else(|| row.current.then_some(("Current", true)));
+            for (value, emphasized) in branch.into_iter()
+                .chain(row.label.as_deref().map(|s| (s, false)))
             {
                 let max_w = 160.0_f32.min((right - tx) * 0.42);
                 if max_w < 20.0 { continue; }
                 let (value, w) = chip_text(&measurer, value, max_w);
                 right -= w;
-                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, accent);
+                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, emphasized);
                 right -= 5.0;
+            }
+            if selected && !narrow && row.time > 0 {
+                let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
+                right -= 45.0;
+                text(scene, right, cy - 9.0, &time, pal.fg3, 42.0, true);
             }
         }
         if row.hidden > 0 {
@@ -332,7 +334,7 @@ pub(crate) fn render(
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
-        let style = crate::ui::ButtonKind::Primary.style().disabled(running || saving);
+        let style = crate::ui::ButtonKind::Reversed.style().disabled(running || saving);
         if stale { scene.push_layer(alpha, 1.0, (button.x, button.y), (0.0, 0.0)); }
         crate::ui::button(scene, pal, button, style, &action,
             crate::ui::ButtonHit { target: Some(button), ..crate::ui::ButtonHit::new("nav:commit", "").tip(tip, None) });

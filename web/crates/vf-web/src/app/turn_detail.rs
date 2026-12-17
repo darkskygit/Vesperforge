@@ -1,5 +1,3 @@
-use vf_gpui::theme::Color;
-
 use super::*;
 use crate::bridge::turn_detail;
 use crate::inspector::RightStageMode;
@@ -165,7 +163,7 @@ impl VfWebApp {
         let measure = crate::browser_measure::LiveMeasurer::new(&self.measurer);
         scene.push_clip(bounds);
         for rect in self.detail_selection.highlight_rects(&measure) {
-            scene.fill_rect(rect, Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56), 0.0);
+            scene.fill_rect(rect, pal.selection_wash, 0.0);
         }
         scene.pop_clip();
     }

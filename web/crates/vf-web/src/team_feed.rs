@@ -993,7 +993,7 @@ fn question(
             let icon = Rect::new(row.x + 7.0, center_y + 2.0, 14.0, 14.0);
             if post.multiple && i < post.options.len() {
                 if picked {
-                    scene.fill_rect(icon, pal.accent, crate::tokens::R_CHIP - 3.0);
+                    scene.fill_rect(icon, pal.fg1, crate::tokens::R_CHIP - 3.0);
                 } else {
                     scene.stroke_rect(icon, pal.line3, 1.0, crate::tokens::R_CHIP - 3.0, false);
                 }

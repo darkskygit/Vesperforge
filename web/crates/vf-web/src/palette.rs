@@ -919,7 +919,7 @@ fn draw_local_row(
                     right_cursor - pw,
                     rcy - meta_tm.line_height * 0.5,
                     &pct,
-                    pal.accent,
+                    pal.progress,
                     meta_tm.size,
                     meta_tm.line_height,
                     true,

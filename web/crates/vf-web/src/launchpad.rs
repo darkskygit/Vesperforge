@@ -295,7 +295,7 @@ pub fn render_launchpad(
                     StarterAction::StartTeam => IconId::Team,
                     StarterAction::SlashCommand { .. } => IconId::Terminal,
                 };
-                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.accent } else { pal.fg2 }, ICON_STROKE);
+                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.fg1 } else { pal.fg2 }, ICON_STROKE);
                 tx += 23.0;
             }
             scene.text(
@@ -410,16 +410,16 @@ pub fn render_launchpad(
                     }
                 }
                 Some(ModelResidency::Loading { percent }) => {
-                    draw_half_dot(scene, lx + 4.5, cy, 3.85, pal.accent);
+                    draw_half_dot(scene, lx + 4.5, cy, 3.85, pal.activity);
                     lx += 16.0;
                     let mut right = rx;
                     if let Some(percent) = percent {
                         let pct = format!("{:.0}%", percent.clamp(0.0, 100.0));
                         let pw = mono_w(&pct);
-                        scene.text(rx - pw, cy - meta_tm.line_height * 0.5, &pct, pal.accent, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                        scene.text(rx - pw, cy - meta_tm.line_height * 0.5, &pct, pal.activity, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                         right = rx - pw;
                         let pg_w = (cell.w * (percent.clamp(0.0, 100.0) / 100.0)).max(2.0);
-                        scene.fill_rect(Rect::new(cell.x, cell.bottom() - 2.0, pg_w, 2.0), pal.accent, 0.0);
+                        scene.fill_rect(Rect::new(cell.x, cell.bottom() - 2.0, pg_w, 2.0), pal.progress, 0.0);
                     }
                     draw_name(scene, lx, right);
                     hit(scene, cell, "composer:select_model", &model.id);
@@ -492,7 +492,7 @@ fn render_workspace_editor_field(
         if !editor.edited && !editor.text.is_empty() {
             scene.fill_rect(
                 Rect::new(input_rect.x, input_rect.y + 2.0, tw, input_rect.h - 4.0),
-                pal.accent.faded(0.18),
+                pal.selection_wash,
                 crate::tokens::R_CHIP - 4.0,
             );
         }

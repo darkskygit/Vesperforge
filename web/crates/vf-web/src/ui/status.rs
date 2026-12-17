@@ -21,7 +21,7 @@ pub(crate) fn status_dot(scene: &mut SceneBuilder, pal: &Palette2026, x: f32, cy
     let rect = Rect::new(x, cy - radius, STATUS_DOT_W, STATUS_DOT_W);
     let color = match status {
         StatusDot::Busy(phase) => {
-            scene.spinner(x + radius, cy, 4.0, pal.accent, phase);
+            scene.spinner(x + radius, cy, 4.0, pal.activity, phase);
             return;
         }
         StatusDot::Inactive => {
@@ -35,7 +35,7 @@ pub(crate) fn status_dot(scene: &mut SceneBuilder, pal: &Palette2026, x: f32, cy
             return;
         }
         StatusDot::Ready => pal.green,
-        StatusDot::Active => pal.accent,
+        StatusDot::Active => pal.activity,
         StatusDot::Unread => pal.fg1,
     };
     scene.fill_rect(rect, color, radius);

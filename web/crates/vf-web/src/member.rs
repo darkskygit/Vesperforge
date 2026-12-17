@@ -150,7 +150,7 @@ impl MemberView {
                     let past_eff = effective.is_some_and(|eff| used >= eff);
                     scene.fill_rect(
                         Rect::new(track.x, track.y, fill_w.min(track.w), track.h),
-                        theme.color(mode, if past_eff { "warn" } else { "accent" }),
+                        theme.color(mode, if past_eff { "warn" } else { "ink-2" }),
                         crate::tokens::capsule_radius(4.0),
                     );
                     if let Some(eff) = effective {
@@ -212,7 +212,7 @@ impl MemberView {
                 lead_rect.x + 7.0,
                 lead_rect.y + (lead_rect.h - xs.line_height) * 0.5,
                 "Lead",
-                theme.color(mode, "accent-ink"),
+                theme.color(mode, "ink"),
                 xs.size,
                 xs.line_height,
                 false,
@@ -224,7 +224,7 @@ impl MemberView {
         }
 
         let (status_lbl, status_tok) = match meta.status.as_str() {
-            "running" => ("Running", "accent"),
+            "running" => ("Running", "ink-2"),
             "parked" => ("Waiting", "warn"),
             "exited" => ("Exited", "ink-3"),
             _ => ("Active", "ok"),

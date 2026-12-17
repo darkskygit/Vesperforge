@@ -772,6 +772,9 @@ struct CraftCounts {
     middledot: usize,
     raw_draws: usize,
     demo_motion: usize,
+    accent_uses: usize,
+    link_uses: usize,
+    selection_wash_uses: usize,
 }
 
 #[derive(Default)]
@@ -949,6 +952,19 @@ macro_rules! visit_production {
     };
 }
 
+impl CraftScan {
+    fn count_theme_field(&mut self, member: &syn::Member) {
+        if !self.demo && let syn::Member::Named(name) = member {
+            match name.to_string().as_str() {
+                "accent" | "accent_bg" => self.counts.accent_uses += 1,
+                "link" => self.counts.link_uses += 1,
+                "selection_wash" => self.counts.selection_wash_uses += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
 impl<'ast> Visit<'ast> for CraftScan {
     visit_production!(
         visit_item_mod: syn::ItemMod,
@@ -1050,8 +1066,31 @@ impl<'ast> Visit<'ast> for CraftScan {
         visit::visit_path(self, path);
     }
 
+    fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+        self.production(&field.attrs, |scan| {
+            scan.count_theme_field(&field.member);
+            visit::visit_expr_field(scan, field);
+        });
+    }
+
+    fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+        self.production(&field.attrs, |scan| {
+            scan.count_theme_field(&field.member);
+            visit::visit_field_value(scan, field);
+        });
+    }
+
+    fn visit_field_pat(&mut self, field: &'ast syn::FieldPat) {
+        self.production(&field.attrs, |scan| {
+            scan.count_theme_field(&field.member);
+            visit::visit_field_pat(scan, field);
+        });
+    }
+
     fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-        self.counts.middledot += lit.value().matches(MIDDLE_DOTS).count();
+        let value = lit.value();
+        self.counts.middledot += value.matches(MIDDLE_DOTS).count();
+        self.counts.accent_uses += usize::from(!self.demo && (value == "accent" || value.starts_with("accent-")));
     }
 
     fn visit_lit_char(&mut self, lit: &'ast syn::LitChar) {
@@ -1074,8 +1113,10 @@ impl<'ast> Visit<'ast> for CraftScan {
 fn may_hold_craft_nodes(text: &str) -> bool {
     text.contains(MIDDLE_DOTS)
         || text.contains(r"\u{")
+        || text.contains(r"\x")
+        || text.contains("accent")
         || idents(text).any(|word| {
-            matches!(word, "TypeRole" | "Semibold")
+            matches!(word, "TypeRole" | "Semibold" | "link" | "selection_wash")
                 || is_motion_method(word)
                 || corner_slot(word).is_some()
                 || !type_slots(word).is_empty()
@@ -1205,12 +1246,35 @@ fn craft_ratchet_no_middledot() {
 }
 
 #[test]
+fn craft_ratchet_accent_scope() {
+    // The static recovery page checks its CSS against the theme store in recovery.rs.
+    assert_craft_ceiling(
+        "production accent references",
+        BTreeMap::from([("tokens.rs", 4), ("ui/button.rs", 3), ("ui/input.rs", 3)]),
+        |_, c| c.accent_uses,
+    );
+    assert_craft_ceiling(
+        "prose link fields",
+        // The syntax scan counts the URL fields in prose alongside its palette access.
+        BTreeMap::from([("tokens.rs", 2), ("prose.rs", 7)]),
+        |_, c| c.link_uses,
+    );
+    assert_craft_ceiling(
+        "text selection wash fields",
+        BTreeMap::from([
+            ("tokens.rs", 2), ("workbench.rs", 1), ("app/turn_detail.rs", 1), ("launchpad.rs", 1),
+        ]),
+        |_, c| c.selection_wash_uses,
+    );
+}
+
+#[test]
 fn craft_ratchet_component_boundaries() {
     assert_craft_ceiling(
         "raw scene draws outside UI components",
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
-            ("deck.rs", 13),
+            ("deck.rs", 10),
             ("deck_popovers.rs", 13),
             ("dialogs.rs", 7),
             ("inspector.rs", 17),
@@ -1219,13 +1283,13 @@ fn craft_ratchet_component_boundaries() {
             ("lightbox.rs", 2),
             ("member.rs", 8),
             ("palette.rs", 4),
-            ("pause_card.rs", 6),
+            ("pause_card.rs", 4),
             ("plan_row.rs", 2),
-            ("pulse.rs", 10),
+            ("pulse.rs", 7),
             ("rail.rs", 2),
             ("review_card.rs", 7),
             ("ring0.rs", 10),
-            ("rollback.rs", 10),
+            ("rollback.rs", 9),
             ("stream.rs", 37),
             ("team_feed.rs", 9),
             ("team_strip.rs", 9),
@@ -1286,6 +1350,10 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             scene.glass(rect, concentric(R_CARD, 2.0), tier);
             format!("a \u{00b7} {}", '•');
             custom!(pair => ("・"));
+            let _ = (pal.accent, Palette { accent_bg: c("accent-fill") });
+            theme.color(mode, if running { "accent" } else { "ink" });
+            custom!(pair => ("accent-ink"));
+            let Palette { accent, link: ink, selection_wash, .. } = pal;
             if action.starts_with("demo:") {
                 anim.trigger(true);
             } else {
@@ -1307,13 +1375,13 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
         }
 
         #[cfg(feature = "visual-fixture")]
-        fn demo() { anim.start(); }
+        fn demo() { anim.start(); c("accent"); }
 
         #[cfg(test)]
         mod test_helpers {
             fn draw() {
                 scene.fill_rect(rect, color, 4.0);
-                let _ = (FontWeight::Semibold, "·");
+                let _ = (FontWeight::Semibold, "·", pal.accent_bg);
             }
         }
     "#,
@@ -1328,4 +1396,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.middledot, 3);
     assert_eq!(scan.counts.raw_draws, 4);
     assert_eq!(scan.counts.demo_motion, 8);
+    assert_eq!(scan.counts.accent_uses, 6);
+    assert_eq!(scan.counts.link_uses, 1);
+    assert_eq!(scan.counts.selection_wash_uses, 1);
 }

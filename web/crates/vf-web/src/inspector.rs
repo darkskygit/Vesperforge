@@ -1155,7 +1155,7 @@ pub(crate) fn render_diff_file_card_measured(
             if let Some(started_ms) = file_pending_started {
                 if opts.now_ms.saturating_sub(started_ms) >= 150 {
                     let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
-                    scene.spinner(revert_r.x + 11.0, cy, 5.0, pal.accent, phase);
+                    scene.spinner(revert_r.x + 11.0, cy, 5.0, pal.activity, phase);
                 } else {
                     scene.icon(
                         IconId::Undo,
@@ -1298,7 +1298,7 @@ pub(crate) fn render_diff_file_card_measured(
             }
 
             if (is_hovered || is_focused || is_flashing) && line.line_no.is_some() {
-                let at_col = if is_flashing { pal.accent } else { pal.fg2 };
+                let at_col = if is_flashing { pal.marker } else { pal.fg2 };
                 scene.icon(
                     IconId::At,
                     Rect::new(card.x + num_col_w - 16.0, ly + 4.0, 12.0, 12.0),
@@ -1437,7 +1437,7 @@ pub(crate) fn render_diff_file_card_measured(
             } else {
                 (code_rect.h - (R_CARD - 2.0)).max(1.0)
             };
-            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, 2.0, bar_h), pal.accent, 0.0);
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, 2.0, bar_h), pal.marker, 0.0);
         }
 
         // Per-hunk revert button (pushed after line hits so it wins over line click)
@@ -1487,7 +1487,7 @@ pub(crate) fn render_diff_file_card_measured(
                     };
                     scene.fill_rect(
                         Rect::new(code_rect.x, first_y, 2.0, (bar_bottom - first_y).max(1.0)),
-                        pal.accent,
+                        pal.marker,
                         0.0,
                     );
                 }
@@ -1538,7 +1538,7 @@ pub(crate) fn render_diff_file_card_measured(
         scene.fill_rect(Rect::new(foot_r.x, foot_r.y, foot_r.w, inner_r.min(foot_r.h)), well, 0.0);
         if footer_range_bar {
             let bar_h = (foot_r.h - (R_CARD - 2.0)).max(1.0);
-            scene.fill_rect(Rect::new(foot_r.x, foot_r.y, 2.0, bar_h), pal.accent, 0.0);
+            scene.fill_rect(Rect::new(foot_r.x, foot_r.y, 2.0, bar_h), pal.marker, 0.0);
         }
         scene.icon(
             IconId::ChevDown,

@@ -209,7 +209,7 @@ pub(crate) fn render_topbar(
         crate::ui::chip::chip_frame(scene, pal, c_rect, "topbar:changes", changes_open);
         let mut cx = c_rect.x + 9.0;
         if let Some(phase) = changes.reviewing {
-            scene.spinner(cx + 8.0, cy, 5.5, pal.accent, f32::from(phase));
+            scene.spinner(cx + 8.0, cy, 5.5, pal.activity, f32::from(phase));
         } else {
             draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
         }
@@ -543,7 +543,7 @@ fn compact_count(
     chip::chip_frame(scene, pal, face, action, selected);
     let x = target.x + (target.w - label_w - 15.0) * 0.5;
     if let Some(phase) = spinner {
-        scene.spinner(x + 5.5, cy, 5.0, pal.accent, f32::from(phase));
+        scene.spinner(x + 5.5, cy, 5.0, pal.activity, f32::from(phase));
     } else {
         scene.icon(icon, Rect::new(x, cy - 5.5, 11.0, 11.0), pal.fg2, ICON_STROKE);
     }

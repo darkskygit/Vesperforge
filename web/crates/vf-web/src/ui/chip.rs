@@ -44,9 +44,9 @@ pub(crate) fn chip(
 }
 
 pub(crate) fn value_chip(
-    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, accented: bool,
+    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, emphasized: bool,
 ) {
-    chip_with_role(scene, pal, rect, text, None, false, accented, false, TypeRole::mono_meta());
+    chip_with_role(scene, pal, rect, text, None, false, emphasized, false, TypeRole::mono_meta());
 }
 
 pub(crate) const CHOICE_CHROME_WIDTH: f32 = 24.0;
@@ -84,10 +84,10 @@ pub(crate) fn section_choice(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
 }
 
 fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
-    leading: Option<IconId>, arrow: bool, accented: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
+    leading: Option<IconId>, arrow: bool, emphasized: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
     let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
-    let fg = if placeholder { pal.fg3 } else if arrow { pal.fg1 } else if accented { pal.accent } else { pal.fg2 };
-    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if accented { pal.accent.faded(0.10) } else { pal.sel }, R_CHIP);
+    let fg = if placeholder { pal.fg3 } else if arrow || emphasized { pal.fg1 } else { pal.fg2 };
+    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if emphasized { pal.sel } else { pal.hover }, R_CHIP);
     let mut x = r.x + 4.0;
     let mut right = r.right() - 4.0;
     if let Some(icon) = leading {
@@ -96,7 +96,7 @@ fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text:
     }
     if arrow {
         right -= 12.0;
-        scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), if accented { pal.fg1 } else { pal.fg3 }, ICON_STROKE);
+        scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), if emphasized { pal.fg1 } else { pal.fg3 }, ICON_STROKE);
         right -= 4.0;
     }
     super::label(scene, x, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Regular, (right - x).max(0.0));

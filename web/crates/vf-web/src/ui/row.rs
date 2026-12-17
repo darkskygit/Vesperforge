@@ -58,7 +58,7 @@ pub(crate) fn list_row(
         if let Some((detail, (active, icon))) = row.detail {
             tail -= 12.0;
             scene.icon(icon, Rect::new(tail, cy - 6.0, 12.0, 12.0),
-                if active { pal.accent } else { pal.fg2 }, ICON_STROKE);
+                if active { pal.fg1 } else { pal.fg2 }, ICON_STROKE);
             let width = measure.measure_width(detail, tm.size, true);
             tail -= width + 7.0;
             scene.text(tail, cy - tm.line_height * 0.5, detail, pal.fg3, tm.size, tm.line_height,
@@ -210,7 +210,7 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
     let cy = rect.y + rect.h * 0.5;
     if modified {
         right -= 12.0;
-        scene.dot(right + 6.0, cy, 3.0, pal.accent, 1.0, 0.0);
+        scene.dot(right + 6.0, cy, 3.0, pal.marker, 1.0, 0.0);
     }
     if let Some((key, closed)) = fold {
         let hit = ButtonHit::new(if hittable { "view:fold" } else { "" }, key);
@@ -329,7 +329,7 @@ pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
     if cover { scene.image_cover(hash, rect, R_CARD); }
     else { scene.image_contain(hash, rect, R_CARD); }
     let width = if selected { 2.0 } else { 1.0 };
-    scene.stroke_rect(rect.inset(width * 0.5, width * 0.5), if selected { pal.accent } else { pal.line },
+    scene.stroke_rect(rect.inset(width * 0.5, width * 0.5), if selected { pal.fg1 } else { pal.line },
         width, R_CARD - width * 0.5, false);
 }
 
@@ -558,7 +558,7 @@ pub(crate) fn workbench_indent(scene: &mut SceneBuilder, pal: &Palette2026, rect
 }
 
 pub(crate) fn workbench_modified(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, cy: f32, reset: Option<&str>) {
-    scene.dot(rect.x + rect.w * 0.5, cy, 3.0, pal.accent, 1.0, 0.0);
+    scene.dot(rect.x + rect.w * 0.5, cy, 3.0, pal.marker, 1.0, 0.0);
     if let Some(reset) = reset {
         super::hit_with_tooltip(scene, rect, "view:button", reset, "Reset", None);
     }
