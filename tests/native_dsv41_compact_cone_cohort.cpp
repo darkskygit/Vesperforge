@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -44,17 +46,23 @@ struct Fixture {
     std::vector<LaneSharedAttn> shared;
     std::vector<Array> iq, iw;
 
-    Fixture(int visible, std::vector<int> lengths_in, bool share_slabs, bool edges, int layers)
+    Fixture(int visible, std::vector<int> lengths_in, bool share_slabs, bool edges, int layers,
+            std::span<const int> visible_by_lane = {})
         : lengths(std::move(lengths_in)), shared(lengths.size()) {
         const int width = static_cast<int>(lengths.size());
         const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
         const int owner = cfg.kv_source_index(kLayers.front());
         cfg.index_topk = kTopk;
+        const int max_visible = visible_by_lane.empty()
+                                    ? visible + (edges ? std::min(width - 1, 6) : 0)
+                                    : *std::max_element(visible_by_lane.begin(), visible_by_lane.end());
+        cfg.max_position_embeddings = std::max(cfg.max_position_embeddings,
+                                               max_visible + int(share_slabs && edges));
         sessions.reserve(lengths.size());
         for (int lane = 0; lane < width; ++lane) {
             const int n = lengths[lane];
-            const int start = visible - n + (edges ? lane % 7 : 0);
-            const int end = start + n;
+            const int end = visible_by_lane.empty() ? visible + (edges ? lane % 7 : 0) : visible_by_lane[lane];
+            const int start = end - n;
             starts.push_back(start);
             sessions.emplace_back(cfg);
             auto& pool = sessions.back().global_pools[owner];
@@ -128,9 +136,6 @@ struct Fixture {
                 &iq[l], &iw[l], starts, lengths, kLayers[l], lanes, lane_shared, false);
             if (published_topk) *published_topk = result.batched_topk.has_value();
             if (result.batched_topk) return *result.batched_topk;
-            if (path == Path::fused && starts.back() + lengths.back() <= kIndexerCompactCohortMaxVisible) {
-                throw std::runtime_error("compact cohort did not publish batched Top-K");
-            }
             std::vector<Array> picks;
             for (const auto& lane : result.lanes) picks.push_back(std::get<1>(lane));
             return mx::concatenate(picks, 0);
@@ -212,7 +217,9 @@ void test_parity() {
             if (visible == 131072 && lengths.size() != 2) continue;
             Fixture data(visible, lengths, visible == 32768, true, 1);
             auto expected = data.select(Path::row, 0);
-            auto got = data.select(Path::fused, 0);
+            bool published_topk = false;
+            auto got = data.select(Path::fused, 0, &published_topk);
+            if (!published_topk) throw std::runtime_error("cohort did not publish batched Top-K");
             require_exact(expected, got, "compact cohort");
             require_exact(expected, data.select(Path::gather, 0), "same-slab gather");
             const bool mask_exact = mx::array_equal(expected, data.select(Path::mask, 0)).item<bool>();
@@ -222,22 +229,87 @@ void test_parity() {
     }
 }
 
-void test_compact_fallbacks() {
-    Fixture above_limit(131073, {1, 1}, false, false, 1);
-    bool published_topk = true;
-    const auto above_limit_picks = above_limit.select(Path::fused, 0, &published_topk);
-    if (published_topk) {
-        throw std::runtime_error("compact cohort published batched Top-K above its visibility limit");
+void test_long_compact_case(Fixture& data, int layer) {
+    const int width = static_cast<int>(data.lanes.size());
+    const int owner = data.cfg.kv_source_index(kLayers[layer]);
+    const int stride = data.cfg.packed_index_k_bytes_per_row();
+    constexpr int slots = kBlocks * kBlockSize;
+    std::vector<Array> slabs, blocks, masks;
+    std::vector<int32_t> visible, rows;
+    int mask_words = 0;
+    for (int lane = 0; lane < width; ++lane) {
+        slabs.push_back(data.sessions[lane].global_pools[owner].page_ptr(0)->index_bytes);
+        blocks.push_back(*data.shared[lane].cand_blocks);
+        mask_words = std::max(mask_words, data.shared[lane].cand_mask->shape(1));
+        visible.push_back(data.starts[lane] + 1);
+        rows.push_back(lane);
     }
-    require_exact(above_limit.select(Path::row, 0), above_limit_picks, "compact visibility fallback");
+    for (const auto& lane : data.shared) {
+        const auto& mask = *lane.cand_mask;
+        masks.push_back(mask.shape(1) == mask_words
+                            ? mask
+                            : mx::pad(mask, {0, 1}, {0, 0}, {0, mask_words - mask.shape(1)}));
+    }
+    const auto compact_blocks = mx::concatenate(blocks, 0);
+    auto scored = indexer_score_nax_cohort_chunk_gpu<true>(
+        data.iq[layer], data.iw[layer], mx::concatenate(masks, 0), slabs, visible, rows, rows,
+        slots, true, kBlockSize, mask_words, stride, kGroup, &compact_blocks);
+    mx::eval(scored.front());
 
+    for (int lane = 0; lane < width; ++lane) {
+        const auto& pool = data.sessions[lane].global_pools[owner];
+        const auto& mask = *data.shared[lane].cand_mask;
+        auto ids = mx::reshape(mx::add(mx::expand_dims(mx::multiply(blocks[lane], Array(kBlockSize)), -1),
+                                      mx::arange(0, kBlockSize, mx::int32)), {1, slots});
+        auto keys = mx::reshape(dequant_index_k_bf16_gpu(pool.index_view(visible[lane]), kDim, kGroup, &ids),
+                                {1, slots, kDim});
+        auto q = mx::slice(data.iq[layer], {lane, 0, 0}, {lane + 1, kHeads, kDim});
+        auto w = mx::slice(data.iw[layer], {lane, 0}, {lane + 1, kHeads});
+        auto [scores, sort_keys] = indexer_reduce_dots_and_keys_gpu(
+            mx::matmul(q, mx::transpose(keys, {0, 2, 1})), w, mask, 1, kHeads, slots, 0,
+            data.starts[lane], 1, kBlockSize, mask.shape(1), true, &ids);
+        mx::eval(scores);
+        const auto* expected = scores.data<float>();
+        const auto* actual = scored.front().data<float>() + lane * slots;
+        for (int slot = 0; slot < slots; ++slot) {
+            if (std::bit_cast<uint32_t>(expected[slot]) != std::bit_cast<uint32_t>(actual[slot])) {
+                throw std::runtime_error("compact score differs at visibility " +
+                                         std::to_string(visible[lane]) + " slot " + std::to_string(slot));
+            }
+        }
+    }
+    bool published_topk = false;
+    require_exact(data.select(Path::row, layer), data.select(Path::fused, layer, &published_topk),
+                  "long compact cohort");
+    if (!published_topk) throw std::runtime_error("long compact cohort did not publish batched Top-K");
+    std::printf("parity,W=%d,layer=%d,scores=%d,indices=%d,max_ulp=0,vis=",
+                width, kLayers[layer], width * slots, width * kTopk);
+    for (int vis : visible) std::printf("%d/", vis);
+    std::puts("");
+}
+
+void test_long_compact_parity() {
+    for (int visible : {131071, 131072, 131073, 200000, 262144, 262145, 1048576}) {
+        for (int width : {1, 4}) {
+            Fixture data(visible, std::vector<int>(width, 1), false, false, 1);
+            test_long_compact_case(data, 0);
+        }
+    }
+    constexpr std::array<int, 4> ragged{131414, 130721, 129271, 128596};
+    Fixture mixed(0, {1, 1, 1, 1}, false, false, static_cast<int>(kLayers.size()), ragged);
+    for (size_t layer = 0; layer < kLayers.size(); ++layer) {
+        test_long_compact_case(mixed, static_cast<int>(layer));
+    }
+}
+
+void test_compact_fallbacks() {
     Fixture placeholder(20000, {1, 2}, false, false, 1);
     const auto zero_block = make_host_zero_int32_1x1();
     placeholder.shared[0].cand_blocks = zero_block;
     placeholder.shared[1].cand_blocks_by_row.assign(2, zero_block);
     require_exact(placeholder.select(Path::mask, 0), placeholder.select(Path::fused, 0),
                   "compact placeholder mask fallback");
-    std::puts("parity,compact visibility and placeholder fallbacks");
+    std::puts("parity,compact placeholder mask fallback");
 }
 
 double time_path(Fixture& data, Path path, const Array& evict) {
@@ -312,6 +384,7 @@ int main(int argc, char** argv) {
             bench();
         } else {
             test_parity();
+            test_long_compact_parity();
             test_compact_fallbacks();
         }
         return 0;

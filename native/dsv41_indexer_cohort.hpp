@@ -20,7 +20,6 @@ inline constexpr int kIndexerCohortMaxChunkLanes = 32;
 inline constexpr int kIndexerCohortMaxSlabs = 16;
 inline constexpr int kIndexerCohortBudgetElements = 16 * 65536;
 inline constexpr int kIndexerTopkMaxChunks = 4;
-inline constexpr int kIndexerCompactCohortMaxVisible = 131072;
 
 inline Array make_host_zero_uint32_1x1() {
     auto buf = mx::allocator::malloc(sizeof(uint32_t));
@@ -1072,9 +1071,10 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             }
             const bool sharded = (len == 1) && !is_cand_src && shard_prefill &&
                                  use_sharded_indexer(1, vis_r, cfg.index_topk);
+            // Compact chunks budget candidate slots independently of the visible length.
             const bool ok = nax_ok && cfg.index_topk > 0 && (!is_cand_src || cfg.candidate_topk_blocks > 0) &&
                             vis_r >= 256 && slab != nullptr &&
-                            (cb_ptr ? vis_r <= kIndexerCompactCohortMaxVisible : !sharded);
+                            (cb_ptr || !sharded);
             if (ok) {
                 eligible.push_back({row_idx, i, r, len, vis_r, slab, cb_ptr});
                 max_vis_eligible = std::max(max_vis_eligible, vis_r);
