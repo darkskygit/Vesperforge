@@ -149,6 +149,13 @@ struct RouteMaps {
     Array inverse;
 };
 
+struct WeightedRouteMaps {
+    Array sorted_ids;
+    Array row_map;
+    Array inverse;
+    Array w_sorted;
+};
+
 inline bool route_sort_requested() {
     return env_flag("VESPERFORGE_GLM_MOE_ROUTE_SORT", true) &&
            mx::default_device() == mx::Device::gpu;
@@ -156,12 +163,8 @@ inline bool route_sort_requested() {
 
 inline constexpr int route_block = 256;
 
-inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int experts,
+inline std::pair<Array, Array> counting_route_bases(const Array& flat, int routes, int experts,
                                                     mx::StreamOrDevice stream = {}) {
-    if (ids.ndim() != 2 || ids.shape(1) <= 0 || experts <= 0 || experts > 1024 ||
-        (ids.dtype() != mx::uint32 && ids.dtype() != mx::int32)) {
-        return std::nullopt;
-    }
     static const auto histogram = vf::metal_kernel(
         "vf_glm_prefill_moe_route_hist", {"idx", "n_routes"}, {"counts"},
         R"metal(
@@ -210,6 +213,21 @@ inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int expert
             }
         }
         )metal");
+    const int blocks = (routes + route_block - 1) / route_block;
+    auto counts = histogram({flat, Array(routes)}, {{blocks, experts}}, {mx::uint32},
+                            {route_block * blocks, 1, 1}, {route_block, 1, 1},
+                            {{"E", experts}, {"B", route_block}}, std::nullopt, false, stream)[0];
+    auto base = bases({counts, Array(blocks)}, {{blocks, experts}}, {mx::uint32},
+                      {1024, 1, 1}, {1024, 1, 1}, {{"E", experts}}, std::nullopt, false, stream)[0];
+    return {std::move(base), Array(blocks)};
+}
+
+inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int experts,
+                                                    mx::StreamOrDevice stream = {}) {
+    if (ids.ndim() != 2 || ids.shape(0) <= 0 || ids.shape(1) <= 0 || experts <= 0 || experts > 1024 ||
+        (ids.dtype() != mx::uint32 && ids.dtype() != mx::int32)) {
+        return std::nullopt;
+    }
     static const auto place = vf::metal_kernel(
         "vf_glm_prefill_moe_route_place", {"idx", "base", "n_routes"},
         {"sorted_ids", "row_map", "inv"},
@@ -235,16 +253,57 @@ inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int expert
     const int routes = ids.shape(0) * top_k;
     const int blocks = (routes + route_block - 1) / route_block;
     auto flat = mx::reshape(mx::contiguous(ids, false, stream), {routes}, stream);
-    auto counts = histogram({flat, Array(routes)}, {{blocks, experts}}, {mx::uint32},
-                            {route_block * blocks, 1, 1}, {route_block, 1, 1},
-                            {{"E", experts}, {"B", route_block}}, std::nullopt, false, stream)[0];
-    auto base = bases({counts, Array(blocks)}, {{blocks, experts}}, {mx::uint32},
-                      {1024, 1, 1}, {1024, 1, 1}, {{"E", experts}}, std::nullopt, false, stream)[0];
+    auto [base, _] = counting_route_bases(flat, routes, experts, stream);
     auto out = place({flat, base, Array(routes)}, {{routes}, {routes}, {routes}},
                      {mx::uint32, mx::uint32, mx::uint32}, {route_block * blocks, 1, 1},
                      {route_block, 1, 1}, {{"E", experts}, {"K", top_k}, {"B", route_block}}, std::nullopt, false,
                      stream);
     return RouteMaps{std::move(out[0]), std::move(out[1]), std::move(out[2])};
+}
+
+inline std::optional<WeightedRouteMaps> counting_route_maps_weighted(const Array& ids, const Array& weights,
+                                                                     int experts,
+                                                                     mx::StreamOrDevice stream = {}) {
+    if (ids.ndim() != 2 || ids.shape(0) <= 0 || ids.shape(1) <= 0 || experts <= 0 || experts > 1024 ||
+        (ids.dtype() != mx::uint32 && ids.dtype() != mx::int32) ||
+        weights.shape() != ids.shape() || weights.dtype() != mx::float32) {
+        return std::nullopt;
+    }
+    static const auto place = vf::metal_kernel(
+        "vf_glm_prefill_moe_route_place_w", {"idx", "w_bits", "base", "n_routes"},
+        {"sorted_ids", "row_map", "inv", "w_sorted_bits"},
+        R"metal(
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint block = threadgroup_position_in_grid.x;
+        const uint i = block * uint(B) + lid;
+        const uint n = uint(n_routes);
+        threadgroup uint keys[B];
+        keys[lid] = i < n ? uint(idx[i]) : 0xffffffffu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < n) {
+            const uint e = keys[lid];
+            uint rank = 0;
+            for (uint j = 0; j < lid; ++j) rank += keys[j] == e;
+            const uint pos = base[block * uint(E) + e] + rank;
+            sorted_ids[pos] = e;
+            row_map[pos] = i / uint(K);
+            inv[i] = pos;
+            w_sorted_bits[pos] = w_bits[i];
+        }
+        )metal");
+    const int top_k = ids.shape(1);
+    const int routes = ids.shape(0) * top_k;
+    const int blocks = (routes + route_block - 1) / route_block;
+    auto flat = mx::reshape(mx::contiguous(ids, false, stream), {routes}, stream);
+    auto flat_w = mx::view(mx::reshape(mx::contiguous(weights, false, stream), {routes}, stream),
+                           mx::uint32, stream);
+    auto [base, _] = counting_route_bases(flat, routes, experts, stream);
+    auto out = place({flat, flat_w, base, Array(routes)}, {{routes}, {routes}, {routes}, {routes}},
+                     {mx::uint32, mx::uint32, mx::uint32, mx::uint32}, {route_block * blocks, 1, 1},
+                     {route_block, 1, 1}, {{"E", experts}, {"K", top_k}, {"B", route_block}}, std::nullopt, false,
+                     stream);
+    return WeightedRouteMaps{std::move(out[0]), std::move(out[1]), std::move(out[2]),
+                             mx::view(out[3], mx::float32, stream)};
 }
 
 // The stock maps (argsort, gather, inversion) the counting sort must equal.
@@ -261,24 +320,37 @@ inline bool route_sort_probe(mx::Stream stream, int experts = 37, int rows = 389
                              int top_k = active_experts) {
     // Repeated experts within and across blocks, an unused expert and a partial final block.
     std::vector<uint32_t> raw(rows * top_k);
+    std::vector<float> raw_w(rows * top_k);
     for (int i = 0; i < rows * top_k; ++i) {
         raw[i] = static_cast<uint32_t>((i * 7 + (i / 13) * 5) % (experts - 1));
+        raw_w[i] = (i == 0) ? -0.0f : static_cast<float>((i * 31 + 13) % 997) / 997.0f;
     }
     const Array ids(raw.data(), {rows, top_k}, mx::uint32);
+    const Array weights(raw_w.data(), {rows, top_k}, mx::float32);
     auto fast = counting_route_maps(ids, experts, stream);
-    auto ref = stock_route_maps(ids, stream);
+    auto fast_w = counting_route_maps_weighted(ids, weights, experts, stream);
+    auto flat = mx::reshape(ids, {-1}, stream);
+    auto order = mx::argsort(flat, stream);
+    auto ref_ids = mx::take(flat, order, 0, stream);
+    auto ref_rmap = mx::floor_divide(order, Array(top_k, mx::uint32), stream);
+    auto ref_inv = mx::argsort(order, stream);
+    auto ref_w = mx::take(mx::reshape(weights, {-1}, stream), order, 0, stream);
     auto same = [&](const Array& a, const Array& b) {
         return mx::array_equal(mx::astype(a, mx::uint32, stream), mx::astype(b, mx::uint32, stream),
                                false, stream).item<bool>();
     };
-    return fast && same(fast->sorted_ids, ref.sorted_ids) && same(fast->row_map, ref.row_map) &&
-        same(fast->inverse, ref.inverse);
+    auto same_f32 = [&](const Array& a, const Array& b) {
+        return mx::array_equal(mx::view(mx::contiguous(a, false, stream), mx::uint32, stream),
+                               mx::view(mx::contiguous(b, false, stream), mx::uint32, stream),
+                               false, stream).item<bool>();
+    };
+    return fast && fast_w &&
+        same(fast->sorted_ids, ref_ids) && same(fast->row_map, ref_rmap) && same(fast->inverse, ref_inv) &&
+        same(fast_w->sorted_ids, ref_ids) && same(fast_w->row_map, ref_rmap) &&
+        same(fast_w->inverse, ref_inv) && same_f32(fast_w->w_sorted, ref_w);
 }
 
-inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
-    if (!route_sort_requested()) {
-        return std::nullopt;
-    }
+inline bool route_sort_qualified(int experts) {
     const auto qualify = [](int experts, int rows, int top_k) {
         try {
             glm_prefill_phases::ScopedPause pause;
@@ -289,31 +361,48 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
             return false;
         }
     };
-    const bool passed = [&] {
-        switch (experts) {
-            case 256: {
-                static const bool ok = qualify(256, 4097, 8);
-                return ok;
-            }
-            case 288: {
-                static const bool ok = qualify(288, 4097, active_experts);
-                return ok;
-            }
-            case 512: {
-                static const bool ok = qualify(512, 8193, 10);
-                return ok;
-            }
-            default: {
-                static const bool ok = qualify(37, 389, active_experts);
-                return ok;
-            }
+    switch (experts) {
+        case 256: {
+            static const bool ok = qualify(256, 4097, 8);
+            return ok;
         }
-    }();
-    if (!passed) {
+        case 288: {
+            static const bool ok = qualify(288, 4097, active_experts);
+            return ok;
+        }
+        case 384: {
+            static const bool ok = qualify(384, 4097, 6);
+            return ok;
+        }
+        case 512: {
+            static const bool ok = qualify(512, 8193, 10);
+            return ok;
+        }
+        default: {
+            static const bool ok = qualify(37, 389, active_experts);
+            return ok;
+        }
+    }
+}
+
+inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
+    if (!route_sort_requested() || !route_sort_qualified(experts)) {
         return std::nullopt;
     }
     ++usage.route_sort_calls;
     return counting_route_maps(ids, experts);
+}
+
+inline std::optional<WeightedRouteMaps> route_maps_weighted(const Array& ids, const Array& weights,
+                                                            int experts) {
+    if (!route_sort_requested() || !route_sort_qualified(experts)) {
+        return std::nullopt;
+    }
+    auto result = counting_route_maps_weighted(ids, weights, experts);
+    if (result) {
+        ++usage.route_sort_calls;
+    }
+    return result;
 }
 
 inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packed& up,

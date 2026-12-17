@@ -31,6 +31,7 @@ constexpr auto ffn = "layers.0.ffn";
 constexpr auto experts_prefix = "layers.0.ffn.experts";
 constexpr auto env = "VESPERFORGE_DSV41_PREFILL_SEG";
 constexpr auto route_maps_env = "VESPERFORGE_DSV41_SEG_ROUTE_MAPS";
+constexpr auto route_sort_env = "VESPERFORGE_GLM_MOE_ROUTE_SORT";
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -246,10 +247,61 @@ void rotate_down(vf::Weights& weights, int cols, int block) {
     weights.oqh->add(std::string(experts_prefix) + ".w2", block, cols, words.data(), words.size());
 }
 
+void check_counting_route_maps_384() {
+    namespace gp = vf::glm_prefill_moe;
+    unsetenv(route_sort_env);
+    for (const int k : {6, 8}) {
+        for (const int rows : {64, 256, 1024, 2048}) {
+            for (const bool skew : {false, true}) {
+                std::vector<uint32_t> raw_ids;
+                std::vector<float> raw_w;
+                raw_ids.reserve(size_t(rows) * k);
+                raw_w.reserve(size_t(rows) * k);
+                for (int r = 0; r < rows; ++r) {
+                    const int spread = (skew && (r % 2 == 0)) ? 24 : production_experts;
+                    for (int s = 0; s < k; ++s) {
+                        raw_ids.push_back(uint32_t(((r * k + s) * 7 + s * 13) % spread));
+                        raw_w.push_back((r == 0 && s == 0) ? -0.0f : float((r * 31 + s * 71 + 13) % 997) / 997.0f);
+                    }
+                }
+                const Array ids(raw_ids.data(), {rows, k}, mx::uint32);
+                const Array weights(raw_w.data(), {rows, k}, mx::float32);
+                const auto [sorted_idx, sorted_w] = dsv::sort_moe_routes({ids, weights});
+                const auto flat = mx::reshape(sorted_idx, {-1});
+                const auto order = mx::argsort(flat);
+                const auto ref_ids = mx::take(flat, order, 0);
+                const auto [ref_rmap, ref_inv] = dsv::moe_route_maps_gpu(order, k);
+                const auto ref_w = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
+
+                const auto before = gp::usage.route_sort_calls;
+                const auto got = gp::route_maps_weighted(sorted_idx, sorted_w, production_experts);
+                require(got.has_value() && gp::usage.route_sort_calls == before + 1,
+                        "counting route_maps_weighted did not fire for 384 experts");
+                require(same(got->sorted_ids, ref_ids) && same(got->row_map, ref_rmap) &&
+                        same(got->inverse, ref_inv) && same(got->w_sorted, ref_w),
+                        "counting route_maps_weighted differs from stock argsort");
+
+                const auto plain = gp::route_maps(sorted_idx, production_experts);
+                require(plain.has_value() && gp::usage.route_sort_calls == before + 2,
+                        "counting route_maps did not fire for 384 experts");
+                require(same(plain->sorted_ids, ref_ids) && same(plain->row_map, ref_rmap) &&
+                        same(plain->inverse, ref_inv),
+                        "counting route_maps differs from stock argsort");
+            }
+        }
+    }
+    setenv(route_sort_env, "0", 1);
+    const auto disabled = gp::route_maps(mx::zeros({64, topk}, mx::uint32), production_experts);
+    unsetenv(route_sort_env);
+    require(!disabled.has_value(), "VESPERFORGE_GLM_MOE_ROUTE_SORT=0 did not disable counting route sort");
+    std::puts("counting route maps E=384 (topk=6/8, rows=64/256/1024/2048): 0 ULP");
+}
+
 void check_production_widths() {
+    namespace gp = vf::glm_prefill_moe;
     constexpr int test_experts = 11;
     for (const int gu_bits : {2, 3}) {
-        for (const int down_bits : {2, 3, 4}) {
+        for (const int down_bits : {2, 3, 4, 8}) {
             auto weights = make_weights(test_experts, hidden, inner, gu_bits, down_bits);
             for (const float limit : {7.0f, 10.0f, 0.0f}) {
                 if (limit == 10.0f) {
@@ -261,15 +313,28 @@ void check_production_widths() {
                 seg::prewarm(weights, experts_prefix, hidden, limit);
                 const auto b = seg::banks(weights, experts_prefix, hidden, limit);
                 require(b.has_value(), "the supported bank was rejected");
+                const auto plan = seg::plan_for();
+                require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false), "load did not qualify the gate plan");
+                require(seg::down_verdicts().find(
+                            seg::down_key(plan, {hidden, inner, test_experts, down_bits})).value_or(false),
+                        "load did not qualify the down plan");
                 for (const int rows : {64, 128, 1024, 4096}) {
-                    const auto plan = seg::plan_for();
-                    require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false), "load did not qualify the gate plan");
                     const auto x = tokens(rows, hidden);
                     // Skipped experts, repeated token rows, and runs above 128
                     // sorted rows exercise row weights across tiles and simdgroups.
                     const auto sel = routing(rows, test_experts - 1, true, topk);
+                    const auto before_down = seg::down_calls;
+                    const auto before_sort = gp::usage.route_sort_calls;
                     const auto fused = routed(x, sel, weights, limit, true);
+                    const bool expect_down = (rows * topk) <= plan.bm * test_experts;
+                    require(seg::down_calls == before_down + (expect_down ? 1 : 0),
+                            "prefill routed MoE seg_down dispatch mismatched density gate");
+                    require(gp::usage.route_sort_calls == before_sort + 1,
+                            "prefill routed MoE did not use counting route sort");
                     const auto stock = routed(x, sel, weights, limit, false);
+                    require(seg::down_calls == before_down + (expect_down ? 1 : 0) &&
+                            gp::usage.route_sort_calls == before_sort + 1,
+                            "stock control unexpectedly hit seg_down or counting route sort");
                     std::printf("parity rows=%d w13=%d w2=%d limit=%.1f rotation=%d\n",
                                 rows, gu_bits, down_bits, limit, weights.oqh != nullptr);
                     require(same(fused, stock), "sorted routed MoE differs from stock");
@@ -281,33 +346,127 @@ void check_production_widths() {
     }
 }
 
+void check_seg_down_guards_and_standalone() {
+    namespace gp = vf::glm_prefill_moe;
+    const auto plan = seg::plan_for();
+
+    // Verify hidden % 64 == 32 is rejected by down_bank for both verify and prefill.
+    {
+        auto unaligned = make_weights(16, 512 + 32, 256, 2, 3);
+        require(!seg::down_bank(unaligned, experts_prefix, 512 + 32, 16, 256, false).has_value() &&
+                !seg::down_bank(unaligned, experts_prefix, 512 + 32, 16, 256, true).has_value(),
+                "down_bank accepted hidden % 64 != 0");
+    }
+
+    // Verify allow_wide_bits=false (verify path) rejects 4/8-bit down banks while prefill accepts them.
+    for (const int down_bits : {4, 8}) {
+        auto wide = make_weights(16, 512, 256, 2, down_bits);
+        require(!seg::down_bank(wide, experts_prefix, 512, 16, 256, false).has_value(),
+                "verify down_bank accepted wide bits");
+        require(seg::down_bank(wide, experts_prefix, 512, 16, 256, true).has_value(),
+                "prefill down_bank rejected wide bits");
+    }
+
+    // Density gate (<= 32 routes/expert hits seg_down; > 32 falls back to stock) and
+    // standalone seg_down when gu_bits=4 (no gate_tiles, indexed == false).
+    constexpr int experts = 32;
+    for (const int gu_bits : {2, 4}) {
+        for (const int down_bits : {2, 3, 4, 8}) {
+            auto weights = make_weights(experts, 512, 256, gu_bits, down_bits);
+            setenv(env, "1", 1);
+            seg::prewarm(weights, experts_prefix, 512, 7.0f);
+            require(seg::down_verdicts().find(
+                        seg::down_key(plan, {512, 256, experts, down_bits})).value_or(false),
+                    "prewarm did not qualify down bank");
+            for (const int rows : {64, 128, 256}) {
+                const auto x = tokens(rows, 512);
+                const auto sel = routing(rows, experts, true, topk);
+                const auto before_down = seg::down_calls;
+                const auto before_sort = gp::usage.route_sort_calls;
+                const auto fused = routed(x, sel, weights, 7.0f, true);
+                const bool expect_down = (rows * topk) <= plan.bm * experts;
+                require(seg::down_calls == before_down + (expect_down ? 1 : 0),
+                        "seg_down density gate mismatch");
+                require(gp::usage.route_sort_calls == before_sort + 1,
+                        "counting route sort did not run");
+                const auto stock = routed(x, sel, weights, 7.0f, false);
+                require(seg::down_calls == before_down + (expect_down ? 1 : 0) &&
+                        gp::usage.route_sort_calls == before_sort + 1,
+                        "SEG=0 control unexpectedly hit seg_down or counting route sort");
+                require(same(fused, stock), "seg_down standalone/density output differs from stock");
+            }
+            mx::synchronize();
+            mx::clear_cache();
+        }
+    }
+    std::puts("seg_down guards (hidden%64, wide bits, gu_bits=4 standalone, <=32 routes/expert): 0 ULP");
+}
+
 void check_tail_and_fallback() {
+    namespace gp = vf::glm_prefill_moe;
     require(!seg::stock_uses_sorted_qmm(16 - 1, 1) && seg::stock_uses_sorted_qmm(16, 1) &&
             !seg::stock_uses_sorted_qmm(production_experts * 4 - 1, production_experts) &&
              seg::stock_uses_sorted_qmm(production_experts * 4, production_experts),
             "the fused route must follow the stock matrix reduction boundary");
     constexpr int tail = 2368;
     constexpr int rows = 128;
-    auto weights = make_weights(11, hidden + 64, tail, 2, 3);
+    constexpr int tail_experts = 32;
+    auto weights = make_weights(tail_experts, hidden + 64, tail, 2, 3);
     const auto x = tokens(rows, hidden + 64);
-    const auto sel = routing(rows, 10, true, topk);
+    const auto sel = routing(rows, tail_experts - 1, true, topk);
     const auto b = seg::banks(weights, experts_prefix, x.shape(1), 7.0f);
     require(b.has_value(), "the K-tail bank was rejected");
     const auto plan = seg::plan_for();
     const auto key = seg::key(plan, b->shape);
+    const auto dkey = seg::down_key(plan, {x.shape(1), tail, tail_experts, 3});
     const auto stock = routed(x, sel, weights, 7.0f, false);
+    const auto before_unseen = seg::down_calls;
     require(same(routed(x, sel, weights, 7.0f, true), stock) &&
-            !seg::verdicts().find(key).has_value(), "a request qualified an unseen specialization");
+            !seg::verdicts().find(key).has_value() &&
+            !seg::down_verdicts().find(dkey).has_value() &&
+            seg::down_calls == before_unseen, "a request qualified an unseen specialization");
     seg::prewarm(weights, experts_prefix, x.shape(1), 7.0f);
     const vf::glm_prefill_moe::Plan tail_plan{0, 64, 128, vf::glm_prefill_moe::seg_gx, 0};
     require(seg::qualify(tail_plan, b->shape), "a partial K step differs from stock");
     require(seg::verdicts().find(key).value_or(false), "load failed to qualify K-tail fixture");
+    require(seg::down_verdicts().find(dkey).value_or(false), "load failed to qualify K-tail down fixture");
+    const auto before_tail = seg::down_calls;
+    const auto before_tail_sort = gp::usage.route_sort_calls;
     require(same(routed(x, sel, weights, 7.0f, true), stock), "the K-tail fixture differs from stock");
+    require(seg::down_calls == before_tail + 1, "K-tail fixture did not hit seg_down");
+    require(gp::usage.route_sort_calls == before_tail_sort + 1, "K-tail fixture did not hit counting route sort");
     dsv::HessianTap tap;
-    require(same(routed(x, sel, weights, 7.0f, true, &tap), stock) &&
-            tap.weighted_act.has_value() && tap.expert_ids.has_value(), "Hessian tap lost the stock activation");
+    dsv::HessianTap stock_tap;
+    const auto tap_out = routed(x, sel, weights, 7.0f, true, &tap);
+    require(seg::down_calls == before_tail + 1 &&
+            gp::usage.route_sort_calls == before_tail_sort + 1,
+            "Hessian tap unexpectedly hit seg_down or counting route sort");
+    const auto stock_tap_out = routed(x, sel, weights, 7.0f, false, &stock_tap);
+    require(same(tap_out, stock) && same(tap_out, stock_tap_out) &&
+            tap.weighted_act.has_value() && tap.expert_ids.has_value() &&
+            same(*tap.weighted_act, *stock_tap.weighted_act) &&
+            same(*tap.expert_ids, *stock_tap.expert_ids),
+            "Hessian tap lost the stock activation or changed bits");
+    // Boundary row width below sorted-QMM threshold (64 * 6 = 384 < 100 * 4 = 400) must stay stock.
+    {
+        auto sparse_w = make_weights(100, 512, 256, 2, 3);
+        setenv(env, "1", 1);
+        seg::prewarm(sparse_w, experts_prefix, 512, 7.0f);
+        const auto sx = tokens(64, 512);
+        const auto ssel = routing(64, 100, false, topk);
+        const auto sstock = routed(sx, ssel, sparse_w, 7.0f, false);
+        const auto before_sparse = seg::down_calls;
+        require(same(routed(sx, ssel, sparse_w, 7.0f, true), sstock) &&
+                seg::down_calls == before_sparse,
+                "boundary routes/experts < 4 unexpectedly hit seg_down");
+    }
+    const auto before_off_down = seg::down_calls;
+    const auto before_off_sort = gp::usage.route_sort_calls;
     routed(x, sel, weights, 7.0f, false);
-    require(!seg::requested(), "the environment switch did not select stock");
+    require(!seg::requested() &&
+            seg::down_calls == before_off_down &&
+            gp::usage.route_sort_calls == before_off_sort,
+            "the environment switch did not select stock");
 }
 
 std::pair<float, float> diff_stats(const Array& actual, const Array& expected) {
@@ -471,8 +630,11 @@ int main(int argc, char** argv) {
         } else {
             require(argc == 1, "unknown option");
             unsetenv(route_maps_env);
+            unsetenv(route_sort_env);
             check_exact_cohort_gate();
             check_single_tg_route_maps();
+            check_counting_route_maps_384();
+            check_seg_down_guards_and_standalone();
             check_tail_and_fallback();
             check_verify_nax_routed();
             check_production_widths();
