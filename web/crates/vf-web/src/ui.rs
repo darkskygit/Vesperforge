@@ -15,6 +15,7 @@ pub(crate) mod text;
 pub(crate) mod toggle;
 
 pub use button::*;
+pub use chip::{BadgeStyle, PillPart, PresetState, TOPBAR_PILL_H, badge, badge_width, preset_chip, topbar_pill, topbar_pill_width};
 pub use hit::*;
 pub use keycap::*;
 pub use text::*;

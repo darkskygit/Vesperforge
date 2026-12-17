@@ -1,5 +1,5 @@
 use vf_gpui::input::{CursorKind, HitRegion};
-use vf_gpui::layout::Rect;
+use vf_gpui::layout::{InlineRow, Rect};
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
@@ -7,6 +7,7 @@ use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK_BTN, RectExt, TypeRole};
 
 use super::hit::hit_id;
+use super::keycap::{KeycapStyle, keycap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -197,13 +198,260 @@ pub(crate) fn button_progress(scene: &mut SceneBuilder, pal: &Palette2026, face:
     scene.pop_clip();
 }
 
+fn label_weight(kind: ButtonKind) -> FontWeight {
+    if matches!(kind, ButtonKind::Primary | ButtonKind::Reversed) { FontWeight::Medium } else { FontWeight::Regular }
+}
+
+impl ButtonSize {
+    const fn pad(self) -> f32 {
+        match self {
+            Self::Regular => 11.0,
+            Self::Compact => 8.0,
+        }
+    }
+
+    const fn gap(self) -> f32 {
+        match self {
+            Self::Regular => 6.0,
+            Self::Compact => 4.0,
+        }
+    }
+
+    const fn icon(self) -> f32 {
+        match self {
+            Self::Regular => 16.0,
+            Self::Compact => 14.0,
+        }
+    }
+}
+
 pub fn button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle, text: &str, hit: ButtonHit<'_>) {
-    let pad = if style.size == ButtonSize::Compact { 8.0 } else { 11.0 };
     let (r, fg) = button_face(scene, pal, rect, style, Some(hit));
     let tm = TypeRole::Ui.metrics();
-    let weight = if matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed) { FontWeight::Medium } else { FontWeight::Regular };
-    let label_rect = r.inset(pad, (r.h - tm.line_height) * 0.5);
-    scene.label(label_rect, text, fg, tm.size, tm.mono, weight, TextAlign::Center);
+    let pad = style.size.pad();
+    scene.label(r.pad_x(pad, pad), text, fg, tm.size, tm.mono, label_weight(style.kind), TextAlign::Center);
+}
+
+/// Side of the status marks a button can lead with.
+const MARK: f32 = 7.0;
+/// Height of a keycap inside a button. Even, so it centers on whole device pixels.
+pub const KEYCAP_H: f32 = 18.0;
+const CHEVRON: f32 = 12.0;
+
+/// What a composite button shows before its label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ButtonLeading {
+    Icon { id: IconId, color: Option<Color>, size: f32 },
+    /// A solid status dot.
+    Dot(Color),
+    /// A hollow status dot.
+    HollowDot(Color),
+    /// A half filled loading dot.
+    HalfDot(Color),
+    StopSquare,
+    Spinner { phase_deg: f32, radius: f32 },
+}
+
+/// What a composite button shows after its label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ButtonTrailing<'a> {
+    Chevron,
+    Icon { id: IconId, color: Option<Color> },
+    Keycap(&'a str),
+    Spinner { phase_deg: f32, radius: f32 },
+    /// Quiet text such as a countdown.
+    Hint(&'a str),
+}
+
+/// `Center` centers the whole content. `Spread` keeps the label on the left and the trailing
+/// part on the right edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonAlign {
+    Center,
+    Spread,
+}
+
+/// A button with an optional leading mark, a label, a detail and a trailing part. `width` and
+/// `render` share one layout, so a button sized by `width` paints its content symmetrically.
+#[derive(Clone, Copy)]
+pub struct ButtonSpec<'a> {
+    pub style: ButtonStyle,
+    pub text: &'a str,
+    pub role: TypeRole,
+    pub leading: Option<ButtonLeading>,
+    pub trailing: Option<ButtonTrailing<'a>>,
+    pub detail: Option<(&'a str, Color)>,
+    pub align: ButtonAlign,
+    pub arm_progress: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct SpecWidths {
+    leading: f32,
+    text: f32,
+    detail: f32,
+    trailing: f32,
+}
+
+impl SpecWidths {
+    fn parts(self) -> [f32; 4] {
+        [self.leading, self.text, self.detail, self.trailing]
+    }
+}
+
+impl<'a> ButtonSpec<'a> {
+    pub fn new(style: ButtonStyle, text: &'a str) -> Self {
+        Self {
+            style,
+            text,
+            role: TypeRole::Ui,
+            leading: None,
+            trailing: None,
+            detail: None,
+            align: ButtonAlign::Center,
+            arm_progress: None,
+        }
+    }
+
+    /// Uses the meta type role for compact text actions.
+    pub fn meta(self) -> Self {
+        Self { role: TypeRole::Meta, ..self }
+    }
+
+    pub fn leading(self, leading: ButtonLeading) -> Self {
+        Self { leading: Some(leading), ..self }
+    }
+
+    pub fn trailing(self, trailing: ButtonTrailing<'a>) -> Self {
+        Self { trailing: Some(trailing), ..self }
+    }
+
+    pub fn detail(self, text: &'a str, color: Color) -> Self {
+        Self { detail: Some((text, color)), ..self }
+    }
+
+    pub fn spread(self) -> Self {
+        Self { align: ButtonAlign::Spread, ..self }
+    }
+
+    pub fn arm_progress(self, progress: f32) -> Self {
+        Self { arm_progress: Some(progress), ..self }
+    }
+
+    fn weight(&self) -> FontWeight {
+        label_weight(self.style.kind)
+    }
+
+    fn widths(&self, measurer: &dyn TextMeasurer) -> SpecWidths {
+        let tm = self.role.metrics();
+        let size = self.style.size;
+        let leading = self.leading.map_or(0.0, |leading| match leading {
+            ButtonLeading::Icon { size, .. } => size,
+            ButtonLeading::Spinner { radius, .. } => radius * 2.0,
+            ButtonLeading::Dot(_) | ButtonLeading::HollowDot(_) | ButtonLeading::HalfDot(_)
+            | ButtonLeading::StopSquare => MARK,
+        });
+        let text = if self.text.is_empty() {
+            0.0
+        } else {
+            measurer.measure_weighted(self.text, tm.size, tm.mono, self.weight())
+        };
+        let detail = self.detail.map_or(0.0, |(detail, _)| {
+            measurer.measure_weighted(detail, tm.size, tm.mono, FontWeight::Regular)
+        });
+        let trailing = self.trailing.map_or(0.0, |trailing| match trailing {
+            ButtonTrailing::Chevron => CHEVRON,
+            ButtonTrailing::Icon { .. } => size.icon(),
+            ButtonTrailing::Keycap(key) => keycap_width(measurer, key),
+            ButtonTrailing::Spinner { radius, .. } => radius * 2.0,
+            ButtonTrailing::Hint(hint) => measurer.measure_weighted(hint, tm.size, tm.mono, FontWeight::Regular),
+        });
+        SpecWidths { leading, text, detail, trailing }
+    }
+
+    fn content_width(&self, widths: SpecWidths) -> f32 {
+        let parts = widths.parts();
+        let shown = parts.iter().filter(|w| **w > 0.0).count();
+        parts.iter().sum::<f32>() + shown.saturating_sub(1) as f32 * self.style.size.gap()
+    }
+
+    /// Width of the button at its natural size.
+    pub fn width(&self, measurer: &dyn TextMeasurer) -> f32 {
+        self.content_width(self.widths(measurer)) + 2.0 * self.style.size.pad()
+    }
+
+    fn keycap_style(&self) -> KeycapStyle {
+        match self.style.kind {
+            ButtonKind::Primary => KeycapStyle::OnAccent { enabled: !self.style.disabled },
+            ButtonKind::Reversed => KeycapStyle::Reversed,
+            ButtonKind::Secondary | ButtonKind::Ghost => KeycapStyle::Default,
+        }
+    }
+
+    /// Paints the button into `rect` and returns its face.
+    pub fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
+        rect: Rect, hit: Option<ButtonHit<'_>>) -> Rect {
+        let (face, fg) = button_face(scene, pal, rect, self.style, hit);
+        if let Some(progress) = self.arm_progress {
+            button_progress(scene, pal, face, progress);
+        }
+        let widths = self.widths(measurer);
+        let size = self.style.size;
+        let (pad, gap) = (size.pad(), size.gap());
+        let content = self.content_width(widths);
+        let mut row = if self.align == ButtonAlign::Center && content <= face.w - 2.0 * pad {
+            InlineRow::centered(face, content, gap)
+        } else {
+            InlineRow::new(face, pad, pad, gap)
+        };
+        let tm = self.role.metrics();
+        if let Some(leading) = self.leading {
+            let slot = row.take_left(widths.leading);
+            let (cx, cy) = (slot.x + slot.w * 0.5, slot.center_y());
+            match leading {
+                ButtonLeading::Icon { id, color, size } => {
+                    scene.icon(id, slot.centered(size, size), color.unwrap_or(fg), ICON_STROKE);
+                }
+                ButtonLeading::Dot(color) => scene.dot(cx, cy, MARK * 0.5, color, 1.0, 0.0),
+                ButtonLeading::HollowDot(color) => scene.dot(cx, cy, MARK * 0.5, color, 0.0, crate::tokens::DOT_STROKE),
+                ButtonLeading::HalfDot(color) => scene.dot(cx, cy, MARK * 0.5, color, 0.5, crate::tokens::DOT_STROKE),
+                ButtonLeading::StopSquare => scene.fill_rect(slot.centered(MARK, MARK), fg, R_CHIP * 0.25),
+                ButtonLeading::Spinner { phase_deg, radius } => scene.spinner(cx, cy, radius, fg, phase_deg),
+            }
+        }
+        if let Some(trailing) = self.trailing {
+            let slot = row.take_right(widths.trailing);
+            let (cx, cy) = (slot.x + slot.w * 0.5, slot.center_y());
+            match trailing {
+                ButtonTrailing::Chevron => scene.icon(IconId::ChevDown, slot.centered(CHEVRON, CHEVRON), fg, ICON_STROKE),
+                ButtonTrailing::Icon { id, color } => {
+                    scene.icon(id, slot.centered(size.icon(), size.icon()), color.unwrap_or(fg), ICON_STROKE);
+                }
+                ButtonTrailing::Keycap(key) => keycap(scene, pal, slot.centered(slot.w, KEYCAP_H), key, self.keycap_style()),
+                ButtonTrailing::Spinner { phase_deg, radius } => scene.spinner(cx, cy, radius, fg, phase_deg),
+                ButtonTrailing::Hint(hint) => {
+                    scene.label(slot, hint, fg.faded(0.72), tm.size, tm.mono, FontWeight::Regular, TextAlign::Left);
+                }
+            }
+        }
+        if widths.text > 0.0 {
+            let reserve = if widths.detail > 0.0 { widths.detail + gap } else { 0.0 };
+            let slot = row.take_left(widths.text.min(row.rest().w - reserve));
+            scene.label(slot, self.text, fg, tm.size, tm.mono, self.weight(), TextAlign::Left);
+        }
+        if let Some((detail, color)) = self.detail {
+            let slot = row.take_left(widths.detail);
+            scene.label(slot, detail, if self.style.disabled { fg } else { color }, tm.size, tm.mono,
+                FontWeight::Regular, TextAlign::Left);
+        }
+        face
+    }
+}
+
+/// Width of a keycap for `key`: the monospaced label with 5px on each side, at least square.
+pub fn keycap_width(measurer: &dyn TextMeasurer, key: &str) -> f32 {
+    let tm = TypeRole::mono_meta();
+    (measurer.measure_width(key, tm.size, true) + 10.0).max(KEYCAP_H)
 }
 
 pub enum ButtonIcon {
@@ -220,8 +468,7 @@ impl From<IconId> for ButtonIcon {
 }
 
 fn icon_rect(r: Rect, size: ButtonSize) -> Rect {
-    let side = match size { ButtonSize::Regular => 16.0, ButtonSize::Compact => 14.0 };
-    Rect::new(r.x + (r.w - side) * 0.5, r.y + (r.h - side) * 0.5, side, side)
+    r.centered(size.icon(), size.icon())
 }
 
 pub fn icon_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle, icon: impl Into<ButtonIcon>, hit: ButtonHit<'_>, tooltip: (&str, Option<&str>)) {
@@ -328,6 +575,114 @@ mod tests {
         }
     }
 
+    fn spec_frame(spec: ButtonSpec<'_>, rect: Rect, mode: ThemeMode) -> vf_gpui::scene::SceneFrame {
+        let pal = Palette2026::for_mode(mode);
+        let mut scene = SceneBuilder::new(400.0, 120.0, 2.0);
+        spec.render(&mut scene, &pal, &vf_gpui::text::CachedTextMeasurer::new(), rect, None);
+        scene.finish()
+    }
+
+    /// Left and right edges and the vertical center of each painted part after the face.
+    fn parts(frame: &vf_gpui::scene::SceneFrame, measure: &dyn TextMeasurer) -> Vec<(f32, f32, f32)> {
+        frame.commands.iter().filter_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, .. } => {
+                let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
+                let w = measure.measure_weighted(text, *size, *mono, weight);
+                let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
+                Some((left, left + w, y + line_height * 0.5))
+            }
+            DrawCommand::Icon { rect, .. } => Some((rect.x, rect.x + rect.w, rect.y + rect.h * 0.5)),
+            DrawCommand::Dot { cx, cy, radius, .. } => Some((cx - radius, cx + radius, *cy)),
+            DrawCommand::Spinner { cx, cy, radius, .. } => Some((cx - radius, cx + radius, *cy)),
+            DrawCommand::StrokeRect { rect, .. } if rect.h < 20.0 => Some((rect.x, rect.x + rect.w, rect.y + rect.h * 0.5)),
+            DrawCommand::FillRect { rect, .. } if rect.h < 10.0 => Some((rect.x, rect.x + rect.w, rect.y + rect.h * 0.5)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn button_spec_width_and_render_share_one_layout() {
+        let measure = vf_gpui::text::CachedTextMeasurer::new();
+        let primary = ButtonKind::Primary.style();
+        let ghost = ButtonKind::Ghost.style();
+        let cases = [
+            ButtonSpec::new(primary, "Send").trailing(ButtonTrailing::Keycap("↵")),
+            ButtonSpec::new(ButtonKind::Reversed.style(), "Stop").leading(ButtonLeading::StopSquare).trailing(ButtonTrailing::Keycap("esc")),
+            ButtonSpec::new(ghost, "Warm").leading(ButtonLeading::HollowDot(Color::rgb(90, 90, 90))),
+            ButtonSpec::new(ghost.compact(), "Hand off now").meta(),
+            ButtonSpec::new(ButtonKind::Secondary.style(), "Reload").leading(ButtonLeading::Spinner { phase_deg: 30.0, radius: 5.5 }),
+            ButtonSpec::new(ghost, "Qwen").detail("High", Color::rgb(120, 120, 120)).trailing(ButtonTrailing::Chevron),
+            ButtonSpec::new(ButtonKind::Secondary.style(), "Apply").trailing(ButtonTrailing::Hint("3s")),
+        ];
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for spec in cases {
+                let width = spec.width(&measure);
+                // At its natural width and inside a wider face, the content keeps equal margins.
+                for extra in [0.0, 40.0] {
+                    let face = Rect::new(10.0, 10.0, width + extra, 44.0);
+                    let frame = spec_frame(spec, face, mode);
+                    let parts = parts(&frame, &measure);
+                    let r = button_height(face, spec.style.size);
+                    let left = parts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+                    let right = parts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+                    assert!(((left - r.x) - (r.x + r.w - right)).abs() <= 0.5, "{} margins {left} {right} in {r:?}", spec.text);
+                    if extra == 0.0 {
+                        assert!((left - r.x - spec.style.size.pad()).abs() <= 0.5, "{} left pad", spec.text);
+                    }
+                    for part in &parts {
+                        assert!((part.2 - r.center_y()).abs() <= 0.25, "{} part off center {part:?}", spec.text);
+                    }
+                }
+            }
+        }
+        // Spread keeps the label at the left pad and the trailing part at the right pad.
+        let spec = ButtonSpec::new(ghost, "Model").trailing(ButtonTrailing::Chevron).spread();
+        let face = Rect::new(0.0, 0.0, 160.0, 28.0);
+        let parts = parts(&spec_frame(spec, face, ThemeMode::Light), &measure);
+        assert!(parts.iter().any(|p| (p.0 - 11.0).abs() < 0.01));
+        assert!(parts.iter().any(|p| (p.1 - 149.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn button_spec_keycaps_are_even_and_follow_the_button_kind() {
+        let pal = Palette2026::light();
+        for (kind, disabled, ink) in [
+            (ButtonKind::Primary, false, Color::rgb(255, 255, 255).faded(0.85)),
+            (ButtonKind::Primary, true, pal.fg3.faded(0.85)),
+            (ButtonKind::Reversed, false, pal.bg1),
+            (ButtonKind::Ghost, false, pal.fg3),
+        ] {
+            let spec = ButtonSpec::new(kind.style().disabled(disabled), "Send").trailing(ButtonTrailing::Keycap("⌘↵"));
+            let frame = spec_frame(spec, Rect::new(4.0, 4.0, 120.0, 28.0), ThemeMode::Light);
+            let cap = frame.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::StrokeRect { rect, .. } => Some(*rect),
+                _ => None,
+            }).expect("keycap outline");
+            let outer = cap.inset(-0.25, -0.25);
+            assert_eq!(outer.h, KEYCAP_H);
+            assert_eq!(outer.y, 9.0);
+            assert!(frame.commands.iter().any(|cmd| matches!(cmd,
+                DrawCommand::Text { text, color, align: TextAlign::Center, .. } if text == "⌘↵" && *color == ink.to_css())));
+        }
+    }
+
+    #[test]
+    fn button_spec_label_ink_follows_link_disabled_and_selected_states() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let link = ButtonKind::Ghost.style().compact().link_ink();
+            for (style, ink) in [
+                (link, pal.link),
+                (link.disabled(true), pal.fg3),
+                (ButtonStyle { selected: true, ..link }, pal.fg1),
+            ] {
+                let frame = spec_frame(ButtonSpec::new(style, "Hand off now").meta(), Rect::new(0.0, 0.0, 96.0, 22.0), mode);
+                assert!(frame.commands.iter().any(|cmd| matches!(cmd,
+                    DrawCommand::Text { text, color, .. } if text == "Hand off now" && *color == ink.to_css())));
+            }
+        }
+    }
+
     #[test]
     fn compact_icon_button_paints_press_inside_its_larger_touch_hit() {
         let pal = Palette2026::light();
@@ -358,9 +713,7 @@ pub(crate) fn page_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rec
     }
     let (face, ink) = button_face(scene, pal, rect, style, Some(hit));
     let tm = TypeRole::Ui.metrics();
-    let y = face.y + (face.h - tm.line_height) * 0.5;
-    scene.label(Rect::new(face.x + 5.0, y, (face.w - 24.0).max(0.0), tm.line_height), text,
-        ink, tm.size, tm.mono, if matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed) { FontWeight::Medium } else { FontWeight::Regular }, TextAlign::Center);
+    scene.label(face.pad_x(5.0, 19.0), text, ink, tm.size, tm.mono, label_weight(style.kind), TextAlign::Center);
     scene.icon(IconId::External, Rect::new(face.right() - 17.0, face.y + (face.h - 11.0) * 0.5, 11.0, 11.0),
         ink, ICON_STROKE);
 }

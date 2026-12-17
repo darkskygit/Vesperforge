@@ -2847,7 +2847,8 @@ mod tests {
             }).unwrap();
             assert_eq!(text_x("Pick"), 16.0);
             let slot_left = text_x("+ New slot") - measure.measure_width("+ New slot", size, false) * 0.5;
-            assert!((slot_left - 16.0).abs() < 0.01, "{width}: {slot_left}");
+            // Labels snap to device pixels, so the text edge lands within half a device pixel.
+            assert!((slot_left - 16.0).abs() <= 0.25, "{width}: {slot_left}");
             assert!(hit("s0/2", "view:button").w >= target_w);
             let options = hit("s0/0", "view:menu");
             let chevron = scene.commands.iter().find_map(|cmd| match cmd {
@@ -2991,7 +2992,8 @@ mod tests {
                 DrawCommand::Text { text, x, .. } if text == "Compare" => Some(*x),
                 _ => None,
             }).unwrap();
-            assert!((ghost + text_w * 0.5 - edge).abs() < 0.01, "{width}: text ends at {} not {edge}", ghost + text_w * 0.5);
+            // Labels snap to device pixels, so the text edge lands within half a device pixel.
+            assert!((ghost + text_w * 0.5 - edge).abs() <= 0.25, "{width}: text ends at {} not {edge}", ghost + text_w * 0.5);
             let target = hit("s0/a0");
             assert!(target.right() <= width, "{width}: {target:?}");
             if width == 390.0 { assert!(target.w >= 44.0 && target.h >= 44.0, "{target:?}"); }

@@ -6,6 +6,7 @@ use super::{ButtonHit, ButtonKind, hit, hit_with_tooltip, icon_button, label, me
 const GAP: f32 = 2.0;
 const MIN_PLUGIN_W: f32 = 64.0;
 const OVERFLOW_W: f32 = 28.0;
+const TAB_H: f32 = 26.0;
 
 fn weight(selected: bool) -> FontWeight {
     if selected { FontWeight::Medium } else { FontWeight::Regular }
@@ -54,7 +55,7 @@ pub(crate) fn builtins(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dy
     let mut x = left;
     for ((id, title, _), (w, count)) in tabs.iter().zip(widths) {
         let count = count.as_deref().filter(|_| counts);
-        let rect = Rect::new(x, head.y + (head.h - 27.0) * 0.5, w + pad * 2.0 + count.map_or(0.0, count_w), 26.0);
+        let rect = Rect::new(x, head.y + (head.h - TAB_H) * 0.5, w + pad * 2.0 + count.map_or(0.0, count_w), TAB_H);
         tab(scene, pal, rect, pad, title, count, w, active == Some(*id), "inspector:tab", id, None);
         x = rect.right() + GAP;
     }
@@ -111,7 +112,7 @@ pub(crate) fn page_tabs(scene: &mut SceneBuilder, pal: &Palette2026, measure: &d
         let w = MIN_PLUGIN_W + add;
         let selected = Some(i) == active;
         let title = truncate_end(measure, page.title, TypeRole::Ui.metrics().size, false, w - 16.0);
-        let rect = Rect::new(x, head.y + (head.h - 27.0) * 0.5, w, 26.0);
+        let rect = Rect::new(x, head.y + (head.h - TAB_H) * 0.5, w, TAB_H);
         let target = format!("{}/{}", page.plugin, page.view);
         let first = scene.hit_count();
         tab(scene, pal, rect, 8.0, &title, None, 0.0, selected, action, &target, Some(page.plugin_title));
@@ -171,4 +172,31 @@ pub(crate) fn overflow_menu(scene: &mut SceneBuilder, pal: &Palette2026, overflo
     scene.pop_clip();
     scene.set_layer(layer);
     (rect, max_scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+
+    #[test]
+    fn tabs_sit_on_whole_pixels_centered_in_the_head() {
+        let pal = Palette2026::light();
+        let measure = vf_gpui::text::CachedTextMeasurer::new();
+        let head = Rect::new(0.0, 0.0, 480.0, 40.0);
+        let pages = [PageTab { plugin: "notes", plugin_title: "Notes", view: "main", title: "Board" }];
+        let mut scene = SceneBuilder::new(480.0, 120.0, 2.0);
+        builtins(&mut scene, &pal, &measure, head, 8.0, 240.0, &[("files", "Files", 3)], Some("files"));
+        page_tabs(&mut scene, &pal, &measure, head, 240.0, 470.0, &pages, Some(0), false, 2, false, "view:page");
+        let frame = scene.finish();
+        let fills: Vec<_> = frame.commands.iter().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } => Some(*rect),
+            _ => None,
+        }).collect();
+        assert_eq!(fills.len(), 2);
+        for rect in fills {
+            assert_eq!((rect.y, rect.h), (7.0, TAB_H));
+            assert_eq!(rect.y + rect.h * 0.5, head.y + head.h * 0.5);
+        }
+    }
 }

@@ -32,6 +32,10 @@ pub struct TypeMetrics {
     pub mono: bool,
 }
 
+/// Cap height of the interface fonts as a share of the font size. The host centers a single line
+/// on the measured cap height, and rich text lines use this ratio to sit on the same baseline.
+pub const CAP_HEIGHT_RATIO: f32 = 0.71;
+
 /// `text-base` the type scale is written for.
 const DEFAULT_TEXT_BASE: f32 = 13.0;
 
@@ -416,7 +420,7 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
                 .filter(|span| !span.run.text.is_empty())
                 .collect();
             let line_metrics = |metrics: TypeMetrics| {
-                let baseline = (metrics.line_height - metrics.size) * 0.5 + metrics.size * 0.8;
+                let baseline = (metrics.line_height + metrics.size * CAP_HEIGHT_RATIO) * 0.5;
                 (baseline, metrics.line_height - baseline)
             };
             let (baseline, below) = runs_on_line
@@ -752,16 +756,21 @@ mod tests {
             (".cmd", syntax, 28.0)
         );
         assert_eq!(last.runs.first().map(|span| span.run.text), Some("中😀"));
+        for line in &lines {
+            assert_eq!(line.baseline, (16.0 + 10.0 * CAP_HEIGHT_RATIO) * 0.5);
+            assert_eq!(line.height, 16.0);
+        }
 
         let mut scene = SceneBuilder::new(80.0, 32.0, 2.0);
         scene.text_run_line(4.0, 2.0, mixed);
+        let baseline = 2.0 + (16.0 + 10.0 * CAP_HEIGHT_RATIO) * 0.5;
         let commands = serde_json::to_value(scene.finish().commands)?;
         assert_eq!(
             commands,
             serde_json::json!([
-                {"op":"text_run", "x":4.0, "baseline":13.0, "text":"now",
+                {"op":"text_run", "x":4.0, "baseline":baseline, "text":"now",
                  "color":ink.to_css(), "size":10.0, "mono":false, "weight":600, "background":null},
-                {"op":"text_run", "x":28.0, "baseline":13.0, "text":".cmd",
+                {"op":"text_run", "x":28.0, "baseline":baseline, "text":".cmd",
                  "color":syntax.to_css(), "size":10.0, "mono":true, "weight":400,
                  "background":{"rect":{"x":26.0,"y":2.0,"w":28.0,"h":16.0}, "color":well.to_css()}},
             ])

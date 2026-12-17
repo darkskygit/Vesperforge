@@ -1361,7 +1361,7 @@ fn craft_ratchet_component_boundaries() {
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
             ("deck.rs", 10),
-            ("deck_popovers.rs", 9),
+            ("deck_popovers.rs", 6),
             ("dialogs.rs", 7),
             ("inspector.rs", 17),
             ("launchpad.rs", 9),

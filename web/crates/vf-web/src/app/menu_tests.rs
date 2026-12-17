@@ -483,11 +483,12 @@ fn hand_off_now_uses_meta_type_and_state_ink() {
         app.load_demo_state(fixture);
         let frame = app.render_frame(390.0, 844.0, 2.0).scene;
         let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+        // The label centers on the full height of the compact face.
         let meta = crate::tokens::TypeRole::Meta.metrics();
         let ink = if running { pal.fg3 } else { pal.link }.to_css();
         assert!(frame.all_commands().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, size, line_height, color, .. }
-            if text == "Hand off now" && *size == meta.size && *line_height == meta.line_height
+            if text == "Hand off now" && *size == meta.size && *line_height == crate::ui::ButtonSize::Compact.height()
                 && *color == ink
         )), "{fixture}");
         let button = frame.hit_regions.iter().find(|hit| hit.id == "composer:handoff_now").expect("hand off button");

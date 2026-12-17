@@ -1,13 +1,13 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
-use vf_gpui::layout::Rect;
+use vf_gpui::layout::{InlineRow, Rect};
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::deck::DeckMenu;
 use crate::launchpad::{ModelResidency, draw_half_dot};
 use vf_harness_proto::session::SpeedTotals;
-use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{ButtonHit, ButtonKind, icon_button};
+use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole, truncate_end};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, icon_button, preset_chip};
 use crate::ui::{block_hits, hit};
 
 /// The model menu: catalog models with their residency, the selected model's efforts and the
@@ -399,53 +399,41 @@ fn draw_context_popover(
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
     crate::ui::input::track_marker(scene, pal, bar, tick_x, true);
 
-    let py = pop.y + 50.5;
-    scene.text(pop.x + 12.0, py + (22.0 - label_tm.line_height) * 0.5, "Hand off at", pal.fg3, label_tm.size,
-        label_tm.line_height, false, FontWeight::Regular, false, None);
-    let mut px = pop.x + 12.0 + measurer.measure_width("Hand off at", label_tm.size, false) + 8.0;
+    // One 22px row: every part is centered on the same line.
+    let now = ButtonSpec::new(
+        ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off).link_ink(),
+        "Hand off now",
+    ).meta();
+    let mut row = InlineRow::new(Rect::new(pop.x, pop.y + 50.0, pop.w, HANDOFF_ROW_H), 12.0, 6.0, 8.0);
+    let now_rect = row.take_right(now.width(measurer));
+    let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false));
+    crate::ui::label_in(scene, lead, "Hand off at", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+    let mut presets = InlineRow::new(row.rest(), 0.0, 0.0, 4.0);
     for val in [40u8, 60, 80] {
-        let pw = 34.0;
-        let pr = Rect::new(px, py, pw, 22.0);
-        let active = ctx.preset == val;
-        let id = format!("composer:set_handoff:{val}");
-        let hover = scene.motion(&id).hover;
-        if active {
-            scene.fill_rect(pr, pal.accent_soft, R_CHIP);
-        } else if hover > 0.0 {
-            scene.fill_rect(pr, pal.hover.faded(hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&id);
-        let (border, dashed) = if ctx.pending == Some(val) && !active {
-            (pal.active, true)
-        } else if active {
-            (pal.active, false)
+        let state = if ctx.preset == val {
+            PresetState::Active
+        } else if ctx.pending == Some(val) {
+            PresetState::Pending
         } else {
-            (pal.line, false)
+            PresetState::Idle
         };
-        scene.stroke_rect(pr, border, HAIRLINE, R_CHIP, dashed);
-        let lbl = format!("{val}%");
-        let lw = measurer.measure_width(&lbl, meta_tm.size, true);
-        let strong = active || ctx.pending == Some(val);
-        scene.text(pr.x + (pw - lw) * 0.5, pr.y + 4.5, &lbl, if strong { pal.accent_ink } else { pal.fg2 }, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        hit(scene, pr, "composer:set_handoff", val.to_string());
-        px += pw + 4.0;
+        preset_chip(scene, pal, presets.take_left(HANDOFF_PRESET_W), &format!("{val}%"), state,
+            ButtonHit::new("composer:set_handoff", val.to_string()));
     }
     // A text key needs no tooltip, so nothing covers the numbers above it.
-    let now_w = measurer.measure_width("Hand off now", label_tm.size, false) + 16.0;
-    let hr = Rect::new(pop.right() - 6.0 - now_w, py, now_w, 22.0);
-    let disabled = ctx.running || !ctx.hand_off;
     let now_hit = ButtonHit::new("composer:handoff_now", "");
     let now_hit = if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit };
-    let (face, _) = crate::ui::button_face(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(disabled), Some(now_hit));
-    let label = face.inset(8.0, (face.h - label_tm.line_height) * 0.5);
-    scene.label(label, "Hand off now", if disabled { pal.fg3 } else { pal.link }, label_tm.size,
-        label_tm.mono, FontWeight::Regular, TextAlign::Center);
+    now.render(scene, pal, measurer, now_rect, Some(now_hit));
 
     if let Some(line) = ctx.cache {
         draw_cache_line(scene, pal, measurer, pop, line);
     }
     draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
 }
+
+/// Height of the hand off row and width of each preset in it.
+const HANDOFF_ROW_H: f32 = 22.0;
+const HANDOFF_PRESET_W: f32 = 34.0;
 
 /// Height of the `Speed` group: the hairline, a header row and three rows.
 const SPEED_H: f32 = 88.0;
@@ -623,6 +611,59 @@ impl Clone for TickTween {
             state: std::cell::Cell::new(self.state.get()),
             reduced: std::cell::Cell::new(self.reduced.get()),
             dur_ms: self.dur_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::CachedTextMeasurer;
+
+    #[test]
+    fn hand_off_row_shares_one_line_and_centers_each_preset() {
+        let measurer = CachedTextMeasurer::new();
+        for (pal, dpr, pending) in [
+            (Palette2026::light(), 1.0, Some(80)), (Palette2026::light(), 2.0, None),
+            (Palette2026::dark(), 1.0, None), (Palette2026::dark(), 2.0, Some(40)),
+        ] {
+            let ctx = ContextPopover { window: Some(262_144), used: Some(19_000), fraction: 0.07, preset: 60, pending,
+                hand_off: true, ..Default::default() };
+            let mut scene = SceneBuilder::new(390.0, 844.0, dpr);
+            let mut plates = crate::ui::surface::Plates::default();
+            render_context_popover(&mut scene, &pal, &measurer, Rect::new(16.0, 780.0, 50.0, 28.0), &ctx, &mut plates);
+            let frame = scene.finish();
+            let commands: Vec<_> = frame.commands.iter().chain(&frame.overlay).collect();
+            let text = |label: &str| commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Text { text, x, y, line_height, color, align, .. } if text == label => {
+                    Some((*x, *y, *line_height, color.clone(), *align))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("{label} missing"));
+            let lead = text("Hand off at");
+            let now = text("Hand off now");
+            assert_eq!(now.3, pal.link.to_css(), "Hand off now keeps the link ink");
+            for label in ["40%", "60%", "80%", "Hand off now"] {
+                let (_, y, line_height, ..) = text(label);
+                assert_eq!((y, line_height), (lead.1, lead.2), "{label} shares the row line");
+            }
+            for label in ["40%", "60%", "80%"] {
+                let (x, y, line_height, _, align) = text(label);
+                assert_eq!(align, TextAlign::Center);
+                let frame = commands.iter().find_map(|cmd| match cmd {
+                    DrawCommand::StrokeRect { rect, width, .. }
+                        if rect.x - width <= x && x <= rect.x + rect.w + width && rect.y <= y + line_height * 0.5
+                            && y + line_height * 0.5 <= rect.y + rect.h => Some((*rect, *width)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{label} has no outline"));
+                let (outline, width) = frame;
+                // The outline is inset by half its width on odd device widths.
+                let half = (width * dpr).round() as i32 % 2;
+                let outer = outline.inset(-(half as f32) * 0.5 / dpr, -(half as f32) * 0.5 / dpr);
+                assert!((y + line_height * 0.5 - outer.center_y()).abs() <= 0.25, "{label} vertical {y} {outer:?}");
+                assert!((x - (outer.x + outer.w * 0.5)).abs() <= 0.25, "{label} horizontal {x} {outer:?}");
+            }
         }
     }
 }

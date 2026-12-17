@@ -1158,6 +1158,7 @@ impl SceneBuilder {
         weight: FontWeight,
         align: TextAlign,
     ) {
+        let rect = rect.snap(self.dpr);
         if color.a == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
@@ -1642,6 +1643,36 @@ mod tests {
                 if *x1 == x && x1 == x2 && *w == width));
             assert!(matches!(&frame.commands[3], DrawCommand::Line { x1: 4.0, y1: 4.0, x2: 20.0, y2: 20.0, width: 0.5, .. }));
         }
+    }
+
+    #[test]
+    fn label_shares_the_device_pixel_frame_of_fills_strokes_and_icons() {
+        let ink = Color::rgb(0, 0, 0);
+        for dpr in [1.0, 2.0] {
+            for rect in [Rect::new(10.5, 50.5, 34.0, 22.0), Rect::new(7.25, 6.5, 40.0, 26.0)] {
+                let mut scene = SceneBuilder::new(120.0, 120.0, dpr);
+                scene.fill_rect(rect, ink, 6.0);
+                scene.stroke_rect(rect, ink, 2.0, 6.0, false);
+                scene.icon(IconId::ChevDown, rect, ink, 1.5);
+                scene.label(rect, "60%", ink, 11.0, true, FontWeight::Regular, TextAlign::Center);
+                scene.label(rect, "60%", ink, 11.0, true, FontWeight::Regular, TextAlign::Left);
+                let frame = scene.finish();
+                let snapped = rect.snap(dpr);
+                let [DrawCommand::FillRect { rect: fill, .. }, DrawCommand::StrokeRect { rect: stroke, .. },
+                    DrawCommand::Icon { rect: icon, .. },
+                    DrawCommand::Text { x: center, y, line_height, max_width, .. },
+                    DrawCommand::Text { x: left, .. }] = frame.commands.as_slice()
+                else {
+                    panic!("unexpected commands {:?}", frame.commands);
+                };
+                assert_eq!((*fill, *stroke, *icon), (snapped, snapped, snapped), "dpr {dpr}");
+                assert_eq!((*left, *y, *line_height, *max_width), (snapped.x, snapped.y, snapped.h, Some(snapped.w)));
+                assert_eq!(*center, snapped.x + snapped.w * 0.5);
+            }
+        }
+        let mut scene = SceneBuilder::new(120.0, 120.0, 1.0);
+        scene.label(Rect::new(4.0, 4.0, 0.4, 16.0), "x", ink, 11.0, false, FontWeight::Regular, TextAlign::Left);
+        assert!(scene.finish().commands.is_empty());
     }
 
     #[test]

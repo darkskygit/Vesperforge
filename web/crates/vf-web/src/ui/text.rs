@@ -1,5 +1,5 @@
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::Color;
@@ -57,6 +57,21 @@ pub(super) fn icon_on_line(
         color,
         ICON_STROKE,
     );
+}
+
+/// Draws one line of text centered on the height of `rect`, the standard entry for text inside a
+/// single line control. `label` places text by its top edge for flowing lines.
+#[allow(clippy::too_many_arguments)]
+pub fn label_in(
+    scene: &mut SceneBuilder,
+    rect: Rect,
+    text: impl Into<String>,
+    color: Color,
+    tm: TypeMetrics,
+    weight: FontWeight,
+    align: TextAlign,
+) {
+    scene.label(rect, text, color, tm.size, tm.mono, weight, align);
 }
 
 /// Draws one line of text.
