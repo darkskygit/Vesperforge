@@ -2323,9 +2323,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         scheduleRender();
       }
       break;
-    case "set_glass":
-      setGlassMode(intent.mode);
-      break;
     case "sign_out":
       flushDrafts();
       requireSignIn(intentGeneration);

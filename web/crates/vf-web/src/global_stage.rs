@@ -11,7 +11,7 @@ use vf_harness_proto::{events::ServiceHealthView, ext::Origin};
 
 use crate::{
     app::VfWebApp,
-    state::{ClientState, GlassPreference, PluginRegistration, ThemePreference},
+    state::{ClientState, PluginRegistration, ThemePreference},
     tokens::{
         PHONE_BREAKPOINT, PROSE_MAX_W, Palette2026, RectExt, TypeRole, pointer_size, truncate_end,
     },
@@ -687,7 +687,6 @@ fn general(
         ThemePreference::Light => 1,
         ThemePreference::Dark => 2,
     };
-    let glass = usize::from(app.state.glass_preference == GlassPreference::Solid);
     let mut preference = |title, choices: &[(&str, &str)], selected, action| {
         let row = Rect { y, h, ..column };
         line(scene, row, title, pal.fg1, FontWeight::Medium);
@@ -712,12 +711,6 @@ fn general(
         &[("System", "system"), ("Light", "light"), ("Dark", "dark")],
         theme,
         "ring0:set_theme",
-    );
-    preference(
-        "Glass",
-        &[("Auto", "auto"), ("Solid", "solid")],
-        glass,
-        "ring0:set_glass",
     );
     let row = Rect { y, h, ..column };
     line(scene, row, "Notify when away", pal.fg1, FontWeight::Medium);

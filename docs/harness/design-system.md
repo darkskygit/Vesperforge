@@ -16,7 +16,7 @@ Interaction density, foldable tool cards and branch navigation take cues from ex
 
 ## 2. Palette
 
-The palette is neutral. Brand blue marks the primary action, running activity, progress, focus and active values. Amber means a person must act, red means something failed and green means an explicit pass. Row selection and hover use neutral grays. Surfaces, the topbar, the rail and the run dock are solid. Menus and panels also use solid plates by default. General settings offers Auto for surfaces that support glass. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
+The palette is neutral. Brand blue marks the primary action, running activity, progress, focus and active values. Amber means a person must act, red means something failed and green means an explicit pass. Row selection and hover use neutral grays. Surfaces, the topbar, the rail and the run dock are solid. Menus and panels also use solid plates. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
 
 | Color | Used only for |
 |---|---|
@@ -346,7 +346,7 @@ top bar keeps the shield. The list scrolls independently of the fixed rows.
 
 A global page takes the central and right stage. Its topbar shows the sidebar key, page owner, top-level tabs, search and the host menu. Phones put search in the rail and tabs in a second 44 px row. Tabs use the page overflow menu when space is short. The return row below the topbar shows the originating session and its current run state. Click it, press Esc with no surface or text field active, or use browser Back to return to the same session, branch, scroll position and inspector. The session stream stays connected. An archived origin no longer appears. The page and session addresses can share a URL.
 
-General shows Theme, Glass and Notify when away. Glass defaults to Solid. Auto uses the backdrop where supported and keeps the plate opaque when the browser requests reduced transparency. Plugins shows Everywhere and the originating workspace, with status, version, a short hash, capabilities and manage actions. Center settings and form rows in the 680 px reading column. A page action that replaces draft text offers Undo for six seconds. A primary Compose action with a session origin also offers In new session.
+General shows Theme and Notify when away. Plugins shows Everywhere and the originating workspace, with status, version, a short hash, capabilities and manage actions. Center settings and form rows in the 680 px reading column. A page action that replaces draft text offers Undo for six seconds. A primary Compose action with a session origin also offers In new session.
 
 ## 8. Ring 0 host islands and plugin health
 

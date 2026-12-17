@@ -3618,20 +3618,6 @@ fn signout_keeps_draft_and_fences_stream() {
     assert_eq!(theme_proj["kind"], "set_theme");
     assert_eq!(theme_proj["preference"], "dark");
 
-    use crate::state::GlassPreference;
-    assert_eq!(app.state.glass_preference, GlassPreference::Solid);
-    for (mode, preference) in [("auto", GlassPreference::Auto), ("solid", GlassPreference::Solid)] {
-        let mut glass_intents = Vec::new();
-        app.handle_hit_action("ring0:set_glass", mode, &mut glass_intents);
-        assert_eq!(app.state.glass_preference, preference);
-        assert_eq!(glass_intents.len(), 1);
-        let glass_proj = glass_intents[0]
-            .project(&mut app.state)
-            .unwrap_or_else(|e| panic!("project glass: {e}"));
-        assert_eq!(glass_proj["kind"], "set_glass");
-        assert_eq!(glass_proj["mode"], mode);
-    }
-
     // 3. Sign out preserves the active composer draft and fences stale SSE events.
     app.dispatch_ui_event(UiEvent::ComposerInput {
         text: "Unsent draft that must survive sign-out and 401".to_owned(),

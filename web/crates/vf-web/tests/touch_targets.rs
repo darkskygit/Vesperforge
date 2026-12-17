@@ -286,7 +286,7 @@ fn pg8_coarse_pointer_targets() {
             "global-page-return" => &["global:return", "view:compose_new"],
             "global-rail-eight" | "global-rail-more" => &["global:plugin", "global:more", "global:settings"],
             "global-rail-one" | "global-rail-three" => &["global:plugin", "global:settings"],
-            "global-settings-general" => &["ring0:set_theme", "ring0:set_glass", "ring0:toggle_notify_away"],
+            "global-settings-general" => &["ring0:set_theme", "ring0:toggle_notify_away"],
             "global-settings-menu" => &["ring0:all_plugins"],
             "global-workbench" => &["view:fold", "view:menu", "view:button"],
             "global-workbench-folded" => &["view:fold"],

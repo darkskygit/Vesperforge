@@ -345,15 +345,6 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// User-selected floating surface material in Settings.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlassPreference {
-    Auto,
-    #[default]
-    Solid,
-}
-
 /// Prompt usage includes uncached input and both cache counts.
 pub(crate) fn prompt_token_total(input: Option<u64>, read: Option<u64>, write: Option<u64>) -> u64 {
     input.unwrap_or(0)
@@ -828,9 +819,6 @@ pub enum ClientIntent {
     SetTheme {
         preference: ThemePreference,
     },
-    SetGlass {
-        mode: GlassPreference,
-    },
     SignOut,
     ReconnectStream,
     OpenTeam {
@@ -1129,12 +1117,6 @@ impl ClientIntent {
                 return Ok(json!({
                     "kind": "set_theme",
                     "preference": preference,
-                }));
-            }
-            Self::SetGlass { mode } => {
-                return Ok(json!({
-                    "kind": "set_glass",
-                    "mode": mode,
                 }));
             }
             Self::SignOut => {
@@ -1484,7 +1466,6 @@ pub struct ClientState {
     pub can_sign_out: bool,
     pub member_view: Option<MemberDetailMeta>,
     pub theme_preference: ThemePreference,
-    pub glass_preference: GlassPreference,
     /// Show a system notification when a run needs the reader or ends while the page is hidden.
     pub notify_when_away: bool,
     pub stream_fenced: bool,
@@ -1616,7 +1597,6 @@ impl ClientState {
             can_sign_out: false,
             member_view: None,
             theme_preference: ThemePreference::System,
-            glass_preference: GlassPreference::default(),
             notify_when_away: false,
             stream_fenced: false,
             connection: ConnectionStatus::LoadingHistory,

@@ -1638,14 +1638,6 @@ impl VfWebApp {
                 self.state.notify_when_away = enabled;
                 intents.push(ClientIntent::SetNotifyAway { enabled });
             }
-            "ring0:set_glass" => {
-                let mode = match payload {
-                    "solid" => crate::state::GlassPreference::Solid,
-                    _ => crate::state::GlassPreference::Auto,
-                };
-                self.state.glass_preference = mode;
-                intents.push(ClientIntent::SetGlass { mode });
-            }
             "ring0:sign_out" => {
                 if self.state.can_sign_out {
                     self.host_menu_open = false;
