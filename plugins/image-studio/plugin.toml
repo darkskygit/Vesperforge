@@ -103,7 +103,8 @@ children = [
 [[view.spec.sidebar]]
 kind = "section"
 children = [
-  { kind = "field", label = "Model", control = { kind = "choice", value = "$doc.workbench.controls.selected", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"model\", \"value\", $local.value)" }, options_source = "$doc.workbench.controls.options", clearable = true }, modified = "$doc.workbench.draft.param_overrides.model != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"model\")" } },
+  { kind = "caption", label = "Model", value = "{$doc.workbench.controls.single_model}", when = "$doc.workbench.controls.single_model != null" },
+  { kind = "field", label = "Model", when = "$doc.workbench.controls.single_model == null", control = { kind = "choice", value = "$doc.workbench.controls.selected", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"model\", \"value\", $local.value)" }, options_source = "$doc.workbench.controls.options", clearable = true }, modified = "$doc.workbench.draft.param_overrides.model != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"model\")" } },
 ]
 modified = "$doc.workbench.draft.param_overrides.model != null"
 
@@ -117,8 +118,7 @@ modified = "$doc.workbench.adapters_modified"
 when = "$doc.workbench.controls.supports_loras"
 children = [
   { kind = "list", source = "$doc.workbench.adapter_rows", templates = [{ kind = "item", title = "{$item.label}", subtitle = "{$item.file}", when = "$item.row_kind == \"controls\"", actions = [{ kind = "toggle", value = "$item.enabled", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"enabled\", $local.value))" } }, { kind = "number", value = "$item.scale", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"scale\", $local.value))" }, step = 0.05, unit = "Scale" }, { kind = "button", label = "Reset adapter", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_adapter\", \"file\", $item.file)" }, icon = "undo", when = "$item.modified" }] }, { kind = "caption", label = "From", value = "{$item.source_summary}", when = "$item.row_kind == \"sources\"" }, { kind = "field", label = "", control = { kind = "choice", value = "$item.active_sets", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"use_sets\", $local.value))" }, options_source = "$item.set_options", multiple = true }, when = "$item.row_kind == \"words\"" }], key = "$item.key", group_by = "$item.file", surface = "card" },
-  { kind = "input", value = "$doc.workbench.adapter_browse.query", placeholder = "Search adapter files", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"create\", \"value\", $local.value)" }, when = "$doc.workbench.adapter_browse.searchable && $local.add_adapter" },
-  { kind = "field", label = "", control = { kind = "choice", value = "\"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $local.value, \"value\", object(\"enabled\", true))" }, options_source = "$doc.workbench.adapter_options", placeholder = "Choose a file", footer_actions = [{ kind = "button", label = "Previous files", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"create\", \"value\", $doc.workbench.adapter_browse.previous)" }, when = "$doc.workbench.adapter_browse.previous != null" }, { kind = "button", label = "More files", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"create\", \"value\", $doc.workbench.adapter_browse.next)" }, when = "$doc.workbench.adapter_browse.next != null" }] }, when = "$local.add_adapter" },
+  { kind = "field", label = "", control = { kind = "choice", value = "\"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_adapter\", \"file\", $local.value, \"value\", object(\"enabled\", true))" }, options_source = "$doc.workbench.adapter_options", placeholder = "Choose a file" }, when = "$local.add_adapter" },
 ]
 actions = [
   { kind = "button", label = "+ Add adapter", variant = "ghost", action = { kind = "set_local", key = "add_adapter", value = "!$local.add_adapter" } },
@@ -128,8 +128,8 @@ actions = [
 kind = "section"
 children = [
   { kind = "field", label = "Size", control = { kind = "choice", value = "$doc.workbench.controls.size_choice", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_size\", \"value\", $local.value)" }, options_source = "$doc.workbench.controls.aspect_options" } },
-  { kind = "field", label = "Width", control = { kind = "number", value = "$doc.workbench.controls.params.width", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"width\", \"value\", $local.value)" }, min = 1, max = 8192, step = 1, clearable = true, unit = "px" }, when = "$doc.workbench.controls.size_choice == \"Custom\"", modified = "$doc.workbench.draft.param_overrides.width != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"width\")" } },
-  { kind = "field", label = "Height", control = { kind = "number", value = "$doc.workbench.controls.params.height", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"height\", \"value\", $local.value)" }, min = 1, max = 8192, step = 1, clearable = true, unit = "px" }, when = "$doc.workbench.controls.size_choice == \"Custom\"", modified = "$doc.workbench.draft.param_overrides.height != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"height\")" } },
+  { kind = "field", label = "", control = { kind = "number", value = "$doc.workbench.controls.params.width", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"width\", \"value\", $local.value)" }, min = 1, max = 8192, step = 1, clearable = true }, when = "$doc.workbench.controls.size_choice == \"Custom\"", modified = "$doc.workbench.draft.param_overrides.width != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"width\")" } },
+  { kind = "field", label = "×", control = { kind = "number", value = "$doc.workbench.controls.params.height", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"height\", \"value\", $local.value)" }, min = 1, max = 8192, step = 1, clearable = true, unit = "px" }, when = "$doc.workbench.controls.size_choice == \"Custom\"", modified = "$doc.workbench.draft.param_overrides.height != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"height\")" } },
 ]
 
 [[view.spec.sidebar]]
@@ -157,7 +157,7 @@ when = "$doc.workbench.draft.mode == \"single\""
 [[view.spec.sidebar]]
 kind = "section"
 children = [
-  { kind = "field", label = "Upscale", control = { kind = "choice", value = "$doc.workbench.controls.params.upscale", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"upscale\", \"value\", $local.value)" }, options_source = "$doc.workbench.controls.upscale_options", clearable = true }, modified = "$doc.workbench.draft.param_overrides.upscale != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"upscale\")" } },
+  { kind = "field", label = "Upscale", control = { kind = "choice", value = "$doc.workbench.controls.params.upscale", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"set_param\", \"field\", \"upscale\", \"value\", $local.value)" }, options_source = "$doc.workbench.controls.upscale_options" }, modified = "$doc.workbench.draft.param_overrides.upscale != null", on_reset = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"reset_param\", \"field\", \"upscale\")" } },
 ]
 
 [[view.spec.sections]]
@@ -167,7 +167,7 @@ actions = [
   { kind = "button", label = "Compare", variant = "ghost", action = { kind = "open", target = { kind = "viewer", hashes = "take($doc.media[0].attachments, 4)", index = "0", compare = true } }, when = "$doc.media[0].attachments != null && len($doc.media[0].attachments) >= 2" },
 ]
 children = [
-  { kind = "list", source = "flat_map(take($doc.media, 16), $item.attachments)", template = { kind = "item", title = "#{$item.meta.ordinal}", subtitle = "{$item.meta.provenance.cell_label}", image = "{$item.blob_hash}", action = { kind = "open", target = { kind = "page", id = "image", param = "{$item.blob_hash}" } } }, key = "$item.meta.ordinal", group_by = "$item.meta.provenance.group", group_meta = "$item.meta.provenance.group_meta != null ? $item.meta.provenance.group_meta : ($item.meta.result.seed != null ? `seed ${$item.meta.result.seed}` : \"\")", layout = "tiles", empty = "No results" },
+  { kind = "list", source = "flat_map(take($doc.media, 16), $item.attachments)", template = { kind = "item", title = "#{$item.meta.ordinal}", subtitle = "{$item.meta.provenance.cell_label}", image = "{$item.blob_hash}", action = { kind = "open", target = { kind = "page", id = "image", param = "{$item.blob_hash}" } } }, key = "$item.meta.ordinal", group_by = "$item.meta.provenance.group", group_meta = "$item.meta.provenance.group_meta != null ? $item.meta.provenance.group_meta : ($item.meta.result.seed != null ? `seed ${$item.meta.result.seed}` : \"\")", layout = "hero_tiles", empty = "No results" },
 ]
 
 [[view]]
@@ -209,7 +209,7 @@ data = { library = "state.library", changes = "state.changes", change = "state.c
 [[view.spec.sidebar]]
 kind = "section"
 children = [
-  { kind = "item", title = "Recent changes", value = "{len($doc.changes)}", selected = "$doc.change.recent || $doc.change.title != null", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"show_changes\")" } },
+  { kind = "item", title = "Recent changes", value = "{len($doc.changes)}", selected = "($doc.change.recent || $doc.change.title != null) && ($doc.viewport.split == true || $doc.change.auto != true)", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"show_changes\")" } },
 ]
 
 [[view.spec.sidebar]]
@@ -220,7 +220,7 @@ actions = [
   { kind = "button", label = "Cancel", variant = "ghost", action = { kind = "set_local", key = "new_recipe", value = "false" }, icon = "x", when = "$local.new_recipe" },
 ]
 children = [
-  { kind = "list", source = "$doc.library.recipes", key = "$item.key", templates = [{ kind = "item", title = "{$item.label}", selected = "$item.key == $doc.detail.key", value = "{$item.count}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open\", \"value\", object(\"target\", \"recipe\", \"path\", $item.key))" }, when = "$doc.viewport.split == true" }, { kind = "item", title = "{$item.label}", selected = "$item.key == $doc.detail.key", value = "{$item.count}", action = { kind = "open", target = { kind = "page", id = "library-asset", param = "{$item.route}" } }, when = "$doc.viewport.split != true" }], empty = "No recipes yet" },
+  { kind = "list", source = "$doc.library.recipes", key = "$item.key", templates = [{ kind = "item", title = "{$item.label}", selected = "$item.key == $doc.detail.key", value = "{$item.count}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open\", \"value\", object(\"target\", \"recipe\", \"path\", $item.key))" }, when = "$doc.viewport.split == true" }, { kind = "item", title = "{$item.label}", selected = "$item.key == $doc.detail.key && $doc.detail.auto != true", value = "{$item.count}", action = { kind = "open", target = { kind = "page", id = "library-asset", param = "{$item.route}" } }, when = "$doc.viewport.split != true" }], empty = "No recipes yet" },
   { kind = "input", value = "\"\"", placeholder = "Recipe name", on_submit = { kind = "invoke", tool = "studio.save", args = "object(\"target\", \"recipe\", \"recipe\", object(\"name\", $local.value))" }, when = "$local.new_recipe" },
 ]
 
@@ -244,10 +244,9 @@ actions = [
   { kind = "button", label = "Cancel", variant = "ghost", action = { kind = "set_local", key = "new_adapter", value = "false" }, icon = "x", when = "$local.new_adapter" },
 ]
 children = [
-  { kind = "list", source = "$doc.library.adapters", key = "$item.key", templates = [{ kind = "item", title = "{$item.label}", selected = "$item.file == $doc.detail.file", value = "{$item.references} uses",  action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open\", \"value\", object(\"target\", \"adapter\", \"path\", $item.key))" }, when = "$doc.viewport.split == true" }, { kind = "item", title = "{$item.label}", selected = "$item.file == $doc.detail.file", value = "{$item.references} uses",  action = { kind = "open", target = { kind = "page", id = "library-asset", param = "{$item.route}" } }, when = "$doc.viewport.split != true" }] },
-  { kind = "item", title = "Previous files", when = "$doc.library.adapter_browse.previous != null", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"library\", \"value\", $doc.library.adapter_browse.previous)" } },
-  { kind = "item", title = "More files", when = "$doc.library.adapter_browse.next != null", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"library\", \"value\", $doc.library.adapter_browse.next)" } },
-  { kind = "input", value = "$doc.library.adapter_browse.query", placeholder = "Search adapter files", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"browse_adapters\", \"target\", \"library\", \"value\", $local.value)" }, when = "$doc.library.adapter_browse.searchable" },
+  { kind = "list", source = "$doc.library.adapters", key = "$item.key", templates = [{ kind = "item", title = "{$item.label}", selected = "$item.file == $doc.detail.file", value = "{$item.uses}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open\", \"value\", object(\"target\", \"adapter\", \"path\", $item.key))" }, when = "$doc.viewport.split == true" }, { kind = "item", title = "{$item.label}", selected = "$item.file == $doc.detail.file", value = "{$item.uses}", action = { kind = "open", target = { kind = "page", id = "library-asset", param = "{$item.route}" } }, when = "$doc.viewport.split != true" }] },
+  { kind = "item", title = "All files", value = "{$doc.library.adapter_total}", selected = "$doc.change.files == true", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"show_files\")" }, when = "$doc.viewport.split == true" },
+  { kind = "item", title = "All files", value = "{$doc.library.adapter_total}", action = { kind = "open", target = { kind = "page", id = "library-asset", param = "all-adapters" } }, when = "$doc.viewport.split != true" },
   { kind = "input", value = "\"\"", placeholder = "Adapter file", on_submit = { kind = "invoke", tool = "studio.save", args = "object(\"target\", \"adapter\", \"adapter\", object(\"file\", $local.value))" }, when = "$local.new_adapter" },
 ]
 
@@ -255,7 +254,7 @@ children = [
 kind = "section"
 title = "Recent changes"
 emphasis = "title"
-when = "$doc.change.recent"
+when = "$doc.change.recent && ($doc.viewport.split == true || $doc.change.auto != true)"
 children = [
   { kind = "list", source = "$doc.changes", templates = [{ kind = "text", label = "{$item.path}", value = "$item.diff" }], key = "$item.id", empty = "No recent changes" },
   { kind = "list", source = "filter($doc.changes, $item.undo_available)", template = { kind = "item", title = "{$item.path}", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open_change\", \"value\", $item.id)" }, actions = [{ kind = "button", label = "Undo", variant = "ghost", action = { kind = "invoke", tool = "studio.save", args = "object(\"target\", \"undo\", \"change_id\", $item.id)" } }] }, key = "$item.id" },
@@ -304,7 +303,7 @@ children = [
     { kind = "field", label = "", when = "$item.row_kind == \"mode\"", control = { kind = "choice", value = "$item.words_mode", options = [{ value = "default", label = "Default words" }, { value = "weights", label = "Weights only" }, { value = "custom", label = "Choose" }], on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"edit_attached_adapter\", \"file\", $item.file, \"field\", \"words_mode\", \"value\", $local.value)" } } },
     { kind = "field", label = "", when = "$item.row_kind == \"words\"", control = { kind = "choice", value = "$item.active_sets", multiple = true, options_source = "$item.set_options", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"edit_attached_adapter\", \"file\", $item.file, \"field\", \"sets\", \"value\", $local.value)" } } }
   ] },
-  { kind = "field", label = "+ Add adapter", control = { kind = "choice", value = "\"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"attach_adapter\", \"value\", $local.value)" }, options_source = "$doc.workbench.adapter_options", placeholder = "Choose a file" }, when = "$doc.detail.target == \"item\" || $doc.detail.target == \"recipe\"" },
+  { kind = "field", label = "+ Add adapter", control = { kind = "choice", value = "\"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"attach_adapter\", \"value\", $local.value)" }, options_source = "$doc.detail.adapter_options", placeholder = "Choose a file" }, when = "$doc.detail.target == \"item\" || $doc.detail.target == \"recipe\"" },
   { kind = "field", label = "+ Add slot", control = { kind = "choice", value = "\"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"add_mount\", \"value\", $local.value)" }, options_source = "$doc.detail.shared_options", placeholder = "Choose a slot" }, when = "$doc.detail.target == \"recipe\" || $doc.detail.target == \"item\"" },
   { kind = "caption", label = "Used by", value = "{$doc.detail.used_in}", when = "$doc.detail.used_in != \"\" && $doc.detail.used_in != null" },
   { kind = "caption", label = "File", value = "{$doc.detail.file}", when = "$doc.detail.target == \"adapter\"" },
@@ -316,7 +315,7 @@ children = [
   { kind = "notice", text = "Review deletion", tone = "warning", when = "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\"", actions = [{ kind = "button", label = "Delete…", variant = "ghost", action = { kind = "invoke", tool = "studio.delete", args = "object(\"target\", $doc.preview.target, \"path\", $doc.preview.path)" } }] },
   { kind = "text", value = "$doc.preview.content", when = "$doc.preview.path == $doc.detail.path || $doc.preview.target == \"adapter_set\"" },
 ]
-when = "$doc.detail.target != null"
+when = "$doc.detail.target != null && ($doc.viewport.split == true || $doc.detail.auto != true)"
 actions = [
   { kind = "button", label = "Rename", variant = "ghost", action = { kind = "set_local", key = "rename", value = "!$local.rename" }, icon = "pencil" },
   { kind = "button", label = "Use in Create", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"switch\", \"value\", $doc.detail.key)" }, when = "$doc.detail.target == \"recipe\"" },
@@ -336,9 +335,26 @@ children = [
   { kind = "field", label = "New word group", control = { kind = "input", value = "\"\"", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"new_group\", \"value\", $local.value)" }, placeholder = "Group name" }, when = "$doc.detail.target == \"adapter\"" },
 ]
 
+[[view.spec.sections]]
+kind = "section"
+title = "All files"
+emphasis = "title"
+when = "$doc.change.files == true"
+children = [
+  { kind = "input", value = "$local.file_query != null ? $local.file_query : \"\"", placeholder = "Search adapter files", on_change = { kind = "set_local", key = "file_query" }, on_submit = { kind = "set_local", key = "file_query" } },
+  { kind = "list", source = "$local.file_query == null || $local.file_query == \"\" ? $doc.library.files : filter($doc.library.files, contains(lower($item.file), lower($local.file_query)))", key = "$item.file", templates = [{ kind = "item", title = "{$item.file}", value = "{$item.uses}", selected = "$item.file == $doc.detail.file", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"open\", \"value\", object(\"target\", \"adapter\", \"path\", $item.file))" } }], empty = "No matching files" },
+]
+
+[[view.spec.sections]]
+kind = "section"
+when = "$doc.viewport.split == true && $doc.detail.target == null && $doc.change.recent != true && $doc.change.title == null && $doc.change.files != true"
+children = [
+  { kind = "list", source = "filter($doc.library.recipes, false)", template = { kind = "item", title = "{$item.label}" }, layout = "tiles", empty = "Select or create a recipe" },
+]
+
 [[view]]
 id = "library-asset"
-title = "Asset"
+title = "{$doc.library == null ? \"Asset\" : ($doc.asset == \"all-adapters\" ? \"All files\" : (filter($doc.library.recipes, $item.route == $doc.asset)[0] != null ? filter($doc.library.recipes, $item.route == $doc.asset)[0].label : (filter($doc.library.slots, $item.route == $doc.asset)[0] != null ? filter($doc.library.slots, $item.route == $doc.asset)[0].label : (filter($doc.library.adapters, $item.route == $doc.asset)[0] != null ? filter($doc.library.adapters, $item.route == $doc.asset)[0].label : (filter($doc.library.files, $item.route == $doc.asset)[0] != null ? filter($doc.library.files, $item.route == $doc.asset)[0].file : \"\")))))}"
 kind = "spec"
 param = "asset"
 data = { library = "state.library", preview = "state.delete_preview" }
@@ -385,6 +401,23 @@ children = [
   { kind = "caption", label = "References", value = "{filter($doc.library.adapters, $item.route == $doc.asset)[0].references}" },
   { kind = "notice", tone = "warning", text = "Checksum updated on disk", when = "filter($doc.library.adapters, $item.route == $doc.asset)[0].checksum_changed", actions = [{ kind = "button", label = "OK", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"acknowledge\", \"id\", filter($doc.library.adapters, $item.route == $doc.asset)[0].key)" } }] },
   { kind = "notice", tone = "error", text = "Adapter file is missing", when = "filter($doc.library.adapters, $item.route == $doc.asset)[0].missing", actions = [{ kind = "button", label = "Relink…", when = "filter($doc.library.adapters, $item.route == $doc.asset)[0].relink != null", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"relink\", \"id\", filter($doc.library.adapters, $item.route == $doc.asset)[0].key, \"value\", filter($doc.library.adapters, $item.route == $doc.asset)[0].relink)" } }] },
+]
+
+[[view.spec.sections]]
+kind = "section"
+title = "{filter($doc.library.files, $item.route == $doc.asset)[0].file}"
+when = "$doc.library.files != null && filter($doc.library.adapters, $item.route == $doc.asset)[0] == null && filter($doc.library.files, $item.route == $doc.asset)[0] != null"
+children = [
+  { kind = "caption", label = "File", value = "{filter($doc.library.files, $item.route == $doc.asset)[0].file}" },
+  { kind = "field", label = "Default scale", control = { kind = "number", value = "1", step = 0.05, on_change = { kind = "invoke", tool = "studio.save", args = "object(\"target\", \"adapter\", \"adapter\", object(\"file\", filter($doc.library.files, $item.route == $doc.asset)[0].file, \"default_scale\", $local.value))" } } },
+]
+
+[[view.spec.sections]]
+kind = "section"
+when = "$doc.asset == \"all-adapters\""
+children = [
+  { kind = "input", value = "$local.file_query != null ? $local.file_query : \"\"", placeholder = "Search adapter files", on_change = { kind = "set_local", key = "file_query" }, on_submit = { kind = "set_local", key = "file_query" } },
+  { kind = "list", source = "$local.file_query == null || $local.file_query == \"\" ? $doc.library.files : filter($doc.library.files, contains(lower($item.file), lower($local.file_query)))", key = "$item.file", templates = [{ kind = "item", title = "{$item.file}", value = "{$item.uses}", action = { kind = "open", target = { kind = "page", id = "library-asset", param = "{$item.route}" } } }], empty = "No matching files" },
 ]
 
 [[view.spec.sections]]
@@ -442,8 +475,8 @@ kind = "section"
 lead = { kind = "choice", value = "$doc.gallery.kept ? \"kept\" : \"all\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_filter\", \"field\", \"kept\", \"value\", $local.value == \"kept\")" }, options = [{ value = "all", label = "All" }, { value = "kept", label = "Kept" }] }
 summary = "{($doc.gallery.kept || $doc.gallery.recipe || $doc.gallery.model) && $doc.gallery.images != null ? `${len($doc.gallery.images)} images` : ($doc.gallery.live_count == ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0) ? `${$doc.gallery.total_count} images` : ($doc.gallery.images != null ? `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} recent, ${len($doc.gallery.images)} older` : `${($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0)} images`))}"
 actions = [
-  { kind = "choice", value = "$doc.gallery.recipe", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_filter\", \"field\", \"recipe\", \"value\", $local.value)" }, options_source = "$doc.workbench.gallery_recipes", placeholder = "Recipe" },
-  { kind = "choice", value = "$doc.gallery.model", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_filter\", \"field\", \"model\", \"value\", $local.value)" }, options_source = "$doc.workbench.gallery_models", placeholder = "Model" },
+  { kind = "choice", value = "$doc.gallery.recipe != null ? $doc.gallery.recipe : \"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_filter\", \"field\", \"recipe\", \"value\", $local.value)" }, options_source = "$doc.workbench.gallery_recipes", placeholder = "Recipe" },
+  { kind = "choice", value = "$doc.gallery.model != null ? $doc.gallery.model : \"\"", on_change = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_filter\", \"field\", \"model\", \"value\", $local.value)" }, options_source = "$doc.workbench.gallery_models", placeholder = "Model" },
   { kind = "button", label = "Load older", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"gallery_more\", \"value\", object(\"before_ms\", sort(sort($doc.media, \"call_node_id\", \"asc\"), \"created_ms\", \"asc\")[0].created_ms, \"before_node_id\", sort(sort($doc.media, \"call_node_id\", \"asc\"), \"created_ms\", \"asc\")[0].call_node_id), \"count\", ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0))" }, when = "!($doc.gallery.kept || $doc.gallery.recipe || $doc.gallery.model) && $doc.gallery.images == null && $doc.media != null && len($doc.media) == 64" },
 ]
 
@@ -484,13 +517,13 @@ actions = [
 
 [[view]]
 id = "image"
-title = "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal != null ? `Gallery / #${($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}` : \"Gallery\"}"
+title = "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal != null ? `#${($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}` : \"\"}"
 kind = "spec"
 param = "hash"
 data = { media = "receipts.media", older = "state.gallery", image = "state.image" }
 
 [view.spec.footer]
-summary = "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}"
+summary = ""
 primary = { kind = "button", label = "Use settings", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"use_settings\", \"image\", $doc.hash)" }, disabled = "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation == \"upscale\"", primary = true }
 secondary = [
   { kind = "button", label = "Vary", variant = "ghost", action = { kind = "run", tool = "studio.generate", summary = "Vary image", args = "object(\"vary_of\", $doc.hash)" }, disabled = "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation == \"upscale\"" },
@@ -499,15 +532,15 @@ secondary = [
 
 [[view.spec.sidebar]]
 kind = "section"
-title = "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}"
+title = "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name : \"Image\"}"
 emphasis = "title"
-summary = "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).width} × {($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).height}"
+summary = "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}"
 actions = [
   { kind = "button", label = "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).pinned ? \"Unkeep\" : \"Keep\"}", variant = "ghost", icon = "star", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"keep_image\", \"image\", $doc.hash, \"value\", !($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).pinned)" } },
   { kind = "button", label = "Compare", variant = "ghost", action = { kind = "open", target = { kind = "viewer", hashes = "take(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null).attachments, 4)", index = "0", compare = true } }, when = "($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null && len(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null).attachments) >= 2" },
 ]
 children = [
-  { kind = "caption", label = "Conversation", value = "", when = "(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id != null", action = { kind = "open", target = { kind = "node", id = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id}", session = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).session_uid}", branch = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).branch_id}" } } },
+  { kind = "caption", label = "Conversation", value = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != null && (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != \"\" ? (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title : \"New session\"}", when = "(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id != null", action = { kind = "open", target = { kind = "node", id = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id}", session = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).session_uid}", branch = "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).branch_id}" } } },
 ]
 
 [[view.spec.sidebar]]
@@ -557,11 +590,9 @@ children = [
 
 [[view.spec.sidebar]]
 kind = "section"
-actions = [
-  { kind = "button", label = "Replay exactly", variant = "ghost", action = { kind = "run", tool = "studio.generate", summary = "Replay image", args = "object(\"replay_of\", $doc.hash)" }, when = "!($doc.image.blob_hash == $doc.hash) || $doc.image.replay_available" },
-  { kind = "button", label = "Save as recipe…", variant = "ghost", action = { kind = "set_local", key = "save_recipe", value = "!$local.save_recipe" }, when = "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation != \"upscale\"" },
-]
 children = [
+  { kind = "field", label = "", control = { kind = "button", label = "Replay exactly", variant = "ghost", action = { kind = "run", tool = "studio.generate", summary = "Replay image", args = "object(\"replay_of\", $doc.hash)" } }, when = "!($doc.image.blob_hash == $doc.hash) || $doc.image.replay_available" },
+  { kind = "field", label = "", control = { kind = "button", label = "Save as recipe…", variant = "ghost", action = { kind = "set_local", key = "save_recipe", value = "!$local.save_recipe" } }, when = "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation != \"upscale\"" },
   { kind = "input", value = "\"\"", placeholder = "Recipe name", on_submit = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"save_as_recipe\", \"image\", $doc.hash, \"value\", $local.value)" }, when = "$local.save_recipe" },
 ]
 

@@ -63,11 +63,10 @@ function reset() {
   fixture.countBatches = 0
   selectedDetail = null
   selectedChange = false
+  autoSelect = true
   olderGallery = null
   galleryFilters = { kept: false, recipe: "", model: "" }
   gallerySelection.clear()
-  Object.assign(adapterBrowser.create, { query: "", page: 0 })
-  Object.assign(adapterBrowser.library, { query: "", page: 0 })
   fixture.catalog = { models: [
     { id: "image-a", family: "full", kind: "image", default: true, image_capabilities: {
       steps: { default: 24, min: 1, max: 50 }, cfg: { default: 4, min: 0, max: 15 }, samplers: ["euler", "er_sde"],
@@ -318,10 +317,10 @@ test("the footer shows the only blocker verbatim and counts multiple blockers", 
 test("sampling summary fills omitted planner values from the active model", () => {
   composition()
   wb("refresh")
-  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4, euler")
+  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4.0, euler")
   fixture.planIssues = [{ severity: "error", pointer: "/steps", message: "Invalid options" }]
   wb("refresh")
-  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4, euler")
+  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4.0, euler")
 })
 test("four layers, placement, top-level clauses and multi selection follow definition order", () => {
   composition()
@@ -817,18 +816,170 @@ test("Older image details retain frozen multi-picks and Keep state", () => {
   wb("keep_image", {image:hash,value:true})
   eq(fixture.state.gallery.images[0].pinned, true)
 })
-test("adapter catalog search can reach files beyond the first page", () => {
+function realScaleLibrary() {
   reset()
-  fixture.catalog.loras = Array.from({ length: 300 }, (_, index) => ({
-    name: `file-${String(index).padStart(3, "0")}.safetensors`, model: "image-a",
-  }))
+  fixture.catalog.loras = [
+    ...Array.from({ length: 256 }, (_, index) => ({ name: `catalog-${String(index).padStart(3, "0")}.safetensors`, model: "image-a" })),
+    { name: "r12-style.safetensors", model: "image-a", sha256: "r12" },
+  ]
+  put("recipes", "r12-harbor", { schema: 1, id: "r12-harbor", name: "R12 Harbor", model: "image-a",
+    prefix: { positive: "harbor", loras: [{ file: "r12-style.safetensors", scale: 0.7 }] }, slots: [], defaults: {},
+    suffix_positive: "", params: {},
+  })
+}
+test("257 adapter files give every picker one full option list", () => {
+  realScaleLibrary()
   wb("refresh")
-  eq(fixture.state.library.adapters.length, 96)
-  eq(fixture.state.library.adapter_browse.next, 1)
-  wb("browse_adapters", { target: "library", value: 3 })
-  eq(fixture.state.library.adapters[11].file, "file-299.safetensors")
-  wb("browse_adapters", { target: "create", value: "299" })
-  eq(fixture.state.workbench.adapter_options.map(row => row.value), ["file-299.safetensors"])
+  const options = fixture.state.workbench.adapter_options
+  eq(options.length, 257)
+  eq(options[0], { value: "r12-style.safetensors", label: "r12-style.safetensors", badge: "1 use" })
+  assert(options.slice(1).every(option => option.badge === undefined))
+  eq(options[256].value, "catalog-255.safetensors")
+  eq(fixture.state.workbench.adapter_browse, undefined)
+  eq(fixture.state.detail.key, "r12-harbor")
+  eq(fixture.state.detail.adapter_options, options)
+  wb("set_param", { field: "model", value: "image-b" })
+  eq(fixture.state.workbench.adapter_options.length, 0)
+  for (const entity of ["workbench", "library", "detail"]) {
+    assert(utf8Size(JSON.stringify(fixture.state[entity])) < 64 * 1024, `${entity} exceeds a state publish`)
+  }
+})
+test("Library lists only adapters in use or with a profile and counts every file under All files", () => {
+  realScaleLibrary()
+  put("adapters", "soft", { schema: 1, id: "soft", file: "catalog-007.safetensors", label: "Soft light", default_scale: 1,
+    default_sets: [], prompt_sets: [] })
+  wb("refresh")
+  const library = fixture.state.library
+  eq(library.adapters.map(row => [row.label, row.uses]), [["r12-style.safetensors", "1 use"], ["Soft light", null]])
+  assert(!JSON.stringify(library.adapters).includes("0 uses"))
+  eq(library.adapter_total, 257)
+  eq(library.files.length, 257)
+  eq(library.files[0], { file: "catalog-000.safetensors", route: "adapter:catalog-000.safetensors", uses: null })
+  eq(library.files.filter(row => row.file.toLowerCase().includes("r12"))[0],
+    { file: "r12-style.safetensors", route: "adapter:r12-style.safetensors", uses: "1 use" })
+  eq(library.files.filter(row => row.uses != null).length, 1)
+  eq(library.adapter_browse, undefined)
+  ok("save", { target: "recipe", path: "r12-harbor", recipe: { slots: [], prefix: { positive: "harbor", loras: [
+    { file: "r12-style.safetensors", scale: 0.7 }, { file: "catalog-007.safetensors" } ] } } })
+  ok("save", { target: "recipe", path: "second", recipe: { name: "Second", prefix: { loras: [{ file: "catalog-007.safetensors" }] } } })
+  eq(fixture.state.library.adapters.map(row => [row.label, row.uses]), [["Soft light", "2 uses"], ["r12-style.safetensors", "1 use"]])
+  wb("show_files")
+  eq(fixture.state.change, { files: true })
+  eq(fixture.state.detail, {})
+  wb("open", { value: { target: "adapter", path: "catalog-031.safetensors" } })
+  eq(fixture.state.detail.file, "catalog-031.safetensors")
+  eq(fixture.state.detail.auto, false)
+  const route = "adapter:catalog-031.safetensors"
+  eq(fixture.state.library.files.find(row => row.file === "catalog-031.safetensors").route, route)
+  ok("save", { target: "adapter", adapter: { file: "catalog-031.safetensors", default_scale: 0.6 } })
+  eq(fixture.state.library.adapters.find(row => row.file === "catalog-031.safetensors").route, route)
+  eq(fixture.state.library.files.find(row => row.file === "catalog-031.safetensors").route, route)
+  eq(fixture.state.library.adapters.find(row => row.label === "Soft light").route, "adapter:catalog-007.safetensors")
+  reset()
+  fixture.catalog.loras = fixture.catalog.loras.slice(0, 1)
+  wb("refresh")
+  eq(fixture.state.library.adapters, [])
+  eq(fixture.state.library.adapter_total, 1)
+})
+test("two-column Library selects the Create recipe, then the first recipe, then Recent changes", () => {
+  reset()
+  wb("refresh")
+  eq(fixture.state.detail, {})
+  eq(fixture.state.change, {})
+  ok("save", { target: "slot", path: "scene", slot: { label: "Scene", items: [{ label: "Café" }] } })
+  eq(fixture.state.change, { recent: true, auto: true })
+  ok("save", { target: "recipe", path: "first", recipe: { name: "First" } })
+  eq([fixture.state.detail.key, fixture.state.detail.auto, fixture.state.change], ["first", true, {}])
+  composition()
+  ok("save", { target: "recipe", path: "second", recipe: { name: "Second" } })
+  eq([fixture.state.detail.key, fixture.state.detail.auto], ["portraits", true])
+  eq(fixture.state.change, undefined)
+  wb("switch", { value: "second" })
+  eq(fixture.state.detail.key, "second")
+  wb("show_changes")
+  wb("switch", { value: "portraits" })
+  eq(fixture.state.change, { recent: true })
+  eq(fixture.state.detail, {})
+  wb("open", { value: { target: "recipe", path: "second" } })
+  wb("switch", { value: "second" })
+  wb("switch", { value: "portraits" })
+  eq([fixture.state.detail.key, fixture.state.detail.auto], ["second", false])
+  ok("delete", { target: "recipe", path: "second" })
+  eq([fixture.state.detail.key, fixture.state.detail.auto], ["portraits", true])
+})
+test("Size names the preset that matches stored pixels and keeps Custom for other sizes", () => {
+  composition()
+  wb("switch", { value: "portraits" })
+  const controls = () => fixture.state.workbench.controls
+  eq(controls().aspect_options.map(row => row.label),
+    ["1:1 · 1024 × 1024", "4:3 · 1024 × 768", "3:4 · 768 × 1024", "16:9 · 1024 × 576", "9:16 · 576 × 1024", "Custom"])
+  eq(controls().size_choice, "3:4")
+  wb("set_size", { value: "Custom" })
+  eq(controls().size_choice, "Custom")
+  eq([controls().params.width, controls().params.height], [768, 1024])
+  wb("set_param", { field: "width", value: 1024 })
+  eq(controls().size_choice, "Custom")
+  eq(ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0].request.size, { mode: "exact", width: 1024, height: 1024 })
+  wb("save")
+  eq(fixture.collections.recipes.portraits.value.params.size_mode, "pixels")
+  eq(controls().size_choice, "1:1")
+  ok("save", { target: "recipe", path: "portraits", recipe: { params: { width: 1000, height: 1400 } } })
+  eq(controls().size_choice, "Custom")
+  ok("save", { target: "recipe", path: "portraits", recipe: { params: { width: 768, height: 1024 } } })
+  eq(controls().size_choice, "3:4")
+  wb("set_size", { value: "1:1" })
+  eq(controls().size_choice, "1:1")
+  eq(ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0].request.size.mode, "aspect_preset")
+  fixture.catalog.models[0].image_capabilities.size_multiple = 64
+  wb("refresh")
+  eq(controls().aspect_options[3].label, "16:9 · 1024 × 576")
+  eq(controls().aspect_options[1].label, "4:3 · 1024 × 768")
+})
+test("Model, Upscale and CFG show one settled value", () => {
+  composition()
+  wb("refresh")
+  eq(fixture.state.workbench.controls.single_model, null)
+  eq(fixture.state.workbench.controls.options[0], { value: "", label: "Default · image-a" })
+  eq(fixture.state.workbench.controls.params.upscale, "")
+  eq(fixture.state.workbench.controls.upscale_options[0], { value: "", label: "Off" })
+  eq(fixture.state.workbench.controls.cfg_default, "4.0")
+  wb("set_param", { field: "upscale", value: "upscale-a" })
+  eq(fixture.state.workbench.controls.params.upscale, "upscale-a")
+  for (const [cfg, text] of [[1, "CFG 1.0"], [4.5, "CFG 4.5"]]) {
+    wb("set_param", { field: "cfg", value: cfg })
+    assert(fixture.state.workbench.controls.sampling_summary.includes(text), fixture.state.workbench.controls.sampling_summary)
+  }
+  fixture.catalog.models = fixture.catalog.models.filter(model => model.id !== "image-b")
+  wb("refresh")
+  eq(fixture.state.workbench.controls.single_model, "image-a")
+  eq(fixture.state.library.recipes[0].count, "2 slots")
+  eq(fixture.state.library.slots.find(row => row.key === "scene").count, "2 items")
+})
+test("single images are named by changed selections and the host counts their group", () => {
+  composition()
+  const generate = picks => ok("generate", { recipe: "portraits", picks, params: { seed: 5 } }).backend_task.items[0]
+  const plain = generate({})
+  eq(plain.provenance.cell_label, null)
+  eq(plain.provenance.group_meta, ["", "seed 5"])
+  eq(generate({ Outfit: ["cape"] }).provenance.cell_label, "Cape")
+  const busy = generate({ Outfit: ["coat", "cape"], Hat: "off", Scene: "market" })
+  eq(busy.provenance.cell_label, "Winter coat, Cape · Off +1")
+  const two = ok("generate", { recipe: "portraits", picks: { Outfit: ["cape"] }, params: { count: 2 } }).backend_task.items
+  eq(two.map(item => item.provenance.group_meta[0]), ["", ""])
+  receiptFrom(generate({ Outfit: ["cape"] }), 1)
+  receiptFrom(plain, 2)
+  eq(ok("generate", { vary_of: "#1", params: { count: 1 } }).backend_task.items[0].provenance.cell_label, "Cape")
+  wb("gallery_select", { value: 1 })
+  wb("gallery_select", { value: 2 })
+  eq(fixture.state.gallery_selection.labels, ["#1 / Cape", "#2"])
+})
+test("older gallery images carry the session title for the Conversation row", () => {
+  reset()
+  receiptFrom({ request: { seed: 1 }, provenance: { recipe_id: "r" } }, 1)
+  fixture.media[0].summary = { session_title: "Harbor run" }
+  receiptFrom({ request: { seed: 2 }, provenance: { recipe_id: "r" } }, 2)
+  wb("gallery_more", { value: { before_ms: 3, before_node_id: 3 } })
+  eq(fixture.state.gallery.images.map(image => image.receipt.summary), [{ session_title: null }, { session_title: "Harbor run" }])
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

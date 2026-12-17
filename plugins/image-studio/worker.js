@@ -5,7 +5,7 @@ const {
   MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
   owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
   idOf, slug, freshId, text, choose, documents, recipeByName,
-  mountId, selection, defaultsFor, fileName, models, profileFor, payloadOf,
+  mountId, selection, defaultsFor, fileName, models, profileFor, profileOf, payloadOf,
   splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
   normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
   checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
@@ -126,6 +126,10 @@ const {
   function profileFor(data, catalog, file, model) {
     const entry = Object.values(data.adapters).find(doc => doc.value.file === file)?.value
     const adapter = catalog.loras.find(item => (!model || !item.model || item.model === model) && fileName(item.name ?? item.file) === file)
+    return profileOf(file, entry, adapter)
+  }
+  // A file without a profile reads as one with its own name, scale 1 and the file's trigger words.
+  function profileOf(file, entry, adapter) {
     if (entry) return { entry, adapter }
     const words = adapter?.trigger_words ?? []
     return {
@@ -178,7 +182,7 @@ const {
   function seed(value) { return integer(value, 0, Number.MAX_SAFE_INTEGER, "Seed") }
   function count(value) { return integer(value ?? 1, 1, MAX_IMAGES, "Images") }
   function imageSize(params, model) {
-    if (params.size_mode === "pixels" || (params.size_mode == null && (params.width != null || params.height != null))) {
+    if (["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))) {
       return {
         mode: "exact",
         width: integer(params.width ?? model?.defaults?.width ?? 1024, 1, 0xffffffff, "Width"),
@@ -647,6 +651,12 @@ const {
       return `${"  ".repeat(row.depth + 1)}${row.slot_label} · ${row.items.map(item => item.label).join(", ") || "None"}${tag}`
     })].join("\n")
   }
+  // A single image is named by the selections that differ from the recipe defaults, in tree order.
+  function choiceLabel(picks) {
+    const names = picks.filter(row => row.modified && !row.pinned).map(row => row.selection_label)
+    if (!names.length) return null
+    return names.slice(0, 2).join(" · ") + (names.length > 2 ? ` +${names.length - 2}` : "")
+  }
   function makeImageItem(data, recipe, draft, resolved, request, label, derivation) {
     const adapters = request.loras?.map(adapter => ({
       ...adapter, name: resolved.adapters.find(row => row.file === adapter.path)?.label ?? adapter.path,
@@ -657,7 +667,7 @@ const {
         picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
         param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
         adapters, frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
-        cell_label: label ?? null,
+        cell_label: label ?? choiceLabel(resolved.picks),
       },
     }
   }
@@ -825,7 +835,7 @@ const {
     MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
     owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
     idOf, slug, freshId, text, choose, documents, recipeByName,
-    mountId, selection, defaultsFor, fileName, models, profileFor, payloadOf,
+    mountId, selection, defaultsFor, fileName, models, profileFor, profileOf, payloadOf,
     splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
     normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
     checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
@@ -835,7 +845,7 @@ const {
 
 // Asset mutations accumulate edits and inverse operations before calling SQLite.
 const {
-  Mutation, itemEdit, writeSlot, saveItem, saveRecipe, bindingReferences, saveAdapter,
+  Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, saveAdapter,
   mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
 } = (() => {
   class Mutation {
@@ -999,37 +1009,36 @@ const {
     mutation.set("slots", slotId, null)
     lines.push(`- Private slot ${slot.label}`)
   }
+  // Calls visit(file, rename) once for each adapter binding a document holds.
+  function eachBinding(value, collection, visit) {
+    const list = items => { for (const item of items ?? []) visit(item.file, to => { item.file = to }) }
+    if (collection === "slots") for (const item of value.items) list(item.loras)
+    if (collection === "recipes") list(value.prefix?.loras)
+    if (collection !== "workbench") return
+    for (const key of ["frozen_word_overrides", "changed_picks"]) {
+      for (const row of Object.values(value[key] ?? {})) {
+        for (const entry of Object.values(row)) list((entry.payload ?? entry).loras)
+      }
+    }
+    for (const orphan of value.orphaned_picks ?? []) for (const entry of orphan.entries) {
+      for (const item of entry.items) list(item.payload.loras)
+    }
+    for (const file of Object.keys(value.adapter_overrides ?? {})) visit(file, to => {
+      value.adapter_overrides[to] = { ...value.adapter_overrides[file], ...value.adapter_overrides[to] }
+      delete value.adapter_overrides[file]
+    })
+    const target = value.vary?.target
+    if (typeof target === "string" && target.startsWith("adapter:")) {
+      visit(target.slice(8), to => { value.vary.target = `adapter:${to}` })
+    }
+  }
   function bindingReferences(value, collection, from, to) {
     let count = 0
-    function replace(list) {
-      for (const item of list ?? []) if (item.file === from) {
-        count++
-        if (to) item.file = to
-      }
-    }
-    if (collection === "slots") for (const item of value.items) replace(item.loras)
-    if (collection === "recipes") replace(value.prefix?.loras)
-    if (collection === "workbench") {
-      for (const key of ["frozen_word_overrides", "changed_picks"]) {
-        for (const row of Object.values(value[key] ?? {})) {
-          for (const entry of Object.values(row)) replace((entry.payload ?? entry).loras)
-        }
-      }
-      for (const orphan of value.orphaned_picks ?? []) for (const entry of orphan.entries) {
-        for (const item of entry.items) replace(item.payload.loras)
-      }
-      if (owns(value.adapter_overrides ?? {}, from)) {
-        if (to) {
-          value.adapter_overrides[to] = { ...value.adapter_overrides[from], ...value.adapter_overrides[to] }
-          delete value.adapter_overrides[from]
-        }
-        count++
-      }
-      if (value.vary?.target === `adapter:${from}`) {
-        if (to) value.vary.target = `adapter:${to}`
-        count++
-      }
-    }
+    eachBinding(value, collection, (file, rename) => {
+      if (file !== from) return
+      count++
+      if (to) rename(to)
+    })
     return count
   }
   function saveAdapter(mutation, catalog, args) {
@@ -1308,6 +1317,7 @@ const {
     const params = { ...recipe.params, ...draft.param_overrides }
     const model = params.model ?? recipe.model
     delete params.model
+    if (params.size_mode === "custom") params.size_mode = "pixels"
     const defaults = { ...recipe.defaults, ...draft.picks }
     // A deleted image pick is temporary. Retain the persisted default for that path.
     for (const orphan of draft.orphaned_picks ?? []) {
@@ -1330,7 +1340,7 @@ const {
   }
 
   return {
-    Mutation, itemEdit, writeSlot, saveItem, saveRecipe, bindingReferences, saveAdapter,
+    Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, saveAdapter,
     mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
   }
 })()
@@ -1502,7 +1512,7 @@ function* publishGallerySelection() {
     ordinals: images.map(image => image.ordinal),
     ordinal_keys: `|${images.map(image => image.ordinal).join("|")}|`,
     hashes: images.map(image => image.blob_hash),
-    labels: images.map(image => image.label),
+    labels: images.map(image => image.provenance?.cell_label ? `${image.label} / ${image.provenance.cell_label}` : image.label),
     protected: images.some(image => image.pinned),
   } })
 }
@@ -1510,6 +1520,7 @@ function* publishGallerySelection() {
 function galleryAttachment(image, row) {
   return { ...image, receipt: {
     call_node_id: row.call_node_id, session_uid: row.session_uid, branch_id: row.branch_id,
+    summary: { session_title: row.summary?.session_title ?? null },
   }, meta: {
     ...image.meta, provenance: { ...image.meta?.provenance,
       picks: (image.meta?.provenance?.picks ?? []).map(pick => ({ ...pick,
@@ -1644,7 +1655,7 @@ function* historicalItems(args, catalog, preview) {
     return { item: {
       request: copy, input_blob: request.operation === "upscale" ? image.provenance?.parent_blob_hash : undefined,
       provenance: { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
-        derivation: replay ? "replay" : "vary", cell_label: null },
+        derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null },
     } }
   })
   const issues = replay ? replayBlockers(image, catalog) : []
@@ -1719,7 +1730,7 @@ function backendTask(items, summary) {
   const count = items.length
   const sharedSeed = items[0].request.seed
   const groupMeta = [
-    `${count} ${derivation === "compare" ? "values" : count === 1 ? "image" : "images"}`,
+    derivation === "compare" ? `${count} values` : "",
     derivation === "upscale" ? (items[0].request.scale ? `${items[0].request.scale}×` : "")
       : sharedSeed != null && (count === 1 || items.every(item => item.request.seed === sharedSeed)) ? `seed ${sharedSeed}` : "",
   ]
@@ -1749,24 +1760,63 @@ function issueActions(note) {
   }
   return note
 }
-const ADAPTER_PAGE_SIZE = 96
-const adapterBrowser = { create: { query: "", page: 0 }, library: { query: "", page: 0 } }
-function adapterPage(entries, browser) {
-  const query = browser.query.trim().toLowerCase()
-  const filtered = entries.filter(row => `${row.label} ${row.file ?? row.value}`.toLowerCase().includes(query))
-  const page = Math.min(browser.page, Math.max(0, Math.ceil(filtered.length / ADAPTER_PAGE_SIZE) - 1))
-  const start = page * ADAPTER_PAGE_SIZE
-  return {
-    entries: filtered.slice(start, start + ADAPTER_PAGE_SIZE), query: browser.query, searchable: entries.length > 8,
-    previous: page > 0 ? page - 1 : null, next: start + ADAPTER_PAGE_SIZE < filtered.length ? page + 1 : null,
+function usesLabel(count) { return count ? `${count} ${count === 1 ? "use" : "uses"}` : null }
+function byText(a, b) { return a < b ? -1 : a > b ? 1 : 0 }
+// Every adapter file on disk or with a profile, most referenced first. One refresh reads the same
+// documents and catalog several times, so the last result is kept for those two values.
+let adapterFilesMemo = null
+function adapterFiles(data, catalog) {
+  if (adapterFilesMemo?.data === data && adapterFilesMemo.catalog === catalog) return adapterFilesMemo.files
+  const counts = new Map()
+  for (const collection of ["slots", "recipes", "workbench"]) for (const doc of Object.values(data[collection])) {
+    eachBinding(doc.value, collection, file => counts.set(file, (counts.get(file) ?? 0) + 1))
   }
+  const profiles = new Map(Object.values(data.adapters).map(doc => [doc.value.file, doc.value]))
+  const disk = new Map()
+  for (const row of catalog.loras) {
+    const file = fileName(row.name ?? row.file)
+    if (!disk.has(file)) disk.set(file, row)
+  }
+  const files = [...new Set([
+    ...catalog.loras.map(row => row.name ?? row.file), ...Object.values(data.adapters).map(doc => doc.value.file),
+  ])].map(file => {
+    const { entry, adapter } = profileOf(file, profiles.get(file), disk.get(file))
+    const references = counts.get(file) ?? 0
+    const relink = !adapter && entry.last_seen_sha256 && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
+    return {
+      file, key: entry.id ?? file, route: `adapter:${file}`, label: entry.label, references,
+      uses: usesLabel(references), registered: entry.id != null, missing: !adapter,
+      scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
+      checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
+      relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
+      bytes: adapter?.bytes, model: adapter?.model, trigger_words: adapter?.trigger_words?.join(", "),
+    }
+  }).sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file))
+  adapterFilesMemo = { data, catalog, files }
+  return files
+}
+// The choice menu searches label, value and badge, so one list serves every adapter picker.
+function adapterChoices(files, catalog, model) {
+  const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => row.name ?? row.file))
+  return files.filter(row => usable.has(row.file)).map(row => ({ value: row.file, label: row.label, badge: row.uses ?? undefined }))
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
 }
 
 function modelLabel(model) { return model?.display_name ?? model?.name ?? model?.id }
-function modelControls(catalog, resolved, draft, effective) {
+function cfgText(value) { return Number.isInteger(value) ? value.toFixed(1) : String(value) }
+// Pixels for each aspect preset, as the image backend rounds them.
+function sizePresets(caps, params) {
+  const multiple = Math.max(1, caps.size_multiple ?? 1)
+  const side = params.max_side ?? 1024
+  return (caps.aspect_presets ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(aspect => {
+    const [num, den] = aspect.split(":").map(Number)
+    const [width, height] = num >= den ? [side, Math.floor(side * den / num)] : [Math.floor(side * num / den), side]
+    return { value: aspect, width: Math.floor(width / multiple) * multiple, height: Math.floor(height / multiple) * multiple }
+  })
+}
+function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const caps = resolved.model?.image_capabilities ?? {}
   const params = resolved.params
   const choice = value => ({ value, label: value })
@@ -1774,22 +1824,30 @@ function modelControls(catalog, resolved, draft, effective) {
   const steps = effective?.steps ?? caps.steps?.fixed ?? params.steps ?? caps.steps?.default
   const cfg = effective?.cfg ?? params.cfg ?? caps.cfg?.default
   const sampler = effective?.sampler ?? params.sampler ?? caps.samplers?.[0]
+  const presets = sizePresets(caps, params)
+  const pixels = ["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))
+  const width = params.width ?? resolved.model?.defaults?.width ?? 1024
+  const height = params.height ?? resolved.model?.defaults?.height ?? 1024
+  const preset = pixels ? presets.find(row => row.width === width && row.height === height) : null
   return {
-    options: [{ value: "", label: "Default", badge: modelLabel(resolved.model) }, ...configured.map(model => ({ value: model.id, label: modelLabel(model) }))],
+    options: [{ value: "", label: defaultModel ? `Default · ${modelLabel(defaultModel)}` : "Default" },
+      ...configured.map(model => ({ value: model.id, label: modelLabel(model) }))],
+    single_model: configured.length === 1 ? modelLabel(configured[0]) : null,
     upscale_options: [{ value: "", label: "Off" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: modelLabel(model) }))],
-    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: [...(caps.aspect_presets ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(choice), choice("Custom")],
+    sampler_options: (caps.samplers ?? []).map(choice), aspect_options: [...presets.map(row => ({ value: row.value, label: `${row.value} · ${row.width} × ${row.height}` })), choice("Custom")],
     size: effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : "",
-    size_choice: (params.size_mode === "pixels" || (params.size_mode == null && (params.width != null || params.height != null))) ? "Custom" : params.aspect ?? "1:1",
+    // Stored pixels name their preset. A size chosen as Custom stays Custom while it is edited.
+    size_choice: draft.param_overrides?.size_mode === "custom" ? "Custom" : pixels ? preset?.value ?? "Custom" : params.aspect ?? "1:1",
     seed_mode: params.seed_policy === "fixed" || params.seed_policy !== "random" && params.seed != null ? "fixed" : "random",
     sampling_summary: [steps != null ? `${steps} steps` : null,
-      cfg != null ? `CFG ${cfg}` : null, sampler].filter(Boolean).join(", "),
+      cfg != null ? `CFG ${cfgText(cfg)}` : null, sampler].filter(Boolean).join(", "),
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
     has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
-    steps_default: caps.steps?.default, cfg_default: caps.cfg?.default, sampler_default: caps.samplers?.[0],
+    steps_default: caps.steps?.default, cfg_default: caps.cfg?.default == null ? null : cfgText(caps.cfg.default), sampler_default: caps.samplers?.[0],
     selected: draft.param_overrides?.model ?? "",
     active: resolved.request.model ?? "Default",
-    params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params },
+    params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params, upscale: params.upscale ?? "" },
   }
 }
 function* workbenchProjection(data, catalog) {
@@ -1810,7 +1868,9 @@ function* workbenchProjection(data, catalog) {
   let issues = report.issues.map(issueActions)
   if (catalog.error) issues = [issue(catalog.error, "", "error"), ...issues]
   const effective = report.reports[0]?.effective
-  const controls = modelControls(catalog, resolved, draft, effective)
+  const defaultId = recipe.params?.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id
+    ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
+  const controls = modelControls(catalog, resolved, draft, effective, models(catalog).find(model => model.id === defaultId))
   const choice = value => ({ value, label: value })
   const varyTargets = [
     ...resolved.active.filter(slot => !slot.pinned).map(slot => ({ value: slot.key, label: slot.path })),
@@ -1844,9 +1904,6 @@ function* workbenchProjection(data, catalog) {
     }))
     return rows
   })
-  const available = [...new Set(catalog.loras.filter(row => !resolved.request.model || !row.model || row.model === resolved.request.model)
-    .map(row => row.name ?? row.file))].map(choice)
-  const adapterPageInfo = adapterPage(available, adapterBrowser.create)
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
     modified: Object.keys(draft.picks ?? {}).length > 0 || Object.keys(draft.param_overrides ?? {}).length > 0
@@ -1861,7 +1918,7 @@ function* workbenchProjection(data, catalog) {
     gallery_recipes: [{ value: "", label: "All recipes" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
     gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
     recipes: [{ value: "-untitled", label: "Untitled" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
-    adapter_options: adapterPageInfo.entries, adapter_browse: { query: adapterPageInfo.query, searchable: adapterPageInfo.searchable, previous: adapterPageInfo.previous, next: adapterPageInfo.next },
+    adapter_options: adapterChoices(adapterFiles(data, catalog), catalog, resolved.request.model),
     slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
       ...row, key: `word-${index}`, badge: row.badge ?? (row.deduped ? "duplicate" : row.pinned ? "pinned" : null),
     })),
@@ -1879,39 +1936,27 @@ function* workbenchProjection(data, catalog) {
   }
 }
 function libraryProjection(data, catalog) {
-  const countLabel = count => `${count} ${count === 1 ? "item" : "items"}`
+  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
+  const files = adapterFiles(data, catalog)
   return {
     recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
       key: id, route: `recipe:${id}`, label, model: modelLabel(models(catalog).find(model => model.id === value.model)) ?? value.model ?? "Default",
-      count: countLabel(value.slots.length),
+      count: countLabel(value.slots.length, "slot"),
       positive: value.prefix.positive ?? "", negative: value.prefix.negative ?? "", suffix: value.suffix_positive ?? "",
       slots: value.slots.map(mount => mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id).join(", "),
     })),
     slots: documents(data, "slots").filter(row => row.doc.value.shared).map(({ id, label, doc: { value } }) => ({
-      key: id, route: `slot:${id}`, label, count: countLabel(value.items.length),
+      key: id, route: `slot:${id}`, label, count: countLabel(value.items.length, "item"),
       selection: value.selection === "multi" ? "Multiple" : "Single",
       items: value.items.map(item => ({ key: `${id}=${item.id}`, label: item.label })),
     })),
     all_items: Object.values(data.slots).flatMap(({ value: slot }) => slot.items.map(item => ({
       key: `${slot.id}=${item.id}`, label: item.label, positive: item.positive ?? "", negative: item.negative ?? "",
     }))),
-    adapters: [...new Set([
-      ...catalog.loras.map(row => row.name ?? row.file), ...Object.values(data.adapters).map(doc => doc.value.file),
-    ])].map(file => {
-      const { entry, adapter } = profileFor(data, catalog, file)
-      let references = 0
-      for (const collection of ["slots", "recipes", "workbench"]) for (const doc of Object.values(data[collection])) {
-        references += bindingReferences(doc.value, collection, file)
-      }
-      const relink = !adapter && entry.last_seen_sha256 && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
-      return {
-        file, key: entry.id ?? file, route: `adapter:${entry.id ?? file}`, label: entry.label, references, missing: !adapter,
-        scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
-        checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
-        relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
-        bytes: adapter?.bytes, model: adapter?.model, trigger_words: adapter?.trigger_words?.join(", "),
-      }
-    }),
+    // The sidebar lists the adapters this library uses or has a profile for. All files lists the rest.
+    adapters: files.filter(row => row.references > 0 || row.registered),
+    files: [...files].sort((a, b) => byText(a.file, b.file)).map(({ file, route, uses }) => ({ file, route, uses })),
+    adapter_total: files.length,
   }
 }
 function changeText(payload) {
@@ -1923,11 +1968,7 @@ function* refreshViews() {
   const catalog = yield* imageCatalog(true)
   const workbench = yield* workbenchProjection(data, catalog)
   yield rpc("state.publish", { entity_id: "workbench", state: workbench })
-  const library = libraryProjection(data, catalog)
-  const page = adapterPage(library.adapters, adapterBrowser.library)
-  yield rpc("state.publish", { entity_id: "library", state: { ...library, adapters: page.entries,
-    adapter_browse: { query: page.query, searchable: page.searchable, previous: page.previous, next: page.next },
-  } })
+  yield rpc("state.publish", { entity_id: "library", state: libraryProjection(data, catalog) })
   const records = yield* readRecords()
   const undone = new Set(records.filter(row => row.payload.type === "undone").map(row => row.payload.undone_of))
   const changes = records.filter(row => row.payload.type === "change").map(row => ({
@@ -1936,12 +1977,24 @@ function* refreshViews() {
     undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
   }))
   yield rpc("state.publish", { entity_id: "changes", state: changes })
-  if (selectedDetail) {
+  if (!autoSelect && selectedDetail) {
     try { yield* detail(data, selectedDetail, catalog) } catch {
       selectedDetail = null
-      yield rpc("state.publish", { entity_id: "detail", state: {} })
+      autoSelect = !selectedChange
     }
   }
+  if (autoSelect) yield* selectDefault(data, changes, catalog)
+}
+// Two-column Library opens on the recipe loaded in Create, else the first recipe, else Recent changes.
+// The flag lets a single column ignore it, so a phone does not open a page by itself.
+function* selectDefault(data, changes, catalog) {
+  const active = data.workbench.active?.value?.recipe_id
+  const recipe = active != null && data.recipes[active] ? active : documents(data, "recipes")[0]?.id
+  if (recipe != null) return yield* detail(data, { target: "recipe", path: recipe, auto: true }, catalog)
+  selectedDetail = null
+  selectedChange = changes.length > 0
+  yield rpc("state.publish", { entity_id: "detail", state: {} })
+  yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
 }
 function* keepImages(args) {
   if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
@@ -2039,7 +2092,7 @@ function* readTool(data, args) {
     }
   }
   if (section === "adapters") {
-    let rows = libraryProjection(data, catalog).adapters
+    let rows = adapterFiles(data, catalog)
     if (args.path) rows = [choose(args.path, rows.map(row => ({ ...row, id: row.key, path: row.label, aliases: [row.file] })), "adapter")]
     for (const row of rows) {
       lines.push(`${row.label} (${row.file})${row.missing ? " · missing" : ""}`)
@@ -2103,6 +2156,7 @@ function imageRows(data, image) {
 }
 let selectedDetail = null
 let selectedChange = false
+let autoSelect = true
 function* detail(data, args, catalog) {
   const { target, path } = args
   let value
@@ -2124,7 +2178,7 @@ function* detail(data, args, catalog) {
       if (error.message.startsWith("Ambiguous")) throw error
     }
     const file = row?.doc.value.file ?? path
-    const library = libraryProjection(data, catalog).adapters.find(row => row.file === file)
+    const library = adapterFiles(data, catalog).find(row => row.file === file)
     const asset = profileFor(data, catalog, file).entry
     value = { ...asset, ...library, target, path, asset, label: asset.label,
       groups: asset.prompt_sets.map(group => ({ value: group.id, label: group.label })),
@@ -2134,7 +2188,8 @@ function* detail(data, args, catalog) {
     const asset = row.item ?? row.doc.value
     const payload = target === "recipe" ? asset.prefix : asset
     const attached = payload?.loras ?? []
-    if (attached.length) catalog ??= yield* imageCatalog(true)
+    const attachable = target === "recipe" || target === "item"
+    if (attached.length || attachable) catalog ??= yield* imageCatalog(true)
     const adapterRows = attached.flatMap(({ file, scale, use_sets }) => {
       const { entry } = profileFor(data, catalog, file)
       const wordsMode = use_sets == null ? "default" : use_sets.length ? "custom" : "weights"
@@ -2173,10 +2228,13 @@ function* detail(data, args, catalog) {
       title: target === "item" ? row.path : row.label,
       parent_slot: target === "item" ? row.doc.value.id : null,
       default_options: asset.items?.map(item => ({ label: item.label, value: item.id })) ?? [],
+      adapter_options: attachable ? adapterChoices(adapterFiles(data, catalog), catalog, target === "recipe" ? asset.model : null) : null,
     }
   }
   if (target !== "image") {
     selectedDetail = args
+    autoSelect = Boolean(args.auto)
+    value.auto = autoSelect
     if (selectedChange) {
       selectedChange = false
       yield rpc("state.publish", { entity_id: "change", state: {} })
@@ -2195,27 +2253,20 @@ function* editWorkbench(data, args, caller) {
       yield rpc("state.publish", { entity_id: "detail", state: {} })
     }
     selectedChange = true
+    autoSelect = false
     yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
     return { content: payload.path }
   }
-  if (args.op === "show_changes") {
+  if (args.op === "show_changes" || args.op === "show_files") {
     selectedDetail = null
     selectedChange = true
+    autoSelect = false
     yield rpc("state.publish", { entity_id: "detail", state: {} })
-    yield rpc("state.publish", { entity_id: "change", state: { recent: true } })
-    return { content: "Recent changes" }
+    yield rpc("state.publish", { entity_id: "change", state: args.op === "show_files" ? { files: true } : { recent: true } })
+    return { content: args.op === "show_files" ? "All files" : "Recent changes" }
   }
   if (args.op === "open") return yield* detail(data, args.value)
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
-  if (args.op === "browse_adapters") {
-    const browser = adapterBrowser[args.target]
-    if (!browser || !["create", "library"].includes(args.target)) fail("Choose an adapter list")
-    if (typeof args.value === "string") {
-      browser.query = args.value
-      browser.page = 0
-    } else browser.page = integer(args.value, 0, Number.MAX_SAFE_INTEGER, "Adapter page")
-    return { content: "Updated adapter list" }
-  }
   if (["edit_detail", "new_item", "edit_mount", "move_mount", "add_mount", "move_item", "new_group",
     "preview_set", "edit_group", "set_group_defaults", "attach_adapter", "edit_attached_adapter",
     "detach_adapter", "new_slot", "edit_prefix"].includes(args.op)) {
@@ -2286,8 +2337,20 @@ function* editWorkbench(data, args, caller) {
       delete draft.frozen_word_overrides?.[args.path]
       break
     case "set_size":
-      setDraftParam(draft, "size_mode", args.value === "Custom" ? "pixels" : "aspect")
-      if (args.value !== "Custom") setDraftParam(draft, "aspect", args.value)
+      if (args.value === "Custom") {
+        // Custom starts from the pixels of the size in use.
+        const catalog = yield* imageCatalog(true)
+        const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+        const size = resolved.request.size
+        const preset = sizePresets(resolved.model?.image_capabilities ?? {}, resolved.params)
+          .find(row => row.value === (resolved.params.aspect ?? "1:1"))
+        if (resolved.params.width == null) draft.param_overrides.width = size?.mode === "exact" ? size.width : preset?.width
+        if (resolved.params.height == null) draft.param_overrides.height = size?.mode === "exact" ? size.height : preset?.height
+        setDraftParam(draft, "size_mode", "custom")
+      } else {
+        setDraftParam(draft, "size_mode", "aspect")
+        setDraftParam(draft, "aspect", args.value)
+      }
       break
     case "set_seed_mode":
       if (!["random", "fixed"].includes(args.value)) fail("Choose Random or Fixed")
@@ -2516,7 +2579,7 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if (changedTools.has(task.name) && !result.is_error &&
-      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "refresh", "delete_preview", "keep_image"].includes(task.args.op)) refreshQueued = true
+      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "refresh", "delete_preview", "keep_image"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }

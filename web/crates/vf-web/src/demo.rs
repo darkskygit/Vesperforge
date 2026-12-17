@@ -1045,7 +1045,13 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-library-slot", "plugin-view-studio-multi", "plugin-view-studio-parameters",
     "plugin-view-studio-pinned", "plugin-view-studio-recipe",
     "plugin-view-studio-recipe-confirm", "plugin-view-studio-recipes", "plugin-view-studio-recipes-empty",
-    "plugin-view-studio-recipes-offline", "plugin-view-studio-restored", "plugin-view-studio-slot-menu",
+    "plugin-view-studio-recipes-offline", "plugin-view-studio-restored",
+    "plugin-view-studio-rs-create-adapters", "plugin-view-studio-rs-create-custom", "plugin-view-studio-rs-create-four",
+    "plugin-view-studio-rs-create-generating", "plugin-view-studio-rs-create-one", "plugin-view-studio-rs-create-portrait",
+    "plugin-view-studio-rs-create-twice", "plugin-view-studio-rs-create-two", "plugin-view-studio-rs-gallery",
+    "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
+    "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-files",
+    "plugin-view-studio-rs-library-files-page", "plugin-view-studio-rs-library-files-r12", "plugin-view-studio-slot-menu",
     "plugin-view-studio-untitled", "plugin-view-tabs-overflow",
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
@@ -1078,8 +1084,25 @@ pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
     ("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", [1280, 720]),
 ];
 
-const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 1] = [
+// The first image backs the reference fixture. The square ones back the real-scale library, one per ordinal.
+const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 17] = [
     ("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", [896, 1152]),
+    ("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0", [1024, 1024]),
+    ("f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", [1024, 1024]),
+    ("f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2", [1024, 1024]),
+    ("f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3", [1024, 1024]),
+    ("f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4", [1024, 1024]),
+    ("f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5", [1024, 1024]),
+    ("f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6", [1024, 1024]),
+    ("f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7", [1024, 1024]),
+    ("f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8", [1024, 1024]),
+    ("f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9", [1024, 1024]),
+    ("fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa", [1024, 1024]),
+    ("fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb", [1024, 1024]),
+    ("fcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfcfc", [1024, 1024]),
+    ("fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd", [1024, 1024]),
+    ("fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe", [1024, 1024]),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", [1024, 1024]),
 ];
 
 const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
@@ -3531,10 +3554,28 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
         "plugin-view-studio-gallery-selected" => ("gallery", None, Some("gallery_selected")),
         "plugin-view-studio-image" => ("image", Some(STUDIO_DEMO_IMAGES[0].0.to_owned()), Some("studio_image")),
+        "plugin-view-studio-rs-create-one" => ("create", None, Some("studio_rs_one")),
+        "plugin-view-studio-rs-create-two" => ("create", None, Some("studio_rs_two")),
+        "plugin-view-studio-rs-create-four" => ("create", None, Some("studio_rs_four")),
+        "plugin-view-studio-rs-create-twice" => ("create", None, Some("studio_rs_twice")),
+        "plugin-view-studio-rs-create-generating" => ("create", None, Some("studio_rs_generating")),
+        "plugin-view-studio-rs-create-portrait" => ("create", None, Some("studio_rs_portrait")),
+        "plugin-view-studio-rs-create-custom" => ("create", None, Some("studio_rs_custom")),
+        "plugin-view-studio-rs-create-adapters" => ("create", None, Some("studio_rs")),
+        "plugin-view-studio-rs-gallery" => ("gallery", None, Some("studio_rs")),
+        "plugin-view-studio-rs-gallery-two" => ("gallery", None, Some("studio_rs_two")),
+        // The fifth real-scale image is the first of the latest R12 Harbor batch.
+        "plugin-view-studio-rs-image-create" | "plugin-view-studio-rs-image-gallery" =>
+            ("image", Some(STUDIO_DEMO_IMAGES[5].0.to_owned()), Some("studio_rs_image")),
+        "plugin-view-studio-rs-library" => ("library", None, Some("studio_rs")),
+        "plugin-view-studio-rs-library-files" | "plugin-view-studio-rs-library-files-r12" =>
+            ("library", None, Some("studio_rs_files")),
+        "plugin-view-studio-rs-library-files-page" => ("library-asset", Some("all-adapters".into()), Some("studio_rs")),
         _ => ("create", None, None),
     };
     let mut state = fixture["view_state"]["image-studio"].clone();
-    if let Some(key) = overlay {
+    let base = scene.starts_with("plugin-view-studio-rs-").then_some("studio_rs");
+    for key in base.into_iter().chain(overlay.filter(|key| *key != "studio_rs")) {
         for (field, value) in fixture["overlays"][key].as_object().expect("studio fixture overlay") {
             if field == "live_state" {
                 state[field].as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
@@ -3547,10 +3588,17 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
     app.state.plugin_view_data.insert("image-studio".into(), state);
     app.global.route = Some(GlobalRoute::Page { plugin: "image-studio".into(), view: view.into(), param });
     app.global.origin = app.active_rail_uid().map(str::to_owned);
-    app.global.parent_view = [("image", "gallery"), ("library-asset", "library")].into_iter()
-        .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()));
+    app.global.parent_view = if scene == "plugin-view-studio-rs-image-create" { Some("create".into()) } else {
+        [("image", "gallery"), ("library-asset", "library")].into_iter()
+            .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()))
+    };
     let instance = crate::view_renderer::instance("image-studio", view, None);
-    if scene == "plugin-view-studio-build" {
+    if scene == "plugin-view-studio-rs-create-adapters" {
+        app.state.set_local_value(&instance, "side6", json!(true));
+        app.state.set_local_value(&instance, "add_adapter", json!(true));
+    } else if scene == "plugin-view-studio-rs-library-files-r12" {
+        app.state.set_local_value(&instance, "file_query", json!("r12"));
+    } else if scene == "plugin-view-studio-build" {
         app.state.set_local_value(&instance, "side4", json!(true));
     } else if scene == "plugin-view-studio-adapters-open" {
         app.state.set_local_value(&instance, "side6", json!(true));
