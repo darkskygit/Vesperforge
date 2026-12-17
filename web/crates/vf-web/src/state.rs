@@ -258,7 +258,6 @@ pub enum SandboxDecisionState {
     AllowedOnce,
 }
 
-/// Combined execution ledger and UI display details for one tool call.
 /// A pending approval whose stream card is outside the viewport, as the Pulse Bar shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HiddenApproval {
@@ -269,6 +268,7 @@ pub struct HiddenApproval {
     pub allow_inline: bool,
 }
 
+/// Combined execution ledger and UI display details for one tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecOverlay {
     pub record: ExecRecord,

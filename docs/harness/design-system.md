@@ -31,7 +31,7 @@ The palette is neutral. Brand blue marks the primary action, running activity, p
 
 ### 3.1 Semantic tokens
 
-The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry tokens. The host palette defines the workbench float colors and recess overlays below.
+The theme schema in `theme-tokens.json` defines 25 color tokens and 11 geometry tokens. The host palette defines the workbench float colors and recess overlays below.
 
 | Token | Light | Dark | Role |
 |---|---|---|---|

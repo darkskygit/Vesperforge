@@ -1175,12 +1175,16 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       modifiers: await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))') ? 4 : 2 };
     await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    const point = await until("palette shadow", () => evaluate(`(() => {
-      const panel = document.querySelector(".vf-float-active");
-      if (!panel) return null;
-      const { x, bottom, width } = panel.getBoundingClientRect();
-      return { x: x + width / 2, y: bottom + 8 };
-    })()`));
+    await until("palette panel", () => evaluate("Boolean(document.querySelector('.vf-float-active'))"));
+    const point = await until("palette shadow", async () => {
+      if (replay) await evaluate("globalThis.advanceFixtureClock(64)");
+      return evaluate(`(() => {
+        const panel = document.querySelector(".vf-float-active");
+        if (!panel || Number(getComputedStyle(panel).opacity) < 0.99) return null;
+        const { x, bottom, width } = panel.getBoundingClientRect();
+        return { x: x + width / 2, y: bottom + 8 };
+      })()`);
+    });
     const sample = async () => {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
       return luma((await composedPixels(Buffer.from(shot.data, "base64"), [point]))[0][0]);
@@ -1446,6 +1450,13 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
         await cdp.send("Input.insertText", { text: "/tree" });
         await enter();
         await until("visible tree navigator", () => hit("nav:panel"));
+        await until("settled tree navigator", async () => {
+          await evaluate("globalThis.advanceFixtureClock(64)");
+          return evaluate(`(() => {
+            const panel = document.querySelector(".vf-float-active");
+            return !panel || Number(getComputedStyle(panel).opacity) >= 0.99;
+          })()`);
+        });
       }
     }
     if (replay.scene !== "images") {
