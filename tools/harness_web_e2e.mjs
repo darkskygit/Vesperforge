@@ -776,17 +776,33 @@ export async function connectCdp(url, onEvent) {
 }
 
 // Observe frames at the Wasm boundary without making the production host parse them.
-export function observeWasmEvents(onEvent) {
+export function observeWasmEvents(onEvent, onReady) {
   if (location.pathname !== "/") return;
+  const state = globalThis.__vfWasmObserver = { ready: false, error: null, events: 0 };
   const parse = JSON.parse;
-  void import(new URL("/pkg/vf_web.js", location.href).href).then(({ WasmClient }) => {
+  void import(new URL("/pkg/vf_web.js", location.href).href).then(mod => {
+    const { WasmClient } = mod;
     const ingest = WasmClient.prototype.ingest_event_json;
     WasmClient.prototype.ingest_event_json = function (raw) {
       const flags = ingest.call(this, raw);
+      state.events += 1;
       onEvent(parse(raw));
       return flags;
     };
-  }, () => {});
+    onReady?.(mod);
+    state.ready = true;
+  }).catch(err => {
+    state.error = String(err?.stack ?? err);
+    console.error("observeWasmEvents failed", err);
+  });
+}
+
+export async function waitForWasmObserver(evaluate) {
+  await until("Wasm observer ready", async () => {
+    const state = await evaluate("globalThis.__vfWasmObserver ?? null");
+    if (state?.error) throw new Error(state.error);
+    return state?.ready === true;
+  });
 }
 
 // Observe rendered frames, plugin messages and the event stream lifecycle.
@@ -895,12 +911,12 @@ async function receiveModelRequest(req, res, state, replay) {
       res.end("data: [DONE]\n\n");
       return;
     }
-    requests.push(input.messages);
+    const requestNumber = requests.push(input.messages);
     const last = input.messages.at(-1);
     const write = last.role === "user" && JSON.stringify(last.content).includes("Write the rollback fixture");
     const chunk = (delta, finish_reason, usage) => {
       res.write(`data: ${JSON.stringify({
-        id: `fixture-${requests.length}`, object: "chat.completion.chunk",
+        id: `fixture-${requestNumber}`, object: "chat.completion.chunk",
         choices: [{ index: 0, delta, finish_reason }], usage,
       })}\n\n`);
     };
@@ -925,8 +941,14 @@ async function receiveModelRequest(req, res, state, replay) {
         index: 0, id: "fixture-write", type: "function",
         function: { name: "write", arguments: JSON.stringify({ path: "fixture.txt", content: "after\n" }) },
       }] }, null);
+    } else if (!replay && requestNumber === 1) {
+      state.firstStreamInbound = true;
+      chunk({ role: "assistant", content: "Fixture reply " }, null);
+      await Promise.race([state.firstStreamGate.promise, once(res, "close")]);
+      if (res.destroyed) return;
+      chunk({ content: "1" }, null);
     } else {
-      chunk({ role: "assistant", content: `Fixture reply ${requests.length}` }, null);
+      chunk({ role: "assistant", content: `Fixture reply ${requestNumber}` }, null);
     }
     chunk({}, write ? "tool_calls" : "stop", { prompt_tokens: 33, completion_tokens: 7, total_tokens: 40 });
     res.end("data: [DONE]\n\n");
@@ -950,7 +972,10 @@ async function main() {
   }, true);
   const chromeBin = await findChrome();
   const tmp = await mkdtemp(join(tmpdir(), "vf-harness-e2e-"));
-  const state = { consoleErrors: [], pageErrors: [], requests: [], titles: [], mockErrors: [] };
+  const state = {
+    consoleErrors: [], pageErrors: [], requests: [], titles: [], mockErrors: [],
+    firstStreamInbound: false, firstStreamGate: Promise.withResolvers(),
+  };
   const mock = createServer((req, res) => receiveModelRequest(req, res, state, options.replay));
   try {
     await runWeb(options, chromeBin, tmp, state, mock);
@@ -1626,6 +1651,10 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
 
   async function prompt(text, answer, submit = () => click("composer:send")) {
     await submitPrompt(text, submit);
+    await waitForReply(answer);
+  }
+
+  async function waitForReply(answer) {
     await until(answer, () => canvasText(answer));
     await until("committed model turn", async () => {
       const snap = await readBranch();
@@ -1672,6 +1701,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${installImageSample.toString()})();` });
   }
   await navigate(appQuery());
+  await waitForWasmObserver(evaluate);
   await until("real Wasm and boot module", () =>
     responses("/pkg/vf_web_bg.wasm").some(entry => entry.status === 200) &&
     responses("/boot.js").some(entry => entry.status === 200));
@@ -1771,8 +1801,21 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
     console.log(`PASS scene ${replay.scene}`);
     return;
   }
-  await prompt("First browser prompt", "Fixture reply 1");
-  await until("streaming token", () => evaluate("harnessObservations.events.some(event => event.type === 'token_delta' && event.delta.includes('Fixture reply 1'))"));
+  try {
+    await submitPrompt("First browser prompt", () => click("composer:send"));
+    await until("streaming token", () => evaluate("harnessObservations.events.some(event => event.type === 'token_delta' && event.delta.includes('Fixture reply'))"))
+      .catch(async error => {
+        const diagnostics = {
+          streamInbound: state.firstStreamInbound,
+          wasmObserver: await evaluate("({ ...globalThis.__vfWasmObserver, types: harnessObservations.events.map(event => event.type) })"),
+          committed: await readBranch().then(snap => ({ run: snap.run?.id ?? null, nodes: snap.nodes.map(node => [node.kind, node.body]) })),
+        };
+        throw new Error(`${error.message}\n${JSON.stringify(diagnostics, null, 2)}`, { cause: error });
+      });
+  } finally {
+    state.firstStreamGate.resolve();
+  }
+  await waitForReply("Fixture reply 1");
   await until("context usage", async () => (await readBranch()).usage?.used === 40);
   assert(requests[0].some(message => message.role === "system" && message.content === system));
 

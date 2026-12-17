@@ -149,7 +149,10 @@ impl VfWebApp {
         ui.anchor = None;
         self.needs_rerender |= (ui.scroll - scroll).abs() > 0.5;
         ui.scroll = scroll;
-        if self.has_modal_overlay() || self.has_drawer_blocking_overlay() {
+        let blocks_selection = SurfaceId::ALL.iter().any(|&surface| {
+            surface != SurfaceId::ContextMenu && surface.spec().blocks_drawer_keys && surface.is_open(self)
+        });
+        if self.has_modal_overlay() || blocks_selection {
             scene.take_selectable_text();
             self.detail_selection_bounds = Rect::default();
             self.detail_selection.set_spans(Vec::new());

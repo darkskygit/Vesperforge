@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import { execFile as execFileCb, spawn } from "node:child_process";
 
-import { chromePort, closeChrome, findChrome, launchChrome, observeWasmEvents } from "./harness_web_e2e.mjs";
+import { chromePort, closeChrome, findChrome, launchChrome, observeWasmEvents, waitForWasmObserver } from "./harness_web_e2e.mjs";
 
 const execFile = promisify(execFileCb);
 
@@ -133,18 +133,15 @@ function observeFrames(observeWasmEvents) {
   globalThis.vfObserved = observed;
   observeWasmEvents(({ ev }) => {
     if (ev.type === "exec_output_delta") observed.lastOutput = ev.chunk;
+  }, ({ WasmClient }) => {
+    // A branch snapshot resets the open session's state. Wait for it before starting a step.
+    const load = WasmClient.prototype.load_snapshot_json;
+    WasmClient.prototype.load_snapshot_json = function (raw) {
+      const out = load.call(this, raw);
+      observed.snapshotLoads += 1;
+      return out;
+    };
   });
-  // A branch snapshot resets the open session's state, so a step that starts before it lands races it.
-  if (location.pathname === "/") {
-    void import(new URL("/pkg/vf_web.js", location.href).href).then(({ WasmClient }) => {
-      const load = WasmClient.prototype.load_snapshot_json;
-      WasmClient.prototype.load_snapshot_json = function (raw) {
-        const out = load.call(this, raw);
-        observed.snapshotLoads += 1;
-        return out;
-      };
-    }, () => {});
-  }
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
@@ -415,8 +412,23 @@ function modelServer(state) {
         res.end(JSON.stringify({ error: { message: FAIL_MESSAGE } }));
         return;
       }
-      const text = last.includes("CODE") ? CODE_REPLY : `Fixture reply ${state.requests.length}`;
       res.writeHead(200, { "content-type": "text/event-stream" });
+      const handoff = lastUser.includes("Stop the task here and write a handoff note.");
+      let text = last.includes("CODE") ? CODE_REPLY : `Fixture reply ${state.requests.length}`;
+      if (handoff) {
+        res.flushHeaders();
+        await Promise.race([state.handoffGate.promise, once(res, "close")]);
+        if (res.destroyed) return;
+        text = [
+          "## Goal and acceptance\nVerify the image prompt reaches the model.",
+          "## Corrections in force\nNone.",
+          "## Done and evidence\nThe model received the image.",
+          "## Files and side effects\nNone.",
+          "## Open items and waits\nNone.",
+          "## Next step\nContinue from the image reply.",
+          "## Do not redo\nDo not resend the image.",
+        ].join("\n\n");
+      }
       const chunk = (delta, finish_reason, usage) => res.write(`data: ${JSON.stringify({
         id: `fixture-${state.requests.length}`, object: "chat.completion.chunk",
         choices: [{ index: 0, delta, finish_reason }], usage,
@@ -425,7 +437,10 @@ function modelServer(state) {
       for (const [i, part] of parts.entries()) {
         chunk(i === 0 ? { role: "assistant", content: part } : { content: part }, null);
       }
-      chunk({}, "stop", { prompt_tokens: 3300, completion_tokens: 70, total_tokens: 3370 });
+      chunk({}, "stop", {
+        prompt_tokens: 3300, completion_tokens: 70, total_tokens: 3370,
+        vf_timings: { queue_ms: 1.0, prefill_tokens: 3300, prefill_ms: 1000.0, prefill_tok_s: 3300.0, decode_ms: 1000.0, decode_tok_s: 70.0 },
+      });
       res.end("data: [DONE]\n\n");
     } catch (error) {
       state.mockErrors.push(`${req.method} ${req.url}: ${error}`);
@@ -447,7 +462,10 @@ async function main() {
   const tmp = await mkdtemp(join(tmpdir(), "vf-interaction-"));
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
-  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [] };
+  const state = {
+    requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [],
+    handoffGate: Promise.withResolvers(),
+  };
   let failTeamWorker, writeTeamWorker;
   state.teamFailGate = new Promise(resolve => { failTeamWorker = resolve; });
   state.teamWriteGate = new Promise(resolve => { writeTeamWorker = resolve; });
@@ -670,6 +688,7 @@ async function main() {
     const failSession = await api("/v1/sessions", { cwd: workspace });
     const open = async addr => {
       await navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
+      await waitForWasmObserver(evaluate);
       await until(`snapshot of ${addr.session}`, () => evaluate("vfObserved.snapshotLoads > 0"));
     };
 
@@ -1234,8 +1253,26 @@ async function main() {
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: endX, y: b.y + 10 });
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", x: endX, y: b.y + 10 });
     await waitFrames();
+    const selectedText = "check line 001\ncheck line 002";
+    assert.equal(await evaluate("vfObserved.client.selection_text()"), selectedText);
     await copyChord();
-    assert.equal(await evaluate("navigator.clipboard.readText()"), "check line 001\ncheck line 002");
+    await until("keyboard copy writes the selected lines", async () => (await evaluate("navigator.clipboard.readText()")) === selectedText);
+    await evaluate(`(async () => {
+      await navigator.clipboard.writeText("");
+      window.addEventListener("contextmenu", ev => {
+        window.__vfCtx = { id: ev.target?.id, prevented: ev.defaultPrevented };
+      }, { once: true });
+    })()`);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", buttons: 2, clickCount: 1, x: x + 8, y });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", buttons: 0, clickCount: 1, x: x + 8, y });
+    assert.deepEqual(await until("canvas contextmenu event", () => evaluate("window.__vfCtx")),
+      { id: "vf-layer-content", prevented: true });
+    await until("canvas Copy menu", async () => (await hit("ctx:item", "0")) && (await texts()).includes("Copy"));
+    assert.equal(await evaluate("vfObserved.client.selection_text()"), selectedText);
+    await click("ctx:item", "0");
+    await until("Copy menu closes", async () => !(await hits()).some(region => region.id === "ctx:bg"));
+    assert.equal(await evaluate("vfObserved.client.selection_text()"), selectedText);
+    await until("Copy writes the selected lines", async () => (await evaluate("navigator.clipboard.readText()")) === selectedText);
     await shot("turn-detail-selection");
     await evaluate('document.getElementById("vf-composer").focus()');
     await waitFrames();
@@ -1882,10 +1919,32 @@ async function main() {
     check(Boolean(saved), "the 40% preset is stored on the branch");
     await open(imageSession);
     await click("composer:usage_menu");
-    await until("handoff_now", () => hit("composer:handoff_now"), 3000).catch(() => null);
-    check(Boolean(await hit("composer:handoff_now")) && (await texts()).includes("Context"), "the context popover offers an immediate handoff");
+    await until("context popover with immediate handoff", async () =>
+      (await hit("composer:handoff_now")) && (await texts()).includes("Context"));
+    const speedTexts = await texts();
+    for (const label of ["Speed", "Session", "Last turn", "Prefill", "Decode", "Tokens", "3.3k tok/s", "70.0 tok/s", "3.3k / 70"]) {
+      assert(speedTexts.includes(label), `The context popover must show ${label}: ${JSON.stringify(speedTexts)}`);
+    }
+    log("PASS the context popover shows session and last turn speed");
     await shot("context-popover-after-reload");
-    await clickAt(700, 300);
+    try {
+      await click("composer:handoff_now");
+      await until("handoff in progress with the popover closed", async () =>
+        !(await hit("composer:handoff_now")) && (await texts()).includes("Writing handoff"));
+    } finally {
+      state.handoffGate.resolve();
+    }
+    const summary = await until("committed handoff checkpoint", async () => {
+      const snap = await api(`/v1/sessions/${imageSession.session}/branches/${imageSession.branch}`);
+      return snap.nodes.find(node => node.kind === "compaction");
+    });
+    assert.equal(summary.meta.before, 3370);
+    assert(summary.meta.after > 0);
+    await until("handoff summary and token counts", async () => {
+      const labels = await texts();
+      return labels.includes("Summary") && labels.includes(`3.4k → ${summary.meta.after}`) && !labels.includes("Writing handoff");
+    });
+    log("PASS immediate handoff closes the popover and shows the committed summary");
 
     // The model menu shows the server's residency and wired memory.
     await click("composer:model_menu");

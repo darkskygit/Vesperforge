@@ -143,6 +143,50 @@ fn a_right_click_keeps_the_selection_and_offers_only_copy_over_it() {
 }
 
 #[test]
+fn turn_detail_context_copy_keeps_the_dragged_selection() {
+    use vf_gpui::text::TextMeasurer;
+
+    let fixture: Value = serde_json::from_str(include_str!("../../../../fixtures/turn-detail-protocol.json")).unwrap();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(serde_json::from_value(fixture["snapshot"].clone()).unwrap());
+    app.open_turn_detail(15, Some(17), &mut Vec::new());
+    let request = app.take_turn_detail_request().unwrap();
+    app.finish_turn_detail_request(request.generation, true, fixture["detail"].to_string());
+    let _ = app.render_frame(W, H, 1.0);
+    let frame = app.render_frame(W, H, 1.0).scene;
+    let line = |label: &str| {
+        frame.all_commands().find_map(|command| match command {
+            DrawCommand::Text { x, y, size, mono, text, .. } if text == label => Some((*x, *y, *size, *mono)),
+            _ => None,
+        }).unwrap()
+    };
+    let (x, y, _, _) = line("check line 001");
+    let (last_x, last_y, size, mono) = line("check line 002");
+    let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+    let (x, y) = (x + 0.1, y + 10.0);
+    let end = (last_x + measure.measure_width("check line 002", size, mono) - 0.1, last_y + 10.0);
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerMove { x: end.0, y: end.1 });
+    app.dispatch_ui_event(UiEvent::PointerUp { x: end.0, y: end.1 });
+    let selected = "check line 001\ncheck line 002";
+    assert_eq!(app.detail_selection.selected_text(), selected);
+
+    assert!(right_click(&mut app, (x + 8.0, y)).is_empty());
+    assert_eq!(labels(&app), ["Copy"]);
+    app.render_frame(W, H, 1.0);
+    assert_eq!(app.detail_selection.selected_text(), selected, "opening Copy keeps the selection");
+
+    let (x, y) = hit_center(&app, "ctx:item");
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerUp { x, y });
+    app.render_frame(W, H, 1.0);
+    assert_eq!(intents, [ClientIntent::CopyText { text: selected.to_owned() }]);
+    assert!(app.context_menu.is_none());
+    assert_eq!(app.detail_selection.selected_text(), selected, "clicking Copy keeps the selection");
+}
+
+#[test]
 fn a_right_click_on_a_control_never_runs_its_left_click_action() {
     let mut app = markdown_app();
     let (x, y) = hit_center(&app, "composer:attach");

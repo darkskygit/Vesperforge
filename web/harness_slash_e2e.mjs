@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   capture, chromePort, closeChrome, configureReplay, findChrome, fixtureOptions, launchChrome,
-  observeWasmEvents, pressKey, replayFrameText, writeReplayFrame,
+  observeWasmEvents, pressKey, replayFrameText, waitForWasmObserver, writeReplayFrame,
 } from "../tools/harness_web_e2e.mjs";
 
 const { harnessBin, webDir, screenshotsDir, replay } = await fixtureOptions("web/harness_slash_e2e.mjs", {
@@ -392,6 +392,7 @@ command = "audit"
   }
 
   await navigate(addr);
+  await waitForWasmObserver(evaluate);
   if (replay) {
     if (replay.scene === "stream") {
       await type("What changed?");

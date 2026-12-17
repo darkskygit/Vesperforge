@@ -1454,7 +1454,7 @@ async function dispatchAndExecute(uiEvent, requestFrame = true, runIntents = tru
   if (["composer_input", "composer_key_down", "composer_attachment_removed",
        "composer_attachment_state", "composer_paste_files", "stage_drop_files",
        "pointer_down", "touch_end", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
-  syncMemberPeek(); if (!runIntents) return;
+  if (uiEvent.type !== "pointer_move" && uiEvent.type !== "wheel") syncMemberPeek(); if (!runIntents) return;
   return executeIntents(intents, addressGeneration);
 }
 
@@ -3001,20 +3001,20 @@ async function syncMemberPeek() {
   const controller = peekController = new AbortController(), generation = addressGeneration;
   const current = () => peekController === controller && isCurrentTeam(team, generation, lead) &&
     client.active_peek_session_uid() === uid;
-  const path = branchPath(uid, "main");
+  const path = branchPath(uid, "main"); let settled = false;
   try {
     const { ok, status, text } = await readHttpText(path, { signal: controller.signal });
     if (!current()) return;
     if (status === 401) { requireSignIn(generation); return; }
     if (!ok) return;
     const after = client.load_peek_stream_json(uid, text);
-    scheduleRender();
+    settled = true; scheduleRender();
     connectStream({ team }, `${path}/events?after=${after}`, after, (data) => {
       if (current() && client.ingest_peek_event_json(uid, data)) scheduleRender();
     }, undefined, controller);
   } catch (err) {
     if (current()) console.error("Could not follow member activity", err);
-  }
+  } finally { if (!settled && peekController === controller) peekController = peekSession = null; }
 }
 window.addEventListener("online", () => { if (reconnecting) void reconnectNow(); });
 function teamPath(teamId) {

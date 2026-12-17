@@ -4395,7 +4395,9 @@ impl VfWebApp {
                     self.selection_pointer = pressed.then_some((x, y));
                     self.close_transient_overlays();
                 } else if let Some(region) = hit {
-                    self.clear_text_selection();
+                    if !matches!(region.action.as_str(), "ctx:item" | "ctx:noop") {
+                        self.clear_text_selection();
+                    }
                     if region.cursor == CursorKind::Pointer && !touch && self.modality.can_hover
                         && !matches!(region.action.as_str(), "ring0:toggle_host_menu" | "composer:usage_menu")
                     {

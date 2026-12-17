@@ -666,6 +666,8 @@ test("team follows the Lead and aborts the one member stream when the preview ch
 
   const memberStream = calls.at(-1);
   assert.equal(memberStream.url, "/v1/sessions/worker/branches/main/events?after=19");
+  await context.syncMemberPeek();
+  assert.equal(calls.at(-1), memberStream);
   peek = undefined;
   await context.syncMemberPeek();
   assert.equal(memberStream.options.signal.aborted, true);
@@ -675,4 +677,52 @@ test("team follows the Lead and aborts the one member stream when the preview ch
   context.closeEventStream();
   assert.equal(calls[0].options.signal.aborted, true);
   assert.equal(calls[1].options.signal.aborted, true);
+});
+
+test("the member preview deduplicates in-flight loads and retries failures on selection", async () => {
+  const path = "/v1/sessions/worker/branches/main";
+  for (const failure of ["HTTP 500", "fetch rejection"]) {
+    let peek = "lead";
+    const first = Promise.withResolvers();
+    let attempts = 0;
+    const { context, calls } = browser(url => {
+      if (url.includes("/events?")) return stream([], true);
+      assert.equal(url, path);
+      return ++attempts === 1 ? first.promise : new Response("worker snapshot");
+    });
+    const loaded = [];
+    const errors = [];
+    context.console = { error: (...args) => errors.push(args) };
+    Object.assign(context.client, {
+      active_team_id: () => 7,
+      active_session_uid: () => "lead",
+      active_peek_session_uid: () => peek,
+      pointer_changed: () => false,
+      clear_peek_stream() {},
+      load_peek_stream_json(uid, text) { loaded.push([uid, text]); return 19; },
+    });
+    try {
+      context.connectTeamEventStream(7);
+      peek = "worker";
+      const pending = context.syncMemberPeek();
+      await context.syncMemberPeek();
+      assert.equal(attempts, 1, failure);
+      if (failure === "HTTP 500") first.resolve(new Response(null, { status: 500 }));
+      else first.reject(new TypeError("network down"));
+      await pending;
+      assert.deepEqual(loaded, [], failure);
+      assert.deepEqual(errors.map(([, err]) => err.message), failure === "HTTP 500" ? [] : ["network down"]);
+
+      await context.dispatchAndExecute({ type: "pointer_move", x: 1, y: 1 });
+      await context.dispatchAndExecute({ type: "wheel", x: 1, y: 1 });
+      assert.equal(attempts, 1, failure);
+      await context.dispatchAndExecute({ type: "pointer_down", x: 1, y: 1 });
+      assert.equal(attempts, 2, failure);
+      await turn();
+      assert.deepEqual(loaded, [["worker", "worker snapshot"]], failure);
+      assert.deepEqual(calls.slice(2).map(({ url }) => url), [path, path, `${path}/events?after=19`], failure);
+    } finally {
+      context.closeEventStream();
+    }
+  }
 });
