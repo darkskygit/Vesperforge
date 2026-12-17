@@ -377,7 +377,7 @@ impl FixturePath {
                 TurnBlock::Prose(text) if !(last && turn.show_caret && turn.is_live && run_active) => {
                     self.node(None, NodeKind::Assistant, text, Value::Null, ms);
                 }
-                TurnBlock::Prose(_) | TurnBlock::Images(_) => {}
+                TurnBlock::Prose(_) | TurnBlock::Images(_) | TurnBlock::LiveStage { .. } => {}
                 TurnBlock::Thought { node_id, duration_ms, detail, .. } => {
                     self.node(Some(*node_id).filter(|id| *id != turn.node_id), NodeKind::Reasoning,
                         detail, json!({"duration_ms": duration_ms}), ms);

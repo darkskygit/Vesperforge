@@ -14,7 +14,8 @@ use crate::tokens::{
     HAIRLINE, PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
 use crate::ui::{format_clock, hit, hit_with_tooltip};
-use vf_harness_proto::team::{TeamDiffStats, TeamPostView};
+use vf_harness_proto::events::{RunPhase, RunProgressStage};
+use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamPostView};
 
 pub(crate) fn label(
     scene: &mut SceneBuilder,
@@ -106,6 +107,54 @@ fn keep_lead_step(
     true
 }
 
+fn lead_live_stage(
+    team: &TeamState,
+    lead: &ClientState,
+    tail: Option<&StreamTurn>,
+    wall_ms: u64,
+) -> Option<(&'static str, Option<u64>)> {
+    let member = team.snapshot.members.iter()
+        .find(|member| member.lead || member.session == team.snapshot.lead);
+    let branch = lead.active_branch_id().unwrap_or("main");
+    let run = lead.matches_session(&team.snapshot.lead)
+        .then(|| lead.active_runs.get(branch))
+        .flatten()
+        .filter(|run| run.phase == RunPhase::Running && !lead.run_is_summary(branch));
+    if (run.is_none() && !member.is_some_and(|member| team.member_is_running(member)))
+        || lead.plan_is_pending()
+        || lead.waiting_job().is_some()
+        || tail.is_some_and(|turn| turn.show_caret || turn.blocks.iter().any(|block| match block {
+            TurnBlock::Thought { live, .. } | TurnBlock::Card(StreamCard::Command { running: live, .. }) => *live,
+            TurnBlock::Tool(step) => step.status == ToolStatus::Running,
+            TurnBlock::Card(StreamCard::Approval { .. } | StreamCard::AskCard(_)) => true,
+            _ => false,
+        }))
+    {
+        return None;
+    }
+    let activity = member.and_then(|member| member.activity.as_ref());
+    let stage = match run.and_then(|run| run.progress.as_ref()).map(|progress| &progress.stage) {
+        Some(RunProgressStage::Prefilling) => "Prefilling",
+        Some(RunProgressStage::Decoding) => "Decoding",
+        _ if run.is_some_and(|run| !run.streaming_text.is_empty() || !run.streaming_reasoning.is_empty())
+            || activity.is_some_and(|activity| activity.kind == TeamActivityKind::Writing) => "Decoding",
+        _ => "Thinking",
+    };
+    let elapsed = activity.map(|activity| activity.started_ms).filter(|&start| start > 0)
+        .or_else(|| run.map(|run| run.started_ms).filter(|&start| start > 0))
+        .or_else(|| tail.map(|turn| turn.start_ms).filter(|&start| start > 0))
+        .map(|start| (wall_ms as i64).saturating_sub(start).max(0) as u64)
+        .filter(|&ms| ms >= 10_000);
+    Some((stage, elapsed))
+}
+
+fn is_lead_prompt(team: &TeamState, post: &TeamPostView) -> bool {
+    post.from.is_none()
+        && post.reply_to.is_none()
+        && !post.to.contains(',')
+        && (post.to == "lead" || post.to == team.snapshot.lead || team.snapshot.members.len() == 1)
+}
+
 fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedRow<'a>> {
     let mut rows = Vec::new();
     let mut entries = team.snapshot.main.iter().enumerate().peekable();
@@ -120,12 +169,12 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
             Some(post.message),
         _ => None,
     }).collect();
-    let turns = if lead.matches_session(&team.snapshot.lead) {
+    let mut turns = if lead.matches_session(&team.snapshot.lead) {
         crate::bridge::build_stream_turns(lead, wall_ms)
     } else {
         Vec::new()
     };
-    for mut turn in turns {
+    for turn in &mut turns {
         let mut ends = std::mem::take(&mut turn.ends_ms).into_iter();
         let completed = ends.as_slice().iter().copied().max();
         turn.blocks.retain_mut(|block| {
@@ -142,6 +191,10 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
         {
             turn.ends_ms.push(completed);
         }
+    }
+    let live_stage = lead_live_stage(team, lead, turns.last(), wall_ms);
+    let turn_count = turns.len();
+    for (index, mut turn) in turns.into_iter().enumerate() {
         let message = lead.nodes.get(&turn.node_id).and_then(|node| node.meta.as_ref())
             .and_then(|meta| meta.get("message"))
             .and_then(serde_json::Value::as_i64);
@@ -155,9 +208,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
             entries.next();
             if Some(i) == position
                 && let TeamMainEntry::Post(published) = entry
-                && published.reply_to.is_none()
-                && !published.to.contains(',')
-                && (published.to == "lead" || published.to == team.snapshot.lead || team.snapshot.members.len() == 1)
+                && is_lead_prompt(team, published)
             {
                 // The team post owns the prompt text. Its branch node supplies geometry and steps.
                 post = Some(published.message);
@@ -198,7 +249,9 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
                 rows.push(FeedRow::Entry(entries.next().unwrap().1));
             }
         }
-        if begin < blocks || !turn.hide_prompt || turn.receipt.is_some() {
+        if begin < blocks || !turn.hide_prompt || turn.receipt.is_some()
+            || (index + 1 == turn_count && live_stage.is_some())
+        {
             if turn.hide_prompt { turn.prompt.clear(); }
             if begin != 0 {
                 turn.blocks.drain(..begin);
@@ -208,6 +261,45 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
         }
     }
     rows.extend(entries.map(|(_, entry)| FeedRow::Entry(entry)));
+    if let Some((label, elapsed_ms)) = live_stage {
+        let block = TurnBlock::LiveStage { label, elapsed_ms };
+        if let Some(FeedRow::Lead { turn, .. }) = rows.last_mut() {
+            turn.is_live = true;
+            turn.receipt = None;
+            turn.blocks.push(block);
+        } else {
+            // The team post may arrive before the same prompt on the Lead branch.
+            let published = match rows.last() {
+                Some(FeedRow::Entry(TeamMainEntry::Post(post))) if is_lead_prompt(team, post) => Some(post),
+                _ => None,
+            };
+            if published.is_some() {
+                rows.pop();
+            }
+            rows.push(FeedRow::Lead {
+                turn: Box::new(StreamTurn {
+                    node_id: published.map_or(i64::MIN + 1, |post| -post.message),
+                    is_fork: false,
+                    is_live: true,
+                    is_error: false,
+                    is_approval: false,
+                    hide_prompt: published.is_none(),
+                    prompt: published.map_or_else(String::new, |post| post.body.clone()),
+                    wake: None,
+                    attachments: Vec::new(),
+                    sibling_idx: 1,
+                    sibling_total: 1,
+                    blocks: vec![block],
+                    start_ms: published.map_or(0, |post| post.created_ms),
+                    ends_ms: Vec::new(),
+                    show_caret: false,
+                    caret_alpha: 0.0,
+                    receipt: None,
+                }),
+                post: published.map(|post| post.message),
+            });
+        }
+    }
     rows
 }
 
@@ -1078,6 +1170,160 @@ fn question(
 mod tests {
     use super::*;
     use serde_json::json;
+    use vf_gpui::scene::DrawCommand;
+    use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+
+    const PROMPT: &str = "Check the build";
+
+    fn team_with_prompt(run: Value) -> TeamState {
+        TeamState::new(serde_json::from_value(json!({
+            "team": 1, "lead": "s-lead",
+            "members": [{"session": "s-lead", "name": "Lead", "lead": true, "status": "active", "run": run}],
+            "main": [{"type": "post", "message": 42, "to": "lead", "body": PROMPT, "created_ms": 1_000}]
+        })).unwrap())
+    }
+
+    fn lead_with_prompt() -> ClientState {
+        let mut lead = ClientState::new(false);
+        lead.load_path_snapshot(serde_json::from_value(json!({
+            "addr": {"session": "s-lead", "branch": "main"}, "head": 1, "rev": 1,
+            "run": {"id": 1, "epoch": 1, "status": "running", "started_ms": 1_001},
+            "nodes": [{"id": 1, "session_uid": "s-lead", "kind": "user", "body": PROMPT,
+                "created_ms": 1_000, "meta": {"message": 42}}]
+        })).unwrap());
+        lead
+    }
+
+    #[test]
+    fn lead_stage_follows_branch_progress_and_stops_with_the_run() {
+        let team = team_with_prompt(Value::Null);
+        let mut lead = lead_with_prompt();
+        for (i, (progress, wall_ms, label, elapsed_ms)) in [
+            (None, 11_000, "Thinking", None),
+            (Some(RunProgressStage::Prefilling), 11_001, "Prefilling", Some(10_000)),
+            (Some(RunProgressStage::Decoding), 13_001, "Decoding", Some(12_000)),
+        ].into_iter().enumerate() {
+            if let Some(stage) = progress {
+                lead.apply_server_event(ServerEventEnvelope { seq: i as u64 + 1, event: ServerEvent::RunProgress {
+                    session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
+                    stage, completed: None, total: None, percent: None, detail: None,
+                } });
+            }
+            let rows = weave(&team, &lead, wall_ms);
+            let [FeedRow::Lead { turn, post: Some(42) }] = rows.as_slice() else {
+                panic!("expected one Lead prompt");
+            };
+            assert_eq!(turn.blocks, [TurnBlock::LiveStage { label, elapsed_ms }]);
+            assert!(turn.is_live && !turn.hide_prompt && turn.receipt.is_none());
+        }
+        lead.apply_server_event(ServerEventEnvelope { seq: 4, event: ServerEvent::RunState {
+            session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
+            phase: RunPhase::Done, resume_turn_key: None,
+        } });
+        let rows = weave(&team, &lead, 14_001);
+        assert!(matches!(rows.as_slice(), [FeedRow::Lead { turn, post: Some(42) }] if turn.blocks.is_empty() && !turn.is_live));
+    }
+
+    #[test]
+    fn roster_activity_covers_posts_that_arrive_before_the_lead_branch() {
+        let mut team = team_with_prompt(json!({"id": 1, "epoch": 1, "status": "running"}));
+        let lead = ClientState::new(false);
+        team.snapshot.members[0].activity = Some(serde_json::from_value(json!({
+            "kind": "writing", "summary": "Writing", "started_ms": 2_000,
+        })).unwrap());
+        let rows = weave(&team, &lead, 14_000);
+        let [FeedRow::Lead { turn, post: Some(42) }] = rows.as_slice() else {
+            panic!("expected the unmatched post to use the Lead renderer");
+        };
+        assert_eq!(turn.node_id, -42);
+        assert_eq!(turn.prompt, PROMPT);
+        assert!(!turn.hide_prompt);
+        assert_eq!(turn.blocks, [TurnBlock::LiveStage { label: "Decoding", elapsed_ms: Some(12_000) }]);
+
+        team.snapshot.main.push(serde_json::from_value(json!({
+            "type": "post", "message": 43, "from": "s-lead", "to": "user",
+            "body": "The build is queued.", "created_ms": 3_000,
+        })).unwrap());
+        let rows = weave(&team, &lead, 14_000);
+        assert!(matches!(rows.as_slice(), [
+            FeedRow::Entry(TeamMainEntry::Post(prompt)),
+            FeedRow::Entry(TeamMainEntry::Post(reply)),
+            FeedRow::Lead { turn, post: None },
+        ] if prompt.message == 42 && reply.message == 43
+            && turn.node_id == i64::MIN + 1 && turn.hide_prompt
+            && matches!(turn.blocks.as_slice(), [TurnBlock::LiveStage { .. }])));
+    }
+
+    struct Fixed;
+
+    impl TextMeasurer for Fixed {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+
+        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
+            self.measure_width(text, size, mono)
+        }
+    }
+
+    #[test]
+    fn first_live_step_replaces_the_stage_without_moving_the_prompt_or_row() {
+        let mut team = team_with_prompt(json!({"id": 1, "epoch": 1, "status": "running"}));
+        for (width, coarse) in [(390.0, true), (1440.0, false)] {
+            let stage = Rect::new(0.0, 0.0, width, 800.0);
+            let mut fold = StreamFold::default();
+            fold.coarse_pointer = coarse;
+            let mut frame = |lead: &ClientState, row_label: &str, pending: bool| {
+                let mut scene = SceneBuilder::new(width, stage.h, 1.0);
+                let mut tops = Vec::new();
+                render(&mut scene, &Palette2026::light(), &Fixed, &mut team, lead, &mut fold,
+                    stage, 0.0, 0.0, 900, 13_001, 0, coarse, 0.0, None, false, &mut tops,
+                    None, false, false);
+                let [(42, bubble_y)] = tops.as_slice() else {
+                    panic!("expected a single prompt in the frame");
+                };
+                let commands = scene.finish().commands;
+                let (axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, coarse);
+                let bubble = commands.iter().find_map(|cmd| match cmd {
+                    DrawCommand::FillRect { rect, radius, .. }
+                        if rect.x == axis_x && rect.y == *bubble_y && rect.w == axis_w
+                            && *radius == crate::tokens::R_CARD => Some(*rect),
+                    _ => None,
+                }).unwrap();
+                let row_h = crate::tokens::pointer_size(28.0, coarse);
+                let row_y = commands.iter().find_map(|cmd| match cmd {
+                    DrawCommand::Text { x, y, text, line_height, .. }
+                        if *x == axis_x + 40.0 && *y > bubble.bottom() && text == row_label =>
+                            Some(*y + (*line_height - row_h) * 0.5),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(row_y, bubble.bottom() + 6.0);
+                assert_eq!(commands.iter().any(|cmd| matches!(cmd,
+                    DrawCommand::Spinner { cx, cy, radius, .. }
+                        if *cx == axis_x + 26.0 && *cy == row_y + row_h * 0.5 && *radius == 5.5
+                )), pending);
+                (bubble.y, row_y)
+            };
+            let mut lead = lead_with_prompt();
+            let pending = frame(&lead, "Thinking", true);
+            assert_eq!(frame(&ClientState::new(false), "Thinking", true), pending);
+
+            lead.apply_server_event(ServerEventEnvelope { seq: 2, event: ServerEvent::ReasoningDelta {
+                session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
+                delta: "Inspect the log".to_owned(),
+            } });
+            assert_eq!(frame(&lead, "Thinking", false), pending);
+            let mut lead = lead_with_prompt();
+            lead.apply_server_event(ServerEventEnvelope { seq: 2, event: ServerEvent::NodeCommitted {
+                session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(),
+                node: serde_json::from_value(json!({
+                    "id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "tool_call",
+                    "created_ms": 2_000, "meta": {"tool": "read", "args": {"path": "build.log"}},
+                })).unwrap(),
+            } });
+            assert_eq!(frame(&lead, "read", false), pending);
+        }
+    }
 
     #[test]
     fn team_weaves_lead_steps_and_public_posts_without_repeating_prompts() {

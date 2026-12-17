@@ -539,7 +539,24 @@ pub(crate) fn search_summary(args: &serde_json::Value) -> Option<String> {
     })
 }
 
-fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -> String {
+fn tool_summary(tool: &str, details: &serde_json::Value, args: Option<&serde_json::Value>) -> String {
+    if tool == "start_member"
+        && let Some(members) = args.and_then(|args| args.get("members")).and_then(serde_json::Value::as_array)
+    {
+        let names: Vec<_> = members.iter()
+            .filter_map(|member| member.get("name")?.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        if !names.is_empty() {
+            return names.join(", ");
+        }
+        return members.iter()
+            .filter_map(|member| member.get("brief")?.as_str())
+            .map(super::plain_preview_line)
+            .find(|brief| !brief.is_empty())
+            .unwrap_or_else(|| crate::tokens::counted(members.len(), "member"));
+    }
     if let Some(summary) = args.and_then(search_summary).or_else(|| search_summary(details)) {
         return summary;
     }
@@ -558,7 +575,7 @@ fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -
     pick(details)
         .or_else(|| args.and_then(pick))
         .or_else(|| {
-            args.filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
+            args.filter(|a| tool != "start_member" && a.as_object().is_some_and(|o| !o.is_empty()))
                 .map(|a| a.to_string())
         })
         .unwrap_or_default()
@@ -600,7 +617,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         return TurnBlock::Tool(ToolStep {
             node_id: node.id,
             tool: meta_tool.to_owned(),
-            summary: tool_summary(&serde_json::Value::Null, meta_args),
+            summary: tool_summary(meta_tool, &serde_json::Value::Null, meta_args),
             status: ToolStatus::Running,
             duration_ms: None,
             output: String::new(),
@@ -675,7 +692,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
     } else if exec.tool_name == "job_wait" {
         crate::proc_popover::wait_target(state, args)
     } else {
-        tool_summary(&exec.ui_details, exec.record.final_args.as_ref().or(meta_args))
+        let args = if exec.tool_name == "start_member" { Some(effective_args) } else { args };
+        tool_summary(&exec.tool_name, &exec.ui_details, args)
     };
     if exec.tool_name == "bash" && !done && run_active
         && let Some(tail) = state.live_output.get(&node.id)
@@ -789,9 +807,24 @@ mod tests {
     #[test]
     fn search_tool_summary_prefers_pattern_and_shows_nondefault_path() {
         let args = serde_json::json!({"pattern": "needle", "path": "src"});
-        assert_eq!(tool_summary(&serde_json::json!({"path": "generic"}), Some(&args)), "needle in src");
+        assert_eq!(tool_summary("search", &serde_json::json!({"path": "generic"}), Some(&args)), "needle in src");
         let args = serde_json::json!({"pattern": "*.rs", "path": "."});
-        assert_eq!(tool_summary(&serde_json::Value::Null, Some(&args)), "*.rs");
+        assert_eq!(tool_summary("search", &serde_json::Value::Null, Some(&args)), "*.rs");
+    }
+
+    #[test]
+    fn start_member_summarizes_batch_names_or_a_plain_fallback() {
+        for (args, expected) in [
+            (serde_json::json!({"members": [{"name": " north ", "brief": "One"}, {"name": "south", "brief": "Two"}]}), "north, south"),
+            (serde_json::json!({"members": [{"name": " "}, {"brief": "\n# **Check the logs**\nDetails"}]}), "Check the logs"),
+            (serde_json::json!({"members": [{}, {"brief": " "}]}), "2 members"),
+            (serde_json::json!({"members": [{}]}), "1 member"),
+            (serde_json::json!({"name": "north", "brief": "One"}), "north"),
+        ] {
+            let summary = tool_summary("start_member", &serde_json::Value::Null, Some(&args));
+            assert_eq!(summary, expected);
+            assert!(!summary.contains('{'));
+        }
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub enum TurnBlock {
         detail: String,
         live: bool,
     },
+    LiveStage { label: &'static str, elapsed_ms: Option<u64> },
     /// Markdown text.
     Prose(String),
     /// A tool call.
@@ -960,6 +961,11 @@ pub fn render_work_stream(
                                 .then_some(turn.caret_alpha);
                             y = render_reply(scene, pal, measurer, (turn.node_id, bi), text, axis_x, y, prose_w, caret);
                         }
+                        TurnBlock::LiveStage { label, elapsed_ms } => {
+                            y = render_live_stage_row(scene, pal, measurer, label, *elapsed_ms,
+                                Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h),
+                                if fold.reduced_motion { 0 } else { now_ms });
+                        }
                         TurnBlock::Images(images) => y = render_tool_images(
                             scene, pal, measurer, images, Rect::new(axis_x, y, prose_w, 0.0), narrow,
                         ),
@@ -1662,6 +1668,31 @@ pub fn format_duration_ms(ms: u64) -> String {
     } else {
         format!("{}m {}s", ms / 60_000, (ms / 1000) % 60)
     }
+}
+
+fn render_live_stage_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    label: &str,
+    elapsed_ms: Option<u64>,
+    row: Rect,
+    now_ms: u64,
+) -> f32 {
+    let cy = row.y + row.h * 0.5;
+    let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+    scene.spinner(row.x + 34.0, cy, 5.5, pal.activity, phase);
+    let ui = TypeRole::Ui.metrics();
+    scene.text(row.x + 48.0, cy - ui.line_height * 0.5, label, pal.fg2, ui.size,
+        ui.line_height, false, FontWeight::Regular, false, None);
+    if let Some(ms) = elapsed_ms {
+        let elapsed = format_duration_ms(ms);
+        let meta = TypeRole::mono_meta();
+        let width = measurer.measure_width(&elapsed, meta.size, true);
+        scene.text(row.right() - 8.0 - width, cy - meta.line_height * 0.5, &elapsed,
+            pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);
+    }
+    row.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]
