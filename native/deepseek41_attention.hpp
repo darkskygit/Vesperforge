@@ -4314,455 +4314,8 @@ inline std::string sparse_split_nax_header() {
 )metal";
 }
 
-// Metal 4 NAX QK kernel for H=64, D=512: 8 simdgroups (256 threads, 4 head groups x 2 N-halves),
-// BK=32 KV slots per step streamed in two 256-channel halves (16 KiB kv_tile, 8 threads/row dequant).
-inline constexpr const char* kSparseSplitQkNaxBody = R"metal(
-#if __METAL_VERSION__ >= 400
-            using namespace mpp::tensor_ops;
-            using Extents = metal::dextents<int32_t, 2>;
-            using Strides = metal::array<int32_t, 2>;
-            using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
-            using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
-
-            const auto row_idxs = topk_idxs;
-            const uint tile = threadgroup_position_in_grid.x;
-            const uint tid = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg_h = sg >> 1;
-            const uint sg_n = sg & 1u;
-            const uint h_base = sg_h * 16u;
-            const uint n_base = sg_n * 16u;
-
-            alignas(16) threadgroup bfloat kv_tile[32][256];
-
-            const int sub = int(tile) * QK_TILE;
-            if (sub >= total_slots) return;
-            const int blk = sub & ~63;
-            const int blk_n = min(64, total_slots - blk);
-            if (blk + blk_n <= swa_slots && (swa_origin + blk + blk_n - 1) < swa_valid_start) return;
-            const int sub_n = min(int(QK_TILE), total_slots - sub);
-
-            constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
-            constexpr auto qk_desc = matmul2d_descriptor(16, 16, 64, false, true, true, mode);
-            matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
-            auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
-            const device bfloat* q_sg = q + size_t(h_base) * HEAD_DIM;
-
-            const uint coop_r = tid >> 3;
-            const uint coop_c = tid & 7u;
-            const uint local_d0 = coop_c * 32u;
-
-            for (int step = 0; step < sub_n; step += 32) {
-                const int step_base = sub + step;
-                const int step_n = min(32, sub_n - step);
-
-                bool lane_ok = false;
-                if (int(lane) < step_n) {
-                    const int slot = step_base + int(lane);
-                    if (slot < swa_slots) {
-                        const int kp = swa_origin + slot;
-                        lane_ok = (kp >= swa_valid_start && kp <= abs_pos);
-                    } else {
-                        lane_ok = (row_idxs[slot - swa_slots] >= 0);
-                    }
-                }
-                const uint valid_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(lane_ok)));
-
-                if (valid_mask == 0u) {
-                    if (int(coop_r) < step_n) {
-                        const int slot = step_base + int(coop_r);
-                        device bfloat* kv_row =
-                            kv + (size_t(vf_lane) * size_t(score_stride) + size_t(slot)) * HEAD_DIM;
-                        const bfloat4 neg0 = bfloat4(bfloat(-0.0f));
-                        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
-                            device bfloat4* dst4 = (device bfloat4*)(kv_row + half_idx * 256u + local_d0);
-                            #pragma unroll
-                            for (uint v = 0u; v < 8u; ++v) dst4[v] = neg0;
-                        }
-                    }
-                    if (sg_n == 0u && int(lane) < step_n) {
-                        const size_t slot_off = size_t(step_base + int(lane));
-                        for (uint hh = 0u; hh < 16u; ++hh) {
-                            scores[(size_t(vf_lane) * NUM_HEADS + size_t(h_base + hh)) * size_t(score_stride) +
-                                   slot_off] = -INFINITY;
-                        }
-                    }
-                    continue;
-                }
-
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                    score[e] = 0.0f;
-                }
-
-                const bool in_step = int(coop_r) < step_n;
-                const bool ok = in_step && (((valid_mask >> coop_r) & 1u) != 0u);
-                const int slot = step_base + int(coop_r);
-
-                for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
-                    const uint d_half = half_idx * 256u;
-                    const uint d0 = d_half + local_d0;
-                    threadgroup bfloat* tile_dst = &kv_tile[coop_r][local_d0];
-                    device bfloat* kv_dst =
-                        kv + (size_t(vf_lane) * size_t(score_stride) + size_t(slot)) * HEAD_DIM + d0;
-                    if (!ok) {
-                        const bfloat4 zero4 = bfloat4(bfloat(0.0f));
-                        const bfloat4 neg0 = bfloat4(bfloat(-0.0f));
-                        #pragma unroll
-                        for (uint v = 0u; v < 8u; ++v) {
-                            ((threadgroup bfloat4*)tile_dst)[v] = zero4;
-                            if (in_step) ((device bfloat4*)kv_dst)[v] = neg0;
-                        }
-                    } else if (slot < swa_slots) {
-                        const int kp = swa_origin + slot;
-                        const uint row_idx = (use_ring != 0) ? uint(kp % ring_size) : uint(kp - swa_base);
-                        const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
-                        const auto scales = row + HEAD_DIM;
-                        #pragma unroll
-                        for (uint g = 0u; g < 32u; g += 16u) {
-                            const float sc = dsv41_ue8m0_to_f32(scales[(d0 + g) / uint(SWA_GS)]);
-                            const device packed_uchar4* r4 = (const device packed_uchar4*)(row + d0 + g);
-                            #pragma unroll
-                            for (uint v = 0u; v < 4u; ++v) {
-                                const uchar4 b = uchar4(r4[v]);
-                                const bfloat4 out4 = bfloat4(
-                                    bfloat(dsv41_e4m3fn_to_f32(b.x) * sc),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.y) * sc),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.z) * sc),
-                                    bfloat(dsv41_e4m3fn_to_f32(b.w) * sc));
-                                ((threadgroup bfloat4*)(tile_dst + g))[v] = out4;
-                                ((device bfloat4*)(kv_dst + g))[v] = out4;
-                            }
-                        }
-                    } else {
-                        const int g_idx = row_idxs[slot - swa_slots];
-                        const auto row = global_main + size_t(g_idx) * MAIN_STRIDE;
-                        const auto scales = row + (HEAD_DIM / 2);
-                        #pragma unroll
-                        for (uint g = 0u; g < 32u; g += 16u) {
-                            const float sc = dsv41_e4m3fn_to_f32(scales[(d0 + g) / uint(GLOBAL_GS)]);
-                            const device packed_uchar2* r2 =
-                                (const device packed_uchar2*)(row + ((d0 + g) >> 1));
-                            #pragma unroll
-                            for (uint v = 0u; v < 4u; ++v) {
-                                const uchar2 pk2 = uchar2(r2[v]);
-                                const bfloat4 out4 = bfloat4(
-                                    bfloat(dsv41_e2m1fn_to_f32(pk2.x & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((pk2.x >> 4) & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32(pk2.y & 0xFu) * sc),
-                                    bfloat(dsv41_e2m1fn_to_f32((pk2.y >> 4) & 0xFu) * sc));
-                                ((threadgroup bfloat4*)(tile_dst + g))[v] = out4;
-                                ((device bfloat4*)(kv_dst + g))[v] = out4;
-                            }
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    #pragma unroll
-                    for (uint kd = 0u; kd < 256u; kd += 64u) {
-                        DevBf q_sub((device bfloat*)(q_sg + d_half + kd), Extents(64, 16), Strides{1, HEAD_DIM});
-                        ShBf k_sub(&kv_tile[n_base][kd], Extents(64, 16), Strides{1, 256});
-                        qk_op.run(q_sub, k_sub, score);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-                    if (score.is_valid_element(e)) {
-                        const auto xy = score.get_multidimensional_index(e);
-                        const int col = int(n_base) + int(xy[0]);
-                        if (col < step_n) {
-                            const uint h = h_base + uint(xy[1]);
-                            const bool col_ok = ((valid_mask >> uint(col)) & 1u) != 0u;
-                            scores[(size_t(vf_lane) * NUM_HEADS + h) * size_t(score_stride) +
-                                   size_t(step_base + col)] = col_ok ? score[e] : -INFINITY;
-                        }
-                    }
-                }
-            }
-#endif
-)metal";
-
-// Metal 4 NAX PV kernel for H=64, D=512: single-pass FP32 online softmax with attn_sink +
-// NAX BF16xBF16->FP32 matmul2d(16, 64, 32) + fused inverse partial RoPE.
-// Uses (H_TILE/16) head groups x (PV_SLICE/64) D-slices of simdgroups. D-slice SGs split softmax heads.
-inline constexpr const char* kSparseSplitPvNaxBody = R"metal(
-#if __METAL_VERSION__ >= 400
-            using namespace mpp::tensor_ops;
-            using Extents = metal::dextents<int32_t, 2>;
-            using Strides = metal::array<int32_t, 2>;
-            using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
-
-            const uint ds = threadgroup_position_in_grid.x;
-            const uint hg = threadgroup_position_in_grid.y;
-            const uint tid = thread_index_in_threadgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-
-            constexpr uint N_D_SG = uint(PV_SLICE) / 64u;
-            constexpr uint N_H_SG = uint(H_TILE) / 16u;
-            constexpr uint TG_THREADS = N_H_SG * N_D_SG * 32u;
-            constexpr uint V_VEC4S = (32u * uint(PV_SLICE)) / 8u;
-            constexpr uint V_ROW_VEC4S = uint(PV_SLICE) / 8u;
-            constexpr uint H_PER_SM = 16u / N_D_SG;
-
-            const uint sg_h = (N_D_SG == 2u) ? (sg >> 1) : sg;
-            const uint sg_d = (N_D_SG == 2u) ? (sg & 1u) : 0u;
-            const uint h_local_base = sg_h * 16u;
-            const uint h_base = hg * uint(H_TILE) + h_local_base;
-            const uint sm_h_off = sg_d * H_PER_SM;
-            const uint d_start = ds * uint(PV_SLICE);
-            const uint sub_d_start = d_start + sg_d * 64u;
-
-            alignas(16) threadgroup union {
-                struct {
-                    bfloat p_tile[H_TILE][32];
-                    bfloat v_tile[32][PV_SLICE];
-                } pv;
-                bfloat out_bf16[H_TILE][PV_SLICE];
-            } smem;
-            threadgroup float alpha_sh[H_TILE];
-            threadgroup uchar rescale_sh[N_H_SG][N_D_SG];
-
-            const float sm_scale = rsqrt(float(HEAD_DIM));
-
-            // Skip leading fully expired 64-slot SWA blocks to match QK.
-            int first = 0;
-            while (first < total_slots) {
-                const int n = min(64, total_slots - first);
-                if (!(first + n <= swa_slots && (swa_origin + first + n - 1) < swa_valid_start)) break;
-                first += 64;
-            }
-
-            const size_t head_dot_stride = size_t(score_stride);
-            const device float* dots_sm = scores + (size_t(vf_lane) * NUM_HEADS + h_base + sm_h_off) * head_dot_stride;
-
-            float scores_max[H_PER_SM];
-            float sum_exp[H_PER_SM];
-            for (uint hh = 0u; hh < H_PER_SM; ++hh) {
-                scores_max[hh] = -INFINITY;
-                sum_exp[hh] = 0.0f;
-            }
-
-            constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
-            constexpr auto pv_desc = matmul2d_descriptor(16, 64, 32, false, false, true, mode);
-            matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
-            auto acc = pv_op.template get_destination_cooperative_tensor<ShBf, ShBf, float>();
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-                acc[e] = 0.0f;
-            }
-
-            const device bfloat* kv_lane =
-                kv + size_t(vf_lane) * size_t(score_stride) * HEAD_DIM + d_start;
-            ShBf p_sh(&smem.pv.p_tile[h_local_base][0], Extents(32, 16), Strides{1, 32});
-            ShBf v_sh(&smem.pv.v_tile[0][sg_d * 64u], Extents(64, 32), Strides{1, PV_SLICE});
-
-            // Single-pass online softmax + NAX matmul2d over BK=32 blocks with zero-padded tail rows.
-            for (int blk = first; blk < total_slots; blk += 32) {
-                const int blk_n = min(32, total_slots - blk);
-
-                for (uint idx = tid; idx < V_VEC4S; idx += TG_THREADS) {
-                    const uint r = idx / V_ROW_VEC4S;
-                    const uint c = idx % V_ROW_VEC4S;
-                    uint4 v4 = uint4(0u);
-                    if (int(r) < blk_n) {
-                        v4 = ((const device uint4*)(kv_lane + size_t(blk + int(r)) * HEAD_DIM))[c];
-                    }
-                    ((threadgroup uint4*)(&smem.pv.v_tile[r][0]))[c] = v4;
-                }
-
-                bool need_rescale = false;
-                for (uint hh = 0u; hh < H_PER_SM; ++hh) {
-                    const float sc =
-                        (int(lane) < blk_n)
-                            ? (dots_sm[size_t(hh) * head_dot_stride + size_t(blk + int(lane))] * sm_scale)
-                            : -INFINITY;
-                    const float blk_max = simd_max(sc);
-                    const float prev_max = scores_max[hh];
-                    const float new_max = max(prev_max, blk_max);
-                    const bool empty = (new_max == -INFINITY);
-                    const float alpha = (empty || prev_max == -INFINITY) ? 1.0f : exp(prev_max - new_max);
-                    if (alpha != 1.0f) need_rescale = true;
-                    const float p = (empty || sc == -INFINITY) ? 0.0f : exp(sc - new_max);
-                    const float blk_sum = simd_sum(p);
-                    scores_max[hh] = new_max;
-                    sum_exp[hh] = sum_exp[hh] * alpha + blk_sum;
-                    smem.pv.p_tile[h_local_base + sm_h_off + hh][lane] = bfloat(p);
-                    if (lane == 0u) alpha_sh[h_local_base + sm_h_off + hh] = alpha;
-                }
-                if (lane == 0u) rescale_sh[sg_h][sg_d] = need_rescale ? 1u : 0u;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                const bool do_rescale = (N_D_SG == 2u)
-                    ? ((rescale_sh[sg_h][0] | rescale_sh[sg_h][1]) != 0u)
-                    : (rescale_sh[sg_h][0] != 0u);
-                if (do_rescale) {
-                    #pragma clang loop unroll(full)
-                    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-                        if (acc.is_valid_element(e)) {
-                            acc[e] *= alpha_sh[h_local_base + uint(acc.get_multidimensional_index(e)[1])];
-                        }
-                    }
-                }
-                pv_op.run(p_sh, v_sh, acc);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            // Finalize sink-normalized inverse denominator into alpha_sh.
-            if (lane == 0u) {
-                for (uint hh = 0u; hh < H_PER_SM; ++hh) {
-                    float inv_d = 0.0f;
-                    const float m = scores_max[hh];
-                    const float se = sum_exp[hh];
-                    if (m > -INFINITY && se > 0.0f) {
-                        const float sink = attn_sink[h_base + sm_h_off + hh];
-                        const float pivot = max(m, sink);
-                        const float sc = exp(m - pivot);
-                        inv_d = sc / (se * sc + exp(sink - pivot));
-                    }
-                    alpha_sh[h_local_base + sm_h_off + hh] = inv_d;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Normalize and apply fused inverse partial RoPE on the RoPE slice only.
-            if (FUSE_INV_ROPE != 0 && (sub_d_start + 64u) > uint(NOPE_DIM)) {
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-                    if (acc.is_valid_element(e)) {
-                        const auto xy = acc.get_multidimensional_index(e);
-                        const uint hh = uint(xy[1]);
-                        smem.out_bf16[h_local_base + hh][sg_d * 64u + uint(xy[0])] =
-                            bfloat(acc[e] * alpha_sh[h_local_base + hh]);
-                    }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-
-                const uint pair_in_head = (sub_d_start >> 1) + lane;
-                const uint nope_pairs = uint(NOPE_DIM) >> 1;
-                const bool do_rope = pair_in_head >= nope_pairs;
-                const float angle = do_rope ? (float(start_pos) * inv_freqs[pair_in_head - nope_pairs]) : 0.0f;
-                const float c = do_rope ? cos(angle) : 1.0f;
-                const float s = do_rope ? -sin(angle) : 0.0f;
-                for (uint hh = 0u; hh < 16u; ++hh) {
-                    device bfloat* o_ptr =
-                        out + (size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM + sub_d_start + lane * 2u;
-                    const bfloat b0 = smem.out_bf16[h_local_base + hh][sg_d * 64u + lane * 2u];
-                    const bfloat b1 = smem.out_bf16[h_local_base + hh][sg_d * 64u + lane * 2u + 1u];
-                    if (do_rope) {
-                        const float re = float(b0);
-                        const float im = float(b1);
-                        o_ptr[0] = bfloat(re * c - im * s);
-                        o_ptr[1] = bfloat(re * s + im * c);
-                    } else {
-                        o_ptr[0] = b0;
-                        o_ptr[1] = b1;
-                    }
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
-                    if (acc.is_valid_element(e)) {
-                        const auto xy = acc.get_multidimensional_index(e);
-                        const uint hh = uint(xy[1]);
-                        const uint d = sub_d_start + uint(xy[0]);
-                        out[(size_t(out_lane) * NUM_HEADS + h_base + hh) * HEAD_DIM + d] =
-                            bfloat(acc[e] * alpha_sh[h_local_base + hh]);
-                    }
-                }
-            }
-#endif
-)metal";
-
-inline const mx::fast::CustomKernelFunction& sparse_split_qk_nax_kernel(int n_swa, int n_glob) {
-    if (n_swa + n_glob > kSparseSplitMaxUniqueKvBuffers) {
-        throw std::invalid_argument("sparse split NAX QK exceeds the Metal buffer limit");
-    }
-    static std::mutex mu;
-    static std::unordered_map<int, mx::fast::CustomKernelFunction> cache;
-    const int key = n_swa * 32 + n_glob;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-
-    std::vector<std::string> inputs;
-    inputs.reserve(static_cast<size_t>(3 + n_swa + n_glob));
-    inputs.push_back("q_all");
-    inputs.push_back("topk_all");
-    for (int i = 0; i < n_swa; ++i) inputs.push_back("swa_src" + std::to_string(i));
-    for (int i = 0; i < n_glob; ++i) inputs.push_back("global_main" + std::to_string(i));
-    inputs.push_back("params");
-
-    std::string source =
-        "            const uint vf_lane = threadgroup_position_in_grid.z;\n"
-        "            const int topk_stride = params[1];\n"
-        "            const uint swa_idx = uint(params[2u + vf_lane * 10u + 8u]);\n"
-        "            const uint global_idx = uint(params[2u + vf_lane * 10u + 9u]);\n"
-        "            const auto q = q_all + size_t(vf_lane) * NUM_HEADS * HEAD_DIM;\n"
-        "            const auto topk_idxs = topk_all + size_t(vf_lane) * size_t(topk_stride);\n";
-    source += sparse_split_select("swa_src", "swa_idx", n_swa);
-    source += sparse_split_select("global_main", "global_idx", n_glob);
-    source += kSparseSplitLaneSetup;
-    source += kSparseSplitQkNaxBody;
-    const std::string name = "vf_dsv41_sparse_split_qk_nax_" + std::to_string(n_swa) + "_" + std::to_string(n_glob);
-    auto [inserted, _] = cache.emplace(
-        key, vf::metal_kernel(name, inputs, {"scores", "kv"}, source, sparse_split_nax_header(), false));
-    return inserted->second;
-}
-
-inline const mx::fast::CustomKernelFunction& sparse_split_pv_nax_kernel() {
-    static const auto kernel = [] {
-        std::string source =
-            "            const uint vf_lane = threadgroup_position_in_grid.z;\n"
-            "            const uint out_lane = vf_lane;\n";
-        source += kSparseSplitLaneSetup;
-        source += kSparseSplitPvNaxBody;
-        return vf::metal_kernel("vf_dsv41_sparse_split_pv_nax",
-                                {"scores", "kv", "attn_sink", "params", "inv_freqs"},
-                                {"out"}, source, sparse_split_nax_header(), false);
-    }();
-    return kernel;
-}
-
-inline const mx::fast::CustomKernelFunction& sparse_split_wide_pv_nax_kernel(int num_chunks) {
-    if (num_chunks < 2 || num_chunks > kSparseSplitMaxWidePvChunks) {
-        throw std::invalid_argument("sparse split wide NAX PV chunk count out of range");
-    }
-    static std::mutex mu;
-    static std::unordered_map<int, mx::fast::CustomKernelFunction> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(num_chunks);
-    if (it != cache.end()) return it->second;
-
-    std::vector<std::string> inputs;
-    inputs.reserve(static_cast<size_t>(3 * num_chunks + 3));
-    for (int c = 0; c < num_chunks; ++c) inputs.push_back("scores" + std::to_string(c));
-    for (int c = 0; c < num_chunks; ++c) inputs.push_back("kv" + std::to_string(c));
-    for (int c = 0; c < num_chunks; ++c) inputs.push_back("params" + std::to_string(c));
-    inputs.push_back("attn_sink");
-    inputs.push_back("chunk_map");
-    inputs.push_back("inv_freqs");
-
-    std::string source =
-        "            const uint out_lane = threadgroup_position_in_grid.z;\n"
-        "            const uint chunk_idx = uint(chunk_map[out_lane * 2u]);\n"
-        "            const uint vf_lane = uint(chunk_map[out_lane * 2u + 1u]);\n";
-    source += sparse_split_select("scores", "chunk_idx", num_chunks);
-    source += sparse_split_select("kv", "chunk_idx", num_chunks);
-    source += sparse_split_select("params", "chunk_idx", num_chunks);
-    source += kSparseSplitLaneSetup;
-    source += kSparseSplitPvNaxBody;
-    const std::string name = "vf_dsv41_sparse_split_wide_pv_nax_" + std::to_string(num_chunks);
-    auto [inserted, _] = cache.emplace(
-        num_chunks, vf::metal_kernel(name, inputs, {"out"}, source, sparse_split_nax_header(), false));
-    return inserted->second;
-}
-
 inline bool sparse_attn_split_nax_supported(int num_heads, int head_dim, int swa_gs, int global_gs) {
-    return num_heads == 64 && head_dim == 512 &&
+    return num_heads == 64 && head_dim == 512 && swa_gs == 32 && global_gs == 16 &&
            sparse_attn_split_supported(num_heads, head_dim, swa_gs, global_gs) &&
            mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
 }
@@ -4792,8 +4345,7 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
                                                                    int swa_gs,
                                                                    int global_gs,
                                                                    const Array* q_batched = nullptr,
-                                                                   const Array* topk_batched = nullptr,
-                                                                   bool use_nax = false) {
+                                                                   const Array* topk_batched = nullptr) {
     if (lanes.empty()) throw std::invalid_argument("sparse_attn_split_gpu requires lanes");
     const int total_lanes = static_cast<int>(lanes.size());
     std::optional<Array> q_batched_cont;
@@ -4823,12 +4375,9 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
         throw std::invalid_argument("sparse_attn_split_gpu does not support this geometry");
     }
 
-    const bool nax_active = use_nax && sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
-    // Stream 8-row sub-tiles (32-row NAX tiles) over an adaptive QK_TILE so single-lane stays wide
+    // Stream 8-row sub-tiles over an adaptive QK_TILE so single-lane stays wide
     // while larger cohorts reuse Q across up to 64 slots.
-    const int qk_tile = nax_active
-                            ? ((total_lanes <= 4) ? 32 : 64)
-                            : ((total_lanes <= 1) ? 8 : (total_lanes <= 7) ? 16 : (total_lanes <= 16) ? 32 : 64);
+    const int qk_tile = (total_lanes <= 1) ? 8 : (total_lanes <= 7) ? 16 : (total_lanes <= 16) ? 32 : 64;
 
     // Count the minimum number of chunks required by the lane and KV-buffer limits, then balance
     // lanes evenly across chunks (ceil(remaining_lanes / remaining_chunks)).
@@ -4998,23 +4547,12 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
         for (const auto& swa : uniq_swa) qk_inputs.push_back(mx::contiguous(swa));
         for (const auto& glob : uniq_global) qk_inputs.push_back(mx::contiguous(glob));
         qk_inputs.push_back(params);
-        auto qk = nax_active
-                      ? sparse_split_qk_nax_kernel(static_cast<int>(uniq_swa.size()),
-                                                   static_cast<int>(uniq_global.size()))(
-                            qk_inputs, {{n, num_heads, score_stride}, {n, score_stride, head_dim}},
-                            {mx::float32, mx::bfloat16},
-                            {static_cast<uint32_t>(score_stride / qk_tile) * 256u, 1u, static_cast<uint32_t>(n)},
-                            {256u, 1u, 1u},
-                            {{"HEAD_DIM", head_dim}, {"NUM_HEADS", num_heads}, {"SWA_STRIDE", swa_stride},
-                             {"MAIN_STRIDE", main_stride}, {"SWA_GS", swa_gs}, {"GLOBAL_GS", global_gs},
-                             {"QK_TILE", qk_tile}},
-                            std::nullopt, false, {})
-                      : sparse_split_qk_kernel(static_cast<int>(uniq_swa.size()),
-                                               static_cast<int>(uniq_global.size()))(
-                            qk_inputs, {{n, num_heads, score_stride}, {n, score_stride, head_dim}},
-                            {mx::float32, mx::bfloat16},
-                            {static_cast<uint32_t>(score_stride / qk_tile) * 512u, 1u, static_cast<uint32_t>(n)},
-                            {512u, 1u, 1u}, qk_tmpl, std::nullopt, false, {});
+        auto qk = sparse_split_qk_kernel(static_cast<int>(uniq_swa.size()),
+                                         static_cast<int>(uniq_global.size()))(
+            qk_inputs, {{n, num_heads, score_stride}, {n, score_stride, head_dim}},
+            {mx::float32, mx::bfloat16},
+            {static_cast<uint32_t>(score_stride / qk_tile) * 512u, 1u, static_cast<uint32_t>(n)},
+            {512u, 1u, 1u}, qk_tmpl, std::nullopt, false, {});
         chunks.push_back(SparseSplitQkChunk{std::move(qk[0]), std::move(qk[1]), std::move(params), n});
         i = end;
     }
@@ -5034,39 +4572,30 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
                                          int head_dim,
                                          bool wide_pv,
                                          const Array* inv_freqs = nullptr,
-                                         int rope_dim = 0,
-                                         bool use_nax = false) {
+                                         int rope_dim = 0) {
     if (chunks.empty()) throw std::invalid_argument("sparse_attn_split_pv_chunks requires chunks");
     int total_lanes = 0;
     for (const auto& c : chunks) total_lanes += c.lanes;
-    const bool nax_active = use_nax && num_heads == 64 && head_dim == 512 &&
-                            mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
-    const int pv_slice = nax_active ? 128 : sparse_split_pv_slice(total_lanes, head_dim, wide_pv);
+    const int pv_slice = sparse_split_pv_slice(total_lanes, head_dim, wide_pv);
     const int h_per_t = !wide_pv ? 1
                         : (total_lanes >= 8 && (num_heads % 32) == 0) ? 4
                         : ((num_heads % 16) == 0) ? 2 : 1;
-    const int heads_per_tg = nax_active ? ((total_lanes <= 1) ? 16 : 64) : (8 * h_per_t);
-    const uint32_t tg_threads =
-        nax_active ? static_cast<uint32_t>((heads_per_tg / 16) * (pv_slice / 64) * 32) : 512u;
+    const int heads_per_tg = 8 * h_per_t;
+    const uint32_t tg_threads = 512u;
     const bool fuse_inv_rope = (inv_freqs != nullptr && rope_dim > 0);
     if (fuse_inv_rope && ((rope_dim % 2) != 0 || rope_dim > head_dim)) {
         throw std::invalid_argument("sparse_attn_split_pv_chunks invalid rope_dim");
     }
     const int nope_dim = fuse_inv_rope ? (head_dim - rope_dim) : head_dim;
-    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> pv_tmpl =
-        nax_active
-            ? std::vector<std::pair<std::string, mx::fast::TemplateArg>>{
-                  {"HEAD_DIM", head_dim}, {"NUM_HEADS", num_heads}, {"PV_SLICE", pv_slice},
-                  {"H_TILE", heads_per_tg}, {"FUSE_INV_ROPE", fuse_inv_rope ? 1 : 0}, {"NOPE_DIM", nope_dim}}
-            : std::vector<std::pair<std::string, mx::fast::TemplateArg>>{
-                  {"HEAD_DIM", head_dim}, {"NUM_HEADS", num_heads}, {"PV_SLICE", pv_slice},
-                  {"H_PER_T", h_per_t}, {"FUSE_INV_ROPE", fuse_inv_rope ? 1 : 0}, {"NOPE_DIM", nope_dim}};
+    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> pv_tmpl{
+        {"HEAD_DIM", head_dim}, {"NUM_HEADS", num_heads}, {"PV_SLICE", pv_slice},
+        {"H_PER_T", h_per_t}, {"FUSE_INV_ROPE", fuse_inv_rope ? 1 : 0}, {"NOPE_DIM", nope_dim}};
     const Array sink_f32 = mx::contiguous(mx::astype(attn_sink, mx::float32));
     const Array inv_freqs_f32 =
         fuse_inv_rope ? mx::contiguous(mx::astype(*inv_freqs, mx::float32)) : sink_f32;
 
     auto run_single = [&](const SparseSplitQkChunk& c) {
-        const auto& kernel = nax_active ? sparse_split_pv_nax_kernel() : sparse_split_pv_kernel();
+        const auto& kernel = sparse_split_pv_kernel();
         return kernel(
             {c.scores, c.kv, sink_f32, c.params, inv_freqs_f32},
             {{c.lanes, num_heads, head_dim}}, {mx::bfloat16},
@@ -5116,8 +4645,7 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
         inputs.push_back(sink_f32);
         inputs.push_back(std::move(chunk_map));
         inputs.push_back(inv_freqs_f32);
-        const auto& wide_kernel = nax_active ? sparse_split_wide_pv_nax_kernel(static_cast<int>(c_count))
-                                             : sparse_split_wide_pv_kernel(static_cast<int>(c_count));
+        const auto& wide_kernel = sparse_split_wide_pv_kernel(static_cast<int>(c_count));
         wide_parts.push_back(wide_kernel(
             inputs, {{batch_lanes, num_heads, head_dim}}, {mx::bfloat16},
             {static_cast<uint32_t>(head_dim / pv_slice) * tg_threads,
@@ -5128,7 +4656,563 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
     return wide_parts.size() == 1 ? std::move(wide_parts[0]) : mx::concatenate(wide_parts, 0);
 }
 
-// Single-row decode attention for every lane in two dispatches. Returns [lanes, H, D] bf16.
+// Single-pass online softmax Metal 4 NAX decode sparse attention kernel for H=64, D=512.
+// Eight SIMD groups split HEAD_DIM into BD=64 slices, load and dequantize BK=16 KV slots per
+// group with byte-aligned safe loads, reduce QK partial scores in parallel (2 heads per SG),
+// keep FP32 softmax probabilities through PV, and fuse inverse partial RoPE on the RoPE slice
+// by reusing kv_slice[sg] as staging storage (24,672 bytes TG SRAM total, < 32 KiB).
+inline constexpr int kSparseDecodeNaxMaxUniqueKvBuffers = 24;
+
+inline constexpr const char* kSparseDecodeNaxBody = R"metal(
+#if __METAL_VERSION__ >= 400
+            using namespace mpp::tensor_ops;
+            using Extents = metal::dextents<int32_t, 2>;
+            using Strides = metal::array<int32_t, 2>;
+            using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+            using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+            using ShFloat = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+
+            constexpr int H = 16, BK = 16, BD = 64, QK_K = 64;
+            constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+            constexpr auto qk_desc = matmul2d_descriptor(H, BK, QK_K, false, true, false, mode);
+            constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, mode);
+            matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+            matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+
+            const int h0 = int(threadgroup_position_in_grid.y) * H;
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int d_base = sg * BD;
+            const int h_base = sg * 2;
+            const auto row_idxs = topk_idxs;
+            const float sm_scale = rsqrt(float(HEAD_DIM));
+            (void)score_stride;
+
+            alignas(16) threadgroup bfloat kv_slice[8][BK][BD];
+            threadgroup float partial_scores[7][H][BK];
+            threadgroup float prob[H][BK];
+            threadgroup float alpha_sh[H];
+            threadgroup uint rescale_sg[8];
+            static_assert(sizeof(kv_slice) + sizeof(partial_scores) + sizeof(prob) +
+                          sizeof(alpha_sh) + sizeof(rescale_sg) < 32 * 1024);
+
+            auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto o_acc = pv_op.template get_destination_cooperative_tensor<ShFloat, ShBf, float>();
+            auto score = qk_op.template get_destination_cooperative_tensor<DevBf, ShBf, float>();
+
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < q_ct.get_capacity(); ++e) {
+                if (q_ct.is_valid_element(e)) {
+                    const auto xy = q_ct.get_multidimensional_index(e);
+                    const int head = h0 + int(xy[1]);
+                    q_ct[e] = q[size_t(head) * HEAD_DIM + size_t(d_base + int(xy[0]))];
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+                o_acc[e] = 0.0f;
+            }
+
+            // Two 16-lane halves per SIMD group reduce two heads in parallel over BK=16 keys.
+            const int sub_half = lane >> 4;
+            const int kl = lane & 15;
+            float scores_max = -INFINITY;
+            float sum_exp = 0.0f;
+
+            ShBf kv_view(&kv_slice[sg][0][0], Extents(BD, BK), Strides{1, BD});
+            ShFloat probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
+
+            const int r = kl;
+            const int c_off = sub_half * 32;
+            const int d_off = d_base + c_off;
+            auto dst4 = reinterpret_cast<threadgroup bfloat4*>(&kv_slice[sg][r][c_off]);
+            for (int blk = 0; blk < total_slots; blk += BK) {
+                const int sub_n = min(BK, total_slots - blk);
+                if (blk + sub_n <= swa_slots &&
+                    (swa_origin + blk + sub_n - 1 < swa_valid_start || swa_origin + blk > abs_pos)) {
+                    continue;
+                }
+                bool valid = false;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (r < sub_n) {
+                    const int slot = blk + r;
+                    if (slot < swa_slots) {
+                        const int kp = swa_origin + slot;
+                        if (kp >= swa_valid_start && kp <= abs_pos) {
+                            valid = true;
+                            const int row_idx = (use_ring != 0) ? (kp % ring_size) : (kp - swa_base);
+                            const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
+                            const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + (d_off >> 5)]);
+                            const auto src4 = reinterpret_cast<const device packed_uchar4*>(row + d_off);
+                            #pragma unroll
+                            for (int v = 0; v < 8; ++v) {
+                                const uchar4 b = uchar4(src4[v]);
+                                dst4[v] = bfloat4(
+                                    bfloat(dsv41_e4m3fn_to_f32(b.x) * scale),
+                                    bfloat(dsv41_e4m3fn_to_f32(b.y) * scale),
+                                    bfloat(dsv41_e4m3fn_to_f32(b.z) * scale),
+                                    bfloat(dsv41_e4m3fn_to_f32(b.w) * scale));
+                            }
+                        }
+                    } else {
+                        const int g = row_idxs[slot - swa_slots];
+                        if (g >= 0) {
+                            valid = true;
+                            const auto row = global_main + size_t(g) * MAIN_STRIDE;
+                            const uchar2 sc2 = uchar2(*reinterpret_cast<const device packed_uchar2*>(
+                                row + HEAD_DIM / 2 + (d_off >> 4)));
+                            const float sc0 = dsv41_e4m3fn_to_f32(sc2.x);
+                            const float sc1 = dsv41_e4m3fn_to_f32(sc2.y);
+                            const auto pk_ptr = row + (d_off >> 1);
+                            uint words[4];
+                            if ((reinterpret_cast<uintptr_t>(pk_ptr) & 15u) == 0u) {
+                                const uint4 pk = *reinterpret_cast<const device uint4*>(pk_ptr);
+                                words[0] = pk.x; words[1] = pk.y; words[2] = pk.z; words[3] = pk.w;
+                            } else {
+                                const auto pk4 = reinterpret_cast<const device packed_uchar4*>(pk_ptr);
+                                #pragma unroll
+                                for (int w = 0; w < 4; ++w) {
+                                    words[w] = as_type<uint>(uchar4(pk4[w]));
+                                }
+                            }
+                            #pragma unroll
+                            for (int w = 0; w < 4; ++w) {
+                                const float sc = w < 2 ? sc0 : sc1;
+                                const uint u = words[w];
+                                dst4[w * 2] = bfloat4(
+                                    bfloat(dsv41_e2m1fn_to_f32(u & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 4) & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 8) & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 12) & 0xFu) * sc));
+                                dst4[w * 2 + 1] = bfloat4(
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 16) & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 20) & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 24) & 0xFu) * sc),
+                                    bfloat(dsv41_e2m1fn_to_f32((u >> 28) & 0xFu) * sc));
+                            }
+                        }
+                    }
+                }
+                // valid depends only on (vf_lane, blk, r), so simd_any(valid) is uniform across all 8 SIMD groups.
+                if (!simd_any(valid)) {
+                    continue;
+                }
+                if (!valid) {
+                    #pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        dst4[v] = bfloat4(bfloat(0.0f));
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma clang loop unroll(full)
+                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+                    score[e] = 0.0f;
+                }
+                qk_op.run(q_ct, kv_view, score);
+                #pragma clang loop unroll(full)
+                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+                    if (score.is_valid_element(e)) {
+                        const auto xy = score.get_multidimensional_index(e);
+                        const int h = int(xy[1]);
+                        const int owner = h >> 1;
+                        if (sg != owner) {
+                            const int slot = sg < owner ? sg : sg - 1;
+                            partial_scores[slot][h][xy[0]] = score[e];
+                        }
+                    }
+                }
+                // Barrier 1 retires the prior tile's PV reads of prob/alpha_sh and publishes partial_scores.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma clang loop unroll(full)
+                for (uint16_t e = 0; e < score.get_capacity(); ++e) {
+                    if (score.is_valid_element(e)) {
+                        const auto xy = score.get_multidimensional_index(e);
+                        const int h = int(xy[1]);
+                        if ((h >> 1) == sg) {
+                            const int k = int(xy[0]);
+                            const float lower = (score[e] + partial_scores[0][h][k]) +
+                                                (partial_scores[1][h][k] + partial_scores[2][h][k]);
+                            const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
+                                                (partial_scores[5][h][k] + partial_scores[6][h][k]);
+                            prob[h][k] = lower + upper;
+                        }
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                const int h = h_base + sub_half;
+                const float logit = valid ? prob[h][kl] * sm_scale : -INFINITY;
+                float m = logit;
+                m = max(m, simd_shuffle_xor(m, ushort(1)));
+                m = max(m, simd_shuffle_xor(m, ushort(2)));
+                m = max(m, simd_shuffle_xor(m, ushort(4)));
+                m = max(m, simd_shuffle_xor(m, ushort(8)));
+                const float next = max(scores_max, m);
+                const bool empty = (next == -INFINITY);
+                const float keep = empty ? 1.0f : exp(scores_max - next);
+                // A live NaN can leave the max reduction at negative infinity.
+                const float p = (!valid || (empty && logit == -INFINITY))
+                    ? 0.0f : exp(logit - next);
+                // Keep the numerator weights as precise as the softmax mass.
+                prob[h][kl] = p;
+                float mass = p;
+                mass += simd_shuffle_xor(mass, ushort(1));
+                mass += simd_shuffle_xor(mass, ushort(2));
+                mass += simd_shuffle_xor(mass, ushort(4));
+                mass += simd_shuffle_xor(mass, ushort(8));
+                scores_max = next;
+                sum_exp = sum_exp * keep + mass;
+                if (kl == 0) {
+                    alpha_sh[h] = keep;
+                }
+                const bool sg_need_rescale = simd_any(keep != 1.0f);
+                if (lane == 0) {
+                    rescale_sg[sg] = sg_need_rescale ? 1u : 0u;
+                }
+                // Barrier 2 retires softmax reads of partial_scores and publishes prob/alpha_sh for PV.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3] |
+                     rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != 0u) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+                        if (o_acc.is_valid_element(e)) {
+                            o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
+                        }
+                    }
+                }
+                pv_op.run(probabilities, kv_view, o_acc);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kl == 0) {
+                const int h = h_base + sub_half;
+                const float sink = attn_sink[h0 + h];
+                // The sink adds softmax mass with a zero value vector.
+                float inv_sum = 0.0f;
+                if (scores_max > -INFINITY && sum_exp > 0.0f) {
+                    const float pivot = max(scores_max, sink);
+                    const float scale = exp(scores_max - pivot);
+                    inv_sum = scale / (sum_exp * scale + exp(sink - pivot));
+                }
+                alpha_sh[h] = inv_sum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (FUSE_INV_ROPE != 0 && (d_base + BD) > NOPE_DIM) {
+                // Reuse kv_slice[sg][H][BD] (private to this SIMD group) as BF16 staging storage.
+                #pragma clang loop unroll(full)
+                for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+                    if (o_acc.is_valid_element(e)) {
+                        const auto xy = o_acc.get_multidimensional_index(e);
+                        const int h = int(xy[1]);
+                        kv_slice[sg][h][int(xy[0])] = bfloat(o_acc[e] * alpha_sh[h]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                const int pair_in_head = (d_base >> 1) + lane;
+                const int nope_pairs = NOPE_DIM >> 1;
+                const bool do_rope = pair_in_head >= nope_pairs;
+                const float angle = do_rope ? (float(start_pos) * inv_freqs[pair_in_head - nope_pairs]) : 0.0f;
+                const float c = do_rope ? cos(angle) : 1.0f;
+                const float s = do_rope ? -sin(angle) : 0.0f;
+                for (int hh = 0; hh < H; ++hh) {
+                    device bfloat* o_ptr =
+                        out + (size_t(vf_lane) * NUM_HEADS + size_t(h0 + hh)) * HEAD_DIM + size_t(d_base + lane * 2);
+                    const bfloat b0 = kv_slice[sg][hh][lane * 2];
+                    const bfloat b1 = kv_slice[sg][hh][lane * 2 + 1];
+                    if (do_rope) {
+                        const float re = float(b0);
+                        const float im = float(b1);
+                        o_ptr[0] = bfloat(re * c - im * s);
+                        o_ptr[1] = bfloat(re * s + im * c);
+                    } else {
+                        o_ptr[0] = b0;
+                        o_ptr[1] = b1;
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+                    if (o_acc.is_valid_element(e)) {
+                        const auto xy = o_acc.get_multidimensional_index(e);
+                        const int h = int(xy[1]);
+                        const size_t off = (size_t(vf_lane) * NUM_HEADS + size_t(h0 + h)) * HEAD_DIM;
+                        out[off + size_t(d_base + int(xy[0]))] = bfloat(o_acc[e] * alpha_sh[h]);
+                    }
+                }
+            }
+#endif
+)metal";
+
+inline const mx::fast::CustomKernelFunction& sparse_decode_nax_kernel(int n_swa, int n_glob) {
+    if (n_swa + n_glob > kSparseDecodeNaxMaxUniqueKvBuffers) {
+        throw std::invalid_argument("sparse decode NAX exceeds the Metal buffer limit");
+    }
+    static std::mutex mu;
+    static std::unordered_map<int, mx::fast::CustomKernelFunction> cache;
+    const int key = n_swa * 32 + n_glob;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    std::vector<std::string> inputs;
+    inputs.reserve(static_cast<size_t>(5 + n_swa + n_glob));
+    inputs.push_back("q_all");
+    inputs.push_back("topk_all");
+    for (int i = 0; i < n_swa; ++i) inputs.push_back("swa_src" + std::to_string(i));
+    for (int i = 0; i < n_glob; ++i) inputs.push_back("global_main" + std::to_string(i));
+    inputs.push_back("attn_sink");
+    inputs.push_back("inv_freqs");
+    inputs.push_back("params");
+
+    std::string source =
+        "            const uint vf_lane = threadgroup_position_in_grid.z;\n"
+        "            const int topk_stride = params[1];\n"
+        "            const uint swa_idx = uint(params[2u + vf_lane * 10u + 8u]);\n"
+        "            const uint global_idx = uint(params[2u + vf_lane * 10u + 9u]);\n"
+        "            const auto q = q_all + size_t(vf_lane) * NUM_HEADS * HEAD_DIM;\n"
+        "            const auto topk_idxs = topk_all + size_t(vf_lane) * size_t(topk_stride);\n";
+    source += sparse_split_select("swa_src", "swa_idx", n_swa);
+    source += sparse_split_select("global_main", "global_idx", n_glob);
+    source += kSparseSplitLaneSetup;
+    source += kSparseDecodeNaxBody;
+    const std::string name =
+        "vf_dsv41_sparse_decode_nax_" + std::to_string(n_swa) + "_" + std::to_string(n_glob);
+    auto [inserted, _] = cache.emplace(
+        key, vf::metal_kernel(name, inputs, {"out"}, source, sparse_split_nax_header(), false));
+    return inserted->second;
+}
+
+inline Array sparse_attn_decode_nax_gpu(std::span<const SparseAttnLane> lanes,
+                                        const Array& attn_sink,
+                                        int swa_gs,
+                                        int global_gs,
+                                        const Array* q_batched = nullptr,
+                                        const Array* topk_batched = nullptr,
+                                        const Array* inv_freqs = nullptr,
+                                        int rope_dim = 0) {
+    if (lanes.empty()) throw std::invalid_argument("sparse_attn_decode_nax_gpu requires lanes");
+    const int total_lanes = static_cast<int>(lanes.size());
+    std::optional<Array> q_batched_cont;
+    if (q_batched != nullptr) {
+        if (q_batched->ndim() != 3 || q_batched->shape(0) != total_lanes) {
+            throw std::invalid_argument("sparse_attn_decode_nax_gpu q_batched shape mismatch");
+        }
+        q_batched_cont = mx::contiguous(q_batched->dtype() == mx::bfloat16
+                                            ? *q_batched
+                                            : mx::astype(*q_batched, mx::bfloat16));
+    }
+    std::optional<Array> topk_batched_cont;
+    if (topk_batched != nullptr) {
+        if (topk_batched->ndim() != 2 || topk_batched->shape(0) != total_lanes) {
+            throw std::invalid_argument("sparse_attn_decode_nax_gpu topk_batched shape mismatch");
+        }
+        topk_batched_cont = mx::contiguous(topk_batched->dtype() == mx::int32
+                                               ? *topk_batched
+                                               : mx::astype(*topk_batched, mx::int32));
+    }
+
+    const int num_heads = q_batched_cont ? q_batched_cont->shape(1) : lanes[0].q.shape(1);
+    const int head_dim = q_batched_cont ? q_batched_cont->shape(2) : lanes[0].q.shape(2);
+    const int swa_stride = lanes[0].swa_src.shape(1);
+    const int main_stride = lanes[0].global_main.shape(1);
+    if (!sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs)) {
+        throw std::invalid_argument("sparse_attn_decode_nax_gpu does not support this geometry");
+    }
+    const bool fuse_inv_rope = (inv_freqs != nullptr && rope_dim > 0);
+    if (fuse_inv_rope && ((rope_dim % 2) != 0 || rope_dim > head_dim)) {
+        throw std::invalid_argument("sparse_attn_decode_nax_gpu invalid rope_dim");
+    }
+    const int nope_dim = fuse_inv_rope ? (head_dim - rope_dim) : head_dim;
+    const Array sink_f32 =
+        mx::contiguous(attn_sink.dtype() == mx::float32 ? attn_sink : mx::astype(attn_sink, mx::float32));
+    const Array inv_freqs_f32 = fuse_inv_rope
+                                    ? mx::contiguous(inv_freqs->dtype() == mx::float32
+                                                         ? *inv_freqs
+                                                         : mx::astype(*inv_freqs, mx::float32))
+                                    : sink_f32;
+
+    auto find_or_check = [](const std::uintptr_t* ids, int count, std::uintptr_t id) -> int {
+        for (int idx = 0; idx < count; ++idx) {
+            if (ids[idx] == id) return idx;
+        }
+        return -1;
+    };
+
+    // Count minimum chunks required by the Metal buffer limit, then balance lanes evenly.
+    int min_chunks = 0;
+    {
+        size_t p = 0;
+        while (p < lanes.size()) {
+            std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> swa_ids{};
+            std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> glob_ids{};
+            int n_swa = 0, n_glob = 0;
+            size_t e = p;
+            while (e < lanes.size()) {
+                const auto sid = lanes[e].swa_src.id();
+                const auto gid = lanes[e].global_main.id();
+                const int add_s = find_or_check(swa_ids.data(), n_swa, sid) >= 0 ? 0 : 1;
+                const int add_g = find_or_check(glob_ids.data(), n_glob, gid) >= 0 ? 0 : 1;
+                if (n_swa + n_glob + add_s + add_g > kSparseDecodeNaxMaxUniqueKvBuffers) {
+                    break;
+                }
+                if (add_s) swa_ids[static_cast<size_t>(n_swa++)] = sid;
+                if (add_g) glob_ids[static_cast<size_t>(n_glob++)] = gid;
+                ++e;
+            }
+            ++min_chunks;
+            p = e;
+        }
+    }
+
+    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl{
+        {"HEAD_DIM", head_dim},
+        {"NUM_HEADS", num_heads},
+        {"SWA_STRIDE", swa_stride},
+        {"MAIN_STRIDE", main_stride},
+        {"FUSE_INV_ROPE", fuse_inv_rope ? 1 : 0},
+        {"NOPE_DIM", nope_dim},
+    };
+
+    std::vector<Array> parts;
+    parts.reserve(static_cast<size_t>(min_chunks));
+    size_t i = 0;
+    while (i < lanes.size()) {
+        const int rem_chunks = std::max(1, min_chunks - static_cast<int>(parts.size()));
+        const size_t rem_lanes = lanes.size() - i;
+        const size_t target_lanes = (rem_lanes + static_cast<size_t>(rem_chunks) - 1u) /
+                                    static_cast<size_t>(rem_chunks);
+        std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> swa_ids{};
+        std::array<std::uintptr_t, kSparseDecodeNaxMaxUniqueKvBuffers> glob_ids{};
+        std::vector<Array> uniq_swa;
+        std::vector<Array> uniq_global;
+        uniq_swa.reserve(kSparseDecodeNaxMaxUniqueKvBuffers);
+        uniq_global.reserve(kSparseDecodeNaxMaxUniqueKvBuffers);
+        std::vector<int32_t> lane_swa_idx;
+        std::vector<int32_t> lane_global_idx;
+        lane_swa_idx.reserve(target_lanes);
+        lane_global_idx.reserve(target_lanes);
+        size_t end = i;
+        while (end < lanes.size() && (end - i) < target_lanes) {
+            const auto swa_id = lanes[end].swa_src.id();
+            const auto glob_id = lanes[end].global_main.id();
+            const int n_swa = static_cast<int>(uniq_swa.size());
+            const int n_glob = static_cast<int>(uniq_global.size());
+            int s_idx = find_or_check(swa_ids.data(), n_swa, swa_id);
+            int g_idx = find_or_check(glob_ids.data(), n_glob, glob_id);
+            const int add_swa = s_idx >= 0 ? 0 : 1;
+            const int add_glob = g_idx >= 0 ? 0 : 1;
+            if (n_swa + n_glob + add_swa + add_glob > kSparseDecodeNaxMaxUniqueKvBuffers) {
+                break;
+            }
+            if (add_swa) {
+                s_idx = n_swa;
+                swa_ids[static_cast<size_t>(s_idx)] = swa_id;
+                uniq_swa.push_back(lanes[end].swa_src);
+            }
+            if (add_glob) {
+                g_idx = n_glob;
+                glob_ids[static_cast<size_t>(g_idx)] = glob_id;
+                uniq_global.push_back(lanes[end].global_main);
+            }
+            lane_swa_idx.push_back(static_cast<int32_t>(s_idx));
+            lane_global_idx.push_back(static_cast<int32_t>(g_idx));
+            ++end;
+        }
+
+        const auto sub = lanes.subspan(i, end - i);
+        const int n = static_cast<int>(sub.size());
+        std::vector<int32_t> pvals(2 + static_cast<size_t>(n) * kSparseSplitLaneParams);
+        int topk_stride = 1;
+        bool any_has_global = false;
+        for (int k = 0; k < n; ++k) {
+            const auto& l = sub[static_cast<size_t>(k)];
+            if ((!q_batched_cont && (l.q.shape(0) != 1 || l.q.shape(1) != num_heads || l.q.shape(2) != head_dim)) ||
+                l.swa_src.shape(1) != swa_stride || l.global_main.shape(1) != main_stride ||
+                (!topk_batched_cont && l.topk_idxs.shape(0) != 1)) {
+                throw std::invalid_argument("sparse_attn_decode_nax_gpu lanes must share one single-row geometry");
+            }
+            if (l.has_global) any_has_global = true;
+            const int topk_k = topk_batched_cont ? topk_batched_cont->shape(1) : l.topk_idxs.shape(1);
+            topk_stride = std::max(topk_stride, topk_k);
+            int32_t* lp = pvals.data() + 2 + static_cast<size_t>(k) * kSparseSplitLaneParams;
+            lp[0] = l.start_pos;
+            lp[1] = l.window_size;
+            lp[2] = l.ring_size;
+            lp[3] = l.swa_valid_start;
+            lp[4] = l.swa_base;
+            lp[5] = l.use_ring ? 1 : 0;
+            lp[6] = l.has_global ? 1 : 0;
+            lp[7] = topk_k;
+            lp[8] = lane_swa_idx[static_cast<size_t>(k)];
+            lp[9] = lane_global_idx[static_cast<size_t>(k)];
+        }
+
+        Array q_all = q_batched_cont
+                          ? mx::contiguous(mx::slice(*q_batched_cont, {static_cast<int>(i), 0, 0},
+                                                     {static_cast<int>(end), num_heads, head_dim}))
+                          : (n == 1) ? mx::contiguous(sub[0].q)
+                                     : [&] {
+                                           std::vector<Array> qs;
+                                           qs.reserve(static_cast<size_t>(n));
+                                           for (int k = 0; k < n; ++k) qs.push_back(sub[static_cast<size_t>(k)].q);
+                                           return mx::contiguous(mx::concatenate(qs, 0));
+                                       }();
+
+        Array topk_all = [&] {
+            if (!any_has_global) {
+                topk_stride = 0;
+                return make_host_filled_int32(16, -1);
+            }
+            if (topk_batched_cont) {
+                const int topk_w = topk_batched_cont->shape(1);
+                topk_stride = topk_w;
+                return mx::contiguous(
+                    mx::slice(*topk_batched_cont, {static_cast<int>(i), 0}, {static_cast<int>(end), topk_w}));
+            }
+            std::vector<Array> topk_inputs;
+            topk_inputs.reserve(static_cast<size_t>(n));
+            for (int k = 0; k < n; ++k) {
+                const Array& topk = sub[static_cast<size_t>(k)].topk_idxs;
+                const int topk_k = topk.shape(1);
+                topk_inputs.push_back(topk_k == topk_stride
+                                          ? mx::contiguous(topk)
+                                          : mx::concatenate({topk, mx::full({1, topk_stride - topk_k}, -1, mx::int32)}, 1));
+            }
+            return (n == 1) ? topk_inputs[0] : mx::contiguous(mx::concatenate(topk_inputs, 0));
+        }();
+
+        pvals[0] = 0;
+        pvals[1] = topk_stride;
+        auto pbuf = mx::allocator::malloc(pvals.size() * sizeof(int32_t));
+        std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), pvals.size() * sizeof(int32_t));
+        Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
+
+        std::vector<Array> inputs;
+        inputs.reserve(5 + uniq_swa.size() + uniq_global.size());
+        inputs.push_back(std::move(q_all));
+        inputs.push_back(std::move(topk_all));
+        for (const auto& swa : uniq_swa) inputs.push_back(mx::contiguous(swa));
+        for (const auto& glob : uniq_global) inputs.push_back(mx::contiguous(glob));
+        inputs.push_back(sink_f32);
+        inputs.push_back(inv_freqs_f32);
+        inputs.push_back(std::move(params));
+
+        parts.push_back(
+            sparse_decode_nax_kernel(static_cast<int>(uniq_swa.size()), static_cast<int>(uniq_global.size()))(
+                inputs, {{n, num_heads, head_dim}}, {mx::bfloat16},
+                {256u, static_cast<uint32_t>(num_heads / 16), static_cast<uint32_t>(n)},
+                {256u, 1u, 1u}, tmpl, std::nullopt, false, {})[0]);
+        i = end;
+    }
+    return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
+}
+
+// Single-row decode attention for every lane. Returns [lanes, H, D] bf16.
 inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array& attn_sink,
                                    int swa_gs,
@@ -5147,13 +5231,15 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
     const int head_dim = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
     const bool nax_active =
         use_nax_sparse_attn && sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
-    auto chunks = sparse_attn_split_qk_chunks(lanes, swa_gs, global_gs, q_batched, topk_batched, nax_active);
-    auto out = sparse_attn_split_pv_chunks(chunks, attn_sink, num_heads, head_dim,
-                                           sparse_split_pv_wide_enabled(), inv_freqs, rope_dim, nax_active);
     if (nax_active) {
+        auto out = sparse_attn_decode_nax_gpu(lanes, attn_sink, swa_gs, global_gs, q_batched, topk_batched,
+                                              inv_freqs, rope_dim);
         ++nax_sparse_split_calls();
+        return out;
     }
-    return out;
+    auto chunks = sparse_attn_split_qk_chunks(lanes, swa_gs, global_gs, q_batched, topk_batched);
+    return sparse_attn_split_pv_chunks(chunks, attn_sink, num_heads, head_dim,
+                                       sparse_split_pv_wide_enabled(), inv_freqs, rope_dim);
 }
 
 inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,

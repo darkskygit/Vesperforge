@@ -7758,6 +7758,340 @@ void test_sparse_split_nax_decode() {
         verify_pair(ragged_lanes, sink, nullptr, nullptr, nullptr, 0, "nax-split ragged-norope", has_nax);
     }
 
+    // 3d. Adversarial 1-pass NAX decode checks: NaN-poisoned KV pools, non-aligned short tails,
+    //     empty-tile skipping, +2B/+4B unaligned slice views, wide R=128 cohort and FP32 oracle checks.
+    if (has_nax) {
+        constexpr int window = 48, adv_rows = 5;
+        auto q_adv = synth_array({adv_rows, num_heads, head_dim}, mx::bfloat16, 9810u, 0.8f);
+        auto sink_adv = synth_array({num_heads}, mx::float32, 9811u, 1.5f);
+        auto swa_clean = quant::pack_fp8_ue8m0_gpu(
+            synth_array({ring_size, head_dim}, mx::bfloat16, 9812u, 0.6f), swa_gs);
+        auto global_clean = quant::pack_fp4_e4m3_gpu(
+            synth_array({bank_rows, head_dim}, mx::bfloat16, 9813u, 0.5f), global_gs);
+        mx::eval(q_adv, sink_adv, swa_clean, global_clean);
+        const int swa_stride = swa_clean.shape(1);
+        const int global_stride = global_clean.shape(1);
+
+        // Poison unseen SWA rows (>= 64) and unreferenced global rows (>= 128).
+        std::vector<uint8_t> swa_poison_vec(
+            swa_clean.data<uint8_t>(), swa_clean.data<uint8_t>() + swa_clean.size());
+        for (int row = 64; row < ring_size; ++row) {
+            std::fill_n(swa_poison_vec.data() + static_cast<size_t>(row) * swa_stride, swa_stride, uint8_t{0x7f});
+        }
+        const Array swa_poison(swa_poison_vec.data(), {ring_size, swa_stride}, mx::uint8);
+
+        std::vector<uint8_t> global_poison_vec(
+            global_clean.data<uint8_t>(), global_clean.data<uint8_t>() + global_clean.size());
+        for (int row = 128; row < bank_rows; ++row) {
+            std::fill_n(global_poison_vec.data() + static_cast<size_t>(row) * global_stride,
+                        global_stride, uint8_t{0xff});
+        }
+        const Array global_poison(global_poison_vec.data(), {bank_rows, global_stride}, mx::uint8);
+
+        for (int top : {1, 15, 17, 31, 33, 37}) {
+            std::vector<int32_t> ids(static_cast<size_t>(adv_rows) * top, -1);
+            for (int r = 0; r < adv_rows; ++r) {
+                for (int i = 0; i < top; ++i) {
+                    if (top > 32 && i >= 16 && i < 32) continue;  // all-masked middle tile
+                    if ((i + r) % 5 != 0) {
+                        ids[static_cast<size_t>(r) * top + i] = (31 * i + 7 * r) % 128;
+                    }
+                }
+            }
+            const Array tk_adv(ids.data(), {adv_rows, top}, mx::int32);
+            std::vector<SparseAttnLane> clean_lanes, poison_lanes;
+            clean_lanes.reserve(adv_rows);
+            poison_lanes.reserve(adv_rows);
+            for (int r = 0; r < adv_rows; ++r) {
+                const int pos = 55 + r;  // all live SWA rows stay in [8..59] (< 64)
+                clean_lanes.push_back({empty_q, swa_clean, global_clean, mx::slice(tk_adv, {r, 0}, {r + 1, top}),
+                                       inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
+                poison_lanes.push_back({empty_q, swa_poison, global_poison, mx::slice(tk_adv, {r, 0}, {r + 1, top}),
+                                        inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
+            }
+            const auto before = calls();
+            auto clean_out = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
+                                                   &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+            auto poison_out = sparse_attn_split_gpu(poison_lanes, sink_adv, swa_gs, global_gs,
+                                                    &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+            mx::eval(clean_out, poison_out);
+            const std::string tag = "nax-decode NaN-poisoned tail top=" + std::to_string(top);
+            require_true(calls() - before == 2, tag + " must launch NAX");
+            require_true(compare_exact_bf16(clean_out, poison_out, tag).equal, tag + " exact parity");
+            const auto* pdata = poison_out.data<mx::bfloat16_t>();
+            for (size_t i = 0; i < poison_out.size(); ++i) {
+                require_true(std::isfinite(float(pdata[i])), tag + " must stay finite");
+            }
+
+            if (top == 37) {
+                // Empty-tile skipping parity against compact {adv_rows, 21} indices.
+                std::vector<int32_t> compact_ids(static_cast<size_t>(adv_rows) * 21, -1);
+                for (int r = 0; r < adv_rows; ++r) {
+                    std::copy_n(ids.data() + static_cast<size_t>(r) * top, 16,
+                                compact_ids.data() + static_cast<size_t>(r) * 21);
+                    std::copy_n(ids.data() + static_cast<size_t>(r) * top + 32, 5,
+                                compact_ids.data() + static_cast<size_t>(r) * 21 + 16);
+                }
+                const Array tk_compact(compact_ids.data(), {adv_rows, 21}, mx::int32);
+                std::vector<SparseAttnLane> compact_lanes;
+                compact_lanes.reserve(adv_rows);
+                for (int r = 0; r < adv_rows; ++r) {
+                    const int pos = 55 + r;
+                    compact_lanes.push_back({empty_q, swa_poison, global_poison,
+                                             mx::slice(tk_compact, {r, 0}, {r + 1, 21}),
+                                             inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
+                }
+                auto compact_out = sparse_attn_split_gpu(compact_lanes, sink_adv, swa_gs, global_gs,
+                                                         &q_adv, &tk_compact, &inv_freqs, rope_dim, true);
+                require_true(compare_exact_bf16(poison_out, compact_out, tag + " compact empty-tile").equal,
+                             tag + " compact empty-tile parity");
+
+                // Unaligned contiguous slice views (+2B SWA, +4B global) must match aligned buffers at 0 ULP.
+                auto swa_padded = mx::concatenate(
+                    {mx::full({2}, uint8_t{0x7f}, mx::uint8), mx::reshape(swa_poison, {-1})}, 0);
+                auto global_padded = mx::concatenate(
+                    {mx::full({4}, uint8_t{0xff}, mx::uint8), mx::reshape(global_poison, {-1})}, 0);
+                auto swa_unaligned = mx::reshape(
+                    mx::slice(swa_padded, {2}, {2 + static_cast<int>(swa_poison.size())}), swa_poison.shape());
+                auto global_unaligned = mx::reshape(
+                    mx::slice(global_padded, {4}, {4 + static_cast<int>(global_poison.size())}),
+                    global_poison.shape());
+                mx::eval(swa_padded, global_padded, swa_unaligned, global_unaligned);
+                require_true(swa_unaligned.flags().row_contiguous && global_unaligned.flags().row_contiguous,
+                             tag + " unaligned views must remain row-contiguous");
+                const auto swa_byte_off =
+                    reinterpret_cast<std::uintptr_t>(swa_unaligned.data<uint8_t>()) -
+                    reinterpret_cast<std::uintptr_t>(swa_padded.data<uint8_t>());
+                const auto global_byte_off =
+                    reinterpret_cast<std::uintptr_t>(global_unaligned.data<uint8_t>()) -
+                    reinterpret_cast<std::uintptr_t>(global_padded.data<uint8_t>());
+                require_true(swa_byte_off == 2u && global_byte_off == 4u,
+                             tag + " slice views must preserve exact +2B/+4B byte offsets");
+                std::vector<SparseAttnLane> unaligned_lanes;
+                unaligned_lanes.reserve(adv_rows);
+                for (int r = 0; r < adv_rows; ++r) {
+                    const int pos = 55 + r;
+                    unaligned_lanes.push_back({empty_q, swa_unaligned, global_unaligned,
+                                               mx::slice(tk_adv, {r, 0}, {r + 1, top}),
+                                               inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
+                }
+                auto unaligned_out = sparse_attn_split_gpu(unaligned_lanes, sink_adv, swa_gs, global_gs,
+                                                           &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+                require_true(compare_exact_bf16(poison_out, unaligned_out, tag + " unaligned slice").equal,
+                             tag + " unaligned slice parity");
+
+                // Exact GPU reference check against sparse_attn_split_gpu(..., false).
+                auto exact_ref = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
+                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim, false);
+                mx::eval(exact_ref);
+                const auto* ep = exact_ref.data<mx::bfloat16_t>();
+                const auto* np = clean_out.data<mx::bfloat16_t>();
+                auto bf_ord = [](mx::bfloat16_t v) -> int32_t {
+                    uint16_t u = 0;
+                    std::memcpy(&u, &v, sizeof(u));
+                    return (u & 0x8000u) ? (0x8000 - static_cast<int32_t>(u)) : static_cast<int32_t>(u);
+                };
+                {
+                    double sq_err = 0.0, sq_ref = 0.0;
+                    float max_abs = 0.0f;
+                    int32_t max_ulp_sig = 0;
+                    int sign_flips = 0;
+                    for (size_t i = 0; i < exact_ref.size(); ++i) {
+                        const float rv = float(ep[i]);
+                        const float nv = float(np[i]);
+                        const float d = std::fabs(nv - rv);
+                        max_abs = std::max(max_abs, d);
+                        sq_err += static_cast<double>(d) * d;
+                        sq_ref += static_cast<double>(rv) * rv;
+                        if (std::fabs(rv) >= 5e-2f) {
+                            max_ulp_sig = std::max(max_ulp_sig, std::abs(bf_ord(np[i]) - bf_ord(ep[i])));
+                        }
+                        if (std::fabs(rv) >= 1e-3f &&
+                            ((rv > 0.0f && nv < 0.0f) || (rv < 0.0f && nv > 0.0f))) {
+                            ++sign_flips;
+                        }
+                    }
+                    const double rel_l2 = (sq_ref > 0.0) ? std::sqrt(sq_err / sq_ref) : std::sqrt(sq_err);
+                    std::printf("  [NAX Decode ExactRef] rel_L2=%.3e max_abs=%.3e max_ulp(|r|>=5e-2)=%d sign_flips=%d\n",
+                                rel_l2, max_abs, max_ulp_sig, sign_flips);
+                    require_true(max_abs <= 2e-3f, tag + " exact-ref max_abs exceeded 2e-3");
+                    require_true(rel_l2 <= 3e-3, tag + " exact-ref rel_L2 exceeded 3e-3");
+                    require_true(max_ulp_sig <= 2, tag + " exact-ref max_ulp(|r|>=5e-2) exceeded 2");
+                    require_true(sign_flips == 0, tag + " exact-ref sign_flips must be 0");
+                }
+
+                // Independent host FP32 oracle: dot products, attn_sink softmax, PV and inverse partial RoPE.
+                {
+                    std::vector<float> swa_vals(static_cast<size_t>(ring_size) * head_dim);
+                    std::vector<float> glob_vals(static_cast<size_t>(bank_rows) * head_dim);
+                    for (int row = 0; row < ring_size; ++row) {
+                        const auto* packed = swa_clean.data<uint8_t>() + static_cast<size_t>(row) * swa_stride;
+                        for (int d = 0; d < head_dim; ++d) {
+                            swa_vals[static_cast<size_t>(row) * head_dim + d] =
+                                std::ldexp(quant::e4m3fn_to_f32(packed[d]), int(packed[head_dim + d / swa_gs]) - 127);
+                        }
+                    }
+                    for (int row = 0; row < bank_rows; ++row) {
+                        const auto* packed = global_clean.data<uint8_t>() + static_cast<size_t>(row) * global_stride;
+                        for (int d = 0; d < head_dim; ++d) {
+                            const unsigned nibble = (packed[d / 2] >> ((d % 2) * 4)) & 15u;
+                            glob_vals[static_cast<size_t>(row) * head_dim + d] =
+                                quant::e2m1fn_to_f32(nibble) *
+                                quant::e4m3fn_to_f32(packed[head_dim / 2 + d / global_gs]);
+                        }
+                    }
+                    const auto* qp = q_adv.data<mx::bfloat16_t>();
+                    const auto* sink_p = sink_adv.data<float>();
+                    const auto* freq_p = inv_freqs.data<float>();
+                    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+                    const int nope_dim = head_dim - rope_dim;
+
+                    double sq_err = 0.0, sq_ref = 0.0;
+                    float max_abs = 0.0f;
+                    int32_t max_ulp_sig = 0;
+                    int sign_flips = 0;
+                    for (int r = 0; r < adv_rows; ++r) {
+                        const int pos = 55 + r;
+                        std::vector<const float*> keys;
+                        keys.reserve(static_cast<size_t>(window + top));
+                        for (int kp = pos - window + 1; kp <= pos; ++kp) {
+                            keys.push_back(swa_vals.data() + static_cast<size_t>(kp % ring_size) * head_dim);
+                        }
+                        for (int i = 0; i < top; ++i) {
+                            const int id = ids[static_cast<size_t>(r) * top + i];
+                            if (id >= 0) keys.push_back(glob_vals.data() + static_cast<size_t>(id) * head_dim);
+                        }
+                        for (int h = 0; h < num_heads; ++h) {
+                            const size_t q_off = (static_cast<size_t>(r) * num_heads + h) * head_dim;
+                            std::vector<float> logits(keys.size());
+                            float max_l = sink_p[h];
+                            for (size_t k = 0; k < keys.size(); ++k) {
+                                float dot = 0.0f;
+                                for (int d = 0; d < head_dim; ++d) {
+                                    dot += float(qp[q_off + d]) * keys[k][d];
+                                }
+                                logits[k] = dot * sm_scale;
+                                max_l = std::max(max_l, logits[k]);
+                            }
+                            float denom = std::exp(sink_p[h] - max_l);
+                            std::vector<float> probs(keys.size());
+                            for (size_t k = 0; k < keys.size(); ++k) {
+                                probs[k] = std::exp(logits[k] - max_l);
+                                denom += probs[k];
+                            }
+                            std::array<float, head_dim> ref_h{};
+                            for (size_t k = 0; k < keys.size(); ++k) {
+                                const float w = probs[k] / denom;
+                                for (int d = 0; d < head_dim; ++d) {
+                                    ref_h[d] += w * keys[k][d];
+                                }
+                            }
+                            for (int p = 0; p < rope_dim / 2; ++p) {
+                                const int d0 = nope_dim + 2 * p;
+                                const float angle = static_cast<float>(pos) * freq_p[p];
+                                const float c = std::cos(angle);
+                                const float s = -std::sin(angle);
+                                const float re = ref_h[d0];
+                                const float im = ref_h[d0 + 1];
+                                ref_h[d0] = re * c - im * s;
+                                ref_h[d0 + 1] = re * s + im * c;
+                            }
+                            for (int d = 0; d < head_dim; ++d) {
+                                const float rv = ref_h[d];
+                                const float nv = float(np[q_off + d]);
+                                const float diff = std::fabs(nv - rv);
+                                max_abs = std::max(max_abs, diff);
+                                sq_err += static_cast<double>(diff) * diff;
+                                sq_ref += static_cast<double>(rv) * rv;
+                                if (std::fabs(rv) >= 5e-2f) {
+                                    max_ulp_sig = std::max(
+                                        max_ulp_sig, std::abs(bf_ord(np[q_off + d]) - bf_ord(mx::bfloat16_t(rv))));
+                                }
+                                if (std::fabs(rv) >= 1e-3f &&
+                                    ((rv > 0.0f && nv < 0.0f) || (rv < 0.0f && nv > 0.0f))) {
+                                    ++sign_flips;
+                                }
+                            }
+                        }
+                    }
+                    const double rel_l2 = (sq_ref > 0.0) ? std::sqrt(sq_err / sq_ref) : std::sqrt(sq_err);
+                    std::printf("  [NAX Decode HostFP32] rel_L2=%.3e max_abs=%.3e max_ulp(|r|>=5e-2)=%d sign_flips=%d\n",
+                                rel_l2, max_abs, max_ulp_sig, sign_flips);
+                    require_true(max_abs <= 2e-3f, tag + " host-fp32 max_abs exceeded 2e-3");
+                    require_true(rel_l2 <= 3e-3, tag + " host-fp32 rel_L2 exceeded 3e-3");
+                    require_true(max_ulp_sig <= 2, tag + " host-fp32 max_ulp(|r|>=5e-2) exceeded 2");
+                    require_true(sign_flips == 0, tag + " host-fp32 sign_flips must be 0");
+                }
+            }
+        }
+
+        // Wide cohort R=128 across W=32 distinct-seed sessions with 4 consecutive shared-KV rows
+        // per session so shared-KV groups straddle multi-chunk boundaries (rows 42|43 and 85|86).
+        {
+            constexpr int w32 = 32, rows_per_session = 4, r128 = w32 * rows_per_session, tk_w = 37;
+            std::vector<Array> swas32, globs32;
+            swas32.reserve(w32);
+            globs32.reserve(w32);
+            for (int w = 0; w < w32; ++w) {
+                swas32.push_back(quant::pack_fp8_ue8m0_gpu(
+                    synth_array({ring_size, head_dim}, mx::bfloat16, 9840u + static_cast<uint32_t>(w), 0.55f),
+                    swa_gs));
+                globs32.push_back(quant::pack_fp4_e4m3_gpu(
+                    synth_array({128, head_dim}, mx::bfloat16, 9900u + static_cast<uint32_t>(w), 0.5f),
+                    global_gs));
+            }
+            auto q128 = synth_array({r128, num_heads, head_dim}, mx::bfloat16, 9830u, 0.7f);
+            std::vector<int32_t> tk128_v(static_cast<size_t>(r128) * tk_w);
+            for (int r = 0; r < r128; ++r) {
+                for (int i = 0; i < tk_w; ++i) {
+                    tk128_v[static_cast<size_t>(r) * tk_w + i] = ((i + r) % 13 == 0) ? -1 : ((i * 29 + r * 11) % 128);
+                }
+            }
+            Array tk128(tk128_v.data(), {r128, tk_w}, mx::int32);
+            std::vector<SparseAttnLane> lanes128;
+            lanes128.reserve(r128);
+            for (int r = 0; r < r128; ++r) {
+                const int w = r / rows_per_session;
+                const int pos = 55 + (r % rows_per_session);
+                lanes128.push_back({empty_q, swas32[w], globs32[w], mx::slice(tk128, {r, 0}, {r + 1, tk_w}),
+                                    inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
+            }
+            verify_pair(lanes128, sink_adv, &q128, &tk128, &inv_freqs, rope_dim, "nax-decode W=32 R=128", true);
+
+            // Explicitly verify chunk-boundary rows (first, straddled 42/43 and 85/86, last) against stock attention.
+            auto nax128 = sparse_attn_split_gpu(lanes128, sink_adv, swa_gs, global_gs,
+                                                &q128, &tk128, &inv_freqs, rope_dim, true);
+            mx::eval(nax128);
+            for (int row : {0, 42, 43, 85, 86, 127}) {
+                const auto& l = lanes128[static_cast<size_t>(row)];
+                Array q_r = mx::slice(q128, {row, 0, 0}, {row + 1, num_heads, head_dim});
+                Array tk_r = mx::slice(tk128, {row, 0}, {row + 1, tk_w});
+                Array stock_r = sparse_attn_gpu(q_r, l.swa_src, l.global_main, tk_r, sink_adv,
+                                                l.start_pos, l.window_size, l.ring_size,
+                                                l.swa_valid_start, l.swa_base, l.use_ring, l.has_global,
+                                                swa_gs, global_gs);
+                stock_r = rope::apply_partial_traditional_gpu(stock_r, inv_freqs, l.start_pos, 1, rope_dim, true);
+                Array nax_r = mx::slice(nax128, {row, 0, 0}, {row + 1, num_heads, head_dim});
+                mx::eval(stock_r, nax_r);
+                const auto* sp = stock_r.data<mx::bfloat16_t>();
+                const auto* np_r = nax_r.data<mx::bfloat16_t>();
+                double sq_e = 0.0, sq_r = 0.0;
+                float ma = 0.0f;
+                for (size_t i = 0; i < stock_r.size(); ++i) {
+                    const float rv = float(sp[i]);
+                    const float nv = float(np_r[i]);
+                    const float d = std::fabs(nv - rv);
+                    ma = std::max(ma, d);
+                    sq_e += static_cast<double>(d) * d;
+                    sq_r += static_cast<double>(rv) * rv;
+                }
+                const double rl2 = (sq_r > 0.0) ? std::sqrt(sq_e / sq_r) : std::sqrt(sq_e);
+                require_true(ma <= 5e-3f && rl2 <= 5e-3,
+                             "nax-decode W=32 R=128 boundary row=" + std::to_string(row) + " exceeded tolerance");
+            }
+        }
+    }
+
     // 4. Route decode and target verification independently of the projection row threshold.
     {
         auto cfg = Config::mini_4();

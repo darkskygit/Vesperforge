@@ -192,7 +192,7 @@ attention at any nonempty prefill length. Deferred Cone chunks replay with the p
 that created them. Decode and DSpark keep their exact attention paths. The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never
-enabled by `--precision exact`) uses Metal 4 NAX split sparse attention
+enabled by `--precision exact`) uses Metal 4 NAX single-pass sparse attention
 (`H = 64, D = 512`) on NAX GPUs from the first target row in greedy decode, copy
 and DSpark verification. For compatible group-64 affine weights it also uses
 MLX's narrow NAX projection for `wq_a`, `wq_b`, `wkv`, `wo_b` and
