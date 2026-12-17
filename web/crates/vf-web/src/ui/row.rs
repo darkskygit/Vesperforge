@@ -288,7 +288,7 @@ pub(crate) const TILE_GAP: f32 = 12.0;
 pub(crate) const TILE_CAPTION_GAP: f32 = 6.0;
 pub(crate) const TILE_CAPTION_H: f32 = 20.0;
 
-pub(crate) fn tile_columns(width: f32, count: usize) -> (usize, f32) {
+pub(crate) fn tile_columns(width: f32, count: usize, uncapped: bool) -> (usize, f32) {
     let capacity = ((width + TILE_GAP) / (176.0 + TILE_GAP)).floor() as usize;
     let columns = match count {
         1 => 1,
@@ -296,7 +296,7 @@ pub(crate) fn tile_columns(width: f32, count: usize) -> (usize, f32) {
         _ => capacity.clamp(1, count),
     };
     let width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
-    (columns, if count == 1 { width.min(360.0) } else { width.min(280.0) })
+    (columns, if uncapped { width } else if count == 1 { width.min(360.0) } else { width.min(280.0) })
 }
 
 pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
@@ -349,7 +349,7 @@ pub(crate) fn tile_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure:
     let title_w = measure.measure_width(title, tm.size, true).min(rect.w);
     label(scene, rect.x, y, title, pal.fg3, tm, FontWeight::Regular, title_w);
     let ui = TypeRole::Ui.metrics();
-    let dx = title_w + 8.0;
+    let dx = if title_w == 0.0 { 0.0 } else { title_w + 8.0 };
     let y = y + (tm.line_height - ui.line_height) * 0.5;
     label(scene, rect.x + dx, y, subtitle, pal.fg1, ui, FontWeight::Regular, (rect.w - dx).max(0.0));
 }
@@ -563,7 +563,7 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
     let label_end = if value.is_empty() { text_end } else { value_x - 12.0 };
     let label_w = (label_end - label_x).max(0.0);
     let title = truncate_end(measure, title, tm.size, false, label_w);
-    label(scene, label_x, y, title, pal.fg3, tm, FontWeight::Regular, label_w);
+    label(scene, label_x, y, title, pal.fg2, tm, FontWeight::Regular, label_w);
     let value_w = (text_end - value_x).max(0.0);
     let shortened;
     let value = if opens {

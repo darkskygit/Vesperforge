@@ -1502,6 +1502,23 @@ fn eval_call(
     depth: usize,
 ) -> Result<Value, EvalError> {
     match name {
+        "concat" => {
+            let mut out = Vec::new();
+            for arg in args {
+                let values = match eval_inner(arg, ctx, budget, ops, depth + 1)? {
+                    Value::Null => continue,
+                    Value::Array(values) => values,
+                    other => return Err(EvalError::TypeMismatch { expected: "array or null", found: type_name(&other) }),
+                };
+                let len = out.len().saturating_add(values.len());
+                if len > budget.max_array_len {
+                    return Err(EvalError::ArrayLimitExceeded { len, max: budget.max_array_len });
+                }
+                step_n(ops, values.len(), budget)?;
+                out.extend(values);
+            }
+            Ok(Value::Array(out))
+        }
         "object" => {
             if args.len() > MAX_FUNCTION_ARGS || !args.len().is_multiple_of(2) {
                 return Err(EvalError::ArityMismatch { name: name.into(), expected: "zero to four key and value pairs", got: args.len() });
@@ -2255,6 +2272,21 @@ mod tests {
         assert_eq!(eval_expr("flat_map($doc.rows, $item)", &ctx, &budget),
             Err(EvalError::ArrayLimitExceeded { len: 4, max: 3 }));
         assert!(matches!(eval_expr("flat_map($doc.rows, 42)", &ctx, &budget), Err(EvalError::TypeMismatch { .. })));
+    }
+
+    #[test]
+    fn concat_preserves_order_and_checks_array_budget() {
+        let doc = json!({"a":[1,[2]],"b":[3],"left":vec![0; 1024],"right":vec![1; 1024]});
+        let ctx = EvalContext { doc: &doc, local: &Value::Null, item: None };
+        let budget = EvalBudget::default();
+        assert_eq!(eval_expr("concat($doc.a, null, $doc.b, $doc.missing)", &ctx, &budget),
+            Ok(json!([1, [2], 3])));
+        assert_eq!(eval_expr("concat(null, null)", &ctx, &budget), Ok(json!([])));
+        assert!(matches!(eval_expr("concat($doc.a, 1)", &ctx, &budget), Err(EvalError::TypeMismatch { .. })));
+        let joined = eval_expr("concat($doc.left, $doc.right)", &ctx, &budget).unwrap();
+        assert_eq!(joined.as_array().unwrap().len(), 2048);
+        assert_eq!(eval_expr("concat($doc.left, $doc.right, $doc.b)", &ctx, &budget),
+            Err(EvalError::ArrayLimitExceeded { len: 2049, max: 2048 }));
     }
 
     #[test]

@@ -391,6 +391,14 @@ fn caption_list(node: &ViewNode) -> bool {
     })
 }
 
+fn caption_row_height(touch: bool, actionable: bool) -> f32 {
+    match (touch, actionable) {
+        (false, _) => 24.0,
+        (true, false) => 28.0,
+        (true, true) => 44.0,
+    }
+}
+
 fn text_block(node: &ViewNode) -> bool {
     matches!(node, ViewNode::Text { .. })
         || list_templates(node).is_some_and(|mut rows| rows.all(|row| matches!(row, ViewNode::Text { .. })))
@@ -507,19 +515,26 @@ impl Draw<'_, '_> {
         let row_h = if touch { 44.0 } else { 32.0 };
         let row = Rect::new(x, y, w, row_h);
         let metrics = self.row_metrics(row, false, nodes.iter().filter(|node| self.visible(node, None)).map(|node| (node, None)));
+        let column_has_fields = nodes.iter().enumerate().any(|(i, node)| {
+            let ViewNode::Section { children, collapsible, open, .. } = node else { return false };
+            self.visible(node, None)
+                && (!collapsible || self.local[&format!("{prefix}{i}")].as_bool().unwrap_or(*open))
+                && children.iter().any(|child| matches!(child, ViewNode::Field { label, .. }
+                    if self.visible(child, None) && !self.text(label, None).is_empty()))
+        });
         let mut section_seen = false;
         let shared_captions = if prefix == "side" { self.shared_caption_columns(nodes, row) } else { vec![None; nodes.len()] };
         self.scene.push_clip(rect);
         for (i, node) in nodes.iter().enumerate() {
             if !self.visible(node, None) { continue; }
             let id = format!("{prefix}{i}");
-            if let ViewNode::Section { title, actions, children, collapsible, summary, modified, open,
+            if let ViewNode::Section { title, actions: node_actions, children, collapsible, summary, modified, open,
                 lead, emphasis, surface, .. } = node
             {
                 let title = title.as_deref().map_or(String::new(), |s| self.text(s, None));
                 let closed = *collapsible && !self.local[&id].as_bool().unwrap_or(*open);
                 let lead = lead.as_deref().filter(|node| self.visible(node, None));
-                let actions: Vec<_> = actions.iter().enumerate().filter(|(_, action)| self.visible(action, None)).collect();
+                let actions: Vec<_> = node_actions.iter().enumerate().filter(|(_, action)| self.visible(action, None)).collect();
                 let shown: Vec<_> = children.iter().enumerate().filter(|(_, child)| self.visible(child, None)).collect();
                 let summary = summary.as_deref().map_or(String::new(), |s| self.text(s, None));
                 let modified = self.test(modified.as_deref(), None, false);
@@ -529,6 +544,9 @@ impl Draw<'_, '_> {
                 let w = (w - 2.0 * inset).max(1.0);
                 let row = Rect { x, w, ..row };
                 let mut metrics = self.section_metrics(row, &shown);
+                if !shown.iter().any(|(_, child)| caption_list(child)) {
+                    metrics.has_fields |= column_has_fields;
+                }
                 if let Some(caption) = shared_captions[i] { metrics.caption = caption; }
                 let start = y;
                 let divide = prefix == "side" && section_seen;
@@ -542,7 +560,7 @@ impl Draw<'_, '_> {
                     let fold_h = if touch { 44.0 } else { 36.0 };
                     if !*collapsible && !title.is_empty() && !self.canvas { y += 12.0; }
                     let global_actions = self.page.global && !actions.is_empty();
-                    let action_h = if touch && (!actions.is_empty() || lead.is_some()) { 44.0 }
+                    let action_h = if touch && (!node_actions.is_empty() || lead.is_some()) { 44.0 }
                         else { ui::row::SECTION_BAR_HEIGHT };
                     let limit = w / (actions.len() as f32 + 0.5);
                     let widths: Vec<_> = actions.iter().map(|(_, control)| {
@@ -875,7 +893,7 @@ impl Draw<'_, '_> {
         let label = self.text(label, item);
         let size = TypeRole::Ui.metrics().size;
         let (indented, _) = self.indent(rect, indent.as_deref(), item);
-        (indented.x - rect.x + self.measure.measure_width(&label, size, false) + 12.0).min(rect.w * 0.45)
+        (indented.x - rect.x + self.measure.measure_width(&label, size, false).ceil() + 12.0).min(rect.w * 0.45)
     }
 
     fn section_metrics(&self, rect: Rect, rows: &[(usize, &ViewNode)]) -> RowMetrics {
@@ -917,14 +935,18 @@ impl Draw<'_, '_> {
     }
 
     fn item_height(&self, node: &ViewNode, item: Option<&Value>) -> f32 {
-        let ViewNode::Item { subtitle, progress_text, .. } = node else { return 0.0 };
-        let two_lines = [subtitle, progress_text].into_iter().filter_map(|s| s.as_deref())
-            .any(|s| !self.text(s, item).is_empty());
+        let ViewNode::Item { title, subtitle, progress_text, .. } = node else { return 0.0 };
+        let two_lines = subtitle.is_some() && !self.item_subtitle(subtitle.as_deref(), &self.text(title, item), item).is_empty()
+            || progress_text.as_deref().is_some_and(|s| !self.text(s, item).is_empty());
         match (self.touch(), two_lines) {
             (false, false) => 32.0,
             (false, true) | (true, false) => 44.0,
             (true, true) => 52.0,
         }
+    }
+
+    fn item_subtitle(&self, subtitle: Option<&str>, title: &str, item: Option<&Value>) -> String {
+        subtitle.map(|s| self.text(s, item)).filter(|s| s != title).unwrap_or_default()
     }
 
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, metrics: RowMetrics) -> f32 {
@@ -946,10 +968,16 @@ impl Draw<'_, '_> {
                         format!("key:{}", value.to_string().replace('~', "~0").replace('/', "~1"))
                     } else { i.to_string() };
                     if !identities.insert(identity.clone()) { continue; }
-                    let group = group_by.as_deref().and_then(|expr| {
-                        self.value(expr, Some(item)).as_str().map(str::to_owned)
-                    }).unwrap_or_default();
-                    let index = *group_indices.entry(group.clone()).or_insert_with(|| {
+                    let (group_key, group) = match group_by.as_deref().map(|expr| self.value(expr, Some(item))) {
+                        Some(Value::String(s)) => (Value::String(s.clone()), s),
+                        Some(Value::Object(mut group)) => {
+                            let key = group.remove("key").unwrap_or_default();
+                            let title = match group.remove("title") { Some(Value::String(s)) => s, _ => String::new() };
+                            (key, title)
+                        }
+                        _ => (Value::String(String::new()), String::new()),
+                    };
+                    let index = *group_indices.entry(group_key.to_string()).or_insert_with(|| {
                         groups.push((group, Vec::new()));
                         groups.len() - 1
                     });
@@ -980,7 +1008,7 @@ impl Draw<'_, '_> {
                 }
                 let (columns, w) = if tiles {
                     let largest = groups.iter().map(|(_, rows)| rows.len()).max().unwrap_or(1);
-                    ui::row::tile_columns(rect.w, largest)
+                    ui::row::tile_columns(rect.w, largest, false)
                 } else { (1, rect.w) };
                 let any_selected = tiles && groups.iter().flat_map(|(_, rows)| rows).any(|(_, item, node)| {
                     matches!(node, ViewNode::Item { selected, .. } if self.test(selected.as_deref(), Some(item), false))
@@ -995,7 +1023,7 @@ impl Draw<'_, '_> {
                         if rect.w >= 212.0 { (2, ((rect.w - ui::row::TILE_GAP) * 0.5).min(512.0)) }
                         else { (1, rect.w) }
                     } else {
-                        let (columns, w) = ui::row::tile_columns(rect.w, n);
+                        let (columns, w) = ui::row::tile_columns(rect.w, n, hero);
                         (columns, if hero { w } else { w.min(280.0) })
                     };
                     if card && group_index > 0 { y += 8.0; }
@@ -1049,6 +1077,9 @@ impl Draw<'_, '_> {
                             }
                             h
                         } else {
+                            let cell = if let ViewNode::Caption { action, .. } = row {
+                                Rect { h: caption_row_height(self.touch(), action.is_some()), ..cell }
+                            } else { cell };
                             self.node(row, cell, &id, Some(item), list_metrics)
                         };
                         if key.starts_with("key:") {
@@ -1162,7 +1193,8 @@ impl Draw<'_, '_> {
             }
             ViewNode::Caption { label, value, badge, action, indent, .. } => {
                 let touch = self.touch();
-                let h = if touch { if action.is_some() { 44.0 } else { 28.0 } } else { 24.0 };
+                let row_h = caption_row_height(touch, action.is_some());
+                let h = if metrics.has_fields || rect.h > row_h { rect.h } else { row_h };
                 let rect = Rect { h, ..rect };
                 let (indented, depth) = self.indent(rect, indent.as_deref(), item);
                 ui::row::workbench_indent(self.scene, self.pal, rect, depth);
@@ -1244,7 +1276,7 @@ impl Draw<'_, '_> {
             widths.iter_mut().for_each(|width| *width = min + (*width - min) * scale);
         }
         let control_w = widths.iter().map(|w| w + 4.0).sum();
-        let subtitle = subtitle.as_deref().map_or(String::new(), |s| self.text(s, item));
+        let subtitle = self.item_subtitle(subtitle.as_deref(), &title, item);
         let value = value.as_deref().map_or(String::new(), |s| self.text(s, item));
         let progress_text = progress_text.as_deref().map_or(String::new(), |s| self.text(s, item));
         let progress = progress.as_deref().and_then(|s| self.value(s, item).as_f64()).map(|v| v as f32);
@@ -1297,7 +1329,7 @@ impl Draw<'_, '_> {
             self.item(node, caption, id, item);
             self.frame.actions.get(previous_actions).is_some_and(|action| action.id == id)
         } else {
-            let subtitle = subtitle.as_deref().map_or(String::new(), |s| self.text(s, item));
+            let subtitle = self.item_subtitle(subtitle.as_deref(), &title, item);
             ui::row::tile_caption(self.scene, self.pal, self.measure, caption, &title, &subtitle);
             active
         };
@@ -1766,14 +1798,19 @@ mod tests {
 
     fn draw_page(app: &mut crate::app::VfWebApp, view: PluginView, offline: bool, width: f32, height: f32, stage: bool)
         -> vf_gpui::scene::SceneFrame {
-        let mut scene = SceneBuilder::new(width, height + 44.0, 2.0);
+        draw_page_in(app, &view, offline, width, Rect::new(0.0, 44.0, width, height), stage, &CachedTextMeasurer::new())
+    }
+
+    fn draw_page_in(app: &mut crate::app::VfWebApp, view: &PluginView, offline: bool, width: f32, body: Rect, stage: bool,
+        measure: &dyn TextMeasurer) -> vf_gpui::scene::SceneFrame {
+        let mut scene = SceneBuilder::new(width, body.bottom(), 2.0);
         app.page_frame = PageFrame::default();
         Page {
             global: false, invokes_available: true, compose_new_session: false,
-            state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
+            state: &app.state, interaction: &app.page_interaction, plugin: "studio", view,
             param: None, offline, offline_since_ms: None, obscured: false, narrow: width < 600.0, coarse: false, now_ms: 0,
             local_ms: 0, service: None, stage, anchor: None, busy_action: None, run_action: None,
-        }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 44.0, width, height),
+        }.render(&mut scene, &Palette2026::light(), measure, body,
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
         scene.finish()
     }
@@ -1922,7 +1959,7 @@ mod tests {
             let number = scene.hit_regions.iter().find(
                 |hit| hit.action == "view:edit" && hit.payload == "s0/0/control/1").unwrap();
             if coarse { assert!(number.rect.w >= 44.0); }
-            let caption_x = 16.0 + (measure.measure_width("Source", size, false) + 12.0);
+            let caption_x = 16.0 + (measure.measure_width("Source", size, false).ceil() + 12.0);
             assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
                 if text == "Reference" && *x == caption_x)));
         }
@@ -2013,6 +2050,81 @@ mod tests {
             assert_eq!(positions[1].1 - positions[0].1, row_h);
             assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
                 if text.starts_with("A long") && text.ends_with('…'))));
+        }
+    }
+
+    #[test]
+    fn standalone_caption_inherits_open_form_axis_and_centers_in_the_full_row() {
+        let view = serde_json::from_value(json!({
+            "id":"create","title":"Create","data":{"facts":"state.facts"},"spec":{"sections":[],"sidebar":[
+                {"kind":"section","children":[{"kind":"caption","label":"Model","value":"anima-turbo"}]},
+                {"kind":"section","title":"Settings","collapsible":true,"open":true,"children":[
+                    {"kind":"field","label":"Size","control":{"kind":"input","value":"null",
+                        "on_submit":{"kind":"set_local","key":"size"}}}]},
+                {"kind":"section","title":"Build","children":[
+                    {"kind":"list","source":"$doc.facts","template":{"kind":"caption","label":"{$item}","value":"Built"}}]}
+            ]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"facts":["Long label ".repeat(20)]}}));
+        let measure = CachedTextMeasurer::new();
+        let tm = TypeRole::Ui.metrics();
+        for (width, left, axis, height) in [(1440.0, 232.0, 360.0, 36.0), (1024.0, 232.0, 360.0, 36.0), (390.0, 0.0, 112.0, 44.0)] {
+            let body = Rect::new(left, 44.0, width - left, 800.0);
+            let scene = draw_page_in(&mut app, &view, false, width, body, false, &measure);
+            let text = |label: &str| scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Text { text, x, y, color, .. } if text == label => Some((*x, *y, color.as_str())),
+                _ => None,
+            }).unwrap();
+            let label = text("Model");
+            assert_eq!(label.1, 60.0 + (height - tm.line_height) * 0.5);
+            assert_eq!(label.2, text("Size").2);
+            assert_eq!(label.2, Palette2026::light().fg2.to_css());
+            assert_eq!((text("anima-turbo").0, text("anima-turbo").1), (axis, label.1));
+            let side_width = if width >= 1200.0 { 420.0 } else if width >= 900.0 { 360.0 } else { width };
+            assert_eq!(text("Built").0, left + 16.0 + (side_width - 32.0) * 0.45);
+        }
+        let mut view = view;
+        app.state.local_states.insert(instance("studio", &view.id, None), json!({"side1":false}));
+        for hidden in [false, true] {
+            if hidden {
+                app.state.local_states.clear();
+                if let ViewNode::Section { when, .. } = &mut view.spec.as_mut().unwrap().sidebar[1] {
+                    *when = Some("false".into());
+                }
+            }
+            let scene = draw_page(&mut app, view.clone(), false, 1440.0, 800.0, false);
+            let shared_axis = 16.0 + (420.0 - 32.0) * 0.45;
+            for value in ["anima-turbo", "Built"] {
+                assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
+                    if text == value && *x == shared_axis)));
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_conversation_width_fits_shared_sidebar_caption_axis() {
+        let view = serde_json::from_value(json!({
+            "id":"image","title":"Image","spec":{"sections":[],"sidebar":[
+                {"kind":"section","children":[{"kind":"caption","label":"Conversation","value":"Source"}]},
+                {"kind":"section","children":[{"kind":"caption","label":"Seed","value":"42"}]}
+            ]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut measure = CachedTextMeasurer::new();
+        let label_width = f32::from_bits(82.6875_f32.to_bits() + 1);
+        measure.insert_width("Conversation", TypeRole::Ui.metrics().size, false, FontWeight::Regular, label_width);
+        for width in [390.0, 1024.0, 1440.0] {
+            let left = if width < 900.0 { 0.0 } else { 232.0 };
+            let body = Rect::new(left, 44.0, width - left, 800.0);
+            let scene = draw_page_in(&mut app, &view, false, width, body, false, &measure);
+            let axis = left + 16.0 + 83.0 + 12.0;
+            for value in ["Source", "42"] {
+                assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
+                    if text == value && *x == axis)));
+            }
+            assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, max_width: Some(width), .. }
+                if text == "Conversation" && *width >= label_width)));
         }
     }
 
@@ -2688,9 +2800,9 @@ mod tests {
         assert!(has_tiles(&view));
         for (width, count, expected_cols, expected_w) in [
             (788.0, 1, 1, 579.6), (788.0, 2, 2, 364.0), (788.0, 4, 2, 364.0),
-            (788.0, 5, 4, 176.0), (248.0, 2, 1, 200.0),
+            (788.0, 5, 4, 176.0), (248.0, 2, 1, 200.0), (1640.0, 5, 5, 308.8),
         ] {
-            let history = usize::from(count <= 2);
+            let history = usize::from(count <= 2 || width == 1640.0);
             let images: Vec<_> = (0..count + history).map(|i| json!({
                 "title":format!("#{i}"),"hash":format!("{i:064x}"),"width":1024,"height":1024,
                 "group":if i < count { "Latest" } else { "History" },
@@ -2708,6 +2820,105 @@ mod tests {
             if let Some(tile) = tiles.get(count) {
                 assert_eq!(tile.w, (width - 48.0_f32).min(280.0));
             }
+        }
+    }
+
+    #[test]
+    fn object_group_keys_split_runs_with_the_same_title() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let images: Vec<_> = [17, 23, 17].into_iter().enumerate().map(|(i, run)| json!({
+            "run":run,"recipe":"Portrait","hash":format!("{i:064x}"),
+        })).collect();
+        app.state.plugin_view_data.insert("studio".into(), json!({"recent_records":{"images":images}}));
+        for (group_by, titles, counts, order) in [
+            (r#"object("key", $item.run, "title", $item.recipe)"#, 2, vec!["2 images", "1 image"], [0, 2, 1]),
+            ("$item.recipe", 1, vec!["3 images"], [0, 1, 2]),
+        ] {
+            let view = serde_json::from_value(json!({
+                "id":"images","title":"Images","data":{"images":"records.images"},"spec":{"sections":[
+                    {"kind":"list","layout":"hero_tiles","source":"$doc.images","group_by":group_by,
+                     "template":{"kind":"item","title":"","image":"{$item.hash}"}}
+                ]}
+            })).unwrap();
+            let scene = draw_page(&mut app, view, false, 788.0, 1200.0, true);
+            let labels: Vec<_> = scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, .. } => Some(text.as_str()), _ => None,
+            }).collect();
+            assert_eq!(labels.iter().filter(|&&text| text == "Portrait").count(), titles);
+            assert_eq!(labels.into_iter().filter(|s| s.ends_with("image") || s.ends_with("images")).collect::<Vec<_>>(), counts);
+            let hashes: Vec<_> = scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Image { hash, .. } => Some(hash.clone()), _ => None,
+            }).collect();
+            assert_eq!(hashes, order.map(|i| format!("{i:064x}")));
+        }
+    }
+
+    #[test]
+    fn declared_touch_section_actions_reserve_height_before_becoming_visible() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"results","title":"Results","data":{"ready":"state.ready"},"spec":{"sections":[
+                {"kind":"section","title":"Results","actions":[
+                    {"kind":"button","label":"Compare","when":"$doc.ready == true","action":{"kind":"set_local","key":"compare"}}],
+                 "children":[{"kind":"image","src":"ab".repeat(32),"aspect":"1:1"}]}
+            ]}
+        })).unwrap();
+        let mut image_rects = Vec::new();
+        for ready in [false, true] {
+            app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"ready":ready}}));
+            let scene = draw_page(&mut app, view.clone(), false, 390.0, 844.0, false);
+            assert_eq!(scene.hit_regions.iter().any(|hit| hit.payload == "s0/a0" && hit.action == "view:button"), ready);
+            image_rects.push(scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Image { rect, .. } => Some(*rect), _ => None,
+            }).unwrap());
+        }
+        assert_eq!(image_rects[0], image_rects[1]);
+    }
+
+    #[test]
+    fn duplicate_item_subtitle_uses_single_line_height_and_center() {
+        let change = json!({"kind":"set_local","key":"adapter"});
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"adapters","title":"Adapters","spec":{"sections":[
+                {"kind":"section","children":[
+                    {"kind":"item","title":"Grain","subtitle":"Grain","action":change},
+                    {"kind":"item","title":"Tint","subtitle":"Blue tint","action":change}]}
+            ]}
+        })).unwrap();
+        for (width, single, double) in [(1440.0, 32.0, 44.0), (390.0, 44.0, 52.0)] {
+            let scene = draw_at_width(&mut app, view.clone(), false, width);
+            let row = |id| scene.hit_regions.iter().find(|hit| hit.payload == id && hit.action == "view:button").unwrap().rect;
+            let grain = row("s0/0");
+            assert_eq!(grain.h, single);
+            assert_eq!(row("s0/1").h, double);
+            let labels = |label: &str| scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, y, .. } if text == label => Some(*y), _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(labels("Grain"), [grain.y + (single - TypeRole::Ui.metrics().line_height) * 0.5]);
+            assert_eq!(labels("Blue tint").len(), 1);
+        }
+    }
+
+    #[test]
+    fn tile_caption_omits_duplicate_text_and_starts_subtitle_at_empty_title_edge() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        for (title, subtitle, label) in [("Grain", "Grain", "Grain"), ("", "Blue tint", "Blue tint")] {
+            let view = serde_json::from_value(json!({
+                "id":"tiles","title":"Tiles","spec":{"sections":[
+                    {"kind":"list","layout":"tiles","source":"$doc.rows","template":
+                        {"kind":"item","title":title,"subtitle":subtitle,"image":"ab".repeat(32)}}
+                ]},"data":{"rows":"state.rows"}
+            })).unwrap();
+            app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"rows":[{}]}}));
+            let scene = draw_page(&mut app, view, false, 788.0, 800.0, true);
+            let image_x = scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Image { rect, .. } => Some(rect.x), _ => None,
+            }).unwrap();
+            let caption_x: Vec<_> = scene.commands.iter().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, x, .. } if text == label => Some(*x), _ => None,
+            }).collect();
+            assert_eq!(caption_x, [image_x]);
         }
     }
 
@@ -2788,12 +2999,14 @@ mod tests {
         }).unwrap();
         let measure = CachedTextMeasurer::new();
         let size = TypeRole::Ui.metrics().size;
-        let widest = ["Character", "Model", "Seed"].map(|label| measure.measure_width(label, size, false))
-            .into_iter().chain([14.0 + measure.measure_width("Hat", size, false)]).fold(0.0, f32::max);
+        let widest = ["Character", "Model", "Seed"].map(|label| measure.measure_width(label, size, false).ceil())
+            .into_iter().chain([14.0 + measure.measure_width("Hat", size, false).ceil()]).fold(0.0, f32::max);
         let axis = 16.0 + widest + 12.0;
-        for value in ["Mira", "Beret", "model-x", "8208"] {
+        for value in ["Mira", "Beret"] {
             assert_eq!(text_x(value), axis, "{value}");
         }
-        assert_eq!(text_x("Kept"), 16.0 + 112.0);
+        for value in ["model-x", "8208", "Kept"] {
+            assert_eq!(text_x(value), 16.0 + 112.0, "{value}");
+        }
     }
 }
