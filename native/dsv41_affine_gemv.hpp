@@ -501,6 +501,16 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
     const int k = x.shape(1);
     const int n = w.shape(0);
     const int fast = fast_flag_for(k, params.bits);
+    // For wide g64 Q8 decode, share activation prescaling across two output rows.
+    // Smaller output projections also benefit at lower lane counts.
+    if (params.bits == 8 && params.group_size == 64 && fast == 1 && n >= 576) {
+        const bool wide = lanes == 32 || (lanes == 16 && n <= 5120);
+        const bool small = n == 576 && (lanes == 2 || lanes == 4 || lanes == 8);
+        if (wide || small) {
+            return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                                   8, 2, std::min(lanes, 4));
+        }
+    }
     if (params.bits == 4 && fast == 1) {
         // 4-bit FAST=1 (V4=4) is FP32 ALU-bound at high R: amortize x prescaling
         // across RPS=4 output rows and weight decode across TILE_R=2 input rows.
