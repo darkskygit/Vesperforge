@@ -1085,7 +1085,7 @@ pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
 ];
 
 // The first image backs the reference fixture. The square ones back the real-scale library, one per ordinal.
-const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 17] = [
+const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 18] = [
     ("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", [896, 1152]),
     ("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0", [1024, 1024]),
     ("f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", [1024, 1024]),
@@ -1103,6 +1103,7 @@ const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 17] = [
     ("fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd", [1024, 1024]),
     ("fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe", [1024, 1024]),
     ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", [1024, 1024]),
+    ("e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0", [768, 1024]),
 ];
 
 const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
@@ -4027,6 +4028,65 @@ mod workbench_tests {
                     let _ = app.render_frame(vw, vh, 2.0);
                     assert_eq!(app.compute_next_timer_ms(), None, "{name} at {vw} keeps animating");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_run_tiles_hold_the_exact_rects_their_results_land_in() {
+        use vf_gpui::layout::Rect;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/plugins/reference-plugins.json"
+        )).unwrap();
+        let landed = &fixture["overlays"]["studio_rs_four"]["recent_media_receipts"];
+        let fresh: Vec<String> = landed[0]["attachments"].as_array().unwrap().iter()
+            .map(|image| image["blob_hash"].as_str().unwrap().to_owned()).collect();
+        let older: Vec<String> = fixture["overlays"]["studio_rs_generating"]["recent_media_receipts"].as_array().unwrap()
+            .iter().flat_map(|row| row["attachments"].as_array().unwrap())
+            .map(|image| image["blob_hash"].as_str().unwrap().to_owned()).collect();
+        assert_eq!((fresh.len(), older.len()), (4, 4));
+        let images = |frame: &vf_gpui::scene::SceneFrame| -> Vec<(String, Rect)> {
+            frame.commands.iter().filter_map(|command| match command {
+                DrawCommand::Image { hash, rect, .. } => Some((hash.clone(), *rect)), _ => None,
+            }).collect()
+        };
+        let rect_of = |drawn: &[(String, Rect)], hash: &str| drawn.iter()
+            .find(|(drawn, _)| drawn == hash).map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("no tile for {hash}"));
+        // Tall viewports keep the older batch on screen. The width sets the layout.
+        for (vw, vh) in [(1440.0, 3000.0), (1024.0, 3000.0), (390.0, 6000.0)] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_now_ms(1_000);
+            app.load_demo_state("plugin-view-studio-rs-create-generating");
+            let _ = app.render_frame(vw, vh, 2.0);
+            app.set_now_ms(5_000);
+            let generating = app.render_frame(vw, vh, 2.0).scene;
+            let well = crate::tokens::Palette2026::light().well.to_css();
+            let placeholders: Vec<Rect> = generating.commands.iter().filter_map(|command| match command {
+                DrawCommand::FillRect { rect, color, radius } if *color == well && *radius == crate::tokens::R_CARD => Some(*rect),
+                _ => None,
+            }).collect();
+            let before = images(&generating);
+            // The receipt and the cleared task arrive in one patch.
+            let state = app.state.plugin_view_data.get_mut("image-studio").unwrap();
+            state["recent_media_receipts"] = landed.clone();
+            state["active_tasks"] = serde_json::json!([]);
+            let after = images(&app.render_frame(vw, vh, 2.0).scene);
+            app.set_now_ms(9_000);
+            let settled = images(&app.render_frame(vw, vh, 2.0).scene);
+            for hash in &fresh {
+                let rect = rect_of(&after, hash);
+                assert!(placeholders.contains(&rect), "{hash} at {vw}: {rect:?} lands outside its placeholder");
+                assert!(!before.iter().any(|(_, drawn)| *drawn == rect), "{hash} at {vw}: its placeholder showed an image");
+                assert_eq!(rect_of(&settled, hash), rect, "{hash} at {vw} moves after it lands");
+            }
+            let top: Vec<Rect> = fresh.iter().map(|hash| rect_of(&after, hash)).collect();
+            assert!(top.iter().all(|rect| rect.w == top[0].w && rect.h == top[0].h), "{vw}: {top:?}");
+            assert!(older.iter().all(|hash| rect_of(&after, hash).w <= 280.0), "{vw}: older tiles outgrow 280px");
+            for hash in &older {
+                let rect = rect_of(&before, hash);
+                assert_eq!(rect_of(&after, hash), rect, "{hash} at {vw} moves when the run lands");
+                assert_eq!(rect_of(&settled, hash), rect, "{hash} at {vw} moves after the run lands");
             }
         }
     }

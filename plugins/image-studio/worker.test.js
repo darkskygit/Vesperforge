@@ -131,7 +131,8 @@ function mock(method, params) {
     if (request.model === "image-b" && request.loras?.length) {
       return { valid: false, issues: [{ severity: "error", pointer: "/loras", message: "Adapters unsupported" }] }
     }
-    return { valid: true, effective: { width: 1024, height: 1024, steps: 24, prompt_tokens: 3 },
+    const exact = request.size?.mode === "exact" ? request.size : { width: 1024, height: 1024 }
+    return { valid: true, effective: { width: exact.width, height: exact.height, steps: 24, prompt_tokens: 3 },
       estimated_memory: { peak_bytes: 1200000000 }, issues: [] }
   }
   if (method === "receipts.lookup") {
@@ -934,6 +935,19 @@ test("Size names the preset that matches stored pixels and keeps Custom for othe
   wb("refresh")
   eq(controls().aspect_options[3].label, "16:9 · 1024 × 576")
   eq(controls().aspect_options[1].label, "4:3 · 1024 × 768")
+})
+test("Size resets in one step and planned pixels reach each item's provenance", () => {
+  composition()
+  wb("switch", { value: "portraits" })
+  const overrides = () => fixture.state.workbench.draft.param_overrides
+  wb("set_size", { value: "Custom" })
+  wb("set_param", { field: "width", value: 896 })
+  const item = ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0]
+  eq([item.provenance.width, item.provenance.height], [896, 1024])
+  eq([overrides().size_mode, overrides().width, overrides().height], ["custom", 896, 1024])
+  wb("reset_size")
+  eq([overrides().size_mode, overrides().aspect, overrides().width, overrides().height], [undefined, undefined, undefined, undefined])
+  eq(fixture.state.workbench.controls.size_choice, "3:4")
 })
 test("Model, Upscale and CFG show one settled value", () => {
   composition()

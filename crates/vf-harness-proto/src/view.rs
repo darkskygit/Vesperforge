@@ -310,6 +310,8 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         footer_actions: Vec<ViewNode>,
         on_change: ViewAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
     },
     Number {
         value: String,
@@ -362,7 +364,7 @@ impl ViewNode {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
             | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
-            | Self::Input { when, .. } => when.as_deref(),
+            | Self::Input { when, .. } | Self::Choice { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
         }

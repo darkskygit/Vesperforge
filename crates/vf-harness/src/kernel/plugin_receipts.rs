@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use vf_harness_proto::tree::{PluginReceipt, ReceiptAttachment, ReceiptQuery, ToolAttachment};
 
+use super::jobs::ActiveTaskGuard;
 use super::{KernelError, SessionKernel, db};
 
 pub(super) fn index(
@@ -71,9 +72,9 @@ fn receipt_attachments(conn: &Connection) -> rusqlite::Result<rusqlite::CachedSt
     )
 }
 
-fn read_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceiptAttachment> {
+fn read_attachment(row: &rusqlite::Row<'_>, call: i64) -> rusqlite::Result<ReceiptAttachment> {
     Ok(ReceiptAttachment {
-        blob_hash: row.get(0)?, mime: row.get(1)?, pinned: row.get(2)?,
+        call_node_id: Some(call), blob_hash: row.get(0)?, mime: row.get(1)?, pinned: row.get(2)?,
         meta: json(row, 3)?, width: row.get(4)?, height: row.get(5)?,
     })
 }
@@ -165,15 +166,17 @@ impl SessionKernel {
             plugin, query.before_ms.unwrap_or(i64::MAX), query.before_node_id.unwrap_or(i64::MAX),
             query.tool_name, query.status, query.pinned_only, query.limit.min(100), session, query.with_attachments, call, workspace
         ], |row| {
+            let call = row.get(0)?;
             let mut summary = json(row, 6)?.unwrap_or_default();
             summary["args"] = json(row, 7)?.unwrap_or_default();
             summary["session_title"] = json!(row.get::<_, Option<String>>(8)?);
             summary["session_archived"] = json!(row.get::<_, bool>(9)?);
             let attachments = bindings.query_map(
-                params![plugin, summary["result_node_id"].as_i64(), None::<&str>, query.pinned_only], read_attachment,
+                params![plugin, summary["result_node_id"].as_i64(), None::<&str>, query.pinned_only],
+                |row| read_attachment(row, call),
             )?.collect::<rusqlite::Result<_>>()?;
             Ok(PluginReceipt {
-                call_node_id: row.get(0)?, session_uid: row.get(1)?, branch_id: row.get(2)?,
+                call_node_id: call, session_uid: row.get(1)?, branch_id: row.get(2)?,
                 tool_name: row.get(3)?, status: row.get(4)?, created_ms: row.get(5)?, summary, attachments,
             })
         })?;
@@ -190,7 +193,8 @@ impl SessionKernel {
             let MatchedAttachment { call, node, slot, .. } = matched;
             let receipt = Self::query_plugin_receipts(&tx, plugin, &MEDIA_RECEIPT, None, workspace.as_deref(), Some(call))?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let attachment = receipt_attachments(&tx)?.query_row(params![plugin, node, slot, false], read_attachment)?;
+            let attachment = receipt_attachments(&tx)?
+                .query_row(params![plugin, node, slot, false], |row| read_attachment(row, call))?;
             Ok(Some((receipt, attachment)))
         })
     }
@@ -220,24 +224,27 @@ impl SessionKernel {
             }
             Ok((deleted, calls))
         })?;
-        self.patch_media_receipts(root, plugin, calls);
+        self.patch_media_receipts(root, plugin, calls, None);
         Ok(deleted)
     }
 
-    pub(super) fn patch_media_receipt(&self, plugin: &str, call: i64) {
+    /// Publishes the receipt of `call`. A task `active` still lists leaves the view in the same patch.
+    pub(super) fn patch_media_receipt(&self, plugin: &str, call: i64, active: Option<ActiveTaskGuard<'_>>) {
         if self.inner.registry.is_global_plugin_id(plugin) {
-            self.patch_media_receipts(None, plugin, [call]);
+            self.patch_media_receipts(None, plugin, [call], active);
         }
     }
 
-    fn patch_media_receipts(&self, root: Option<&Path>, plugin: &str, calls: impl IntoIterator<Item = i64>) {
+    fn patch_media_receipts(
+        &self, root: Option<&Path>, plugin: &str, calls: impl IntoIterator<Item = i64>, active: Option<ActiveTaskGuard<'_>>,
+    ) {
         if !self.inner.bus.has_plugin_subscribers(root) { return; }
         let query = ReceiptQuery { with_attachments: false, ..MEDIA_RECEIPT };
         let refreshed: Vec<_> = calls.into_iter()
             .filter_map(|call| self.read_plugin_receipts(plugin, &query, None, root, Some(call)).ok())
             .flatten().collect();
         if refreshed.is_empty() { return; }
-        self.patch_view(root, plugin, |patch| {
+        let update = |patch: &mut vf_harness_proto::events::PluginViewPatch| {
             for receipt in refreshed {
                 if let Some(previous) = patch.media_receipts.iter_mut()
                     .find(|previous| previous.call_node_id == receipt.call_node_id)
@@ -247,7 +254,11 @@ impl SessionKernel {
                     patch.media_receipts.push(receipt);
                 }
             }
-        });
+        };
+        match active {
+            Some(active) => active.hand_off(update),
+            None => self.patch_view(root, plugin, update),
+        }
     }
 
     pub(super) fn patch_pinned_receipt(&self, plugin: &str, hash: &str) -> Result<(), KernelError> {
@@ -263,7 +274,7 @@ impl SessionKernel {
              ORDER BY r.created_ms DESC,r.call_node_id DESC LIMIT 1",
             params![plugin, hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0),
         ).optional()?))?;
-        if let Some(call) = call { self.patch_media_receipt(plugin, call); }
+        if let Some(call) = call { self.patch_media_receipt(plugin, call, None); }
         Ok(())
     }
 

@@ -438,7 +438,7 @@ its count and right-aligned metadata. Sections and lists accept a `plain` or `ca
 
 Sections start open. A section can set `open = false` when it is collapsible.
 A section with a lead button or choice, or with `title` emphasis, stays noncollapsible.
-Inputs accept a `when` binding and can appear in section actions.
+Inputs and choices accept a `when` binding and can appear in section actions.
 Buttons accept `secondary`, `primary` and `ghost` variants, and can bind `disabled`.
 The legacy `primary` flag counts toward the same single-primary limit as the variant.
 A ghost button rejects the legacy primary flag. An icon button uses a built-in icon
@@ -712,7 +712,12 @@ global plugin without a session. `view-state` returns declared documents, live s
 records and receipts, and service health. Use `receipts.media` in a view to bind the media
 receipt page. The read-only `tasks` source exposes in-flight tasks in `active_tasks`
 for the plugin's workspace or global scope. Each task carries its call and session IDs,
-start time, and available stage, step, batch index and queue position. View-state and
+start time, and available stage, step, batch index and queue position. An image task also
+lists one pending entry per batch item in `items`, with its call ID, `slot`, `pending: true`,
+the `width` and `height` from the item's provenance or its exact request size, and display
+fields in `meta.provenance`. A finished task
+with results leaves the table in the same patch that delivers its media receipt, so a view
+never shows a frame without either. Each receipt attachment carries its `call_node_id`. View-state and
 volatile patches read the same in-memory table. A patch replaces that table for the
 scope, and an empty list clears it when the last task ends. Progress updates are
 coalesced at 50 ms without database writes or worker calls.

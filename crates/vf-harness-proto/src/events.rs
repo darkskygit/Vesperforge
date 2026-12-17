@@ -58,6 +58,9 @@ pub struct ActivePluginTask {
     pub item_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<u32>,
+    /// One pending entry per batch item, so a view can hold each result's place until it lands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

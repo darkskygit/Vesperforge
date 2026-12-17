@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
-use vf_harness_proto::events::{ActivePluginTask, ContentPart, Envelope, RunProgressStage, ServerEvent};
+use vf_harness_proto::events::{ActivePluginTask, ContentPart, Envelope, PluginViewPatch, RunProgressStage, ServerEvent};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::jobs::{BackendProgress, JobStatus, JobView, JobWakeMeta};
 use vf_harness_proto::tree::{NodeKind, SessionAddr};
@@ -1697,6 +1697,79 @@ mod tests {
         assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
         assert_eq!(waited["tail_lines"], json!(["ready"]));
     }
+
+    fn image_task(call: i64, sizes: &[(u32, u32)]) -> BackendTask {
+        BackendTask {
+            call, run: 1, epoch: 1, addr: SessionAddr { session: "s".into(), branch: "main".into() },
+            tool: "studio.generate".into(), endpoint: "local".into(), plugin: "studio".into(), workspace: None,
+            batch: ImageBatch {
+                items: sizes.iter().enumerate().map(|(slot, &(width, height))| VfImageItem {
+                    label: None, input_blob: None,
+                    request: json!({"size": {"mode": "exact", "width": width, "height": height}}),
+                    // The second item leaves its pixels to the request.
+                    provenance: if slot == 0 {
+                        json!({"width": width, "height": height, "group": "Pier", "cell_label": null,
+                            "frozen_request": {"prompt": "a pier"}, "picks": [1, 2]})
+                    } else {
+                        json!({"group": "Pier", "recipe_name": "Coast"})
+                    },
+                }).collect(),
+                summary_header: None, outputs: Vec::new(), global: true,
+            },
+            job_id: None, started: 5,
+        }
+    }
+
+    async fn next_patch(
+        sub: &mut super::super::bus::Subscription<String, BusEvent>,
+    ) -> vf_harness_proto::events::PluginViewPatch {
+        match sub.recv().await.unwrap() {
+            BusEvent::PluginView(patch) => (*patch).clone(),
+            _ => panic!("expected a plugin view patch"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backend_task_projects_pending_items_and_hands_off_to_its_receipt_in_one_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = builtin::start_kernel(dir.path().join("data"), Arc::new(IdleModel), PermissionMode::Ask, None).unwrap();
+        let mut sub = kernel.inner.bus.sessions.subscribe("viewer".into(), dir.path().to_owned());
+
+        let running = kernel.track_backend_task(&image_task(7, &[(832, 1216), (1024, 1024)]));
+        let started = next_patch(&mut sub).await;
+        let tasks = started.active_tasks.expect("the task is published");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].items, vec![
+            json!({"call_node_id": 7, "slot": 0, "pending": true, "width": 832, "height": 1216,
+                "meta": {"provenance": {"group": "Pier"}}}),
+            json!({"call_node_id": 7, "slot": 1, "pending": true, "width": 1024, "height": 1024,
+                "meta": {"provenance": {"group": "Pier", "recipe_name": "Coast"}}}),
+        ]);
+        assert!(started.media_receipts.is_empty());
+
+        let other = kernel.track_backend_task(&image_task(8, &[(512, 512)]));
+        next_patch(&mut sub).await;
+        let receipt = vf_harness_proto::tree::PluginReceipt {
+            call_node_id: 7, session_uid: "s".into(), branch_id: "main".into(), tool_name: "studio.generate".into(),
+            status: "done".into(), created_ms: 9, summary: json!({}),
+            attachments: vec![vf_harness_proto::tree::ReceiptAttachment {
+                call_node_id: Some(7), blob_hash: "ab".repeat(32), mime: "image/png".into(), pinned: false,
+                width: Some(832), height: Some(1216), meta: None,
+            }],
+        };
+        running.hand_off(|patch| patch.media_receipts.push(receipt.clone()));
+        let landed = next_patch(&mut sub).await;
+        let left: Vec<_> = landed.active_tasks.expect("the task leaves in the receipt patch")
+            .iter().map(|task| task.call_node_id).collect();
+        assert_eq!(left, vec![8]);
+        assert_eq!(landed.media_receipts, vec![receipt]);
+
+        drop(other);
+        let cleared = next_patch(&mut sub).await;
+        assert_eq!(cleared.active_tasks, Some(Vec::new()));
+        assert!(cleared.media_receipts.is_empty());
+        assert!(kernel.inner.active_tasks.view(None, "studio").is_empty());
+    }
 }
 
 /// Transport-neutral interface for the host's configured image worker.
@@ -1789,12 +1862,23 @@ impl ActiveTasks {
     }
 }
 
-struct ActiveTaskGuard<'a> {
+pub(super) struct ActiveTaskGuard<'a> {
     kernel: &'a SessionKernel,
     call: i64,
 }
 
 impl ActiveTaskGuard<'_> {
+    /// Clears the task in the same view patch that `update` fills, so a view never sees neither.
+    pub(super) fn hand_off(self, update: impl FnOnce(&mut PluginViewPatch)) {
+        let mut tasks = lock(&self.kernel.inner.active_tasks.0);
+        let Some(entry) = tasks.remove(&self.call) else { return };
+        let root = entry.workspace.as_deref();
+        self.kernel.patch_view(root, &entry.plugin, |patch| {
+            patch.active_tasks = Some(ActiveTasks::snapshot(&tasks, root, &entry.plugin));
+            update(patch);
+        });
+    }
+
     fn publish(&self, tasks: &BTreeMap<i64, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) {
         self.kernel.patch_view(root, plugin, |patch| {
             patch.active_tasks = Some(ActiveTasks::snapshot(tasks, root, plugin));
@@ -1824,6 +1908,28 @@ impl Drop for ActiveTaskGuard<'_> {
         if let Some(entry) = tasks.remove(&self.call) {
             self.publish(&tasks, entry.workspace.as_deref(), &entry.plugin);
         }
+    }
+}
+
+/// Display fields a pending tile shows. Progress patches resend every task, so they skip the rest.
+const PENDING_PROVENANCE: [&str; 5] = ["group", "group_meta", "cell_label", "recipe_name", "derivation"];
+
+fn pending_provenance(provenance: &Value) -> Value {
+    Value::Object(PENDING_PROVENANCE.iter()
+        .filter_map(|key| provenance.get(*key).filter(|value| !value.is_null()).map(|value| ((*key).to_owned(), value.clone())))
+        .collect())
+}
+
+/// A finished backend task. `active` keeps the task listed until its receipt is published.
+pub(super) struct BackendOutcome<'a> {
+    pub output: ToolOutput,
+    pub attachments: Vec<ToolAttachment>,
+    pub active: Option<ActiveTaskGuard<'a>>,
+}
+
+impl BackendOutcome<'_> {
+    fn error(message: &str) -> Self {
+        Self { output: ToolOutput::error(message), attachments: Vec::new(), active: None }
     }
 }
 
@@ -1934,13 +2040,13 @@ impl SessionKernel {
     pub(super) async fn run_backend_task(
         &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
         spec: BackendTaskSpec, global: bool, cancel: watch::Receiver<bool>,
-    ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+    ) -> Result<BackendOutcome<'_>, KernelError> {
         let _tracked = self.inner.backend_work.token();
         let Some(backend) = self.inner.model.image_backend() else {
-            return Ok((ToolOutput::error("local image service is unavailable"), Vec::new()));
+            return Ok(BackendOutcome::error("local image service is unavailable"));
         };
         if !spec.valid() {
-            return Ok((ToolOutput::error("invalid image task"), Vec::new()));
+            return Ok(BackendOutcome::error("invalid image task"));
         }
         let BackendTaskSpec::VfImage { idempotency_key, mut items, summary_header, .. } = spec;
         let workspace = (!global).then(|| start.workspace.clone());
@@ -1960,7 +2066,7 @@ impl SessionKernel {
                 item.request["seed"] = json!(u64::from_be_bytes(seed[..8].try_into().expect("seed bytes")) & MAX_IMAGE_SEED);
             }
             if item.provenance.to_string().len() > 12 * 1024 {
-                return Ok((ToolOutput::error("image provenance exceeds 12 KiB"), Vec::new()));
+                return Ok(BackendOutcome::error("image provenance exceeds 12 KiB"));
             }
         }
         let task = BackendTask {
@@ -1993,6 +2099,14 @@ impl SessionKernel {
                 .filter(|_| task.batch.outputs.len() < task.batch.items.len()),
             item_count: Some(task.batch.items.len() as u32),
             queue_position: None,
+            items: task.batch.items.iter().enumerate().map(|(slot, item)| {
+                let size = |key: &str| item.provenance[key].as_u64().or_else(|| item.request["size"][key].as_u64());
+                json!({
+                    "call_node_id": task.call, "slot": slot, "pending": true,
+                    "width": size("width"), "height": size("height"),
+                    "meta": {"provenance": pending_provenance(&item.provenance)},
+                })
+            }).collect(),
         };
         let guard = ActiveTaskGuard { kernel: self, call: task.call };
         let mut tasks = lock(&self.inner.active_tasks.0);
@@ -2003,7 +2117,7 @@ impl SessionKernel {
 
     async fn drive_backend_task(
         &self, backend: &dyn ImageBackend, mut task: BackendTask, mut cancel: watch::Receiver<bool>,
-    ) -> Result<(ToolOutput, Vec<ToolAttachment>), KernelError> {
+    ) -> Result<BackendOutcome<'_>, KernelError> {
         let shutdown = &self.inner.shutdown_token;
         let drain = async {
             shutdown.cancelled().await;
@@ -2051,7 +2165,8 @@ impl SessionKernel {
             Err(_) => JobStatus::Exited { exit_code: Some(1) },
         };
         view.ended_ms = Some(db::now_ms());
-        drop(active);
+        // A task with results stays listed until its receipt replaces it in one view patch.
+        let active = (!task.batch.outputs.is_empty()).then_some(active);
         publish(&view);
         let mut lines: Vec<String> = task.batch.summary_header.into_iter().collect();
         let mut attachments = Vec::new();
@@ -2065,7 +2180,7 @@ impl SessionKernel {
         } else {
             ToolOutput::ok(lines.join("\n"))
         };
-        Ok((output, attachments))
+        Ok(BackendOutcome { output, attachments, active })
     }
 
     async fn drive_image_item(
@@ -2267,12 +2382,12 @@ impl SessionKernel {
         }
         let (call, addr, plugin) = (task.call, task.addr.clone(), task.plugin.clone());
         let (_, cancel) = watch::channel(false);
-        let (out, attachments) = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
+        let BackendOutcome { output, attachments, active } = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
         let envs = self.write(|tx| {
-            self.settle_detached_backend_task_in_tx(tx, &addr, call, &out, &attachments)
+            self.settle_detached_backend_task_in_tx(tx, &addr, call, &output, &attachments)
         })?;
         self.emit(envs);
-        if !attachments.is_empty() { self.patch_media_receipt(&plugin, call); }
+        if !attachments.is_empty() { self.patch_media_receipt(&plugin, call, active); }
         Ok(())
     }
 

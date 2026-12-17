@@ -1678,7 +1678,10 @@ function* planItems(generation) {
         issues.push(...(report.issues ?? []))
         if (!report.valid && !report.issues?.length) issues.push(issue("Image planning failed", "", "error"))
       }
-      reports.push(seen.get(key))
+      const report = seen.get(key)
+      reports.push(report)
+      const { width, height } = report.effective ?? {}
+      if (width != null && height != null) item.provenance = { ...item.provenance, width, height }
     }
   }
   const unique = [...new Map(issues.map(note => [JSON.stringify(note), note])).values()]
@@ -2358,6 +2361,9 @@ function* editWorkbench(data, args, caller) {
       if (args.value === "random") draft.param_overrides.seed = null
       break
     case "set_param": setDraftParam(draft, args.field, args.value); break
+    case "reset_size":
+      for (const field of ["size_mode", "aspect", "width", "height"]) delete draft.param_overrides[field]
+      break
     case "reset_param":
       setDraftParam(draft, args.field, null)
       if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null

@@ -1883,6 +1883,7 @@ async fn run_tool(
             json!({}),
             false,
             Effects::default(),
+            None,
         ).await;
     }
     let target = (class == ExecClass::FsWrite)
@@ -2088,14 +2089,16 @@ async fn run_tool(
         extra = supplied;
         (out, patch)
     };
+    let mut active = None;
     if let Some(spec) = extra.backend_task.take() {
         if class == ExecClass::Plugin {
             let global = origin == Origin::UserGlobal && declaration.is_some();
-            let (result, attachments) = kernel.run_backend_task(
+            let finished = kernel.run_backend_task(
                 &addr, &start, call_node, tool_id, &call.name, spec, global, cancel.clone(),
             ).await?;
-            out = result;
-            extra.attachments.extend(attachments);
+            out = finished.output;
+            extra.attachments.extend(finished.attachments);
+            active = finished.active;
         } else {
             out = ToolOutput::error("backend tasks require a write tool");
         }
@@ -2129,7 +2132,7 @@ async fn run_tool(
         return kernel.commit_tool_output(
             &addr, &start, call_node, &call,
             Outcome::Plugin(out, elapsed_ms(started), tool_id.to_owned(), extra.attachments),
-            None, json!({}), false, effects,
+            None, json!({}), false, effects, active,
         ).await;
     }
     let sandbox = out.sandbox.as_deref();
@@ -3630,6 +3633,7 @@ impl SessionKernel {
             details,
             grant.is_some(),
             effects,
+            None,
         ).await
     }
 
@@ -3656,6 +3660,7 @@ impl SessionKernel {
             details,
             false,
             Effects::default(),
+            None,
         ).await
     }
 
@@ -3671,6 +3676,7 @@ impl SessionKernel {
         mut details: Value,
         awaiting_grant: bool,
         effects: Effects,
+        active: Option<super::jobs::ActiveTaskGuard<'_>>,
     ) -> Result<bool, KernelError> {
         let sends = matches!(
             &outcome,
@@ -3898,7 +3904,7 @@ impl SessionKernel {
             discard_copies();
         }
         self.emit(envs);
-        if let Some(plugin) = media_plugin { self.patch_media_receipt(&plugin, call_node); }
+        if let Some(plugin) = media_plugin { self.patch_media_receipt(&plugin, call_node, active); }
         if sends && !fenced {
             self.wake_team(start.session_id);
         }

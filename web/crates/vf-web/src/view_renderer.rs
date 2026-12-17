@@ -1569,7 +1569,7 @@ impl Draw<'_, '_> {
                 ui::toggle::switch(self.scene, pal, ControlSurface::Paper, edge, cy, if on { 1.0 } else { 0.0 }, if enabled { 1.0 } else { 0.42 });
                 if enabled && hittable { ui::hit(self.scene, target, "view:button", id); }
             }
-            ViewNode::Choice { value, options, options_source, on_change, multiple, placeholder, clearable, footer_actions } => {
+            ViewNode::Choice { value, options, options_source, on_change, multiple, placeholder, clearable, footer_actions, .. } => {
                 let options = self.choices(options, options_source.as_deref(), item);
                 let value = self.value(value, item);
                 let selected = |option: &str| choice_selected(&value, option);

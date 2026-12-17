@@ -1225,25 +1225,12 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         "isolated": {"service_health": {"state":"quarantined", "crash_count":5, "span_s":21,
             "reason":"service exited", "stderr":""}}
     });
-    // A run in progress over the real-scale results: the second batch of the same recipe is still denoising.
-    let mut generating = real_scale["studio_rs_twice"].clone();
-    generating["active_tasks"] = progress[1].clone();
     for (name, mut tasks) in ["studio_loading", "studio_denoising", "studio_upscaling"].into_iter().zip(progress) {
-        for task in tasks.as_array_mut().unwrap() {
-            task["call_node_id"] = json!(99);
-            task["started_ms"] = json!(100);
-            task["session_uid"] = json!("studio-fixture");
-        }
+        canonical_tasks(&mut tasks, 99);
         overlays[name] = json!({"active_tasks":tasks});
     }
     overlays.as_object_mut().unwrap().extend(library_details);
     overlays.as_object_mut().unwrap().extend(real_scale);
-    for task in generating["active_tasks"].as_array_mut().unwrap() {
-        task["call_node_id"] = json!(99);
-        task["started_ms"] = json!(100);
-        task["session_uid"] = json!("studio-fixture");
-    }
-    overlays["studio_rs_generating"] = generating;
     let local = json!({"value":0.75,"mount":"outfit","group":"film","add_adapter":true,
         "new_recipe":true,"new_slot":true,"new_adapter":true,"rename":true,"save_recipe":true,"file_query":"r12"});
     let studio = &view_state[STUDIO];
@@ -1254,7 +1241,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         if name.starts_with("studio_rs") {
             let base = apply_reference_overlay(studio, &overlays["studio_rs"]);
             let state = apply_reference_overlay(&base, overlay);
-            assert_studio_bindings(views, &state, &local, &real_scale_hash(5));
+            assert_studio_bindings(views, &state, &local, &real_scale_hash(&json!({"meta":{"ordinal":5}})));
             continue;
         }
         let mut state = apply_reference_overlay(studio, overlay);
@@ -1285,19 +1272,38 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
 const STUDIO_SOURCES: [&str; 9] = ["workbench", "library", "changes", "detail", "change", "gallery", "gallery_selection",
     "image", "delete_preview"];
 
-/// Ordinal `n` of a real-scale run shows the square demo image `f{n - 1}` (hex).
-fn real_scale_hash(ordinal: u64) -> String {
+/// Ordinal `n` of a real-scale run shows the square demo image `f{n - 1}` (hex). A portrait run shows `e0`.
+fn real_scale_hash(image: &Value) -> String {
+    let size = &image["meta"]["result"]["effective"];
+    if size["width"].as_u64() < size["height"].as_u64() { return "e0".repeat(32); }
+    let ordinal = image["meta"]["ordinal"].as_u64().unwrap_or(0);
     format!("f{:x}", (ordinal.saturating_sub(1)) % 16).repeat(32)
 }
 
-async fn run_studio(kernel: &SessionKernel, addr: &SessionAddr, events: &mut vf_harness::kernel::EventStream,
-    serial: &mut u32, op: &str, count: u32)
-{
+/// Gives in-flight tasks and their pending items the call ID `call` and fixed session details.
+fn canonical_tasks(tasks: &mut Value, call: i64) {
+    for task in tasks.as_array_mut().unwrap() {
+        task["call_node_id"] = json!(call);
+        task["started_ms"] = json!(100);
+        task["session_uid"] = json!("studio-fixture");
+        for item in task["items"].as_array_mut().into_iter().flatten() {
+            item["call_node_id"] = json!(call);
+        }
+    }
+}
+
+async fn start_studio(kernel: &SessionKernel, addr: &SessionAddr, serial: &mut u32, op: &str, count: u32) {
     studio_call(kernel, serial, "workbench", json!({"op":"set_param","field":"count","value":count})).await;
     kernel.dispatch(KernelCommand::RunPluginTool {
         addr: addr.clone(), op: OpId(op.into()), plugin: STUDIO.into(), tool: "studio.generate".into(),
         summary: "Generate a studio image".into(), args: json!({"from_workbench":true}),
     }).await.unwrap();
+}
+
+async fn run_studio(kernel: &SessionKernel, addr: &SessionAddr, events: &mut vf_harness::kernel::EventStream,
+    serial: &mut u32, op: &str, count: u32)
+{
+    start_studio(kernel, addr, serial, op, count).await;
     next_done(events).await;
 }
 
@@ -1351,8 +1357,20 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let twice = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     assert_eq!(twice["recent_media_receipts"][0]["attachments"][0]["meta"]["provenance"]["group"],
         twice["recent_media_receipts"][1]["attachments"][0]["meta"]["provenance"]["group"]);
-    run_studio(&kernel, &addr, &mut events, &mut serial, "rs-four", 4).await;
+    // The next batch stops at its first denoising step while the view reads it.
+    backend.stages.lock().unwrap().push_back(json!({"stage":"denoising","step":12,"total_steps":28}));
+    start_studio(&kernel, &addr, &mut serial, "rs-four", 4).await;
+    let generating = studio_view(&kernel, &addr, |state| state["active_tasks"][0]["stage"] == "denoising").await;
+    next_done(&mut events).await;
     let four = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    let pending = generating["active_tasks"][0]["items"].as_array().unwrap();
+    assert_eq!(pending.len(), 4);
+    assert!(pending.iter().enumerate().all(|(slot, item)| item["pending"] == true && item["slot"] == slot
+        && item["width"] == 1024 && item["height"] == 1024 && item["meta"]["provenance"]["group"] == "R12 Harbor"));
+    assert_eq!(generating["recent_media_receipts"], twice["recent_media_receipts"]);
+    let landed = &four["recent_media_receipts"][0];
+    assert_eq!(landed["call_node_id"], generating["active_tasks"][0]["call_node_id"]);
+    assert!(landed["attachments"].as_array().unwrap().iter().all(|image| image["call_node_id"] == landed["call_node_id"]));
     for (id, prompt) in [("pier", "Gulls over the pier"), ("ferry", "Lanterns on the deck")] {
         studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":id})).await;
         studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":prompt})).await;
@@ -1384,8 +1402,12 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"show_files"})).await;
     let files = studio_view(&kernel, &addr, |state| state["live_state"]["change"]["files"] == true).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_size","value":"3:4"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "rs-portrait", 1).await;
     let portrait = studio_view(&kernel, &addr, |state|
-        state["live_state"]["workbench"]["controls"]["size_choice"] == "3:4").await;
+        state["live_state"]["workbench"]["controls"]["size_choice"] == "3:4"
+            && state["recent_media_receipts"][0]["attachments"][0]["meta"]["ordinal"] == 17).await;
+    let tall = &portrait["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"];
+    assert_eq!([&tall["width"], &tall["height"]], [&json!(768), &json!(1024)]);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_size","value":"Custom"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"width","value":1000})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"height","value":1400})).await;
@@ -1405,7 +1427,13 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     }
     overlays.insert("studio_rs_image".into(), overlay(opened, &["image"], false));
     overlays.insert("studio_rs_files".into(), overlay(files, &["change", "detail"], false));
-    overlays.insert("studio_rs_portrait".into(), overlay(portrait, &["workbench"], false));
+    overlays.insert("studio_rs_portrait".into(), overlay(portrait, &["workbench"], true));
+    // The pending batch takes the ID its receipt gets: its first ordinal follows the four images before it.
+    let mut tasks = generating["active_tasks"].clone();
+    canonical_tasks(&mut tasks, 1005);
+    let mut generating = overlay(generating, &[], true);
+    generating["active_tasks"] = tasks;
+    overlays.insert("studio_rs_generating".into(), generating);
     overlays.insert("studio_rs_custom".into(), overlay(custom, &["workbench"], false));
     overlays
 }
@@ -1436,11 +1464,12 @@ fn studio_overlay(state: Value, hash: Option<&str>, sources: &[&str], media: boo
     overlay
 }
 
-fn demo_color(ordinal: u64) -> String {
+fn demo_color(image: &Value) -> String {
+    let ordinal = image["meta"]["ordinal"].as_u64().unwrap_or(0);
     ["a0", "b2", "c3", "d4", "e5"][(ordinal.saturating_sub(1) as usize) % 5].repeat(32)
 }
 
-fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(u64) -> String) -> Value {
+fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(&Value) -> String) -> Value {
     // Keep live output and data shapes. Only substitute volatile IDs and timestamps
     // and the image bytes the visual fixture supplies through its resource loader.
     state["rev"] = json!(1);
@@ -1450,8 +1479,8 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(u
     let mut serialized = state.to_string();
     for image in state["recent_media_receipts"].as_array().into_iter().flatten()
         .flat_map(|row| row["attachments"].as_array().into_iter().flatten()) {
-        if let (Some(blob), Some(ordinal)) = (image["blob_hash"].as_str(), image["meta"]["ordinal"].as_u64()) {
-            serialized = serialized.replace(blob, &image_hash(ordinal));
+        if let (Some(blob), Some(_)) = (image["blob_hash"].as_str(), image["meta"]["ordinal"].as_u64()) {
+            serialized = serialized.replace(blob, &image_hash(image));
         }
     }
     if let Some(hash) = hash {
@@ -1463,7 +1492,7 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(u
             Value::Object(fields) if fields.contains_key("blob_hash") && fields.contains_key("width") => {
                 let dims = match fields["blob_hash"].as_str().and_then(|hash| hash.get(..2)) {
                     Some("a0") => [896, 1152], Some("b2") => [1080, 1920], Some("c3") => [1600, 1600],
-                    Some("d4") => [3840, 1080], Some("e5") => [1280, 720],
+                    Some("d4") => [3840, 1080], Some("e5") => [1280, 720], Some("e0") => [768, 1024],
                     Some(prefix) if prefix.starts_with('f') => [1024, 1024], _ => return,
                 };
                 fields.insert("width".into(), json!(dims[0]));
@@ -1477,16 +1506,22 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(u
     demo_attachment_sizes(&mut state);
     if let Some(media) = state["recent_media_receipts"].as_array_mut() {
         for (index, receipt) in media.iter_mut().enumerate() {
-            receipt["call_node_id"] = json!(100 - index);
-            receipt["created_ms"] = json!(100 - index);
+            // A run keeps one ID across captures: the first ordinal it produced, or its place for an emptied run.
+            let call = receipt["attachments"][0]["meta"]["ordinal"].as_i64().map_or(100 - index as i64, |n| 1000 + n);
+            receipt["call_node_id"] = json!(call);
+            receipt["created_ms"] = json!(call);
             receipt["session_uid"] = json!("studio-fixture");
-            receipt["summary"]["result_node_id"] = json!(200 - index);
+            receipt["summary"]["result_node_id"] = json!(call + 1000);
             receipt["summary"]["session_title"] = json!("Studio session");
+            for attachment in receipt["attachments"].as_array_mut().into_iter().flatten() {
+                attachment["call_node_id"] = json!(call);
+            }
         }
     }
     if let Some(images) = state["live_state"]["gallery"]["images"].as_array_mut() {
         for (index, image) in images.iter_mut().enumerate() {
             image["receipt"]["call_node_id"] = json!(100 - index);
+            if image.get("call_node_id").is_some() { image["call_node_id"] = json!(100 - index); }
             image["receipt"]["session_uid"] = json!("studio-fixture");
             if image["receipt"]["summary"].is_object() {
                 image["receipt"]["summary"] = json!({"session_title":"Studio session"});
@@ -1494,8 +1529,9 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(u
         }
     }
     if state["live_state"]["image"].is_object() {
-        let receipt = &mut state["live_state"]["image"]["receipt"];
-        *receipt = json!({"call_node_id":100,"session_uid":"studio-fixture","branch_id":"main"});
+        let image = &mut state["live_state"]["image"];
+        image["receipt"] = json!({"call_node_id":100,"session_uid":"studio-fixture","branch_id":"main"});
+        if image.get("call_node_id").is_some() { image["call_node_id"] = json!(100); }
     }
     state
 }
