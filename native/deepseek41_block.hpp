@@ -1802,7 +1802,7 @@ inline Array moe_forward_routed(const Array& x,
         std::optional<Array> act;
         std::optional<glm_prefill_moe::Tiles> gate_tiles;
         if (banks && dsv41_prefill_seg::stock_uses_sorted_qmm(ids.shape(0), banks->shape.experts)) {
-            const auto plan = dsv41_prefill_seg::plan_for();
+            const auto plan = dsv41_prefill_seg::plan_for(ids.shape(0), banks->shape.experts);
             if (dsv41_prefill_seg::verdicts().find(dsv41_prefill_seg::key(plan, banks->shape)).value_or(false)) {
                 profile_eval(ProfilePhase::moe_take, ids, inv, row_map, w_sorted);
                 auto [projected, tiles] = dsv41_prefill_seg::project_with_tiles(
@@ -1832,18 +1832,20 @@ inline Array moe_forward_routed(const Array& x,
         }
         Array down_sorted(0.0f);
         bool used_seg_down = false;
+        const auto down_plan = gate_tiles
+            ? gate_tiles->plan
+            : dsv41_prefill_seg::plan_for(ids.shape(0), num_experts);
         if (!tap && seg_req && weighted_act.dtype() == mx::bfloat16 && num_experts > 0 &&
             dsv41_prefill_seg::stock_uses_sorted_qmm(ids.shape(0), num_experts) &&
-            ids.shape(0) <= dsv41_prefill_seg::plan_for().bm * num_experts) {
+            ids.shape(0) <= down_plan.bm * num_experts) {
             const int inner = weighted_act.shape(-1);
             if (auto down_b = dsv41_prefill_seg::down_bank(weights, ep, dim, num_experts, inner, true)) {
-                const auto plan = gate_tiles ? gate_tiles->plan : dsv41_prefill_seg::plan_for();
                 const dsv41_prefill_seg::DownShape dshape{dim, inner, num_experts, down_b->second};
                 if (dsv41_prefill_seg::down_verdicts().find(
-                        dsv41_prefill_seg::down_key(plan, dshape)).value_or(false)) {
+                        dsv41_prefill_seg::down_key(down_plan, dshape)).value_or(false)) {
                     if (!gate_tiles) {
                         const auto sorted_ids = mx::contiguous(mx::astype(ids, mx::uint32), false);
-                        gate_tiles = glm_prefill_moe::scan_tiles(sorted_ids, num_experts, plan);
+                        gate_tiles = glm_prefill_moe::scan_tiles(sorted_ids, num_experts, down_plan);
                     }
                     down_sorted = glm_prefill_moe::seg_down(
                         weighted_act, down_b->first, *gate_tiles, dsv41_prefill_seg::group, down_b->second);

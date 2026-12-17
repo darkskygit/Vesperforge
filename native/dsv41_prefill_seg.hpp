@@ -99,6 +99,14 @@ inline constexpr Plan plan_for() {
     return {1, 32, 64, 4, 0};
 }
 
+inline constexpr Plan plan_for_wide() {
+    return {1, 64, 64, 4, 0};
+}
+
+inline constexpr Plan plan_for(int routes, int experts) {
+    return experts > 0 && routes > 32 * experts ? plan_for_wide() : plan_for();
+}
+
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
                      const Array& row_w, const gp::Tiles& tiles, int bits, float limit,
                      mx::StreamOrDevice stream = {}) {
@@ -456,13 +464,15 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
     if (!requested()) {
         return;
     }
-    const auto plan = plan_for();
     int experts = 0;
     if (const auto b = banks(weights, prefix, hidden, limit)) {
         experts = b->shape.experts;
-        (void)qualify(plan, b->shape);
-        if (const auto d = down_bank(weights, prefix, hidden, b->shape.experts, b->shape.inner, true)) {
-            (void)qualify_down(plan, {hidden, b->shape.inner, b->shape.experts, d->second});
+        const auto d = down_bank(weights, prefix, hidden, b->shape.experts, b->shape.inner, true);
+        for (const Plan plan : {plan_for(), plan_for_wide()}) {
+            (void)qualify(plan, b->shape);
+            if (d) {
+                (void)qualify_down(plan, {hidden, b->shape.inner, b->shape.experts, d->second});
+            }
         }
     } else {
         const auto down = prefix + ".w2";
@@ -473,7 +483,9 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
                 experts = w.shape(0);
                 const int inner = s.shape(2) * group;
                 if (const auto d = down_bank(weights, prefix, hidden, experts, inner, true)) {
-                    (void)qualify_down(plan, {hidden, inner, experts, d->second});
+                    for (const Plan plan : {plan_for(), plan_for_wide()}) {
+                        (void)qualify_down(plan, {hidden, inner, experts, d->second});
+                    }
                 }
             }
         }

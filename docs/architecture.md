@@ -171,12 +171,15 @@ kernels use counting route sort (`glm_prefill_moe::route_maps_weighted`) and
 accept 2- and 3-bit affine gate/up banks and 2-, 3-, 4- and 8-bit affine down
 banks with group size 64. Gate and up read the original token rows and write
 one weighted BF16 activation, with a Hadamard transform for a rotated down
-bank. Down reuses the same 32-row tile list up to 32 routes per expert on
-average and falls back to stock `gather_qmm` above that density. Below four
+bank. Gate/up and down use 32-row tiles (`BM=32`) up to 32 routes per expert on
+average and switch to 64-row tiles (`BM=64`) above 32 routes per expert. Down
+reuses the active tile list up to 64 routes per expert on average and falls back
+to stock `gather_qmm` above that density. Below four
 routes per expert on average, prefill keeps MLX's original matvec reduction.
 The final sum reads the sorted down rows in token order without copying them.
-Load checks the gate/up, down, indexed sum and counting route sort kernels
-bit for bit against the stock sorted graph. Set
+Load prewarms both the 32-row and 64-row plans and checks the gate/up, down,
+indexed sum and counting route sort kernels bit for bit against the stock
+sorted graph. Set
 `VESPERFORGE_DSV41_PREFILL_SEG=0` to select that stock graph.
 `exact` runs the chunks of each lane individually. The explicit
 `Plan::C_DS41_PREFILL` candidate uses Metal 4 NAX for compatible sparse

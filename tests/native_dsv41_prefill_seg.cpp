@@ -313,11 +313,12 @@ void check_production_widths() {
                 seg::prewarm(weights, experts_prefix, hidden, limit);
                 const auto b = seg::banks(weights, experts_prefix, hidden, limit);
                 require(b.has_value(), "the supported bank was rejected");
-                const auto plan = seg::plan_for();
-                require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false), "load did not qualify the gate plan");
-                require(seg::down_verdicts().find(
-                            seg::down_key(plan, {hidden, inner, test_experts, down_bits})).value_or(false),
-                        "load did not qualify the down plan");
+                for (const auto plan : {seg::plan_for(), seg::plan_for_wide()}) {
+                    require(seg::verdicts().find(seg::key(plan, b->shape)).value_or(false), "load did not qualify the gate plan");
+                    require(seg::down_verdicts().find(
+                                seg::down_key(plan, {hidden, inner, test_experts, down_bits})).value_or(false),
+                            "load did not qualify the down plan");
+                }
                 for (const int rows : {64, 128, 1024, 4096}) {
                     const auto x = tokens(rows, hidden);
                     // Skipped experts, repeated token rows, and runs above 128
@@ -326,7 +327,8 @@ void check_production_widths() {
                     const auto before_down = seg::down_calls;
                     const auto before_sort = gp::usage.route_sort_calls;
                     const auto fused = routed(x, sel, weights, limit, true);
-                    const bool expect_down = (rows * topk) <= plan.bm * test_experts;
+                    const auto row_plan = seg::plan_for(rows * topk, test_experts);
+                    const bool expect_down = (rows * topk) <= row_plan.bm * test_experts;
                     require(seg::down_calls == before_down + (expect_down ? 1 : 0),
                             "prefill routed MoE seg_down dispatch mismatched density gate");
                     require(gp::usage.route_sort_calls == before_sort + 1,
@@ -367,24 +369,30 @@ void check_seg_down_guards_and_standalone() {
                 "prefill down_bank rejected wide bits");
     }
 
-    // Density gate (<= 32 routes/expert hits seg_down; > 32 falls back to stock) and
-    // standalone seg_down when gu_bits=4 (no gate_tiles, indexed == false).
+    // Density gate (BM=32 for <= 32 routes/expert, BM=64 for <= 64 routes/expert,
+    // > 64 routes/expert falls back to stock) and standalone seg_down when gu_bits=4.
+    require(seg::plan_for(32 * production_experts, production_experts).bm == 32 &&
+            seg::plan_for(32 * production_experts + 1, production_experts).bm == 64,
+            "plan_for density threshold mismatch");
     constexpr int experts = 32;
-    for (const int gu_bits : {2, 4}) {
+    for (const int gu_bits : {4, 2}) {
         for (const int down_bits : {2, 3, 4, 8}) {
             auto weights = make_weights(experts, 512, 256, gu_bits, down_bits);
             setenv(env, "1", 1);
             seg::prewarm(weights, experts_prefix, 512, 7.0f);
-            require(seg::down_verdicts().find(
-                        seg::down_key(plan, {512, 256, experts, down_bits})).value_or(false),
-                    "prewarm did not qualify down bank");
-            for (const int rows : {64, 128, 256}) {
+            for (const auto p : {plan, seg::plan_for_wide()}) {
+                require(seg::down_verdicts().find(
+                            seg::down_key(p, {512, 256, experts, down_bits})).value_or(false),
+                        "prewarm did not qualify down bank");
+            }
+            for (const int rows : {64, 128, 256, 512}) {
                 const auto x = tokens(rows, 512);
                 const auto sel = routing(rows, experts, true, topk);
                 const auto before_down = seg::down_calls;
                 const auto before_sort = gp::usage.route_sort_calls;
                 const auto fused = routed(x, sel, weights, 7.0f, true);
-                const bool expect_down = (rows * topk) <= plan.bm * experts;
+                const auto row_plan = seg::plan_for(rows * topk, experts);
+                const bool expect_down = (rows * topk) <= row_plan.bm * experts;
                 require(seg::down_calls == before_down + (expect_down ? 1 : 0),
                         "seg_down density gate mismatch");
                 require(gp::usage.route_sort_calls == before_sort + 1,
@@ -399,7 +407,40 @@ void check_seg_down_guards_and_standalone() {
             mx::clear_cache();
         }
     }
-    std::puts("seg_down guards (hidden%64, wide bits, gu_bits=4 standalone, <=32 routes/expert): 0 ULP");
+
+    // Exact equality boundaries: E=24, topk=6 => 32*E=768 (N=128), 64*E=1536 (N=256).
+    {
+        struct BoundaryCase {
+            int rows;
+            int bm;
+            uint64_t down_delta;
+        };
+        constexpr int boundary_experts = 24;
+        constexpr std::array<BoundaryCase, 4> boundary_cases{{
+            {128, 32, 1u},
+            {129, 64, 1u},
+            {256, 64, 1u},
+            {257, 64, 0u},
+        }};
+        auto weights = make_weights(boundary_experts, 512, 256, 2, 3);
+        setenv(env, "1", 1);
+        seg::prewarm(weights, experts_prefix, 512, 7.0f);
+        for (const auto& c : boundary_cases) {
+            require(seg::plan_for(c.rows * topk, boundary_experts).bm == c.bm,
+                    "exact boundary plan_for BM mismatch");
+            const auto x = tokens(c.rows, 512);
+            const auto sel = routing(c.rows, boundary_experts, true, topk);
+            const auto before_down = seg::down_calls;
+            const auto fused = routed(x, sel, weights, 7.0f, true);
+            require(seg::down_calls == before_down + c.down_delta,
+                    "exact boundary seg_down dispatch mismatch");
+            const auto stock = routed(x, sel, weights, 7.0f, false);
+            require(same(fused, stock), "exact boundary output differs from stock");
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+    std::puts("seg_down guards (hidden%64, wide bits, gu_bits=4 standalone, BM=32/64 exact boundaries): 0 ULP");
 }
 
 void check_tail_and_fallback() {
@@ -577,7 +618,7 @@ void bench(int gu_bits, int pairs, bool primary) {
         if (primary && rows < 1024) {
             continue;
         }
-        const auto plan = seg::plan_for();
+        const auto plan = seg::plan_for(rows * topk, production_experts);
         const bool eligible = seg::stock_uses_sorted_qmm(rows * topk, production_experts);
         require(!eligible || seg::verdicts().find(seg::key(plan, b->shape)).value_or(false),
                 "benchmark would use the stock route twice");
