@@ -580,27 +580,31 @@ impl Draw<'_, '_> {
                         if global_actions { preferred.max(if touch { 44.0 } else { 0.0 }) }
                         else { preferred.min(limit) }
                     }).collect();
-                    let actions_w = widths.iter().map(|width| width + 6.0).sum::<f32>();
+                    let gaps = actions.len().saturating_sub(1) as f32 * 6.0;
+                    let actions_sum = widths.iter().sum::<f32>();
+                    let actions_span = actions_sum + gaps;
                     let title_w = if title.is_empty() { if modified { 12.0 } else { 0.0 } }
                         else { self.measure.measure_weighted(&title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 32.0 };
                     let title_w = if *collapsible && !summary.is_empty() { title_w.max(metrics.label) + 44.0 } else { title_w };
                     let lead_w = lead.map_or(0.0, |control| self.control_width_in(control, None, ControlPlacement::Lead).min(w));
                     let lead_gap = if lead.is_none() { 0.0 } else if modified { 20.0 } else { 8.0 };
                     let split = !actions.is_empty() && (global_actions || lead.is_some())
-                        && actions_w + title_w + lead_w + lead_gap > w;
+                        && actions_span + 6.0 + title_w + lead_w + lead_gap > w;
                     let bar_h = if *collapsible { fold_h } else if split && lead.is_none() {
                         ui::row::SECTION_BAR_HEIGHT
                     } else if lead.is_some() { 44.0 }
                     else if *emphasis == SectionEmphasis::Title { action_h.max(36.0) } else { action_h };
                     let actions_y = if split { y + bar_h + 8.0 } else { y + (bar_h - action_h) * 0.5 };
-                    let mut right = x + w;
+                    // Wrapped actions start on the left edge and shrink only when the row is too narrow.
+                    let mut right = if split && actions_span <= w { x + actions_span } else { x + w };
+                    let shrink = (w - gaps).max(0.0) / actions_sum.max(1.0);
                     for ((j, control), width) in actions.into_iter().zip(widths).rev() {
-                        let width = if global_actions && actions_w > w { width * w / actions_w } else { width };
+                        let width = if global_actions && actions_span > w { width * shrink } else { width };
                         // The last ghost text button puts its text on the right edge, as an unlabelled field
                         // puts it on the left edge. The face keeps its width, so the touch target does not shrink.
                         let dx = match control {
                             ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, .. }
-                                if !card && right == x + w && !action.opens_url() =>
+                                if !card && !split && right == x + w && !action.opens_url() =>
                             {
                                 let text_w = self.measure.measure_width(&self.text(label, None), TypeRole::Ui.metrics().size, false);
                                 ((width - text_w).max(0.0) * 0.5).min(rect.right() - (x + w))
@@ -794,8 +798,18 @@ impl Draw<'_, '_> {
             None => Vec::new(),
         };
         detail.retain(|part| !part.trim().is_empty());
+        let copy_w = (right - rect.x - pad).max(0.0);
+        // A disabled run button gives the whole footer copy to the reason it is blocked.
+        let blocked = match footer.primary.as_ref() {
+            ViewNode::Button { disabled, action, .. } => self.test(disabled.as_deref(), None, false)
+                && !(matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(_, phase)| phase.can_stop())),
+            _ => false,
+        };
+        if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false) > copy_w {
+            detail.clear();
+        }
         ui::row::workbench_footer_copy(self.scene, self.pal, self.measure,
-            Rect::new(rect.x + pad, rect.y, (right - rect.x - pad).max(0.0), rect.h), &summary, &detail);
+            Rect::new(rect.x + pad, rect.y, copy_w, rect.h), &summary, &detail);
         self.scene.pop_clip();
     }
 

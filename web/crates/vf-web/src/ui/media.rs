@@ -5,8 +5,9 @@ use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::lightbox::{ViewerItem, truncate_middle_with};
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM};
-use crate::ui::{ButtonHit, ButtonKind, ControlSurface, hit::hit_id, hit_styled, icon_button, segmented_for_pointer, segmented_width_for_pointer};
+use crate::tokens::{Palette2026, R_CHIP, RectExt, TOUCH_TARGET, TypeRole};
+use crate::ui::{ButtonHit, ButtonKind, ControlSurface, META_GAP, MetaOverflow, hit::hit_id, hit_styled, icon_button, meta_row,
+    segmented_for_pointer, segmented_width_for_pointer};
 use crate::ui::surface::FloatDepth;
 
 pub(crate) fn thumb(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
@@ -60,8 +61,6 @@ pub(crate) fn thumb_width(size: Option<[u32; 2]>, height: f32) -> f32 {
     }
 }
 
-pub(crate) const VIEWER_CONTROL_BG: Color = Color { a: 255, ..VIEWER_SCRIM };
-
 pub(crate) const VIEWER_TITLE_H: f32 = 24.0;
 
 pub(crate) fn viewer_footer_top(viewport: Rect, narrow: bool, comparing: bool) -> f32 {
@@ -88,7 +87,7 @@ pub(crate) fn viewer_navigation(
     let arrows_w = if show_arrows { center_w + size * 2.0 + 8.0 } else { 0.0 };
     let left = x - (arrows_w + mode_width) * 0.5;
     let dark = Palette2026::dark();
-    let controls = if comparing { dark.float } else { VIEWER_CONTROL_BG };
+    let controls = dark.float;
     let mut pal = Palette2026 { hover: white.faded(0.14), sel: white.faded(0.22), fg2: white, ..dark };
     let style = ButtonKind::Ghost.style();
     if show_arrows {
@@ -117,6 +116,22 @@ pub(crate) fn viewer_navigation(
     }
 }
 
+/// The single image caption on a chip, so it stays legible over a bright image.
+pub(crate) fn viewer_caption(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, rect: Rect, parts: &[String], t: f32) {
+    let parts: Vec<_> = parts.iter().filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() { return; }
+    let tm = TypeRole::mono_meta();
+    let (pad_x, pad_y) = (8.0, 3.0);
+    let width = parts.iter().map(|part| measurer.measure_weighted(part, tm.size, tm.mono, FontWeight::Regular)).sum::<f32>()
+        + META_GAP * (parts.len() - 1) as f32;
+    let room = (rect.w - 2.0 * pad_x).max(0.0);
+    let chip = Rect::new(rect.x, rect.y - pad_y, width.min(room) + 2.0 * pad_x, tm.line_height + 2.0 * pad_y);
+    scene.fill_rect(chip, Palette2026::dark().float.faded(t), R_CHIP);
+    let ink = Color::rgb(255, 255, 255).faded(0.7 * t);
+    meta_row(scene, measurer, Rect::new(rect.x + pad_x, rect.y, room, tm.line_height), tm,
+        parts.into_iter().map(|part| (part, ink)), MetaOverflow::Ellipsis, false, FontWeight::Regular);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viewer_cell(
     scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
@@ -126,7 +141,7 @@ pub(crate) fn viewer_cell(
     let body = body.snap(scene.dpr());
     let cell = Rect::new(body.x, body.y - VIEWER_TITLE_H, body.w, body.h + VIEWER_TITLE_H);
     let white = Color::rgb(255, 255, 255);
-    scene.fill_rect(cell, VIEWER_CONTROL_BG, RADIUS);
+    scene.fill_rect(cell, Color::rgb(0, 0, 0), RADIUS);
     scene.push_clip(body);
     scene.image_cover(&item.hash, image, 0.0);
     scene.pop_clip();

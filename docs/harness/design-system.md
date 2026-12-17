@@ -908,7 +908,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 `Mod` is `Cmd` on macOS and `Ctrl` elsewhere. A keycap drawn in the interface shows the platform form: `⌘` on macOS and `Ctrl+` on other platforms, so `Mod+Enter` draws as `⌘↵` or `Ctrl+↵`. This document draws the macOS form. Reserved keys are handled before any plugin keymap and cannot be rebound.
 
-Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard shortcuts still work. On narrow screens or with a coarse or non-hovering pointer, each prompt keeps a 44 by 44 px `···` button visible. Tap it for Copy, Details, Rewind and Show in tree. The image viewer shows previous and next buttons with a position counter for multiple images on a coarse pointer.
+Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard shortcuts still work. On narrow screens or with a coarse or non-hovering pointer, each prompt keeps a 44 by 44 px `···` button visible. Tap it for Copy, Details, Rewind and Show in tree. When more than one image is open, the image viewer shows previous and next buttons, a position counter and a Single and Compare switch.
 
 | Key | Action | Reserved |
 |---|---|---|

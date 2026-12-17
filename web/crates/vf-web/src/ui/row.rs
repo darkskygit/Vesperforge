@@ -513,6 +513,18 @@ pub(crate) fn workbench_copy(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
 pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     rect: Rect, summary: &str, detail: &[String],
 ) {
+    if detail.is_empty() && rect.w > 0.0 {
+        // A summary without detail wraps onto a second line, so a long reason reads whole in the fixed footer.
+        let tm = TypeRole::Ui.metrics();
+        let lines = vf_gpui::text::wrap_text_lines(measure, summary, rect.w, tm.size, false);
+        if lines.len() >= 2 {
+            let y = rect.y + (rect.h - 2.0 * tm.line_height) * 0.5;
+            let last = truncate_end(measure, &lines[1..].join(" "), tm.size, false, rect.w);
+            label(scene, rect.x, y, &lines[0], pal.fg1, tm, FontWeight::Regular, rect.w);
+            label(scene, rect.x, y + tm.line_height, last, pal.fg1, tm, FontWeight::Regular, rect.w);
+            return;
+        }
+    }
     workbench_copy(scene, pal, rect, summary, detail.first().map_or("", String::as_str));
     if detail.len() < 2 { return; }
     let tm = TypeRole::Meta.metrics();

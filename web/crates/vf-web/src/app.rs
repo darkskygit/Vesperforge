@@ -5421,16 +5421,29 @@ impl VfWebApp {
                 return;
             };
             let turns = self.stream_turns();
-            let Some(attachments) = turns.iter().find(|turn| turn.node_id == node).map(|turn| &turn.attachments)
-                .or_else(|| turns.iter().flat_map(|turn| &turn.blocks).find_map(|block| match block {
-                    crate::stream::TurnBlock::Images(block) if block.call_node_id == node => Some(&block.images),
-                    _ => None,
-                })) else { return };
+            let (attachments, call) = match turns.iter().find(|turn| turn.node_id == node) {
+                Some(turn) => (&turn.attachments, None),
+                None => {
+                    let Some(images) = turns.iter().flat_map(|turn| &turn.blocks).find_map(|block| match block {
+                        crate::stream::TurnBlock::Images(block) if block.call_node_id == node => Some(&block.images),
+                        _ => None,
+                    }) else { return };
+                    (images, Some(node))
+                }
+            };
+            // A tool image without a file name takes its batch label from the plugin receipt of its call.
+            let receipt_label = |hash: &str| call.and_then(|call| self.state.plugin_view_data.values().find_map(|data| {
+                plugin_attachments(data).into_iter().find(|a| a["blob_hash"].as_str() == Some(hash) && call_node(a) == Some(call))
+            })).map_or_else(String::new, |a| plugin_attachment_label(a.get("meta")));
             let images: Vec<(usize, crate::lightbox::ViewerItem)> = attachments
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| a.is_image())
-                .map(|(i, a)| (i, a.viewer_item()))
+                .map(|(i, a)| {
+                    let mut item = a.viewer_item();
+                    if item.name.is_empty() { item.name = receipt_label(&item.hash); }
+                    (i, item)
+                })
                 .collect();
             let index = images.iter().position(|(i, _)| *i == idx);
             (images.into_iter().map(|(_, item)| item).collect(), index)
@@ -5442,7 +5455,16 @@ impl VfWebApp {
     }
 
 
-    fn open_plugin_viewer(&mut self, plugin: &str, action: &str, entries: &Value, labels: &Value, index: usize, compare: bool) {
+    /// Opens a plugin image with the rest of its batch, so the viewer can step and compare.
+    fn open_plugin_image(&mut self, hash: &str) {
+        let plugin = self.active_plugin().unwrap_or_default().to_owned();
+        let (entries, index) = self.state.plugin_view_data.get(&plugin).and_then(|data| find_plugin_group(data, hash))
+            .unwrap_or_else(|| (vec![Value::from(hash)], 0));
+        self.open_plugin_viewer(&plugin, ("view:image", hash), &Value::Array(entries), &Value::Null, index, false);
+    }
+
+    /// Opens plugin images. `origin` names the hit region the first image grows from.
+    fn open_plugin_viewer(&mut self, plugin: &str, origin: (&str, &str), entries: &Value, labels: &Value, index: usize, compare: bool) {
         use crate::lightbox::ViewerItem;
 
         fn dimensions(attachment: &Value) -> Option<[u32; 2]> {
@@ -5451,40 +5473,31 @@ impl VfWebApp {
             (width > 0 && height > 0).then_some([width, height])
         }
 
-        let receipts = self.state.plugin_view_data.get(plugin)
-            .and_then(|data| data["recent_media_receipts"].as_array());
+        let data = self.state.plugin_view_data.get(plugin);
         let entries = entries.as_array().map_or_else(|| std::slice::from_ref(entries), Vec::as_slice);
         let mut active = 0;
         let items = entries.iter().enumerate().filter_map(|(slot, entry)| {
             let hash = entry.as_str().or_else(|| entry["blob_hash"].as_str()).filter(|hash| !hash.is_empty())?;
-            let receipt = receipts.into_iter().flatten().flat_map(|receipt| receipt["attachments"].as_array().into_iter().flatten())
-                .find(|attachment| attachment["blob_hash"].as_str() == Some(hash));
+            let receipt = data.and_then(|data| find_plugin_attachment(data, hash));
             let node_blob = || self.state.nodes.values().flat_map(|node| &node.blobs)
                 .find(|blob| blob.content_hash == hash);
             let size = dimensions(entry).or_else(|| receipt.and_then(dimensions))
                 .or_else(|| node_blob().and_then(|blob| blob.image_size));
             let label = labels.get(slot).and_then(Value::as_str).filter(|label| !label.trim().is_empty());
-            let name = label.map_or_else(|| {
-                let meta = entry.get("meta").or_else(|| receipt.and_then(|attachment| attachment.get("meta")));
-                let mut parts = Vec::new();
-                if let Some(ordinal) = meta.and_then(|meta| meta["ordinal"].as_u64()) {
-                    parts.push(format!("#{ordinal}"));
-                }
-                if let Some(cell) = meta.and_then(|meta| meta["cell_label"].as_str()
-                    .or_else(|| meta["provenance"]["cell_label"].as_str())).filter(|cell| !cell.is_empty())
-                {
-                    parts.push(cell.to_owned());
-                }
-                if parts.is_empty() { "Image".into() } else { parts.join(" / ") }
-            }, str::to_owned);
+            let name = label.map_or_else(|| plugin_attachment_label(entry.get("meta")
+                .or_else(|| receipt.and_then(|attachment| attachment.get("meta")))), str::to_owned);
             if slot < index { active += 1; }
             Some(ViewerItem { hash: hash.to_owned(), name, size, byte_len: 0 })
-        }).take(16).collect::<Vec<_>>();
+        }).collect::<Vec<_>>();
         if items.is_empty() { return; }
+        // The viewer holds at most 16 images and keeps the focused one among them.
+        let active = active.min(items.len() - 1);
+        let start = (active + 1).saturating_sub(16);
+        let items = items.into_iter().skip(start).take(16).collect();
         let origin = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter().rev()
-            .find(|region| region.action == "view:button" && region.payload == action).map(|region| region.rect));
+            .find(|region| region.action == origin.0 && region.payload == origin.1).map(|region| region.rect));
         self.close_transient_menus("viewer:open");
-        self.viewer.open_compare(items, active, origin, self.now_ms, compare);
+        self.viewer.open_compare(items, active - start, origin, self.now_ms, compare);
     }
 
     /// Pointer input over the open viewer: a press on the image, its drag and the wheel.
@@ -6175,6 +6188,64 @@ impl VfWebApp {
         });
         self.needs_rerender = true;
     }
+}
+
+/// The batch label of a plugin image, `#2 / Cape` or `#2`, or empty when its metadata has neither.
+fn plugin_attachment_label(meta: Option<&Value>) -> String {
+    let Some(meta) = meta else { return String::new() };
+    let ordinal = meta["ordinal"].as_u64().map(|ordinal| format!("#{ordinal}"));
+    let cell = meta["cell_label"].as_str().or_else(|| meta["provenance"]["cell_label"].as_str())
+        .filter(|cell| !cell.is_empty()).map(str::to_owned);
+    ordinal.into_iter().chain(cell).collect::<Vec<_>>().join(" / ")
+}
+
+fn call_node(attachment: &Value) -> Option<i64> {
+    attachment["call_node_id"].as_i64().or_else(|| attachment["receipt"]["call_node_id"].as_i64())
+}
+
+/// Every object with a `blob_hash` in plugin data, recent receipts first.
+fn plugin_attachments(data: &Value) -> Vec<&Value> {
+    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+        match value {
+            Value::Object(fields) if fields.get("blob_hash").is_some_and(Value::is_string) => out.push(value),
+            Value::Object(fields) => fields.values().for_each(|value| walk(value, out)),
+            Value::Array(items) => items.iter().for_each(|value| walk(value, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&data["recent_media_receipts"], &mut out);
+    walk(data, &mut out);
+    out
+}
+
+fn find_plugin_attachment<'a>(data: &'a Value, hash: &str) -> Option<&'a Value> {
+    plugin_attachments(data).into_iter().find(|attachment| attachment["blob_hash"].as_str() == Some(hash))
+}
+
+/// The images of the run that made `hash` and its position among them. A recent receipt gives the run
+/// directly. Older images, such as gallery pages, are grouped by their call node.
+fn find_plugin_group(data: &Value, hash: &str) -> Option<(Vec<Value>, usize)> {
+    let matches = |attachment: &Value| attachment["blob_hash"].as_str() == Some(hash);
+    let receipt = data["recent_media_receipts"].as_array().into_iter().flatten()
+        .filter_map(|receipt| receipt["attachments"].as_array()).find(|group| group.iter().any(matches));
+    let group = match receipt {
+        Some(group) => group.clone(),
+        None => {
+            let all = plugin_attachments(data);
+            let found = *all.iter().find(|attachment| matches(attachment))?;
+            let Some(call) = call_node(found) else { return Some((vec![found.clone()], 0)) };
+            let mut group: Vec<Value> = Vec::new();
+            for attachment in all.into_iter().filter(|attachment| call_node(attachment) == Some(call)) {
+                if !group.iter().any(|seen| seen["blob_hash"] == attachment["blob_hash"]) {
+                    group.push(attachment.clone());
+                }
+            }
+            group
+        }
+    };
+    let index = group.iter().position(matches)?;
+    Some((group, index))
 }
 
 #[cfg(test)]

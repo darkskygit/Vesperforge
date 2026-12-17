@@ -3,13 +3,13 @@
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
-use crate::tokens::{M_MOVE, Palette2026, RectExt, TOUCH_TARGET, TypeRole, VIEWER_SCRIM, truncate_end};
-use crate::ui::media::{VIEWER_CONTROL_BG, VIEWER_TITLE_H, viewer_cell, viewer_footer_top, viewer_navigation};
-use crate::ui::{META_GAP, MetaOverflow, block_hits, hit_styled, hit_with_tooltip, lerp_rect, meta_row};
+use crate::tokens::{M_MOVE, Palette2026, RectExt, TOUCH_TARGET, TypeRole, truncate_end};
+use crate::ui::media::{VIEWER_TITLE_H, viewer_caption, viewer_cell, viewer_footer_top, viewer_navigation};
+use crate::ui::{META_GAP, block_hits, hit_styled, hit_with_tooltip, lerp_rect};
 
 /// How long the image takes to return to its thumbnail.
 pub const VIEWER_CLOSE_MS: u64 = 140;
@@ -443,7 +443,7 @@ impl ViewerState {
         let layer = scene.layer();
         scene.set_layer(LayerId::Overlay);
         let dark = Palette2026::dark();
-        let backdrop = if comparing { dark.bg0 } else { VIEWER_SCRIM.faded(t) };
+        let backdrop = if comparing { dark.bg0 } else { dark.bg0.faded(t) };
         scene.fill_rect(viewport, backdrop, 0.0);
         let item = &self.items[self.index];
         let closing = self.closing_at.is_some();
@@ -476,10 +476,8 @@ impl ViewerState {
             let white = Color::rgb(255, 255, 255);
             let close = Rect::new(viewport.right() - 16.0 - 28.0, viewport.y + 16.0, 28.0, 28.0);
             let m = scene.motion("viewer:close");
-            let close_bg = if comparing {
+            let close_bg = if comparing || coarse {
                 white.mix(dark.float, 0.14 * m.hover + 0.18 * m.press)
-            } else if coarse {
-                white.mix(VIEWER_CONTROL_BG, 0.14 * m.hover + 0.18 * m.press)
             } else {
                 white.faded(0.10 + 0.10 * m.hover + 0.18 * m.press)
             };
@@ -492,27 +490,24 @@ impl ViewerState {
                 close
             };
             hit_with_tooltip(scene, close_hit, "viewer:close", "", "Close", Some("esc"));
-            let zoom = (self.zoom.is_some() || comparing).then_some(self.zoom.unwrap_or(1.0))
-                .zip(self.geometry(self.index, false))
-                .map(|(zoom, geometry)| 100.0 * zoom * geometry.fit_scale / self.actual_scale());
+            let zoom = item.size.is_some().then(|| self.geometry(self.index, false)).flatten()
+                .map(|geometry| 100.0 * self.zoom.unwrap_or(1.0) * geometry.fit_scale / self.actual_scale());
             if self.items.len() > 1 {
-                viewer_navigation(scene, measurer, viewport, narrow, self.index + 1, self.items.len(), coarse || comparing, comparing, zoom.filter(|_| comparing));
+                viewer_navigation(scene, measurer, viewport, narrow, self.index + 1, self.items.len(), true, comparing, zoom.filter(|_| comparing));
             }
             if !comparing {
                 let tm = TypeRole::mono_meta();
                 let inset = if narrow { 12.0 } else { 16.0 };
-                let max_w = (viewport.w - inset * 2.0).max(40.0);
+                let caption = Rect::new(viewport.x + inset, viewport.bottom() - inset - tm.line_height,
+                    (viewport.w - inset * 2.0).max(40.0), tm.line_height);
                 let mut parts = caption_parts(item);
                 if let Some(zoom) = zoom { parts.push(format!("{zoom:.0}%")); }
                 if !item.name.is_empty() {
                     let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true) + META_GAP).sum::<f32>();
-                    let room = (max_w - suffix_w).max(24.0);
+                    let room = (caption.w - 16.0 - suffix_w).max(24.0);
                     parts[0] = truncate_middle(measurer, &item.name, tm.size, room);
                 }
-                meta_row(
-                    scene, measurer, Rect::new(viewport.x + inset, viewport.bottom() - inset - tm.line_height, max_w, tm.line_height), tm,
-                    parts.iter().map(|part| (part, white.faded(0.7 * t))), MetaOverflow::Ellipsis, false, FontWeight::Regular,
-                );
+                viewer_caption(scene, measurer, caption, &parts, t);
             }
         }
         scene.set_layer(layer);
@@ -580,6 +575,7 @@ pub(crate) fn truncate_middle_with(measurer: &dyn TextMeasurer, text: &str, size
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vf_gpui::scene::FontWeight;
 
     struct FixedMeasurer;
 
@@ -674,6 +670,45 @@ mod tests {
         }
         assert!(next.x - previous.right() >= center_w - 0.01);
         assert!(v.image_rect.bottom() <= previous.y - 4.0);
+    }
+
+    #[test]
+    fn a_single_image_sits_on_the_opaque_stage_with_its_zoom_on_a_caption_chip() {
+        use vf_gpui::scene::DrawCommand;
+
+        let dark = Palette2026::dark();
+        assert_eq!(dark.bg0.a, 255);
+        let mut v = ViewerState::default();
+        v.open(vec![item("shot.png"), item("two.png")], 0, None, 0);
+        // 2880×1800 fits 1376×836, so Fit shows 46% and actual pixels show 100%.
+        for (zoomed, zoom) in [(false, "46%"), (true, "100%")] {
+            if zoomed { v.toggle_zoom(); }
+            let f = frame(&mut v, 500);
+            let fills: Vec<_> = f.overlay.iter().enumerate().filter_map(|(i, cmd)| match cmd {
+                DrawCommand::FillRect { rect, color, radius } => Some((i, *rect, color.as_str(), *radius)),
+                _ => None,
+            }).collect();
+            assert_eq!(fills[0].1, Rect::new(0.0, 0.0, 1440.0, 900.0));
+            assert_eq!(fills[0].2, dark.bg0.to_css(), "the steady stage is opaque");
+            let text = |label: &str| f.overlay.iter().enumerate().find_map(|(i, cmd)| match cmd {
+                DrawCommand::Text { x, y, text, .. } if text == label => Some((i, *x, *y)),
+                _ => None,
+            }).unwrap_or_else(|| panic!("no {label}"));
+            let (name_at, x, y) = text("shot.png");
+            let (zoom_at, zx, _) = text(zoom);
+            let chip = fills.iter().find(|(_, rect, color, radius)| *color == dark.float.to_css()
+                && *radius == crate::tokens::R_CHIP && rect.contains(x, y + 1.0)).expect("caption chip");
+            assert!(chip.0 < name_at && chip.0 < zoom_at && chip.1.contains(zx, y + 1.0));
+            assert_eq!((x - chip.1.x, chip.1.h), (8.0, TypeRole::mono_meta().line_height + 6.0));
+            text("1 / 2");
+            for action in ["viewer:previous", "viewer:next", "viewer:toggle_compare"] {
+                assert!(f.hit_regions.iter().any(|hit| hit.action == action), "{action}");
+            }
+        }
+        v.toggle_compare();
+        assert!(!v.compare.is_empty());
+        v.toggle_compare();
+        assert_eq!(v.current(), Some(&item("shot.png")));
     }
 
     #[test]

@@ -672,13 +672,7 @@ impl VfWebApp {
                     self.page_interaction.edit_synced = None;
                 }
             }
-            "view:image" => {
-                let origin = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter()
-                    .find(|region| region.action == "view:image" && region.payload == payload)).map(|region| region.rect);
-                self.viewer.open(vec![crate::lightbox::ViewerItem {
-                    hash: payload.to_owned(), name: "Image".to_owned(), size: None, byte_len: 0,
-                }], 0, origin, self.now_ms);
-            }
+            "view:image" => self.open_plugin_image(payload),
             "view:button" | "view:compose_new" => {
                 self.commit_page_edit(false, intents);
                 let button = self.page_action(payload);
@@ -2357,7 +2351,7 @@ impl VfWebApp {
                     let labels = labels.as_deref().map(eval).unwrap_or_default();
                     let index = index.as_deref().map(eval).as_ref().and_then(Value::as_u64)
                         .and_then(|index| usize::try_from(index).ok()).unwrap_or_default();
-                    self.open_plugin_viewer(&act.plugin_id, &act.id, &entries, &labels, index, compare);
+                    self.open_plugin_viewer(&act.plugin_id, ("view:button", &act.id), &entries, &labels, index, compare);
                 }
                 OpenTarget::Blob { hash } => {
                     if let Some(hash) = view_text(&hash, &ctx) {

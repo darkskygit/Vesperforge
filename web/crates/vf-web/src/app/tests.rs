@@ -9900,3 +9900,147 @@ fn tool_images_hide_private_failed_and_invalid_results() {
         assert_eq!(tool_image_drawn(&app.render_frame(1440.0, 900.0, 1.0)), visible);
     }
 }
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_blocked_run_reads_its_whole_reason_in_the_fixed_footer() {
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::TextMeasurer;
+
+    let reason = "1000x1400 must be a multiple of 16";
+    let measurer = vf_gpui::text::CachedTextMeasurer::new();
+    for (w, h) in [(1440.0, 900.0), (1024.0, 768.0), (390.0, 844.0)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state("plugin-view-studio-blocked");
+        app.state.plugin_view_data.get_mut("image-studio").unwrap()["live_state"]["workbench"]["summary"] = reason.into();
+        let frame = app.render_frame(w, h, 2.0).scene;
+        let (at, footer) = frame.commands.iter().enumerate().find_map(|(i, cmd)| match cmd {
+            DrawCommand::FillRect { rect, color, radius: 0.0 } if *color == Palette2026::light().bg1.to_css()
+                && rect.bottom() == h && rect.h == 56.0 => Some((i, *rect)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{w}: a 56 pixel footer"));
+        let lines: Vec<_> = frame.commands[at..].iter().filter_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, size, max_width: Some(max), .. } if footer.contains(*x, *y)
+                && !["Generate", "Show notes"].contains(&text.as_str()) => Some((text.as_str(), measurer.measure_width(text, *size, false), *max)),
+            _ => None,
+        }).collect();
+        assert_eq!(lines.iter().map(|(text, ..)| *text).collect::<Vec<_>>().join(" "), reason, "{w}");
+        assert!(lines.iter().all(|(_, width, max)| width <= max), "{w}: {lines:?}");
+        assert!(lines.len() <= 2 && lines.last().is_some_and(|(text, ..)| text.ends_with("of 16")), "{w}: {lines:?}");
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn wrapped_section_actions_start_on_the_left_edge_and_trailing_ghost_text_ends_on_the_content_edge() {
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::TextMeasurer;
+
+    let hit = |frame: &vf_gpui::scene::SceneFrame, payload: &str| frame.hit_regions.iter()
+        .find(|hit| hit.payload == payload).unwrap_or_else(|| panic!("no {payload}")).rect;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_demo_state("plugin-view-studio-rs-gallery-models");
+    let frame = app.render_frame(390.0, 844.0, 2.0).scene;
+    assert_eq!(hit(&frame, "s0/a0").x, 24.0, "the wrapped filter row starts on the content edge");
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_demo_state("plugin-view-studio-rs-create-adapters");
+    let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
+    let sidebar = frame.commands.iter().find_map(|cmd| match cmd {
+        DrawCommand::FillRect { rect, radius: 0.0, .. } if rect.h == 56.0 && rect.bottom() == 900.0 && rect.x < 720.0 => Some(*rect),
+        _ => None,
+    }).expect("sidebar footer");
+    let text_end = |payload: &str, label: &str| {
+        let rect = hit(&frame, payload);
+        rect.x + rect.w * 0.5 + vf_gpui::text::CachedTextMeasurer::new().measure_width(label, TypeRole::Ui.metrics().size, false) * 0.5
+    };
+    assert!((text_end("side6/a0", "+ Add adapter") - (sidebar.right() - 16.0)).abs() < 0.01, "+ Add adapter ends on the sidebar content edge");
+    assert!((text_end("s0/a0", "Compare") - 1416.0).abs() < 0.01, "Compare ends on the canvas content edge");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn an_image_page_opens_its_batch_with_labels_sizes_and_compare() {
+    use vf_gpui::scene::DrawCommand;
+
+    for (scene, name, size, count) in [
+        ("plugin-view-studio-image", "#1 / Night market", [896, 1152], 1),
+        ("plugin-view-studio-rs-image-gallery", "#5", [1024, 1024], 4),
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state(scene);
+        let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+        let hit = frame.hit_regions.iter().find(|hit| hit.action == "view:image").expect("image hit").clone();
+        assert!(app.handle_hit_action("view:image", &hit.payload, &mut Vec::new()));
+        let item = app.viewer.current().cloned().expect("open viewer");
+        assert_eq!((item.hash.as_str(), item.name.as_str(), item.size), (hit.payload.as_str(), name, Some(size)), "{scene}");
+        let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+        let texts: Vec<_> = frame.overlay.iter().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&name) && texts.contains(&format!("{}×{}", size[0], size[1]).as_str()), "{scene}: {texts:?}");
+        assert!(texts.iter().any(|text| text.ends_with('%')), "{scene}: the zoom shows");
+        assert!(!texts.contains(&"Image"), "{scene}");
+        assert_eq!(texts.contains(&format!("1 / {count}").as_str()), count >= 2, "{scene}: {texts:?}");
+        app.viewer.toggle_compare();
+        assert_eq!(app.viewer.compare.len(), if count >= 2 { count } else { 0 }, "{scene}");
+        app.viewer.toggle_compare();
+        assert_eq!(app.viewer.current(), Some(&item), "{scene}: compare keeps the label and size");
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn a_tool_image_without_a_name_takes_the_label_of_its_plugin_receipt() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_demo_state("stream-tool-image");
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.open_viewer("viewer:open", "3:0");
+    let item = app.viewer.current().cloned().expect("tool image");
+    assert_eq!(item.name, "", "an image without a receipt keeps its empty name");
+    for (call, name) in [(99, ""), (3, "#7 / Ridge")] {
+        app.reset_viewer();
+        app.state.plugin_view_data.insert("image-studio".into(), serde_json::json!({"recent_media_receipts": [{
+            "attachments": [{"blob_hash": item.hash, "call_node_id": call, "meta": {"ordinal": 7, "cell_label": "Ridge"}}]
+        }]}));
+        app.open_viewer("viewer:open", "3:0");
+        assert_eq!(app.viewer.current().map(|item| item.name.as_str()), Some(name), "call {call}");
+    }
+}
+
+#[test]
+fn plugin_images_group_by_receipt_or_by_call_and_label_without_a_placeholder() {
+    let data = serde_json::json!({
+        "live_state": {"gallery": {"images": [
+            {"blob_hash": "a", "call_node_id": 5, "width": 8, "height": 4, "meta": {"ordinal": 1, "provenance": {"cell_label": "Cape"}}},
+            {"blob_hash": "b", "receipt": {"call_node_id": 5}, "meta": {"ordinal": 2}},
+            {"blob_hash": "c", "call_node_id": 6},
+            {"blob_hash": "d"},
+        ]}},
+        "recent_media_receipts": [{"attachments": [{"blob_hash": "e"}, {"blob_hash": "f", "meta": {"cell_label": "Hat"}}]}],
+    });
+    let hashes = |group: &[serde_json::Value]| group.iter().map(|a| a["blob_hash"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    for (hash, expected, index) in [("f", vec!["e", "f"], 1), ("b", vec!["a", "b"], 1), ("c", vec!["c"], 0), ("d", vec!["d"], 0)] {
+        let (group, at) = find_plugin_group(&data, hash).unwrap();
+        assert_eq!((hashes(&group), at), (expected.iter().map(|s| s.to_string()).collect(), index), "{hash}");
+    }
+    assert!(find_plugin_group(&data, "z").is_none());
+    let label = |hash| plugin_attachment_label(find_plugin_attachment(&data, hash).unwrap().get("meta"));
+    assert_eq!([label("a"), label("b"), label("c"), label("f")], ["#1 / Cape", "#2", "", "Hat"]);
+}
+
+#[test]
+fn the_viewer_keeps_the_focused_image_among_sixteen() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let entries: Vec<_> = (0..20).map(|i| serde_json::json!({"blob_hash": format!("h{i}"), "width": 4, "height": 4})).collect();
+    app.open_plugin_viewer("studio", ("view:button", "a"), &Value::Array(entries), &Value::Null, 18, false);
+    assert_eq!(app.viewer.current().map(|item| item.hash.as_str()), Some("h18"));
+    for _ in 0..16 { app.viewer.step(1); }
+    assert_eq!(app.viewer.current().map(|item| item.hash.as_str()), Some("h18"), "the viewer holds sixteen images");
+}
