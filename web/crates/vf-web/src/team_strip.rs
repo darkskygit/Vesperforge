@@ -55,17 +55,7 @@ pub(crate) fn gauge(scene: &mut SceneBuilder, pal: &Palette2026, card: &BentoAge
     if !card.has_context_window {
         return;
     }
-    scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(3.0));
-    scene.fill_rect(
-        Rect::new(bar.x, bar.y, bar.w * card.context_fraction, bar.h),
-        pal.fg2,
-        crate::tokens::capsule_radius(3.0),
-    );
-    scene.fill_rect(
-        Rect::new(bar.x + bar.w * card.handoff_fraction, bar.y - 2.0, 1.0, 7.0),
-        pal.fg3,
-        crate::tokens::MARKER_RADIUS,
-    );
+    crate::deck::context_ruler(scene, pal, bar, card.context_fraction, card.handoff_fraction);
 }
 
 pub(crate) fn stats(
@@ -153,7 +143,6 @@ pub(crate) fn activity(
     card: &BentoAgentCard,
     rect: Rect,
     wall_ms: i64,
-    compact: bool,
 ) {
     let mut x = rect.x;
     let mut right = rect.right();
@@ -166,9 +155,8 @@ pub(crate) fn activity(
         );
         x += 16.0;
     }
-    if let Some(started) = card.tool_started_ms
+    if let Some(started) = card.activity_started_ms
         && wall_ms.saturating_sub(started) >= 10_000
-        && !compact
     {
         let elapsed = crate::stream::format_duration_ms(wall_ms.saturating_sub(started) as u64);
         let w = measure.measure_width(&elapsed, TypeRole::Meta.metrics().size, true);
@@ -184,21 +172,20 @@ pub(crate) fn activity(
         right -= w + 6.0;
     }
     let width = (right - x).max(0.0);
-    let mono = card.tool_started_ms.is_some();
-    let metrics = if mono { TypeRole::Mono.metrics() } else { TypeRole::Meta.metrics() };
+    let metrics = TypeRole::Meta.metrics();
     let color = match card.shape {
         MemberShape::Asking => pal.fg1,
         MemberShape::Running | MemberShape::Waiting => pal.fg2,
         _ => pal.fg3,
     };
-    let activity = truncate_end(measure, &card.action_text, metrics.size, mono, width);
+    let activity = truncate_end(measure, &card.action_text, metrics.size, false, width);
     label(
         scene,
         Rect::new(x, rect.y + (rect.h - metrics.line_height) * 0.5, width, metrics.line_height),
         &activity,
         color,
         metrics.size,
-        mono,
+        false,
         false,
     );
 }
@@ -319,25 +306,15 @@ pub(crate) fn render_bento_strip(
             Rect::new(
                 rect.x + pad,
                 rect.y + if compact { 26.0 } else { 32.0 },
-                rect.w - pad * 2.0,
+                rect.w - pad * 2.0 - if compact && card.has_context_window { 42.0 } else { 0.0 },
                 16.0,
             ),
             wall_ms,
-            compact,
         );
+        gauge(scene, pal, card, Rect::new(right - 34.0, rect.y + if compact { 32.0 } else { 60.0 }, 34.0, 4.0));
         if !compact {
-            let stats_left = stats(scene, pal, measure, card, right, rect.y + 54.0);
-            gauge(
-                scene,
-                pal,
-                card,
-                Rect::new(
-                    rect.x + pad,
-                    rect.y + 61.0,
-                    (stats_left - rect.x - pad - 9.0).max(12.0),
-                    3.0,
-                ),
-            );
+            let stats_right = if card.has_context_window { right - 42.0 } else { right };
+            let stats_left = stats(scene, pal, measure, card, stats_right, rect.y + 54.0);
             if card.patch_state == TeamPatchState::Conflict {
                 inert_with_tooltip(
                     scene,

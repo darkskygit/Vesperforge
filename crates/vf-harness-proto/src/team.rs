@@ -251,6 +251,7 @@ pub struct TeamMemberActivity {
 pub enum TeamActivityKind {
     Tool,
     Thinking,
+    Writing,
     Waiting,
 }
 

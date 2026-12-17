@@ -668,23 +668,37 @@ the Launchpad with the draft and preset.
 
 ### 9.8 Team stream and Right Stage
 
-Opening a team reads the roster and published conversation from `TeamSnapshot` and follows its
-events. Member cards stay in join order with the Lead first. Their second line shows the current tool, the
-wait target, the first line of the member's newest message once it stops running, or else its brief.
-They also show the context bar and the nonzero sides of the patch counts. While members run, the
-Pulse Bar reads `2 of 3 running` and shows only the time since the current wave of team work
-started, as `48s` or `1m 24s`. A member strip stays at the top once the cards
-scroll away. Human posts, published replies and stopped, failed and retired records share one
-selectable conversation. An unanswered question offers a reply or options. Answered questions
-become ordinary posts and the answer links back to its question.
+Opening a team follows its roster and conversation alongside the Lead's main branch. The canvas
+uses the standard stream rows for Lead reasoning, tools, replies and turn receipts, interleaved
+with the person's posts and messages addressed to the person. The team post supplies the prompt
+bubble once. The Lead's incoming mail and internal wake prompts stay hidden.
+
+Member cards stay in join order with the Lead first. The second line shows `Thinking`, the
+current tool or `Writing` while the member runs, and adds the step's elapsed time at ten seconds.
+Waiting members show who they are waiting for. Questions show their first line, and idle members
+show their latest post or their initial brief. A 34 px context ruler sits at the lower right.
+The Pulse Bar shows how many members are running and the time since the current wave started.
+A member strip stays at the top once the cards scroll away. Answered questions become ordinary
+posts and the answer links back to its question.
 
 The right drawer opens on `Team`. Active members link to their preview and offer message and stop
-actions. A member preview with measured model calls shows that member's token weighted `Prefill` and
-`Decode` rows under its header, with the cells of the context popover's `Session` column. Active member rows keep their actions visible when the pointer cannot hover. `Retired` and `Activity` start folded. Expanded rows use 44 px with a coarse pointer.
-`Changes` groups changed files by member. A pending
-copy can be applied from the preview. Retiring a member with unapplied files asks whether to apply
-or discard the patch. Archiving the team stops live members before archiving the Lead and its
-team. The archive toast offers `Undo`.
+actions. Their actions stay visible when the pointer cannot hover. The roster's `Retired` and
+`Activity` sections start folded. Expanded rows use 44 px with a coarse pointer.
+
+Member details open on `Activity`, with the same read-only
+stream rows following the latest step. It reads the Lead branch already on the canvas and follows
+one additional branch for another member. Switching members, backing out or closing the drawer
+releases that branch. A member with measured calls shows token-weighted `Prefill` and `Decode`
+rows under the header, using the cells of the context popover's `Session` column. `Changes` shows
+the member's workspace diff and the file count when present.
+On narrow screens the member detail fills the viewport. A pending copy can be applied from the
+preview. Retiring a member with unapplied files asks whether to apply or discard the patch.
+Archiving the team stops live members before archiving the Lead and its team. The archive toast
+offers `Undo`.
+
+`Message` selects the member in the composer, focuses the field and shows `Message {name}`.
+The recipient capsule flashes with a 150 ms rise and a 250 ms fade on each click. On narrow
+screens the drawer closes before focus moves.
 
 The team composer accepts text. Its recipient menu holds `Posts from other teams` and the
 permission capsule shows the team's preset. With members running, the primary button is

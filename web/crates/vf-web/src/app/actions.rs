@@ -188,6 +188,7 @@ impl VfWebApp {
             }
             self.save_plugin_scroll();
             self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.peek_stream = None;
             self.file_action_menu = None;
             return true;
         }
@@ -206,7 +207,8 @@ impl VfWebApp {
             };
             self.save_plugin_scroll();
             self.plugin_views.parents.clear();
-            self.right_stage = next.clone();
+            self.right_stage = next;
+            self.peek_stream = None;
             self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
@@ -220,8 +222,12 @@ impl VfWebApp {
             let next = crate::inspector::RightStageMode::MemberPeek {
                 session_uid: payload.to_owned(),
             };
-            self.right_stage = next.clone();
-            self.diff_scroll_y = 0.0;
+            if self.right_stage != next {
+                self.peek_activity = Default::default();
+                self.peek_stream = None;
+                self.diff_scroll_y = 0.0;
+            }
+            self.right_stage = next;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
             }
@@ -229,6 +235,28 @@ impl VfWebApp {
                 intents.push(ClientIntent::LoadMemberPeek {
                     session_uid: payload.to_owned(),
                 });
+            }
+            return true;
+        }
+        if action == "team:peek_tab" {
+            if self.active_member_peek().is_some() {
+                self.peek_activity.changes = payload == "changes";
+            }
+            return true;
+        }
+        if action == "team:peek_step" {
+            if let Ok(node) = payload.parse() {
+                let open = &mut self.peek_activity.fold.steps;
+                if !open.remove(&node) { open.insert(node); }
+            }
+            return true;
+        }
+        if action == "team:peek_work" {
+            if let Some((node, segment)) = payload.split_once(':')
+                && let (Ok(node), Ok(segment)) = (node.parse(), segment.parse())
+            {
+                let open = &mut self.peek_activity.fold.work;
+                if !open.remove(&(node, segment)) { open.insert((node, segment)); }
             }
             return true;
         }
@@ -293,7 +321,8 @@ impl VfWebApp {
         if action == "composer:set_handoff" {
             // The preset goes to the kernel. An idle branch shows the new line at once, and a
             // running one shows it as pending until its next safe step.
-            if let Ok(pct) = payload.parse::<u8>()
+            if self.team.is_none()
+                && let Ok(pct) = payload.parse::<u8>()
                 && let Some(intent) = self.state.set_context_limits(crate::state::PathContextLimits {
                     ratio: Some(pct),
                     ..Default::default()
@@ -461,7 +490,9 @@ impl VfWebApp {
         if action == "team:message" {
             if let Some(team) = self.team.as_mut().filter(|t| !t.snapshot.archived) {
                 team.reply_to = None;
-                team.selected_targets = vec![payload.to_owned()];
+                let target = if team.snapshot.lead == payload { "lead" } else { payload };
+                team.selected_targets = vec![target.to_owned()];
+                team.recipient_flash_at = Some(self.now_ms);
                 team.question_focus = None;
                 self.composer.focused = true;
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
@@ -1662,7 +1693,7 @@ impl VfWebApp {
                 }
             }
             "composer:handoff_now" => {
-                if let Some(intent) = self.state.request_handoff() {
+                if self.team.is_none() && let Some(intent) = self.state.request_handoff() {
                     self.composer.usage_popover_open = false;
                     intents.push(intent);
                 }

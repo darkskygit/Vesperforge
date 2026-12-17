@@ -969,7 +969,15 @@ async fn step_loop(
                         }
                     }
                     let draft = kernel.begin_live_draft(addr, start, step_base_seq, tail);
-                    let sink = |delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                    let writing = std::sync::atomic::AtomicBool::new(false);
+                    let sink = |delta| {
+                        if root_main && matches!(&delta, Delta::Text(text) if !text.is_empty())
+                            && !writing.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            kernel.member_activity(addr, start, Some((TeamActivityKind::Writing, "Writing")), None);
+                        }
+                        kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                    };
                     kernel.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Prefilling));
                     let result = tokio::select! {
                         biased;
@@ -1056,13 +1064,21 @@ async fn step_loop(
                     .iter()
                     .enumerate()
                     .map(|(index, (_, call))| {
-                        let summary = call
-                            .args
-                            .get("command")
-                            .or_else(|| call.args.get("cmd"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(&call.name);
-                        (index, summary.to_owned())
+                        let path = call.args.get("path").and_then(Value::as_str);
+                        let hint = if let Some(pattern) = call.args.get("pattern").and_then(Value::as_str) {
+                            match path.filter(|p| !p.is_empty() && *p != ".") {
+                                Some(path) => Some(format!("{pattern} in {path}")),
+                                None => Some(pattern.to_owned()),
+                            }
+                        } else {
+                            path.or_else(|| call.args.get("file").and_then(Value::as_str))
+                                .or_else(|| call.args.get("command").and_then(Value::as_str))
+                                .or_else(|| call.args.get("cmd").and_then(Value::as_str))
+                                .map(str::to_owned)
+                        };
+                        let summary = hint.filter(|hint| !hint.trim().is_empty())
+                            .unwrap_or_else(|| call.name.clone());
+                        (index, summary)
                     })
                     .collect::<std::collections::BTreeMap<_, _>>();
                 if root_main && let Some((_, summary)) = activity.first_key_value() {

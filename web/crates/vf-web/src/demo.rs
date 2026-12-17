@@ -3850,6 +3850,7 @@ fn render_deck_states_showcase(
             reply_bound: false,
             wider_project_guards: false,
             recipient_label: None,
+            recipient_flash: 0.0,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
             model_residency: Some(if is_loading {

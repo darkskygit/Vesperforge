@@ -90,7 +90,7 @@ pub(crate) fn render(
                 IconId::Chat,
                 "team:message",
                 &card.session_uid,
-                "Message",
+                &format!("Message {}", card.name),
                 ActionTone::Neutral,
             );
             if card.running {
@@ -112,7 +112,7 @@ pub(crate) fn render(
             scene,
             pal,
             card,
-            Rect::new(row.right() - 71.0, y + if large_actions { 47.0 } else { 34.0 }, 60.0, 3.0),
+            Rect::new(row.right() - 45.0, y + if large_actions { 47.0 } else { 33.0 }, 34.0, 4.0),
         );
         activity(
             scene,
@@ -121,7 +121,6 @@ pub(crate) fn render(
             card,
             Rect::new(title_x, y + 27.0, width - 108.0, 16.0),
             wall_ms,
-            false,
         );
         y += row_h;
     }
@@ -387,6 +386,7 @@ pub(crate) fn preview_header(
     team: &TeamState,
     uid: &str,
     body: Rect,
+    touch: bool,
     now_ms: u64,
 ) -> f32 {
     let Some(card) = build_agent(team, uid, None) else {
@@ -394,12 +394,13 @@ pub(crate) fn preview_header(
     };
     let retired = card.shape == MemberShape::Retired;
     let narrow = body.w < 480.0;
-    let title = Rect::new(body.x, body.y, body.w, 34.0);
-    let center = title.y + 17.0;
+    let title = Rect::new(body.x, body.y, body.w, pointer_size(34.0, touch));
+    let center = title.y + title.h * 0.5;
+    let back_size = pointer_size(28.0, touch);
     action_icon(
         scene,
         pal,
-        Rect::new(title.x + 7.0, center - 14.0, 28.0, 28.0),
+        Rect::new(title.x + 7.0, center - back_size * 0.5, back_size, back_size),
         IconId::ChevLeft,
         "inspector:tab",
         "team",
@@ -407,6 +408,17 @@ pub(crate) fn preview_header(
         ActionTone::Neutral,
     );
     let mut rx = title.right() - 8.0;
+    let can_message = !retired && !team.snapshot.archived;
+    if can_message {
+        let text = "Message";
+        let width = crate::ui::button_width(measure, text, TypeRole::Ui.metrics(), 5.0).ceil();
+        rx -= width;
+        let target = Rect::new(rx, title.y, width, title.h);
+        let face = Rect::new(rx, center - 14.0, width, 28.0);
+        crate::ui::button(scene, pal, face, crate::ui::ButtonKind::Secondary.style(), text,
+            crate::ui::ButtonHit { target: Some(target), ..crate::ui::ButtonHit::new("team:message", uid) });
+        rx -= 4.0;
+    }
     let has_patch = card.has_copy && card.diff_stats.files > 0;
     let subbar = narrow && has_patch;
     let mut patch_right = if subbar { title.right() - 8.0 } else { rx };
@@ -458,7 +470,7 @@ pub(crate) fn preview_header(
     if !subbar {
         rx = patch_right;
     }
-    if !retired && !team.snapshot.archived {
+    if can_message {
         if !card.is_lead {
             rx -= 31.0;
             let retire = Rect::new(rx, center - 14.0, 28.0, 28.0);
@@ -494,19 +506,8 @@ pub(crate) fn preview_header(
                 );
             }
         }
-        rx -= 28.0;
-        action_icon(
-            scene,
-            pal,
-            Rect::new(rx, center - 14.0, 28.0, 28.0),
-            IconId::Chat,
-            "team:message",
-            uid,
-            "Message",
-            ActionTone::Neutral,
-        );
     }
-    let name_x = title.x + 42.0;
+    let name_x = title.x + back_size + 14.0;
     let name_w = (rx - name_x - 20.0).max(20.0);
     let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
     label(

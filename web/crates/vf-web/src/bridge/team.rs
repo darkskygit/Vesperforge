@@ -22,7 +22,7 @@ pub struct BentoAgentCard {
     pub running: bool,
     pub shape: MemberShape,
     pub action_text: String,
-    pub tool_started_ms: Option<i64>,
+    pub activity_started_ms: Option<i64>,
     pub has_context_window: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
@@ -110,20 +110,22 @@ pub(crate) fn build_agent(
     } else {
         MemberShape::Idle
     };
-    let tool = m
-        .activity
-        .as_ref()
-        .filter(|a| a.kind == TeamActivityKind::Tool && shape == MemberShape::Running);
+    let activity = m.activity.as_ref().filter(|_| shape == MemberShape::Running);
     let brief = m.brief_summary.as_deref().unwrap_or("");
     let action_text = if let Some(ask) = ask {
         ask.lines().next().unwrap_or("").to_owned()
-    } else if let Some(tool) = tool {
-        tool.summary.clone()
+    } else if shape == MemberShape::Running {
+        match activity {
+            Some(step) if step.kind == TeamActivityKind::Tool => step.summary.clone(),
+            Some(step) if step.kind == TeamActivityKind::Writing => "Writing".to_owned(),
+            _ => "Thinking".to_owned(),
+        }
     } else if shape == MemberShape::Waiting {
-        wait.and_then(|wait| wait.target.as_deref())
-            .map_or_else(|| brief.to_owned(), |target| team.recipient_label(target))
-    } else if shape != MemberShape::Running
-        && let Some(post) = last_post(team, uid)
+        wait.and_then(|wait| wait.target.as_deref()).map_or_else(
+            || "Waiting".to_owned(),
+            |target| format!("Waiting for {}", team.recipient_label(target)),
+        )
+    } else if let Some(post) = last_post(team, uid)
     {
         super::plain_preview_line(post)
     } else {
@@ -139,10 +141,7 @@ pub(crate) fn build_agent(
     } else {
         format_ctx_short(used)
     };
-    let context_label = m
-        .model
-        .as_ref()
-        .map_or_else(|| context.clone(), |model| format!("{model}  {context}"));
+    let context_label = format!("Context {context}");
     Some(BentoAgentCard {
         session_uid: m.session.clone(),
         name: team.member_name(uid).to_owned(),
@@ -150,7 +149,7 @@ pub(crate) fn build_agent(
         running,
         shape,
         action_text,
-        tool_started_ms: tool.map(|a| a.started_ms),
+        activity_started_ms: activity.map(|a| a.started_ms),
         has_context_window: window > 0,
         context_fraction: (used as f32 / window.max(1) as f32).clamp(0.0, 1.0),
         handoff_fraction: (effective as f32 / window.max(1) as f32).clamp(0.1, 0.95),
@@ -206,10 +205,7 @@ pub fn build_member_peek(team: &TeamState, session_uid: &str) -> Option<MemberPe
             .collect()
     };
     Some(MemberPeekData {
-        activity: member
-            .activity
-            .clone()
-            .filter(|activity| activity.kind == TeamActivityKind::Tool),
+        running: team.member_is_running(member),
         files,
     })
 }
@@ -298,6 +294,29 @@ mod tests {
             assert_eq!(build_agent(&team, "worker", None).unwrap().shape, MemberShape::Idle);
             assert_eq!(last_post(&team, "worker"), Some(kind));
             team.snapshot.activity.retain(|post| post.seq != Some(11));
+        }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn team_cards_show_the_current_phase_and_its_start() {
+        for (kind, summary) in [("thinking", "Thinking"), ("writing", "Writing"), ("tool", "*.rs in src")] {
+            let team = TeamState::new(serde_json::from_value(json!({
+                "team": 1, "lead": "lead", "members": [{
+                    "session": "lead", "lead": true, "name": "Lead", "status": "active",
+                    "brief_summary": "Review the build",
+                    "run": {"id": 9, "epoch": 1, "status": "running"},
+                    "activity": {"kind": kind, "summary": summary, "started_ms": 1700}
+                }]
+            })).unwrap());
+            let card = build_agent(&team, "lead", None).unwrap();
+            assert_eq!(card.action_text, summary);
+            assert_eq!(card.activity_started_ms, Some(1700));
         }
     }
 }

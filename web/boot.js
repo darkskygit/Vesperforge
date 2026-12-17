@@ -1454,7 +1454,7 @@ async function dispatchAndExecute(uiEvent, requestFrame = true, runIntents = tru
   if (["composer_input", "composer_key_down", "composer_attachment_removed",
        "composer_attachment_state", "composer_paste_files", "stage_drop_files",
        "pointer_down", "touch_end", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
-  if (!runIntents) return;
+  syncMemberPeek(); if (!runIntents) return;
   return executeIntents(intents, addressGeneration);
 }
 
@@ -2878,12 +2878,13 @@ async function openSseStream(url, { controller, cursor, onOpen, onActivity, onEv
 
 function closeEventStream() {
   eventStream?.abort();
-  eventStream = null;
+  leadController?.abort();
+  closeMemberPeek();
+  eventStream = leadController = null;
   window.clearTimeout(reconnectTimer);
   reconnectTimer = null;
   reconnecting = false;
 }
-
 function reconnectNow() {
   if (!client) return;
   abortAddressLoad();
@@ -2893,73 +2894,73 @@ function reconnectNow() {
   if (connectionTarget?.session) return loadBranchSnapshot(connectionTarget.session, connectionTarget.branch);
   return openInitialSession();
 }
-
-function connectStream(target, url, after, onEvent, onOpen) {
-  closeEventStream();
-  connectionTarget = target;
-  const generation = addressGeneration;
-  const cursor = { id: String(after) };
+let leadController = null, peekController = null, peekSession = null;
+function closeMemberPeek() {
+  if (peekController) client?.clear_peek_stream();
+  peekController?.abort(); peekController = peekSession = null;
+}
+function connectStream(target, url, after, onEvent, onOpen, lifetime) {
+  if (!lifetime) { closeEventStream(); connectionTarget = target; }
+  const generation = addressGeneration, cursor = { id: String(after) };
+  let retrySeconds = 1, timer;
+  lifetime?.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
   const start = async () => {
-    reconnectTimer = null;
-    const controller = new AbortController();
-    eventStream = controller;
-    const current = () => client && eventStream === controller && generation === addressGeneration;
-    let fastProbe = false;
+    if (!lifetime) reconnectTimer = null;
+    const controller = new AbortController(), abort = () => controller.abort();
+    lifetime?.signal.addEventListener("abort", abort, { once: true });
+    if (!lifetime) eventStream = controller;
+    const current = () => client && generation === addressGeneration &&
+      (lifetime ? !lifetime.signal.aborted : eventStream === controller);
+    let received = false;
     try {
-      const result = await openSseStream(url, {
-        controller, cursor,
+      const result = await openSseStream(url, { controller, cursor,
         onOpen() {
-          if (!current()) return;
-          if (!reconnecting && client.set_connection_connected()) scheduleRender();
-          onOpen?.();
+          if (current() && !lifetime && !reconnecting && client.set_connection_connected()) scheduleRender();
+          if (current()) onOpen?.();
         },
         onActivity() {
-          if (!current()) return;
+          retrySeconds = 1;
+          if (!current() || lifetime) return;
           reconnecting = false;
           reconnectSeconds = 1;
           if (client.set_connection_connected()) scheduleRender();
         },
         onEvent(data) {
           if (!current()) return;
-          try {
-            onEvent(data, generation);
-          } catch (err) {
-            console.error("Could not ingest stream event", err);
-          }
+          try { onEvent(data, generation); }
+          catch (err) { console.error("Could not ingest stream event", err); }
         },
       });
       if (!current()) return;
+      if (result.status === 401) { requireSignIn(generation); return; }
       if (result.status) {
-        showConnectionError(target, generation, result.status, result.text);
+        if (!lifetime || lifetime === leadController) showConnectionError(target, generation, result.status, result.text);
         return;
       }
-      fastProbe = result.received;
+      received = result.received;
     } catch (_) {
       if (!current()) return;
+    } finally {
+      lifetime?.signal.removeEventListener("abort", abort);
     }
     controller.abort();
-    let waitMs = 250;
-    if (!fastProbe) {
+    const wait = received ? 250 : 1000 * (lifetime ? retrySeconds : reconnectSeconds);
+    if (!received && !lifetime) {
       reconnecting = true;
       client.set_connection_reconnecting(reconnectSeconds);
-      scheduleRender();
-      waitMs = reconnectSeconds * 1000;
       reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
+      scheduleRender();
     }
-    reconnectTimer = window.setTimeout(() => {
-      if (current()) void start();
-    }, waitMs);
+    if (!received && lifetime) retrySeconds = Math.min(retrySeconds * 2, 16);
+    timer = window.setTimeout(() => { if (current()) void start(); }, wait);
+    if (!lifetime) reconnectTimer = timer;
   };
   void start();
 }
-
-const EVENT_NEEDS_RENDER = 1;
-const EVENT_REFRESH_DIFF = 1 << 1;
-const EVENT_SURFACE_DOC_PATCH = 1 << 2;
+const EVENT_NEEDS_RENDER = 1, EVENT_REFRESH_DIFF = 1 << 1, EVENT_SURFACE_DOC_PATCH = 1 << 2;
 const TEAM_EVENT_NEEDS_SNAPSHOT = 1 << 1;
-
-function connectTeamEventStream(teamId, minAfter = 0) {
-  const after = Number(client.team_last_seq()) || minAfter;
+function connectTeamEventStream(teamId) {
+  const after = Number(client.team_last_seq()), lead = client.active_session_uid();
   connectStream({ team: teamId }, `${teamPath(teamId)}/events?after=${after}`, after, (data, generation) => {
     const flags = client.ingest_team_event_json(data);
     if (!(flags & EVENT_NEEDS_RENDER)) return;
@@ -2971,49 +2972,61 @@ function connectTeamEventStream(teamId, minAfter = 0) {
       void executeIntent({ kind: "load_member_peek", session_uid: peekUid }, generation);
     }
   });
+  connectEventStream(lead, "main");
+  syncMemberPeek();
 }
-
 function connectEventStream(sessionUid, branchId, minAfter = 0) {
   const after = Number(client.last_seq()) || minAfter;
-  const url = `${branchPath(sessionUid, branchId)}/events?after=${after}`;
-  connectStream({ session: sessionUid, branch: branchId }, url, after, (data) => {
+  const team = Number(client.active_team_id()), target = team ? { team } : { session: sessionUid, branch: branchId };
+  if (team) leadController = new AbortController();
+  connectStream(target, `${branchPath(sessionUid, branchId)}/events?after=${after}`, after, (data) => {
     const flags = client.ingest_event_json(data);
     if ((flags & EVENT_SURFACE_DOC_PATCH) && surfaceFrames.size > 0) {
       const { ev: patch } = JSON.parse(data);
-      if (patch.session_uid === sessionUid) {
-        const msg = {
-          kind: "doc_patch",
-          scope: patch.scope,
-          plugin_id: patch.plugin_id,
-          branch_id: patch.branch_id || null,
-          key: patch.key || null,
-          value: patch.value,
-        };
-        for (const entry of surfaceFrames.values()) {
-          if (entry.pluginId === patch.plugin_id && (patch.scope !== "surface" || !patch.key || patch.key === entry.surfaceId)) {
-            deliverToSurfaceEntry(entry, msg);
-          }
+      if (patch.session_uid === sessionUid) for (const entry of surfaceFrames.values()) {
+        if (entry.pluginId === patch.plugin_id && (patch.scope !== "surface" || !patch.key || patch.key === entry.surfaceId)) {
+          deliverToSurfaceEntry(entry, { kind: "doc_patch", scope: patch.scope, plugin_id: patch.plugin_id,
+            branch_id: patch.branch_id || null, key: patch.key || null, value: patch.value });
         }
       }
     }
-    if (flags & EVENT_REFRESH_DIFF) void refreshSessionDiff(sessionUid);
+    if (!team && (flags & EVENT_REFRESH_DIFF)) void refreshSessionDiff(sessionUid);
     if (flags & EVENT_NEEDS_RENDER) scheduleRender();
-  }, () => dispatchAndExecute({ type: "event_stream_opened" }));
+  }, team ? undefined : () => dispatchAndExecute({ type: "event_stream_opened" }), team ? leadController : undefined);
 }
-
-window.addEventListener("online", () => {
-  if (reconnecting) void reconnectNow();
-});
-
+async function syncMemberPeek() {
+  const uid = leadController && !addressLoad ? client.active_peek_session_uid() ?? null : null;
+  if (uid === peekSession) return;
+  closeMemberPeek();
+  const lead = uid && client.active_session_uid(), team = uid && Number(client.active_team_id());
+  peekSession = uid;
+  if (!uid || uid === lead) return;
+  const controller = peekController = new AbortController(), generation = addressGeneration;
+  const current = () => peekController === controller && isCurrentTeam(team, generation, lead) &&
+    client.active_peek_session_uid() === uid;
+  const path = branchPath(uid, "main");
+  try {
+    const { ok, status, text } = await readHttpText(path, { signal: controller.signal });
+    if (!current()) return;
+    if (status === 401) { requireSignIn(generation); return; }
+    if (!ok) return;
+    const after = client.load_peek_stream_json(uid, text);
+    scheduleRender();
+    connectStream({ team }, `${path}/events?after=${after}`, after, (data) => {
+      if (current() && client.ingest_peek_event_json(uid, data)) scheduleRender();
+    }, undefined, controller);
+  } catch (err) {
+    if (current()) console.error("Could not follow member activity", err);
+  }
+}
+window.addEventListener("online", () => { if (reconnecting) void reconnectNow(); });
 function teamPath(teamId) {
   return `/v1/teams/${encodeURIComponent(String(teamId))}`;
 }
-
 function isCurrentTeam(teamId, generation, lead) {
   return Boolean(client && generation === addressGeneration && !addressLoad &&
     Number(client.active_team_id()) === teamId && client.active_session_uid() === lead);
 }
-
 async function archiveTeam(intent, generation) {
   const { team_id: team, lead, meta_rev: revision, archived, force, stop = [] } = intent;
   if (stop.length) {
@@ -3028,45 +3041,32 @@ async function archiveTeam(intent, generation) {
     const cursor = { id: String(snap.last_seq || 0) };
     const running = new Set(stop.map((target) => target.run).filter((run) =>
       snap.members.some((member) => member.run?.id === run)));
+    const { promise: stopped, resolve, reject } = Promise.withResolvers();
+    const complete = () => { if (generation !== addressGeneration || !running.size) resolve(); };
+    let deadline;
+    const expired = new Promise((_, fail) => { deadline = window.setTimeout(() => fail(new Error("The members are still stopping")), 15000); });
     try {
-      await new Promise((resolve, reject) => {
-        const deadline = window.setTimeout(() => settle(new Error("The members are still stopping")), 15000);
-        function settle(error) {
-          window.clearTimeout(deadline);
-          if (error) reject(error);
-          else resolve();
+      void openSseStream(`${path}/events?after=${cursor.id}`, { controller, cursor, onEvent(data) {
+        if (generation !== addressGeneration) { resolve(); return; }
+        const event = JSON.parse(data);
+        if (event.kind === "run_closed") { running.delete(event.subject?.run); complete(); }
+      }}).then(({ status }) => {
+        if (generation !== addressGeneration) { resolve(); return; }
+        if (status === 401) { requireSignIn(generation); resolve(); return; }
+        reject(new Error("Unable to follow the stopping members"));
+      }, reject);
+      const requested = postJsonWithStatus("/v1/commands", { type: "stop_members", team, targets: stop }).then(({ status, data }) => {
+        if (generation !== addressGeneration) { resolve(); return; }
+        if (status === 401) { requireSignIn(generation); resolve(); return; }
+        if (!(status >= 200 && status < 300) || data?.code || data?.status === "rejected") {
+          throw new Error(data?.message || "Unable to stop the team");
         }
-        let acknowledged = false;
-        void openSseStream(`${path}/events?after=${cursor.id}`, {
-          controller, cursor,
-          onEvent(data) {
-            if (generation !== addressGeneration) { settle(); return; }
-            const event = JSON.parse(data);
-            if (event.kind === "run_closed") {
-              running.delete(event.subject?.run);
-              if (acknowledged && running.size === 0) settle();
-            }
-          },
-        }).then(({ status }) => {
-          if (generation !== addressGeneration) { settle(); return; }
-          if (status === 401) { requireSignIn(generation); settle(); return; }
-          settle(new Error("Unable to follow the stopping members"));
-        }, settle);
-        postJsonWithStatus("/v1/commands", { type: "stop_members", team, targets: stop }).then(({ status, data }) => {
-          if (generation !== addressGeneration) { settle(); return; }
-          if (status === 401) { requireSignIn(generation); settle(); return; }
-          if (!(status >= 200 && status < 300) || data?.code || data?.status === "rejected") {
-            settle(new Error(data?.message || "Unable to stop the team"));
-            return;
-          }
-          for (const target of data?.targets || []) {
-            if (target.status === "skipped") running.delete(target.run);
-          }
-          acknowledged = true;
-          if (running.size === 0) settle();
-        }, settle);
+        for (const target of data?.targets || []) if (target.status === "skipped") running.delete(target.run);
+        complete();
       });
+      await Promise.race([Promise.all([stopped, requested]), expired]);
     } finally {
+      window.clearTimeout(deadline);
       controller.abort();
     }
   }
@@ -3074,22 +3074,23 @@ async function archiveTeam(intent, generation) {
   await updateSession({ session_uid: lead, expected_meta_rev: revision, archived, force }, generation);
   if (isCurrentTeam(team, generation, lead)) await loadTeamSnapshot(team, true);
 }
-
 async function loadTeamSnapshot(teamId, keepStream = false) {
   if (!client || teamId == null || teamId <= 0) return false;
-  const target = { team: teamId };
-  const load = keepStream ? eventStream : beginSnapshotLoad(target);
+  const target = { team: teamId }, load = keepStream ? eventStream : beginSnapshotLoad(target);
   if (!load) return false;
-  const generation = addressGeneration;
-  const lead = keepStream ? client.active_session_uid() : null;
+  const generation = addressGeneration, lead = keepStream ? client.active_session_uid() : null;
+  let teamRaw;
   const current = () => generation === addressGeneration && (keepStream
     ? eventStream === load && !load.signal.aborted && isCurrentTeam(teamId, generation, lead)
     : addressLoad === load);
   const snap = await readAddressSnapshot(teamPath(teamId), target, generation, load.signal, current,
     (snap) => snap?.team === teamId && typeof snap.lead === "string" && (!lead || snap.lead === lead),
-    (raw) => client.load_team_snapshot_json(raw));
+    (raw) => { if (keepStream) client.load_team_snapshot_json(raw); else teamRaw = raw; });
+  const ready = snap && (keepStream || await readAddressSnapshot(branchPath(snap.lead, "main"),
+    target, generation, load.signal, current, (path) => path?.addr?.session === snap.lead && path?.addr?.branch === "main",
+    (raw) => { client.load_team_snapshot_json(teamRaw); client.load_team_lead_json(snap.lead, raw); }));
   if (!keepStream && addressLoad === load) addressLoad = null;
-  if (!snap || generation !== addressGeneration) return false;
+  if (!ready || generation !== addressGeneration) return false;
   if (!keepStream) {
     syncUrlLocation(snap.lead, "main", teamId);
     client.set_team_activity_open(teamId, readStored(teamActivityKey(teamId)) === "true");
@@ -3099,7 +3100,6 @@ async function loadTeamSnapshot(teamId, keepStream = false) {
   scheduleRender();
   return true;
 }
-
 function normalizeShortcutKey(ev) {
   if (ev.altKey && /^Key[A-Z]$/.test(ev.code)) {
     return ev.code.slice(3).toLowerCase();
@@ -3131,7 +3131,7 @@ async function dispatchShortcutEvent(ev, modPrimary) {
     );
     if (res.handled) {
       ev.preventDefault();
-      scheduleRender();
+      syncMemberPeek(); scheduleRender();
       await executeIntents(res.intents || [], addressGeneration);
       return true;
     }

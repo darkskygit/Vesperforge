@@ -4170,6 +4170,8 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
     );
     app.set_reduced_motion(true);
     app.handle_hit_action("team:peek", "w1", &mut Vec::new());
+    assert!(!app.peek_activity.changes);
+    app.handle_hit_action("team:peek_tab", "changes", &mut Vec::new());
     app.set_reduced_motion(false);
 
     let frame1 = app.render_frame(1280.0, 620.0, 1.0);
@@ -4471,7 +4473,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Coordinate the relea…",
     ]);
     let mut team_allowed = allowed.to_vec();
-    team_allowed.push("1 of 3 running");
+    team_allowed.extend(["1 of 3 running", "Thinking", "Waiting for tester"]);
     crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &team_data, &team_allowed);
 }
 
@@ -5132,7 +5134,7 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
             "Branches", "Branch", "Current", "fix-timeout (12 nodes)", "branch-1",
         ]),
         ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity"]),
-        ("drawer-narrow-peek", &["Changes", "Team", "Apply", "No changes yet"]),
+        ("drawer-narrow-peek", &["Changes", "Changes 1", "Team", "Apply", "Activity", "Message", "No activity yet"]),
     ];
     for (name, allowed) in narrow_drawer_cases {
         let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -9383,7 +9385,7 @@ fn a_member_card_shows_its_newest_message_once_it_stops() {
     let team = team::TeamState::new(snap);
     let text = |uid: &str| crate::bridge::team::build_agent(&team, uid, None).map(|card| card.action_text);
     assert_eq!(text("w1").as_deref(), Some("Parser fixed, 3 tests added"), "a stopped member shows what it said last");
-    assert_eq!(text("w2").as_deref(), Some("Write the docs"), "a running member without a tool shows its brief");
+    assert_eq!(text("w2").as_deref(), Some("Thinking"), "a running member without a pulse shows its current phase");
     assert_eq!(text("lead").as_deref(), Some("Lead the work"), "a member that said nothing shows its brief");
 }
 
@@ -10052,4 +10054,166 @@ fn the_viewer_keeps_the_focused_image_among_sixteen() {
     assert_eq!(app.viewer.current().map(|item| item.hash.as_str()), Some("h18"));
     for _ in 0..16 { app.viewer.step(1); }
     assert_eq!(app.viewer.current().map(|item| item.hash.as_str()), Some("h18"), "the viewer holds sixteen images");
+}
+
+#[test]
+fn team_message_normalizes_recipients_and_restarts_the_capsule_flash() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 4, "lead": "s-lead", "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-review", "name": "reviewer", "status": "active"}
+        ]
+    })).unwrap());
+    let model = |app: &VfWebApp| crate::deck_vm::build_deck_vm(
+        app, crate::pulse::PulseState::Idle, String::new(), false, true, false);
+    assert_eq!(model(&app).placeholder, "Direct the team");
+    for (at, uid, target, label) in [(1_000, "s-lead", "lead", "Lead"), (1_200, "s-lead", "lead", "Lead"),
+        (2_000, "s-review", "s-review", "reviewer")]
+    {
+        let mut intents = Vec::new();
+        app.now_ms = at;
+        app.handle_hit_action("team:message", uid, &mut intents);
+        let team = app.team.as_ref().unwrap();
+        assert_eq!(team.selected_targets, [target]);
+        assert_eq!(team.recipient_flash_at, Some(at));
+        assert!(team.recipient_chips().iter().any(|chip| chip.target == target && chip.selected));
+        assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::FocusComposer)));
+        assert_eq!(model(&app).placeholder, format!("Message {label}"));
+        assert_eq!(model(&app).recipient_flash, 0.0);
+        assert_eq!(team.next_timer(at, false), Some(16));
+        app.now_ms = at + 150;
+        assert_eq!(model(&app).recipient_flash, 1.0);
+        app.now_ms = at + 275;
+        assert_eq!(model(&app).recipient_flash, 0.5);
+        app.now_ms = at + 400;
+        assert_eq!(model(&app).recipient_flash, 0.0);
+        assert_eq!(app.team.as_ref().unwrap().next_timer(app.now_ms, false), None);
+    }
+}
+
+#[test]
+fn team_member_peek_defaults_to_activity_and_keeps_changes_separate() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 4, "lead": "s-lead", "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-review", "name": "reviewer", "status": "active",
+                "run": {"id": 9, "epoch": 1, "status": "running"}}
+        ]
+    })).unwrap());
+    let words = |app: &mut VfWebApp| drawn_texts(&app.render_frame(1440.0, 900.0, 1.0))
+        .into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:peek", "s-review", &mut intents);
+    let activity = words(&mut app);
+    assert!(activity.iter().any(|text| text == "Starting"));
+    assert!(!activity.iter().any(|text| text == "No changes yet"));
+    app.handle_hit_action("team:peek_tab", "changes", &mut intents);
+    let changes = words(&mut app);
+    assert!(changes.iter().any(|text| text == "No changes yet"));
+    assert!(!changes.iter().any(|text| text == "Starting"));
+    app.handle_hit_action("team:peek", "s-lead", &mut intents);
+    assert!(!app.peek_activity.changes);
+    assert!(words(&mut app).iter().any(|text| text == "No activity yet"));
+    let frame = app.render_frame(390.0, 844.0, 1.0);
+    let message = frame.scene.hit_regions.iter()
+        .find(|hit| hit.action == "team:message" && hit.payload == "s-lead").unwrap();
+    assert!(message.rect.h >= 44.0);
+    let (x, y) = (message.rect.x + message.rect.w * 0.5, message.rect.y + message.rect.h * 0.5);
+    assert_eq!(vf_gpui::input::hit_test_touch(&frame.scene.hit_regions, x, y), Some(message));
+    app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks: 1 });
+    let focus = app.dispatch_ui_event(UiEvent::TouchEnd { x, y, cancelled: false });
+    assert!(focus.iter().any(|intent| matches!(intent, ClientIntent::FocusComposer)));
+    assert_eq!(app.team.as_ref().unwrap().composer_placeholder(), "Message Lead");
+    assert_eq!(app.active_member_peek(), None);
+    app.handle_hit_action("inspector:tab", "team", &mut intents);
+    assert_eq!(app.active_member_peek(), None);
+}
+
+#[test]
+fn team_member_message_fits_the_header_at_both_panel_widths() {
+    use vf_gpui::scene::{DrawCommand, FontWeight, SceneBuilder};
+    use vf_gpui::text::{CachedTextMeasurer, TextMeasurer};
+
+    let team = team::TeamState::new(serde_json::from_value(json!({
+        "team": 4, "lead": "s-lead", "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"}
+        ]
+    })).unwrap());
+    let mut measure = CachedTextMeasurer::new();
+    let size = crate::tokens::TypeRole::Ui.metrics().size;
+    measure.insert_width("Message", size, false, FontWeight::Regular, 50.5);
+    measure.insert_width("Message", size, false, FontWeight::Medium, 52.5);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = crate::tokens::Palette2026::for_mode(mode);
+        for width in [360.0, 420.0] {
+            let panel = Rect::new(100.0, 0.0, width, 120.0);
+            let mut scene = SceneBuilder::new(600.0, 120.0, 1.0);
+            crate::team_tab::preview_header(&mut scene, &pal, &measure, &team, "s-lead", panel, width == 360.0, 0);
+            let frame = scene.finish();
+            let button = frame.hit_regions.iter().find(|hit| hit.action == "team:message").unwrap();
+            assert!(button.rect.x + button.rect.w <= panel.x + panel.w - 8.0);
+            assert!(frame.all_commands().any(|cmd| matches!(cmd,
+                DrawCommand::Text { text, max_width: Some(width), .. }
+                    if text == "Message" && *width >= measure.measure_width(text, size, false)
+            )));
+        }
+    }
+}
+
+#[test]
+fn team_lead_shows_public_send_once_and_summarizes_private_send() {
+    let public = "Both members are checking the release.";
+    let question = "Which release should we publish?";
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 4, "lead": "s-lead", "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-pub", "name": "publisher", "status": "active"}
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Check the release", "created_ms": 100},
+            {"type": "post", "message": 2, "from": "s-lead", "to": "user", "body": public, "created_ms": 400},
+            {"type": "post", "message": 4, "from": "s-lead", "to": "user", "body": question, "created_ms": 480,
+                "needs_reply": true, "options": [{"id": "ship", "label": "Ship the build"}]}
+        ]
+    })).unwrap());
+    app.state.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "s-lead", "branch": "main"}, "head": 8, "rev": 1,
+        "nodes": [
+            {"id": 1, "session_uid": "s-lead", "kind": "user", "body": "Check the release",
+                "created_ms": 100, "meta": {"message": 1}},
+            {"id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "tool_call", "created_ms": 200,
+                "meta": {"tool": "send", "args": {"to": "s-pub", "body": "Check the notes\nDraft the title",
+                    "allow_custom": false}}},
+            {"id": 3, "session_uid": "s-lead", "parent_id": 2, "kind": "tool_result", "created_ms": 250,
+                "call_node_id": 2, "body": "{\"message\":3,\"deliveries\":[{\"to\":\"s-pub\",\"status\":\"delivered\"}]}",
+                "meta": {"tool": "send"}},
+            {"id": 4, "session_uid": "s-lead", "parent_id": 3, "kind": "tool_call", "created_ms": 350,
+                "meta": {"tool": "send", "args": {"to": "user", "body": public, "allow_custom": false}}},
+            {"id": 5, "session_uid": "s-lead", "parent_id": 4, "kind": "tool_result", "created_ms": 420,
+                "call_node_id": 4, "body": "{\"message\":2,\"to\":\"user\",\"status\":\"delivered\"}",
+                "meta": {"tool": "send"}},
+            {"id": 6, "session_uid": "s-lead", "parent_id": 5, "kind": "tool_call", "created_ms": 460,
+                "meta": {"tool": "send", "args": {"to": "user", "body": question, "allow_custom": true}}},
+            {"id": 7, "session_uid": "s-lead", "parent_id": 6, "kind": "tool_result", "created_ms": 490,
+                "call_node_id": 6, "body": "{\"message\":4,\"to\":\"user\",\"status\":\"delivered\"}",
+                "meta": {"tool": "send"}},
+            {"id": 8, "session_uid": "s-lead", "parent_id": 7, "kind": "assistant", "created_ms": 500,
+                "body": "Release options sent."}
+        ]
+    })).unwrap());
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let mut intents = Vec::new();
+    for hit in frame.scene.hit_regions.iter().filter(|hit| hit.action == "turn:toggle_work") {
+        app.handle_hit_action(&hit.action, &hit.payload, &mut intents);
+    }
+    let texts = drawn_texts(&app.render_frame(1440.0, 900.0, 1.0));
+    assert_eq!(texts.iter().filter(|(text, _)| text == public).count(), 1);
+    assert_eq!(texts.iter().filter(|(text, _)| text == "send").count(), 1);
+    assert!(texts.iter().any(|(text, _)| text == "@publisher Check the notes"));
+    assert!(texts.iter().all(|(text, _)| !text.starts_with("{\"allow_custom\"")));
 }

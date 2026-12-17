@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
+
 use crate::ui::button::{button, ButtonHit, ButtonKind};
+use serde_json::Value;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::app::team::{TeamMainEntry, TeamState};
-use crate::stream::StreamLayout;
+use crate::state::ClientState;
+use crate::stream::{StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
 use crate::tokens::{
     PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
@@ -39,12 +43,182 @@ pub(crate) fn label(
     );
 }
 
+enum FeedRow<'a> {
+    Entry(&'a TeamMainEntry),
+    Lead { turn: Box<StreamTurn>, post: Option<i64> },
+}
+
+fn entry_time(entry: &TeamMainEntry) -> i64 {
+    match entry {
+        TeamMainEntry::Post(post) => post.created_ms,
+        TeamMainEntry::Run { at_ms, .. } => *at_ms,
+    }
+}
+
+fn block_node(block: &TurnBlock) -> Option<i64> {
+    match block {
+        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => Some(*node_id),
+        TurnBlock::Tool(step) => Some(step.node_id),
+        TurnBlock::Card(StreamCard::Command { call_node_id, .. }) => Some(*call_node_id),
+        _ => None,
+    }.filter(|&id| id > 0)
+}
+
+fn continuation_id(node: i64, begin: usize) -> i64 {
+    i64::MIN.saturating_add(node.saturating_mul(1_024)).saturating_add(begin as i64)
+}
+
+fn keep_lead_step(
+    block: &mut TurnBlock,
+    team: &TeamState,
+    lead: &ClientState,
+    public_posts: &BTreeSet<i64>,
+) -> bool {
+    let TurnBlock::Tool(step) = block else { return true };
+    if step.tool != "send" {
+        return true;
+    }
+    if let Ok(receipt) = serde_json::from_str::<Value>(&step.output)
+        && let Some(message) = receipt.get("message").and_then(Value::as_i64)
+    {
+        if step.status == ToolStatus::Done {
+            if public_posts.contains(&message) {
+                return false;
+            }
+            step.output.clear();
+        } else if let Some(deliveries) = receipt.get("deliveries").and_then(Value::as_array) {
+            step.output = deliveries.iter().filter_map(|delivery| delivery.get("reason")?.as_str())
+                .collect::<Vec<_>>().join("\n");
+        }
+    }
+    let args = lead.execs.get(&step.node_id).and_then(|exec| exec.record.final_args.as_ref())
+        .filter(|args| !args.is_null())
+        .or_else(|| lead.nodes.get(&step.node_id)?.meta.as_ref()?.get("args"));
+    let first_line = |key| args.and_then(|args| args.get(key)).and_then(Value::as_str)
+        .and_then(|text| text.lines().next()).unwrap_or_default();
+    let recipient = team.recipient_label(first_line("to"));
+    let body = first_line("body");
+    step.summary = match (recipient.as_str(), body) {
+        ("", body) => body.to_owned(),
+        (recipient, "") => recipient.to_owned(),
+        (recipient, body) => format!("@{recipient} {body}"),
+    };
+    true
+}
+
+fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedRow<'a>> {
+    let mut rows = Vec::new();
+    let mut entries = team.snapshot.main.iter().enumerate().peekable();
+    let post_positions: std::collections::BTreeMap<_, _> = team.snapshot.main.iter()
+        .enumerate()
+        .filter_map(|(i, entry)| match entry {
+            TeamMainEntry::Post(post) if post.from.is_none() => Some((post.message, i)),
+            _ => None,
+        }).collect();
+    let public_posts = team.snapshot.main.iter().filter_map(|entry| match entry {
+        TeamMainEntry::Post(post) if post.to == "user" && post.from.as_deref() == Some(team.snapshot.lead.as_str()) =>
+            Some(post.message),
+        _ => None,
+    }).collect();
+    let turns = if lead.matches_session(&team.snapshot.lead) {
+        crate::bridge::build_stream_turns(lead, wall_ms)
+    } else {
+        Vec::new()
+    };
+    for mut turn in turns {
+        let mut ends = std::mem::take(&mut turn.ends_ms).into_iter();
+        let completed = ends.as_slice().iter().copied().max();
+        turn.blocks.retain_mut(|block| {
+            let end = ends.next();
+            let keep = keep_lead_step(block, team, lead, &public_posts);
+            if keep {
+                turn.ends_ms.extend(end);
+            }
+            keep
+        });
+        if turn.receipt.is_some()
+            && let Some(completed) = completed
+            && turn.ends_ms.iter().all(|end| *end < completed)
+        {
+            turn.ends_ms.push(completed);
+        }
+        let message = lead.nodes.get(&turn.node_id).and_then(|node| node.meta.as_ref())
+            .and_then(|meta| meta.get("message"))
+            .and_then(serde_json::Value::as_i64);
+        let position = message.and_then(|id| post_positions.get(&id).copied());
+        let mut post = None;
+        turn.hide_prompt = true;
+        while let Some(&(i, entry)) = entries.peek() {
+            if position.map_or(entry_time(entry) > turn.start_ms, |matched| i > matched) {
+                break;
+            }
+            entries.next();
+            if Some(i) == position
+                && let TeamMainEntry::Post(published) = entry
+                && published.reply_to.is_none()
+                && !published.to.contains(',')
+                && (published.to == "lead" || published.to == team.snapshot.lead || team.snapshot.members.len() == 1)
+            {
+                // The team post owns the prompt text. Its branch node supplies geometry and steps.
+                post = Some(published.message);
+                turn.prompt.clone_from(&published.body);
+                turn.hide_prompt = false;
+            } else {
+                rows.push(FeedRow::Entry(entry));
+            }
+        }
+
+        // Place a tool at its call and a receipt at completion. A post can arrive
+        // while the tool is still working.
+        let mut begin = 0;
+        let mut step_time = turn.start_ms;
+        let blocks = turn.blocks.len();
+        for end in 0..(blocks + usize::from(turn.receipt.is_some())) {
+            let completed_at = turn.ends_ms.get(end).copied()
+                .or_else(|| turn.ends_ms.iter().copied().max()).unwrap_or(0);
+            let stamp = turn.blocks.get(end).and_then(block_node).and_then(|id| lead.nodes.get(&id))
+                .map_or(completed_at, |node| node.created_ms);
+            step_time = step_time.max(if stamp == 0 { wall_ms as i64 } else { stamp });
+            if !entries.peek().is_some_and(|(_, entry)| entry_time(entry) < step_time) {
+                continue;
+            }
+            if begin < end || (!turn.hide_prompt && begin == 0) {
+                let mut prefix = turn.clone();
+                prefix.blocks = turn.blocks[begin..end].to_vec();
+                prefix.ends_ms = Vec::new();
+                prefix.receipt = None;
+                prefix.is_live = false;
+                if begin != 0 { prefix.node_id = continuation_id(turn.node_id, begin); }
+                if prefix.hide_prompt { prefix.prompt.clear(); }
+                rows.push(FeedRow::Lead { turn: Box::new(prefix), post: post.take() });
+            }
+            turn.hide_prompt = true;
+            begin = end;
+            while entries.peek().is_some_and(|(_, entry)| entry_time(entry) < step_time) {
+                rows.push(FeedRow::Entry(entries.next().unwrap().1));
+            }
+        }
+        if begin < blocks || !turn.hide_prompt || turn.receipt.is_some() {
+            if turn.hide_prompt { turn.prompt.clear(); }
+            if begin != 0 {
+                turn.blocks.drain(..begin);
+                turn.node_id = continuation_id(turn.node_id, begin);
+            }
+            rows.push(FeedRow::Lead { turn: Box::new(turn), post });
+        }
+    }
+    rows.extend(entries.map(|(_, entry)| FeedRow::Entry(entry)));
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measure: &dyn TextMeasurer,
     team: &mut TeamState,
+    lead: &ClientState,
+    fold: &mut StreamFold,
     stage: Rect,
     scroll_y: f32,
     strip_scroll: f32,
@@ -104,10 +278,38 @@ pub(crate) fn render(
     let mut question_in_view = None;
     let latest_question = team.latest_question();
     if let Some(brief) = pending_brief {
+        scene.set_selectable_owner(i64::MIN, 0);
         y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow);
     }
+    let rows = weave(team, lead, wall_ms.max(0) as u64);
+    let latest_lead = rows.iter().rposition(|row| matches!(row, FeedRow::Lead { .. }));
+    let mut after_lead = false;
     let mut previous: Option<&TeamPostView> = None;
-    for (index, entry) in team.snapshot.main.iter().enumerate() {
+    for (index, row) in rows.into_iter().enumerate() {
+        let entry = match row {
+            FeedRow::Entry(entry) => entry,
+            FeedRow::Lead { turn, post } => {
+                if index > 0 && !after_lead { y += 14.0; }
+                if let Some(id) = post {
+                    tops.push((id, y));
+                }
+                let first_hit = scene.hit_count();
+                let historical = Some(index) != latest_lead;
+                let receipt_in = if historical { fold.receipt_in.take() } else { None };
+                let layout = crate::stream::render_work_stream(scene, pal, measure, stage,
+                    stage.y + 16.0 - y, std::slice::from_ref(turn.as_ref()), None, None,
+                    fold, &mut Vec::new(), now_ms, narrow, 0.0, false, true,
+                    crate::ui::Keycaps::new(false), false, None);
+                if historical { fold.receipt_in = receipt_in; }
+                scene.retain_hits_from(first_hit, |hit| matches!(hit.action.as_str(),
+                    "turn:toggle_step" | "turn:toggle_work" | "viewer:open"
+                    | "prose:link" | "prose:copy_code" | "topbar:changes"));
+                y += layout.total_h;
+                after_lead = true;
+                previous = None;
+                continue;
+            }
+        };
         match entry {
             TeamMainEntry::Post(post) => {
                 let grouped = previous.is_some_and(|last| {
@@ -116,7 +318,7 @@ pub(crate) fn render(
                         && post.created_ms.saturating_sub(last.created_ms) <= 120_000
                         && !team.can_answer(last)
                 });
-                if index > 0 {
+                if index > 0 && !after_lead {
                     y += if post.from.is_none() {
                         22.0
                     } else if grouped {
@@ -137,7 +339,6 @@ pub(crate) fn render(
                         scroll_delta = (y + scroll_y) - (old_y + previous_scroll_y);
                         y -= scroll_delta;
                         start -= scroll_delta;
-                        team.previous_scroll_y += scroll_delta;
                         for (_, top) in tops.iter_mut() {
                             *top -= scroll_delta;
                         }
@@ -174,7 +375,7 @@ pub(crate) fn render(
                 diff_stats,
                 ..
             } => {
-                if index > 0 {
+                if index > 0 && !after_lead {
                     y += 14.0;
                 }
                 if let Some((word, icon, color)) = match status.as_str() {
@@ -246,7 +447,9 @@ pub(crate) fn render(
                 previous = None;
             }
         }
+        after_lead = false;
     }
+    team.previous_scroll_y += scroll_delta;
     for (_, post) in &team.pending_posts {
         y = render_post(
             scene,
@@ -332,7 +535,7 @@ fn render_post(
     clock_offset_ms: i64,
 ) -> f32 {
     let key = post.message.to_string();
-    scene.set_selectable_owner(post.message, 0);
+    scene.set_selectable_owner(-post.message, 0);
     let hover_id = format!("team:post_hover:{key}");
     let author_id = format!("team:post_author:{key}");
     let copy_id = format!("team:post_copy:{key}");
@@ -876,4 +1079,80 @@ fn question(
     }
     scene.pop_clip();
     card.bottom()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn team_weaves_lead_steps_and_public_posts_without_repeating_prompts() {
+        let snapshot = serde_json::from_value(json!({
+            "team": 1, "lead": "s-lead",
+            "members": [{"session": "s-lead", "name": "Lead", "lead": true, "status": "active"}],
+            "main": [{"type": "post", "message": 42, "to": "lead", "body": "Check the build", "created_ms": 100}]
+        })).unwrap();
+        let mut team = TeamState::new(snapshot);
+        let mut lead = ClientState::new(false);
+        lead.load_path_snapshot(serde_json::from_value(json!({
+            "addr": {"session": "s-lead", "branch": "main"}, "head": 7, "rev": 7,
+            "nodes": [
+                {"id": 1, "session_uid": "s-lead", "kind": "user", "body": "Check the build",
+                    "created_ms": 100, "meta": {"message": 42}},
+                {"id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "reasoning",
+                    "body": "Inspect the logs", "created_ms": 200},
+                {"id": 3, "session_uid": "s-lead", "parent_id": 2, "kind": "tool_call",
+                    "created_ms": 400, "meta": {"tool": "read", "args": {"path": "build.log"}}},
+                {"id": 8, "session_uid": "s-lead", "parent_id": 3, "kind": "tool_result",
+                    "call_node_id": 3, "body": "ok", "created_ms": 470},
+                {"id": 4, "session_uid": "s-lead", "parent_id": 8, "kind": "assistant",
+                    "body": "The build passed.", "created_ms": 500},
+                {"id": 5, "session_uid": "s-lead", "parent_id": 4, "kind": "user",
+                    "body": "<system-reminder>Queued results</system-reminder>", "created_ms": 600},
+                {"id": 6, "session_uid": "s-lead", "parent_id": 5, "kind": "inject",
+                    "body": "Message #44 from reviewer", "created_ms": 700,
+                    "meta": {"message": 44, "from": "reviewer"}},
+                {"id": 7, "session_uid": "s-lead", "parent_id": 6, "kind": "assistant",
+                    "body": "Reviewed.", "created_ms": 800}
+            ]
+        })).unwrap());
+        let solo = crate::bridge::build_stream_turns(&lead, 900);
+        let rows = weave(&team, &lead, 900);
+        let [FeedRow::Lead { turn, post: Some(42) }, FeedRow::Lead { turn: wake, post: None }] = rows.as_slice() else {
+            panic!("expected one published user prompt and one hidden wake turn");
+        };
+        assert_eq!(turn.as_ref(), &solo[0]);
+        assert!(wake.hide_prompt);
+
+        team.snapshot.main.push(serde_json::from_value(json!({
+            "type": "post", "message": 43, "from": "reviewer", "to": "user",
+            "body": "I checked the artifact.", "created_ms": 300
+        })).unwrap());
+        team.snapshot.main.push(serde_json::from_value(json!({
+            "type": "post", "message": 45, "from": "reviewer", "to": "user",
+            "body": "The test log is ready.", "created_ms": 450
+        })).unwrap());
+        let rows = weave(&team, &lead, 900);
+        let [
+            FeedRow::Lead { turn: first, post: Some(42) },
+            FeedRow::Entry(TeamMainEntry::Post(member)),
+            FeedRow::Lead { turn: tool, post: None },
+            FeedRow::Entry(TeamMainEntry::Post(during_read)),
+            FeedRow::Lead { turn: reply, post: None },
+            FeedRow::Lead { turn: wake, post: None },
+        ] = rows.as_slice() else {
+            panic!("expected the read call before the post that arrived while the tool ran");
+        };
+        assert_eq!(member.message, 43);
+        assert_eq!(during_read.message, 45);
+        assert!(matches!(first.blocks.as_slice(), [TurnBlock::Thought { .. }]));
+        assert!(first.receipt.is_none());
+        assert!(matches!(tool.blocks.as_slice(), [TurnBlock::Tool(_)]));
+        assert!(tool.node_id < 0);
+        assert_ne!(first.node_id, tool.node_id, "split work rows have independent fold keys");
+        assert!(matches!(reply.blocks.as_slice(), [TurnBlock::Prose(_)]));
+        assert!(reply.hide_prompt && reply.receipt.is_some());
+        assert!(matches!(wake.blocks.as_slice(), [TurnBlock::Prose(text)] if text == "Reviewed."));
+    }
 }

@@ -79,16 +79,18 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
 
     for (idx, node) in nodes.iter().enumerate() {
         match node.kind {
-            NodeKind::User => {
+            NodeKind::User | NodeKind::Inject if node.kind == NodeKind::User
+                || node.meta.as_ref().is_some_and(|meta| meta.get("message").is_some() && meta.get("from").is_some()) =>
+            {
                 if let Some(prev) = current.take() {
                     turns.push(prev);
                 }
-                let hide_prompt = plan_implement(node);
+                let hide_prompt = node.kind == NodeKind::Inject || plan_implement(node);
                 let (sib_idx, sibs) = super::tree::siblings(state, node.id)
                     .map_or((1, 1), |(pos, siblings)| (pos + 1, siblings.len()));
                 let attachments = prompt_attachments(node);
                 let mut blocks = Vec::new();
-                if hide_prompt && let Some(plan) = &last_plan {
+                if plan_implement(node) && let Some(plan) = &last_plan {
                     // The implement turn's proxy Plan row becomes the single record for this plan;
                     // drop the superseded row from the planning turn to avoid duplicate Plan rows.
                     let plan_nid = plan.updated_node_id;

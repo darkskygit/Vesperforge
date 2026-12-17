@@ -87,6 +87,7 @@ pub struct TeamState {
     pub sticky_started_ms: Option<u64>,
     pub question_out_of_view: Option<(i64, String)>,
     pub activity_open: bool,
+    pub(crate) recipient_flash_at: Option<u64>,
     pub retired_open: bool,
     pub activity_read: usize,
     pub activity_expanded: std::collections::BTreeSet<i64>,
@@ -119,6 +120,7 @@ impl TeamState {
             sticky_started_ms: None,
             question_out_of_view: None,
             activity_open: false,
+            recipient_flash_at: None,
             retired_open: false,
             activity_read: snapshot.activity.len(),
             activity_expanded: Default::default(),
@@ -288,6 +290,7 @@ impl TeamState {
                 .answered_at
                 .values()
                 .any(|start| now.saturating_sub(*start) < 220)
+                || self.recipient_flash_at.is_some_and(|start| now.saturating_sub(start) < 400)
                 || self
                     .located_post
                     .is_some_and(|(_, start)| now.saturating_sub(start) < 400)
@@ -308,6 +311,21 @@ impl TeamState {
                 }
                 _ => None,
             })
+    }
+
+    pub(crate) fn composer_placeholder(&self) -> String {
+        if self.snapshot.archived {
+            return String::new();
+        }
+        if self.reply_to.is_some() {
+            return "Reply".to_owned();
+        }
+        match self.selected_targets.as_slice() {
+            [target] if target != "everyone" && (target != "lead" || self.recipient_flash_at.is_some()) => {
+                format!("Message {}", self.recipient_label(target))
+            }
+            _ => "Direct the team".to_owned(),
+        }
     }
 
     pub fn recipient_chips(&self) -> Vec<crate::composer::TeamRecipientChip> {

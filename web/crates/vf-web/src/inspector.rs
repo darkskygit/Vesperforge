@@ -87,8 +87,15 @@ pub struct DiffPreviewLine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberPeekData {
-    pub activity: Option<vf_harness_proto::team::TeamMemberActivity>,
+    pub running: bool,
     pub files: Vec<ChangedFileSummary>,
+}
+
+#[derive(Default)]
+pub(crate) struct PeekActivity {
+    pub(crate) changes: bool,
+    pub(crate) fold: crate::stream::StreamFold,
+    pub(crate) scroll: vf_gpui::virtual_list::VirtualListState,
 }
 
 fn enlarge_drawer_tabs(scene: &mut SceneBuilder, first: usize) {
@@ -183,7 +190,7 @@ pub(crate) fn render_right_stage(
     mode: &RightStageMode,
     rect: Rect,
     changes: &[ChangedFileSummary],
-    peek: Option<&MemberPeekData>,
+    peek: Option<(&MemberPeekData, &[crate::stream::StreamTurn], &mut PeekActivity)>,
     team: &[crate::bridge::team::BentoAgentCard],
     details: &[DetailSection],
     now_ms: u64,
@@ -471,13 +478,29 @@ pub(crate) fn render_right_stage(
             return metrics;
         }
         RightStageMode::MemberPeek { session_uid } => {
+            let touch = diff_state.narrow || touch_drawer;
             let top = diff_state.team_state.map_or(body.y, |state| {
-                crate::team_tab::preview_header(scene, pal, measurer, state, session_uid, body,
+                crate::team_tab::preview_header(scene, pal, measurer, state, session_uid, body, touch,
                     if diff_state.reduced_motion { 0 } else { now_ms })
             });
-            let metrics = peek.map_or_else(RightStageMetrics::default, |data| {
-                let rest = Rect::new(body.x, top, body.w, (body.bottom() - top).max(0.0));
-                render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state)
+            let metrics = peek.map_or_else(RightStageMetrics::default, |(data, turns, ui)| {
+                let row_h = if touch { 48.0 } else { 36.0 };
+                let changes = if data.files.is_empty() { "Changes".to_owned() } else { format!("Changes {}", data.files.len()) };
+                let labels = ["Activity", changes.as_str()];
+                let seg_w = crate::ui::segmented_width_for_pointer(measurer, &labels, touch);
+                let selected = usize::from(ui.changes);
+                crate::ui::segmented_for_pointer(scene, pal, crate::ui::ControlSurface::Paper, measurer,
+                    body.x + 16.0 + seg_w, top + row_h * 0.5, &[("Activity", "activity"), (&changes, "changes")],
+                    selected, selected as f32, "team:peek_tab", touch);
+                let rest = Rect::new(body.x, top + row_h, body.w, (body.bottom() - top - row_h).max(0.0));
+                scene.push_clip(rest);
+                let metrics = if ui.changes {
+                    render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state)
+                } else {
+                    render_member_activity(scene, pal, measurer, data.running, turns, rest, now_ms, touch, diff_state.reduced_motion, ui)
+                };
+                scene.pop_clip();
+                metrics
             });
             scene.pop_clip();
             return metrics;
@@ -652,6 +675,54 @@ fn draw_apply_header_actions(
     copy.x - 8.0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_member_activity(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    running: bool,
+    turns: &[crate::stream::StreamTurn],
+    body: Rect,
+    now_ms: u64,
+    touch: bool,
+    reduced_motion: bool,
+    ui: &mut PeekActivity,
+) -> RightStageMetrics {
+    if turns.is_empty() {
+        let text = if running { "Starting" } else { "No activity yet" };
+        crate::team_feed::label(scene, Rect::new(body.x + 16.0, body.y + 10.0, body.w - 32.0, 20.0),
+            text, pal.fg3, TypeRole::Ui.metrics().size, false, false);
+        return RightStageMetrics::default();
+    }
+    ui.fold.reduced_motion = reduced_motion;
+    ui.fold.coarse_pointer = touch;
+    let first_hit = scene.hit_count();
+    let checkpoint = scene.checkpoint();
+    let mut draw = |scene: &mut SceneBuilder, offset| crate::stream::render_work_stream(
+        scene, pal, measure, body, offset, turns, None, None, &mut ui.fold, &mut Vec::new(),
+        now_ms, true, 28.0, false, true, crate::ui::Keycaps::new(false), false, None,
+    );
+    let layout = draw(scene, ui.scroll.scroll_y);
+    let max = (layout.total_h - body.h).max(0.0);
+    let offset = if ui.scroll.follow_tail { max } else { ui.scroll.scroll_y.min(max) };
+    if (offset - ui.scroll.scroll_y).abs() > 0.5 {
+        scene.rollback(checkpoint);
+        draw(scene, offset);
+    }
+    ui.scroll.scroll_y = offset;
+    scene.retain_hits_from(first_hit, |hit| {
+        hit.action = match hit.action.as_str() {
+            "turn:toggle_step" => "team:peek_step",
+            "turn:toggle_work" => "team:peek_work",
+            "prose:link" | "prose:copy_code" | "viewer:open" => return true,
+            _ => return false,
+        }.to_owned();
+        hit.id = format!("{}:{}", hit.action, hit.payload);
+        true
+    });
+    RightStageMetrics { max_scroll_y: max, viewport_h: body.h, ..Default::default() }
+}
+
 fn render_member_peek_body(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -665,28 +736,7 @@ fn render_member_peek_body(
     let pw = (body.w - 33.0).max(180.0);
     let start_y = body.y + 10.0 - diff_state.scroll_y;
     let mut y = start_y;
-    if let Some(activity) = &data.activity {
-        let card = Rect::new(px, y, pw, 34.0);
-        scene.fill_rect(card, pal.bg1, R_CARD);
-        scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
-        let cy = card.y + 17.0;
-        scene.icon(IconId::Terminal, Rect::new(px + 12.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        let ms = diff_state.wall_ms.saturating_sub(activity.started_ms).max(0);
-        let elapsed = if ms >= 10_000 { crate::stream::format_duration_ms(ms as u64) } else { String::new() };
-        let right = card.right() - 14.0;
-        let meta_tm = TypeRole::mono_meta();
-        let mono_tm = TypeRole::Mono.metrics();
-        let ew = measurer.measure_width(&elapsed, meta_tm.size, true);
-        let summary_w = (pw - 72.0 - ew).max(20.0);
-        let summary = truncate_end(measurer, &activity.summary, mono_tm.size, true, summary_w);
-        crate::team_feed::label(scene, Rect::new(px + 36.0, cy - 9.0, summary_w, 18.0), &summary, pal.fg1, mono_tm.size, true, false);
-        crate::team_feed::label(scene, Rect::new(right - ew, cy - 9.0, ew + 1.0, 18.0), &elapsed, pal.fg3, meta_tm.size, true, false);
-        let phase = if diff_state.reduced_motion { 0.0 } else { (now_ms % 900) as f32 * 0.4 };
-        scene.spinner(right - ew - 12.0, cy, 5.0, pal.accent, phase);
-        y += card.h + 10.0;
-    }
-
-    if data.activity.is_none() && data.files.is_empty() {
+    if data.files.is_empty() {
         crate::team_feed::label(scene, Rect::new(px, y, pw, 20.0), "No changes yet", pal.fg3, TypeRole::Ui.metrics().size, false, false);
         y += 24.0;
     }

@@ -763,6 +763,8 @@ pub struct VfWebApp {
     pub(crate) last_transcript_viewport_h: f32,
     pub telemetry: crate::pulse::TelemetryTracker,
     pub right_stage: crate::inspector::RightStageMode,
+    pub(crate) peek_stream: Option<Box<ClientState>>,
+    pub(crate) peek_activity: crate::inspector::PeekActivity,
     pub(crate) turn_detail: crate::bridge::turn_detail::TurnInspector,
     pub inspector_w: f32,
     pub inspector_maximized: bool,
@@ -1087,6 +1089,8 @@ impl VfWebApp {
             last_transcript_viewport_h: 400.0,
             telemetry: crate::pulse::TelemetryTracker::default(),
             right_stage: crate::inspector::RightStageMode::Closed,
+            peek_stream: None,
+            peek_activity: Default::default(),
             turn_detail: Default::default(),
             inspector_w: crate::tokens::INSPECTOR_DEFAULT_W,
             inspector_maximized: false,
@@ -2320,12 +2324,11 @@ impl VfWebApp {
         self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
-        let is_member = snap.member.is_some();
-        if !is_member {
-            if self.team.take().is_some() {
-                self.right_stage = crate::inspector::RightStageMode::Closed;
-                self.clear_text_selection();
-            }
+        if self.team.take().is_some() {
+            self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.clear_text_selection();
+        }
+        if snap.member.is_none() {
             self.team_create = None;
             let same_launchpad = self.state.session.as_ref().is_some_and(|session| session.uid == snap.addr.session)
                 && self.state.active_branch_id() == Some(snap.addr.branch.as_str());
@@ -3247,6 +3250,7 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.peek_stream = None;
         self.reset_viewer();
         self.plugin_views.address_loading();
         self.reset_page_interaction_for_address();
@@ -3606,6 +3610,11 @@ impl VfWebApp {
             if let Some(timer) = team.next_timer(self.now_ms, self.reduced_motion) {
                 at(timer);
             }
+            if self.active_member_peek().is_some() && !self.peek_activity.changes
+                && self.peek_activity.fold.paint_is_time_dependent(self.now_ms)
+            {
+                at(16);
+            }
             if self.reduced_motion && team.running_count() > 0 {
                 at(1000 - self.job_wall_ms() % 1000);
             }
@@ -3845,7 +3854,13 @@ impl VfWebApp {
     }
 
     pub(crate) fn register_right_scroll(&mut self, rect: Rect, modal: bool) {
-        let offset = if self.turn_detail_target().is_some() { self.turn_detail.scroll } else { self.diff_scroll_y };
+        let offset = if self.turn_detail_target().is_some() {
+            self.turn_detail.scroll
+        } else if self.active_member_peek().is_some() && !self.peek_activity.changes {
+            self.peek_activity.scroll.scroll_y
+        } else {
+            self.diff_scroll_y
+        };
         self.register_scroll("right_stage", rect, ScrollAxes::Vertical, offset, self.right_stage_metrics.max_scroll_y, modal);
     }
 
@@ -4005,6 +4020,12 @@ impl VfWebApp {
             "global_stage" => self.global.scroll = y,
             "global_rail" => self.global.more_scroll = y,
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
+            "right_stage" if matches!(self.right_stage, crate::inspector::RightStageMode::MemberPeek { .. })
+                && !self.peek_activity.changes =>
+            {
+                self.peek_activity.scroll.scroll_y = y;
+                self.peek_activity.scroll.follow_tail = y + 1.0 >= max_y;
+            }
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
             "plugin_sidebar" => self.page_interaction.sidebar_scroll = y,
@@ -5394,7 +5415,11 @@ impl VfWebApp {
         }
         let Some(item) = self.viewer.current() else { return };
         let hash = item.hash.as_str();
+        let in_peek = self.active_member_peek().and_then(|_| self.peek_stream.as_deref())
+            .is_some_and(|state| state.active_branch_path().iter().flat_map(|node| &node.blobs)
+                .any(|blob| blob.content_hash == hash));
         if !self.state.active_branch_path().iter().flat_map(|node| &node.blobs).any(|blob| blob.content_hash == hash)
+            && !in_peek
             && !self.active_draft_attachments().iter().any(|a| crate::tray_attachments::image_handle(a) == Some(hash))
             && !self.active_plugin().and_then(|id| self.state.plugin_view_data.get(id)).is_some_and(|data| contains_hash(data, hash))
         {
@@ -5420,7 +5445,11 @@ impl VfWebApp {
             else {
                 return;
             };
-            let turns = self.stream_turns();
+            let member = self.active_member_peek().and_then(|_| self.peek_stream.as_deref())
+                .filter(|state| state.nodes.contains_key(&node));
+            let turns = member.map_or_else(|| self.stream_turns(), |state| {
+                crate::bridge::build_stream_turns(state, self.job_wall_ms())
+            });
             let (attachments, call) = match turns.iter().find(|turn| turn.node_id == node) {
                 Some(turn) => (&turn.attachments, None),
                 None => {
@@ -5432,7 +5461,8 @@ impl VfWebApp {
                 }
             };
             // A tool image without a file name takes its batch label from the plugin receipt of its call.
-            let receipt_label = |hash: &str| call.and_then(|call| self.state.plugin_view_data.values().find_map(|data| {
+            let state = member.unwrap_or(&self.state);
+            let receipt_label = |hash: &str| call.and_then(|call| state.plugin_view_data.values().find_map(|data| {
                 plugin_attachments(data).into_iter().find(|a| a["blob_hash"].as_str() == Some(hash) && call_node(a) == Some(call))
             })).map_or_else(String::new, |a| plugin_attachment_label(a.get("meta")));
             let images: Vec<(usize, crate::lightbox::ViewerItem)> = attachments

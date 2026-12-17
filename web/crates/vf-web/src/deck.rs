@@ -30,6 +30,7 @@ pub struct DeckViewModel {
     pub reply_bound: bool,
     pub wider_project_guards: bool,
     pub recipient_label: Option<String>,
+    pub recipient_flash: f32,
     pub model_name: String,
     pub model_effort: Option<String>,
     /// `None` when the endpoint reports no model lifecycle: the chip has no dot.
@@ -61,6 +62,17 @@ pub struct DeckViewModel {
     pub queue_only: bool,
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
+}
+
+pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, used: f32, handoff: f32) {
+    let radius = crate::tokens::capsule_radius(rect.h);
+    scene.fill_rect(rect, pal.line2, radius);
+    if used > 0.001 {
+        let fill = (rect.w * used.clamp(0.0, 1.0)).max(2.0);
+        let color = if used >= handoff { pal.amber } else { pal.fg2 };
+        scene.fill_rect(Rect::new(rect.x, rect.y, fill, rect.h), color, radius);
+    }
+    crate::ui::input::track_marker(scene, pal, rect, rect.x + rect.w * handoff.clamp(0.1, 0.95), true);
 }
 
 /// What the send key can do now.
@@ -270,7 +282,12 @@ pub(crate) fn render_command_deck_with_pointer(
             scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.accent, ICON_STROKE);
             scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         } else {
-            button_face(scene, pal, rr, ButtonKind::Ghost.style(), Some(control_hit("team:recipient_menu", rr)));
+            let flash = vm.recipient_flash;
+            let mut recipient_palette = *pal;
+            recipient_palette.sel = pal.sel.faded(flash);
+            let style = ButtonStyle { selected: flash > 0.0, ..ButtonKind::Ghost.style() };
+            button_face(scene, if flash > 0.0 { &recipient_palette } else { pal }, rr, style,
+                Some(control_hit("team:recipient_menu", rr)));
             scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
             menu_anchor = Some((DeckMenuKind::Recipient, rr));
         }
@@ -287,7 +304,11 @@ pub(crate) fn render_command_deck_with_pointer(
     let mut perm_w = perm_base_w + perm_text_w;
     // Give the model name room before showing effort or the context ruler.
     let mut show_context_ruler =
-        !vm.is_team && !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
+        if vm.is_team {
+            vm.context_popover.window.is_some()
+        } else {
+            !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git)
+        };
     if !vm.is_team && vm.show_model_controls {
         let primary_width = |show_keycap| if vm.running {
             let stop_lbl = "Stop";
@@ -470,14 +491,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let ruler_btn = Rect::new(lx, button_y, 50.0, button_h);
         button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(control_hit("composer:usage_menu", ruler_btn)));
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
-        scene.fill_rect(r_rect, pal.line2, crate::tokens::capsule_radius(4.0));
-        if vm.context_fraction > 0.001 {
-            let fill_w = (34.0 * vm.context_fraction.clamp(0.0, 1.0)).max(2.0);
-            let fill_col = if vm.context_fraction >= vm.handoff_fraction { pal.amber } else { pal.fg2 };
-            scene.fill_rect(Rect::new(r_rect.x, r_rect.y, fill_w, 4.0), fill_col, crate::tokens::capsule_radius(4.0));
-        }
-        let tick_x = r_rect.x + 34.0 * vm.handoff_fraction.clamp(0.1, 0.95);
-        crate::ui::input::track_marker(scene, pal, r_rect, tick_x, true);
+        context_ruler(scene, pal, r_rect, vm.context_fraction, vm.handoff_fraction);
 
         if vm.context_popover_open {
             overlays.context = Some(ruler_btn);
@@ -626,7 +640,12 @@ pub(crate) fn render_deck_overlays(
                         let fill = Color::rgba(pal.sel.r, pal.sel.g, pal.sel.b, (selected * 255.0).round() as u8);
                         scene.fill_rect(*anchor, fill, R_DECK_BTN);
                     }
+                    let first_hit = scene.hit_count();
                     render_context_popover(scene, pal, &measurer, *anchor, popover, plates);
+                    if vm.is_team {
+                        scene.retain_hits_from(first_hit, |hit| !matches!(hit.action.as_str(),
+                            "composer:set_handoff" | "composer:handoff_now"));
+                    }
                 }
                 Snapshot::Model(anchor, menu) => {
                     return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll, touch, plates));
@@ -679,6 +698,7 @@ mod tests {
             reply_bound: false,
             wider_project_guards: false,
             recipient_label: None,
+            recipient_flash: 0.0,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
             model_residency: Some(ModelResidency::Hot {
@@ -772,6 +792,7 @@ mod tests {
             reply_bound: false,
             wider_project_guards: false,
             recipient_label: None,
+            recipient_flash: 0.0,
             model_name: model_name.to_owned(),
             model_effort: Some("High".to_owned()),
             model_residency: Some(ModelResidency::Cold),

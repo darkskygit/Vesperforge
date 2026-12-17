@@ -79,6 +79,9 @@ impl WasmClient {
     pub fn ingest_event_json(&mut self, raw: &str) -> Result<u32, JsValue> {
         let env: Envelope = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid server event: {err}")))?;
+        if self.app.team.as_ref().is_some_and(|team| env.addr.session != team.snapshot.lead || env.addr.branch != "main") {
+            return Ok(0);
+        }
         Ok(self.app.ingest_wire_event(env))
     }
 
@@ -447,12 +450,46 @@ impl WasmClient {
     }
 
     pub fn active_peek_session_uid(&self) -> Option<String> {
-        match &self.app.right_stage {
-            crate::inspector::RightStageMode::MemberPeek { session_uid } => {
-                Some(session_uid.clone())
-            }
-            _ => None,
+        self.app.active_member_peek().map(str::to_owned)
+    }
+
+    pub fn load_team_lead_json(&mut self, session_uid: &str, raw: &str) -> Result<(), JsValue> {
+        let snapshot = team_branch_snapshot(session_uid, raw)?;
+        if self.app.team.as_ref().is_some_and(|team| team.snapshot.lead == session_uid) {
+            self.app.load_team_lead_path(snapshot);
         }
+        Ok(())
+    }
+
+    pub fn load_peek_stream_json(&mut self, session_uid: &str, raw: &str) -> Result<f64, JsValue> {
+        let snapshot = team_branch_snapshot(session_uid, raw)?;
+        if self.app.active_member_peek() != Some(session_uid)
+            || self.app.team.as_ref().is_some_and(|team| team.snapshot.lead == session_uid)
+        {
+            return Err(JsValue::from_str("Member preview changed"));
+        }
+        let state = self.app.peek_stream.get_or_insert_with(Default::default);
+        state.load_path_snapshot(snapshot);
+        Ok(state.last_seq as f64)
+    }
+
+    pub fn ingest_peek_event_json(&mut self, session_uid: &str, raw: &str) -> Result<bool, JsValue> {
+        let env: Envelope = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid member event: {err}")))?;
+        if self.app.active_member_peek() != Some(session_uid)
+            || env.addr.session != session_uid || env.addr.branch != "main"
+        {
+            return Ok(false);
+        }
+        let Some(state) = self.app.peek_stream.as_mut().filter(|state| state.matches_session(session_uid)) else {
+            return Ok(false);
+        };
+        state.apply_server_event(vf_harness_proto::events::ServerEventEnvelope { seq: env.seq.unwrap_or(0), event: env.ev });
+        Ok(true)
+    }
+
+    pub fn clear_peek_stream(&mut self) {
+        self.app.peek_stream = None;
     }
 
     pub fn handle_archive_check_error(&mut self, session_uid: &str, message: &str) {
@@ -711,6 +748,15 @@ impl WasmClient {
             })
             .collect()
     }
+}
+
+fn team_branch_snapshot(session_uid: &str, raw: &str) -> Result<PathSnapshot, JsValue> {
+    let snapshot: PathSnapshot = serde_json::from_str(raw)
+        .map_err(|err| JsValue::from_str(&format!("invalid team branch snapshot: {err}")))?;
+    if snapshot.addr.session != session_uid || snapshot.addr.branch != "main" {
+        return Err(JsValue::from_str("Team branch address mismatch"));
+    }
+    Ok(snapshot)
 }
 
 #[derive(serde::Deserialize)]

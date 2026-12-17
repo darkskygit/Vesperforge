@@ -1137,8 +1137,10 @@ pub fn render_work_stream(
     }
 
     let mut sticky_bottom = stage.y;
-    if let Some((t_idx, _, push_up)) = sticky_candidate
+    if !read_only
+        && let Some((t_idx, _, push_up)) = sticky_candidate
         && let Some(turn) = turns.get(t_idx)
+        && !turn.hide_prompt
         && turn.wake.is_none()
         && !matches!(turn.blocks.first(), Some(TurnBlock::Summary { .. }))
     {
@@ -3575,6 +3577,32 @@ mod tests {
         let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
         let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default(), false, None);
         (layout, tops, scene.finish())
+    }
+
+    #[test]
+    fn read_only_member_activity_has_no_sticky_prompt_near_the_tail() {
+        let mut long = turn(&[B::Text("reply")], false);
+        long.blocks = vec![TurnBlock::Prose((0..60).map(|i| format!("Result {i}.\n\n")).collect())];
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 390.0, 360.0);
+        let render = |turn: &StreamTurn, read_only, scroll| {
+            let mut scene = SceneBuilder::new(390.0, 400.0, 1.0);
+            let layout = render_work_stream(
+                &mut scene, &pal, &Fixed, stage, scroll, std::slice::from_ref(turn),
+                None, None, &mut StreamFold::default(), &mut Vec::new(), 1_000,
+                true, 28.0, false, read_only, Keycaps::default(), false, None,
+            );
+            (layout, scene.finish())
+        };
+        let tail = (render(&long, true, 0.0).0.total_h - stage.h).max(0.0);
+        assert!(tail > stage.h);
+        let (solo, _) = render(&long, false, tail);
+        assert!(solo.sticky_bottom > stage.y);
+        long.hide_prompt = true;
+        long.prompt.clear();
+        let (peek, frame) = render(&long, true, tail);
+        assert_eq!(peek.sticky_bottom, stage.y);
+        assert!(!frame.hit_regions.iter().any(|hit| hit.action == "turn:scroll_to"));
     }
 
     #[test]

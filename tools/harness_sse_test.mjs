@@ -627,3 +627,52 @@ test("Rail export, archive checks and job stops can act on a background session"
     type: "export_snapshot_loaded", snapshot: '{"files":[]}', title: "Background", copy: true,
   });
 });
+
+test("team follows the Lead and aborts the one member stream when the preview changes", async () => {
+  let peek = "lead";
+  let settleOld;
+  const oldSnapshot = new Promise((resolve) => { settleOld = resolve; });
+  const loaded = [];
+  let clears = 0;
+  const makeSnapshot = uid => new Response(JSON.stringify({ addr: { session: uid, branch: "main" } }));
+  const { context, calls } = browser(url => {
+    if (url.includes("/events?")) return stream([], true);
+    if (url.includes("/old/")) return oldSnapshot;
+    return makeSnapshot("worker");
+  });
+  Object.assign(context.client, {
+    active_team_id: () => 7,
+    active_session_uid: () => "lead",
+    active_peek_session_uid: () => peek,
+    clear_peek_stream() { clears += 1; },
+    load_peek_stream_json(uid) { loaded.push(uid); return 19; },
+  });
+  context.connectTeamEventStream(7);
+  await turn();
+  assert.deepEqual(calls.map(({ url }) => url), [
+    "/v1/teams/7/events?after=0",
+    "/v1/sessions/lead/branches/main/events?after=0",
+  ]);
+
+  peek = "old";
+  const rejectedPreview = context.syncMemberPeek();
+  const old = calls.at(-1);
+  peek = "worker";
+  await context.syncMemberPeek();
+  assert.equal(old.options.signal.aborted, true);
+  settleOld(makeSnapshot("old"));
+  await rejectedPreview;
+  assert.deepEqual(loaded, ["worker"]);
+
+  const memberStream = calls.at(-1);
+  assert.equal(memberStream.url, "/v1/sessions/worker/branches/main/events?after=19");
+  peek = undefined;
+  await context.syncMemberPeek();
+  assert.equal(memberStream.options.signal.aborted, true);
+  assert.equal(clears, 2);
+  assert.equal(calls[0].options.signal.aborted, false);
+  assert.equal(calls[1].options.signal.aborted, false);
+  context.closeEventStream();
+  assert.equal(calls[0].options.signal.aborted, true);
+  assert.equal(calls[1].options.signal.aborted, true);
+});

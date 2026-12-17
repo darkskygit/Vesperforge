@@ -432,7 +432,8 @@ pub fn render_workbench_frame(
                     payload: String::new(),
                 });
             }
-            let rect = Rect::new(vw - drawer_w * progress, 0.0, drawer_w, vh);
+            let width = if matches!(&render_mode, RightStageMode::MemberPeek { .. }) { vw } else { drawer_w };
+            let rect = Rect::new(vw - width * progress, 0.0, width, vh);
             plates.track_drawer(rect, Rect::new(0.0, 0.0, vw, vh));
             motion.alpha = 1.0;
             rect
@@ -445,6 +446,26 @@ pub fn render_workbench_frame(
         };
         let peek_data = peeked.and_then(|uid| app.team.as_ref().and_then(|team| build_member_peek(team, uid)));
         let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
+        let mut peek_activity = std::mem::take(&mut app.peek_activity);
+        let peek_turns = if peek_activity.changes || !motion.open {
+            Vec::new()
+        } else {
+            peeked.and_then(|uid| {
+                if app.team.as_ref().is_some_and(|team| team.snapshot.lead == uid) {
+                    Some(&app.state)
+                } else {
+                    app.peek_stream.as_deref().filter(|state| state.matches_session(uid))
+                }
+            }).map_or_else(Vec::new, |state| {
+                let mut turns = build_stream_turns(state, app.job_wall_ms());
+                turns.retain(|turn| !turn.blocks.is_empty() || turn.receipt.is_some());
+                for turn in &mut turns {
+                    turn.hide_prompt = true;
+                    turn.prompt.clear();
+                }
+                turns
+            })
+        };
         let details = if matches!(render_mode, RightStageMode::Details) {
             crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
         } else { Vec::new() };
@@ -487,13 +508,15 @@ pub fn render_workbench_frame(
         let mut overflow_scroll = None;
         let metrics = motion.paint(scene, |scene| {
             let metrics = render_right_stage(scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-                &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
+                &render_mode, rect, &changed_files,
+                peek_data.as_ref().map(|data| (data, peek_turns.as_slice(), &mut peek_activity)), &members, &details,
                 app.now_ms, plugin_full || changes_maximized, &diff_state, plates, &mut page_frame);
             if let Some(menu) = page_frame.overflow.take() {
                 overflow_scroll = Some(crate::ui::tabs::overflow_menu(scene, &pal, menu, app.plugin_views.overflow_scroll, touch, plates));
             }
             metrics
         });
+        app.peek_activity = peek_activity;
         if motion.open {
             app.page_frame = page_frame;
             if let Some(y) = app.page_frame.scroll_y { app.diff_scroll_y = y; }
@@ -818,7 +841,7 @@ pub fn render_workbench_frame(
             let checkpoint = align_moving_tail.then(|| scene.checkpoint());
             let sticky = (team.sticky_shown, team.sticky_started_ms);
             let mut draw = |scene: &mut SceneBuilder, team: &mut crate::app::team::TeamState, scroll_y| crate::team_feed::render(
-                scene, &pal, &measure, team, stage, scroll_y,
+                scene, &pal, &measure, team, &app.state, &mut app.fold, stage, scroll_y,
                 app.bento_scroll_x, app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
                 peeked_uid, selection_enabled, &mut app.turn_tops,
                 app.team_create.as_ref().map(|pending| pending.brief.as_str()), app.reduced_motion, anchoring,
@@ -1316,12 +1339,8 @@ pub fn render_workbench_frame(
 
     let geom = app.theme.geometry();
     let prompt_tm = TypeRole::Prompt.metrics();
-    let placeholder = if app.team.as_ref().is_some_and(|team| team.snapshot.archived) {
-        String::new()
-    } else if app.team.as_ref().is_some_and(|team| team.reply_to.is_some()) {
-        "Reply".to_owned()
-    } else if has_team {
-        "Direct the team".to_owned()
+    let placeholder = if let Some(team) = &app.team {
+        team.composer_placeholder()
     } else if app.launchpad_team.is_some() {
         "Brief the team".to_owned()
     } else {

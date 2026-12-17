@@ -5,6 +5,14 @@ use crate::deck::DeckViewModel;
 use crate::launchpad::ModelResidency;
 use crate::pulse::PulseState;
 
+fn recipient_flash(elapsed: u64) -> f32 {
+    match elapsed {
+        0..=150 => elapsed as f32 / 150.0,
+        151..=399 => (400 - elapsed) as f32 / 250.0,
+        _ => 0.0,
+    }
+}
+
 pub(crate) fn build_deck_vm(
     app: &VfWebApp,
     pulse: PulseState,
@@ -62,12 +70,8 @@ pub(crate) fn build_deck_vm(
         .active_question()
         .is_some_and(|q| q.question.allow_custom);
     let reply = app.team.as_ref().and_then(|team| team.reply_to.as_ref());
-    let placeholder = if app.team.as_ref().is_some_and(|team| team.snapshot.archived) {
-        String::new()
-    } else if reply.is_some() {
-        "Reply".to_owned()
-    } else if is_team {
-        "Direct the team".to_owned()
+    let placeholder = if let Some(team) = &app.team {
+        team.composer_placeholder()
     } else if team_launchpad {
         "Brief the team".to_owned()
     } else if app.ask_other_active || ask_allows_custom {
@@ -123,6 +127,9 @@ pub(crate) fn build_deck_vm(
                 [one, rest @ ..] => format!("{one} +{}", rest.len()),
             }
         }),
+        recipient_flash: app.team.as_ref().and_then(|team| team.recipient_flash_at)
+            .filter(|_| !app.reduced_motion)
+            .map_or(0.0, |start| recipient_flash(app.now_ms.saturating_sub(start))),
         model_effort,
         model_residency: deck_residency(app, &model_name),
         model_name,

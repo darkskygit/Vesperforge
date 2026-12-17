@@ -293,11 +293,21 @@ function modelServer(state) {
         return;
       }
       if (lastUser.includes("TEAM_WORKER_STOP")) {
-        await once(res, "close");
+        const closed = once(res, "close");
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const delta = value => res.write(`data: ${JSON.stringify({
+          id: "publisher", object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: value, finish_reason: null }],
+        })}\n\n`);
+        delta({ role: "assistant", reasoning_content: "Review the release checklist." });
+        if (await Promise.race([state.teamWriteGate.then(() => true), closed.then(() => false)])) {
+          delta({ content: "The publisher is drafting the release notes." });
+        }
+        await closed;
         return;
       }
       const teamScript = lastUser.includes("TEAM_RELEASE_BRIEF") ? [
-        { call: ["start_member", { members: [
+        { think: "Check the release before publishing.", call: ["start_member", { members: [
           { name: "Verifier", role: "Verify the release", brief: "TEAM_WORKER_FAIL" },
           { name: "Publisher", role: "Prepare the release", brief: "TEAM_WORKER_STOP" },
         ] }] },
@@ -438,8 +448,9 @@ async function main() {
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
   const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [] };
-  let failTeamWorker;
+  let failTeamWorker, writeTeamWorker;
   state.teamFailGate = new Promise(resolve => { failTeamWorker = resolve; });
+  state.teamWriteGate = new Promise(resolve => { writeTeamWorker = resolve; });
   const report = [];
   const failures = [];
   const log = line => { report.push(line); console.log(line); };
@@ -2526,6 +2537,23 @@ async function main() {
       return ["团队发布检查", "verifier", "publisher", "Both members are checking the release.",
         "Which release should we publish?", "Ship the build"].every(value => scene.includes(value));
     });
+    await until("Lead stream shows reasoning and its final prose", async () =>
+      (await hits()).some(hit => hit.action === "turn:toggle_work" || hit.action === "turn:toggle_step") &&
+      await hasText("Release options sent."));
+    const publisher = (await api(teamPath)).members.find(member => member.name === "publisher");
+    assert(publisher, "publisher joined the team");
+    await click("team:peek", publisher.session);
+    await until("publisher reasoning streams in the member drawer", () => hit("team:peek_step"));
+    await click("team:peek_tab", "changes");
+    await until("changes empty state belongs to Changes", () => hasText("No changes yet"));
+    await click("team:peek_tab", "activity");
+    await until("Activity restores the publisher trajectory", () => hit("team:peek_step"));
+    writeTeamWorker();
+    await until("publisher's text arrives and reports Writing", async () =>
+      await hasText("The publisher is drafting the release notes.") &&
+      (await api(teamPath)).members.find(member => member.session === publisher.session)?.activity?.kind === "writing");
+    await click("inspector:close");
+    check(!(await hasText("The publisher is drafting the release notes.")), "member prose stays out of the Lead canvas");
     const pickOption = await until("team option ready", async () => (await hits()).find(h =>
       h.action === "team:ask_option" && h.payload.endsWith(":0")));
     await click(pickOption.action, pickOption.payload);
@@ -2563,9 +2591,15 @@ async function main() {
       await hasText("SOLO_ONLY_REFERENCE") && !(await hasText("Which release should we publish?")));
     await evaluate(`(() => {
       window.vfTeamRequests = [];
+      window.vfTeamStreams = new Set();
       const nativeFetch = window.fetch;
       window.fetch = function(input, init) {
-        window.vfTeamRequests.push(new URL(typeof input === "string" ? input : input.url, location.href).pathname);
+        const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+        window.vfTeamRequests.push(path);
+        if (path.endsWith("/events")) {
+          window.vfTeamStreams.add(path);
+          init.signal.addEventListener("abort", () => window.vfTeamStreams.delete(path), { once: true });
+        }
         return nativeFetch.call(this, input, init);
       };
     })()`);
@@ -2586,14 +2620,31 @@ async function main() {
       "team stage has no Tree, Branch, Fork, Rewind or turn detail hits");
     const viewedMember = (await api(teamPath)).members.find(member => !member.lead);
     assert(viewedMember, "the current team has a member to preview");
+    const leadEvents = `/v1/sessions/${createdTeam.lead}/branches/main/events`;
+    await click("team:peek", createdTeam.lead);
+    await until("Lead member preview opened from its existing branch", () => hit("team:peek_tab", "activity"));
+    check((await evaluate("window.vfTeamRequests")).filter(path => path === leadEvents).length === 1,
+      "opening Lead detail reuses its existing live branch");
+    await click("team:message", createdTeam.lead);
+    await until("Message Lead focuses the composer", () => evaluate(
+      'vfObserved.frame?.composer_placeholder === "Message Lead" && document.activeElement?.id === "vf-composer"'));
     await click("team:peek", viewedMember.session);
     check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("nav:") || action === "turn:details"),
       "member preview has no Tree, Branch or turn detail hits");
     await shot("tree-team-isolation");
-    const teamRequests = await evaluate("window.vfTeamRequests");
-    check(!teamRequests.some(path => /\/(?:branches|tree|turns)(?:\/|$)/.test(path)),
-      "opening a team and its member preview issues no Tree, Branch or turn detail requests");
     const memberPath = `/v1/sessions/${viewedMember.session}/branches/main`;
+    await until("exactly one member SSE while its preview is open", () => evaluate(
+      `window.vfTeamStreams.has(${JSON.stringify(memberPath + "/events")}) && window.vfTeamStreams.size === 3`));
+    await click("team:message", viewedMember.session);
+    await until("Message member focuses the composer", () => evaluate(
+      `vfObserved.frame?.composer_placeholder === ${JSON.stringify("Message " + viewedMember.name)} &&
+        document.activeElement?.id === "vf-composer"`));
+    const teamRequests = await evaluate("window.vfTeamRequests");
+    check(!teamRequests.some(path => /\/(?:tree|turns)(?:\/|$)/.test(path)),
+      "opening a team and its member preview issues no Tree or turn detail requests");
+    await click("inspector:tab", "team");
+    await until("returning to the roster releases the member SSE", () => evaluate(
+      `!window.vfTeamStreams.has(${JSON.stringify(memberPath + "/events")}) && window.vfTeamStreams.size === 2`));
     assert.equal((await api(memberPath)).member?.session_uid, viewedMember.session);
     await open({ session: viewedMember.session, branch: "main" });
     await until("read-only member snapshot loaded", () => evaluate(`vfObserved.frame &&

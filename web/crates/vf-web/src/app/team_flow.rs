@@ -30,6 +30,25 @@ pub(crate) struct ArchiveTeam {
 }
 
 impl VfWebApp {
+    pub(crate) fn active_member_peek(&self) -> Option<&str> {
+        if self.address_loading || self.global.route.is_some() || self.team.is_none() {
+            return None;
+        }
+        match &self.right_stage {
+            crate::inspector::RightStageMode::MemberPeek { session_uid } => Some(session_uid),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn load_team_lead_path(&mut self, snap: PathSnapshot) {
+        let before = self.snapshot_marks();
+        self.state.load_path_snapshot(snap);
+        self.state.member_view = None;
+        self.restore_run_telemetry();
+        self.settle_after_load(before, None);
+    }
+
     pub(crate) fn team_preset(&self) -> Option<team::TeamPresetOption> {
         self.team
             .as_ref()
