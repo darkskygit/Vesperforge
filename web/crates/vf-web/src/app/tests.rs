@@ -9596,7 +9596,7 @@ fn plugin_node_targets_preserve_local_focus_and_checkout_cross_session_branches(
             }})).unwrap(),
             doc: std::sync::Arc::new(json!({"node":3,"session":session})), item: None, value: Value::Null,
             input: None, plugin_title: "Assets".into(), target_title: "Index".into(),
-            button_label: None, on_change: None, keep_menu_open: false,
+            button_label: None, disabled: None, on_change: None, keep_menu_open: false,
         };
         app.activate_view_action(action, &mut intents);
         let session = if session.is_empty() { "rich" } else { session };
@@ -9633,7 +9633,7 @@ fn plugin_viewer_uses_attachment_size_labels_and_cached_dimensions() {
         doc: std::sync::Arc::new(json!({"images":[hash,{"blob_hash":"bc".repeat(32),"width":320,"height":200,
             "meta":{"ordinal":2,"provenance":{"cell_label":"Window"}}}],"labels":["Cached",""]})),
         item: None, value: Value::Null, input: None, plugin_title: "Assets".into(),
-        target_title: "Index".into(), button_label: None, on_change: None, keep_menu_open: false,
+        target_title: "Index".into(), button_label: None, disabled: None, on_change: None, keep_menu_open: false,
     };
     app.activate_view_action(action, &mut Vec::new());
     assert_eq!(app.viewer.compare, [0, 1]);
@@ -9657,7 +9657,7 @@ fn plugin_fields_submit_only_changed_text_or_numbers() {
         action: ViewAction::SetLocal { key: "draft".into(), value: None },
         doc: std::sync::Arc::new(Value::Null), item: None, value: Value::Null,
         input: Some(InputKind::Text { multiline: false }),
-        plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None, on_change: None, keep_menu_open: false,
+        plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None, disabled: None, on_change: None, keep_menu_open: false,
     };
     let mut intents = Vec::new();
     app.page_interaction.edit = Some((action.clone(), String::new()));

@@ -101,11 +101,14 @@ struct Scripted {
     submitted: Arc<Mutex<Vec<Value>>>,
     distinct_images: bool,
     adapter_renamed: std::sync::atomic::AtomicBool,
+    // A second image model joins the real-scale catalog.
+    second_model: std::sync::atomic::AtomicBool,
     // One image model, 257 adapter files and square pixel sizes, as a real library has.
     real_scale: bool,
 }
 
 const REAL_SCALE_MODEL: &str = "anima-turbo";
+const REAL_SCALE_SECOND_MODEL: &str = "anima-xl";
 
 /// Pixels for a size request, rounded as the image backend rounds an aspect preset.
 fn fixture_pixels(request: &Value) -> (u64, u64) {
@@ -123,15 +126,17 @@ impl ImageBackend for &Scripted {
 
     fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
         if self.real_scale {
-            return Box::pin(async { Ok(json!([
-                {"id":REAL_SCALE_MODEL,"kind":"image","default":true,"family":"full","image_capabilities":{
+            let image = |id: &str, default: bool| json!({"id":id,"kind":"image","default":default,"family":"full",
+                "image_capabilities":{
                     "operations":["generate"],"steps":{"default":28,"min":1,"max":50},
                     "cfg":{"default":1,"min":0,"max":15},"samplers":["euler","er_sde"],
                     "aspect_presets":["1:1","4:3","3:4","16:9","9:16"],"size_multiple":16,
                     "supports_negative_prompt":true,"supports_loras":true,"weights_digest":"fixture-weights"
-                }},
-                {"id":"upscale-model","kind":"upscale","image_capabilities":{"operations":["upscale"]}}
-            ])) });
+                }});
+            let mut models = vec![image(REAL_SCALE_MODEL, true)];
+            if self.second_model.load(Ordering::Relaxed) { models.push(image(REAL_SCALE_SECOND_MODEL, false)); }
+            models.push(json!({"id":"upscale-model","kind":"upscale","image_capabilities":{"operations":["upscale"]}}));
+            return Box::pin(async move { Ok(Value::Array(models)) });
         }
         Box::pin(async { Ok(json!([
             {"id":"image-model","kind":"image","default":true,"family":"full","image_capabilities":{
@@ -1273,10 +1278,12 @@ const STUDIO_SOURCES: [&str; 9] = ["workbench", "library", "changes", "detail", 
     "image", "delete_preview"];
 
 /// Ordinal `n` of a real-scale run shows the square demo image `f{n - 1}` (hex). A portrait run shows `e0`.
+/// The second model's images after the portrait show `d{n - 18}`.
 fn real_scale_hash(image: &Value) -> String {
     let size = &image["meta"]["result"]["effective"];
     if size["width"].as_u64() < size["height"].as_u64() { return "e0".repeat(32); }
     let ordinal = image["meta"]["ordinal"].as_u64().unwrap_or(0);
+    if ordinal >= 18 { return format!("d{:x}", ordinal - 18).repeat(32); }
     format!("f{:x}", (ordinal.saturating_sub(1)) % 16).repeat(32)
 }
 
@@ -1415,6 +1422,22 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
         let controls = &state["live_state"]["workbench"]["controls"];
         controls["size_choice"] == "Custom" && controls["params"]["height"] == 1400
     }).await;
+    // A second image model ends the single-model view: the gallery offers a model filter and names each group's model.
+    backend.second_model.store(true, Ordering::Relaxed);
+    studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":"lamp","recipe":{
+        "name":"Lamp Study","model":REAL_SCALE_SECOND_MODEL,"prefix":{"positive":"lighthouse lamp"},"params":{"aspect":"1:1"}
+    }})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"lamp"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"prompt","value":"Fog rolls past the lamp"})).await;
+    run_studio(&kernel, &addr, &mut events, &mut serial, "rs-models", 2).await;
+    let models = studio_view(&kernel, &addr, |state| {
+        let latest = &state["recent_media_receipts"][0]["attachments"];
+        state["live_state"]["workbench"]["controls"]["single_model"].is_null()
+            && latest.as_array().is_some_and(|images| images.len() == 2) && latest[0]["meta"]["ordinal"] == 18
+    }).await;
+    assert_eq!(models["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"]["model"],
+        REAL_SCALE_SECOND_MODEL);
+    assert_eq!(models["live_state"]["workbench"]["gallery_models"].as_array().unwrap().len(), 3);
     kernel.shutdown().await;
 
     let overlay = |state: Value, sources: &[&str], media: bool| {
@@ -1435,6 +1458,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     generating["active_tasks"] = tasks;
     overlays.insert("studio_rs_generating".into(), generating);
     overlays.insert("studio_rs_custom".into(), overlay(custom, &["workbench"], false));
+    overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "gallery"], true));
     overlays
 }
 

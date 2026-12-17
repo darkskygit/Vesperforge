@@ -1048,8 +1048,10 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-recipes-offline", "plugin-view-studio-restored",
     "plugin-view-studio-rs-create-adapters", "plugin-view-studio-rs-create-custom", "plugin-view-studio-rs-create-four",
     "plugin-view-studio-rs-create-generating", "plugin-view-studio-rs-create-one", "plugin-view-studio-rs-create-portrait",
+    "plugin-view-studio-rs-create-results-four", "plugin-view-studio-rs-create-results-generating",
+    "plugin-view-studio-rs-create-results-twice",
     "plugin-view-studio-rs-create-twice", "plugin-view-studio-rs-create-two", "plugin-view-studio-rs-gallery",
-    "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
+    "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
     "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-files",
     "plugin-view-studio-rs-library-files-page", "plugin-view-studio-rs-library-files-r12", "plugin-view-studio-slot-menu",
     "plugin-view-studio-untitled", "plugin-view-tabs-overflow",
@@ -1085,7 +1087,7 @@ pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
 ];
 
 // The first image backs the reference fixture. The square ones back the real-scale library, one per ordinal.
-const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 18] = [
+const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 20] = [
     ("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", [896, 1152]),
     ("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0", [1024, 1024]),
     ("f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", [1024, 1024]),
@@ -1104,6 +1106,8 @@ const STUDIO_DEMO_IMAGES: [(&str, [u32; 2]); 18] = [
     ("fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe", [1024, 1024]),
     ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", [1024, 1024]),
     ("e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0", [768, 1024]),
+    ("d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0", [1024, 1024]),
+    ("d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", [1024, 1024]),
 ];
 
 const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
@@ -3557,14 +3561,18 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-image" => ("image", Some(STUDIO_DEMO_IMAGES[0].0.to_owned()), Some("studio_image")),
         "plugin-view-studio-rs-create-one" => ("create", None, Some("studio_rs_one")),
         "plugin-view-studio-rs-create-two" => ("create", None, Some("studio_rs_two")),
-        "plugin-view-studio-rs-create-four" => ("create", None, Some("studio_rs_four")),
-        "plugin-view-studio-rs-create-twice" => ("create", None, Some("studio_rs_twice")),
-        "plugin-view-studio-rs-create-generating" => ("create", None, Some("studio_rs_generating")),
+        "plugin-view-studio-rs-create-four" | "plugin-view-studio-rs-create-results-four" =>
+            ("create", None, Some("studio_rs_four")),
+        "plugin-view-studio-rs-create-twice" | "plugin-view-studio-rs-create-results-twice" =>
+            ("create", None, Some("studio_rs_twice")),
+        "plugin-view-studio-rs-create-generating" | "plugin-view-studio-rs-create-results-generating" =>
+            ("create", None, Some("studio_rs_generating")),
         "plugin-view-studio-rs-create-portrait" => ("create", None, Some("studio_rs_portrait")),
         "plugin-view-studio-rs-create-custom" => ("create", None, Some("studio_rs_custom")),
         "plugin-view-studio-rs-create-adapters" => ("create", None, Some("studio_rs")),
         "plugin-view-studio-rs-gallery" => ("gallery", None, Some("studio_rs")),
         "plugin-view-studio-rs-gallery-two" => ("gallery", None, Some("studio_rs_two")),
+        "plugin-view-studio-rs-gallery-models" => ("gallery", None, Some("studio_rs_models")),
         // The fifth real-scale image is the first of the latest R12 Harbor batch.
         "plugin-view-studio-rs-image-create" | "plugin-view-studio-rs-image-gallery" =>
             ("image", Some(STUDIO_DEMO_IMAGES[5].0.to_owned()), Some("studio_rs_image")),
@@ -3617,6 +3625,9 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         let instance = crate::view_renderer::instance("image-studio", "library", None);
         app.state.set_local_value(&instance, "attached", json!("fixture.safetensors"));
         1100.0
+    } else if scene.starts_with("plugin-view-studio-rs-create-results-") {
+        // A phone page scrolls past the controls to the images.
+        640.0
     } else { scroll };
     app.state.connection = if scene == "plugin-view-studio-recipes-offline" {
         ConnectionStatus::Reconnecting { retry_in_s: 3 }
@@ -4082,7 +4093,9 @@ mod workbench_tests {
             }
             let top: Vec<Rect> = fresh.iter().map(|hash| rect_of(&after, hash)).collect();
             assert!(top.iter().all(|rect| rect.w == top[0].w && rect.h == top[0].h), "{vw}: {top:?}");
-            assert!(older.iter().all(|hash| rect_of(&after, hash).w <= 280.0), "{vw}: older tiles outgrow 280px");
+            let history: Vec<f32> = older.iter().map(|hash| rect_of(&after, hash).w).collect();
+            assert!(history.iter().all(|w| *w == history[0] && *w <= 280.0_f32.min(top[0].w)),
+                "{vw}: older tiles {history:?} differ or outgrow the latest {}px", top[0].w);
             for hash in &older {
                 let rect = rect_of(&before, hash);
                 assert_eq!(rect_of(&after, hash), rect, "{hash} at {vw} moves when the run lands");
@@ -4241,7 +4254,7 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
                     id: "footer/primary".into(), plugin_id: id, instance_id: instance,
                     action: action.clone(), doc, item: None, value: Value::Null,
                     input: None, on_change: None, keep_menu_open: false,
-                    plugin_title, target_title: view.title.clone(), button_label: None,
+                    plugin_title, target_title: view.title.clone(), button_label: None, disabled: None,
                 }, &mut Vec::new());
             }
             _ => {}

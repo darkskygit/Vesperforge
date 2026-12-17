@@ -3513,6 +3513,14 @@ impl ClientState {
             .any(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
     }
 
+    /// Whether a branch has a run that is still running or parked. A stopped or failed run stays in
+    /// `active_runs` for display and must not hold back a new run.
+    pub fn branch_has_live_run(&self, branch_id: &str) -> bool {
+        self.active_runs
+            .get(branch_id)
+            .is_some_and(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
+    }
+
     pub(crate) fn matches_session(&self, session_uid: &str) -> bool {
         self.session.as_ref().is_some_and(|s| s.uid == session_uid)
     }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::{
-    events::KernelCommand,
+    events::{KernelCommand, RunPhase},
     tree::{OpId, SessionAddr},
 };
 
@@ -74,7 +74,7 @@ impl VfWebApp {
             return;
         }
         if let Some(addr) = self.page_run_addr() {
-            if self.state.active_runs.contains_key(&addr.branch)
+            if self.state.branch_has_live_run(&addr.branch)
                 || self.composer.has_pending_send_for(&addr.session, &addr.branch)
                 || self.sending_page_run(&addr.session, &addr.branch)
             {
@@ -217,7 +217,8 @@ impl VfWebApp {
         self.page_runs.retain(|_, run| match run {
             PageRun::Opening(_) => true,
             PageRun::Active { addr, id: Some(id), .. } if addr.session == session.uid => {
-                self.state.active_runs.get(&addr.branch).is_some_and(|run| run.run_id == *id)
+                self.state.active_runs.get(&addr.branch).is_some_and(|run| run.run_id == *id
+                    && matches!(run.phase, RunPhase::Running | RunPhase::Parked))
             }
             PageRun::Active { .. } => false,
         });
@@ -323,7 +324,7 @@ mod tests {
             id: "field".into(), plugin_id: "audio".into(), instance_id: "audio/review/".into(),
             action: submit.clone(), doc: std::sync::Arc::new(json!({"mix":"old"})), item: None,
             value: json!("old"), input: Some(InputKind::Text { multiline: false }),
-            plugin_title: "Audio".into(), target_title: "Review".into(), button_label: None,
+            plugin_title: "Audio".into(), target_title: "Review".into(), button_label: None, disabled: None,
             on_change: Some(submit), keep_menu_open: false,
         };
         let run = ViewButtonAction {
@@ -425,6 +426,97 @@ mod tests {
             if session_uid == "review"));
         app.settle_page_run_closed("review", "main", 2);
         assert_eq!(app.page_run_action("audio/review/"), None);
+    }
+
+    #[test]
+    fn only_a_running_or_parked_run_queues_the_next_page_run() {
+        use crate::state::ActiveRunState;
+        for (phase, live) in [
+            (RunPhase::Running, true), (RunPhase::Parked, true),
+            (RunPhase::Aborted, false), (RunPhase::Failed, false), (RunPhase::Interrupted, false),
+        ] {
+            let mut app = app();
+            pin(&mut app, "review", false);
+            let mut intents = Vec::new();
+            app.start_page_run(run(), &mut intents);
+            app.settle_plugin_run_reply("review", "analyze-1", Some(2), None, false, &mut intents);
+            app.state.active_runs.insert("main".into(), ActiveRunState {
+                run_id: 2, epoch: 1, phase, turn_key: None, resume_turn_key: None, started_ms: 0, elapsed_s: 0,
+                streaming_text: String::new(), streaming_reasoning: String::new(), reasoning_collapsed: false,
+                active_tool_count: 0, progress: None,
+            });
+            app.reconcile_page_runs();
+            assert_eq!(app.page_run_action("audio/review/").is_some(), live, "{phase:?}");
+            intents.clear();
+            let again = PluginRunRequest { op: "analyze-2".into(), instance: "audio/sources/".into(), ..run() };
+            app.start_page_run(again, &mut intents);
+            if live {
+                assert!(intents.is_empty(), "{phase:?}: {intents:?}");
+                assert!(app.composer.front_queued("review", "main").is_some(), "{phase:?}");
+            } else {
+                assert!(matches!(intents.as_slice(), [ClientIntent::RunPluginTool {
+                    command: KernelCommand::RunPluginTool { op, .. }, .. }] if op.0 == "analyze-2"), "{phase:?}: {intents:?}");
+                assert!(app.composer.front_queued("review", "main").is_none(), "{phase:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn run_after_an_edit_is_dropped_when_the_refreshed_view_disables_it() {
+        use crate::app::UiEvent;
+        use crate::app::plugin_pages::PluginRequest;
+        use vf_harness_proto::view::ViewAction;
+        for (mix, runs) in [("new mix", true), ("1000x1400", false)] {
+            let mut app = app();
+            pin(&mut app, "review", false);
+            app.state.plugin_registrations.get_mut("audio").unwrap().views.push(
+                serde_json::from_value(json!({"id":"review","title":"Review","data":{"mix":"state.mix","ready":"state.ready"},
+                    "spec":{"sections":[{"kind":"section"}]}})).unwrap());
+            let (field, mut run) = editor_actions(
+                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+            run.disabled = Some("$doc.ready == false".into());
+            app.page_frame.actions = vec![field, run];
+            app.handle_hit_action("view:edit", "field", &mut Vec::new());
+            app.dispatch_ui_event(UiEvent::EphemeralInput {
+                id: "field".into(), purpose: "plugin-field".into(), text: mix.into(), is_composing: false,
+            });
+            let mut intents = Vec::new();
+            app.handle_hit_action("view:button", "footer/primary", &mut intents);
+            let [ClientIntent::PluginUiCall { op_id, .. }] = intents.as_slice() else { panic!("{intents:?}") };
+            let reply = |kind, request: String, payload: Value| UiEvent::PluginReply {
+                kind, plugin_id: "audio".into(), request, status: 200, payload: payload.to_string(),
+            };
+            let intents = app.dispatch_ui_event(reply(PluginRequest::UiCall, op_id.clone(), json!({"is_error":false})));
+            let [ClientIntent::PluginViewState { request, .. }] = intents.as_slice() else { panic!("{intents:?}") };
+            app.dispatch_ui_event(reply(PluginRequest::ViewState, request.clone(),
+                json!({"plugin_id":"audio","live_state":{"mix":mix,"ready":runs}})));
+            app.prepare_plugin_frame();
+            assert_eq!(app.frame_intents.iter().any(|intent| matches!(intent, ClientIntent::RunPluginTool { .. })), runs, "{mix}");
+            assert!(app.plugin_views.run_after_edit.is_none(), "{mix}");
+        }
+    }
+
+    #[test]
+    fn an_edit_without_a_session_stream_reads_the_view_state_back() {
+        use crate::app::UiEvent;
+        use crate::app::plugin_pages::PluginRequest;
+        use vf_harness_proto::view::ViewAction;
+        for (session, reads_back) in [(false, true), (true, false)] {
+            let mut app = app();
+            if session { pin(&mut app, "review", false); }
+            let (mut field, _) = editor_actions(
+                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+            field.value = json!("new mix");
+            let mut intents = Vec::new();
+            app.activate_view_action(field, &mut intents);
+            let [ClientIntent::PluginUiCall { op_id, .. }] = intents.as_slice() else { panic!("{intents:?}") };
+            let intents = app.dispatch_ui_event(UiEvent::PluginReply {
+                kind: PluginRequest::UiCall, plugin_id: "audio".into(), request: op_id.clone(), status: 200,
+                payload: json!({"is_error":false}).to_string(),
+            });
+            assert_eq!(intents.iter().any(|intent| matches!(intent, ClientIntent::PluginViewState { .. })), reads_back,
+                "session {session}: {intents:?}");
+        }
     }
 
     #[test]

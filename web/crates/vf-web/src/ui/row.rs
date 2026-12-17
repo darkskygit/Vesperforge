@@ -293,6 +293,7 @@ pub(crate) fn tile_columns(width: f32, count: usize, uncapped: bool) -> (usize, 
     let columns = match count {
         1 => 1,
         2 => if width >= 100.0 { 2 } else { 1 },
+        _ if width >= 212.0 => capacity.max(2).min(count),
         _ => capacity.clamp(1, count),
     };
     let width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
@@ -603,6 +604,16 @@ pub(crate) fn canvas_empty(scene: &mut SceneBuilder, pal: &Palette2026, rect: Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_columns_keep_two_columns_on_a_phone_and_leave_wide_layouts_alone() {
+        for count in [2, 3, 4, 8] {
+            assert_eq!(tile_columns(342.0, count, false), (2, 165.0), "{count}");
+        }
+        assert_eq!(tile_columns(200.0, 4, false).0, 1);
+        assert_eq!(tile_columns(740.0, 8, false), (4, 176.0));
+        assert_eq!(tile_columns(1592.0, 8, false).0, 8);
+    }
 
     #[test]
     fn choice_menu_overlaps_its_trigger_when_neither_side_fits() {

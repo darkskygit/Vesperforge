@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vf_harness_proto::{events::{PluginViewPatch, ServiceHealthView}, expr::EvalContext};
+use vf_harness_proto::{events::{PluginViewPatch, ServiceHealthView}, expr::{EvalBudget, EvalContext, eval_expr}};
 
 use super::VfWebApp;
 use crate::{
@@ -168,8 +168,7 @@ impl VfWebApp {
     }
 
     fn plugin_patch_blocked(&self) -> bool {
-        self.page_interaction.edit.as_ref().is_some_and(|(act, _)|
-            act.on_change.is_none() || self.page_interaction.edit_composing)
+        self.page_interaction.edit.is_some() && self.page_interaction.edit_composing
             || self.page_interaction.drag.is_some()
             || self.page_interaction.menu.is_some() && !self.page_frame.live_choice
             || self.plugin_views.overflow || self.plugin_views.confirmation.is_some()
@@ -361,8 +360,9 @@ impl VfWebApp {
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 } else {
                     self.dispatch_coalesced_plugin_call(intents);
+                    let has_run = self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == call.plugin);
                     if self.plugin_views.pending.is_none()
-                        && self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == call.plugin)
+                        && (has_run || self.state.session.is_none() || self.team.is_some())
                     {
                         self.plugin_views.ready.remove(&call.plugin);
                         intents.push(self.request_plugin_view_state(call.session, call.plugin));
@@ -416,9 +416,15 @@ impl VfWebApp {
                 && let Some(view) = self.state.plugin_registrations[&plugin].views.iter().find(|view| view.id == *view_id)
             {
                 run.doc = std::sync::Arc::new(document(&self.state, &plugin, view, param.as_deref()));
-                let mut intents = Vec::new();
-                self.activate_view_action(run, &mut intents);
-                self.frame_intents.extend(intents);
+                let local = self.state.local_states.get(&run.instance_id).cloned().unwrap_or_else(|| json!({}));
+                let ctx = EvalContext { doc: &run.doc, local: &local, item: run.item.as_ref() };
+                if run.disabled.as_deref().is_none_or(|expr|
+                    eval_expr(expr, &ctx, &EvalBudget::default()).ok().and_then(|v| v.as_bool()) != Some(true))
+                {
+                    let mut intents = Vec::new();
+                    self.activate_view_action(run, &mut intents);
+                    self.frame_intents.extend(intents);
+                }
             }
         }
     }
@@ -563,6 +569,47 @@ mod tests {
         let state = &app.state.plugin_view_data["studio"];
         assert_eq!(state["user_docs"]["recipes"]["catalog"]["value"], "portrait");
         assert_eq!(state["workspace_docs"]["recipes"]["catalog"]["value"], "workspace recipe");
+    }
+
+    #[test]
+    fn patches_apply_while_a_number_is_focused_and_wait_only_for_composition() {
+        use crate::view_renderer::{InputKind, ViewButtonAction};
+        for composing in [false, true] {
+            let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+            let mut registration = PluginRegistration { plugin_id: "studio".into(), content_hash: "test".into(), ..Default::default() };
+            registration.views.push(serde_json::from_value(json!({"id":"create","title":"Create","spec":{"sections":[
+                {"kind":"section","children":[{"kind":"item","title":"Image"}]}
+            ]}})).unwrap());
+            app.state.register_plugin_entry(registration);
+            app.right_stage = RightStageMode::PluginPanel { plugin_id: "studio".into(), view_id: "create".into(), param: None };
+            let images = ViewButtonAction {
+                id: "side9/2".into(), plugin_id: "studio".into(), instance_id: "studio/create/".into(),
+                action: serde_json::from_value(json!({"kind":"invoke","tool":"studio.workbench"})).unwrap(),
+                doc: std::sync::Arc::new(Value::Null), item: None, value: json!(4),
+                input: Some(InputKind::Number { min: Some(1.0), max: Some(8.0), step: 1.0, track: None, clearable: false }),
+                on_change: None, keep_menu_open: false, plugin_title: "Image Studio".into(), target_title: "Create".into(),
+                button_label: None, disabled: None,
+            };
+            app.page_interaction.edit = Some((images, "4".into()));
+            app.page_interaction.edit_composing = composing;
+            for (ready, issue) in [(false, "1000x1400 must be a multiple of 16"), (true, "")] {
+                app.queue_plugin_patch(PluginViewPatch { plugin_id: "studio".into(),
+                    live_state: BTreeMap::from([("workbench".into(), json!({"ready":ready,"issue":issue}))]),
+                    ..Default::default() });
+                app.prepare_plugin_frame();
+                let shown = app.state.plugin_view_data.get("studio").map(|data| data["live_state"]["workbench"].clone());
+                if composing {
+                    assert_eq!(shown, None, "a patch replaced the text being composed");
+                } else {
+                    assert_eq!(shown, Some(json!({"ready":ready,"issue":issue})));
+                }
+                assert_eq!(app.page_interaction.edit.as_ref().map(|(act, draft)| (act.id.as_str(), draft.as_str())),
+                    Some(("side9/2", "4")));
+            }
+            app.page_interaction.edit_composing = false;
+            app.prepare_plugin_frame();
+            assert_eq!(app.state.plugin_view_data["studio"]["live_state"]["workbench"], json!({"ready":true,"issue":""}));
+        }
     }
 
     #[test]

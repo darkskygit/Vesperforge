@@ -30,6 +30,7 @@ pub(crate) struct ViewButtonAction {
     pub plugin_title: String,
     pub target_title: String,
     pub button_label: Option<String>,
+    pub disabled: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -362,6 +363,17 @@ fn image_ratio(item: &Value) -> Option<f32> {
     (width > 0.0 && height > 0.0 && ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+/// A tile's declared aspect and the ratio it draws at: the declared aspect, else the
+/// image's own ratio clamped to 2:3 through 3:2.
+fn tile_fit(row: &ViewNode, item: &Value) -> (Option<f32>, f32, f32) {
+    let aspect = match row {
+        ViewNode::Item { aspect, .. } => aspect.as_deref().and_then(image_aspect),
+        _ => None,
+    };
+    let native = image_ratio(item).unwrap_or(1.0);
+    (aspect, native, aspect.unwrap_or_else(|| native.clamp(2.0 / 3.0, 3.0 / 2.0)))
+}
+
 fn attachment_ratio(value: &Value, hash: &str) -> Option<f32> {
     match value {
         Value::Object(fields) => {
@@ -467,7 +479,7 @@ impl Draw<'_, '_> {
             id: id.to_owned(), plugin_id: self.page.plugin.to_owned(), instance_id: self.instance.clone(),
             action: action.clone(), doc: self.doc.clone(), item: item.cloned(), value, input,
             plugin_title: self.plugin_title.into(), target_title: self.item_title.as_ref().unwrap_or(&self.title).clone(),
-            button_label: None, on_change: None, keep_menu_open: false,
+            button_label: None, disabled: None, on_change: None, keep_menu_open: false,
         });
         true
     }
@@ -584,8 +596,19 @@ impl Draw<'_, '_> {
                     let mut right = x + w;
                     for ((j, control), width) in actions.into_iter().zip(widths).rev() {
                         let width = if global_actions && actions_w > w { width * w / actions_w } else { width };
+                        // The last ghost text button puts its text on the right edge, as an unlabelled field
+                        // puts it on the left edge. The face keeps its width, so the touch target does not shrink.
+                        let dx = match control {
+                            ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, .. }
+                                if !card && right == x + w && !action.opens_url() =>
+                            {
+                                let text_w = self.measure.measure_width(&self.text(label, None), TypeRole::Ui.metrics().size, false);
+                                ((width - text_w).max(0.0) * 0.5).min(rect.right() - (x + w))
+                            }
+                            _ => 0.0,
+                        };
                         right -= width;
-                        self.control(control, Rect::new(right, actions_y, width, action_h), &format!("{id}/a{j}"), None);
+                        self.control(control, Rect::new(right + dx, actions_y, width, action_h), &format!("{id}/a{j}"), None);
                         right -= 6.0;
                     }
                     if let Some(control) = lead {
@@ -1013,18 +1036,27 @@ impl Draw<'_, '_> {
                 let any_selected = tiles && groups.iter().flat_map(|(_, rows)| rows).any(|(_, item, node)| {
                     matches!(node, ViewNode::Item { selected, .. } if self.test(selected.as_deref(), Some(item), false))
                 });
+                let hero_tiles = (*layout == ListLayout::HeroTiles).then(|| {
+                    let first = &groups[0].1;
+                    let hero = match first.len() {
+                        1 => (1, rect.w.min(640.0).min(0.70 * self.body.h * tile_fit(first[0].2, first[0].1).2)),
+                        2..=4 if rect.w >= 212.0 => (2, ((rect.w - ui::row::TILE_GAP) * 0.5).min(512.0)),
+                        2..=4 => (1, rect.w),
+                        n => ui::row::tile_columns(rect.w, n, true),
+                    };
+                    let older_max = groups.get(1..).and_then(|g| g.iter().map(|(_, rows)| rows.len()).max()).unwrap_or(1);
+                    let hist_w = ui::row::tile_columns(rect.w, older_max, false).1.min(280.0).min(hero.1);
+                    let hist_cols = (((rect.w + ui::row::TILE_GAP) / (hist_w + ui::row::TILE_GAP)).floor() as usize).max(1);
+                    (hero, (hist_cols, hist_w))
+                });
                 let mut y = rect.y;
                 for (group_index, (group, rows)) in groups.into_iter().enumerate() {
                     let n = rows.len();
-                    let hero = *layout == ListLayout::HeroTiles && group_index == 0;
-                    let (columns, w) = if *layout != ListLayout::HeroTiles {
-                        (columns, w)
-                    } else if hero && (2..=4).contains(&n) {
-                        if rect.w >= 212.0 { (2, ((rect.w - ui::row::TILE_GAP) * 0.5).min(512.0)) }
-                        else { (1, rect.w) }
-                    } else {
-                        let (columns, w) = ui::row::tile_columns(rect.w, n, hero);
-                        (columns, if hero { w } else { w.min(280.0) })
+                    let hero = hero_tiles.is_some() && group_index == 0;
+                    let (columns, w) = match hero_tiles {
+                        Some((hero_size, _)) if hero => hero_size,
+                        Some((_, history)) => history,
+                        None => (columns, w),
                     };
                     if card && group_index > 0 { y += 8.0; }
                     let top = y;
@@ -1057,15 +1089,7 @@ impl Draw<'_, '_> {
                         let cell = Rect::new(x, y, w, rect.h);
                         let id = format!("{id}/{key}");
                         let height = if tiles {
-                            let aspect = match row {
-                                ViewNode::Item { aspect, .. } => aspect.as_deref().and_then(image_aspect),
-                                _ => None,
-                            };
-                            let native = image_ratio(item).unwrap_or(1.0);
-                            let fitted = aspect.unwrap_or_else(|| native.clamp(2.0 / 3.0, 3.0 / 2.0));
-                            let w = if hero && n == 1 {
-                                rect.w.min(640.0).min(0.70 * self.body.h * fitted)
-                            } else { w };
+                            let (aspect, native, fitted) = tile_fit(row, item);
                             let image_h = w / fitted;
                             let h = if !hero && n == 1 && aspect.is_none() { image_h.min(self.body.h * 0.70) } else { image_h };
                             self.tile(row, Rect { w, h, ..cell }, &id, item, aspect.is_some() || fitted == native && h == image_h,
@@ -1523,7 +1547,11 @@ impl Draw<'_, '_> {
                 let off = self.test(disabled.as_deref(), item, false);
                 let action_name = if hittable && !off { "view:button" } else { "" };
                 let enabled = !off && self.bind(id, action, item, Value::Null, None);
-                if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
+                if enabled {
+                    let act = self.frame.actions.last_mut().unwrap();
+                    act.button_label = Some(label.clone());
+                    act.disabled = disabled.clone();
+                }
                 let kind = if primary || id == "footer/primary" && *variant != ButtonVariant::Ghost { ButtonKind::Primary }
                     else if icon.is_some() || *variant == ButtonVariant::Ghost { ButtonKind::Ghost }
                     else { ButtonKind::Secondary };
@@ -2145,7 +2173,7 @@ mod tests {
         ];
         for (count, width, expected_widths) in [
             (0, 1440.0, vec![]), (1, 1440.0, vec![360.0]), (2, 1440.0, vec![280.0, 280.0]),
-            (3, 640.0, vec![189.5, 189.5, 189.5]), (3, 390.0, vec![280.0, 280.0, 280.0]),
+            (3, 640.0, vec![189.5, 189.5, 189.5]), (3, 390.0, vec![165.0, 165.0, 165.0]),
         ] {
             app.state.plugin_view_data.insert("studio".into(), json!({"recent_records":{"images":&fixtures[..count]}}));
             let height = if width == 390.0 { 1_500.0 } else { 700.0 };
@@ -2169,7 +2197,7 @@ mod tests {
                 assert!((image.h - expected_h).abs() <= 1.0);
             }
             if count >= 2 {
-                if width == 390.0 { assert!(images[1].0.y > images[0].0.bottom()); }
+                if width == 390.0 { assert!(images[1].0.y == images[0].0.y && images[2].0.y > images[0].0.bottom()); }
                 else { assert_eq!(images[1].0.x - images[0].0.right(), 12.0); }
             }
         }
@@ -2820,6 +2848,58 @@ mod tests {
             if let Some(tile) = tiles.get(count) {
                 assert_eq!(tile.w, (width - 48.0_f32).min(280.0));
             }
+        }
+        // Older groups share one tile width that never outgrows the latest group's tiles.
+        for (width, older, latest_w, history_w) in [
+            (432.0, vec![1], 186.0, 186.0), (788.0, vec![1], 176.0, 176.0), (1640.0, vec![1, 2, 4], 308.8, 280.0),
+            (788.0, vec![1, 2, 4], 176.0, 176.0),
+        ] {
+            let latest = if width == 432.0 { 4 } else { 5 };
+            let groups: Vec<usize> = std::iter::once(latest).chain(older.iter().copied()).collect();
+            let images: Vec<_> = groups.iter().enumerate().flat_map(|(g, &n)| (0..n).map(move |i| json!({
+                "title":format!("#{g}-{i}"),"hash":format!("{:064x}", g * 16 + i),"width":1024,"height":1024,
+                "group":format!("Run {g}"),
+            }))).collect();
+            app.state.plugin_view_data.insert("studio".into(), json!({"recent_records":{"images":images}}));
+            let scene = draw_page(&mut app, view.clone(), false, width, 3000.0, true);
+            let widths: Vec<f32> = scene.commands.iter().filter_map(|command| match command {
+                DrawCommand::Image { rect, .. } => Some(rect.w), _ => None,
+            }).collect();
+            assert_eq!(widths.len(), groups.iter().sum::<usize>());
+            assert!(widths[..latest].iter().all(|w| (w - latest_w).abs() <= 0.5), "{width}: {widths:?}");
+            assert!(widths[latest..].iter().all(|w| (w - history_w).abs() <= 0.5 && *w <= widths[0]), "{width}: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn trailing_ghost_section_action_ends_its_text_on_the_section_edge() {
+        let set = json!({"kind":"set_local","key":"compare"});
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"results","title":"Results","spec":{"sections":[
+                {"kind":"section","title":"Results","actions":[
+                    {"kind":"button","label":"Compare","variant":"ghost","action":set}],
+                 "children":[{"kind":"image","src":"ab".repeat(32),"aspect":"1:1"}]},
+                {"kind":"section","title":"Saved","actions":[{"kind":"button","label":"Compare","action":set}],
+                 "children":[{"kind":"image","src":"cd".repeat(32),"aspect":"1:1"}]}
+            ]}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let measure = CachedTextMeasurer::new();
+        let text_w = measure.measure_width("Compare", TypeRole::Ui.metrics().size, false);
+        for width in [390.0, 1024.0, 1440.0] {
+            let scene = draw_page(&mut app, view.clone(), false, width, 1600.0, true);
+            let hit = |payload: &str| scene.hit_regions.iter()
+                .find(|hit| hit.payload == payload && hit.action == "view:button").unwrap().rect;
+            // The plain button's face ends on the section edge.
+            let edge = hit("s1/a0").right();
+            let ghost = scene.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Text { text, x, .. } if text == "Compare" => Some(*x),
+                _ => None,
+            }).unwrap();
+            assert!((ghost + text_w * 0.5 - edge).abs() < 0.01, "{width}: text ends at {} not {edge}", ghost + text_w * 0.5);
+            let target = hit("s0/a0");
+            assert!(target.right() <= width, "{width}: {target:?}");
+            if width == 390.0 { assert!(target.w >= 44.0 && target.h >= 44.0, "{target:?}"); }
         }
     }
 
