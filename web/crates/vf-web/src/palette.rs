@@ -2,7 +2,7 @@ use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder,
+    FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder, TextAlign,
 };
 use vf_gpui::text::TextMeasurer;
 
@@ -14,7 +14,7 @@ use crate::tokens::{
     HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
     format_relative_time, truncate_end,
 };
-use crate::ui::{Keycaps, MetaOverflow, block_hits, hit, match_label, match_spans, meta_row};
+use crate::ui::{KEYCAP_H, Keycaps, MetaOverflow, block_hits, hit, match_label, match_spans, meta_row};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PaletteGroup {
@@ -503,7 +503,7 @@ fn draw_message_row(
     let time = format_relative_time(hit.updated_ms, now_ms);
     if !time.is_empty() {
         let tw = measurer.measure_width(&time, meta_tm.size, true);
-        scene.text(right - tw, rcy - meta_tm.line_height * 0.5, &time, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &time, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
         right -= tw + 6.0;
     }
     if hit.archived {
@@ -513,7 +513,7 @@ fn draw_message_row(
     if !narrow && !hit.session_title.trim().is_empty() {
         let title = truncate_end(measurer, hit.session_title.trim(), lbl_tm.size, false, 140.0);
         let tw = measurer.measure_width(&title, lbl_tm.size, false);
-        scene.text(right - tw, rcy - lbl_tm.line_height * 0.5, &title, pal.fg3, lbl_tm.size, lbl_tm.line_height, false, FontWeight::Regular, false, None);
+        crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &title, pal.fg3, lbl_tm, FontWeight::Regular, TextAlign::Right);
         right -= tw + 12.0;
     }
 
@@ -847,9 +847,9 @@ fn draw_local_row(
     // Optional capability tag (`image`)
     if let Some(tag) = &m.item.tag {
         rx_text += 10.0;
-        let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
-        let tag_rect = Rect::new(rx_text, rcy - 9.0, tw, 18.0);
-        crate::ui::chip::chip(scene, pal, tag_rect, tag, None, crate::ui::chip::ChipTone::Neutral);
+        let style = crate::ui::BadgeStyle::new(pal.fg2, meta_tm).fill(pal.sel);
+        let tw = crate::ui::badge_width(measurer, tag, style);
+        crate::ui::badge(scene, measurer, Rect::new(rx_text, row.y, tw, row.h).centered(tw, 18.0), tag, style);
     }
 
     // Right side: residency (`● hot ↵` / `⌥↵ warm  ○ cold`) or date
@@ -858,41 +858,19 @@ fn draw_local_row(
         match residency {
             ModelResidency::Hot { .. } => {
                 if is_sel && warm_key.is_some() {
-                    let kw = measurer.measure_width("↵", meta_tm.size, true) + 10.0;
-                    let kr = Rect::new(right_cursor - kw, rcy - 8.5, kw, 17.0);
+                    let kw = crate::ui::keycap_width(measurer, "↵");
+                    let kr = Rect::new(right_cursor - kw, rcy - KEYCAP_H * 0.5, kw, KEYCAP_H);
                     crate::ui::keycap(scene, pal, kr, "↵", crate::ui::KeycapStyle::Default);
                     right_cursor = kr.x - 7.0;
                 }
                 let hot_w = measurer.measure_width("hot", meta_tm.size, true);
-                scene.text(
-                    right_cursor - hot_w,
-                    rcy - meta_tm.line_height * 0.5,
-                    "hot",
-                    pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), "hot", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
                 let dot_x = right_cursor - hot_w - 11.0;
                 scene.fill_rect(Rect::new(dot_x, rcy - 3.0, 6.0, 6.0), pal.green, crate::tokens::capsule_radius(6.0));
             }
             ModelResidency::Cold => {
                 let cold_w = measurer.measure_width("cold", meta_tm.size, true);
-                scene.text(
-                    right_cursor - cold_w,
-                    rcy - meta_tm.line_height * 0.5,
-                    "cold",
-                    pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), "cold", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
                 let dot_x = right_cursor - cold_w - 11.0;
                 scene.stroke_rect(
                     Rect::new(dot_x, rcy - 3.0, 6.0, 6.0),
@@ -904,45 +882,20 @@ fn draw_local_row(
                 let warm_tm = TypeRole::Meta.metrics();
                 let warm_x = dot_x - 10.0 - measurer.measure_width("warm", warm_tm.size, false);
                 if let Some(warm_key) = warm_key {
-                    let key_w = measurer.measure_width(warm_key, meta_tm.size, true) + 10.0;
-                    let key = Rect::new(warm_x - 5.0 - key_w, rcy - 8.5, key_w, 17.0);
+                    let key_w = crate::ui::keycap_width(measurer, warm_key);
+                    let key = Rect::new(warm_x - 5.0 - key_w, rcy - KEYCAP_H * 0.5, key_w, KEYCAP_H);
                     crate::ui::keycap(scene, pal, key, warm_key, crate::ui::KeycapStyle::Default);
                 }
-                scene.text(warm_x, rcy - warm_tm.line_height * 0.5, "warm", pal.fg3,
-                     warm_tm.size, warm_tm.line_height, false, FontWeight::Regular, false, None);
+                crate::ui::label_in(scene, Rect::new(warm_x, row.y, row.right() - (warm_x), row.h), "warm", pal.fg3, warm_tm, FontWeight::Regular, TextAlign::Left);
             }
             ModelResidency::Loading { percent: None } => {}
             ModelResidency::Loading { percent: Some(percent) } => {
                 let pct = format!("{:.0}%", percent);
-                let pw = measurer.measure_width(&pct, meta_tm.size, true);
-                scene.text(
-                    right_cursor - pw,
-                    rcy - meta_tm.line_height * 0.5,
-                    &pct,
-                    pal.progress,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), &pct, pal.progress, meta_tm, FontWeight::Regular, TextAlign::Right);
             }
         }
     } else if let Some(rm) = &m.item.right_meta {
-        let rw = measurer.measure_width(rm, meta_tm.size, true);
-        scene.text(
-            right_cursor - rw,
-            rcy - meta_tm.line_height * 0.5,
-            rm,
-            pal.fg3,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), rm, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
     }
 }
 

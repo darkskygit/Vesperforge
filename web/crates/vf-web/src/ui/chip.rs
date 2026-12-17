@@ -3,44 +3,12 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::Color;
 
-use crate::layout_row::{CHIP_GAP, ICON_BOX_16};
+use crate::layout_row::CHIP_GAP;
 use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole};
 
 use super::{ButtonHit, hit, hit_id};
 
 pub(crate) const CHIP_H: f32 = 22.0;
-
-#[derive(Clone, Copy)]
-pub(crate) enum ChipTone {
-    Neutral,
-    Warning,
-}
-
-pub(crate) fn chip(
-    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
-    leading: Option<IconId>, tone: ChipTone,
-) {
-    let (fill, ink) = match tone {
-        ChipTone::Neutral => (pal.sel, pal.fg2),
-        ChipTone::Warning => (pal.amber_bg, pal.amber),
-    };
-    scene.fill_rect(rect, fill, R_CHIP);
-    let mut x = rect.x + if matches!(tone, ChipTone::Warning) { 9.0 } else { 5.0 };
-    if let Some(icon) = leading {
-        let icon_x = if text.is_empty() { rect.x + (rect.w - ICON_BOX_16) * 0.5 } else { x };
-        let icon_y = rect.y + (rect.h - ICON_BOX_16) * 0.5;
-        scene.icon(icon, Rect::new(icon_x, icon_y, ICON_BOX_16, ICON_BOX_16), ink, ICON_STROKE);
-        x += ICON_BOX_16 + CHIP_GAP;
-    }
-    if !text.is_empty() {
-        let (tm, weight) = match tone {
-            ChipTone::Neutral => (TypeRole::mono_meta(), FontWeight::Regular),
-            ChipTone::Warning => (TypeRole::Ui.metrics(), FontWeight::Medium),
-        };
-        scene.text(x, rect.y + (rect.h - tm.line_height) * 0.5, text, ink, tm.size,
-            tm.line_height, tm.mono, weight, false, None);
-    }
-}
 
 pub(crate) fn value_chip(
     scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, emphasized: bool,
@@ -132,6 +100,12 @@ pub struct BadgeStyle {
 
 const BADGE_PAD: f32 = 6.0;
 const BADGE_ICON: f32 = 12.0;
+/// An icon-only badge keeps the icon at full size: it is the whole message.
+const BADGE_ICON_ALONE: f32 = 16.0;
+
+fn badge_icon_size(text: &str) -> f32 {
+    if text.is_empty() { BADGE_ICON_ALONE } else { BADGE_ICON }
+}
 const BADGE_GAP: f32 = 4.0;
 
 impl BadgeStyle {
@@ -156,7 +130,7 @@ impl BadgeStyle {
     }
 
     fn content_width(&self, measurer: &dyn TextMeasurer, text: &str) -> f32 {
-        let icon = self.icon.map_or(0.0, |_| BADGE_ICON + if text.is_empty() { 0.0 } else { BADGE_GAP });
+        let icon = self.icon.map_or(0.0, |_| badge_icon_size(text) + if text.is_empty() { 0.0 } else { BADGE_GAP });
         icon + measurer.measure_weighted(text, self.tm.size, self.tm.mono, self.weight)
     }
 }
@@ -168,6 +142,7 @@ pub fn badge_width(measurer: &dyn TextMeasurer, text: &str, style: BadgeStyle) -
 
 /// Draws a badge with its content centered in `rect` on both axes.
 pub fn badge(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, rect: Rect, text: &str, style: BadgeStyle) {
+    let rect = rect.snap(scene.dpr());
     if let Some(fill) = style.fill {
         scene.fill_rect(rect, fill, R_CHIP);
     }
@@ -181,8 +156,9 @@ pub fn badge(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, rect: Rect, 
         InlineRow::new(rect, BADGE_PAD, BADGE_PAD, BADGE_GAP)
     };
     if let Some(icon) = style.icon {
-        let slot = row.take_left(BADGE_ICON);
-        scene.icon(icon, slot.centered(BADGE_ICON, BADGE_ICON), style.ink, ICON_STROKE);
+        let side = badge_icon_size(text);
+        let slot = row.take_left(side);
+        scene.icon(icon, slot.centered(side, side), style.ink, ICON_STROKE);
     }
     if !text.is_empty() {
         super::label_in(scene, row.rest(), text, style.ink, style.tm, style.weight, TextAlign::Center);
@@ -224,6 +200,24 @@ pub const TOPBAR_PILL_H: f32 = 26.0;
 const PILL_PAD: f32 = 9.0;
 const PILL_ICON: f32 = 16.0;
 
+/// Width an icon takes in a pill row. A narrow glyph such as the diff mark leaves blank columns
+/// in its 16px box, so its slot is the width of its ink and the box is drawn centered on the slot.
+fn pill_icon_slot_w(id: IconId) -> f32 {
+    match id {
+        // The diff mark draws only the middle of its box, so it takes a narrower slot.
+        IconId::Diff => 12.0,
+        _ => PILL_ICON,
+    }
+}
+
+/// Horizontal extent of an icon's ink in a pill row: its slot, centered on the drawn box.
+#[cfg(test)]
+pub(crate) fn pill_icon_ink(id: IconId, rect: Rect) -> (f32, f32) {
+    let half = pill_icon_slot_w(id).min(rect.w) * 0.5;
+    let cx = rect.x + rect.w * 0.5;
+    (cx - half, cx + half)
+}
+
 /// One visible part of a top bar pill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PillPart<'a> {
@@ -235,7 +229,8 @@ pub enum PillPart<'a> {
 fn pill_part_width(measurer: &dyn TextMeasurer, part: &PillPart<'_>) -> f32 {
     let tm = TypeRole::mono_meta();
     match part {
-        PillPart::Icon { .. } | PillPart::Spinner { .. } => PILL_ICON,
+        PillPart::Icon { id, .. } => pill_icon_slot_w(*id),
+        PillPart::Spinner { .. } => PILL_ICON,
         PillPart::Text { text, .. } => measurer.measure_width(text, tm.size, true),
     }
 }
@@ -255,7 +250,7 @@ pub fn topbar_pill_width(measurer: &dyn TextMeasurer, parts: &[PillPart<'_>]) ->
 pub fn topbar_pill(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, rect: Rect,
     parts: &[PillPart<'_>], id: &str, active: bool) {
     chip_frame(scene, pal, rect, id, active);
-    let frame = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
+    let frame = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H).snap(scene.dpr());
     let mut row = InlineRow::centered(frame, pill_content_width(measurer, parts), CHIP_GAP);
     let tm = TypeRole::mono_meta();
     for part in parts {
@@ -286,7 +281,10 @@ mod tests {
                 let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
                 Some((left, left + w, y + line_height * 0.5))
             }
-            DrawCommand::Icon { rect, .. } => Some((rect.x, rect.x + rect.w, rect.y + rect.h * 0.5)),
+            DrawCommand::Icon { id, rect, .. } => {
+                let (left, right) = pill_icon_ink(*id, *rect);
+                Some((left, right, rect.y + rect.h * 0.5))
+            }
             DrawCommand::Spinner { cx, cy, radius, .. } => Some((cx - radius, cx + radius, *cy)),
             _ => None,
         }).collect()
@@ -318,7 +316,7 @@ mod tests {
                         let rect = Rect::new(20.0, 10.0, w + extra, 20.0);
                         let mut scene = SceneBuilder::new(300.0, 100.0, dpr);
                         badge(&mut scene, &measure, rect, "passed", style);
-                        assert_centered("badge", &scene.finish(), &measure, rect);
+                        assert_centered("badge", &scene.finish(), &measure, rect.snap(dpr));
                     }
                 }
 
@@ -344,10 +342,30 @@ mod tests {
                     let rect = Rect::new(100.0, 7.0, w, TOPBAR_PILL_H);
                     let mut scene = SceneBuilder::new(300.0, 100.0, dpr);
                     topbar_pill(&mut scene, &pal, &measure, rect, &parts[..shown], "topbar:changes", false);
-                    assert_centered("pill", &scene.finish(), &measure, rect);
+                    assert_centered("pill", &scene.finish(), &measure, rect.snap(dpr));
                 }
             }
         }
+    }
+
+    #[test]
+    fn icon_only_badges_keep_a_full_size_icon() {
+        let measure = CachedTextMeasurer::new();
+        let pal = Palette2026::light();
+        let style = BadgeStyle::new(pal.amber, TypeRole::Ui.metrics()).fill(pal.amber_bg).icon(IconId::Warning);
+        for (text, side) in [("", BADGE_ICON_ALONE), ("Full access", BADGE_ICON)] {
+            let rect = Rect::new(10.0, 10.0, badge_width(&measure, text, style), CHIP_H);
+            let mut scene = SceneBuilder::new(200.0, 60.0, 2.0);
+            badge(&mut scene, &measure, rect, text, style);
+            let frame = scene.finish();
+            let icon = frame.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Icon { rect, .. } => Some(*rect),
+                _ => None,
+            }).expect("badge icon");
+            assert_eq!((icon.w, icon.h), (side, side), "{text:?}");
+            assert_centered("badge", &frame, &measure, rect);
+        }
+        assert_eq!(badge_width(&measure, "", style), 28.0, "the icon-only badge keeps its 28px face");
     }
 
     #[test]

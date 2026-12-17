@@ -92,7 +92,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, LayerId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::jobs::JobStatus;
 
@@ -240,36 +240,14 @@ pub(crate) fn render(
         if touch || !hovered {
             let elapsed = elapsed_text(elapsed_ms(job, wall_ms));
             let ew = measurer.measure_width(&elapsed, meta.size, true);
-            scene.text(
-                right - ew,
-                cy - meta.line_height * 0.5,
-                &elapsed,
-                pal.fg3,
-                meta.size,
-                meta.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &elapsed, pal.fg3, meta, FontWeight::Regular, TextAlign::Right);
             right -= ew + 8.0;
         }
         let command_x = row.x + 26.0;
         let command_w = (right - command_x).max(0.0);
         let command =
             crate::perm_rules::truncate_middle(measurer, &job.command, mono.size, true, command_w);
-        scene.text(
-            command_x,
-            cy - mono.line_height * 0.5,
-            command,
-            pal.fg1,
-            mono.size,
-            mono.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            Some(command_w),
-        );
+        crate::ui::label_in(scene, Rect::new(command_x, row.y, command_w, row.h), command, pal.fg1, mono, FontWeight::Regular, TextAlign::Left);
         y = row.bottom();
     }
     if all {
@@ -290,18 +268,7 @@ pub(crate) fn render(
             "",
             HitHoverStyle::Solid { radius: R_CHIP },
         );
-        scene.text(
-            button.x + 8.0,
-            y + (row_h - tm.line_height) * 0.5,
-            label,
-            pal.fg1,
-            tm.size,
-            tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+crate::ui::label_in(scene, button, label, pal.fg1, tm, FontWeight::Regular, TextAlign::Center);
     }
     if max_scroll > 0.0 { scene.pop_clip(); }
     scene.set_layer(layer);

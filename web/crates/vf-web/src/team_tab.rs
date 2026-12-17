@@ -1,5 +1,5 @@
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::team::TeamPatchState;
 
@@ -68,16 +68,9 @@ pub(crate) fn render(
         if card.is_lead {
             let tag_x =
                 title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
-            scene.fill_rect(Rect::new(tag_x, y + 7.0, 33.0, 18.0), pal.sel, crate::tokens::R_CHIP - 2.0);
-            label(
-                scene,
-                Rect::new(tag_x + 4.0, y + 7.0, 29.0, 18.0),
-                "lead",
-                pal.fg2,
-                TypeRole::Meta.metrics().size,
-                true,
-                false,
-            );
+            let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::mono_meta()).fill(pal.sel);
+            let tag_w = crate::ui::badge_width(measure, "lead", style);
+            crate::ui::badge(scene, measure, Rect::new(tag_x, y + 7.0, tag_w, 18.0), "lead", style);
         }
         if show_buttons && !team.snapshot.archived {
             let right = row.right() - 5.0;
@@ -445,6 +438,7 @@ pub(crate) fn preview_header(
             button(
                 scene,
                 pal,
+                measure,
                 Rect::new(patch_right, patch_y - 12.0, 54.0, 24.0),
                 "Apply",
                 "team:apply_patch",
@@ -535,7 +529,7 @@ pub(crate) fn preview_header(
     }
     let top = title.bottom() + if subbar { 40.0 } else { 0.0 };
     let speed = team.snapshot.members.iter().find(|m| m.session == uid).and_then(|m| m.speed);
-    speed.map_or(top, |speed| member_speed(scene, pal, measure, speed, Rect::new(body.x, top, body.w, MEMBER_SPEED_H)))
+    speed.map_or(top, |speed| member_speed(scene, pal, speed, Rect::new(body.x, top, body.w, MEMBER_SPEED_H)))
 }
 
 /// Height of a member's `Prefill` and `Decode` rows under the detail header.
@@ -546,7 +540,6 @@ const MEMBER_SPEED_H: f32 = 53.0;
 fn member_speed(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
-    measure: &dyn TextMeasurer,
     speed: vf_harness_proto::session::SpeedTotals,
     r: Rect,
 ) -> f32 {
@@ -555,10 +548,10 @@ fn member_speed(
     let cells = crate::deck_popovers::speed_cells(Some(speed));
     for (row, (label, value)) in ["Prefill", "Decode"].iter().zip(&cells).enumerate() {
         let y = r.y + 9.0 + 18.0 * row as f32;
-        scene.text(r.x + 16.0, y, *label, pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-        let w = measure.measure_width(value, meta_tm.size, true);
+        let line = Rect::new(r.x + 16.0, y, r.w - 32.0, label_tm.line_height);
+        crate::ui::label_in(scene, line, *label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
         let fg = if value == crate::deck_popovers::NO_SPEED { pal.fg3 } else { pal.fg1 };
-        scene.text(r.right() - 16.0 - w, y, value.as_str(), fg, meta_tm.size, label_tm.line_height, true, FontWeight::Regular, false, None);
+        crate::ui::label_in(scene, line, value.as_str(), fg, meta_tm, FontWeight::Regular, TextAlign::Right);
     }
     crate::menu::menu_separator(scene, pal, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), r.bottom() - 5.0);
     r.bottom()
@@ -627,10 +620,16 @@ pub(crate) fn changes(
     }
 }
 
+/// Natural width of a confirmation button, measured at the medium weight it draws with.
+fn confirm_width(measure: &dyn TextMeasurer, text: &str) -> f32 {
+    crate::ui::ButtonSpec::new(crate::ui::ButtonKind::Secondary.style(), text).weight(FontWeight::Medium).width(measure)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn button(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
+    measure: &dyn TextMeasurer,
     rect: Rect,
     text: &str,
     action: &str,
@@ -638,13 +637,12 @@ fn button(
     primary: bool,
     enabled: bool,
 ) {
-    use crate::ui::{ButtonHit, ButtonKind, button_face};
+    use crate::ui::{ButtonHit, ButtonKind, ButtonSpec};
     let kind = if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
     let mut style = kind.style().disabled(!enabled);
     if rect.h < 28.0 { style = style.compact(); }
-    let (face, fg) = button_face(scene, pal, rect, style,
+    ButtonSpec::new(style, text).weight(FontWeight::Medium).render(scene, pal, measure, rect,
         Some(ButtonHit { target: Some(rect), ..ButtonHit::new(action, payload) }));
-    scene.label(face, text, fg, TypeRole::Ui.metrics().size, false, FontWeight::Medium, vf_gpui::scene::TextAlign::Center);
 }
 
 pub(crate) fn confirmation(
@@ -724,29 +722,24 @@ pub(crate) fn confirmation(
     let y = card.bottom() - 42.0;
     let mut right = card.right() - 14.0;
     if let Some(retire) = retire {
+        use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
         let cap = keys.chord("Mod+Enter");
-        let text = if keys.hide_shortcuts || width < 380.0 {
-            "Apply and retire".to_owned()
-        } else {
-            format!("Apply and retire  {cap}")
-        };
-        let wide = measure.measure_width(&text, TypeRole::Ui.metrics().size, false) + 16.0;
+        let enabled = !retire.conflict && !retire.pending;
+        let apply = ButtonSpec::new(ButtonKind::Primary.style().disabled(!enabled), "Apply and retire")
+            .weight(FontWeight::Medium);
+        let apply = if keys.hide_shortcuts || width < 380.0 { apply } else { apply.trailing(ButtonTrailing::Keycap(&cap)) };
+        let wide = apply.width(measure);
         right -= wide;
+        let apply_rect = Rect::new(right, y, wide, 28.0);
+        apply.render(scene, pal, measure, apply_rect,
+            Some(ButtonHit { target: Some(apply_rect), ..ButtonHit::new("team:retire_apply", "") }));
+        let discard_w = confirm_width(measure, "Discard and retire");
+        right -= discard_w + 6.0;
         button(
             scene,
             pal,
-            Rect::new(right, y, wide, 28.0),
-            &text,
-            "team:retire_apply",
-            "",
-            true,
-            !retire.conflict && !retire.pending,
-        );
-        right -= 134.0;
-        button(
-            scene,
-            pal,
-            Rect::new(right, y, 128.0, 28.0),
+            measure,
+            Rect::new(right, y, discard_w, 28.0),
             "Discard and retire",
             "team:retire_discard",
             "",
@@ -759,11 +752,12 @@ pub(crate) fn confirmation(
         } else {
             "Archive"
         };
-        let w = measure.measure_width(text, TypeRole::Ui.metrics().size, false) + 22.0;
+        let w = confirm_width(measure, text);
         right -= w;
         button(
             scene,
             pal,
+            measure,
             Rect::new(right, y, w, 28.0),
             text,
             "team:archive_confirm",
@@ -772,11 +766,12 @@ pub(crate) fn confirmation(
             true,
         );
     }
-    right -= 72.0;
-    let cancel = Rect::new(right, y, 66.0, 28.0);
+    right -= confirm_width(measure, "Cancel") + 6.0;
+    let cancel = Rect::new(right, y, confirm_width(measure, "Cancel"), 28.0);
     button(
         scene,
         pal,
+        measure,
         cancel,
         "Cancel",
         "team:confirm_cancel",

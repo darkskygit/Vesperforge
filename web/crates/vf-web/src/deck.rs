@@ -1,6 +1,6 @@
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
@@ -10,10 +10,13 @@ use crate::deck_popovers::{
 use crate::launchpad::ModelResidency;
 use crate::pulse::{PulseState, render_pulse_bar};
 use crate::tokens::{
-    HAIRLINE, DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
+    DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
     RectExt, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, button_face, icon_button};
+use crate::ui::{
+    ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, button_face, icon_button,
+    keycap_width, label_in,
+};
 use crate::ui::{Keycaps, block_hits};
 
 /// Inputs needed to render the unified 2026 Command Deck.
@@ -67,6 +70,11 @@ pub struct DeckViewModel {
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
 }
+
+/// Gap between the parts of a regular button, the room a label adds besides its own width.
+const LABEL_GAP: f32 = 6.0;
+/// Width of the context ruler button.
+const RULER_W: f32 = 50.0;
 
 /// `handing_off` fills the ruler in `accent` while a requested hand off is written.
 pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, used: f32, handoff: f32, handing_off: bool) {
@@ -249,7 +257,6 @@ pub(crate) fn render_command_deck_with_pointer(
     let button_y = ctl.y + if coarse { 0.0 } else { 2.0 };
     let cy = button_y + button_h * 0.5;
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let mut lx = ctl.x + 6.0;
 
     // `[+]` attach button (`28x28`)
@@ -262,47 +269,55 @@ pub(crate) fn render_command_deck_with_pointer(
         lx = plus_r.right() + 2.0;
     }
 
+    let ghost = ButtonKind::Ghost.style();
     if let Some(rcpt) = &vm.recipient_label {
-        let icon_w = if vm.reply_bound { 17.0 } else { 0.0 };
         let max_w = if narrow { 146.0 } else { 248.0 };
-        let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - 34.0 - icon_w);
-        let rw = 34.0 + icon_w + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
-        let rr = Rect::new(lx, button_y, rw, button_h);
         let non_lead = !vm.reply_bound && rcpt != "@Lead";
         let label_ink = if non_lead { pal.accent_ink } else { pal.fg1 };
-        if vm.reply_bound {
-            let mut reply_palette = *pal;
-            reply_palette.sel = pal.accent_soft;
-            button_face(scene, &reply_palette, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
-                Some(control_hit("team:cancel_reply", rr).tip("Cancel reply", None)));
-            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.active, ICON_STROKE);
-            scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-        } else {
-            let flash = vm.recipient_flash;
-            let mut recipient_palette = *pal;
-            let selected = non_lead || flash > 0.0;
-            if non_lead {
-                recipient_palette.sel = pal.accent_soft;
-            } else if flash > 0.0 {
-                recipient_palette.sel = pal.accent_soft.faded(flash);
-            }
-            let style = ButtonStyle { selected, ..ButtonKind::Ghost.style() };
-            button_face(scene, if selected { &recipient_palette } else { pal }, rr, style,
-                Some(control_hit("team:recipient_menu", rr)));
-            scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0),
-                if non_lead { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
-            menu_anchor = Some((DeckMenuKind::Recipient, rr));
+        let flash = vm.recipient_flash;
+        let selected = vm.reply_bound || non_lead || flash > 0.0;
+        let mut recipient_palette = *pal;
+        if vm.reply_bound || non_lead {
+            recipient_palette.sel = pal.accent_soft;
+        } else if flash > 0.0 {
+            recipient_palette.sel = pal.accent_soft.faded(flash);
         }
-        scene.text(rr.x + 8.0 + icon_w, cy - ui_tm.line_height * 0.5, &label, label_ink, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        let base = ButtonSpec::new(ButtonStyle { selected, ..ghost }, "").ink(label_ink).weight(FontWeight::Medium);
+        let base = if vm.reply_bound {
+            base.leading(ButtonLeading::Icon { id: IconId::Reply, color: Some(pal.active), size: 12.0 })
+                .trailing(ButtonTrailing::Icon { id: IconId::X, color: Some(pal.fg2) })
+        } else {
+            base.trailing(ButtonTrailing::Chevron)
+        };
+        let overhead = base.width(measurer) + LABEL_GAP;
+        let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - overhead);
+        let rw = overhead + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
+        let rr = Rect::new(lx, button_y, rw, button_h);
+        let hit = if vm.reply_bound {
+            control_hit("team:cancel_reply", rr).tip("Cancel reply", None)
+        } else {
+            menu_anchor = Some((DeckMenuKind::Recipient, rr));
+            control_hit("team:recipient_menu", rr)
+        };
+        ButtonSpec { text: &label, ..base }.render(scene, if selected { &recipient_palette } else { pal }, measurer, rr, Some(hit));
         lx = rr.right() + 4.0;
     }
 
     let mut show_keycap = !vm.keys.hide_shortcuts && !narrow;
-    let mut perm_text = if narrow { "" } else { vm.permission_label.as_str() };
     let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
-    let perm_base_w = 8.0 + 16.0 + if perm_chevron { 24.0 } else { 8.0 };
-    let perm_text_w = if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) };
-    let mut perm_w = perm_base_w + perm_text_w;
+    use crate::state::PermissionMode;
+    let shield_icon = match vm.permission_mode {
+        Some(PermissionMode::Plan) => IconId::Eye,
+        Some(PermissionMode::SandboxAuto) => IconId::Box,
+        Some(PermissionMode::FullAccess) => IconId::Shield,
+        _ if vm.has_session_rules => IconId::ShieldCheck,
+        _ => IconId::Shield,
+    };
+    let shield_ink = if matches!(vm.permission_mode, Some(PermissionMode::Plan)) { pal.active } else { pal.fg2 };
+    let perm_base = ButtonSpec::new(ghost, "").ink(pal.fg1)
+        .leading(ButtonLeading::Icon { id: shield_icon, color: Some(shield_ink), size: 16.0 });
+    let perm_base = if perm_chevron { perm_base.trailing(ButtonTrailing::Chevron) } else { perm_base };
+    let mut perm_spec = ButtonSpec { text: if narrow { "" } else { vm.permission_label.as_str() }, ..perm_base };
     // Give the model name room before showing effort or the context ruler.
     let mut show_context_ruler =
         if vm.is_team {
@@ -310,70 +325,78 @@ pub(crate) fn render_command_deck_with_pointer(
         } else {
             !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git)
         };
-    if !vm.is_team && vm.show_model_controls {
-        let primary_width = |show_keycap| if vm.running {
-            let stop_lbl = "Stop";
-            31.0 + measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium)
-                + if show_keycap { 6.0 + 30.0 + 8.0 } else { 10.0 }
+    let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
+    let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
+    let uploading = vm.send == SendState::Uploading;
+    let armed = vm.send == SendState::Ready;
+    let primary_spec = |running: bool, show_keycap: bool| if running {
+        let spec = ButtonSpec::new(ButtonKind::Reversed.style(), stop_lbl).leading(ButtonLeading::StopSquare);
+        if show_keycap && !vm.is_team { spec.trailing(ButtonTrailing::Keycap("esc")) } else { spec }
+    } else {
+        let spec = ButtonSpec::new(ButtonKind::Primary.style().disabled(!armed), send_lbl);
+        let spec = if vm.team_launchpad {
+            spec.leading(ButtonLeading::Icon { id: IconId::Team, color: None, size: 14.0 })
         } else {
-            let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
-            12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
-                + if show_keycap || (!narrow && vm.send == SendState::Uploading) { 8.0 + 18.0 + 8.0 } else { 12.0 }
-        } + if vm.team_launchpad { 20.0 } else { 0.0 };
-        let ws_w_est = if vm.is_launchpad && !vm.team_launchpad && vm.workspace_git {
-            let ws_t = if narrow {
-                ""
-            } else if vm.workspace_worktree {
-                "Worktree"
-            } else {
-                "In place"
-            };
-            8.0 + 16.0
-                + if ws_t.is_empty() {
-                    0.0
-                } else {
-                    6.0 + measurer.measure_width(ws_t, ui_tm.size, false)
-                }
-                + 24.0
-                + 4.0
-        } else {
-            0.0
+            spec
         };
+        if uploading && (show_keycap || !narrow) {
+            spec.trailing(ButtonTrailing::Spinner { phase_deg: (now_ms % 900) as f32 * 0.4, radius: 5.5 })
+        } else if show_keycap && !uploading {
+            spec.trailing(ButtonTrailing::Keycap("↵"))
+        } else {
+            spec
+        }
+    };
+    let ws_label = if vm.workspace_worktree { "Worktree" } else { "In place" };
+    let ws_spec = ButtonSpec::new(ghost, if narrow { "" } else { ws_label }).ink(pal.fg1)
+        .leading(ButtonLeading::Icon { id: IconId::Branch, color: Some(if vm.workspace_worktree { pal.active } else { pal.fg2 }), size: 16.0 })
+        .trailing(ButtonTrailing::Chevron);
+    let show_workspace = vm.is_launchpad && !vm.team_launchpad && vm.workspace_git;
+    if !vm.is_team && vm.show_model_controls {
+        let primary_width = |show_keycap| primary_spec(vm.running, show_keycap).width(measurer);
+        let ws_w_est = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
         let eff_text = if narrow { "" } else { vm.model_effort.as_deref().unwrap_or("") };
         let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
-        let eff_w = if eff_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(eff_text, ui_tm.size, false) };
-        let is_loading = matches!(vm.model_residency, Some(ModelResidency::Loading { .. }));
-        let dot_extra = if is_loading { 2.0 } else { 0.0 };
-        let dot_w = if vm.model_residency.is_some() { 14.0 + dot_extra } else { 0.0 };
+        let model_leading = match vm.model_residency {
+            Some(ModelResidency::Hot { .. }) => Some(ButtonLeading::Dot(pal.green)),
+            Some(ModelResidency::Loading { .. }) => Some(ButtonLeading::HalfDot(pal.activity)),
+            Some(ModelResidency::Cold) => Some(ButtonLeading::HollowDot(pal.fg3)),
+            None => None,
+        };
+        let model_base = ButtonSpec::new(ghost, "").ink(pal.fg1).trailing(ButtonTrailing::Chevron);
+        let model_base = match model_leading {
+            Some(leading) => model_base.leading(leading),
+            None => model_base,
+        };
         let model_space = |perm_w: f32, show_keycap| {
             let left_limit = ctl.right() - 6.0 - primary_width(show_keycap) - 8.0;
             (left_limit - lx - perm_w - 4.0 - ws_w_est - 4.0).max(0.0)
         };
-        let mut avail_model_and_ruler = model_space(perm_w, show_keycap);
-        let chip_overhead = 8.0 + dot_w + 24.0;
-        let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
-        let show_effort = chip_overhead + full_nm_w + eff_w + ruler_need <= avail_model_and_ruler;
-        let (eff_text, eff_w) = if show_effort { (eff_text, eff_w) } else { ("", 0.0) };
-        let model_overhead = 8.0 + dot_w + eff_w + 24.0;
+        let mut avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
+        let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
+        let with_effort = if eff_text.is_empty() { model_base } else { model_base.detail(eff_text, pal.fg3) };
+        let show_effort = ButtonSpec { text: &vm.model_name, ..with_effort }.width(measurer) + ruler_need <= avail_model_and_ruler;
+        let model_base = if show_effort { with_effort } else { model_base };
+        // Width of the model button around its name: everything but the name and the gap before it.
+        let model_overhead = model_base.width(measurer) + LABEL_GAP;
         let model_need = model_overhead + full_nm_w.min(120.0);
-        if !narrow && !perm_text.is_empty() && model_need > avail_model_and_ruler {
+        if !narrow && !perm_spec.text.is_empty() && model_need > avail_model_and_ruler {
             show_context_ruler = false;
-            perm_text = "";
-            perm_w = perm_base_w;
-            avail_model_and_ruler = model_space(perm_w, show_keycap);
+            perm_spec = perm_base;
+            avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
             if show_keycap && model_need > avail_model_and_ruler {
                 show_keycap = false;
-                avail_model_and_ruler = model_space(perm_w, show_keycap);
+                avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
             }
         }
-        let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
+        let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
         let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
             (vm.model_name.clone(), full_nm_w)
         } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
             show_context_ruler = false;
             (vm.model_name.clone(), full_nm_w)
-        } else if show_context_ruler && (avail_model_and_ruler - model_overhead - 50.0) >= 48.0 {
-            let max_nm = avail_model_and_ruler - model_overhead - 50.0;
+        } else if show_context_ruler && (avail_model_and_ruler - model_overhead - RULER_W) >= 48.0 {
+            let max_nm = avail_model_and_ruler - model_overhead - RULER_W;
             let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
             let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
             (clipped, w)
@@ -385,25 +408,9 @@ pub(crate) fn render_command_deck_with_pointer(
             let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
             (clipped, w)
         };
-        let mw = model_overhead + nm_w;
-        let mr = Rect::new(lx, button_y, mw, button_h);
-        button_face(scene, pal, mr, ButtonKind::Ghost.style(), Some(control_hit("composer:model_menu", mr)));
-        let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
-        match vm.model_residency {
-            Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, crate::tokens::capsule_radius(7.0)),
-            Some(ModelResidency::Loading { .. }) => {
-                crate::launchpad::draw_half_dot(scene, dot_r.x + 4.5, cy, 3.85, pal.activity);
-            }
-            Some(ModelResidency::Cold) => scene.stroke_rect(dot_r, pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
-            None => {}
-        }
-        let mut tx = mr.x + 8.0 + dot_w;
-        scene.text(tx, cy - ui_tm.line_height * 0.5, &shown_model_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(nm_w));
-        tx += nm_w;
-        if !eff_text.is_empty() {
-            scene.text(tx + 6.0, cy - ui_tm.line_height * 0.5, eff_text, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        }
-        scene.icon(IconId::ChevDown, Rect::new(mr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+        let mr = Rect::new(lx, button_y, model_overhead + nm_w, button_h);
+        ButtonSpec { text: &shown_model_name, ..model_base }.render(scene, pal, measurer, mr,
+            Some(control_hit("composer:model_menu", mr)));
         if vm.model_menu.is_some() {
             menu_anchor = Some((DeckMenuKind::Model, mr));
         }
@@ -411,75 +418,23 @@ pub(crate) fn render_command_deck_with_pointer(
     }
 
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
-    let pr = Rect::new(lx, button_y, perm_w, button_h);
+    let pr = Rect::new(lx, button_y, perm_spec.width(measurer), button_h);
     let mut perm_hit = control_hit("composer:perm_menu", pr);
     if vm.wider_project_guards {
         perm_hit = perm_hit.tip("Project guards allow wider access than this preset.", None);
-    } else if !narrow && perm_text.is_empty() && !vm.permission_label.is_empty() {
+    } else if !narrow && perm_spec.text.is_empty() && !vm.permission_label.is_empty() {
         perm_hit = perm_hit.tip(&vm.permission_label, None);
     }
-    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(perm_hit));
-    use crate::state::PermissionMode;
-    let shield_icon = match vm.permission_mode {
-        Some(PermissionMode::Plan) => IconId::Eye,
-        Some(PermissionMode::SandboxAuto) => IconId::Box,
-        Some(PermissionMode::FullAccess) => IconId::Shield,
-        _ if vm.has_session_rules => IconId::ShieldCheck,
-        _ => IconId::Shield,
-    };
-    let shield_ink = if matches!(vm.permission_mode, Some(PermissionMode::Plan)) { pal.active } else { pal.fg2 };
-    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_ink, ICON_STROKE);
-    if !perm_text.is_empty() {
-        scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    }
-    if perm_chevron {
-        scene.icon(IconId::ChevDown, Rect::new(pr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-    }
+    perm_spec.render(scene, pal, measurer, pr, Some(perm_hit));
     if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
         menu_anchor = Some((DeckMenuKind::Permission, pr));
     }
     lx = pr.right() + 4.0;
 
     // Launchpad-only Workspace capsule (`In place` / `Worktree`, git workspaces only)
-    if vm.is_launchpad && !vm.team_launchpad && vm.workspace_git {
-        let ws_label = if vm.workspace_worktree { "Worktree" } else { "In place" };
-        let ws_text = if narrow { "" } else { ws_label };
-        let ww = 8.0
-            + 16.0
-            + if ws_text.is_empty() {
-                0.0
-            } else {
-                6.0 + measurer.measure_width(ws_text, ui_tm.size, false)
-            }
-            + 24.0;
-        let wr = Rect::new(lx, button_y, ww, button_h);
-        button_face(scene, pal, wr, ButtonKind::Ghost.style(), Some(control_hit("launchpad:workspace_menu", wr).tip(ws_label, None)));
-        scene.icon(
-            IconId::Branch,
-            Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
-            if vm.workspace_worktree { pal.active } else { pal.fg2 },
-            ICON_STROKE,
-        );
-        if !ws_text.is_empty() {
-            scene.text(
-                wr.x + 30.0,
-                cy - ui_tm.line_height * 0.5,
-                ws_text,
-                pal.fg1,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-        }
-        scene.icon(
-            IconId::ChevDown,
-            Rect::new(wr.right() - 18.0, cy - 6.0, 12.0, 12.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
+    if show_workspace {
+        let wr = Rect::new(lx, button_y, ws_spec.width(measurer), button_h);
+        ws_spec.render(scene, pal, measurer, wr, Some(control_hit("launchpad:workspace_menu", wr).tip(ws_label, None)));
         if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Workspace) {
             menu_anchor = Some((DeckMenuKind::Workspace, wr));
         }
@@ -488,9 +443,9 @@ pub(crate) fn render_command_deck_with_pointer(
 
     if show_context_ruler {
         // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
-        let ruler_btn = Rect::new(lx, button_y, 50.0, button_h);
-        button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(control_hit("composer:usage_menu", ruler_btn)));
-        let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
+        let ruler_btn = Rect::new(lx, button_y, RULER_W, button_h);
+        button_face(scene, pal, ruler_btn, ghost, Some(control_hit("composer:usage_menu", ruler_btn)));
+        let r_rect = ruler_btn.centered(34.0, 4.0);
         context_ruler(scene, pal, r_rect, vm.context_fraction, vm.handoff_fraction, vm.handing_off);
 
         if vm.context_popover_open {
@@ -500,23 +455,13 @@ pub(crate) fn render_command_deck_with_pointer(
 
     // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
-    if vm.running && (!vm.is_team || vm.input_text.trim().is_empty()) {
-        let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
-        let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);
-        let esc_w = 30.0;
-        let sw = 31.0 + stop_lbl_w + if !show_keycap || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
-        let sr = Rect::new(rx - sw, button_y, sw, button_h);
+    let stopping = vm.running && (!vm.is_team || vm.input_text.trim().is_empty());
+    let primary = primary_spec(stopping, show_keycap);
+    let sr_w = primary.width(measurer);
+    let sr = Rect::new(rx - sr_w, button_y, sr_w, button_h);
+    if stopping {
         let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
-        let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(control_hit(stop_action, sr)));
-        let sq_x = if narrow { sr.x + 14.0 } else { sr.x + 12.5 };
-        scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, crate::tokens::R_CHIP * 0.25);
-        let tx = sr.x + 31.0;
-        scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        if show_keycap && !vm.is_team {
-            let kx = tx + stop_lbl_w + 6.0;
-            let kr = Rect::new(kx, cy - 9.0, esc_w, 18.0);
-            crate::ui::keycap(scene, pal, kr, "esc", crate::ui::KeycapStyle::Reversed);
-        }
+        primary.render(scene, pal, measurer, sr, Some(control_hit(stop_action, sr)));
 
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
         // item is open, `↵` saves it back and `esc` drops the edit.
@@ -530,46 +475,24 @@ pub(crate) fn render_command_deck_with_pointer(
         if show_keycap && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
-                let kbd_w = 8.0 + measurer.measure_width(keys, meta_tm.size, true);
+                let kbd_w = keycap_width(measurer, keys);
                 let word_w = measurer.measure_width(word, ui_tm.size, false);
                 hx -= word_w;
-                scene.text(hx, cy - 9.0, *word, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                label_in(scene, Rect::new(hx, button_y, word_w, button_h), *word, pal.fg3, ui_tm,
+                    FontWeight::Regular, TextAlign::Left);
                 hx -= 6.0 + kbd_w;
-                let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
-                scene.stroke_rect(kr, pal.line, HAIRLINE, crate::tokens::R_CHIP - 2.0, false);
-                scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                crate::ui::keycap(scene, pal, Rect::new(hx, cy - KEYCAP_H * 0.5, kbd_w, KEYCAP_H), keys,
+                    crate::ui::KeycapStyle::Default);
                 hx -= 12.0;
             }
         }
     } else {
-        let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
-        let team_icon_w = if vm.team_launchpad { 20.0 } else { 0.0 };
-        let show_trailing = show_keycap || (!narrow && vm.send == SendState::Uploading);
-        let sw = 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
-            + if show_trailing { 8.0 + 18.0 + 8.0 } else { 12.0 };
-        let sr = Rect::new(rx - sw, button_y, sw, button_h);
         if vm.is_team && vm.running {
             let stop = Rect::new(sr.x - button_h - 6.0, button_y, button_h, button_h);
-            icon_button(scene, pal, stop, ButtonKind::Ghost.style(), IconId::Stop,
+            icon_button(scene, pal, stop, ghost, IconId::Stop,
                 control_hit("team:stop_all", stop), ("Stop all", None));
         }
-        let armed = vm.send == SendState::Ready;
-        let (_, white) = button_face(scene, pal, sr, ButtonKind::Primary.style().disabled(!armed),
-            armed.then(|| control_hit("composer:send", sr)));
-        if vm.team_launchpad {
-            scene.icon(IconId::Team, Rect::new(sr.x + 10.0, cy - 7.0, 14.0, 14.0), white, ICON_STROKE);
-        }
-        scene.text(sr.x + 12.0 + team_icon_w, cy - ui_tm.line_height * 0.5, send_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        if show_trailing {
-            let kx = sr.x + 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium) + 8.0;
-            let kr = Rect::new(kx, cy - 8.5, 18.0, 17.0);
-            if vm.send == SendState::Uploading {
-                scene.spinner(kr.x + 9.0, cy, 5.5, white.faded(0.85), (now_ms % 900) as f32 * 0.4);
-            } else {
-                scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, crate::tokens::R_CHIP - 2.0, false);
-                scene.text(kr.x + 5.5, cy - meta_tm.line_height * 0.5, "↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            }
-        }
+        primary.render(scene, pal, measurer, sr, armed.then(|| control_hit("composer:send", sr)));
         match &vm.send {
             SendState::Ready => {}
             SendState::Uploading => block_hits(scene, sr, "composer:send_waiting"),
@@ -765,6 +688,11 @@ mod tests {
     }
 
     fn render_test_deck_in(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str) -> (vf_gpui::scene::SceneFrame, DeckRender) {
+        render_test_deck_at(input, running, queue_editing, queue_only, coarse, narrow, stage, model_name, 1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_test_deck_at(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str, dpr: f32) -> (vf_gpui::scene::SceneFrame, DeckRender) {
         let pal = Palette2026::for_mode(ThemeMode::Light);
         let pulse = if running {
             PulseState::Decoding {
@@ -821,9 +749,53 @@ mod tests {
             queue_only,
             input_extra_h: 0.0,
         };
-        let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), 1.0);
+        let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), dpr);
         let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, narrow, coarse);
         (scene.finish(), drawn)
+    }
+
+    #[test]
+    fn deck_buttons_center_their_parts_and_keep_even_keycaps() {
+        let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
+        let measure = FixedMeasurer;
+        for running in [false, true] {
+            let (frame, _) = render_test_deck_at("keep the timeout", running, false, false, false, false, stage, "Qwen3.8-27B", 2.0);
+            let primary = if running { "composer:stop" } else { "composer:send" };
+            for action in [primary, "composer:model_menu", "composer:perm_menu"] {
+                let hit = frame.hit_regions.iter().find(|h| h.action == action).unwrap_or_else(|| panic!("{action}"));
+                let face = hit.rect.snap(2.0);
+                let parts: Vec<_> = frame.commands.iter().filter_map(|cmd| match cmd {
+                    vf_gpui::scene::DrawCommand::Text { x, y, text, size, line_height, align, .. } => {
+                        let w = measure.measure_width(text, *size, false);
+                        let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
+                        Some((left, left + w, y + line_height * 0.5))
+                    }
+                    vf_gpui::scene::DrawCommand::Icon { rect, .. } => Some((rect.x, rect.right(), rect.center_y())),
+                    vf_gpui::scene::DrawCommand::Dot { cx, cy, radius, .. } => Some((cx - radius, cx + radius, *cy)),
+                    vf_gpui::scene::DrawCommand::StrokeRect { rect, .. } if rect.h < 20.0 => {
+                        let outer = rect.inset(-0.25, -0.25);
+                        Some((outer.x, outer.right(), outer.center_y()))
+                    }
+                    vf_gpui::scene::DrawCommand::FillRect { rect, .. } if rect.h < 10.0 => Some((rect.x, rect.right(), rect.center_y())),
+                    _ => None,
+                }).filter(|p| (p.0 + p.1) * 0.5 > face.x && (p.0 + p.1) * 0.5 < face.right()
+                    && p.2 > face.y && p.2 < face.bottom()).collect();
+                assert!(!parts.is_empty(), "{action} paints nothing");
+                let left = parts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+                let right = parts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+                assert!(((left - face.x) - (face.right() - right)).abs() <= 0.5, "{action} margins {left} {right} {face:?}");
+                for part in &parts {
+                    assert!((part.2 - face.center_y()).abs() <= 0.25, "{action} part off center {part:?} {face:?}");
+                }
+            }
+            let cap = if running { "esc" } else { "↵" };
+            let cap_text = frame.commands.iter().find_map(|cmd| match cmd {
+                vf_gpui::scene::DrawCommand::Text { text, y, line_height, x, .. } if text == cap
+                    && *x > frame.hit_regions.iter().find(|h| h.action == primary).unwrap().rect.x => Some((*y, *line_height)),
+                _ => None,
+            }).expect("primary keycap");
+            assert_eq!(cap_text.1, KEYCAP_H, "{cap} keycap height");
+        }
     }
 
     #[test]

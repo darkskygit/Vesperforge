@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::app::sessions::{RowEnd, SessionListView};
@@ -12,7 +12,9 @@ use crate::tokens::{
     HAIRLINE, NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
     format_relative_time,
 };
-use crate::ui::{Keycaps, block_hits};
+use crate::ui::{
+    ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, Keycaps, block_hits, label_in,
+};
 
 /// Auto-collapse predicate (`r2-fable-unified.md` §1.1 & `r2-carbon.md` §1.1):
 /// collapses to `0px` when `sessions.len() <= 1 && !has_team && !has_other_active` or `< 900px`.
@@ -86,43 +88,19 @@ pub fn render_run_rail(
         head_rect.w - 12.0 - if search { TOUCH_TARGET } else { 0.0 },
         header_button,
     );
-    let style = crate::ui::ButtonStyle { selected: in_empty_state && show_selection, ..crate::ui::ButtonKind::Ghost.style() };
-    crate::ui::button_face(scene, pal, new_btn, style,
-        Some(crate::ui::ButtonHit { id: Some("rail:new_session"), target: Some(new_btn), ..crate::ui::ButtonHit::new("sessions:new", "") }));
-
-    let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
-    let icon_rect = Rect::new(new_btn.x + 8.0, new_btn.y + (new_btn.h - 16.0) * 0.5, 16.0, 16.0);
-    scene.icon(IconId::Plus, icon_rect, pal.fg2, ICON_STROKE);
-    scene.text(
-        new_btn.x + 32.0,
-        new_btn.y + (new_btn.h - ui_tm.line_height) * 0.5,
-        "New session",
-        pal.fg1,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some((new_btn.w - if !keys.hide_shortcuts { 72.0 } else { 42.0 }).max(40.0)),
-    );
-    if !keys.hide_shortcuts {
-        let new_key = keys.chord("Mod+N");
-        let kbd_w = measurer.measure_width(&new_key, meta_tm.size, true) + 8.0;
-        let kbd_rect = Rect::new(
-            new_btn.right() - 10.0 - kbd_w,
-            new_btn.y + (new_btn.h - 16.0) * 0.5,
-            kbd_w,
-            16.0,
-        );
-        crate::ui::keycap(scene, pal, kbd_rect, &new_key, crate::ui::KeycapStyle::Default);
-    }
+    let style = ButtonStyle { selected: in_empty_state && show_selection, ..ButtonKind::Ghost.style() };
+    let new_key = keys.chord("Mod+N");
+    let new_session = ButtonSpec::new(style, "New session").ink(pal.fg1)
+        .leading(ButtonLeading::Icon { id: IconId::Plus, color: Some(pal.fg2), size: 16.0 });
+    let new_session = if keys.hide_shortcuts { new_session } else { new_session.trailing(ButtonTrailing::Keycap(&new_key)).spread() };
+    new_session.render(scene, pal, measurer, new_btn,
+        Some(ButtonHit { id: Some("rail:new_session"), target: Some(new_btn), ..ButtonHit::new("sessions:new", "") }));
 
     if search {
         let r = Rect::new(new_btn.right(), new_btn.y, TOUCH_TARGET, TOUCH_TARGET);
-        crate::ui::button_face(scene, pal, r, crate::ui::ButtonKind::Ghost.style(),
-            Some(crate::ui::ButtonHit { target: Some(r), ..crate::ui::ButtonHit::new("topbar:cmdk", "rail").tip("Search", None) }));
-        crate::topbar::draw_search_icon(scene, Rect::new(r.x + 15.0, r.y + 15.0, 14.0, 14.0), pal.fg2);
+        let face = ButtonSpec::new(ButtonKind::Ghost.style(), "").render(scene, pal, measurer, r,
+            Some(ButtonHit { target: Some(r), ..ButtonHit::new("topbar:cmdk", "rail").tip("Search", None) }));
+        crate::topbar::draw_search_icon(scene, face.centered(14.0, 14.0), pal.fg2);
     }
 
     // Scrollable session list body
@@ -361,18 +339,7 @@ pub(crate) fn render_row_menu(
             pal.fg2,
             ICON_STROKE,
         );
-        scene.text(
-            item.x + 32.0,
-            item.y + (item_h - ui_tm.line_height) * 0.5,
-            label,
-            pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        label_in(scene, item.pad_x(32.0, 8.0), label, pal.fg1, ui_tm, FontWeight::Regular, TextAlign::Left);
         scene.push_hit(HitRegion {
             id,
             rect: item,

@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, PathData, SceneBuilder};
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::scene::{FontWeight, HitHoverStyle, PathData, SceneBuilder, TextAlign};
+use vf_gpui::text::{TextMeasurer, TypeMetrics};
 
 use crate::layout_row::{HRow, PULSE_GAP, PULSE_PAD_X, PULSE_PH_GAP, SPINNER_BOX, SPINNER_R, STAGE_TRACK_W};
 use crate::tokens::{HAIRLINE, PULSE_BAR_H, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{ButtonHit, ButtonKind, Keycaps, button_face, hit_styled};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing, Keycaps, hit_styled, label_in};
 
 /// 6 Pulse Bar states (`r2-fable-unified.md` §1.2 & `2026-deck-states-light.png`) plus Team pulse.
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +225,9 @@ pub fn format_prefill_rate(tok_s: f32) -> String {
 }
 
 /// Renders the `28px` Pulse Bar at the top edge of the Command Deck.
+/// Narrowest command an approval bar still shows.
+const MIN_COMMAND_W: f32 = 40.0;
+
 pub fn render_pulse_bar(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -251,9 +254,10 @@ pub fn render_pulse_bar(
 
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let mut row = HRow::new(rect, PULSE_PAD_X, PULSE_PAD_X + 2.0, PULSE_GAP);
     let cy = row.cy;
+    // Every part takes the full bar height, so text and icons share the bar's center line.
+    let line = |x: f32, w: f32| Rect::new(x, rect.y, w, rect.h);
 
     match pulse {
         PulseState::Idle => {}
@@ -323,22 +327,11 @@ pub fn render_pulse_bar(
             let cmd_max = (row.remaining_w() - PULSE_GAP * 2.0).max(40.0);
             let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
             let cx = row.alloc_left(cmd_max, None);
-            scene.text(
-                cx,
-                cy - mono_tm.line_height * 0.5,
-                cmd,
-                pal.fg1,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                Some(cmd_max),
-            );
+            label_in(scene, line(cx, cmd_max), cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
         }
         PulseState::WaitingJob { stage, target, elapsed_ms } => {
             let ix = row.alloc_left(16.0, None);
-            scene.icon(vf_gpui::scene::IconId::Clock, Rect::new(ix, cy - 8.0, 16.0, 16.0),
+            scene.icon(vf_gpui::scene::IconId::Clock, line(ix, 16.0).centered(16.0, 16.0),
                 pal.fg2, vf_gpui::scene::ICON_STROKE);
             row.left_text(scene, measurer, stage, pal.fg1, mono_tm.size, ui_tm.line_height, false,
                 FontWeight::Medium, Some(PULSE_PH_GAP));
@@ -347,8 +340,8 @@ pub fn render_pulse_bar(
                 true, FontWeight::Regular, None);
             let target_w = row.remaining_w().max(0.0);
             let target = truncate_end(measurer, target, mono_tm.size, true, target_w);
-            scene.text(row.alloc_left(target_w, None), cy - mono_tm.line_height * 0.5, target,
-                pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(target_w));
+            label_in(scene, line(row.alloc_left(target_w, None), target_w), target, pal.fg2, mono_tm,
+                FontWeight::Regular, TextAlign::Left);
         }
         PulseState::ApprovalOutOfView {
             command,
@@ -358,68 +351,27 @@ pub fn render_pulse_bar(
             row.left_text(scene, measurer, "Awaiting approval", pal.amber, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
 
             // Right buttons: `Allow once ⌘↵` (accent) + `Jump`
-            let allow_label = "Allow once";
             let allow_key = keys.chord("Mod+Enter");
-            let label_w = measurer.measure_weighted(allow_label, meta_tm.size, false, FontWeight::Medium);
-            let head_w = 7.0 + label_w;
-            let allow_w = if !keys.hide_shortcuts {
-                head_w + 5.0 + measurer.measure_width(&allow_key, meta_tm.size, true) + 7.0
-            } else { head_w + 7.0 };
+            let allow = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Allow once").meta();
+            let allow = if keys.hide_shortcuts { allow } else { allow.trailing(ButtonTrailing::Hint(&allow_key)) };
+            let allow_w = allow.width(measurer);
             let ax0 = row.alloc_right(allow_w, None);
-            let allow_rect = Rect::new(ax0, cy - 11.0, allow_w, 22.0);
-            let (allow_rect, ink) = button_face(scene, pal, allow_rect, ButtonKind::Primary.style().compact(),
+            allow.render(scene, pal, measurer, Rect::new(ax0, cy - 11.0, allow_w, 22.0),
                 Some(ButtonHit::new("approval:allow_once", approval_id)));
-            let ax = allow_rect.x + 7.0;
-            scene.text(
-                ax,
-                cy - meta_tm.line_height * 0.5,
-                allow_label,
-                ink,
-                meta_tm.size,
-                meta_tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                None,
-            );
-            if !keys.hide_shortcuts {
-                scene.text(ax + (label_w + 5.0), cy - meta_tm.line_height * 0.5, &allow_key, ink.faded(0.82),
-                    meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            }
 
-            let jump_w = 14.0 + measurer.measure_width("Jump", meta_tm.size, false);
+            let jump = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Jump").meta();
+            let jump_w = jump.width(measurer);
             let jx0 = row.alloc_right(jump_w, Some(14.0));
             let jump_id = format!("pulse:jump:{approval_id}");
-            let (jump_rect, jump_ink) = button_face(scene, pal, Rect::new(jx0, cy - 11.0, jump_w, 22.0),
-                ButtonKind::Secondary.style().compact(),
+            jump.render(scene, pal, measurer, Rect::new(jx0, cy - 11.0, jump_w, 22.0),
                 Some(ButtonHit { id: Some(&jump_id), ..ButtonHit::new("pulse:jump_approval", approval_id) }));
-            scene.text(
-                jump_rect.x + 7.0,
-                cy - meta_tm.line_height * 0.5,
-                "Jump",
-                jump_ink,
-                meta_tm.size,
-                meta_tm.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            let cmd_max = (row.remaining_w() - PULSE_GAP - 10.0).max(40.0);
-            let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
-            let cx = row.alloc_left(cmd_max, None);
-            scene.text(
-                cx,
-                cy - mono_tm.line_height * 0.5,
-                cmd,
-                pal.fg1,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                Some(cmd_max),
-            );
+            // A narrow bar drops the command rather than run it under the buttons.
+            let cmd_max = (row.remaining_w() - PULSE_GAP - 10.0).max(0.0);
+            if cmd_max >= MIN_COMMAND_W {
+                let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
+                let cx = row.alloc_left(cmd_max, None);
+                label_in(scene, line(cx, cmd_max), cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
+            }
         }
         PulseState::QuestionOutOfView {
             question,
@@ -429,25 +381,14 @@ pub fn render_pulse_bar(
             let icon_x = row.alloc_left(16.0, Some(6.0));
             scene.icon(
                 vf_gpui::scene::IconId::Chat,
-                Rect::new(icon_x, cy - 8.0, 16.0, 16.0),
+                line(icon_x, 16.0).centered(16.0, 16.0),
                 pal.amber,
                 vf_gpui::scene::ICON_STROKE,
             );
             let q_max = (row.remaining_w() - PULSE_GAP).max(40.0);
             let shown = truncate_end(measurer, question, ui_tm.size, false, q_max);
             let qx = row.alloc_left(q_max, Some(6.0));
-            scene.text(
-                qx,
-                cy - ui_tm.line_height * 0.5,
-                shown,
-                pal.fg1,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(q_max),
-            );
+            label_in(scene, line(qx, q_max), shown, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
             hit_styled(
                 scene,
                 rect,
@@ -573,6 +514,8 @@ fn draw_telemetry_tail(
     let mono_tm = TypeRole::Mono.metrics();
     let label_tm = TypeRole::Meta.metrics();
     let gap = if narrow { Some(9.0) } else { None };
+    let band = row.rect;
+    let line = |x: f32, w: f32| Rect::new(x, band.y, w, band.h);
     let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true);
 
     if let Some(rate) = rate {
@@ -581,9 +524,8 @@ fn draw_telemetry_tail(
             - PULSE_GAP - elapsed_w).max(0.0);
         let rate_w = measurer.measure_weighted(rate, ui_tm.size, true, FontWeight::Medium);
         let x = row.alloc_left(rate_w.min(rate_max), gap);
-        scene.text(x, row.cy - mono_tm.line_height * 0.5, rate, pal.fg1,
-            ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, false,
-            (rate_w > rate_max).then_some(rate_max));
+        let rate_tm = TypeMetrics { size: ui_tm.size, ..mono_tm };
+        label_in(scene, line(x, rate_w.min(rate_max)), rate, pal.fg1, rate_tm, FontWeight::Medium, TextAlign::Left);
         row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height,
             false, FontWeight::Regular, Some(3.5));
     }
@@ -608,21 +550,18 @@ fn draw_telemetry_tail(
     }
     if let Some(samples) = sparkline && metrics_w + spark_need <= available {
         let sx = row.alloc_left(SPARK_W, gap);
-        draw_speed_line(scene, pal, Rect::new(sx, row.cy - 7.0, SPARK_W, 14.0), samples);
+        draw_speed_line(scene, pal, line(sx, SPARK_W).centered(SPARK_W, 14.0), samples);
     }
 
     let mut x = row.right_x() - elapsed_w;
-    scene.text(x, row.cy - mono_tm.line_height * 0.5, elapsed, pal.fg2,
-        mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    label_in(scene, line(x, elapsed_w), elapsed, pal.fg2, mono_tm, FontWeight::Regular, TextAlign::Left);
     for (label, value, value_w, _) in metrics.into_iter().flatten() {
         x -= PULSE_GAP;
         x -= value_w;
-        scene.text(x, row.cy - mono_tm.line_height * 0.5, value, pal.fg2,
-            mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        label_in(scene, line(x, value_w), value, pal.fg2, mono_tm, FontWeight::Regular, TextAlign::Left);
         if let Some((label, label_w)) = label {
             x -= 4.0 + label_w;
-            scene.text(x, row.cy - label_tm.line_height * 0.5, label, pal.fg3,
-                label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+            label_in(scene, line(x, label_w), label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
         }
     }
 }

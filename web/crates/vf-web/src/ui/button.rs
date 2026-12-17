@@ -283,6 +283,9 @@ pub struct ButtonSpec<'a> {
     pub detail: Option<(&'a str, Color)>,
     pub align: ButtonAlign,
     pub arm_progress: Option<f32>,
+    /// Label ink and weight in place of the ones the button kind picks.
+    pub ink: Option<Color>,
+    pub weight: Option<FontWeight>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +313,8 @@ impl<'a> ButtonSpec<'a> {
             detail: None,
             align: ButtonAlign::Center,
             arm_progress: None,
+            ink: None,
+            weight: None,
         }
     }
 
@@ -338,8 +343,16 @@ impl<'a> ButtonSpec<'a> {
         Self { arm_progress: Some(progress), ..self }
     }
 
-    fn weight(&self) -> FontWeight {
-        label_weight(self.style.kind)
+    pub fn ink(self, ink: Color) -> Self {
+        Self { ink: Some(ink), ..self }
+    }
+
+    pub fn weight(self, weight: FontWeight) -> Self {
+        Self { weight: Some(weight), ..self }
+    }
+
+    fn text_weight(&self) -> FontWeight {
+        self.weight.unwrap_or(label_weight(self.style.kind))
     }
 
     fn widths(&self, measurer: &dyn TextMeasurer) -> SpecWidths {
@@ -354,7 +367,7 @@ impl<'a> ButtonSpec<'a> {
         let text = if self.text.is_empty() {
             0.0
         } else {
-            measurer.measure_weighted(self.text, tm.size, tm.mono, self.weight())
+            measurer.measure_weighted(self.text, tm.size, tm.mono, self.text_weight())
         };
         let detail = self.detail.map_or(0.0, |(detail, _)| {
             measurer.measure_weighted(detail, tm.size, tm.mono, FontWeight::Regular)
@@ -392,6 +405,8 @@ impl<'a> ButtonSpec<'a> {
     pub fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
         rect: Rect, hit: Option<ButtonHit<'_>>) -> Rect {
         let (face, fg) = button_face(scene, pal, rect, self.style, hit);
+        // Lay content out on the face as painted: fills and outlines snap to device pixels.
+        let face = face.snap(scene.dpr());
         if let Some(progress) = self.arm_progress {
             button_progress(scene, pal, face, progress);
         }
@@ -437,7 +452,8 @@ impl<'a> ButtonSpec<'a> {
         if widths.text > 0.0 {
             let reserve = if widths.detail > 0.0 { widths.detail + gap } else { 0.0 };
             let slot = row.take_left(widths.text.min(row.rest().w - reserve));
-            scene.label(slot, self.text, fg, tm.size, tm.mono, self.weight(), TextAlign::Left);
+            let ink = if self.style.disabled { fg } else { self.ink.unwrap_or(fg) };
+            scene.label(slot, self.text, ink, tm.size, tm.mono, self.text_weight(), TextAlign::Left);
         }
         if let Some((detail, color)) = self.detail {
             let slot = row.take_left(widths.detail);

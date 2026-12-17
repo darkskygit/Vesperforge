@@ -1,5 +1,5 @@
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::events::{SessionRuleKind, SessionRuleView};
 
@@ -105,18 +105,7 @@ pub(crate) fn render_session_rules_section(
         let slot_r = Rect::new(row.right() - 26.0, cy - 11.0, 22.0, 22.0);
         let text_max_w = (slot_r.x - 6.0 - text_x).max(40.0);
         let shown = truncate_middle(measurer, &rule.label, mono_tm.size, true, text_max_w);
-        scene.text(
-            text_x,
-            cy - mono_tm.line_height * 0.5,
-            &shown,
-            pal.fg1,
-            mono_tm.size,
-            mono_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            Some(text_max_w),
-        );
+        crate::ui::label_in(scene, Rect::new(text_x, row.y, text_max_w, row.h), &shown, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
         if shown != rule.label {
             let text_r = Rect::new(text_x, row.y + 2.0, text_max_w, row_h - 4.0);
             inert_with_tooltip(scene, text_r, "composer:perm_menu_noop", "composer:perm_menu_noop", &rule.label);

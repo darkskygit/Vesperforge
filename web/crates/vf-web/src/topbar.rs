@@ -1,14 +1,19 @@
-use vf_gpui::layout::Rect;
+use vf_gpui::layout::{InlineRow, Rect};
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::Color;
 
-use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
+use crate::layout_row::CHIP_GAP;
 use crate::state::{ClientState, PermissionMode};
 use crate::tokens::{
     HAIRLINE, NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TOUCH_TARGET, TypeRole,
     pointer_size, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, chip, icon_button};
+use crate::ui::chip::{self, CHIP_H as BADGE_H};
+use crate::ui::{
+    BadgeStyle, ButtonHit, ButtonKind, ButtonStyle, PillPart, TOPBAR_PILL_H, badge, badge_width, icon_button, label_in,
+    topbar_pill, topbar_pill_width,
+};
 use crate::ui::{Keycaps, block_hits, hit, hit_with_tooltip};
 
 /// Summary of uncommitted/branch changes shown in the topbar Changes chip.
@@ -90,7 +95,6 @@ pub(crate) fn render_topbar(
     block_hits(scene, bar, "topbar:bg");
 
     let ui_tm = TypeRole::Ui.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
     let cy = bar.y + bar.h * 0.5;
     let mut lx = bar.x + if phone { 0.0 } else { 6.0 };
@@ -118,18 +122,16 @@ pub(crate) fn render_topbar(
     if !phone {
         let cmdk_key = keys.chord("Mod+K");
         let show_keycap = !keys.hide_shortcuts && !narrow;
-        let cmdk_w = pointer_size(if !show_keycap {
-            34.0
-        } else {
-            9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
-        }, tablet_touch);
-        let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
+        let key_w = if show_keycap { measurer.measure_width(&cmdk_key, meta_tm.size, true) } else { 0.0 };
+        let content = if show_keycap { SEARCH_ICON + CHIP_GAP + key_w } else { SEARCH_ICON };
+        // An empty pill measures its two pads.
+        let cmdk_w = pointer_size(content + topbar_pill_width(measurer, &[]), tablet_touch);
+        let cmdk_rect = pill_rect(rx - cmdk_w, cy, cmdk_w);
         crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
-        let search_x = if show_keycap { cmdk_rect.x + 10.0 } else { cmdk_rect.x + (cmdk_w - 14.0) * 0.5 };
-        draw_search_icon(scene, Rect::new(search_x, cy - 7.0, 14.0, 14.0), pal.fg2);
+        let mut row = InlineRow::centered(cmdk_rect.snap(scene.dpr()), content, CHIP_GAP);
+        draw_search_icon(scene, row.take_left(SEARCH_ICON).centered(SEARCH_ICON, SEARCH_ICON), pal.fg2);
         if show_keycap {
-            let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
-            scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
+            label_in(scene, row.take_left(key_w), &cmdk_key, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
         }
         hit(scene, hit_rect(cmdk_rect), "topbar:cmdk", "");
         rx = cmdk_rect.x - 4.0;
@@ -154,16 +156,11 @@ pub(crate) fn render_topbar(
             IconId::Warning
         };
         let danger_slot = phone || (narrow && tablet_touch);
-        let dw = if narrow {
-            28.0
-        } else {
-            pointer_size(8.0 + ICON_BOX_16 + CHIP_GAP
-                + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0,
-                tablet_touch)
-        };
-        let d_rect = Rect::new(rx - if danger_slot { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
-        chip::chip(scene, pal, d_rect, if narrow { "" } else { danger_label },
-            Some(danger_icon), chip::ChipTone::Warning);
+        let danger_text = if narrow { "" } else { danger_label };
+        let danger_style = BadgeStyle::new(pal.amber, ui_tm).fill(pal.amber_bg).icon(danger_icon).weight(FontWeight::Medium);
+        let dw = if narrow { 28.0 } else { pointer_size(badge_width(measurer, danger_text, danger_style), tablet_touch) };
+        let d_rect = Rect::new(rx - if danger_slot { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - BADGE_H * 0.5, dw, BADGE_H);
+        badge(scene, measurer, d_rect, danger_text, danger_style);
         if !narrow {
             hit(scene, hit_rect(d_rect), "topbar:danger_badge", "");
         } else {
@@ -174,12 +171,15 @@ pub(crate) fn render_topbar(
 
     let compact_process = phone && process_opacity > 0.0;
     let process_label = process_count.to_string();
-    let process_width = pointer_size(18.0 + ICON_BOX_16 + CHIP_GAP
-        + measurer.measure_width(&process_label, mono_tm.size, true), tablet_touch);
+    let process_parts = [
+        PillPart::Icon { id: IconId::Terminal, color: pal.fg2 },
+        PillPart::Text { text: &process_label, color: pal.fg1 },
+    ];
+    let process_width = pointer_size(topbar_pill_width(measurer, &process_parts), tablet_touch);
     let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
     let narrow_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
 
-    // Changes chip `[± N  +A −D]` (only when `changes.files > 0`)
+    // Changes pill `[± N  +A −D]` (only when `changes.files > 0`)
     if phone && !danger && !compact_process && changes.files > 0 && rx - lx - TOUCH_TARGET >= bar.w * 0.4 {
         let r = slot(rx);
         let tip = crate::tokens::counted(changes.files, "changed file");
@@ -187,82 +187,33 @@ pub(crate) fn render_topbar(
             "topbar:changes", &tip, true);
         rx = r.x;
     } else if !phone && changes.files > 0 {
-        let count_str = format!("{}", changes.files);
+        let count_str = changes.files.to_string();
         let add_str = format!("+{}", changes.added);
         let del_str = format!("−{}", changes.removed);
-        let narrow_width = 18.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_width(&count_str, mono_tm.size, true);
+        let lead = match changes.reviewing {
+            Some(phase) => PillPart::Spinner { phase_deg: f32::from(phase), color: pal.activity },
+            None => PillPart::Icon { id: IconId::Diff, color: if changes_open { pal.fg1 } else { pal.fg2 } },
+        };
+        let count = PillPart::Text { text: &count_str, color: pal.fg1 };
+        let narrow_width = topbar_pill_width(measurer, &[lead, count]);
         let icon_only = narrow && process_reserved > 0.0
             && rx - lx - narrow_width - 4.0 - process_reserved < narrow_title_space;
-        let cw = if icon_only {
-            34.0
-        } else if narrow {
-            narrow_width
-        } else {
-            9.0 + ICON_BOX_16
-                + CHIP_GAP
-                + measurer.measure_width(&count_str, mono_tm.size, true)
-                + 6.0
-                + measurer.measure_width(&add_str, mono_tm.size, true)
-                + 5.0
-                + measurer.measure_width(&del_str, mono_tm.size, true)
-                + 10.0
-        };
-        let cw = pointer_size(cw, tablet_touch);
-        let c_rect = Rect::new(rx - cw, cy - CHIP_H * 0.5, cw, CHIP_H);
-        crate::ui::chip::chip_frame(scene, pal, c_rect, "topbar:changes", changes_open);
-        let mut cx = c_rect.x + 9.0;
-        if let Some(phase) = changes.reviewing {
-            scene.spinner(cx + 8.0, cy, 5.5, pal.activity, f32::from(phase));
-        } else {
-            draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
-        }
-        cx += ICON_BOX_16 + CHIP_GAP;
+        // Only the parts that show take width, so the pill never keeps room for a zero count.
+        let mut parts = vec![lead];
         if !icon_only {
-            scene.text(
-                cx,
-                cy - mono_tm.line_height * 0.5,
-                &count_str,
-                pal.fg1,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            cx += measurer.measure_width(&count_str, mono_tm.size, true) + 6.0;
+            parts.push(count);
         }
         if !narrow {
             if changes.added > 0 {
-                scene.text(
-                    cx,
-                    cy - mono_tm.line_height * 0.5,
-                    &add_str,
-                    pal.green,
-                    mono_tm.size,
-                    mono_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
-                cx += measurer.measure_width(&add_str, mono_tm.size, true) + 5.0;
+                parts.push(PillPart::Text { text: &add_str, color: pal.green });
             }
             if changes.removed > 0 {
-                scene.text(
-                    cx,
-                    cy - mono_tm.line_height * 0.5,
-                    &del_str,
-                    pal.red,
-                    mono_tm.size,
-                    mono_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                parts.push(PillPart::Text { text: &del_str, color: pal.red });
             }
         }
+        let cw = pointer_size(topbar_pill_width(measurer, &parts), tablet_touch);
+        let c_rect = pill_rect(rx - cw, cy, cw);
+        topbar_pill(scene, pal, measurer, c_rect, &parts, "topbar:changes", changes_open);
         hit(scene, hit_rect(c_rect), "topbar:changes", "");
         rx = c_rect.x - 4.0;
     }
@@ -276,13 +227,9 @@ pub(crate) fn render_topbar(
         rx = r.x;
         Some(r)
     } else if !phone && process_opacity > 0.0 {
-        let chip = Rect::new(rx - process_width, cy - CHIP_H * 0.5, process_width, CHIP_H);
+        let chip = pill_rect(rx - process_width, cy, process_width);
         scene.push_layer(process_opacity, 1.0, (chip.x, chip.y), (0.0, 0.0));
-        crate::ui::chip::chip_frame(scene, pal, chip, "proc:toggle", process_open);
-        scene.icon(IconId::Terminal, Rect::new(chip.x + 9.0, cy - 8.0, 16.0, 16.0),
-            pal.fg2, ICON_STROKE);
-        scene.text(chip.x + 9.0 + ICON_BOX_16 + CHIP_GAP, cy - mono_tm.line_height * 0.5,
-            &process_label, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        topbar_pill(scene, pal, measurer, chip, &process_parts, "proc:toggle", process_open);
         scene.pop_layer();
         if has_processes {
             hit_with_tooltip(scene, hit_rect(chip), "proc:toggle", "", crate::proc_popover::process_count(process_count), None);
@@ -294,18 +241,12 @@ pub(crate) fn render_topbar(
     // 3. Branch chip (only if `branch_count > 1`), placed after breadcrumb
     let branch_compact = narrow && process_reserved > 0.0
         && rx - lx - 47.0 - 7.0 < 88.0;
+    let branch_count_s = branch_count.to_string();
+    let branch_icon = PillPart::Icon { id: IconId::Fork, color: if tree_open { pal.fg1 } else { pal.fg2 } };
+    let branch_count_part = PillPart::Text { text: &branch_count_s, color: pal.fg3 };
+    let branch_count_part = (!branch_compact).then_some(branch_count_part);
     let branch_chip_w = if !phone && branch_count > 1 {
-        let count_s = format!("{branch_count}");
-        if narrow {
-            if branch_compact { 32.0 } else { 47.0 }
-        } else {
-            10.0 + 16.0
-                + 6.0
-                + measurer.measure_width(branch_name, mono_tm.size, true)
-                + 6.0
-                + measurer.measure_width(&count_s, meta_tm.size, true)
-                + 10.0
-        }
+        topbar_pill_width(measurer, &branch_parts(branch_icon, (!narrow).then_some(branch_name), pal.fg2, branch_count_part))
     } else {
         0.0
     };
@@ -361,57 +302,25 @@ pub(crate) fn render_topbar(
     }
     scene.mark_hit_styled("topbar:crumb");
 
+    // Every crumb part takes the full crumb height, so text and icons share one center line.
+    let line = |x: f32, w: f32| Rect::new(x, crumb_rect.y, w, crumb_rect.h);
+    let separator = |scene: &mut SceneBuilder, x: f32| {
+        label_in(scene, line(x, 10.0), "/", pal.fg3, ui_tm, FontWeight::Regular, TextAlign::Left);
+    };
     let mut cx = crumb_rect.x + 6.0;
     if !ws_text.is_empty() {
-        scene.text(
-            cx,
-            cy - ui_tm.line_height * 0.5,
-            ws_text,
-            pal.fg2,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        cx += measurer.measure_width(ws_text, ui_tm.size, false) + 6.0;
-        scene.text(
-            cx,
-            cy - ui_tm.line_height * 0.5,
-            "/",
-            pal.fg3,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        let ws_text_w = measurer.measure_width(ws_text, ui_tm.size, false);
+        label_in(scene, line(cx, ws_text_w), ws_text, pal.fg2, ui_tm, FontWeight::Regular, TextAlign::Left);
+        cx += ws_text_w + 6.0;
+        separator(scene, cx);
         cx += 10.0;
     }
     if let Some(wt) = wt_label {
         let wt_start = cx;
-        scene.icon(
-            IconId::Fork,
-            Rect::new(cx, cy - 6.0, 12.0, 12.0),
-            pal.fg3,
-            ICON_STROKE,
-        );
+        scene.icon(IconId::Fork, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
         cx += 14.0;
         let wt_text_w = measurer.measure_width(wt, meta_tm.size, true);
-        scene.text(
-            cx,
-            cy - meta_tm.line_height * 0.5,
-            wt,
-            pal.fg3,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        label_in(scene, line(cx, wt_text_w), wt, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
         hit_with_tooltip(
             scene,
             Rect::new(wt_start - 2.0, cy - 11.0, 14.0 + wt_text_w + 4.0, 22.0),
@@ -421,22 +330,11 @@ pub(crate) fn render_topbar(
             None,
         );
         cx += wt_text_w + 6.0;
-        scene.text(
-            cx,
-            cy - ui_tm.line_height * 0.5,
-            "/",
-            pal.fg3,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        separator(scene, cx);
         cx += 10.0;
     }
     let archive_icon = if archived {
-        let icon = Rect::new(cx, cy - 6.0, 12.0, 12.0);
+        let icon = line(cx, 12.0).centered(12.0, 12.0);
         scene.icon(IconId::Box, icon, pal.fg3, ICON_STROKE);
         cx += archive_w;
         Some(icon)
@@ -444,29 +342,13 @@ pub(crate) fn render_topbar(
         None
     };
     if team_archived.is_some() {
-        scene.icon(IconId::Team, Rect::new(cx, cy - 7.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
+        scene.icon(IconId::Team, line(cx, 14.0).centered(14.0, 14.0), pal.fg2, ICON_STROKE);
         cx += team_icon_w;
     }
-    scene.text(
-        cx,
-        cy - ui_tm.line_height * 0.5,
-        &clipped_title,
-        pal.fg1,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(title_max_w),
-    );
+    label_in(scene, line(cx, title_max_w), &clipped_title, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
     cx += title_w + 6.0;
     if !is_empty {
-        scene.icon(
-            IconId::ChevDown,
-            Rect::new(cx, cy - 6.0, 12.0, 12.0),
-            pal.fg3,
-            ICON_STROKE,
-        );
+        scene.icon(IconId::ChevDown, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
     }
     hit(scene, hit_rect(crumb_rect), "topbar:crumb", "");
     if let Some(icon) = archive_icon {
@@ -476,51 +358,15 @@ pub(crate) fn render_topbar(
     lx = crumb_rect.right() + 7.0;
 
     if !phone && branch_count > 1 {
-        let b_rect = Rect::new(lx, cy - 13.0, branch_chip_w, 26.0);
-        crate::ui::chip::chip_frame(scene, pal, b_rect, "topbar:branch", tree_open);
-        let mut bx = b_rect.x + 8.0;
-        scene.icon(
-            IconId::Fork,
-            Rect::new(bx, cy - 8.0, 16.0, 16.0),
-            if tree_open { pal.fg1 } else { pal.fg2 },
-            ICON_STROKE,
-        );
-        bx += 22.0;
-        if !narrow {
-            let name = if tablet_touch {
-                let count_w = measurer.measure_width(&branch_count.to_string(), mono_tm.size, true);
-                truncate_end(measurer, branch_name, mono_tm.size, true, (b_rect.w - 46.0 - count_w).max(0.0))
-            } else {
-                branch_name.to_owned()
-            };
-            scene.text(
-                bx,
-                cy - mono_tm.line_height * 0.5,
-                &name,
-                pal.fg2,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            bx += measurer.measure_width(&name, mono_tm.size, true) + 6.0;
-        }
-        if !branch_compact {
-            scene.text(
-                bx,
-                cy - mono_tm.line_height * 0.5,
-                format!("{branch_count}"),
-                pal.fg3,
-                mono_tm.size,
-                mono_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-        }
+        let b_rect = pill_rect(lx, cy, branch_chip_w);
+        // A touch pill clamped below its natural width shortens the branch name to fit.
+        let spare = b_rect.w - topbar_pill_width(measurer, &branch_parts(branch_icon, Some(""), pal.fg2, branch_count_part));
+        let name = if tablet_touch && !narrow {
+            truncate_end(measurer, branch_name, meta_tm.size, true, spare.max(0.0))
+        } else {
+            branch_name.to_owned()
+        };
+        topbar_pill(scene, pal, measurer, b_rect, &branch_parts(branch_icon, (!narrow).then_some(name.as_str()), pal.fg2, branch_count_part), "topbar:branch", tree_open);
         scene.push_hit(vf_gpui::input::HitRegion {
             id: "topbar:branch".to_owned(),
             rect: hit_rect(b_rect),
@@ -533,6 +379,26 @@ pub(crate) fn render_topbar(
     (bar, process_anchor)
 }
 
+/// The parts of the branch pill: the fork icon, the branch name when shown and the branch count when shown.
+fn branch_parts<'a>(icon: PillPart<'a>, name: Option<&'a str>, ink: Color, count: Option<PillPart<'a>>) -> Vec<PillPart<'a>> {
+    let mut parts = vec![icon];
+    parts.extend(name.map(|text| PillPart::Text { text, color: ink }));
+    parts.extend(count);
+    parts
+}
+
+/// Side of the drawn search glyph box.
+pub(crate) const SEARCH_ICON: f32 = 14.0;
+
+/// A top bar pill frame of `w` centered on `cy`.
+fn pill_rect(x: f32, cy: f32, w: f32) -> Rect {
+    Rect::new(x, cy - TOPBAR_PILL_H * 0.5, w, TOPBAR_PILL_H)
+}
+
+/// Icon side and icon to count gap in a phone count pill.
+const COMPACT_ICON: f32 = 11.0;
+const COMPACT_GAP: f32 = 4.0;
+
 #[allow(clippy::too_many_arguments)]
 fn compact_count(
     scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, target: Rect,
@@ -541,17 +407,16 @@ fn compact_count(
     let tm = TypeRole::mono_meta();
     let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
     let label_w = measurer.measure_width(&label, tm.size, true);
-    let cy = target.y + target.h * 0.5;
-    let face = Rect::new(target.x + 2.0, cy - CHIP_H * 0.5, target.w - 4.0, CHIP_H);
+    let face = Rect::new(target.x + 2.0, target.center_y() - TOPBAR_PILL_H * 0.5, target.w - 4.0, TOPBAR_PILL_H);
     chip::chip_frame(scene, pal, face, action, selected);
-    let x = target.x + (target.w - label_w - 15.0) * 0.5;
+    let mut row = InlineRow::centered(face, COMPACT_ICON + COMPACT_GAP + label_w, COMPACT_GAP);
+    let mark = row.take_left(COMPACT_ICON);
     if let Some(phase) = spinner {
-        scene.spinner(x + 5.5, cy, 5.0, pal.activity, f32::from(phase));
+        scene.spinner(mark.x + mark.w * 0.5, mark.center_y(), 5.0, pal.activity, f32::from(phase));
     } else {
-        scene.icon(icon, Rect::new(x, cy - 5.5, 11.0, 11.0), pal.fg2, ICON_STROKE);
+        scene.icon(icon, mark.centered(COMPACT_ICON, COMPACT_ICON), pal.fg2, ICON_STROKE);
     }
-    scene.text(x + 15.0, cy - tm.line_height * 0.5, label, pal.fg1, tm.size, tm.line_height,
-        true, FontWeight::Regular, false, None);
+    label_in(scene, row.take_left(label_w), label, pal.fg1, tm, FontWeight::Regular, TextAlign::Left);
     if clickable {
         hit_with_tooltip(scene, target, action, "", tip, None);
     }
@@ -573,9 +438,95 @@ pub(crate) fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_g
     );
 }
 
-fn draw_plus_minus_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
-    let cx = rect.x + rect.w * 0.5;
-    scene.line(cx, rect.y + 1.5, cx, rect.y + 6.5, color, 1.3);
-    scene.line(rect.x + 3.0, rect.y + 4.0, rect.right() - 3.0, rect.y + 4.0, color, 1.3);
-    scene.line(rect.x + 3.0, rect.bottom() - 2.5, rect.right() - 3.0, rect.bottom() - 2.5, color, 1.3);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::{DrawCommand, SceneFrame};
+    use vf_gpui::text::CachedTextMeasurer;
+
+    fn render(measure: &dyn TextMeasurer, changes: &TopbarChanges, viewport_w: f32, coarse: bool, processes: usize) -> SceneFrame {
+        let pal = Palette2026::light();
+        let state = ClientState::new(false);
+        let mut scene = SceneBuilder::new(viewport_w, 200.0, 2.0);
+        render_topbar(&mut scene, &pal, measure, &state, None, Some(true), "vesperforge", "Fix the retry loop", "main",
+            "main", 2, false, changes, (processes, if processes > 0 { 1.0 } else { 0.0 }, false, true), false, false, false,
+            false, Rect::new(0.0, 0.0, viewport_w, 0.0), viewport_w, coarse, Keycaps::default().with_hover(!coarse));
+        scene.finish()
+    }
+
+    /// Horizontal extent and vertical center of each text, icon and spinner whose center lies in `face`.
+    fn parts_in(frame: &SceneFrame, measure: &dyn TextMeasurer, face: Rect) -> Vec<(f32, f32, f32)> {
+        frame.commands.iter().filter_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, .. } => {
+                let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
+                let w = measure.measure_weighted(text, *size, *mono, weight);
+                let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
+                Some((left, left + w, y + line_height * 0.5))
+            }
+            DrawCommand::Icon { id, rect, .. } => {
+                let (left, right) = chip::pill_icon_ink(*id, *rect);
+                Some((left, right, rect.center_y()))
+            }
+            DrawCommand::Spinner { cx, cy, radius, .. } => Some((cx - radius, cx + radius, *cy)),
+            // The search glyph ends its handle 1.5px inside its box.
+            DrawCommand::Line { x2, y2, .. } => Some((x2 + 1.5 - SEARCH_ICON, x2 + 1.5, y2 + 1.5 - SEARCH_ICON * 0.5)),
+            _ => None,
+        }).filter(|p| {
+            let cx = (p.0 + p.1) * 0.5;
+            cx > face.x && cx < face.right() && p.2 > face.y && p.2 < face.bottom()
+        }).collect()
+    }
+
+    fn assert_centered(label: &str, parts: &[(f32, f32, f32)], face: Rect) {
+        assert!(!parts.is_empty(), "{label} paints nothing");
+        let left = parts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let right = parts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+        assert!(((left - face.x) - (face.right() - right)).abs() <= 0.5, "{label} margins {left} {right} in {face:?}");
+        for part in parts {
+            assert!((part.2 - face.center_y()).abs() <= 0.25, "{label} part off center {part:?} in {face:?}");
+        }
+    }
+
+    fn face_of(frame: &SceneFrame, action: &str) -> Rect {
+        let hit = frame.hit_regions.iter().find(|h| h.action == action).unwrap_or_else(|| panic!("{action} hit"));
+        let cy = hit.rect.center_y();
+        Rect::new(hit.rect.x, cy - BADGE_H * 0.5, hit.rect.w, BADGE_H).snap(2.0)
+    }
+
+    #[test]
+    fn changes_pill_keeps_only_shown_counts_and_centers_them() {
+        let measure = CachedTextMeasurer::new();
+        for (added, removed, hidden) in [(12, 0, "−0"), (0, 3, "+0"), (12, 3, "")] {
+            let changes = TopbarChanges { files: 3, added, removed, reviewing: None };
+            let frame = render(&measure, &changes, 1440.0, false, 0);
+            let face = face_of(&frame, "topbar:changes");
+            let parts = parts_in(&frame, &measure, face);
+            assert_centered(&format!("changes +{added} −{removed}"), &parts, face);
+            assert!(!frame.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == hidden)));
+        }
+        // A tablet top bar that has room only for the icon widens the pill to the touch size and
+        // keeps the icon in its middle.
+        let changes = TopbarChanges { files: 3, added: 12, removed: 3, reviewing: None };
+        let mut checked = 0;
+        for w in (480..900).step_by(10) {
+            let frame = render(&measure, &changes, w as f32, true, 2);
+            let face = face_of(&frame, "topbar:changes");
+            let parts = parts_in(&frame, &measure, face);
+            if face.w == TOUCH_TARGET && parts.len() == 1 {
+                assert_centered("icon-only changes", &parts, face);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "some tablet width shows the icon-only pill");
+    }
+
+    #[test]
+    fn full_access_badge_and_search_pill_center_their_content() {
+        let measure = CachedTextMeasurer::new();
+        let frame = render(&measure, &TopbarChanges::default(), 1440.0, false, 2);
+        for action in ["topbar:danger_badge", "topbar:cmdk", "proc:toggle"] {
+            let face = face_of(&frame, action);
+            assert_centered(action, &parts_in(&frame, &measure, face), face);
+        }
+    }
 }

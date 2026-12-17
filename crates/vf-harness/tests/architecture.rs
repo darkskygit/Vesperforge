@@ -1360,7 +1360,7 @@ fn craft_ratchet_component_boundaries() {
         "raw scene draws outside UI components",
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
-            ("deck.rs", 10),
+            ("deck.rs", 5),
             ("deck_popovers.rs", 6),
             ("dialogs.rs", 5),
             ("inspector.rs", 15),
@@ -1379,7 +1379,7 @@ fn craft_ratchet_component_boundaries() {
             ("stream.rs", 32),
             ("team_feed.rs", 6),
             ("team_strip.rs", 5),
-            ("team_tab.rs", 3),
+            ("team_tab.rs", 2),
             ("topbar.rs", 2),
             ("tray_attachments.rs", 6),
             ("tray_queue.rs", 3),

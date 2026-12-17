@@ -2,7 +2,7 @@ use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::bridge::build_changes;
@@ -459,7 +459,7 @@ pub(crate) fn render_mention_popup(
         };
         scene.icon(
             icon,
-            Rect::new(rr.x + 8.0, rcy - 8.0, 16.0, 16.0),
+            Rect::new(rr.x + 8.0, rr.y, 16.0, rr.h).centered(16.0, 16.0),
             pal.fg2,
             ICON_STROKE,
         );
@@ -468,33 +468,11 @@ pub(crate) fn render_mention_popup(
         if item.diff_added > 0 || item.diff_removed > 0 {
             let del_s = format!("−{}", item.diff_removed);
             let del_w = measurer.measure_width(&del_s, meta_tm.size, true);
-            scene.text(
-                right_edge - del_w,
-                rcy - meta_tm.line_height * 0.5,
-                &del_s,
-                pal.red,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::label_in(scene, Rect::new(rr.x, rr.y, right_edge - rr.x, rr.h), &del_s, pal.red, meta_tm, FontWeight::Regular, TextAlign::Right);
             right_edge -= del_w + 5.0;
             let add_s = format!("+{}", item.diff_added);
             let add_w = measurer.measure_width(&add_s, meta_tm.size, true);
-            scene.text(
-                right_edge - add_w,
-                rcy - meta_tm.line_height * 0.5,
-                &add_s,
-                pal.green,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::label_in(scene, Rect::new(rr.x, rr.y, right_edge - rr.x, rr.h), &add_s, pal.green, meta_tm, FontWeight::Regular, TextAlign::Right);
             right_edge -= add_w + 8.0;
         } else if let Some(status) = &item.member_status {
             use crate::ui::status::{StatusDot, status_dot};
@@ -519,32 +497,11 @@ pub(crate) fn render_mention_popup(
         if avail > 20.0 {
             if let Some(dir) = &item.dir {
                 let clipped_dir = truncate_head(measurer, dir, meta_tm.size, true, avail);
-                scene.text(
-                    lx + 8.0,
-                    rcy - meta_tm.line_height * 0.5,
-                    &clipped_dir,
-                    pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    Some(avail),
-                );
+                crate::ui::label_in(scene, Rect::new(lx + 8.0, rr.y, avail, rr.h), &clipped_dir, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             } else if !item.description.is_empty() {
                 let clipped_desc = truncate_end(measurer, &item.description, ui_tm.size, false, avail);
-                scene.text(
-                    lx + 8.0,
-                    name_y,
-                    &clipped_desc,
-                    pal.fg3,
-                    ui_tm.size,
-                    ui_tm.line_height,
-                    false,
-                    FontWeight::Regular,
-                    false,
-                    Some(avail),
-                );
+                crate::ui::label_in(scene, Rect::new(lx + 8.0, rr.y, avail, rr.h), &clipped_desc, pal.fg3, ui_tm,
+                    FontWeight::Regular, TextAlign::Left);
             }
         }
         hit(scene, rr, item.action, item.payload.clone());

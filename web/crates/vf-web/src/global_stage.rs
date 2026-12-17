@@ -1,9 +1,10 @@
 use crate::tokens::HAIRLINE;
+use crate::topbar::SEARCH_ICON;
 use serde::{Deserialize, Serialize};
 use vf_gpui::{
     boundary::PluginHealthState,
-    layout::Rect,
-    scene::{FontWeight, IconId, LayerId, SceneBuilder},
+    layout::{InlineRow, Rect},
+    scene::{FontWeight, IconId, LayerId, SceneBuilder, TextAlign},
     text::TextMeasurer,
 };
 use vf_harness_proto::{events::ServiceHealthView, ext::Origin};
@@ -15,8 +16,8 @@ use crate::{
         PHONE_BREAKPOINT, PROSE_MAX_W, Palette2026, RectExt, TypeRole, pointer_size, truncate_end,
     },
     ui::{
-        self, ButtonHit, ButtonKind, Keycaps,
-        status::{StatusDot, status_dot},
+        self, ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, Keycaps,
+        status::{STATUS_DOT_W, StatusDot, status_dot},
         surface::Plates,
     },
 };
@@ -342,52 +343,25 @@ pub(crate) fn topbar(
         let chord = keys.chord("Mod+K");
         let show_chord = !keys.hide_shortcuts && !touch;
         let meta = TypeRole::mono_meta();
-        let width = if show_chord {
-            36.0 + measure.measure_width(&chord, meta.size, true)
-        } else {
-            button_w
-        };
+        let chord_w = if show_chord { measure.measure_width(&chord, meta.size, true) } else { 0.0 };
+        let content = if show_chord { SEARCH_ICON + SEARCH_GAP + chord_w } else { SEARCH_ICON };
+        let width = if show_chord { content + 2.0 * SEARCH_PAD } else { button_w };
         let search = Rect::new(right - width, cy - button_w * 0.5, width, button_w);
-        ui::button_face(
-            scene,
-            pal,
-            search,
-            ButtonKind::Ghost.style(),
-            Some(ButtonHit {
-                target: Some(search),
-                ..ButtonHit::new("topbar:cmdk", "").tip("Search", Some(&chord))
-            }),
-        );
-        let icon_x = if show_chord {
-            search.x + 8.0
-        } else {
-            search.x + (width - 14.0) * 0.5
-        };
-        crate::topbar::draw_search_icon(scene, Rect::new(icon_x, cy - 7.0, 14.0, 14.0), pal.fg2);
+        let face = ButtonSpec::new(ButtonKind::Ghost.style(), "").render(scene, pal, measure, search,
+            Some(ButtonHit { target: Some(search), ..ButtonHit::new("topbar:cmdk", "").tip("Search", Some(&chord)) }));
+        let mut row = InlineRow::centered(face, content, SEARCH_GAP);
+        crate::topbar::draw_search_icon(scene, row.take_left(SEARCH_ICON).centered(SEARCH_ICON, SEARCH_ICON), pal.fg2);
         if show_chord {
-            ui::label(
-                scene,
-                search.x + 27.0,
-                cy - meta.line_height * 0.5,
-                &chord,
-                pal.fg3,
-                meta,
-                FontWeight::Regular,
-                width - 27.0,
-            );
+            ui::label_in(scene, row.take_left(chord_w), &chord, pal.fg3, meta, FontWeight::Regular, TextAlign::Left);
         }
         right = search.x - 4.0;
     }
     if app.state.safe_mode {
-        let w = if phone { 28.0 } else { crate::ring0::pill_width(measure, "Safe mode", true) };
-        ui::chip::chip(
-            scene,
-            pal,
-            Rect::new(right - w, cy - ui::chip::CHIP_H * 0.5, w, ui::chip::CHIP_H),
-            if phone { "" } else { "Safe mode" },
-            Some(IconId::Shield),
-            ui::chip::ChipTone::Warning,
-        );
+        let text = if phone { "" } else { "Safe mode" };
+        let style = ui::BadgeStyle::new(pal.amber, TypeRole::Ui.metrics()).fill(pal.amber_bg).icon(IconId::Shield)
+            .weight(FontWeight::Medium);
+        let w = if phone { 28.0 } else { ui::badge_width(measure, text, style) };
+        ui::badge(scene, measure, Rect::new(right - w, cy - ui::chip::CHIP_H * 0.5, w, ui::chip::CHIP_H), text, style);
         right -= w + 8.0;
     }
     let mut tabs = Vec::new();
@@ -446,16 +420,7 @@ pub(crate) fn topbar(
         })
     .clamp(0.0, if phone { 290.0 } else { 250.0 });
     let clipped = truncate_end(measure, title, tm.size, false, title_room);
-    ui::label(
-        scene,
-        x,
-        cy - tm.line_height * 0.5,
-        &clipped,
-        pal.fg1,
-        tm,
-        FontWeight::Medium,
-        title_room,
-    );
+    ui::label_in(scene, Rect::new(x, bar.y, title_room, bar.h), &clipped, pal.fg1, tm, FontWeight::Medium, TextAlign::Left);
     let tab_head = if phone && !tabs.is_empty() {
         let rect = Rect::new(bar.x, bar.bottom(), bar.w, 44.0);
         ui::surface::bar_backdrop(scene, pal, rect);
@@ -587,27 +552,13 @@ pub(crate) fn render_body(
                 };
                 let h = pointer_size(32.0, touch);
                 let back = Rect::new(body.x + 6.0, body.y, pointer_size(28.0, touch), h);
-                ui::button_face(
-                    scene,
-                    pal,
-                    back,
-                    ButtonKind::Ghost.style(),
-                    Some(ButtonHit {
-                        target: Some(back),
-                        ..ButtonHit::new("global:back", plugin).tip("Back to plugin page", None)
-                    }),
-                );
-                scene.icon(
-                    IconId::ChevLeft,
-                    Rect::new(body.x + 12.0, body.y + h * 0.5 - 8.0, 16.0, 16.0),
-                    pal.fg2,
-                    vf_gpui::scene::ICON_STROKE,
-                );
+                ui::icon_button(scene, pal, back, ButtonKind::Ghost.style(), IconId::ChevLeft,
+                    ButtonHit { target: Some(back), ..ButtonHit::new("global:back", plugin) },
+                    ("Back to plugin page", None));
                 let mut right = body.right() - 12.0;
                 if let Some(uid) = origin {
                     let title = app.current_title_string();
-                    let tm = TypeRole::Ui.metrics();
-                    let w = (measure.measure_width(&title, tm.size, false) + 56.0).min(body.w * 0.40);
+                    let w = (return_spec(pal, IconId::Chat, &title).width(&measure) + RETURN_DOT).min(body.w * 0.40);
                     return_button(app, scene, pal, &measure, Rect::new(right - w, body.y, w, h), uid, IconId::Chat);
                     right -= w + 8.0;
                 }
@@ -693,47 +644,33 @@ fn return_button(
     } else {
         (None, "Return to session")
     };
-    ui::button_face(
-        scene,
-        pal,
-        face,
-        ButtonKind::Ghost.style(),
-        Some(ButtonHit {
-            target: Some(face),
-            ..ButtonHit::new("global:return", "").tip(tip, None)
-        }),
-    );
-    let cy = face.y + face.h * 0.5;
-    scene.icon(
-        icon,
-        Rect::new(face.x + 6.0, cy - 8.0, 16.0, 16.0),
-        pal.fg2,
-        vf_gpui::scene::ICON_STROKE,
-    );
+    let base = return_spec(pal, icon, "");
     let tm = TypeRole::Ui.metrics();
-    let available = (face.w - 56.0).max(0.0);
+    let available = (face.w - base.width(measure) - LABEL_GAP - RETURN_DOT).max(0.0);
     let title = truncate_end(measure, &title, tm.size, false, available);
-    let x = face.x + 24.0;
-    ui::label(
-        scene,
-        x,
-        cy - tm.line_height * 0.5,
-        &title,
-        pal.fg1,
-        tm,
-        FontWeight::Regular,
-        available,
-    );
+    let spec = ButtonSpec { text: &title, ..base };
+    let face = spec.render(scene, pal, measure, face,
+        Some(ButtonHit { target: Some(face), ..ButtonHit::new("global:return", "").tip(tip, None) }));
     if let Some(dot) = dot {
-        status_dot(
-            scene,
-            pal,
-            x + measure.measure_width(&title, tm.size, false) + 14.0,
-            cy,
-            dot,
-        );
+        // The dot follows the label: the label ends one side pad before the natural width.
+        let label_end = face.x + spec.width(measure) - BUTTON_PAD;
+        status_dot(scene, pal, label_end + RETURN_DOT - STATUS_DOT_W, face.center_y(), dot);
     }
 }
+
+/// The return button: an icon and the session title, left aligned.
+fn return_spec<'a>(pal: &Palette2026, icon: IconId, title: &'a str) -> ButtonSpec<'a> {
+    ButtonSpec::new(ButtonKind::Ghost.style(), title).ink(pal.fg1)
+        .leading(ButtonLeading::Icon { id: icon, color: Some(pal.fg2), size: 16.0 }).spread()
+}
+
+/// Side padding and part gap of a regular button, and the room after a label for a status dot.
+const BUTTON_PAD: f32 = 11.0;
+const LABEL_GAP: f32 = 6.0;
+const RETURN_DOT: f32 = 14.0 + STATUS_DOT_W;
+/// Side padding and icon to chord gap of the search button, the same as the top bar search pill.
+const SEARCH_PAD: f32 = 9.0;
+const SEARCH_GAP: f32 = 6.0;
 
 fn general(
     app: &VfWebApp,
@@ -1108,16 +1045,7 @@ fn line(
     weight: FontWeight,
 ) {
     let tm = TypeRole::Ui.metrics();
-    ui::label(
-        scene,
-        row.x,
-        row.y + (row.h - tm.line_height) * 0.5,
-        text,
-        ink,
-        tm,
-        weight,
-        row.w,
-    );
+    ui::label_in(scene, row, text, ink, tm, weight, TextAlign::Left);
 }
 
 fn divider(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect) {

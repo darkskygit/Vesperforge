@@ -1,7 +1,7 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::input::{CursorKind, HitRegion};
-use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, PathData, SceneBuilder};
+use vf_gpui::layout::{InlineRow, Rect};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, PathData, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::menu::{MENU_PAD, menu_row_hover};
@@ -9,7 +9,9 @@ use crate::tokens::{
     Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
     single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, block_hits, button_face, hit, icon_button, inert_with_tooltip, match_label};
+use crate::ui::{
+    ButtonHit, ButtonKind, ButtonSpec, block_hits, hit, icon_button, inert_with_tooltip, label_in, match_label,
+};
 
 /// Model residency state shown in the Launchpad model bar and Omni-Palette.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +88,10 @@ pub struct LaunchpadRender {
     pub workspace_input_rect: Option<Rect>,
     pub workspace_field_rect: Option<Rect>,
 }
+
+/// Side padding and gap between the parts of a starter chip.
+const STARTER_PAD: f32 = 10.0;
+const STARTER_GAP: f32 = 7.0;
 
 /// Computes the centered Launchpad Command Deck rect and renders the workspace identity (or inline
 /// workspace switcher), starter chips (strictly from real state), and 3-column model residency bar
@@ -264,10 +270,12 @@ pub fn render_launchpad(
                     cmd.clone(),
                 ),
             };
-            let tw = measurer.measure_width(&label_text, if is_cmd { 12.0 } else { ui_tm.size }, is_cmd);
-            let icon_space = if is_cmd { 0.0 } else { 23.0 };
+            let label_tm = if is_cmd { mono_tm } else { ui_tm };
+            let tw = measurer.measure_width(&label_text, label_tm.size, is_cmd);
+            let icon_space = if is_cmd { 0.0 } else { 16.0 + STARTER_GAP };
             let team_selected = team_mode && matches!(starter, StarterAction::StartTeam);
-            let chip_w = (10.0 + icon_space + tw + 10.0 + if team_selected { 18.0 } else { 0.0 }).min(axis_w);
+            let close_space = if team_selected { STARTER_GAP + 12.0 } else { 0.0 };
+            let chip_w = (2.0 * STARTER_PAD + icon_space + tw + close_space).min(axis_w);
             if sx + chip_w > axis_x + axis_w && sx > axis_x {
                 sx = axis_x;
                 sy += chip_h + 8.0;
@@ -280,12 +288,11 @@ pub fn render_launchpad(
             };
             scene.fill_rect(chip_rect, fill, R_CHIP);
             scene.mark_hit_styled(&hit_id);
+            let mut row = InlineRow::new(chip_rect, STARTER_PAD, STARTER_PAD, STARTER_GAP);
             if team_selected {
-                scene.icon(IconId::X, Rect::new(chip_rect.right() - 18.0, chip_rect.y + (chip_rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
+                scene.icon(IconId::X, row.take_right(12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
             }
 
-            let cy = chip_rect.y + chip_rect.h * 0.5;
-            let mut tx = chip_rect.x + 9.0;
             if !is_cmd {
                 let ic = match starter {
                     StarterAction::ReviewModified { .. } => IconId::Diff,
@@ -293,21 +300,11 @@ pub fn render_launchpad(
                     StarterAction::StartTeam => IconId::Team,
                     StarterAction::SlashCommand { .. } => IconId::Terminal,
                 };
-                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
-                tx += 23.0;
+                scene.icon(ic, row.take_left(16.0).centered(16.0, 16.0), if team_selected { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
             }
-            scene.text(
-                tx,
-                cy - (if is_cmd { mono_tm.line_height } else { ui_tm.line_height }) * 0.5,
-                &label_text,
+            label_in(scene, row.take_left(tw), &label_text,
                 if team_selected { pal.accent_ink } else if is_cmd { pal.fg2 } else { pal.fg1 },
-                if is_cmd { 12.0 } else { ui_tm.size },
-                if is_cmd { mono_tm.line_height } else { ui_tm.line_height },
-                is_cmd,
-                FontWeight::Regular,
-                false,
-                Some(chip_w - 18.0),
-            );
+                label_tm, FontWeight::Regular, TextAlign::Left);
             scene.push_hit(HitRegion {
                 id: hit_id,
                 rect: chip_rect,
@@ -365,7 +362,7 @@ pub fn render_launchpad(
             let draw_name = |scene: &mut SceneBuilder, lx: f32, right: f32| {
                 let nm_max = (right - 8.0 - lx).max(30.0);
                 let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
-                scene.text(lx, cy - ui_tm.line_height * 0.5, nm, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(nm_max));
+                label_in(scene, Rect::new(lx, cell.y, nm_max, cell.h), nm, pal.fg1, ui_tm, FontWeight::Regular, TextAlign::Left);
             };
             let mono_w = |text: &str| measurer.measure_width(text, meta_tm.size, true);
             match &model.residency {
@@ -386,7 +383,7 @@ pub fn render_launchpad(
                         let cw = mono_w(&label);
                         // A narrow cell keeps the name readable and drops the numbers.
                         if rx - cw - 8.0 - lx >= 64.0 {
-                            scene.text(rx - cw, cy - meta_tm.line_height * 0.5, &label, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                            label_in(scene, Rect::new(rx - cw, cell.y, cw, cell.h), &label, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
                             right = rx - cw;
                         } else {
                             right = rx;
@@ -410,7 +407,7 @@ pub fn render_launchpad(
                     if let Some(percent) = percent {
                         let pct = format!("{:.0}%", percent.clamp(0.0, 100.0));
                         let pw = mono_w(&pct);
-                        scene.text(rx - pw, cy - meta_tm.line_height * 0.5, &pct, pal.activity, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                        label_in(scene, Rect::new(rx - pw, cell.y, pw, cell.h), &pct, pal.activity, meta_tm, FontWeight::Regular, TextAlign::Left);
                         right = rx - pw;
                         let pg_w = (cell.w * (percent.clamp(0.0, 100.0) / 100.0)).max(2.0);
                         scene.fill_rect(Rect::new(cell.x, cell.bottom() - 2.0, pg_w, 2.0), pal.progress, 0.0);
@@ -421,11 +418,10 @@ pub fn render_launchpad(
                 Some(ModelResidency::Cold) => {
                     scene.stroke_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.fg3, 1.4, crate::tokens::capsule_radius(7.0), false);
                     lx += 14.0;
-                    let warm_w = 14.0 + measurer.measure_width("Warm", TypeRole::Ui.metrics().size, false);
+                    let warm = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Warm").ink(pal.fg2);
+                    let warm_w = warm.width(measurer);
                     let warm_rect = Rect::new(rx - warm_w, cy - 11.0, warm_w, 22.0);
-                    button_face(scene, pal, warm_rect, ButtonKind::Secondary.style().compact(),
-                        Some(ButtonHit::new("launchpad:warm_model", &model.id)));
-                    scene.text(warm_rect.x + 7.0, cy - 9.0, "Warm", pal.fg2, TypeRole::Ui.metrics().size, TypeRole::Ui.metrics().line_height, false, FontWeight::Regular, false, None);
+                    warm.render(scene, pal, measurer, warm_rect, Some(ButtonHit::new("launchpad:warm_model", &model.id)));
                     draw_name(scene, lx, warm_rect.x);
                     hit(
                         scene,
@@ -490,18 +486,8 @@ fn render_workspace_editor_field(
                 crate::tokens::R_CHIP - 4.0,
             );
         }
-        scene.text(
-            input_rect.x,
-            field.y + (field.h - mono_tm.line_height) * 0.5,
-            editor.text,
-            pal.fg1,
-            mono_tm.size,
-            mono_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            Some(input_rect.w),
-        );
+        label_in(scene, Rect::new(input_rect.x, field.y, input_rect.w, field.h), editor.text, pal.fg1, mono_tm,
+            FontWeight::Regular, TextAlign::Left);
     }
     input_rect
 }
@@ -627,18 +613,8 @@ pub(crate) fn render_workspace_editor_overlay(
             let parent_max = row_rect.right() - 8.0 - parent_x;
             if parent_max > 28.0 {
                 let clipped_parent = truncate_end(measurer, parent, meta_tm.size, true, parent_max);
-                scene.text(
-                    parent_x,
-                    cy - meta_tm.line_height * 0.5,
-                    &clipped_parent,
-                    pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    Some(parent_max),
-                );
+                label_in(scene, Rect::new(parent_x, row_rect.y, parent_max, row_rect.h), &clipped_parent,
+                    pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             }
         }
 

@@ -6,7 +6,7 @@
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{ContextKind, ContextRegion, FontWeight, SceneBuilder};
+use vf_gpui::scene::{ContextKind, ContextRegion, FontWeight, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::app::VfWebApp;
@@ -14,6 +14,7 @@ use crate::state::ClientIntent;
 use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::menu::{MENU_PAD, MENU_SEP_H, MENU_TEXT_X, menu_row, menu_row_height, menu_separator};
 use crate::ui::surface::{FloatDepth, FloatKind, Plates, float};
+use crate::ui::label_in;
 
 const MIN_W: f32 = 160.0;
 const MAX_W: f32 = 280.0;
@@ -115,14 +116,13 @@ pub(crate) fn render(
         if let Some(key) = &item.shortcut {
             let w = measurer.measure_width(key, mono.size, true);
             right -= w;
-            scene.text(right, row.y + (row.h - mono.line_height) * 0.5, key, pal.fg3, mono.size, mono.line_height,
-                true, FontWeight::Regular, false, None);
+            label_in(scene, Rect::new(right, row.y, w, row.h), key, pal.fg3, mono, FontWeight::Regular, TextAlign::Left);
             right -= 16.0;
         }
         let x = row.x + MENU_TEXT_X;
         let label = truncate_end(measurer, &item.label, ui.size, false, (right - x).max(0.0));
-        scene.text(x, row.y + (row.h - ui.line_height) * 0.5, label, pal.fg1, ui.size, ui.line_height,
-            false, FontWeight::Regular, false, Some((right - x).max(0.0)));
+        label_in(scene, Rect::new(x, row.y, (right - x).max(0.0), row.h), label, pal.fg1, ui, FontWeight::Regular,
+            TextAlign::Left);
         scene.push_hit(HitRegion { id, rect: row, cursor: CursorKind::Pointer, action: "ctx:item".to_owned(), payload: i.to_string() });
         y += row_h;
     }
