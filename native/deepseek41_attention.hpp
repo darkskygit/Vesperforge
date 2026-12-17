@@ -6086,13 +6086,14 @@ inline Array attention_run_lane(const SparseAttnLane& lane,
                                 const Config& cfg,
                                 const Array& attn_sink,
                                 bool single_row_mqa8 = false,
-                                bool nax_prefill = false) {
+                                bool nax_prefill = false,
+                                bool inverse_rope = true) {
     Array o = sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
                               attn_sink, lane.start_pos, lane.window_size,
                               lane.ring_size, lane.swa_valid_start, lane.swa_base, lane.use_ring,
                               lane.has_global, cfg.swa_main_group_size, cfg.global_kv_group_size,
                               single_row_mqa8, nax_prefill);
-    return attention_finish_lane(o, lane, cfg);
+    return inverse_rope ? attention_finish_lane(o, lane, cfg) : o;
 }
 
 inline Array attention_forward_lane(const Array& x_norm,
@@ -6112,12 +6113,13 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     int swa_valid_start = 0,
                                     bool single_row_mqa8 = false,
                                     bool nax_prefill = false,
-                                    bool shard_prefill = false) {
+                                    bool shard_prefill = false,
+                                    bool inverse_rope = true) {
     const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, inv_freqs, exact_lanes, skip_owner_compress,
                                              swa_valid_start, shard_prefill);
     return attention_run_lane(lane, session.config, weights.get(layer_prefix + ".attn.attn_sink"),
-                              single_row_mqa8, nax_prefill);
+                              single_row_mqa8, nax_prefill, inverse_rope);
 }
 
 // Post-SWA-write causal exact-row preparation with shared index-key dequantization.
@@ -6365,6 +6367,105 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                     single_row_mqa8, split_attn, use_nax_sparse_attn);
 }
 
+// Prepare contiguous [G, N, K] activations for grouped matrix multiplication.
+inline Array woa_input_gpu(const Array& x, const Array& inv_freqs, const Array& positions,
+                          int o_groups, int rope_dim, int gs) {
+    const int rows = x.shape(0);
+    const int heads = x.shape(1);
+    const int head_dim = x.shape(2);
+    const int dim = (heads / o_groups) * head_dim;
+    if (rows == 0) return mx::reshape(x, {o_groups, rows, dim});
+    const int blocks = (dim + gs - 1) / gs;
+    const int total_blocks = rows * o_groups * blocks;
+    const bool vectorized = gs == 32 && dim % 32 == 0 && head_dim % 4 == 0 && rope_dim % 4 == 0;
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_woa_input",
+        {"x", "inv_freqs", "positions", "rows"},
+        {"out"},
+        R"metal(
+        const uint tid = thread_position_in_grid.x;
+        const uint block = tid / (VEC ? 8u : 32u);
+        const uint row_group = block / BLOCKS;
+        const uint row = row_group / GROUPS;
+        if (row >= uint(rows)) return;
+        const uint group = row_group % GROUPS;
+        const uint col = (block % BLOCKS) * GS;
+        const uint src = row_group * DIM;
+        const uint dst = (group * uint(rows) + row) * DIM;
+
+        const auto qdq = [](float v, float scale) {
+            const uchar q = dsv41_f32_to_e4m3fn(clamp(v / scale, -448.0f, 448.0f));
+            return bfloat(dsv41_e4m3fn_to_f32(q) * scale);
+        };
+
+        // Keep the BF16 rounding of the standalone RoPE before finding the FP8 scale.
+        const auto rotate_pair = [&](float re, float im, uint ch) {
+            const float angle = float(positions[row]) * inv_freqs[(ch - NOPE) / 2u];
+            const float c = cos(angle);
+            const float s = -sin(angle);
+            return bfloat2(bfloat(re * c - im * s), bfloat(re * s + im * c));
+        };
+
+        if (VEC) {
+            const uint offset = col + (tid & 7u) * 4u;
+            const uint ch = offset % HEAD_DIM;
+            bfloat4 v = bfloat4(*reinterpret_cast<const device packed_bfloat4*>(x + src + offset));
+            if (ch >= NOPE) {
+                const bfloat2 a = rotate_pair(float(v.x), float(v.y), ch);
+                const bfloat2 b = rotate_pair(float(v.z), float(v.w), ch + 2u);
+                v = bfloat4(a, b);
+            }
+            float amax = 1e-4f;
+            amax = max(amax, fabs(float(v.x)));
+            amax = max(amax, fabs(float(v.y)));
+            amax = max(amax, fabs(float(v.z)));
+            amax = max(amax, fabs(float(v.w)));
+            amax = max(amax, simd_shuffle_xor(amax, 1u));
+            amax = max(amax, simd_shuffle_xor(amax, 2u));
+            amax = max(amax, simd_shuffle_xor(amax, 4u));
+            const float scale = dsv41_ue8m0_to_f32(dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f)));
+            *reinterpret_cast<device packed_bfloat4*>(out + dst + offset) =
+                packed_bfloat4(qdq(float(v.x), scale), qdq(float(v.y), scale),
+                               qdq(float(v.z), scale), qdq(float(v.w), scale));
+        } else {
+            const uint lane = thread_index_in_simdgroup;
+            const uint len = min(uint(GS), uint(DIM) - col);
+            float values[(GS + 31u) / 32u];
+            float amax = 1e-4f;
+            for (uint j = lane; j < len; j += 32u) {
+                const uint offset = col + j;
+                const uint ch = offset % HEAD_DIM;
+                float v;
+                if (ch < NOPE) {
+                    v = float(x[src + offset]);
+                } else {
+                    const uint pair = offset & ~1u;
+                    const auto rotated = rotate_pair(float(x[src + pair]), float(x[src + pair + 1]),
+                                                     ch & ~1u);
+                    v = float(rotated[ch & 1u]);
+                }
+                values[j / 32u] = v;
+                amax = max(amax, fabs(v));
+            }
+            amax = simd_max(amax);
+            const float scale = dsv41_ue8m0_to_f32(dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f)));
+            for (uint j = lane; j < len; j += 32u) {
+                out[dst + col + j] = qdq(values[j / 32u], scale);
+            }
+        }
+        )metal",
+        quant::kQuantMetalHeader);
+
+    const int threads = total_blocks * (vectorized ? 8 : 32);
+    return kernel({mx::contiguous(mx::astype(x, mx::bfloat16)), inv_freqs, positions, Array(rows, mx::int32)},
+                  {{o_groups, rows, dim}}, {mx::bfloat16},
+                  {((threads + 127) / 128) * 128, 1, 1}, {128, 1, 1},
+                  {{"VEC", vectorized}, {"HEAD_DIM", head_dim}, {"NOPE", head_dim - rope_dim},
+                   {"GROUPS", o_groups}, {"DIM", dim}, {"GS", gs}, {"BLOCKS", blocks}},
+                  std::nullopt, false, {})[0];
+}
+
 // Cohort output projection: act_quant + grouped wo_a + wo_b across all lanes once per layer.
 inline Array attention_output_proj_cohort(const Array& o_all,
                                           const Weights& weights,
@@ -6372,8 +6473,9 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           const Config& cfg,
                                           bool exact_lanes,
                                           std::optional<Woa8Policy> woa8_policy = std::nullopt,
-                                          bool verify_nax = false) {
-    const int total_n = o_all.shape(0);
+                                          bool verify_nax = false,
+                                          bool grouped_input = false) {
+    const int total_n = o_all.shape(grouped_input ? 1 : 0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
@@ -6383,9 +6485,9 @@ inline Array attention_output_proj_cohort(const Array& o_all,
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;
-    auto o = mx::reshape(o_all, {total_n, cfg.o_groups, group_in_dim});
-    o = quant::act_quant_bf16_gpu(o, cfg.swa_main_group_size);
-    auto o_g = mx::transpose(o, {1, 0, 2});  // [o_groups, total_n, group_in_dim]
+    const auto o = grouped_input ? o_all : quant::act_quant_bf16_gpu(
+        mx::reshape(o_all, {total_n, cfg.o_groups, group_in_dim}), cfg.swa_main_group_size);
+    const auto o_g = grouped_input ? o : mx::transpose(o, {1, 0, 2});
 
     Array o_proj(0.0f);
     if (weights.has(attn_prefix + ".wo_a.scales")) {
@@ -6398,7 +6500,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
             if (woa8_policy.has_value()) {
                 auto out = woa8_dispatch(o, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
                                          group_in_dim, exact_lanes, *woa8_policy, nullptr, {},
-                                         use_verify_nax);
+                                         use_verify_nax, grouped_input);
                 return project_wo_b(out);
             }
         }
@@ -6423,7 +6525,7 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         }
     } else {
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
-        if (exact_woa_lanes) {
+        if (exact_woa_lanes && !grouped_input) {
             if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
                 return project_wo_b(*shared);
             }

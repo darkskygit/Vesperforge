@@ -71,12 +71,12 @@ inline bool verify_nax_active(vf::precision::Plan plan, int rows) {
 // and runtime attention output projection.
 //
 // Inputs:
-//   o_wgn: [M, G, K] bfloat16 activations
+//   o: [M, G, K] bfloat16 activations or [G, M, K] with grouped_input
 //   w_2d:  [G * N, K / 4] uint32 packed E4M3 weights
 //   s_2d:  [G * N, K / 32] uint8 E8M0 scales
 // Output:
 //   [M, G * N] bfloat16
-inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
+inline mlx::core::array woa8_dispatch(const mlx::core::array& o,
                                       const mlx::core::array& w_2d,
                                       const mlx::core::array& s_2d,
                                       int o_groups,
@@ -86,9 +86,10 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
                                       Woa8Policy policy,
                                       Woa8Route* route_out = nullptr,
                                       mlx::core::StreamOrDevice stream = {},
-                                      bool allow_verify_nax = false) {
+                                      bool allow_verify_nax = false,
+                                      bool grouped_input = false) {
     namespace mx = mlx::core;
-    const int total_n = o_wgn.shape(0);
+    const int total_n = o.shape(grouped_input ? 1 : 0);
     const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
 
@@ -97,7 +98,7 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
          (allow_verify_nax && total_n >= kVerifyNaxMinRows)) &&
         policy.allow_mxfp8_prefill && mx::default_device() == mx::Device::gpu &&
         mx::metal::is_nax_available()) {
-        auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
+        auto o_g = grouped_input ? o : mx::transpose(o, {1, 0, 2}, stream);
         auto w_g = mx::reshape(w_c, {o_groups, o_lora_rank, group_in_dim / 4}, stream);
         auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
         auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
@@ -110,14 +111,14 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
 
     // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..128.
     const bool use_gemv = total_n == 1 || (exact_lanes && total_n >= 2 && total_n <= 128);
-    if (use_gemv) {
-        if (auto out = bf16_gemv::project_grouped_woa8_wgn(o_wgn, w_c, s_c)) {
+    if (use_gemv && !grouped_input) {
+        if (auto out = bf16_gemv::project_grouped_woa8_wgn(o, w_c, s_c)) {
             if (route_out) *route_out = Woa8Route::gemv_q8_to_bf16;
             return *out;
         }
     }
 
-    auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
+    auto o_g = grouped_input ? o : mx::transpose(o, {1, 0, 2}, stream);
 
     // Tier 3: exact BF16 dequantize + stock BF16 matmul fallback.
     auto w_bf16 = mx::dequantize(w_c, s_c, std::nullopt, 32, 8, "mxfp8",
@@ -176,7 +177,13 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
                                              group_in_dim, exact_lanes, stream);
         auto got = woa8_dispatch(probe, packed, scales, o_groups, o_lora_rank,
                                  group_in_dim, exact_lanes, pol, nullptr, stream);
-        return same_bits(ref, got);
+        if (!same_bits(ref, got)) return false;
+        // Multi-row prefill can pass the fused kernel's contiguous group-major output.
+        if (exact_lanes || width == 1) return true;
+        auto grouped = mx::contiguous(mx::transpose(probe, {1, 0, 2}, stream), false, stream);
+        auto grouped_got = woa8_dispatch(grouped, packed, scales, o_groups, o_lora_rank,
+                                         group_in_dim, false, pol, nullptr, stream, false, true);
+        return same_bits(ref, grouped_got);
     };
 
     // Step 2: probe optional fast paths on this device and shape (covering multi-tile NAX M).
@@ -187,14 +194,14 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
         matches(65, false, Woa8Policy{true}) &&
         matches(256, false, Woa8Policy{true});
 
-    // Step 3: verify decode (exact_lanes = true/false) and prefill through woa8_dispatch.
+    // Step 3: verify decode and the prefill fallback even when QMM is available.
     for (int width : {1, 2, 3, 4, 5, 6, 7, 16, 17, 32}) {
         if (!matches(width, true, policy)) {
             return std::nullopt;
         }
     }
     for (int width : {1, 4, 16, 32, 65, 256}) {
-        if (!matches(width, false, policy)) {
+        if (!matches(width, false, Woa8Policy{})) {
             return std::nullopt;
         }
     }

@@ -755,6 +755,47 @@ void test_layer_rope_constants_zero_ulp() {
     }
 }
 
+void test_woa_input_zero_ulp() {
+    const auto cfg = Config::production_40();
+    const rope::LayerInvFreqs freqs(cfg);
+    const auto& inv_freqs = freqs.for_ratio(2);
+    const auto check = [&](int rows, int heads, int dim, int groups, int rope_dim, int gs, bool edge) {
+        auto x = synth_array({rows, heads, dim}, mx::bfloat16, 917u, 4.0f);
+        if (edge) {
+            const std::vector<uint16_t> bits{
+                0x0000, 0x8000, 0x0001, 0x807f, 0x0080, 0x3f80, 0x3f90, 0x437f,
+                0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc1, 0xffc1, 0x7f81, 0x3a03};
+            const auto edges = mx::view(Array(bits.data(), {static_cast<int>(bits.size())}, mx::uint16),
+                                        mx::bfloat16);
+            const auto start = mx::full({rows, heads}, dim - rope_dim - 8, mx::int32);
+            const auto cols = mx::add(mx::expand_dims(start, -1), mx::arange(16, mx::int32));
+            x = mx::put_along_axis(x, cols, mx::broadcast_to(edges, {rows, heads, 16}), -1);
+        }
+        std::vector<int32_t> positions;
+        positions.reserve(static_cast<size_t>(rows));
+        for (int row = 0; row < rows; ++row) {
+            positions.push_back(row % 2 == 0 ? row / 2 : cfg.max_position_embeddings - 1 - row / 2);
+        }
+        const Array pos(positions.data(), {rows}, mx::int32);
+        const int width = heads / groups * dim;
+        const auto rotated = rope::apply_partial_traditional_gpu(x, inv_freqs, pos, rope_dim, true);
+        const auto expected = mx::transpose(
+            quant::act_quant_bf16_gpu(mx::reshape(rotated, {rows, groups, width}), gs), {1, 0, 2});
+        const auto actual = woa_input_gpu(x, inv_freqs, pos, groups, rope_dim, gs);
+        const auto label = "wo_a input N=" + std::to_string(rows) + " heads=" + std::to_string(heads)
+            + " D=" + std::to_string(dim) + " G=" + std::to_string(groups) + " GS=" + std::to_string(gs);
+        require_true(compare_exact_bf16(actual, expected, label).equal, label);
+        std::printf("%s: 0 ULP\n", label.c_str());
+    };
+    for (const int rows : {1, 7, 16, 64, 512, 1024, 2048, 2049}) {
+        check(rows, cfg.num_heads, cfg.head_dim, cfg.o_groups, cfg.rope_head_dim, 32, false);
+    }
+    for (const int gs : {1, 7, 16, 32, 64, 96, 128}) {
+        check(7, 8, 64, 2, 32, gs, true);
+        check(13, 6, 42, 3, 10, gs, true);
+    }
+}
+
 void bench_decode_fusions() {
     const auto cfg = Config::production_40();
     for (const auto kind : {std::string_view("rms_norm"), std::string_view("swiglu")}) {
@@ -3952,6 +3993,68 @@ void test_split_attn_decode_batch() {
     require_decode_switch_exact("VESPERFORGE_DSV41_SPLIT_ATTN", "VESPERFORGE_DSV41_MQA8_DECODE", "split attention");
 }
 
+void test_woa8_prefill_fusion(const Model& model) {
+    constexpr const char* control = "VESPERFORGE_DSV41_WOA_INPUT_FUSED";
+    struct RestoreFusionControl {
+        const char* name;
+        std::optional<std::string> original;
+        ~RestoreFusionControl() {
+            if (original) setenv(name, original->c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+    const char* original = std::getenv(control);
+    const RestoreFusionControl restore{control, original ? std::optional<std::string>{original} : std::nullopt};
+    const auto& cfg = model.config;
+
+    auto run = [&](const std::vector<int>& lengths, const std::vector<int>& starts, bool fused) {
+        const int status = fused ? unsetenv(control) : setenv(control, "0", 1);
+        require_true(status == 0, "could not select wo_a input fusion");
+        std::vector<Session> storage;
+        storage.reserve(lengths.size());
+        std::vector<Session*> sessions;
+        std::vector<PrefillSegment> prefixes;
+        std::vector<PrefillSegment> suffixes;
+        for (size_t lane = 0; lane < lengths.size(); ++lane) {
+            storage.emplace_back(cfg);
+            sessions.push_back(&storage.back());
+            std::vector<int32_t> tokens(starts[lane] + lengths[lane]);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<int32_t>((i * 17 + lane * 29 + 3) % cfg.vocab_size);
+            }
+            const auto split = tokens.begin() + starts[lane];
+            prefixes.push_back({.tokens = {tokens.begin(), split}, .is_image = {}, .emit_logits = false});
+            suffixes.push_back({.tokens = {split, tokens.end()}, .is_image = {}, .full_logits = true});
+        }
+        std::vector<Array> logits;
+        if (starts.front() != 0) {
+            forward_prefill_cohort(model, sessions, prefixes, nullptr, vf::precision::exact, false, logits);
+        }
+        for (size_t lane = 0; lane < sessions.size(); ++lane) {
+            require_true(sessions[lane]->cursor == starts[lane], "wrong wo_a prefill start position");
+        }
+        forward_prefill_cohort(model, sessions, suffixes, nullptr, vf::precision::exact, false, logits);
+        mx::eval(logits);
+        return logits;
+    };
+
+    for (int rows : {31, 32, 33, 65}) {
+        const auto check = [&](const std::vector<int>& lengths, const std::vector<int>& starts) {
+            const auto stock = run(lengths, starts, false);
+            const auto fused = run(lengths, starts, true);
+            const auto label = "wo_a prefill fusion N=" + std::to_string(rows)
+                + (lengths.size() == 1 ? " single" : " ragged starts=5,13");
+            for (size_t lane = 0; lane < lengths.size(); ++lane) {
+                require_true(fused[lane].shape() == mx::Shape{lengths[lane], cfg.vocab_size} &&
+                             compare_exact_f32(stock[lane], fused[lane], label).equal, label);
+            }
+            std::printf("%s: 0 ULP\n", label.c_str());
+        };
+        check({rows}, {0});
+        check({rows / 3, rows - rows / 3}, {5, 13});
+    }
+}
+
 void test_woa8_model_lifecycle() {
     auto cfg = Config::mini_4();
     // Keep the small trunk while meeting the grouped GEMV input and output tile sizes.
@@ -4066,6 +4169,7 @@ void test_woa8_model_lifecycle() {
         require_true(compare_exact_f32(ref_dec2, dec2, "woa8_cycle_dec2").equal,
                      "reloaded WOA8 decode W=2 diverged");
         if (cycle == 0) {
+            test_woa8_prefill_fusion(loaded);
             for (int width : {1, 2, 3, 4}) {
                 const auto expected = run_eval(ref_model, width).second;
                 const auto before = bf16_gemv::woa8_calls;
@@ -8008,6 +8112,11 @@ void test_decode_kernel_prewarm() {
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && std::string_view(argv[1]) == "--woa-input") {
+            test_woa_input_zero_ulp();
+            test_woa8_model_lifecycle();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-decode-fusions") {
             bench_decode_fusions();
             return 0;
@@ -8068,6 +8177,7 @@ int main(int argc, char** argv) {
         test_rms_norm_zero_ulp();
         test_swiglu_clamped_zero_ulp();
         test_layer_rope_constants_zero_ulp();
+        test_woa_input_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
         test_sharded_indexer_cone_replay();

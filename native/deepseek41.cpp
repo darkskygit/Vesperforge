@@ -483,6 +483,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
     }
 
+    // Set VESPERFORGE_DSV41_WOA_INPUT_FUSED=0 to use standalone inverse RoPE and quantization.
+    const char* woa_input_control = std::getenv("VESPERFORGE_DSV41_WOA_INPUT_FUSED");
+    const bool fused_woa_input = !exact_lanes && !verify_split && total_n > 1 &&
+        (!woa_input_control || std::string_view(woa_input_control) != "0");
+
     const Array o_all = [&] {
         if (batch_single_rows) {
             return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
@@ -683,7 +688,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         swa_valid_start, shard_prefill);
                     o_parts.push_back(attention_run_lane(
                         lane, cfg, model.weights.get(ap + ".attn_sink"),
-                        single_row_mqa8, nax_sparse_prefill));
+                        single_row_mqa8, nax_sparse_prefill, !fused_woa_input));
                 }
             } else {
                 auto wkv_lane = single ? wkv_all : mx::slice(wkv_all, {offset, 0}, {offset + len, cfg.head_dim});
@@ -720,7 +725,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              start_positions[i], layer, *sessions[i],
                                                              shared_attns[i], model.weights, lp, inv_freqs,
                                                              exact_lanes, skip_owner_compress, swa_valid_start,
-                                                             single_row_mqa8, nax_sparse_prefill, shard_prefill));
+                                                             single_row_mqa8, nax_sparse_prefill, shard_prefill,
+                                                             !fused_woa_input));
                 }
             }
             offset += len;
@@ -736,8 +742,20 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     }();
     profile_eval(ProfilePhase::sparse_attn, o_all);
-    Array attn_out = attention_output_proj_cohort(o_all, model.weights, ap, cfg, exact_lanes,
-                                                  model.woa8_policy(layer), use_verify_nax);
+    const auto woa_input = [&] {
+        if (!fused_woa_input) return o_all;
+        std::vector<int32_t> positions;
+        positions.reserve(static_cast<size_t>(total_n));
+        for (size_t i = 0; i < lane_lengths.size(); ++i) {
+            for (int row = 0; row < lane_lengths[i]; ++row) {
+                positions.push_back(start_positions[i] + row);
+            }
+        }
+        return woa_input_gpu(o_all, inv_freqs, Array(positions.data(), {total_n}, mx::int32),
+                             cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
+    }();
+    Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
+                                                  model.woa8_policy(layer), use_verify_nax, fused_woa_input);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
