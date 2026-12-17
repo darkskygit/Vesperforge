@@ -689,9 +689,25 @@ pub(crate) fn confirmation(
         scene.set_layer(previous);
         return;
     };
+    use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
+    let cap = keys.chord("Mod+Enter");
+    // The buttons sit 14px inside the card. The primary keeps its keycap only for a fine pointer
+    // and only when the row still fits with it. A row that does not fit moves the primary below.
+    let discard_w = confirm_width(measure, "Discard and retire");
+    let others_w = discard_w + 6.0 + confirm_width(measure, "Cancel");
+    let retire_apply = retire.map(|retire| {
+        let enabled = !retire.conflict && !retire.pending;
+        let apply = ButtonSpec::new(ButtonKind::Primary.style().disabled(!enabled), "Apply and retire")
+            .weight(FontWeight::Medium);
+        let keyed = apply.trailing(ButtonTrailing::Keycap(&cap));
+        let keycap = !keys.hide_shortcuts
+            && crate::dialogs::footer_keeps_keycap(width - 28.0, 6.0, others_w, keyed.width(measure));
+        if keycap { keyed } else { apply }
+    });
+    let wrap = retire_apply.is_some_and(|apply| others_w + 6.0 + apply.width(measure) > width - 28.0);
     let title_tm = TypeRole::Title.metrics();
     let lines = measure.wrap_lines(&message, width - 40.0, TypeRole::Ui.metrics().size, false);
-    let h = 97.0 + lines.len() as f32 * 18.0;
+    let h = 97.0 + lines.len() as f32 * 18.0 + if wrap { 34.0 } else { 0.0 };
     let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
     crate::ui::surface::dialog_shell(scene, pal, card, plates);
     label(
@@ -721,25 +737,20 @@ pub(crate) fn confirmation(
     }
     let y = card.bottom() - 42.0;
     let mut right = card.right() - 14.0;
-    if let Some(retire) = retire {
-        use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
-        let cap = keys.chord("Mod+Enter");
-        let enabled = !retire.conflict && !retire.pending;
-        let apply = ButtonSpec::new(ButtonKind::Primary.style().disabled(!enabled), "Apply and retire")
-            .weight(FontWeight::Medium);
-        let apply = if keys.hide_shortcuts || width < 380.0 { apply } else { apply.trailing(ButtonTrailing::Keycap(&cap)) };
+    if let (Some(retire), Some(apply)) = (retire, retire_apply) {
         let wide = apply.width(measure);
-        right -= wide;
-        let apply_rect = Rect::new(right, y, wide, 28.0);
+        let apply_rect = Rect::new(right - wide, y, wide, 28.0);
         apply.render(scene, pal, measure, apply_rect,
             Some(ButtonHit { target: Some(apply_rect), ..ButtonHit::new("team:retire_apply", "") }));
-        let discard_w = confirm_width(measure, "Discard and retire");
-        right -= discard_w + 6.0;
+        if !wrap {
+            right -= wide + 6.0;
+        }
+        right -= discard_w;
         button(
             scene,
             pal,
             measure,
-            Rect::new(right, y, discard_w, 28.0),
+            Rect::new(right, if wrap { y - 34.0 } else { y }, discard_w, 28.0),
             "Discard and retire",
             "team:retire_discard",
             "",
@@ -767,7 +778,7 @@ pub(crate) fn confirmation(
         );
     }
     right -= confirm_width(measure, "Cancel") + 6.0;
-    let cancel = Rect::new(right, y, confirm_width(measure, "Cancel"), 28.0);
+    let cancel = Rect::new(right, if wrap { y - 34.0 } else { y }, confirm_width(measure, "Cancel"), 28.0);
     button(
         scene,
         pal,

@@ -79,7 +79,7 @@ impl MemberView {
             .unwrap_or("Team");
         let back = ButtonSpec::new(ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() }, back_label)
             .leading(ButtonLeading::Icon { id: IconId::ChevLeft, color: Some(theme.color(mode, "ink-2")), size: 14.0 });
-        let back_w = back.width(measurer).max(64.0).ceil();
+        let back_w = back.width(measurer).max(64.0);
         let back_rect = Rect::new(lx, cy - 13.0, back_w, 26.0);
         let payload = meta.team_id.map(|id| id.to_string()).unwrap_or_default();
         back.render(scene, &crate::tokens::Palette2026::for_mode(mode), measurer, back_rect,
@@ -153,8 +153,7 @@ impl MemberView {
             .min((rx - lx - 90.0).max(48.0));
         label_in(scene, Rect::new(lx, cy - 13.0, name_w + 4.0, 26.0), meta.name.clone(), theme.color(mode, "ink"), sm,
             FontWeight::Medium, TextAlign::Left);
-        // Badges after the name start on a whole pixel so their fill and label snap together.
-        lx += (name_w + 8.0).ceil();
+        lx += name_w + 8.0;
 
         let pal = crate::tokens::Palette2026::for_mode(mode);
         if meta.lead && lx + 44.0 <= rx {
@@ -182,7 +181,7 @@ impl MemberView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialogs::centering::assert_centered;
+    use crate::ui::centering_tests::assert_centered;
     use vf_gpui::input::hit_test_touch;
 
     #[test]

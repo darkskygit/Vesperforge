@@ -771,6 +771,8 @@ struct CraftCounts {
     corner_radii: usize,
     middledot: usize,
     raw_draws: usize,
+    raw_texts: usize,
+    button_faces: usize,
     non_hairline_strokes: usize,
     demo_motion: usize,
     accent_uses: usize,
@@ -1070,6 +1072,11 @@ impl<'ast> Visit<'ast> for CraftScan {
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         self.production(&call.attrs, |scan| {
+            if let syn::Expr::Path(path) = &*call.func
+                && path.path.segments.last().is_some_and(|s| s.ident == "button_face")
+            {
+                scan.counts.button_faces += 1;
+            }
             if !scan.demo
                 && let syn::Expr::Path(path) = &*call.func
             {
@@ -1111,14 +1118,15 @@ impl<'ast> Visit<'ast> for CraftScan {
                         .is_some()
                 })
                 .count();
+            let scene = match &*call.receiver {
+                syn::Expr::Path(expr) => expr.path.is_ident("scene"),
+                syn::Expr::Field(expr) => {
+                    matches!(&expr.member, syn::Member::Named(name) if name == "scene")
+                }
+                _ => false,
+            };
+            scan.counts.raw_texts += usize::from(scene && method == "text");
             if let Some(index) = corner_slot(&method) {
-                let scene = match &*call.receiver {
-                    syn::Expr::Path(expr) => expr.path.is_ident("scene"),
-                    syn::Expr::Field(expr) => {
-                        matches!(&expr.member, syn::Member::Named(name) if name == "scene")
-                    }
-                    _ => false,
-                };
                 scan.counts.raw_draws += usize::from(scene);
                 scan.counts.corner_radii += usize::from(
                     call.args
@@ -1199,7 +1207,7 @@ fn may_hold_craft_nodes(text: &str) -> bool {
         || text.contains("accent")
         || text.contains('#')
         || idents(text).any(|word| {
-            matches!(word, "TypeRole" | "Semibold" | "Color")
+            matches!(word, "TypeRole" | "Semibold" | "Color" | "button_face")
                 || is_motion_method(word)
                 || corner_slot(word).is_some()
                 || stroke_width_slot(word).is_some()
@@ -1388,14 +1396,59 @@ fn craft_ratchet_component_boundaries() {
             ("workbench.rs", 3),
         ]),
         |file, c| {
-            if matches!(file, "ui.rs" | "prose.rs" | "tokens.rs")
-                || file.starts_with("ui/")
-            {
+            if ui_component_file(file) || file == "tokens.rs" {
                 0
             } else {
                 c.raw_draws
             }
         },
+    );
+}
+
+fn ui_component_file(file: &str) -> bool {
+    matches!(file, "ui.rs" | "prose.rs") || file.starts_with("ui/")
+}
+
+#[test]
+fn craft_ratchet_button_primitives() {
+    // A bare button face makes the caller place its own content. Only the composer's
+    // context ruler paints its gauge on one.
+    assert_craft_ceiling(
+        "raw button faces outside UI components",
+        BTreeMap::from([("deck.rs", 1)]),
+        |file, c| if ui_component_file(file) { 0 } else { c.button_faces },
+    );
+}
+
+#[test]
+fn craft_ratchet_raw_text_positioning() {
+    // Single line text in a control goes through `label_in`, `ButtonSpec` or `badge`, which
+    // center it on the control. Raw `scene.text` takes a hand computed top edge.
+    assert_craft_ceiling(
+        "raw scene text outside UI components and prose",
+        BTreeMap::from([
+            ("btw_card.rs", 2),
+            ("deck.rs", 1),
+            ("deck_popovers.rs", 14),
+            ("demo.rs", 1),
+            ("dialogs.rs", 24),
+            ("inspector.rs", 28),
+            ("launchpad.rs", 4),
+            ("layout_row.rs", 2),
+            ("palette.rs", 2),
+            ("pause_card.rs", 9),
+            ("plan_row.rs", 4),
+            ("review_card.rs", 4),
+            ("ring0.rs", 13),
+            ("stream.rs", 37),
+            ("tooltip.rs", 1),
+            ("tray_attachments.rs", 1),
+            ("tray_queue.rs", 3),
+            ("tree_nav.rs", 1),
+            ("turn_detail.rs", 2),
+            ("workbench.rs", 1),
+        ]),
+        |file, c| if ui_component_file(file) { 0 } else { c.raw_texts },
     );
 }
 
@@ -1443,6 +1496,9 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
         /// A literal doc example with ·
         fn draw() {
             scene.text(12.0, 5.0, "", color, 13.0, 18.0, false, FontWeight::Semibold, false, None);
+            ctx.scene.text(x, y, "", color, tm.size, tm.line_height, false, weight, false, None);
+            label.text();
+            ui::button_face(scene, pal, rect, style, None);
             measurer.wrap_lines("", 400.0, 12.0, false);
             row.left_text(scene, measurer, "", color, 12.0, ui.line_height, false, weight, None);
             row.right_text(scene, measurer, "", color, mono.size, 20.0, true, weight, None);
@@ -1485,6 +1541,8 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
         mod test_helpers {
             fn draw() {
                 scene.fill_rect(rect, color, 4.0);
+                scene.text(x, y, "", color, tm.size, tm.line_height, false, weight, false, None);
+                button_face(scene, pal, rect, style, None);
                 let _ = (FontWeight::Semibold, "·", pal.accent_bg);
             }
         }
@@ -1499,6 +1557,8 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.corner_radii, 1);
     assert_eq!(scan.counts.middledot, 3);
     assert_eq!(scan.counts.raw_draws, 4);
+    assert_eq!(scan.counts.raw_texts, 2);
+    assert_eq!(scan.counts.button_faces, 1);
     assert_eq!(scan.counts.demo_motion, 8);
     assert_eq!(scan.counts.accent_uses, 6);
     assert_eq!(scan.counts.literal_blues, 4);

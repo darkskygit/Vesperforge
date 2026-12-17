@@ -1281,10 +1281,10 @@ fn footer_buttons(
         approve_spec = approve_spec.leading(ButtonLeading::Spinner { phase_deg: phase, radius: 6.0 });
     }
     let (left, right) = row;
-    let cancel_w = cancel_spec.width(ctx.measurer).max(88.0).ceil();
+    let cancel_w = cancel_spec.width(ctx.measurer).max(88.0);
     let keyed = approve_spec.trailing(ButtonTrailing::Keycap(&hint));
     if show_hint && crate::dialogs::footer_keeps_keycap(right - left, 2.0 * u, cancel_w,
-        keyed.width(ctx.measurer).max(120.0).ceil()) {
+        keyed.width(ctx.measurer).max(120.0)) {
         approve_spec = keyed;
     }
     if !process_blocked && !armed && !reduced_motion && !applying && !refused {
@@ -1293,7 +1293,7 @@ fn footer_buttons(
         approve_spec = approve_spec.arm_progress(p);
     }
     // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
-    let approve_w = approve_spec.width(ctx.measurer).max(120.0).ceil();
+    let approve_w = approve_spec.width(ctx.measurer).max(120.0);
     let approve = Rect::new(right - approve_w, y, approve_w, 32.0);
     let cancel = cancel_spec.render(scene, &pal, ctx.measurer, Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0),
         Some(ButtonHit::new("rollback:cancel", "")));
@@ -3233,7 +3233,7 @@ mod tests {
 
     #[test]
     fn record_card_head_line_stays_centered_at_every_font_scale() {
-        use crate::dialogs::centering::{assert_centered, labels};
+        use crate::ui::centering_tests::{assert_centered, labels};
         let row: FileRollbackFileRow = must(serde_json::from_value(json!({
             "node_id": 900, "path": "src/net.rs", "state": "done", "outcome": "restored"
         })));

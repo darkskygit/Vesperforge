@@ -1,0 +1,187 @@
+//! Geometry checks for single line controls: each label and mark sits on the vertical center
+//! of its face, and a centered control keeps equal margins on both sides.
+
+use crate::tokens::RectExt;
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{DrawCommand, FontWeight, SceneFrame, TextAlign};
+use vf_gpui::text::{CachedTextMeasurer, TextMeasurer};
+
+/// Horizontal extent and vertical center of one painted part.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Part {
+    pub left: f32,
+    pub right: f32,
+    pub cy: f32,
+}
+
+fn text_part<'a>(cmd: &'a DrawCommand, measurer: &dyn TextMeasurer) -> Option<(&'a str, Part)> {
+    let DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, max_width, .. } = cmd else {
+        return None;
+    };
+    let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
+    // Canvas squeezes text that overshoots its slot by a snapped fraction of a pixel, so only a
+    // real overflow clips the measured extent.
+    let natural = measurer.measure_weighted(text, *size, *mono, weight);
+    let w = match max_width {
+        Some(max) if natural > max + 1.0 => *max,
+        _ => natural,
+    };
+    let left = match align {
+        TextAlign::Left => *x,
+        TextAlign::Center => x - w * 0.5,
+        TextAlign::Right => x - w,
+    };
+    Some((text.as_str(), Part { left, right: left + w, cy: y + line_height * 0.5 }))
+}
+
+/// Single line faces: pills, buttons, badges, keycaps and fixed strips.
+fn faces(frame: &SceneFrame) -> Vec<Rect> {
+    frame.all_commands().filter_map(|cmd| match cmd {
+        DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. }
+            if (13.5..=40.0).contains(&rect.h) => Some(*rect),
+        _ => None,
+    }).collect()
+}
+
+fn parts(frame: &SceneFrame, measurer: &dyn TextMeasurer, face: Rect) -> Vec<Part> {
+    let inside = |p: Part| p.left >= face.x - 0.01 && p.right <= face.right() + 0.01 && p.cy > face.y && p.cy < face.bottom();
+    frame.all_commands().filter_map(|cmd| match cmd {
+        DrawCommand::Text { .. } => text_part(cmd, measurer).map(|(_, p)| p),
+        DrawCommand::Icon { rect, .. } => Some(Part { left: rect.x, right: rect.right(), cy: rect.center_y() }),
+        DrawCommand::Dot { cx, cy, radius, .. } | DrawCommand::Spinner { cx, cy, radius, .. } => {
+            Some(Part { left: cx - radius, right: cx + radius, cy: *cy })
+        }
+        // An outline is inset by half its width, so its painted edge lies that far outside.
+        DrawCommand::StrokeRect { rect, width, .. } if rect.h < face.h - 1.0 => {
+            Some(Part { left: rect.x - width * 0.5, right: rect.right() + width * 0.5, cy: rect.center_y() })
+        }
+        DrawCommand::FillRect { rect, .. } if rect.h < 10.0 => {
+            Some(Part { left: rect.x, right: rect.right(), cy: rect.center_y() })
+        }
+        _ => None,
+    }).filter(|p| inside(*p)).collect()
+}
+
+/// The smallest face that holds the part.
+pub(crate) fn face_of(frame: &SceneFrame, part: Part) -> Option<Rect> {
+    faces(frame).into_iter()
+        .filter(|f| part.left >= f.x - 0.01 && part.right <= f.right() + 0.01 && part.cy > f.y && part.cy < f.bottom())
+        .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
+/// Text parts painted with `label`.
+pub(crate) fn labels(frame: &SceneFrame, label: &str) -> Vec<Part> {
+    let measurer = CachedTextMeasurer::new();
+    frame.all_commands().filter_map(|cmd| text_part(cmd, &measurer))
+        .filter(|(text, _)| *text == label).map(|(_, p)| p).collect()
+}
+
+/// Asserts that each `label` sits on the vertical center of its face. With `symmetric`, the
+/// face's whole content also keeps equal margins on both sides.
+pub(crate) fn assert_centered(frame: &SceneFrame, labels_to_check: &[&str], dpr: f32, symmetric: bool, case: &str) {
+    check_centered(frame, labels_to_check, 0.0, true, dpr, symmetric, case);
+}
+
+/// Like `assert_centered` for a full frame: only checks the copies of each label whose face is
+/// at least `min_face_h` tall. Copies of the same words in running text or in a smaller control
+/// elsewhere do not count, but at least one copy must sit on such a face.
+#[cfg(feature = "visual-fixture")]
+fn assert_centered_in(frame: &SceneFrame, labels_to_check: &[&str], min_face_h: f32, dpr: f32,
+    symmetric: bool, case: &str) {
+    check_centered(frame, labels_to_check, min_face_h, false, dpr, symmetric, case);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_centered(frame: &SceneFrame, labels_to_check: &[&str], min_face_h: f32, every_copy: bool, dpr: f32,
+    symmetric: bool, case: &str) {
+    let measurer = CachedTextMeasurer::new();
+    let v_tol = if dpr >= 2.0 { 0.25 } else { 0.5 };
+    for label in labels_to_check {
+        let found: Vec<_> = labels(frame, label).into_iter()
+            .map(|part| (part, face_of(frame, part)))
+            .filter(|(_, face)| if every_copy { face.is_none_or(|f| f.h >= min_face_h) } else { face.is_some_and(|f| f.h >= min_face_h) })
+            .collect();
+        assert!(!found.is_empty(), "{case} @{dpr}x: no {label:?} on a face");
+        for (part, face) in found {
+            let face = face.unwrap_or_else(|| panic!("{case} @{dpr}x: {label:?} has no face"));
+            let dy = part.cy - face.center_y();
+            assert!(dy.abs() <= v_tol, "{case} @{dpr}x: {label:?} is {dy:+.2}px off the center of {face:?}");
+            if symmetric {
+                let content = parts(frame, &measurer, face);
+                let left = content.iter().map(|p| p.left).fold(f32::MAX, f32::min);
+                let right = content.iter().map(|p| p.right).fold(f32::MIN, f32::max);
+                let skew = (left - face.x) - (face.right() - right);
+                // Each part lands on whole device pixels, so the margins can differ by one device pixel.
+                assert!(skew.abs() <= 1.0 / dpr + 0.01, "{case} @{dpr}x: {label:?} margins differ by {skew:+.2}px in {face:?} {content:?}");
+                for p in &content {
+                    let dy = p.cy - face.center_y();
+                    assert!(dy.abs() <= v_tol, "{case} @{dpr}x: a part of {label:?} is {dy:+.2}px off center {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Representative fixture scenes at both pixel ratios, both themes and two reading sizes.
+#[cfg(feature = "visual-fixture")]
+mod scenes {
+    use super::assert_centered_in;
+    use crate::app::VfWebApp;
+    use vf_gpui::scene::SceneFrame;
+    use vf_gpui::theme::ThemeMode;
+
+    fn frame(scene: &str, mode: ThemeMode, dpr: f32, font_scale: f32) -> SceneFrame {
+        let mut app = VfWebApp::new(mode, false);
+        assert_eq!(app.theme.set_font_scale(font_scale), font_scale, "reading size in range");
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.load_demo_state(scene);
+        let _ = app.render_frame(1440.0, 900.0, dpr);
+        app.render_frame(1440.0, 900.0, dpr).scene
+    }
+
+    #[test]
+    fn controls_center_their_content_at_each_ratio_theme_and_reading_size() {
+        // (scene, labels, whether the whole content of each face keeps equal side margins)
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("ctx-popover-full", &["40%", "60%", "80%", "Send"], true),
+            // The search glyph is drawn with lines. `topbar.rs` checks the side margins of the top bar pills.
+            ("ctx-popover-full", &["⌘K", "+39", "−1"], false),
+            ("danger", &["Full access", "Stop"], true),
+            ("topbar-narrow-full-access", &["Full access"], true),
+            ("deck-running-typing", &["Stop"], true),
+            ("changes-apply-header", &["Apply"], true),
+            ("changes-apply-header", &["Changes"], false),
+            ("apply-preflight", &["Apply", "Cancel"], true),
+            ("dialog-keycap", &["JS worker", "tools", "Keep read-only preview", "Trust this hash"], true),
+            ("revert-irreversible-dialog", &["Revert", "Cancel"], true),
+            ("rollback-button-focused", &["Roll back 2 files", "Cancel"], true),
+            ("host-menu", &["Details"], false),
+            ("team-retire-confirm", &["Apply and retire", "Discard and retire", "Cancel"], true),
+            ("team-archive-confirm", &["Discard and archive", "Cancel"], true),
+            ("approval-plain", &["Allow once", "Deny"], true),
+            ("approval-split", &["Allow once"], false),
+            ("ask-card-multi", &["Submit"], true),
+            ("plan-card-pending", &["Implement", "Revise"], true),
+            ("cmdk-error", &["Switch model", "Edit prompt"], true),
+            ("hover-four-classes", &["Cancel"], true),
+        ];
+        let mut failures = Vec::new();
+        for dpr in [1.0, 2.0] {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                for font_scale in [1.0, 1.25] {
+                    for (scene, labels, symmetric) in cases {
+                        let case = format!("{scene} {mode:?} x{font_scale}");
+                        // Controls here are at least 20px tall (19px inside an outline). Smaller
+                        // copies of the same words belong to other surfaces.
+                        let frame = frame(scene, mode, dpr, font_scale);
+                        if let Err(err) = std::panic::catch_unwind(|| assert_centered_in(&frame, labels, 19.0, dpr, *symmetric, &case)) {
+                            failures.push(err.downcast_ref::<String>().cloned().unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} off-center controls:\n{}", failures.len(), failures.join("\n"));
+    }
+}

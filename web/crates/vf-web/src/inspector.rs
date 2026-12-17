@@ -650,7 +650,7 @@ fn draw_apply_header_actions(
     touch: bool,
 ) -> f32 {
     let apply = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Apply");
-    let apply_w = apply.width(measurer).ceil();
+    let apply_w = apply.width(measurer);
     let apply_target_w = pointer_size(apply_w, touch);
     let apply_r = Rect::new(rx - (apply_target_w + apply_w) * 0.5, cy - 11.0, apply_w, 22.0);
     let apply_target = touch.then(|| Rect::new(rx - apply_target_w, cy - TOUCH_TARGET * 0.5, apply_target_w, TOUCH_TARGET));
@@ -1685,13 +1685,13 @@ pub(crate) fn render_apply_preflight_dialog(
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
     let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
-    let cancel_w = cancel.width(measurer).ceil();
+    let cancel_w = cancel.width(measurer);
     let plain = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_apply), "Apply");
     let keyed = plain.trailing(ButtonTrailing::Keycap(&apply_key));
     let keep = !keys.hide_shortcuts
-        && crate::dialogs::footer_keeps_keycap(w - 40.0, 8.0, cancel_w, keyed.width(measurer).ceil());
+        && crate::dialogs::footer_keeps_keycap(w - 40.0, 8.0, cancel_w, keyed.width(measurer));
     let apply = if keep { keyed } else { plain };
-    let apply_w = apply.width(measurer).ceil();
+    let apply_w = apply.width(measurer);
     let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
     apply.render(scene, pal, measurer, apply_r, Some(ButtonHit::new("worktree:apply_confirm", "")));
 
@@ -1821,13 +1821,13 @@ pub(crate) fn render_irreversible_revert_dialog(
     let confirm_key = keys.chord("Mod+Enter");
     // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
     let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
-    let cancel_w = cancel.width(measurer).ceil();
+    let cancel_w = cancel.width(measurer);
     let plain = ButtonSpec::new(ButtonKind::Reversed.style().disabled(!armed), "Revert");
     let keyed = plain.trailing(ButtonTrailing::Keycap(&confirm_key));
     let keep = !keys.hide_shortcuts
-        && crate::dialogs::footer_keeps_keycap(r.w - 40.0, 8.0, cancel_w, keyed.width(measurer).ceil());
+        && crate::dialogs::footer_keeps_keycap(r.w - 40.0, 8.0, cancel_w, keyed.width(measurer));
     let revert = if keep { keyed } else { plain };
-    let rev_w = revert.width(measurer).ceil();
+    let rev_w = revert.width(measurer);
     let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
     revert.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("diff:revert_confirm_apply", "")));
 

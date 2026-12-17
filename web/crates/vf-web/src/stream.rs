@@ -3703,7 +3703,7 @@ mod tests {
 
     #[test]
     fn prompt_file_pills_and_command_results_center_their_text() {
-        use crate::dialogs::centering::assert_centered;
+        use crate::ui::centering_tests::assert_centered;
         let mut t = turn(&[], false);
         t.prompt = "Read @src/net.rs first".to_owned();
         t.blocks = vec![TurnBlock::Card(StreamCard::Command {

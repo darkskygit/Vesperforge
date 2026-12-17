@@ -1919,8 +1919,10 @@ async function main() {
     check(Boolean(saved), "the 40% preset is stored on the branch");
     await open(imageSession);
     await click("composer:usage_menu");
-    await until("context popover with immediate handoff", async () =>
-      (await hit("composer:handoff_now")) && (await texts()).includes("Context"));
+    await until("context popover with immediate handoff", async () => {
+      const shown = await texts();
+      return (await hit("composer:handoff_now")) && shown.includes("Context") && shown.includes("Cached");
+    });
     const speedTexts = await texts();
     for (const label of ["Speed", "Session", "Last turn", "Prefill", "Decode", "Tokens", "3.3k tok/s", "70.0 tok/s", "3.3k / 70"]) {
       assert(speedTexts.includes(label), `The context popover must show ${label}: ${JSON.stringify(speedTexts)}`);

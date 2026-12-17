@@ -1214,7 +1214,7 @@ pub fn render_reload_strip(
     } else {
         ButtonSpec::new(reload_style, "Reload").meta()
     };
-    let reload_w = reload.width(measurer).ceil();
+    let reload_w = reload.width(measurer);
     rx -= reload_w;
     reload.render(scene, &Palette2026::for_mode(mode), measurer, Rect::new(rx, strip.y + 4.0, reload_w, 24.0),
         (!is_reloading).then(|| ButtonHit {
@@ -1225,7 +1225,7 @@ pub fn render_reload_strip(
     rx -= u;
 
     let details = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Details").meta();
-    let det_w = details.width(measurer).ceil();
+    let det_w = details.width(measurer);
     rx -= det_w;
     details.render(scene, &Palette2026::for_mode(mode), measurer, Rect::new(rx, strip.y + 4.0, det_w, 24.0),
         Some(ButtonHit {
@@ -1472,7 +1472,7 @@ fn service_health_labels_keep_stderr_out_of_ring_zero_summary() {
 #[test]
 fn reload_strip_buttons_and_diagnostic_center_their_text() {
     use vf_gpui::boundary::ReloadStageStep;
-    use crate::dialogs::centering::assert_centered;
+    use crate::ui::centering_tests::assert_centered;
 
     let step = |name: &str, status| ReloadStageStep {
         name: name.to_owned(),

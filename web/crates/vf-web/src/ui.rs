@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 pub(crate) mod button;
+#[cfg(test)]
+pub(crate) mod centering_tests;
 pub(crate) mod hit;
 pub(crate) mod keycap;
 pub mod menu;

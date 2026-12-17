@@ -1,15 +1,7 @@
-//! Unified inline layout primitives (`HRow`, fixed `IconBox`, `Pill`) and single-source
-//! design constants for the 2026 Local-Engine Workbench.
-//!
-//! Every horizontal strip (Pulse bar, card headers, topbar chips, command deck control row,
-//! step rows) shares these primitives so icon box widths, inter-item gaps, and optical vertical
-//! centering are defined once instead of hand-pushed per call site.
+//! The pulse bar's two-ended row (`HRow`) and shared spacing constants of the workbench.
 
-#![allow(dead_code)]
-
-use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
@@ -26,34 +18,16 @@ pub const PULSE_GAP: f32 = 12.0;
 pub const PULSE_PH_GAP: f32 = 7.0;
 /// 3-segment stage track (`3 * 16 + 2 * 3 = 54px`)
 pub const STAGE_TRACK_W: f32 = 54.0;
-/// Standard 16px & 12px icon boxes (always reserve full box width, never glyph ink width).
-pub const ICON_BOX_16: f32 = 16.0;
-pub const ICON_BOX_12: f32 = 12.0;
 /// Spinner occupies a 16px box with radius 5.5px.
 pub const SPINNER_BOX: f32 = 16.0;
 pub const SPINNER_R: f32 = 5.5;
 
-/// Card header metrics (`.ch` in stream vs `.peek .ch` in drawer).
-pub const CARD_HEAD_H: f32 = 36.0;
-pub const PEEK_HEAD_H: f32 = 34.0;
-pub const CARD_HEAD_PAD_L: f32 = 12.0;
-pub const CARD_HEAD_PAD_R: f32 = 10.0;
-pub const CARD_HEAD_GAP: f32 = 8.0;
-
-/// Topbar chip metrics.
-pub const CHIP_H: f32 = 26.0;
-pub const CHIP_PAD_X: f32 = 8.0;
+/// Gap between topbar chips.
 pub const CHIP_GAP: f32 = 6.0;
 
-/// Command deck control row button metrics & single-source vertical rhythm.
-pub const DECK_BTN_H: f32 = 28.0;
-pub const DECK_BTN_PAD_X: f32 = 8.0;
-pub const DECK_BTN_GAP: f32 = 6.0;
 /// Single-source vertical rhythm constants (shared by single-session and Team streams).
 pub const DECK_BODY_H: f32 = 82.0; // 40px input + 40px controls + 2px top/bottom border
 pub const TURN_GAP_Y: f32 = 22.0;
-pub const BENTO_GAP_Y: f32 = 18.0;
-pub const CARD_GAP_Y: f32 = 10.0;
 
 // ---------------------------------------------------------------------------
 // HRow: two-ended horizontal flow container with automatic gaps & centering
@@ -80,15 +54,6 @@ impl HRow {
             has_left: false,
             has_right: false,
         }
-    }
-
-    pub fn with_cy(mut self, cy: f32) -> Self {
-        self.cy = cy;
-        self
-    }
-
-    pub fn left_x(&self) -> f32 {
-        self.lx
     }
 
     pub fn right_x(&self) -> f32 {
@@ -118,21 +83,6 @@ impl HRow {
         self.rx -= w;
         self.has_right = true;
         self.rx
-    }
-
-    /// Places a fixed-width icon box on the left slot.
-    pub fn left_icon_box(
-        &mut self,
-        scene: &mut SceneBuilder,
-        box_size: f32,
-        icon: IconId,
-        color: Color,
-        gap_override: Option<f32>,
-    ) -> Rect {
-        let x = self.alloc_left(box_size, gap_override);
-        let r = Rect::new(x, self.cy - box_size * 0.5, box_size, box_size);
-        scene.icon(icon, r, color, ICON_STROKE);
-        r
     }
 
     /// Places a spinner centered in a fixed `box_size` (`SPINNER_BOX`) on the left slot.
@@ -201,21 +151,6 @@ impl HRow {
         w
     }
 
-    /// Places a fixed-width icon box on the right slot (growing right-to-left).
-    pub fn right_icon_box(
-        &mut self,
-        scene: &mut SceneBuilder,
-        box_size: f32,
-        icon: IconId,
-        color: Color,
-        gap_override: Option<f32>,
-    ) -> Rect {
-        let x = self.alloc_right(box_size, gap_override);
-        let r = Rect::new(x, self.cy - box_size * 0.5, box_size, box_size);
-        scene.icon(icon, r, color, ICON_STROKE);
-        r
-    }
-
     /// Draws optically centered text on the right slot (growing right-to-left).
     #[allow(clippy::too_many_arguments)]
     pub fn right_text(
@@ -246,54 +181,4 @@ impl HRow {
         );
         w
     }
-
-    /// Pushes a clickable hit region for an allocated rect.
-    pub fn hit(
-        scene: &mut SceneBuilder,
-        rect: Rect,
-        action: &str,
-        payload: impl Into<String>,
-    ) {
-        let payload_str = payload.into();
-        let id = if payload_str.is_empty() {
-            action.to_owned()
-        } else {
-            format!("{action}:{payload_str}")
-        };
-        scene.push_hit(HitRegion {
-            id,
-            rect,
-            cursor: CursorKind::Pointer,
-            action: action.to_owned(),
-            payload: payload_str,
-        });
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unified Pill / Chip width helper
-// ---------------------------------------------------------------------------
-
-/// Computes exact horizontal pill width from padding, optional leading icon box,
-/// label width, optional trailing element (chevron/kbd), and inter-element gaps.
-pub fn pill_width(
-    pad_l: f32,
-    leading_box: f32,
-    label_w: f32,
-    trailing_w: f32,
-    gap: f32,
-    pad_r: f32,
-) -> f32 {
-    let mut w = pad_l + pad_r;
-    let mut count = 0;
-    for part in [leading_box, label_w, trailing_w] {
-        if part > 0.0 {
-            if count > 0 {
-                w += gap;
-            }
-            w += part;
-            count += 1;
-        }
-    }
-    w
 }
