@@ -1777,8 +1777,8 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
         NativeText::load(TextModelConfig {
             id: "bailing-cold".into(),
             checkpoint: root.clone(),
-            lane_base_bytes: 1 << 20,
-            lane_bytes_per_token: 4096,
+            lane_base_bytes: Some(1 << 20),
+            lane_bytes_per_token: Some(4096),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,

@@ -108,8 +108,13 @@ with `path` and optional `lane_base_bytes` (default `64 MiB`) and
 `lane_bytes_per_token` (default `256 KiB`). Size explicit lane estimates for the
 selected model and plan, including transient buffers (`DeepSeek-V4.1-Flash`,
 `Ling-3.2`, `ERNIE-5.5` and `Inkling-2-Mini` replace these with family-specific
-estimates). The adapter loads the checkpoint on the device thread and reserves
-checkpoint bytes for the resident weights.
+estimates). The server applies the dense Qwen defaults to checkpoints with valid
+hybrid layer geometry when the text `dtype` is `bfloat16` or unspecified. It
+reserves a fixed amount for GDN state and budgets full attention KV and the
+optional MTP head per token.
+Explicit lane estimates override these Qwen defaults. The adapter loads the
+checkpoint on the device thread and reserves checkpoint bytes for the resident
+weights.
 Hugging Face FP8, AWQ, GPTQ, packed FP4 and single-file or split-shard `.gguf`
 checkpoints (`Q4_0` to `Q5_K` and `Q8_0` repacked to MLX affine before inference,
 `Q6_K` re-quantized to `Q8_g64`/`Q6_g32`, plus native `IQ4_NL` embedding/PLE

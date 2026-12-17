@@ -167,10 +167,8 @@ impl ModelEntryConfig {
         Ok(TextModelConfig {
             id: id.to_owned(),
             checkpoint,
-            lane_base_bytes: self.lane_base_bytes.unwrap_or(default_lane_base_bytes()),
-            lane_bytes_per_token: self
-                .lane_bytes_per_token
-                .unwrap_or(default_lane_bytes_per_token()),
+            lane_base_bytes: self.lane_base_bytes,
+            lane_bytes_per_token: self.lane_bytes_per_token,
             lane_reserve_tokens: self
                 .lane_reserve_tokens
                 .unwrap_or_else(default_lane_reserve_tokens),
@@ -234,8 +232,8 @@ impl ModelEntryConfig {
 pub struct TextModelConfig {
     pub id: String,
     pub checkpoint: PathBuf,
-    pub lane_base_bytes: u64,
-    pub lane_bytes_per_token: u64,
+    pub lane_base_bytes: Option<u64>,
+    pub lane_bytes_per_token: Option<u64>,
     /// Generated tokens a lane reserves memory for beyond its prompt, and the step it
     /// reserves next whenever it grows past that.
     #[serde(default = "default_lane_reserve_tokens")]
@@ -267,11 +265,11 @@ pub struct ImageModelConfig {
     pub lane_peak_bytes: u64,
 }
 
-fn default_lane_base_bytes() -> u64 {
+pub(crate) fn default_lane_base_bytes() -> u64 {
     64 << 20
 }
 
-fn default_lane_bytes_per_token() -> u64 {
+pub(crate) fn default_lane_bytes_per_token() -> u64 {
     256 << 10
 }
 
@@ -634,8 +632,8 @@ mod tests {
                 .to_text_model_config("qwen4")
                 .unwrap();
             assert!(model.checkpoint.ends_with("models/Qwen4-35B-A3B"));
-            assert_eq!(model.lane_base_bytes, 21474836480);
-            assert_eq!(model.lane_bytes_per_token, 139264);
+            assert_eq!(model.lane_base_bytes, Some(21474836480));
+            assert_eq!(model.lane_bytes_per_token, Some(139264));
         }
     }
 

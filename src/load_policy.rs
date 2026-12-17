@@ -1109,6 +1109,62 @@ pub fn ernie55_mtp_enabled() -> bool {
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
+/// Fixed state and per-token lane bytes for dense Qwen.
+pub fn qwen_dense_lane_memory(raw: &Value, with_mtp: bool) -> Option<(u64, u64)> {
+    let own_prefill_tail_disabled = std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL")
+        .is_some_and(|value| value == "0");
+    qwen_dense_lane_memory_with_tail_policy(raw, with_mtp, own_prefill_tail_disabled)
+}
+
+fn qwen_dense_lane_memory_with_tail_policy(
+    raw: &Value,
+    with_mtp: bool,
+    own_prefill_tail_disabled: bool,
+) -> Option<(u64, u64)> {
+    let text = raw.get("text_config")?;
+    let dtype = [text.get("dtype"), text.get("torch_dtype"), raw.get("dtype"), raw.get("torch_dtype")]
+        .into_iter().flatten().find_map(Value::as_str);
+    if raw["model_type"] != "qwen3_5" || text["model_type"] != "qwen3_5_text"
+        || dtype.is_some_and(|dtype| dtype != "bfloat16")
+    {
+        return None;
+    }
+    let positive = |key: &str| text[key].as_u64().filter(|&value| value > 0);
+    let layers = text["layer_types"].as_array()?;
+    if u64::try_from(layers.len()).ok()? != positive("num_hidden_layers")? {
+        return None;
+    }
+    let (mut full, mut linear) = (0u64, 0u64);
+    for layer in layers {
+        match layer.as_str()? {
+            "full_attention" => full += 1,
+            "linear_attention" => linear += 1,
+            _ => return None,
+        }
+    }
+    if full == 0 || linear == 0 {
+        return None;
+    }
+    let kv = positive("num_key_value_heads")?.checked_mul(positive("head_dim")?)?.checked_mul(4)?;
+    let per_token = full.checked_add(u64::from(with_mtp))?.checked_mul(kv)?.checked_mul(2)?;
+    let key_dim = positive("linear_key_head_dim")?;
+    let value_width = positive("linear_num_value_heads")?.checked_mul(positive("linear_value_head_dim")?)?;
+    let matrix = value_width.checked_mul(key_dim)?.checked_mul(4)?;
+    let conv_row = positive("linear_num_key_heads")?.checked_mul(key_dim)?.checked_mul(2)?
+        .checked_add(value_width)?.checked_mul(2)?;
+    let tail_rows = positive("linear_conv_kernel_dim")? - 1;
+    let linear_state = linear.checked_mul(matrix.checked_add(tail_rows.checked_mul(conv_row)?)?)?;
+    // Row-by-row MTP verification can keep an intermediate state until the final row finishes.
+    let copies = if with_mtp { 3 } else { 2 };
+    let mut base = linear_state.checked_mul(copies)?.checked_add(64 << 20)?;
+    if own_prefill_tail_disabled {
+        // A view of the convolution tail keeps the entire prefill chunk alive.
+        let retained = 1024u64.checked_add(tail_rows)?.checked_mul(conv_row)?.checked_mul(linear)?;
+        base = base.checked_add(retained)?;
+    }
+    Some((base, per_token))
+}
+
 /// Account for the absorbed MLA matrices and optional DSpark weights.
 pub fn ernie55_weight_bytes(with_dspark: bool) -> u64 {
     const ABSORBED_MLA: u64 = 6 * 28_672 * 512 * 3;
@@ -1729,6 +1785,87 @@ fn default_ple_cache_mib(host: u64, wired: u64, backbone: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qwen_dense_config() -> Value {
+        let layers: Vec<_> = (1..=64).map(|index| {
+            if index % 4 == 0 { "full_attention" } else { "linear_attention" }
+        }).collect();
+        serde_json::json!({
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text", "num_hidden_layers": 64, "layer_types": layers,
+                "num_key_value_heads": 4, "head_dim": 256,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4
+            }
+        })
+    }
+
+    #[test]
+    fn qwen_dense_lane_memory_geometry_and_convolution_lifetimes() {
+        let raw = qwen_dense_config();
+        for (mtp, tail_disabled, base, slope) in [
+            (false, false, 374_996_992, 131_072),
+            (true, false, 528_941_056, 139_264),
+            (false, true, 1_384_579_072, 131_072),
+            (true, true, 1_538_523_136, 139_264),
+        ] {
+            assert_eq!(
+                qwen_dense_lane_memory_with_tail_policy(&raw, mtp, tail_disabled),
+                Some((base, slope)),
+            );
+            assert_eq!(slope, 2 * crate::text::qwen27_kv_bytes_per_token(mtp));
+        }
+        let (base, slope) = qwen_dense_lane_memory_with_tail_policy(&raw, true, false).unwrap();
+        let short = base + (64 + 32) * slope;
+        assert_eq!(short, 542_310_400);
+        assert!(short >= 452_984_832);
+        assert_eq!(base + 31_000 * slope, 4_846_125_056);
+        assert_eq!(base + (31_000 + 4096) * slope, 5_416_550_400);
+        let (base, slope) = qwen_dense_lane_memory_with_tail_policy(&raw, true, true).unwrap();
+        assert_eq!(base + (1024 + 4096) * slope, 2_251_554_816);
+    }
+
+    #[test]
+    fn qwen_dense_lane_memory_validates_dtype_and_checkpoint_geometry() {
+        let mut raw = qwen_dense_config();
+        let estimate = |raw: &Value| qwen_dense_lane_memory_with_tail_policy(raw, true, false);
+        let dense = Some((528_941_056, 139_264));
+        assert_eq!(estimate(&raw), dense);
+        raw["torch_dtype"] = "bfloat16".into();
+        assert_eq!(estimate(&raw), dense);
+        raw["text_config"]["dtype"] = Value::Null;
+        assert_eq!(estimate(&raw), dense);
+        raw["dtype"] = "float32".into();
+        assert_eq!(estimate(&raw), None);
+        raw["text_config"]["torch_dtype"] = "bfloat16".into();
+        assert_eq!(estimate(&raw), dense);
+        raw["text_config"]["dtype"] = "float32".into();
+        assert_eq!(estimate(&raw), None);
+
+        let small_layers = ["linear_attention", "linear_attention", "linear_attention", "full_attention"].repeat(8);
+        raw["text_config"] = serde_json::json!({
+            "model_type": "qwen3_5_text", "dtype": "bfloat16", "num_hidden_layers": 32,
+            "layer_types": small_layers,
+            "num_key_value_heads": 2, "head_dim": 128,
+            "linear_num_key_heads": 8, "linear_num_value_heads": 16,
+            "linear_key_head_dim": 64, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 3
+        });
+        assert_eq!(estimate(&raw), Some((86_573_056, 18_432)));
+        for (key, invalid) in [
+            ("layer_types", serde_json::json!(["full_attention", "linear_attention"])),
+            ("layer_types", serde_json::json!(vec!["other"; 32])),
+            ("layer_types", serde_json::json!(vec!["full_attention"; 32])),
+            ("num_hidden_layers", Value::Null),
+            ("head_dim", serde_json::json!(0)),
+            ("linear_conv_kernel_dim", serde_json::json!(0)),
+            ("linear_value_head_dim", serde_json::json!(u64::MAX)),
+        ] {
+            let mut invalid_raw = raw.clone();
+            invalid_raw["text_config"][key] = invalid;
+            assert_eq!(estimate(&invalid_raw), None, "{key}");
+        }
+    }
 
     #[test]
     fn load_policy_sizes_repacked_external_gguf_mtp() {

@@ -703,8 +703,8 @@ impl NativeText {
         hardware_limits: impl Fn() -> Option<[u64; 4]>,
     ) -> Result<Self> {
         if config.id.is_empty()
-            || config.lane_base_bytes == 0
-            || config.lane_bytes_per_token == 0
+            || config.lane_base_bytes == Some(0)
+            || config.lane_bytes_per_token == Some(0)
             || config.lane_reserve_tokens < 2
         {
             return Err(Fault::new(
@@ -966,6 +966,7 @@ impl NativeText {
             })
             .unwrap_or(0);
         let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
+        let mut planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, gguf.as_ref());
         let checkpoint_bytes = if let Some(budget) = inkling2_budget {
             budget.resident_bytes
         } else {
@@ -978,11 +979,13 @@ impl NativeText {
             } else if let Some(gguf) = &gguf {
                 let mut load = policy.load;
                 loop {
-                    let mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
-                    match gguf.resident_bytes_for(mtp) {
+                    match gguf.resident_bytes_for(planned_mtp) {
                         Ok(bytes) => break bytes,
                         Err(error) => match load.degrade() {
-                            Some(next) => load = next,
+                            Some(next) => {
+                                load = next;
+                                planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
+                            }
                             None => {
                                 eprintln!("GGUF resident weight estimation failed: {error}");
                                 return Err(unavailable());
@@ -992,7 +995,6 @@ impl NativeText {
                 }
             } else {
                 let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
-                let planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, None);
                 let accepts = vesperforge::text::checkpoint_accepts(&raw, planned_mtp);
                 match vesperforge::quant_convert::estimated_resident_bytes(
                     &checkpoint,
@@ -1023,8 +1025,11 @@ impl NativeText {
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
         };
+        let (base, per_token) = load_policy::qwen_dense_lane_memory(&raw, planned_mtp).unwrap_or_else(|| {
+            (crate::config::default_lane_base_bytes(), crate::config::default_lane_bytes_per_token())
+        });
         let (lane_base_bytes, lane_bytes_per_token) = deepseek41_lane_memory.map_or(
-            (config.lane_base_bytes, config.lane_bytes_per_token),
+            (config.lane_base_bytes.unwrap_or(base), config.lane_bytes_per_token.unwrap_or(per_token)),
             |lane| {
                 let base = if streams > text_engine::MAX_BATCH { lane.decode_base_bytes() } else { lane.base };
                 (base, lane.per_token)
@@ -5620,8 +5625,8 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     let config = || TextModelConfig {
         id: "inkling2-test".into(),
         checkpoint: fixture.0.clone(),
-        lane_base_bytes: 1,
-        lane_bytes_per_token: 1,
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
@@ -5875,8 +5880,8 @@ fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
         let native = NativeText::load_with_host(TextModelConfig {
             id: "test".into(),
             checkpoint: checkpoint.into(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Auto,
             convert_target: None,
@@ -5911,8 +5916,8 @@ fn native_text_load_progress_keeps_an_orphan_through_grace() {
     let model = Arc::new(NativeText::load(TextModelConfig {
         id: id.into(),
         checkpoint: path.clone(),
-        lane_base_bytes: 1,
-        lane_bytes_per_token: 1,
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
@@ -5991,8 +5996,8 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
     let native = NativeText::load(TextModelConfig {
         id: "bailing-test".into(),
         checkpoint: fixture.root().into(),
-        lane_base_bytes: 1,
-        lane_bytes_per_token: 1,
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
@@ -6126,8 +6131,8 @@ mod gguf_tests {
         let model = NativeText::load(TextModelConfig {
             id: "test".to_owned(),
             checkpoint,
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
@@ -6328,8 +6333,8 @@ mod gguf_tests {
         let native = NativeText::load(TextModelConfig {
             id: "budget-test".to_owned(),
             checkpoint: ckpt.to_path_buf(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
@@ -6381,6 +6386,97 @@ mod gguf_tests {
     }
 
     #[test]
+    fn native_qwen27_budget_does_not_charge_linear_layers_per_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path();
+        let layer_types: Vec<_> = (1..=64).map(|layer| {
+            if layer % 4 == 0 { "full_attention" } else { "linear_attention" }
+        }).collect();
+        let model_config = json!({
+            "model_type": "qwen3_5",
+            "eos_token_id": 0,
+            "text_config": {
+                "model_type": "qwen3_5_text", "dtype": "bfloat16", "vocab_size": 16,
+                "max_position_embeddings": 262144, "num_hidden_layers": 64,
+                "num_key_value_heads": 4, "head_dim": 256, "layer_types": layer_types,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4
+            }
+        });
+        std::fs::write(checkpoint.join("config.json"), model_config.to_string()).unwrap();
+        write_minimal_tokenizer(checkpoint);
+        let mut header = br#"{"language_model.model.embed_tokens.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#.to_vec();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 4]);
+        std::fs::write(checkpoint.join("model.safetensors"), weights).unwrap();
+
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(checkpoint.to_owned()),
+            kind: crate::config::ModelKindConfig::Text,
+            ..Default::default()
+        };
+        let load = |entry: &crate::config::ModelEntryConfig| {
+            NativeText::load_with_host(
+                entry.to_text_model_config("qwen").unwrap(), None, None, 1, || None,
+            )
+        };
+        let native = load(&entry).unwrap();
+        let policy = load_policy::resolve(
+            &LoadPolicyInput::serve_with_precision(entry.precision),
+            &Checkpoint::probe(checkpoint),
+            &EnvKnobs::from_env(),
+        );
+        let with_mtp = vesperforge::text::resolves_mtp(checkpoint, &model_config, policy.load, None);
+        let (base, per_token) = load_policy::qwen_dense_lane_memory(&model_config, with_mtp).unwrap();
+        let expected_slope = if with_mtp { 139_264 } else { 131_072 };
+        let expected_base = if with_mtp { 528_941_056 } else { 374_996_992 };
+        let retained_tail = if std::env::var_os("VESPERFORGE_OWN_PREFILL_TAIL").is_some_and(|value| value == "0") {
+            1_009_582_080
+        } else {
+            0
+        };
+        let budget = native.lane_budget(None, 31_000);
+        assert_eq!(budget.memory(0).unwrap().peak, expected_base + retained_tail);
+        assert_eq!(
+            budget.memory(31_000).unwrap().peak - budget.memory(15_000).unwrap().peak,
+            16_000 * expected_slope,
+        );
+        assert_eq!(budget.memory(31_000).unwrap().peak, base + 31_000 * per_token);
+        let config = crate::config::Config {
+            models: [("qwen".into(), entry.clone())].into(),
+            ..Default::default()
+        };
+        let registry = crate::registry::ModelRegistry::from_config(&config).unwrap();
+        let mut spec = (*registry.get("qwen").unwrap()).clone();
+        let conservative = load_policy::qwen_dense_lane_memory(&model_config, true).unwrap();
+        assert_eq!((spec.lane_base_bytes, spec.lane_bytes_per_token), conservative);
+        native.apply_preflight(&mut spec);
+        assert_eq!((spec.lane_base_bytes, spec.lane_bytes_per_token), (base, per_token));
+
+        for (settings, expected) in [
+            ("lane_base_bytes = 123", Some((123, per_token))),
+            ("lane_bytes_per_token = 456", Some((base, 456))),
+            ("lane_base_bytes = 123\nlane_bytes_per_token = 456", Some((123, 456))),
+            ("lane_base_bytes = 0", None),
+            ("lane_bytes_per_token = 0", None),
+        ] {
+            let mut config = crate::config::Config::parse_toml(&format!("[models.qwen]\n{settings}")).unwrap();
+            let mut configured = config.models.remove("qwen").unwrap();
+            configured.path = entry.path.clone();
+            match expected {
+                Some(expected) => {
+                    let budget = load(&configured).unwrap().lane_budget(None, 31_000);
+                    assert_eq!((budget.base, budget.per_token), expected);
+                }
+                None => assert_eq!(load(&configured).err().unwrap().code, "invalid_config"),
+            }
+        }
+    }
+
+    #[test]
     fn native_text_preflight_counts_only_indexed_and_accepted_safetensors() {
         use crate::coordinator::{Coordinator, TextOptions};
         use crate::governor::DualGateBudget;
@@ -6423,8 +6519,8 @@ mod gguf_tests {
             let native = NativeText::load(TextModelConfig {
                 id: "safetensors-test".to_owned(),
                 checkpoint: ckpt.to_path_buf(),
-                lane_base_bytes: 1,
-                lane_bytes_per_token: 1,
+                lane_base_bytes: Some(1),
+                lane_bytes_per_token: Some(1),
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: None,
@@ -6535,8 +6631,8 @@ mod gguf_tests {
             NativeText::load(TextModelConfig {
                 id: "fp8-test".to_owned(),
                 checkpoint: ckpt.to_path_buf(),
-                lane_base_bytes: 1,
-                lane_bytes_per_token: 1,
+                lane_base_bytes: Some(1),
+                lane_bytes_per_token: Some(1),
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: Some(target.to_owned()),
@@ -6714,8 +6810,8 @@ mod gguf_tests {
             NativeText::load(TextModelConfig {
                 id: "gptq-test".to_owned(),
                 checkpoint: dir.to_path_buf(),
-                lane_base_bytes: 1,
-                lane_bytes_per_token: 1,
+                lane_base_bytes: Some(1),
+                lane_bytes_per_token: Some(1),
                 lane_reserve_tokens: 4096,
                 precision: PrecisionMode::Auto,
                 convert_target: Some("bf16".to_owned()),
@@ -6980,18 +7076,36 @@ mod gguf_tests {
         assert_eq!(cp.resident_bytes(), old_gguf_overestimate);
         assert_eq!(cp.resident_bytes_for(false).unwrap(), expected_gguf_repacked);
         assert!(cp.resident_bytes_for(true).is_err());
+        let raw = cp.config().unwrap();
+        let entry = crate::config::ModelEntryConfig {
+            path: Some(gguf_path.clone()), kind: crate::config::ModelKindConfig::Text, ..Default::default()
+        };
+        let config = crate::config::Config {
+            models: [("gguf-repack-admission".into(), entry)].into(), ..Default::default()
+        };
+        let registry = crate::registry::ModelRegistry::from_config(&config).unwrap();
+        let mut spec = (*registry.get("gguf-repack-admission").unwrap()).clone();
+        assert_eq!(
+            (spec.lane_base_bytes, spec.lane_bytes_per_token),
+            load_policy::qwen_dense_lane_memory(&raw, true).unwrap(),
+        );
 
         let loaded_gguf = NativeText::load(TextModelConfig {
             id: "gguf-repack-admission".to_owned(),
             checkpoint: gguf_path,
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: None,
+            lane_bytes_per_token: None,
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: None,
         })
         .unwrap();
+        loaded_gguf.apply_preflight(&mut spec);
+        assert_eq!(
+            (spec.lane_base_bytes, spec.lane_bytes_per_token),
+            load_policy::qwen_dense_lane_memory(&raw, false).unwrap(),
+        );
         assert_eq!(loaded_gguf.resident_memory().wired, expected_gguf_repacked);
         // Budget 220,000 B sits strictly between true repacked 188,416 B and old 368,640 B.
         let gguf_coord = Coordinator::with_text(
@@ -7026,8 +7140,8 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
     let native = NativeText::load(TextModelConfig {
         id: "ernie-fixture".into(),
         checkpoint: directory.path().to_owned(),
-        lane_base_bytes: 1,
-        lane_bytes_per_token: 1,
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,
@@ -7250,8 +7364,8 @@ mod cache_probe_tests {
         NativeText::load(TextModelConfig {
             id: "probe".into(),
             checkpoint: checkpoint.into(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 32,
             precision,
             convert_target: None,
@@ -8023,8 +8137,8 @@ mod multimodal_tests {
         let config = TextModelConfig {
             id: "inkling2-mm-test".into(),
             checkpoint: fixture.0.clone(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
@@ -8165,8 +8279,8 @@ mod multimodal_tests {
         let config = TextModelConfig {
             id: "deepseek41-mm-test".into(),
             checkpoint: fixture.0.clone(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
@@ -8336,8 +8450,8 @@ mod multimodal_tests {
         let config = TextModelConfig {
             id: "deepseek41-mm-start".into(),
             checkpoint: root.clone(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,
@@ -8363,8 +8477,8 @@ mod multimodal_tests {
         let config = TextModelConfig {
             id: "tool-choice-none-test".into(),
             checkpoint: fixture.0.clone(),
-            lane_base_bytes: 1,
-            lane_bytes_per_token: 1,
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,

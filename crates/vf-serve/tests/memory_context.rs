@@ -50,8 +50,8 @@ impl Harness {
         let native = NativeText::load(TextModelConfig {
             id: "ling-memory".into(),
             checkpoint: root,
-            lane_base_bytes: 1 << 20,
-            lane_bytes_per_token: 4096,
+            lane_base_bytes: Some(1 << 20),
+            lane_bytes_per_token: Some(4096),
             lane_reserve_tokens: 16,
             precision: PrecisionMode::Exact,
             convert_target: None,

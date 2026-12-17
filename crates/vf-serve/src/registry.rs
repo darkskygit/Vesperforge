@@ -763,9 +763,15 @@ fn inspect_header_estimates(
             let mut max_pos = 131_072_u64;
             let mut lane_base = 64_u64 << 20;
             let mut lane_per_token = 256_u64 << 10;
-            if let Ok(raw) = fs::read(path.join("config.json"))
-                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-            {
+            let raw = if vesperforge::gguf::is_gguf(path) {
+                vesperforge::gguf::Checkpoint::open(path).ok()
+                    .and_then(|checkpoint| checkpoint.config().ok())
+                    .filter(|raw| raw["model_type"] == "qwen3_5")
+            } else {
+                fs::read(path.join("config.json")).ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            };
+            if let Some(val) = raw {
                 let tc = val.get("text_config").unwrap_or(&val);
                 if let Some(pos) = tc["max_position_embeddings"]
                     .as_u64()
@@ -793,6 +799,10 @@ fn inspect_header_estimates(
                     lane_per_token = derived;
                 }
                 lane_base = (layers.saturating_mul(1 << 20)).max(16 << 20);
+                if let Some((base, per_token)) = vesperforge::load_policy::qwen_dense_lane_memory(&val, true) {
+                    lane_base = base;
+                    lane_per_token = per_token;
+                }
             }
             let weight_bytes = if let Some(fp) = fingerprint.filter(|fp| fp.deepseek41_index.is_some()) {
                 fp.entries

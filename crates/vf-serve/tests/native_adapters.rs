@@ -549,8 +549,8 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
         vf_serve::native::NativeText::load(vf_serve::config::TextModelConfig {
             id: "text".into(),
             checkpoint: checkpoint.to_path_buf(),
-            lane_base_bytes: 1 << 30,
-            lane_bytes_per_token: 1 << 20,
+            lane_base_bytes: Some(1 << 30),
+            lane_bytes_per_token: Some(1 << 20),
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,

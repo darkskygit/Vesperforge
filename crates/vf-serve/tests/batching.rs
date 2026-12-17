@@ -52,8 +52,8 @@ fn native_sampled_decode_batches_through_both_device_wrappers() {
     let native = NativeText::load(TextModelConfig {
         id: "test".into(),
         checkpoint: fixture.root().into(),
-        lane_base_bytes: 1,
-        lane_bytes_per_token: 1,
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
         lane_reserve_tokens: 16,
         precision: PrecisionMode::Exact,
         convert_target: None,

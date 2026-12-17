@@ -8127,13 +8127,17 @@ fn projected_kv_growth(
             } as u64;
             (layers + mtp) * (rows * (2 * 256 * 2 * 2) + blocks * 128 * 2)
         }
-        ModelKind::Qwen27 => rows * (16 + mtp) * (4 * 256 * 2 * 2),
+        ModelKind::Qwen27 => rows * qwen27_kv_bytes_per_token(mtp != 0),
         ModelKind::Glm53 => {
             let pools = growth(current / 4, projected / 4, old_limit.div_ceil(4), limit.div_ceil(4));
             (11 + mtp) * (rows * 512 * 2 + pools * 128 * 2)
         }
         _ => 0,
     }
+}
+
+pub(crate) fn qwen27_kv_bytes_per_token(mtp: bool) -> u64 {
+    (16 + u64::from(mtp)) * (4 * 256 * 2 * 2)
 }
 
 fn kv_capacity_bucket(end: usize) -> u64 {
