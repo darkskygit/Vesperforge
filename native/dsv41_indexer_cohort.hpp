@@ -19,6 +19,7 @@ namespace vf::dsv41 {
 
 inline constexpr int kIndexerCohortMaxChunkLanes = 32;
 inline constexpr int kIndexerCohortMaxSlabs = 16;
+inline constexpr int kIndexerCohortMaxSlabGroup = 8;
 inline constexpr int kIndexerCohortBudgetElements = 16 * 65536;
 inline constexpr int kIndexerTopkMaxChunks = 4;
 inline constexpr int kIndexerTopkShortThreshold = 32768;
@@ -152,6 +153,8 @@ inline Array indexer_query_rope_fp4_gpu(const Array& x,
 // Multi-slab ragged NAX indexer scorer for a chunk of C <= 32 query rows sharing <= 16 slabs.
 // Four simdgroups share the unpacked key bank (10.75 KiB threadgroup memory) and keep each row's
 // split-K NAX matmul order (matching q_len == 1 indexer_score_nax_gpu bit for bit).
+// When multiple uncompacted rows share a slab, they share one FP4 key unpack per tile and
+// parallelize the 32-head reduction across all four simdgroups in strict head order.
 template <bool StoreScores>
 inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     const Array& iq,                        // [W, 32, 128] bf16
@@ -171,6 +174,332 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     const int c_lanes = static_cast<int>(vis_lens.size());
     assert(c_lanes >= 1 && c_lanes <= kIndexerCohortMaxChunkLanes);
     assert(!unique_slabs.empty() && unique_slabs.size() <= kIndexerCohortMaxSlabs);
+
+    if (compact_blocks == nullptr && c_lanes > 1) {
+        std::array<std::vector<int32_t>, kIndexerCohortMaxSlabs> by_slab;
+        std::vector<int32_t> slab_order;
+        int max_group_size = 0;
+        for (int l = 0; l < c_lanes; ++l) {
+            const int32_t sid = slab_ids[static_cast<size_t>(l)];
+            auto& bucket = by_slab[static_cast<size_t>(sid)];
+            if (bucket.empty()) slab_order.push_back(sid);
+            bucket.push_back(l);
+            max_group_size = std::max(max_group_size, static_cast<int>(bucket.size()));
+        }
+        if (max_group_size > 1) {
+            static const auto grouped_kernel = [] {
+                std::vector<std::string> inputs{"iq", "iw", "cand_mask", "params"};
+                for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+                    inputs.push_back("slab" + std::to_string(s));
+                }
+                std::string body = R"metal(
+                constexpr int tile = 32;
+                constexpr int dim = 128;
+                constexpr int half_dim = 64;
+                constexpr int heads = 32;
+                constexpr int bank_stride = dim + 8;
+                constexpr int dot_stride = tile + 4;
+                constexpr int max_rows = 32;
+                constexpr int max_group = 8;
+                constexpr int tg_threads = 128;
+                const int num_groups = params[0];
+                const int max_kn = params[1];
+                const int masked = params[2];
+                const int block_size = params[3];
+                const int mask_words = params[4];
+                const int g_idx = int(threadgroup_position_in_grid.y);
+                if (g_idx >= num_groups) return;
+
+                const int g_off = params[6 + 3 * max_rows + g_idx];
+                const int g_cnt = params[6 + 4 * max_rows + g_idx];
+                const int slab_id = params[6 + 5 * max_rows + g_idx];
+                const int group_max_vis = params[6 + 6 * max_rows + g_idx];
+                const int group_min_vis = params[6 + 7 * max_rows + g_idx];
+
+                const int sg = int(simdgroup_index_in_threadgroup);
+                const int lane = int(thread_index_in_simdgroup);
+                const int tid = int(thread_index_in_threadgroup);
+                const int span_first = int(threadgroup_position_in_grid.x) * TILES * tile;
+
+                const device uchar* index_k = slab0;
+                switch (slab_id) {
+                )metal";
+                for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+                    const auto id = std::to_string(s);
+                    body += "case " + id + ": index_k = slab" + id + "; break;\n";
+                }
+                body += R"metal(
+                }
+
+                const auto e2m1 = [](uint n) {
+                    const uint m = n & 7u;
+                    const uint mag = m < 2u ? m * 0x3F000000u : ((126u + (m >> 1)) << 23) | ((m & 1u) << 22);
+                    return as_type<float>(((n & 8u) << 28) | mag);
+                };
+                alignas(16) threadgroup bfloat bank[tile * bank_stride];
+                alignas(16) threadgroup bfloat reduced[heads][dot_stride];
+                threadgroup uint tg_keep_masks[max_group];
+                threadgroup uint tg_any_keep;
+                threadgroup float tg_iw[max_group][heads];
+
+                for (int i = tid; i < g_cnt * heads; i += tg_threads) {
+                    const int r = i / heads;
+                    const int h = i % heads;
+                    const int l = params[6 + 2 * max_rows + g_off + r];
+                    const int qr = params[6 + max_rows + l];
+                    tg_iw[r][h] = float(iw[qr * heads + h]);
+                }
+
+                const int red_c = sg * 8 + (lane >> 2);
+                const int red_sub = lane & 3;
+
+                using Extents = metal::dextents<int32_t, 2>;
+                using Strides = metal::array<int32_t, 2>;
+                using DeviceTile = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+                using SharedTile = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+
+                SharedTile key_tile(bank, Extents(dim, tile), Strides{1, bank_stride});
+                constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                    heads, tile, half_dim, false, true, true,
+                    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+                using Left = decltype(DeviceTile((device bfloat*)iq, Extents(dim, heads), Strides{1, dim})
+                                          .template slice<half_dim, heads>(0, 0));
+                using Right = decltype(key_tile.template slice<half_dim, tile>(0, 0));
+                mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+                auto key_lo = key_tile.template slice<half_dim, tile>(0, 0);
+                auto key_hi = key_tile.template slice<half_dim, tile>(half_dim, 0);
+                SharedTile target(&reduced[0][0], Extents(tile, heads), Strides{1, dot_stride});
+
+                for (int t = 0; t < TILES; ++t) {
+                    const int first = span_first + t * tile;
+                    if (first >= max_kn) break;
+                    if (first >= group_max_vis) {
+                        if (sg == 0) {
+                            const int col = first + lane;
+                            if (col < max_kn) {
+                                for (int r = 0; r < g_cnt; ++r) {
+                                    const int l = params[6 + 2 * max_rows + g_off + r];
+                                    const size_t out_idx = size_t(l) * max_kn + col;
+                                    DSV41_STORE_SCORE(out_idx, -INFINITY);
+                                    keys[out_idx] = ~0ul;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    const bool fast_full = (masked == 0 && first + tile <= group_min_vis);
+                    if (!fast_full) {
+                        if (sg == 0) {
+                            const int col = first + lane;
+                            uint any_group = 0u;
+                            for (int r = 0; r < g_cnt; ++r) {
+                                const int l = params[6 + 2 * max_rows + g_off + r];
+                                const int vis_len = params[6 + l];
+                                bool keep = col < vis_len;
+                                if (keep && masked != 0) {
+                                    const int b = col / block_size;
+                                    keep = ((cand_mask[size_t(l) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+                                }
+                                const uint km = uint(static_cast<simd_vote::vote_t>(simd_ballot(keep)));
+                                if (lane == 0) tg_keep_masks[r] = km;
+                                any_group |= km;
+                            }
+                            if (lane == 0) tg_any_keep = any_group != 0u ? 1u : 0u;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (tg_any_keep == 0u) {
+                            if (sg == 0) {
+                                const int col = first + lane;
+                                if (col < max_kn) {
+                                    for (int r = 0; r < g_cnt; ++r) {
+                                        const int l = params[6 + 2 * max_rows + g_off + r];
+                                        const int vis_len = params[6 + l];
+                                        const bool in_vis = col < vis_len;
+                                        const size_t out_idx = size_t(l) * max_kn + col;
+                                        DSV41_STORE_SCORE(out_idx, -INFINITY);
+                                        keys[out_idx] = in_vis ? dsv41_score_to_sort_key(-INFINITY, uint(col)) : ~0ul;
+                                    }
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            continue;
+                        }
+                    }
+
+                    for (int i = tid; i < tile * (dim / 8); i += tg_threads) {
+                        const int c = i / (dim / 8);
+                        const int word = i % (dim / 8);
+                        bfloat4 lo = bfloat4(0);
+                        bfloat4 hi = bfloat4(0);
+                        const int src = first + c;
+                        if (src < group_max_vis) {
+                            const device uchar* k_row = index_k + size_t(src) * IDX_STRIDE;
+                            const uint packed = *reinterpret_cast<const device uint*>(k_row + word * 4);
+                            const float sc = dsv41_ue8m0_to_f32(k_row[dim / 2 + (word * 8) / GS]);
+                            for (int j = 0; j < 4; ++j) {
+                                const uint pk = (packed >> (8 * j)) & 0xFFu;
+                                const bfloat even = bfloat(e2m1(pk & 0xFu) * sc);
+                                const bfloat odd = bfloat(e2m1(pk >> 4) * sc);
+                                if (j < 2) {
+                                    lo[2 * j] = even;
+                                    lo[2 * j + 1] = odd;
+                                } else {
+                                    hi[2 * j - 4] = even;
+                                    hi[2 * j - 3] = odd;
+                                }
+                            }
+                        }
+                        auto* dst = reinterpret_cast<threadgroup bfloat4*>(bank + c * bank_stride + word * 8);
+                        dst[0] = lo;
+                        dst[1] = hi;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (int r = 0; r < g_cnt; ++r) {
+                        const int l = params[6 + 2 * max_rows + g_off + r];
+                        const int vis_len = params[6 + l];
+                        const uint km = fast_full ? 0xFFFFFFFFu : tg_keep_masks[r];
+                        if (!fast_full && km == 0u) {
+                            if (sg == 0) {
+                                const int col = first + lane;
+                                if (col < max_kn) {
+                                    const bool in_vis = col < vis_len;
+                                    const size_t out_idx = size_t(l) * max_kn + col;
+                                    DSV41_STORE_SCORE(out_idx, -INFINITY);
+                                    keys[out_idx] = in_vis ? dsv41_score_to_sort_key(-INFINITY, uint(col)) : ~0ul;
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            continue;
+                        }
+
+                        const int q_row = params[6 + max_rows + l];
+                        DeviceTile query((device bfloat*)iq + size_t(q_row) * heads * dim, Extents(dim, heads), Strides{1, dim});
+                        auto lo = op.template get_destination_cooperative_tensor<Left, Right, float>();
+                        auto hi = op.template get_destination_cooperative_tensor<Left, Right, float>();
+                        for (uint16_t i = 0; i < lo.get_capacity(); ++i) {
+                            lo[i] = 0.0f;
+                            hi[i] = 0.0f;
+                        }
+                        auto q_lo = query.template slice<half_dim, heads>(0, 0);
+                        op.run(q_lo, key_lo, lo);
+                        auto q_hi = query.template slice<half_dim, heads>(half_dim, 0);
+                        op.run(q_hi, key_hi, hi);
+                        auto dots = op.template get_destination_cooperative_tensor<Left, Right, bfloat>();
+                        for (uint16_t i = 0; i < lo.get_capacity(); ++i) dots[i] = bfloat(lo[i] + hi[i]);
+                        dots.store(target);
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                        const bool keep = fast_full || (((km >> red_c) & 1u) != 0u);
+                        float sum = 0.0f;
+                        if (keep) {
+                            for (int j = 0; j < 8; ++j) {
+                                const int h = j * 4 + red_sub;
+                                const float dot = float(reduced[h][red_c]);
+                                const float relu = dot > 0.0f ? dot : 0.0f;
+                                const float term = float(bfloat(relu * tg_iw[r][h]));
+                                const float t1 = simd_shuffle_xor(term, 1);
+                                const float t2 = simd_shuffle_xor(term, 2);
+                                const float t3 = simd_shuffle_xor(term, 3);
+                                if (red_sub == 0) {
+                                    sum += term;
+                                    sum += t1;
+                                    sum += t2;
+                                    sum += t3;
+                                }
+                            }
+                        }
+                        if (red_sub == 0) {
+                            const int col = first + red_c;
+                            if (col < max_kn) {
+                                const bool in_vis = fast_full || (col < vis_len);
+                                const size_t out_idx = size_t(l) * max_kn + col;
+                                if (in_vis) {
+                                    const float score = keep ? float(bfloat(sum)) : -INFINITY;
+                                    DSV41_STORE_SCORE(out_idx, score);
+                                    keys[out_idx] = dsv41_score_to_sort_key(score, uint(col));
+                                } else {
+                                    DSV41_STORE_SCORE(out_idx, -INFINITY);
+                                    keys[out_idx] = ~0ul;
+                                }
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                )metal";
+                return vf::metal_kernel(
+                    StoreScores ? "vf_dsv41_indexer_nax_cohort_grouped_scores"
+                                : "vf_dsv41_indexer_nax_cohort_grouped_keys",
+                    inputs,
+                    StoreScores ? std::vector<std::string>{"scores", "keys"} : std::vector<std::string>{"keys"},
+                    body,
+                    std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+                        quant::kQuantMetalHeader +
+                        (StoreScores ? "\n#define DSV41_STORE_SCORE(i, x) scores[i] = (x)\n"
+                                     : "\n#define DSV41_STORE_SCORE(i, x) ((void)0)\n"));
+            }();
+
+            std::array<int32_t, 6 + 8 * kIndexerCohortMaxChunkLanes> pvals{};
+            int num_groups = 0;
+            int flat_pos = 0;
+            for (int32_t sid : slab_order) {
+                const auto& rows = by_slab[static_cast<size_t>(sid)];
+                for (size_t off = 0; off < rows.size(); off += kIndexerCohortMaxSlabGroup) {
+                    const int cnt = static_cast<int>(std::min<size_t>(kIndexerCohortMaxSlabGroup, rows.size() - off));
+                    int max_v = 0;
+                    int min_v = std::numeric_limits<int>::max();
+                    pvals[6 + 3 * kIndexerCohortMaxChunkLanes + num_groups] = flat_pos;
+                    pvals[6 + 4 * kIndexerCohortMaxChunkLanes + num_groups] = cnt;
+                    pvals[6 + 5 * kIndexerCohortMaxChunkLanes + num_groups] = sid;
+                    for (int r = 0; r < cnt; ++r) {
+                        const int32_t l = rows[off + static_cast<size_t>(r)];
+                        pvals[6 + 2 * kIndexerCohortMaxChunkLanes + flat_pos++] = l;
+                        max_v = std::max(max_v, vis_lens[static_cast<size_t>(l)]);
+                        min_v = std::min(min_v, vis_lens[static_cast<size_t>(l)]);
+                    }
+                    pvals[6 + 6 * kIndexerCohortMaxChunkLanes + num_groups] = max_v;
+                    pvals[6 + 7 * kIndexerCohortMaxChunkLanes + num_groups] = min_v;
+                    ++num_groups;
+                }
+            }
+            pvals[0] = num_groups;
+            pvals[1] = max_kn;
+            pvals[2] = uses_cands ? 1 : 0;
+            pvals[3] = block_size;
+            pvals[4] = mask_words;
+            pvals[5] = idx_stride;
+            for (int l = 0; l < c_lanes; ++l) {
+                pvals[6 + l] = vis_lens[static_cast<size_t>(l)];
+                pvals[6 + kIndexerCohortMaxChunkLanes + l] = src_rows[static_cast<size_t>(l)];
+            }
+            auto pbuf = mx::allocator::malloc(sizeof(pvals));
+            std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
+            Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
+
+            std::vector<Array> inputs;
+            inputs.reserve(4 + kIndexerCohortMaxSlabs);
+            inputs.push_back(mx::contiguous(iq));
+            inputs.push_back(mx::contiguous(iw));
+            inputs.push_back(mx::contiguous(cand_mask));
+            inputs.push_back(std::move(params));
+            for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+                const size_t idx = static_cast<size_t>(s) < unique_slabs.size() ? static_cast<size_t>(s) : 0u;
+                inputs.push_back(mx::contiguous(unique_slabs[idx]));
+            }
+
+            const int spans = (max_kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
+            const mx::Shape shape{c_lanes, max_kn};
+            auto shapes = StoreScores ? std::vector<mx::Shape>{shape, shape} : std::vector<mx::Shape>{shape};
+            auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
+                                      : std::vector<mx::Dtype>{mx::uint64};
+            return grouped_kernel(inputs, shapes, dtypes,
+                                  {spans * 128, num_groups, 1}, {128, 1, 1},
+                                  {{"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
+                                  std::nullopt, false, {});
+        }
+    }
 
     static const auto kernel = [] {
         std::vector<std::string> inputs{"iq", "iw", "cand_mask", "params", "compact_blocks"};

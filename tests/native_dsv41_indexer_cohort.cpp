@@ -583,6 +583,187 @@ void test_stock_mlx_parity() {
     std::puts("[dsv41 stock MLX parity] wide short-row, 6-chunk concat, 1M all-equal & cand_mask exact at 0 ULP");
 }
 
+void require_equal_bits(const Array& want, const Array& got, std::string_view label) {
+    if (want.shape() != got.shape() || want.dtype() != got.dtype()) {
+        throw std::runtime_error(std::string(label) + ": shape/dtype mismatch");
+    }
+    auto w = mx::contiguous(want);
+    auto g = mx::contiguous(got);
+    auto wv = w.dtype() == mx::float32 ? mx::view(w, mx::uint32) : w;
+    auto gv = g.dtype() == mx::float32 ? mx::view(g, mx::uint32) : g;
+    if (!mx::array_equal(wv, gv).item<bool>()) {
+        auto diff = mx::not_equal(wv, gv);
+        const int bad = mx::sum(mx::astype(diff, mx::int32)).item<int>();
+        const uint32_t first = mx::argmax(mx::reshape(diff, {-1})).item<uint32_t>();
+        throw std::runtime_error(std::string(label) + ": " + std::to_string(bad) +
+                                 " bit mismatches, first=" + std::to_string(first));
+    }
+}
+
+Array synth_bf16(const mx::Shape& shape, uint32_t seed, float scale) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> vals(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        vals[i] = static_cast<float>(static_cast<int32_t>(x)) * (1.0f / 2147483648.0f) * scale;
+    }
+    return mx::astype(Array(vals.data(), shape, mx::float32), mx::bfloat16);
+}
+
+void test_grouped_slab_scorer_parity() {
+    if (!indexer_nax_route(mx::bfloat16, 32, 128, 32)) {
+        std::puts("[dsv41 grouped slab scorer] skipped (NAX unavailable)");
+        return;
+    }
+    constexpr int kHeads = 32;
+    constexpr int kDim = 128;
+    constexpr int kGs = 32;
+    constexpr int kBlock = 8;
+    constexpr int kIdxStride = kDim / 2 + kDim / kGs;
+
+    // 1. Cross-K=64 cancellation and non-associative head sum adversarial check (W=1 R=4,5).
+    for (const int rows : {4, 5}) {
+        constexpr int kS = 1024;
+        auto major = mx::ones({kS, 96}, mx::bfloat16);
+        auto minor = mx::zeros({kS, 32}, mx::bfloat16);
+        auto k_mat = mx::concatenate({major, minor}, 1);
+        std::array<float, kDim> cancel{};
+        cancel[0] = 1.0f;
+        cancel[64] = -1.0f;
+        cancel[96] = 0x1p-27f;
+        k_mat = mx::slice_update(k_mat, mx::astype(Array(cancel.data(), {1, kDim}), mx::bfloat16),
+                                 {kS - 1, 0}, {kS, kDim});
+        Array slab = quant::pack_fp4_ue8m0_gpu(k_mat, kGs);
+        Array iq = mx::ones({rows, kHeads, kDim}, mx::bfloat16);
+        std::vector<float> iw_v(static_cast<size_t>(rows) * kHeads, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            iw_v[static_cast<size_t>(r) * kHeads + 0] = 1.0f;
+            iw_v[static_cast<size_t>(r) * kHeads + 1] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 2] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 3] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 4] = 0.5f;
+        }
+        Array iw = mx::astype(Array(iw_v.data(), {rows, kHeads}, mx::float32), mx::bfloat16);
+        Array zmask = make_host_zero_uint32_1x1();
+        mx::eval(slab, iq, iw, zmask);
+
+        std::array<Array, 1> slabs{slab};
+        std::vector<int32_t> vis(static_cast<size_t>(rows));
+        std::vector<int32_t> sids(static_cast<size_t>(rows), 0);
+        std::vector<int32_t> src(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            vis[static_cast<size_t>(r)] = kS - (rows - 1 - r);
+            src[static_cast<size_t>(r)] = r;
+        }
+        auto got_both = indexer_score_nax_cohort_chunk_gpu<true>(
+            iq, iw, zmask, slabs, vis, sids, src, kS, false, kBlock, 1, kIdxStride, kGs);
+        auto got_keys = indexer_score_nax_cohort_chunk_gpu<false>(
+            iq, iw, zmask, slabs, vis, sids, src, kS, false, kBlock, 1, kIdxStride, kGs);
+        mx::eval(got_both);
+        mx::eval(got_keys);
+
+        for (int r = 0; r < rows; ++r) {
+            const std::array<int32_t, 1> v1{vis[static_cast<size_t>(r)]};
+            const std::array<int32_t, 1> s1{0};
+            const std::array<int32_t, 1> q1{r};
+            auto want = indexer_score_nax_cohort_chunk_gpu<true>(
+                iq, iw, zmask, slabs, v1, s1, q1, kS, false, kBlock, 1, kIdxStride, kGs);
+            mx::eval(want);
+            require_equal_bits(want[0], mx::slice(got_both[0], {r, 0}, {r + 1, kS}),
+                               "grouped cancel scores R=" + std::to_string(rows) + " r=" + std::to_string(r));
+            require_equal_bits(want[1], mx::slice(got_both[1], {r, 0}, {r + 1, kS}),
+                               "grouped cancel keys R=" + std::to_string(rows) + " r=" + std::to_string(r));
+            require_equal_bits(want[1], mx::slice(got_keys[0], {r, 0}, {r + 1, kS}),
+                               "grouped cancel keys-only R=" + std::to_string(rows) + " r=" + std::to_string(r));
+        }
+    }
+
+    // 2. Mixed non-contiguous slabs, >MaxSlabGroup rows, ragged tile-boundary vis_lens, masked=true.
+    {
+        constexpr int kS = 2048;
+        constexpr int kC = 14;
+        Array iq = synth_bf16({kC, kHeads, kDim}, 9101u, 0.8f);
+        Array iw = synth_bf16({kC, kHeads}, 9102u, 0.8f);
+        Array slab0 = quant::pack_fp4_ue8m0_gpu(synth_bf16({kS, kDim}, 9103u, 0.8f), kGs);
+        Array slab1 = quant::pack_fp4_ue8m0_gpu(synth_bf16({kS, kDim}, 9104u, 0.8f), kGs);
+        const int words = (kS / kBlock + 31) / 32;
+        std::vector<uint32_t> mbits(static_cast<size_t>(kC) * words, 0u);
+        uint32_t st = 9105u;
+        for (int r = 0; r < kC; ++r) {
+            for (int w = 0; w < words; ++w) {
+                // Leave row 0 all-masked in even words to exercise mixed all-masked / active tiles.
+                st = st * 1664525u + 1013904223u;
+                mbits[static_cast<size_t>(r) * words + w] = (r == 0 && (w % 2 == 0)) ? 0u : (st ^ (st >> 7));
+            }
+        }
+        Array mask(mbits.data(), {kC, words}, mx::uint32);
+        mx::eval(iq, iw, slab0, slab1, mask);
+
+        std::array<Array, 2> slabs{slab0, slab1};
+        const std::array<int32_t, kC> vis{31, 32, 33, 255, 256, 257, 513, 1023, 1024, 1500, 2045, 2046, 2047, 2048};
+        const std::array<int32_t, kC> sids{0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+        const std::array<int32_t, kC> src{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+
+        auto got = indexer_score_nax_cohort_chunk_gpu<true>(
+            iq, iw, mask, slabs, vis, sids, src, kS, true, kBlock, words, kIdxStride, kGs);
+        mx::eval(got);
+        for (int r = 0; r < kC; ++r) {
+            const std::array<int32_t, 1> v1{vis[static_cast<size_t>(r)]};
+            const std::array<int32_t, 1> s1{sids[static_cast<size_t>(r)]};
+            const std::array<int32_t, 1> q1{src[static_cast<size_t>(r)]};
+            Array m1 = mx::slice(mask, {r, 0}, {r + 1, words});
+            auto want = indexer_score_nax_cohort_chunk_gpu<true>(
+                iq, iw, m1, slabs, v1, s1, q1, kS, true, kBlock, words, kIdxStride, kGs);
+            mx::eval(want);
+            require_equal_bits(want[0], mx::slice(got[0], {r, 0}, {r + 1, kS}),
+                               "grouped mixed masked scores r=" + std::to_string(r));
+            require_equal_bits(want[1], mx::slice(got[1], {r, 0}, {r + 1, kS}),
+                               "grouped mixed masked keys r=" + std::to_string(r));
+        }
+    }
+
+    // 3. Long-context W=1 R=5 and W=4 R=4 at S=65536 bit-exact against single-row scorer.
+    for (const auto& [W, R] : std::array<std::pair<int, int>, 2>{{{1, 5}, {4, 4}}}) {
+        constexpr int kS = 65536;
+        const int C = W * R;
+        Array iq = synth_bf16({C, kHeads, kDim}, 9200u + C, 0.7f);
+        Array iw = synth_bf16({C, kHeads}, 9300u + C, 0.7f);
+        std::vector<Array> slabs;
+        std::vector<int32_t> vis, sids, src;
+        for (int w = 0; w < W; ++w) {
+            slabs.push_back(quant::pack_fp4_ue8m0_gpu(synth_bf16({kS, kDim}, 9400u + w * 11u, 0.7f), kGs));
+            for (int r = 0; r < R; ++r) {
+                vis.push_back(kS - (R - 1 - r));
+                sids.push_back(w);
+                src.push_back(w * R + r);
+            }
+        }
+        Array zmask = make_host_zero_uint32_1x1();
+        mx::eval(iq, iw, zmask);
+        mx::eval(slabs);
+
+        auto got = indexer_score_nax_cohort_chunk_gpu<false>(
+            iq, iw, zmask, slabs, vis, sids, src, kS, false, kBlock, 1, kIdxStride, kGs);
+        mx::eval(got);
+        for (int r : {0, C / 2, C - 1}) {
+            const std::array<int32_t, 1> v1{vis[static_cast<size_t>(r)]};
+            const std::array<int32_t, 1> s1{sids[static_cast<size_t>(r)]};
+            const std::array<int32_t, 1> q1{src[static_cast<size_t>(r)]};
+            auto want = indexer_score_nax_cohort_chunk_gpu<false>(
+                iq, iw, zmask, slabs, v1, s1, q1, kS, false, kBlock, 1, kIdxStride, kGs);
+            mx::eval(want);
+            require_equal_bits(want[0], mx::slice(got[0], {r, 0}, {r + 1, kS}),
+                               "grouped long W=" + std::to_string(W) + " R=" + std::to_string(R) +
+                                   " r=" + std::to_string(r));
+        }
+        mx::synchronize();
+    }
+
+    std::puts("[dsv41 grouped slab scorer] cancellation, mixed-slab masked & 64K W1R5/W4R4 exact at 0 ULP");
+}
+
 struct TimingStats {
     double batch_wall_ms = 0.0;
     double wall_ms = 0.0;
@@ -713,5 +894,6 @@ int main(int argc, char** argv) {
     test_dispatch_and_guards();
     test_topk_grid_and_patterns();
     test_stock_mlx_parity();
+    test_grouped_slab_scorer_parity();
     return 0;
 }
