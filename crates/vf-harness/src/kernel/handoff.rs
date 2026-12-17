@@ -260,6 +260,8 @@ mod tests {
             tools: vec![tool.clone()],
             cache_key: Some("s".into()),
             disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
             ephemeral_store: false,
         };
 

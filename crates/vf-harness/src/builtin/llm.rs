@@ -281,7 +281,7 @@ impl AdapterModel {
             model: selected.model.clone(),
             messages,
             stream: true,
-            max_tokens: None,
+            max_tokens: req.max_tokens,
             temperature: None,
             tools: req
                 .tools
@@ -296,8 +296,12 @@ impl AdapterModel {
             tool_choice: (req.disable_tool_calls && !req.tools.is_empty())
                 .then_some(CoreToolChoice::Mode(CoreToolChoiceMode::None)),
             include: None,
-            reasoning: (selected.effort != Effort::Auto)
-                .then(|| ReasoningConfig::explicit_effort(selected.effort.as_str()).to_value()),
+            reasoning: if req.disable_reasoning {
+                lowest_reasoning(self.protocol, &selected.model).map(|config| config.to_value())
+            } else {
+                (selected.effort != Effort::Auto)
+                    .then(|| ReasoningConfig::explicit_effort(selected.effort.as_str()).to_value())
+            },
             response_schema: None,
             prompt_cache: Some(prompt_cache),
             parallel_tool_calls: (!req.tools.is_empty() && !req.disable_tool_calls).then_some(true),
@@ -324,6 +328,24 @@ impl AdapterModel {
             true,
         )
         .map_err(|_| config_error("could not encode the model request"))?;
+        if req.disable_reasoning
+            && self.protocol == ChatProtocol::AnthropicMessages
+            && model_reasoning_mode(&selected.model) == Some(ModelReasoningMode::AlwaysOn)
+            && let HttpBody::Json(Value::Object(body)) = &mut http.body
+        {
+            let model = selected
+                .model
+                .strip_prefix("anthropic/")
+                .unwrap_or(&selected.model);
+            let mode = if model.starts_with("claude-sonnet-5-5")
+                || model.starts_with("claude-sonnet-5.5")
+            {
+                "between_tools"
+            } else {
+                "disabled"
+            };
+            body.insert("thinking".to_owned(), json!({"type": mode}));
+        }
         if req.ephemeral_store
             && self.protocol == ChatProtocol::OpenaiResponses
             && let HttpBody::Json(Value::Object(body)) = &mut http.body
@@ -349,7 +371,7 @@ impl AdapterModel {
 
     async fn run(
         &self,
-        req: ModelRequest,
+        mut req: ModelRequest,
         sink: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<ModelTurn, ModelError> {
         let Some(selected) = req
@@ -362,22 +384,25 @@ impl AdapterModel {
                 message: "The model endpoint lists no models".to_owned(),
             });
         };
-        let http = self.encode(&req, &selected)?;
-        let HttpBody::Json(body) = &http.body else {
-            return Err(ModelError {
-                kind: "config".to_owned(),
-                message: "multipart chat bodies are not supported".to_owned(),
-            });
-        };
-        let mut builder = self.client.post(&http.url).body(body.to_string());
-        for (name, value) in &http.headers {
-            builder = builder.header(name, value);
-        }
-        let mut response = self
-            .send_watching_load(builder.send(), &selected.model, sink)
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
+        let mut response = loop {
+            let http = self.encode(&req, &selected)?;
+            let HttpBody::Json(body) = &http.body else {
+                return Err(ModelError {
+                    kind: "config".to_owned(),
+                    message: "multipart chat bodies are not supported".to_owned(),
+                });
+            };
+            let mut builder = self.client.post(&http.url).body(body.to_string());
+            for (name, value) in &http.headers {
+                builder = builder.header(name, value);
+            }
+            let response = self
+                .send_watching_load(builder.send(), &selected.model, sink)
+                .await?;
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
             let kind = match status.as_u16() {
                 401 | 403 => "auth",
                 429 => "rate_limit",
@@ -388,6 +413,15 @@ impl AdapterModel {
             } else {
                 read_error_detail(response).await
             };
+            if req.disable_reasoning
+                && matches!(status.as_u16(), 400 | 422)
+                && detail
+                    .as_deref()
+                    .is_some_and(|detail| rejects_reasoning_override(self.protocol, body, detail))
+            {
+                req.disable_reasoning = false;
+                continue;
+            }
             let message = match detail {
                 Some(text) => format!("HTTP {}: {text}", status.as_u16()),
                 None => format!("the model endpoint returned HTTP {}", status.as_u16()),
@@ -396,7 +430,7 @@ impl AdapterModel {
                 kind: kind.to_owned(),
                 message,
             });
-        }
+        };
         let identity = self.model_identity(&selected);
         let pre_prefill_start = matches!(
             self.protocol,
@@ -738,6 +772,51 @@ fn backend_config(base_url: &str, api_key: &str) -> BackendConfig {
         timeout_ms: None,
         egress_policy: EgressPolicy::AllowPrivate,
     }
+}
+
+fn lowest_reasoning(protocol: ChatProtocol, model: &str) -> Option<ReasoningConfig> {
+    match protocol {
+        ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions => {
+            Some(ReasoningConfig::explicit_effort(Effort::None.as_str()))
+        }
+        ChatProtocol::GeminiGenerateContent => {
+            let model = model
+                .trim_start_matches("models/")
+                .trim_start_matches("google/");
+            if model.starts_with("gemini-2.5-pro") {
+                Some(ReasoningConfig::explicit_budget(128))
+            } else if model.starts_with("gemini-2.5-flash") {
+                Some(ReasoningConfig::explicit_budget(0))
+            } else if model.starts_with("gemini-3") || model.starts_with("gemini-4") {
+                Some(ReasoningConfig::explicit_effort(Effort::Minimal.as_str()))
+            } else {
+                None
+            }
+        }
+        // The Messages codec only encodes thinking modes that enable reasoning.
+        ChatProtocol::AnthropicMessages => None,
+    }
+}
+
+fn rejects_reasoning_override(protocol: ChatProtocol, body: &Value, detail: &str) -> bool {
+    let (path, parameter) = match protocol {
+        ChatProtocol::OpenaiResponses => ("/reasoning/effort", "reasoning"),
+        ChatProtocol::OpenaiChatCompletions => ("/reasoning_effort", "reasoning"),
+        ChatProtocol::AnthropicMessages => ("/thinking/type", "thinking"),
+        ChatProtocol::GeminiGenerateContent => ("/generationConfig/thinkingConfig", "thinking"),
+    };
+    let detail = detail.to_ascii_lowercase();
+    body.pointer(path).is_some()
+        && detail.contains(parameter)
+        && [
+            "unsupported",
+            "not support",
+            "invalid",
+            "unavailable",
+            "must",
+        ]
+        .iter()
+        .any(|word| detail.contains(word))
 }
 
 fn encodable_efforts(config: &BackendConfig, protocol: ChatProtocol, model: &str) -> Vec<Effort> {
@@ -1350,11 +1429,16 @@ impl TitleGenerator for AdapterModel {
 
 fn title_request(selection: Option<&ModelSelection>, input: &TitleInput) -> ModelRequest {
     ModelRequest {
-        selection: selection.cloned(),
+        selection: selection.map(|selection| ModelSelection {
+            model: selection.model.clone(),
+            effort: Effort::Auto,
+        }),
         messages: title_messages(input),
         tools: Vec::new(),
         cache_key: None,
         disable_tool_calls: false,
+        max_tokens: Some(64),
+        disable_reasoning: true,
         ephemeral_store: false,
     }
 }
@@ -1520,46 +1604,184 @@ mod tests {
     }
 
     #[test]
-    fn title_request_is_plain() {
+    fn title_request_caps_output_and_uses_the_protocols_lowest_reasoning() {
         let input = TitleInput {
             turns: vec![crate::kernel::model::TitleTurn {
                 question: "Plan the trip".to_owned(),
                 answer: "Here is a plan".to_owned(),
             }],
         };
-        for protocol in [
-            ChatProtocol::OpenaiResponses,
-            ChatProtocol::OpenaiChatCompletions,
+        use ChatProtocol::*;
+        for (protocol, model, cap, reasoning, expected) in [
+            (
+                OpenaiResponses,
+                "qwen3.8-27b",
+                "/max_output_tokens",
+                "/reasoning/effort",
+                Some(json!("none")),
+            ),
+            (
+                OpenaiChatCompletions,
+                "qwen3.8-27b",
+                "/max_completion_tokens",
+                "/reasoning_effort",
+                Some(json!("none")),
+            ),
+            (
+                OpenaiResponses,
+                "gpt-4o",
+                "/max_output_tokens",
+                "/reasoning",
+                None,
+            ),
+            (
+                OpenaiChatCompletions,
+                "gpt-4o",
+                "/max_completion_tokens",
+                "/reasoning_effort",
+                None,
+            ),
+            (
+                AnthropicMessages,
+                "claude-opus-5-5",
+                "/max_tokens",
+                "/thinking/type",
+                Some(json!("disabled")),
+            ),
+            (
+                AnthropicMessages,
+                "claude-sonnet-5-5",
+                "/max_tokens",
+                "/thinking/type",
+                Some(json!("between_tools")),
+            ),
+            (
+                AnthropicMessages,
+                "claude-sonnet-4-5",
+                "/max_tokens",
+                "/thinking",
+                None,
+            ),
+            (
+                GeminiGenerateContent,
+                "gemini-2.5-flash",
+                "/generationConfig/maxOutputTokens",
+                "/generationConfig/thinkingConfig/thinkingBudget",
+                Some(json!(0)),
+            ),
+            (
+                GeminiGenerateContent,
+                "gemini-2.5-pro",
+                "/generationConfig/maxOutputTokens",
+                "/generationConfig/thinkingConfig/thinkingBudget",
+                Some(json!(128)),
+            ),
+            (
+                GeminiGenerateContent,
+                "gemini-3.1-pro-preview",
+                "/generationConfig/maxOutputTokens",
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                Some(json!("low")),
+            ),
+            (
+                GeminiGenerateContent,
+                "gemini-2.0-flash",
+                "/generationConfig/maxOutputTokens",
+                "/generationConfig/thinkingConfig",
+                None,
+            ),
         ] {
             let adapter = AdapterModel::new(
                 protocol,
                 "http://127.0.0.1:9/v1".to_owned(),
-                vec!["fixture".to_owned()],
+                vec![model.to_owned()],
                 Secret::new(String::new()),
                 reqwest::Client::new(),
             )
             .unwrap();
-            let request = title_request(None, &input);
-            let http = adapter
-                .encode(&request, &adapter.catalog.default_selection().unwrap())
-                .unwrap();
-            let HttpBody::Json(body) = &http.body else {
-                panic!("a title request is JSON");
-            };
-            assert!(
-                body.get("tools")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty),
-                "{body}"
-            );
-            assert!(body.get("previous_response_id").is_none(), "{body}");
-            assert!(body.get("prompt_cache_key").is_none(), "{body}");
-            assert!(
-                body.to_string()
-                    .contains("Person: Plan the trip\\nAssistant: Here is a plan"),
-                "{body}"
-            );
+            for custom in [None, Some(Effort::High)] {
+                let selection = custom.map(|effort| ModelSelection {
+                    model: model.to_owned(),
+                    effort,
+                });
+                let request = title_request(selection.as_ref(), &input);
+                let selected = request
+                    .selection
+                    .clone()
+                    .unwrap_or_else(|| adapter.catalog.default_selection().unwrap());
+                let http = adapter.encode(&request, &selected).unwrap();
+                let HttpBody::Json(body) = &http.body else {
+                    panic!("a title request is JSON");
+                };
+                assert_eq!(body.pointer(cap), Some(&json!(64)), "{protocol:?} {model}");
+                assert_eq!(
+                    body.pointer(reasoning),
+                    expected.as_ref(),
+                    "{protocol:?} {model}"
+                );
+                assert!(
+                    body.get("tools")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty),
+                    "{body}"
+                );
+                assert!(body.get("previous_response_id").is_none(), "{body}");
+                assert!(body.get("prompt_cache_key").is_none(), "{body}");
+                assert!(
+                    body.to_string()
+                        .contains("Person: Plan the trip\\nAssistant: Here is a plan"),
+                    "{body}"
+                );
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn title_retries_an_unsupported_reasoning_setting_with_the_same_cap() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let sent = sent.clone();
+            async move {
+                sent.send(body.clone()).unwrap();
+                if body.get("reasoning_effort").is_some() {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "error": {"message": "Unsupported value: reasoning_effort does not support none"}
+                    }))).into_response();
+                }
+                let chunk = json!({"choices":[{"index":0,"delta":{"content":"Plan a trip"},"finish_reason":"stop"}]});
+                ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n")).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let adapter = AdapterModel::new(
+            ChatProtocol::OpenaiChatCompletions,
+            format!("http://{addr}/v1"),
+            vec!["gpt-6.2-sol".to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .unwrap();
+        let input = TitleInput {
+            turns: vec![crate::kernel::model::TitleTurn {
+                question: "Plan the trip".to_owned(),
+                answer: "Here is a plan".to_owned(),
+            }],
+        };
+        let result = adapter.generate(None, &input).await;
+        server.abort();
+        assert_eq!(result.unwrap().text, "Plan a trip");
+        let mut first = seen.try_recv().unwrap();
+        assert_eq!(first["max_completion_tokens"], 64);
+        assert_eq!(
+            first.as_object_mut().unwrap().remove("reasoning_effort"),
+            Some(json!("none"))
+        );
+        assert_eq!(seen.try_recv().unwrap(), first);
+        assert!(seen.try_recv().is_err());
     }
 
     #[test]
@@ -1685,6 +1907,8 @@ mod tests {
             tools: Vec::new(),
             cache_key: None,
             disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
             ephemeral_store: false,
         };
         let replayed = model.core_request(&assistant(turn.opaque.clone()), &selected);
@@ -1730,6 +1954,8 @@ mod tests {
                         tools: Vec::new(),
                         cache_key: None,
                         disable_tool_calls: false,
+                        max_tokens: None,
+                        disable_reasoning: false,
                         ephemeral_store: false,
                     };
                     if effort != Effort::Auto && !expected.contains(&effort) {
@@ -1809,6 +2035,8 @@ mod tests {
                 tools: Vec::new(),
                 cache_key: Some("s".to_owned()),
                 disable_tool_calls: false,
+                max_tokens: None,
+                disable_reasoning: false,
                 ephemeral_store: false,
             },
             &model.catalog.default_selection().unwrap(),
@@ -1861,6 +2089,8 @@ mod tests {
             tools: Vec::new(),
             cache_key: Some("s".to_owned()),
             disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
             ephemeral_store: false,
         };
         let anthropic = AdapterModel::new(
@@ -1988,6 +2218,8 @@ mod tests {
             tools: vec![tool],
             cache_key: Some("s".to_owned()),
             disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
             ephemeral_store: false,
         };
 

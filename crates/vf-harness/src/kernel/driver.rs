@@ -2872,6 +2872,8 @@ impl SessionKernel {
                     tools: prompt.tools,
                     cache_key: Some(addr.session.clone()),
                     disable_tool_calls: false,
+                    max_tokens: None,
+                    disable_reasoning: false,
                     ephemeral_store: false,
                 },
                 step_base_seq,

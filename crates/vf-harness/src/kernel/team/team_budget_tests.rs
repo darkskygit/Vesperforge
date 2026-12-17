@@ -566,6 +566,8 @@ fn side(text: &str) -> ModelRequest {
         tools: Vec::new(),
         cache_key: None,
         disable_tool_calls: false,
+        max_tokens: None,
+        disable_reasoning: false,
         ephemeral_store: false,
     }
 }

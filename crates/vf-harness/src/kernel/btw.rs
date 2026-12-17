@@ -141,6 +141,8 @@ impl SessionKernel {
                 tools: snap.tools,
                 cache_key: Some(addr.session.clone()),
                 disable_tool_calls: true,
+                max_tokens: None,
+                disable_reasoning: false,
                 ephemeral_store: true,
             },
         })

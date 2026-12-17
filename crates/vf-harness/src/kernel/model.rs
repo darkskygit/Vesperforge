@@ -292,6 +292,9 @@ pub struct ModelRequest {
     /// Sends the same `tools` with `tool_choice: "none"`, so the prompt prefix stays the one a
     /// run step renders while the model answers in text only.
     pub disable_tool_calls: bool,
+    pub max_tokens: Option<u32>,
+    /// Requests the backend's lowest reasoning setting, including off where supported.
+    pub disable_reasoning: bool,
     /// Asks the backend not to keep the request or its context (`store: false`).
     pub ephemeral_store: bool,
 }
@@ -973,6 +976,8 @@ impl SessionKernel {
             tools: snap.tools,
             cache_key: Some(addr.session.clone()),
             disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
             ephemeral_store: false,
         };
         if query.handoff {

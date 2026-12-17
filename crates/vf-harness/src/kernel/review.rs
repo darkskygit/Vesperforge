@@ -815,6 +815,8 @@ impl SessionKernel {
                 },
                 cache_key: Some(format!("review:{}:{}", job.addr.session, job.review_id)),
                 disable_tool_calls: false,
+                max_tokens: None,
+                disable_reasoning: false,
                 ephemeral_store: true,
             };
             let (turn, _) = self
