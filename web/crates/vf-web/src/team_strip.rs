@@ -330,12 +330,12 @@ fn bento_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str,
 }
 
 fn more(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, count: usize) {
-    scene.label(
+    crate::ui::label_in(
+        scene,
         rect,
         format!("+{count}"),
         pal.fg2,
-        11.0,
-        true,
+        TypeRole::Meta.metrics(),
         FontWeight::Medium,
         vf_gpui::scene::TextAlign::Center,
     );

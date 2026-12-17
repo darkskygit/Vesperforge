@@ -1,6 +1,6 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::text::{TextMeasurer, TypeMetrics};
 
 use crate::tokens::{HAIRLINE, TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
@@ -25,6 +25,7 @@ pub(crate) struct ListRow<'a> {
     pub process_count: Option<&'a str>,
     pub detail: Option<(&'a str, (bool, IconId))>,
     pub value: &'a str,
+    pub value_tm: TypeMetrics,
     pub status: Option<StatusDot>,
     pub trailing: Option<(ButtonHit<'a>, IconId, &'a str)>,
     pub emphasis: bool,
@@ -55,6 +56,7 @@ pub(crate) fn list_row(
         tail -= 20.0;
     } else {
         let tm = TypeRole::mono_meta();
+        let meta = TypeRole::Meta.metrics();
         if let Some((detail, (active, icon))) = row.detail {
             tail -= 12.0;
             scene.icon(icon, Rect::new(tail, cy - 6.0, 12.0, 12.0),
@@ -66,9 +68,10 @@ pub(crate) fn list_row(
             tail -= 7.0;
         }
         if !row.value.is_empty() {
-            tail -= measure.measure_width(row.value, tm.size, true);
-            scene.text(tail, cy - tm.line_height * 0.5, row.value, pal.fg3, tm.size, tm.line_height,
-                true, FontWeight::Regular, false, None);
+            let value_tm = row.value_tm;
+            tail -= measure.measure_width(row.value, value_tm.size, value_tm.mono);
+            scene.text(tail, cy - value_tm.line_height * 0.5, row.value, pal.fg3, value_tm.size, value_tm.line_height,
+                value_tm.mono, FontWeight::Regular, false, None);
             if row.status.is_some() {
                 tail -= 7.0;
             }
@@ -77,9 +80,9 @@ pub(crate) fn list_row(
             if !row.value.is_empty() {
                 tail -= 8.0;
             }
-            tail -= measure.measure_width(count, tm.size, true);
-            scene.text(tail, cy - tm.line_height * 0.5, count, pal.fg3, tm.size, tm.line_height,
-                true, FontWeight::Regular, false, None);
+            tail -= measure.measure_width(count, meta.size, false);
+            scene.text(tail, cy - meta.line_height * 0.5, count, pal.fg3, meta.size, meta.line_height,
+                false, FontWeight::Regular, false, None);
             tail -= 17.0;
             scene.icon(IconId::Terminal, Rect::new(tail, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
             tail -= 7.0;
@@ -305,18 +308,18 @@ pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, measure: &
 ) {
     let tm = TypeRole::Ui.metrics();
     let mono = TypeRole::Mono.metrics();
-    let meta_w = measure.measure_width(meta, mono.size, true).min(rect.w * 0.5);
+    let meta_w = measure.measure_width(meta, mono.size, mono.mono).min(rect.w * 0.5);
     let left_w = (rect.w - if meta_w > 0.0 { meta_w + 12.0 } else { 0.0 }).max(0.0);
-    let count_w = measure.measure_width(count, mono.size, true).min(left_w);
+    let count_w = measure.measure_width(count, tm.size, false).min(left_w);
     let title_w = measure.measure_weighted(title, tm.size, false, FontWeight::Medium)
         .min((left_w - if count_w > 0.0 { count_w + 12.0 } else { 0.0 }).max(0.0));
-    label(scene, rect.x, rect.y + (rect.h - tm.line_height) * 0.5,
-        title, pal.fg1, tm, FontWeight::Medium, title_w);
-    label(scene, rect.x + if title_w > 0.0 { title_w + 12.0 } else { 0.0 }, rect.y + (rect.h - mono.line_height) * 0.5,
-        count, pal.fg3, mono, FontWeight::Regular, count_w);
+    let y = rect.y + (rect.h - tm.line_height) * 0.5;
+    label(scene, rect.x, y, title, pal.fg1, tm, FontWeight::Medium, title_w);
+    label(scene, rect.x + if title_w > 0.0 { title_w + 12.0 } else { 0.0 }, y,
+        count, pal.fg3, tm, FontWeight::Regular, count_w);
     if meta_w > 0.0 {
-        scene.label(Rect::new(rect.right() - meta_w, rect.y, meta_w, rect.h), meta, pal.fg3, mono.size,
-            true, FontWeight::Regular, TextAlign::Right);
+        super::label_in(scene, Rect::new(rect.right() - meta_w, rect.y, meta_w, rect.h), meta, pal.fg3, mono,
+            FontWeight::Regular, TextAlign::Right);
     }
 }
 
@@ -572,8 +575,8 @@ pub(crate) fn workbench_modified(scene: &mut SceneBuilder, pal: &Palette2026, re
 pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     rect: Rect, label_x: f32, value_x: f32, title: &str, value: &str, badge: &str, opens: bool) {
     let tm = TypeRole::Ui.metrics();
-    let mono = TypeRole::mono_meta();
-    let badge_w = measure.measure_width(badge, mono.size, true).min(rect.w * 0.25);
+    let meta = TypeRole::Meta.metrics();
+    let badge_w = measure.measure_width(badge, meta.size, false).min(rect.w * 0.25);
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
     let right = rect.right() - if opens { 18.0 } else { 0.0 };
     let gap = if badge_w > 0.0 { 8.0 } else { 0.0 };
@@ -589,8 +592,8 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
         shortened.as_str()
     } else { value };
     label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular, value_w);
-    label(scene, right - badge_w, y + tm.line_height - mono.line_height, badge,
-        pal.fg3, mono, FontWeight::Regular, badge_w);
+    label(scene, right - badge_w, y + tm.line_height - meta.line_height, badge,
+        pal.fg3, meta, FontWeight::Regular, badge_w);
     if opens {
         scene.icon(IconId::ChevRight, Rect::new(right + 6.0, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }

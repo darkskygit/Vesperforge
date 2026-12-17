@@ -376,13 +376,13 @@ pub fn render(
             scene.fill_rect(r, pal.hover.faded(motion.hover), R_CHIP);
         }
         scene.mark_hit_styled(id);
-        let meta = TypeRole::mono_meta();
+        let meta = TypeRole::Meta.metrics();
         let cy = r.y + MORE_ROW_H * 0.5;
         let icon = if tray.expanded { IconId::ArrowUp } else { IconId::ChevDown };
         scene.icon(icon, Rect::new(r.x + 8.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
         if more > 0 {
             let label = format!("+{more}");
-            scene.text(r.x + 28.0, cy - meta.line_height * 0.5, &label, pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);
+            scene.text(r.x + 28.0, cy - meta.line_height * 0.5, &label, pal.fg3, meta.size, meta.line_height, false, FontWeight::Regular, false, None);
         }
         scene.push_hit(HitRegion {
             id: id.to_owned(),
@@ -404,7 +404,7 @@ fn draw_row(
     steerable: bool,
 ) {
     let ui = TypeRole::Ui.metrics();
-    let meta = TypeRole::mono_meta();
+    let meta = TypeRole::Meta.metrics();
     let cy = rect.y + ROW_H * 0.5;
     let row_id = format!("queue:row:{}", row.key);
     let motion = scene.motion(&row_id);
@@ -432,7 +432,7 @@ fn draw_row(
     let slot_left = rect.right() - SLOT_W;
     let img_w = if row.images > 0 {
         let n = row.images.to_string();
-        6.0 + 12.0 + 3.0 + measurer.measure_width(&n, meta.size, true)
+        6.0 + 12.0 + 3.0 + measurer.measure_width(&n, meta.size, false)
     } else {
         0.0
     };
@@ -445,7 +445,7 @@ fn draw_row(
         let ix = text_x + shown_w + 6.0;
         scene.icon(IconId::Image, Rect::new(ix, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
         let n = row.images.to_string();
-        scene.text(ix + 15.0, cy - meta.line_height * 0.5, &n, pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);
+        scene.text(ix + 15.0, cy - meta.line_height * 0.5, &n, pal.fg3, meta.size, meta.line_height, false, FontWeight::Regular, false, None);
     }
     if row.kind == QueueRowKind::Sent || !show_slot {
         return;

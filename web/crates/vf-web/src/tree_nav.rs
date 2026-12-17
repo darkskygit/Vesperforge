@@ -3,7 +3,7 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::Color;
 use vf_harness_proto::tree::NodeKind;
 
@@ -135,10 +135,10 @@ pub(crate) fn render(
     let body_y = top + header_h + error_h;
     scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, HAIRLINE);
     if let Some(error) = &panel.error {
-        text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0, false);
+        text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0);
         let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
         if panel.label.is_none() {
-            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.link, 48.0, false);
+            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.link, 48.0);
             hit(scene, retry, "nav:retry", "");
         }
     }
@@ -154,7 +154,7 @@ pub(crate) fn render(
     scene.push_clip(body);
     if rows.is_empty() {
         let status = if panel.loading { "Loading tree…" } else if panel.query.is_empty() && panel.filter == 0 { "No turns yet" } else { "No matches" };
-        text(scene, x + 16.0, body.y + 8.0, status, pal.fg3, width - 32.0, false);
+        text(scene, x + 16.0, body.y + 8.0, status, pal.fg3, width - 32.0);
     }
     let first = (scroll / row_h).floor() as usize;
     let count = (body.h / row_h).ceil() as usize + 1;
@@ -234,27 +234,28 @@ pub(crate) fn render(
             scene.push_anchor(anchor);
             right = input.x - 5.0;
         } else {
-            let branch = row.branch.as_ref().map(|(name, active)| (name.as_str(), *active || row.current))
-                .or_else(|| row.current.then_some(("Current", true)));
-            for (value, emphasized) in branch.into_iter()
-                .chain(row.label.as_deref().map(|s| (s, false)))
+            let branch = row.branch.as_ref()
+                .map(|(name, active)| (name.as_str(), *active || row.current, TypeRole::mono_meta()))
+                .or_else(|| row.current.then_some(("Current", true, TypeRole::Meta.metrics())));
+            for (value, emphasized, tm) in branch.into_iter()
+                .chain(row.label.as_deref().map(|s| (s, false, TypeRole::Meta.metrics())))
             {
                 let max_w = 160.0_f32.min((right - tx) * 0.42);
                 if max_w < 20.0 { continue; }
-                let (value, w) = chip_text(&measurer, value, max_w);
+                let (value, w) = chip_text(&measurer, value, max_w, tm);
                 right -= w;
-                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, emphasized);
+                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, emphasized, tm);
                 right -= 5.0;
             }
             if selected && !narrow && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
                 right -= 45.0;
-                text(scene, right, cy - 9.0, &time, pal.fg3, 42.0, true);
+                meta_text(scene, right, cy - 9.0, &time, pal.fg3, 42.0);
             }
         }
         if row.hidden > 0 {
             right -= 28.0;
-            text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0, true);
+            meta_text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0);
         }
         let width = (right - tx).max(0.0);
         let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, width);
@@ -284,7 +285,7 @@ pub(crate) fn render(
     if panel.touch_menu {
         for (i, (action, label)) in [("nav:label", "Label"), ("nav:details", "Details")].into_iter().enumerate() {
             let r = Rect::new(x + 12.0 + i as f32 * 86.0, body.bottom(), 84.0, 44.0);
-            text(scene, r.x + 10.0, r.y + 13.0, label, pal.fg1, 72.0, false);
+            text(scene, r.x + 10.0, r.y + 13.0, label, pal.fg1, 72.0);
             hit(scene, r, action, panel.selected.unwrap_or_default().to_string());
         }
     }
@@ -315,7 +316,7 @@ pub(crate) fn render(
         let need = if files { restore_w } else { 0.0 } + if summary { 144.0 } else { 0.0 };
         let left_w = if stacked { width - 24.0 } else { (button.x - x - 20.0 - need).max(24.0) };
         let turns = truncate_end(&measurer, &turns, TypeRole::Ui.metrics().size, false, left_w);
-        text(scene, x + 12.0, top + 11.0, &turns, pal.fg2.faded(alpha), left_w, false);
+        text(scene, x + 12.0, top + 11.0, &turns, pal.fg2.faded(alpha), left_w);
         let mut control_x = if stacked { x + 12.0 } else { button.x - need };
         if files {
             let text = if p.conflicted_files > 0 {
@@ -332,7 +333,7 @@ pub(crate) fn render(
         }
         if other_files {
             text(scene, x + 12.0, if stacked { button.y - 21.0 } else { top + 38.0 },
-                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0, false);
+                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
@@ -355,19 +356,24 @@ fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, 
         scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - 6.0, 12.0, 12.0), pal.amber.faded(alpha), ICON_STROKE);
         offset += 16.0;
     }
-    text(scene, r.x + offset, cy - 9.0, label, pal.fg2.faded(alpha), r.w - offset, false);
+    text(scene, r.x + offset, cy - 9.0, label, pal.fg2.faded(alpha), r.w - offset);
     hit(scene, r, action, "");
 }
 
-fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32) -> (String, f32) {
-    let value = truncate_end(measurer, value, TypeRole::Meta.metrics().size, true, max_w - 8.0);
-    let width = measurer.measure_width(&value, TypeRole::Meta.metrics().size, true) + 8.0;
+fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32, tm: TypeMetrics) -> (String, f32) {
+    let value = truncate_end(measurer, value, tm.size, tm.mono, max_w - 8.0);
+    let width = measurer.measure_width(&value, tm.size, tm.mono) + 8.0;
     (value, width)
 }
 
-fn text(scene: &mut SceneBuilder, x: f32, y: f32, value: &str, color: Color, width: f32, mono: bool) {
-    let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
-    scene.text(x, y + (TypeRole::Ui.metrics().line_height - tm.line_height) * 0.5, value, color, tm.size, tm.line_height, mono, FontWeight::Regular, false, Some(width.max(0.0)));
+fn text(scene: &mut SceneBuilder, x: f32, y: f32, value: &str, color: Color, width: f32) {
+    let tm = TypeRole::Ui.metrics();
+    crate::ui::label(scene, x, y, value, color, tm, FontWeight::Regular, width);
+}
+
+fn meta_text(scene: &mut SceneBuilder, x: f32, y: f32, value: &str, color: Color, width: f32) {
+    let tm = TypeRole::Meta.metrics();
+    crate::ui::label(scene, x, y + (TypeRole::Ui.metrics().line_height - tm.line_height) * 0.5, value, color, tm, FontWeight::Regular, width);
 }
 
 #[cfg(test)]
@@ -377,7 +383,7 @@ mod tests {
     #[test]
     fn chinese_bookmark_fits_with_four_pixels_of_padding_on_each_side() {
         let mut measurer = vf_gpui::text::CachedTextMeasurer::new();
-        measurer.insert_width("发布确认", 11.0, true, FontWeight::Regular, 44.0);
-        assert_eq!(chip_text(&measurer, "发布确认", 52.0), ("发布确认".to_owned(), 52.0));
+        measurer.insert_width("发布确认", 11.0, false, FontWeight::Regular, 44.0);
+        assert_eq!(chip_text(&measurer, "发布确认", 52.0, TypeRole::Meta.metrics()), ("发布确认".to_owned(), 52.0));
     }
 }

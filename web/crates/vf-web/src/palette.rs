@@ -494,15 +494,14 @@ fn draw_message_row(
     now_ms: u64,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
-    let lbl_tm = TypeRole::Meta.metrics();
+    let meta_tm = TypeRole::Meta.metrics();
     let rcy = row.y + row.h * 0.5;
     scene.icon(role_icon(hit.node_kind), Rect::new(row.x + 10.0, rcy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
 
     let mut right = row.right() - 12.0;
     let time = format_relative_time(hit.updated_ms, now_ms);
     if !time.is_empty() {
-        let tw = measurer.measure_width(&time, meta_tm.size, true);
+        let tw = measurer.measure_width(&time, meta_tm.size, false);
         crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &time, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
         right -= tw + 6.0;
     }
@@ -511,9 +510,9 @@ fn draw_message_row(
         right -= 18.0;
     }
     if !narrow && !hit.session_title.trim().is_empty() {
-        let title = truncate_end(measurer, hit.session_title.trim(), lbl_tm.size, false, 140.0);
-        let tw = measurer.measure_width(&title, lbl_tm.size, false);
-        crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &title, pal.fg3, lbl_tm, FontWeight::Regular, TextAlign::Right);
+        let title = truncate_end(measurer, hit.session_title.trim(), meta_tm.size, false, 140.0);
+        let tw = measurer.measure_width(&title, meta_tm.size, false);
+        crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &title, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
         right -= tw + 12.0;
     }
 
@@ -821,7 +820,7 @@ fn draw_local_row(
     warm_key: Option<&str>,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
+    let meta_tm = TypeRole::Meta.metrics();
     let rcy = row.y + row.h * 0.5;
     let mut rx_text = row.x + 10.0;
     let icon = match m.item.group {
@@ -863,13 +862,13 @@ fn draw_local_row(
                     crate::ui::keycap(scene, pal, kr, "↵", crate::ui::KeycapStyle::Default);
                     right_cursor = kr.x - 7.0;
                 }
-                let hot_w = measurer.measure_width("hot", meta_tm.size, true);
+                let hot_w = measurer.measure_width("hot", meta_tm.size, false);
                 crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), "hot", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
                 let dot_x = right_cursor - hot_w - 11.0;
                 scene.fill_rect(Rect::new(dot_x, rcy - 3.0, 6.0, 6.0), pal.green, crate::tokens::capsule_radius(6.0));
             }
             ModelResidency::Cold => {
-                let cold_w = measurer.measure_width("cold", meta_tm.size, true);
+                let cold_w = measurer.measure_width("cold", meta_tm.size, false);
                 crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), "cold", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Right);
                 let dot_x = right_cursor - cold_w - 11.0;
                 scene.stroke_rect(
@@ -879,19 +878,18 @@ fn draw_local_row(
                     crate::tokens::capsule_radius(6.0),
                     false,
                 );
-                let warm_tm = TypeRole::Meta.metrics();
-                let warm_x = dot_x - 10.0 - measurer.measure_width("warm", warm_tm.size, false);
+                let warm_x = dot_x - 10.0 - measurer.measure_width("warm", meta_tm.size, false);
                 if let Some(warm_key) = warm_key {
                     let key_w = crate::ui::keycap_width(measurer, warm_key);
                     let key = Rect::new(warm_x - 5.0 - key_w, rcy - KEYCAP_H * 0.5, key_w, KEYCAP_H);
                     crate::ui::keycap(scene, pal, key, warm_key, crate::ui::KeycapStyle::Default);
                 }
-                crate::ui::label_in(scene, Rect::new(warm_x, row.y, row.right() - (warm_x), row.h), "warm", pal.fg3, warm_tm, FontWeight::Regular, TextAlign::Left);
+                crate::ui::label_in(scene, Rect::new(warm_x, row.y, row.right() - (warm_x), row.h), "warm", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             }
             ModelResidency::Loading { percent: None } => {}
             ModelResidency::Loading { percent: Some(percent) } => {
                 let pct = format!("{:.0}%", percent);
-                crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), &pct, pal.progress, meta_tm, FontWeight::Regular, TextAlign::Right);
+                crate::ui::label_in(scene, Rect::new(row.x, row.y, right_cursor - row.x, row.h), &pct, pal.progress, TypeRole::mono_meta(), FontWeight::Regular, TextAlign::Right);
             }
         }
     } else if let Some(rm) = &m.item.right_meta {

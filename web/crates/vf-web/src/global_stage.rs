@@ -160,7 +160,7 @@ pub(crate) fn render_rail(
     let mut row = Rect::new(bounds.x + 6.0, top + 1.0, bounds.w - 12.0, row_h);
     let safe_note_fits = state.safe_mode && plugins.iter().all(|entry| {
         measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false)
-            + measure.measure_width("Off in Safe mode", TypeRole::mono_meta().size, true)
+            + measure.measure_width("Off in Safe mode", TypeRole::Meta.metrics().size, false)
             + 48.0 <= row.w
     });
     let plugin_row = |scene: &mut SceneBuilder, row: Rect, entry: &PluginRegistration| {
@@ -293,6 +293,7 @@ fn rail_row(
             detail: None,
             process_count: None,
             value,
+            value_tm: TypeRole::Meta.metrics(),
             status: dot,
             trailing: None,
             selected,

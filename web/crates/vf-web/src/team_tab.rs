@@ -68,7 +68,7 @@ pub(crate) fn render(
         if card.is_lead {
             let tag_x =
                 title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
-            let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::mono_meta()).fill(pal.sel);
+            let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::Meta.metrics()).fill(pal.sel);
             let tag_w = crate::ui::badge_width(measure, "lead", style);
             crate::ui::badge(scene, measure, Rect::new(tag_x, y + 7.0, tag_w, 18.0), "lead", style);
         }

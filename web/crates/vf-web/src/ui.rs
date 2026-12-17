@@ -307,8 +307,21 @@ pub(crate) fn assert_overlay_panel_and_hits(
     }
 }
 
+/// Whether `text` is a value `format_relative_time` can produce: `now`, `5m`, `2h`, a weekday or `Dec 8`.
+#[cfg(test)]
+fn is_relative_time(text: &str) -> bool {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    text == "now"
+        || DAYS.contains(&text)
+        || text.strip_suffix(['m', 'h']).is_some_and(digits)
+        || text.split_once(' ').is_some_and(|(month, day)| MONTHS.contains(&month) && digits(day))
+}
+
 /// Verifies that all deduplicated chrome text in `frame` (optionally scoped to `region`,
-/// skipping monospaced text, non-alphabetic tokens, and `fixture_data`) belongs to `allowed_labels`.
+/// skipping monospaced text, non-alphabetic tokens, relative times and `fixture_data`) belongs to
+/// `allowed_labels`.
 #[cfg(test)]
 pub fn assert_chrome_copy_whitelist(
     frame: &vf_gpui::scene::SceneFrame,
@@ -339,7 +352,7 @@ pub fn assert_chrome_copy_whitelist(
         {
             continue;
         }
-        if raw.is_empty() || mono || !raw.chars().any(char::is_alphabetic) {
+        if raw.is_empty() || mono || !raw.chars().any(char::is_alphabetic) || is_relative_time(raw) {
             continue;
         }
         if fixture_data.iter().any(|token| !token.is_empty() && raw == token.trim()) {

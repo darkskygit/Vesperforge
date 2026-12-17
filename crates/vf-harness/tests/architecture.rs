@@ -777,6 +777,7 @@ struct CraftCounts {
     demo_motion: usize,
     accent_uses: usize,
     literal_blues: usize,
+    mono_uses: usize,
 }
 
 #[derive(Default)]
@@ -887,6 +888,52 @@ fn stroke_width_slot(method: &str) -> Option<usize> {
         "line" => Some(5),
         _ => None,
     }
+}
+
+// Maps each function with a `mono: bool` parameter in the web client and its GPU layer to that
+// parameter's index. A literal `true` there draws or measures monospace text without a role.
+fn mono_params() -> &'static BTreeMap<String, BTreeSet<usize>> {
+    static PARAMS: OnceLock<BTreeMap<String, BTreeSet<usize>>> = OnceLock::new();
+    PARAMS.get_or_init(|| {
+        struct Signatures(BTreeMap<String, BTreeSet<usize>>);
+        impl<'ast> Visit<'ast> for Signatures {
+            fn visit_signature(&mut self, sig: &'ast syn::Signature) {
+                let typed = sig.inputs.iter().filter_map(|input| match input {
+                    syn::FnArg::Typed(arg) => Some(arg),
+                    syn::FnArg::Receiver(_) => None,
+                });
+                for (index, arg) in typed.enumerate() {
+                    if matches!(&*arg.pat, syn::Pat::Ident(pat) if pat.ident == "mono") {
+                        self.0.entry(sig.ident.to_string()).or_default().insert(index);
+                    }
+                }
+            }
+        }
+        let mut signatures = Signatures(BTreeMap::new());
+        for dir in ["../../web/crates/vf-web/src", "../../web/crates/vf-gpui/src"] {
+            for (path, text) in rust_files(&root().join(dir)) {
+                let file = syn::parse_file(&text)
+                    .unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+                signatures.visit_file(&file);
+            }
+        }
+        signatures.0
+    })
+}
+
+fn literal_true(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(lit) => matches!(&lit.lit, syn::Lit::Bool(value) if value.value),
+        syn::Expr::Paren(expr) => literal_true(&expr.expr),
+        syn::Expr::Group(expr) => literal_true(&expr.expr),
+        _ => false,
+    }
+}
+
+fn mono_arguments<'a>(name: &str, args: impl Iterator<Item = &'a syn::Expr> + Clone) -> usize {
+    mono_params().get(name).map_or(0, |slots| {
+        usize::from(slots.iter().any(|&index| args.clone().nth(index).is_some_and(literal_true)))
+    })
 }
 
 fn type_slots(method: &str) -> &[usize] {
@@ -1077,6 +1124,11 @@ impl<'ast> Visit<'ast> for CraftScan {
             {
                 scan.counts.button_faces += 1;
             }
+            if let syn::Expr::Path(path) = &*call.func
+                && let Some(last) = path.path.segments.last()
+            {
+                scan.counts.mono_uses += mono_arguments(&last.ident.to_string(), call.args.iter());
+            }
             if !scan.demo
                 && let syn::Expr::Path(path) = &*call.func
             {
@@ -1102,6 +1154,7 @@ impl<'ast> Visit<'ast> for CraftScan {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.production(&call.attrs, |scan| {
             let method = call.method.to_string();
+            scan.counts.mono_uses += mono_arguments(&method, call.args.iter());
             if !scan.demo
                 && stroke_width_slot(&method).and_then(|index| call.args.iter().nth(index))
                     .and_then(float_literal) == Some(1.0)
@@ -1151,6 +1204,29 @@ impl<'ast> Visit<'ast> for CraftScan {
             self.counts.semibold += 1;
         }
         visit::visit_path(self, path);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        self.production(&expr.attrs, |scan| {
+            let mut segments = expr.path.segments.iter().rev();
+            let last = segments.next().map(|s| s.ident.to_string());
+            let parent = segments.next().map(|s| s.ident.to_string());
+            scan.counts.mono_uses += usize::from(
+                matches!(last.as_deref(), Some("mono_meta" | "mono_label"))
+                    || (last.as_deref() == Some("Mono") && parent.as_deref() == Some("TypeRole")),
+            );
+            visit::visit_expr_path(scan, expr);
+        });
+    }
+
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        self.production(&expr.attrs, |scan| {
+            scan.counts.mono_uses += usize::from(expr.fields.iter().any(|field| {
+                matches!(&field.member, syn::Member::Named(name) if name == "mono")
+                    && literal_true(&field.expr)
+            }));
+            visit::visit_expr_struct(scan, expr);
+        });
     }
 
     fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
@@ -1207,7 +1283,8 @@ fn may_hold_craft_nodes(text: &str) -> bool {
         || text.contains("accent")
         || text.contains('#')
         || idents(text).any(|word| {
-            matches!(word, "TypeRole" | "Semibold" | "Color" | "button_face")
+            matches!(word, "TypeRole" | "Semibold" | "Color" | "button_face" | "mono" | "mono_meta" | "mono_label")
+                || mono_params().contains_key(word)
                 || is_motion_method(word)
                 || corner_slot(word).is_some()
                 || stroke_width_slot(word).is_some()
@@ -1444,11 +1521,62 @@ fn craft_ratchet_raw_text_positioning() {
             ("tooltip.rs", 1),
             ("tray_attachments.rs", 1),
             ("tray_queue.rs", 3),
-            ("tree_nav.rs", 1),
             ("turn_detail.rs", 2),
             ("workbench.rs", 1),
         ]),
         |file, c| if ui_component_file(file) { 0 } else { c.raw_texts },
+    );
+}
+
+#[test]
+fn craft_ratchet_monospace_uses() {
+    // Monospace is for machine values and for numbers that change in place or align by digit.
+    // Words, static counts and relative times use the sans roles. Each `TypeRole::Mono`,
+    // `mono_meta`, `mono_label`, `mono: true` field and literal `true` passed as a `mono`
+    // argument counts once.
+    assert_craft_ceiling(
+        "monospace uses",
+        BTreeMap::from([
+            ("context_menu.rs", 4),
+            ("deck_popovers.rs", 18),
+            ("dialogs.rs", 6),
+            ("global_stage.rs", 2),
+            ("inspector.rs", 37),
+            ("launchpad.rs", 11),
+            ("lightbox.rs", 3),
+            ("member.rs", 2),
+            ("mention_menu.rs", 4),
+            ("palette.rs", 3),
+            ("perm_rules.rs", 4),
+            ("plan_row.rs", 3),
+            ("proc_popover.rs", 4),
+            ("prose.rs", 9),
+            ("pulse.rs", 15),
+            ("rail.rs", 1),
+            ("review_card.rs", 3),
+            ("ring0.rs", 3),
+            ("rollback.rs", 19),
+            ("stream.rs", 79),
+            ("team_feed.rs", 9),
+            ("team_strip.rs", 6),
+            ("team_tab.rs", 9),
+            ("tokens.rs", 2),
+            ("tooltip.rs", 3),
+            ("topbar.rs", 7),
+            ("tray_attachments.rs", 3),
+            ("tree_nav.rs", 1),
+            ("turn_detail.rs", 9),
+            ("ui/button.rs", 2),
+            ("ui/chip.rs", 4),
+            ("ui/input.rs", 5),
+            ("ui/keycap.rs", 1),
+            ("ui/media.rs", 7),
+            ("ui/row.rs", 11),
+            ("ui/text.rs", 1),
+            ("view_renderer.rs", 2),
+            ("workbench.rs", 1),
+        ]),
+        |_, c| c.mono_uses,
     );
 }
 
@@ -1511,6 +1639,12 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             theme.color(mode, if running { "accent" } else { "ink" });
             custom!(pair => ("accent-ink"));
             let Palette { accent, .. } = pal;
+            let _ = (TypeRole::Mono.metrics(), TypeRole::mono_meta(), TypeMetrics { mono: true, ..xs });
+            let _ = TypeMetrics { mono: false, ..xs };
+            ui::mono_label(scene, x, y, "", color, tm, weight, w);
+            scene.label(rect, "", color, tm.size, true, weight, align);
+            measurer.measure_width("", tm.size, (true));
+            measurer.measure_width("", tm.size, false);
             let _ = (Color::rgb(0x24, 0x63, 0xEB), Color::rgba(0x6B, 0x9D, 0xFF, 41), Color::rgb(255, 255, 255));
             let _ = ("#2463EB", "#1B1B1A", "#6B9DFF29");
             if action.starts_with("demo:") {
@@ -1543,6 +1677,8 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
                 scene.text(x, y, "", color, tm.size, tm.line_height, false, weight, false, None);
                 button_face(scene, pal, rect, style, None);
                 let _ = (FontWeight::Semibold, "·", pal.accent_bg);
+                let _ = (TypeRole::mono_meta(), TypeMetrics { mono: true, ..xs });
+                scene.label(rect, "", color, tm.size, true, weight, align);
             }
         }
     "##,
@@ -1561,4 +1697,5 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.demo_motion, 8);
     assert_eq!(scan.counts.accent_uses, 6);
     assert_eq!(scan.counts.literal_blues, 4);
+    assert_eq!(scan.counts.mono_uses, 7);
 }

@@ -71,7 +71,7 @@ pub fn render_plan_row(
 
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
+    let meta_tm = TypeRole::Meta.metrics();
     let cy = row.y + 14.0;
     let has_body = data
         .summary
@@ -307,7 +307,7 @@ pub fn render_plan_row(
                         pal.fg3,
                         meta_tm.size,
                         meta_tm.line_height,
-                        true,
+                        false,
                         FontWeight::Regular,
                         false,
                         None,

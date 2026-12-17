@@ -11,9 +11,9 @@ use super::{ButtonHit, hit, hit_id};
 pub(crate) const CHIP_H: f32 = 22.0;
 
 pub(crate) fn value_chip(
-    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, emphasized: bool,
+    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, emphasized: bool, tm: TypeMetrics,
 ) {
-    chip_with_role(scene, pal, rect, text, None, false, emphasized, false, TypeRole::mono_meta());
+    chip_with_role(scene, pal, rect, text, None, false, emphasized, false, tm);
 }
 
 pub(crate) const CHOICE_CHROME_WIDTH: f32 = 24.0;

@@ -167,13 +167,15 @@ The workbench uses these fixed text roles in logical pixels.
 | Role | Size / line | Use |
 |---|---|---|
 | `Meta` | 11 / 16 | Group labels, receipts and keycaps |
-| `Mono` | 12 / 20 | Paths, commands, numbers and code at every width |
+| `Mono` | 12 / 20 | Paths, commands, code and numbers that change in place or align by digit, at every width |
 | `Ui` | 13 / 18 | Interface labels and controls |
 | `Prompt` | 14.5 / 22 | Prompts and the input |
 | `Prose` | 15 / 24 | Transcript prose and Markdown headings from level 3 |
 | `Title` | 16 / 24 | Card and dialog titles and level 2 Markdown headings |
 | `Heading` | 18 / 26 | Level 1 Markdown headings |
 | `WorkspaceTitle` | 20 / 28 | Workspace name on the empty screen |
+
+Monospace is for machine values (paths, commands, hashes, seeds, model IDs, tool arguments, code and key names) and for numbers that change in place or align by digit (timers, speeds, fractions, percentages and diff counts). Words, static counts and relative times use the sans roles.
 
 Theme type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The topbar keeps a fixed 13 px base. Numbers that change while a run streams always use the monospaced stack.
 
@@ -326,7 +328,7 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 |---|---|
 | `section` | A page has one or more sections. A section may fold and can put up to three buttons, choices or toggles beside its heading. |
 | `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. |
-| `item` | A section or list can contain items with status, progress and one trailing toggle, number, button or choice. A row can show a leading icon, a right-aligned monospace value and a step count. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
+| `item` | A section or list can contain items with status, progress and one trailing toggle, number, button or choice. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
 | `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
 | `toggle` | A switch shows a Boolean value. |

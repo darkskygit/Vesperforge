@@ -32,7 +32,7 @@ fn tab(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, pad: f32, title:
     if let Some(count) = count {
         label(scene, rect.x + pad, cy - tm.line_height * 0.5, title, ink,
             tm, weight(selected), (rect.w - pad * 2.0).max(0.0));
-        let tm = TypeRole::mono_meta();
+        let tm = TypeRole::Meta.metrics();
         label(scene, rect.x + pad + title_w + 5.0, cy - tm.line_height * 0.5, count, pal.fg3,
             tm, FontWeight::Regular, rect.w - title_w - 5.0 - pad);
     } else {
@@ -44,7 +44,7 @@ fn tab(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, pad: f32, title:
 
 pub(crate) fn builtins(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     head: Rect, left: f32, right: f32, tabs: &[(&str, &str, usize)], active: Option<&str>) -> f32 {
-    let count_w = |count: &str| 5.0 + measure.measure_width(count, TypeRole::mono_meta().size, true);
+    let count_w = |count: &str| 5.0 + measure.measure_width(count, TypeRole::Meta.metrics().size, false);
     let widths: Vec<_> = tabs.iter().map(|(id, title, count)| {
         let count = (*count > 0).then(|| count.to_string());
         (label_width(measure, title, active == Some(*id)), count)

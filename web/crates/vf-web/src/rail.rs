@@ -469,6 +469,8 @@ fn draw_rail_row(
         }),
         _ => format_relative_time(row.updated_ms, wall_ms),
     };
+    // A running timer changes in place, so it keeps the monospace digits.
+    let time_tm = if matches!(end, RowEnd::Running) { TypeRole::mono_meta() } else { TypeRole::Meta.metrics() };
     let status = match end {
         RowEnd::AsksYou => Some(StatusDot::Attention),
         RowEnd::Running => Some(StatusDot::Busy(phase)),
@@ -496,7 +498,7 @@ fn draw_rail_row(
             leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(crate::ui::row::RowLeading::Icon(IconId::Branch)),
             subtitle: "", progress: None, progress_text: "", inactive: false, control_w: if coarse { TOUCH_TARGET } else { 0.0 }, external: false,
             detail: count.as_deref().zip(team_icon), process_count: processes.as_deref(),
-            value: &time, status, trailing, selected, hovered,
+            value: &time, value_tm: time_tm, status, trailing, selected, hovered,
             emphasis: !row.archived && (selected || live || sessions.is_unread(row, current)),
         },
     );

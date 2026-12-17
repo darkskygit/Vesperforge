@@ -2307,7 +2307,7 @@ fn render_work_row(
     }
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
+    let meta_tm = TypeRole::Meta.metrics();
     let cy = row.y + row.h * 0.5;
     scene.icon(
         if opened { IconId::ChevDown } else { IconId::ChevRight },
@@ -2318,8 +2318,8 @@ fn render_work_row(
     scene.icon(IconId::Steps, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     let mut lx = axis_x + 40.0;
     let count = seg.steps.to_string();
-    scene.text(lx, cy - mono_tm.line_height * 0.5, &count, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-    lx += measurer.measure_width(&count, mono_tm.size, true) + 4.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, &count, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    lx += measurer.measure_width(&count, ui_tm.size, false) + 4.0;
     scene.text(lx, cy - ui_tm.line_height * 0.5, "steps", pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     lx += measurer.measure_width("steps", ui_tm.size, false) + 10.0;
 
@@ -2329,8 +2329,8 @@ fn render_work_row(
     if seg.failed > 0 {
         if seg.failed > 1 {
             let n = seg.failed.to_string();
-            let nw = measurer.measure_width(&n, meta_tm.size, true);
-            scene.text(rx - nw, cy - meta_tm.line_height * 0.5, &n, pal.red, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            let nw = measurer.measure_width(&n, meta_tm.size, false);
+            scene.text(rx - nw, cy - meta_tm.line_height * 0.5, &n, pal.red, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
             rx -= nw + 4.0;
         }
         scene.icon(IconId::X, Rect::new(rx - 13.0, cy - 6.5, 13.0, 13.0), pal.red, ICON_STROKE);
@@ -2791,8 +2791,10 @@ fn render_job_card(
 
     let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let elapsed_w = measurer.measure_width(elapsed, meta_tm.size, true);
-    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    let elapsed_tm = TypeRole::mono_meta();
+    let elapsed_w = measurer.measure_width(elapsed, elapsed_tm.size, elapsed_tm.mono);
+    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, elapsed_tm.size, elapsed_tm.line_height, elapsed_tm.mono,
+        FontWeight::Regular, false, None);
     right -= elapsed_w + 8.0;
     let (status_icon, status_text, status_color) = match job.status {
         JobStatus::Running => {

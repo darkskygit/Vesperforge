@@ -427,6 +427,15 @@ fn number_slider(min: Option<f64>, max: Option<f64>, step: Option<f64>) -> Optio
     })
 }
 
+/// A plugin row value that reads as a clock, fraction, percent or decimal (`02:18`, `3/5`, `60%`)
+/// changes in place or aligns by digit, so it uses monospace. Words and plain counts use sans.
+fn item_value_metrics(value: &str) -> vf_gpui::text::TypeMetrics {
+    let reading = value.chars().any(|c| c.is_ascii_digit())
+        && !value.chars().any(char::is_alphabetic)
+        && value.contains([':', '/', '%', '.']);
+    if reading { TypeRole::mono_meta() } else { TypeRole::Meta.metrics() }
+}
+
 fn icon_named(name: &str) -> Option<IconId> {
     IconId::ALL.iter().copied().find(|icon| icon.as_str() == name)
 }
@@ -1326,7 +1335,7 @@ impl Draw<'_, '_> {
         ui::row::list_row(self.scene, self.pal, self.measure, rect, hit,
             ui::row::ListRow { title: &title, subtitle: &subtitle, progress, progress_text: &progress_text,
                 inactive: matches!(dot, Some(StatusDot::Inactive)), leading, detail: None, process_count: None,
-                value: &value, status: None, trailing: None,
+                value: &value, value_tm: item_value_metrics(&value), status: None, trailing: None,
                 external: action.as_ref().is_some_and(ViewAction::opens_url), emphasis: true, selected, hovered: false, control_w });
         let mut right = rect.right();
         for ((i, node), w) in controls.into_iter().zip(widths).rev() {
@@ -3184,6 +3193,16 @@ mod tests {
         }
         for value in ["model-x", "8208", "Kept"] {
             assert_eq!(text_x(value), 16.0 + 112.0, "{value}");
+        }
+    }
+
+    #[test]
+    fn item_value_uses_monospace_only_for_readings() {
+        for (value, mono) in [
+            ("02:18", true), ("3/5", true), ("60%", true), ("1.5", true),
+            ("3 slots", false), ("pinned", false), ("10", false), ("2 items", false), ("", false), ("v1.2", false),
+        ] {
+            assert_eq!(item_value_metrics(value).mono, mono, "{value}");
         }
     }
 }

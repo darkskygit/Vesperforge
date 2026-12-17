@@ -326,13 +326,13 @@ pub fn draw_file_count(
     if live.is_empty() {
         return rx;
     }
-    let tm = TypeRole::mono_meta();
+    let tm = TypeRole::Meta.metrics();
     let n = live.len().to_string();
-    let nw = measurer.measure_width(&n, tm.size, true);
+    let nw = measurer.measure_width(&n, tm.size, false);
     let issue = live.iter().any(|f| f.severity == ReviewSeverity::Issue);
     let color = if issue { pal.amber_dot } else { pal.fg3 };
     let tx = rx - nw;
-    scene.text(tx, cy - tm.line_height * 0.5, &n, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+    scene.text(tx, cy - tm.line_height * 0.5, &n, pal.fg2, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
     let dot_cx = tx - 4.0 - 3.0;
     scene.fill_rect(Rect::new(dot_cx - 3.0, cy - 3.0, 6.0, 6.0), color, crate::tokens::capsule_radius(6.0));
     dot_cx - 3.0 - 10.0

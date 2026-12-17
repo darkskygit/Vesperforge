@@ -1536,14 +1536,15 @@ pub(crate) fn render_diff_file_card_measured(
             ICON_STROKE,
         );
         let ml = format!("+{}", crate::tokens::counted(remaining_lines, "line"));
+        let meta_tm = TypeRole::Meta.metrics();
         scene.text(
             card.x + 62.0,
-            cy - 9.0,
+            cy - meta_tm.line_height * 0.5,
             &ml,
             pal.fg3,
-            TypeRole::Mono.metrics().size,
-            TypeRole::Mono.metrics().line_height,
-            true,
+            meta_tm.size,
+            meta_tm.line_height,
+            false,
             FontWeight::Regular,
             false,
             None,
@@ -1635,7 +1636,7 @@ pub(crate) fn render_apply_preflight_dialog(
 
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
+    let meta_tm = TypeRole::Meta.metrics();
     let w = 560.0_f32.min((vw - 32.0).max(280.0));
     let shown_files = dlg.result.files.len().min(8);
     let extra_files = dlg.result.files.len().saturating_sub(8);
@@ -1666,7 +1667,7 @@ pub(crate) fn render_apply_preflight_dialog(
     }
     if extra_files > 0 {
         let more = format!("+{extra_files} more");
-        scene.text(r.x + 20.0, y, &more, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(r.x + 20.0, y, &more, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
         y += 22.0;
     }
 
@@ -1775,7 +1776,7 @@ pub(crate) fn render_irreversible_revert_dialog(
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
+    let meta_tm = TypeRole::Meta.metrics();
     let w = 420.0_f32.min((vw - 32.0).max(280.0));
     let show_hint = dlg.hint_until_ms.is_some_and(|u| now_ms < u);
     let h = if show_hint { 150.0 } else { 130.0 };
