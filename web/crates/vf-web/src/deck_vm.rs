@@ -25,7 +25,7 @@ pub(crate) fn build_deck_vm(
     let preset = app.team_preset();
     let running = if let Some(team) = &app.team {
         !team.active_local_stop_targets().is_empty()
-    } else { !matches!(pulse, PulseState::Idle)
+    } else { pulse.shows_work()
         || app
             .state
             .active_branch_id()

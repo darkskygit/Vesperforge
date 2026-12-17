@@ -50,6 +50,15 @@ pub fn build_pulse_state(
                 call_node_id: *call_node_id,
             };
         }
+        if let Some(hidden) = &state.approval_out_of_view
+            && state.visible_approval(hidden.approval.call_node_id) == Some(&hidden.approval)
+        {
+            return PulseState::ApprovalOutOfView {
+                command: hidden.command.clone(),
+                approval_id: format!("{}:{}", hidden.approval.call_node_id, hidden.approval.fingerprint),
+                allow_inline: hidden.allow_inline,
+            };
+        }
         return PulseState::Idle;
     }
 

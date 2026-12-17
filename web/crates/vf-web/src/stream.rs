@@ -370,6 +370,8 @@ pub struct StreamFold {
     /// Last rendered content-space Y of plan rows and ask cards for jump-to scrolling.
     pub plan_row_tops: BTreeMap<i64, f32>,
     pub ask_card_bounds: BTreeMap<i64, (f32, f32)>,
+    /// Last rendered content-space bounds of approval cards, keyed by call node.
+    pub approval_card_bounds: BTreeMap<i64, (f32, f32)>,
     /// The step a live work row names, and when that name last changed.
     current: BTreeMap<(i64, usize), (String, String, u64)>,
     /// Whether the Deck draft is currently non-empty (controls `Deny and steer`).
@@ -446,6 +448,7 @@ impl Default for StreamFold {
             waiting_job: false,
             plan_row_tops: BTreeMap::new(),
             ask_card_bounds: BTreeMap::new(),
+            approval_card_bounds: BTreeMap::new(),
             current: BTreeMap::new(),
             has_draft: false,
             expanded_previews: BTreeSet::new(),
@@ -802,6 +805,7 @@ pub fn render_work_stream(
     fold.frame_read_only = read_only;
     fold.plan_row_tops.clear();
     fold.ask_card_bounds.clear();
+    fold.approval_card_bounds.clear();
 
     // At the anchor piece, compares its offset with last frame and shifts the rest of the frame
     // so the piece stays where the reader saw it.
@@ -987,6 +991,11 @@ pub fn render_work_stream(
                                         ask.call_node_id,
                                         (card_start_y - start_y, y - start_y),
                                     );
+                                }
+                                StreamCard::Approval { approval_id, .. } => {
+                                    if let Some(cid) = approval_id.split(':').next().and_then(|id| id.parse().ok()) {
+                                        fold.approval_card_bounds.insert(cid, (card_start_y - start_y, y - start_y));
+                                    }
                                 }
                                 _ => {}
                             }

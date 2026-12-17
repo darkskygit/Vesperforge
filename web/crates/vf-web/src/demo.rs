@@ -3864,6 +3864,7 @@ fn render_deck_states_showcase(
             PulseState::ApprovalOutOfView {
                 command: "node scripts/glass_shots.mjs --update".to_owned(),
                 approval_id: "appr-1".to_owned(),
+                allow_inline: true,
             },
         ),
     ];

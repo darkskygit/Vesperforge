@@ -351,11 +351,30 @@ impl VfWebApp {
             return true;
         }
         if action == "pulse:jump_approval" {
-            self.transcript_scroll.scroll_by(
-                1e9,
-                &self.last_transcript_metrics,
-                self.last_transcript_viewport_h,
-            );
+            let card = payload
+                .split_once(':')
+                .and_then(|(call_id, _)| call_id.parse::<i64>().ok())
+                .and_then(|call_id| self.fold.approval_card_bounds.get(&call_id));
+            if let Some(&(top, _)) = card {
+                // Lands on the clamped offset in one frame. At the end of the stream it follows
+                // the tail again, so output after the decision stays in view.
+                self.scroll_motion = None;
+                let total_h: f32 = self.last_transcript_metrics.iter().map(|item| item.height.max(0.0)).sum();
+                let max_scroll = (total_h - self.last_transcript_viewport_h.max(0.0)).max(0.0);
+                let scroll = &mut self.transcript_scroll;
+                scroll.scroll_y = (top - 48.0).clamp(0.0, max_scroll);
+                scroll.follow_tail = total_h > 0.0 && max_scroll - scroll.scroll_y <= 1.0;
+                if scroll.follow_tail {
+                    scroll.anchor_id = None;
+                    scroll.anchor_offset_in_item = 0.0;
+                }
+            } else {
+                self.transcript_scroll.scroll_by(
+                    1e9,
+                    &self.last_transcript_metrics,
+                    self.last_transcript_viewport_h,
+                );
+            }
             return true;
         }
         if action == "member:back_to_team" {

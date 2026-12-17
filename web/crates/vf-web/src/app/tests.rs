@@ -10562,6 +10562,7 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         &crate::pulse::PulseState::ApprovalOutOfView {
             command: long_cmd.to_owned(),
             approval_id: "9:fp9".to_owned(),
+            allow_inline: true,
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
@@ -10608,6 +10609,7 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         &crate::pulse::PulseState::ApprovalOutOfView {
             command: "cargo test".to_owned(),
             approval_id: "10:other".to_owned(),
+            allow_inline: true,
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
@@ -10641,6 +10643,7 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         &crate::pulse::PulseState::ApprovalOutOfView {
             command: "cargo test".to_owned(),
             approval_id: "9:fp9".to_owned(),
+            allow_inline: true,
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
@@ -10660,4 +10663,294 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
             decision: ApprovalDecision::Allow,
         }]
     ));
+}
+
+/// A parked session whose bash call `21` waits for approval between two long turns and a long reply
+/// after the card, so the card can sit above, inside or below the viewport.
+fn approval_between_long_turns(command: &str) -> VfWebApp {
+    approval_session("bash", json!({"command": command}), json!({}), true)
+}
+
+/// A parked session whose call `21` of `tool` waits for approval after two long turns. `extra`
+/// overrides fields of the pending approval (`reason`, `scope_tags`, `source`). With
+/// `reply_after`, a long reply follows the card.
+fn approval_session(tool: &str, args: serde_json::Value, extra: serde_json::Value, reply_after: bool) -> VfWebApp {
+    let long = |label: &str, n: usize| (1..=n).map(|i| format!("{label} paragraph {i} explains one more detail of the change.")).collect::<Vec<_>>().join("\n\n");
+    let mut nodes = Vec::new();
+    let mut parent = serde_json::Value::Null;
+    for (id, kind, body) in [(1, "user", "Explain the parser".to_owned()), (2, "assistant", long("Parser", 14)),
+        (3, "user", "Explain the scheduler".to_owned()), (4, "assistant", long("Scheduler", 14)),
+        (20, "user", "Run the release check".to_owned())] {
+        nodes.push(json!({"id": id, "session_uid": "sum", "parent_id": parent, "kind": kind, "body": body, "created_ms": id * 100}));
+        parent = json!(id);
+    }
+    nodes.push(json!({"id": 21, "session_uid": "sum", "parent_id": 20, "kind": "tool_call", "gen_id": 5, "created_ms": 2_100,
+        "meta": {"tool": tool, "args": args}}));
+    if reply_after {
+        nodes.push(json!({"id": 22, "session_uid": "sum", "parent_id": 21, "kind": "assistant", "gen_id": 5, "created_ms": 2_200,
+            "body": long("Release", 40)}));
+    }
+    let head = if reply_after { 22 } else { 21 };
+    let mut approval = json!({"approval": {"call_node_id": 21, "fingerprint": "fp21"}, "tool": tool, "args": args,
+        "source": {"addr": {"session": "sum", "branch": "main"}, "run_id": 5, "principal": "main"}});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        approval[key] = value.clone();
+    }
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_local_clock_ms(1_000_000);
+    app.now_ms = 62_400;
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "sum", "branch": "main"}, "head": head, "rev": 2,
+        "branches": [{"session_uid": "sum", "id": "main", "name": "main", "head_node_id": head, "rev": 2, "updated_ms": 0}],
+        "nodes": nodes, "run": {"id": 5, "epoch": 1, "status": "parked", "turn_key": "t-5"},
+        "wait_for": [{"kind": "approval", "request_id": 21}],
+        "approvals": [approval],
+    })).unwrap_or_else(|err| panic!("approval snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    app
+}
+
+/// Renders until the out-of-view state settles, as the browser does while a frame asks for the next one.
+fn settle_frames(app: &mut VfWebApp, w: f32, h: f32) -> RenderedAppFrame {
+    let mut frame = app.render_frame(w, h, 1.0);
+    for _ in 0..3 {
+        if !app.needs_rerender {
+            break;
+        }
+        assert!(frame.next_timer_ms.is_some(), "a changed pause card state asks the browser for the next frame");
+        frame = app.render_frame(w, h, 1.0);
+    }
+    frame
+}
+
+fn approval_in_view(app: &VfWebApp, h: f32) -> bool {
+    let &(top, bottom) = app.fold.approval_card_bounds.get(&21).expect("the approval card is drawn");
+    let view_top = app.transcript_scroll.scroll_y;
+    top >= view_top && bottom <= view_top + h
+}
+
+#[test]
+fn an_approval_card_outside_the_viewport_shows_in_the_pulse_and_jump_returns_to_it() {
+    let long_cmd = "cargo test --workspace --all-targets --locked && node tools/harness_interaction_e2e.mjs --web-dir web --repeat 3 && sh tools/release.sh mlx /opt/mlx";
+    for (w, h) in [(1440.0, 900.0), (390.0, 844.0)] {
+        let mut app = approval_between_long_turns(long_cmd);
+        app.transcript_scroll.follow_tail = false;
+        app.transcript_scroll.scroll_y = 0.0;
+        let frame = settle_frames(&mut app, w, h);
+        assert!(!approval_in_view(&app, h), "{w}: the card starts below the viewport");
+        assert_eq!(pulse_of(&app), crate::pulse::PulseState::ApprovalOutOfView {
+            command: long_cmd.to_owned(), approval_id: "21:fp21".to_owned(), allow_inline: true }, "{w}: below the viewport");
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "pulse:jump_approval" && r.payload == "21:fp21"), "{w}");
+        assert!(!frame.scene.hit_regions.iter().any(|r| r.action == "approval:allow_once"),
+            "{w}: neither the long pulse preview nor the hidden card offers Allow once");
+
+        // Focused for well over 500 ms, Mod+Enter, Mod+Shift+Enter and the focused Allow item stay inert.
+        app.focused_node_id = Some(21);
+        app.focused_approval = Some(ApprovalId { call_node_id: 21, fingerprint: "fp21".to_owned() });
+        app.focused_card_at_ms = Some((21, app.now_ms));
+        app.now_ms += 900;
+        let allows = |intents: &[ClientIntent]| intents.iter().any(|i| matches!(i,
+            ClientIntent::ResolveApproval { decision: ApprovalDecision::Allow | ApprovalDecision::AllowSession, .. }));
+        for shift in [false, true] {
+            let (_, intents) = app.route_key_down(true, false, false, shift, "Enter".to_owned(), "sum", "main");
+            assert!(!allows(&intents), "{w}: shift={shift} approved a command nobody can read: {intents:?}");
+        }
+        app.card_focus_item = Some(CardFocusItem::AllowOnce);
+        let (_, intents) = app.route_key_down(false, false, false, false, "Enter".to_owned(), "sum", "main");
+        assert!(!allows(&intents), "{w}: the focused Allow item approved a hidden card: {intents:?}");
+        app.card_focus_item = None;
+
+        // Jump lands on the card itself, not on the reply after it.
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("pulse:jump_approval", "21:fp21", &mut intents));
+        let frame = settle_frames(&mut app, w, h);
+        assert!(approval_in_view(&app, h), "{w}: jump shows the card at {:?} from {}",
+            app.fold.approval_card_bounds.get(&21), app.transcript_scroll.scroll_y);
+        let &(_, card_bottom) = app.fold.approval_card_bounds.get(&21).expect("card");
+        let tail: f32 = app.last_transcript_metrics.iter().map(|m| m.height).sum();
+        assert!(tail > card_bottom + h, "{w}: the reply after the card runs past the viewport");
+        assert_eq!(app.state.approval_out_of_view, None, "{w}");
+        assert_eq!(pulse_of(&app), crate::pulse::PulseState::Idle, "{w}: the card in view closes the pulse");
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "approval:allow_once" && r.payload == "21:fp21"),
+            "{w}: the card in view offers Allow once");
+
+        // At the end of the reply the card sits above the viewport.
+        app.transcript_scroll.scroll_y = 1e6;
+        settle_frames(&mut app, w, h);
+        assert!(!approval_in_view(&app, h), "{w}: the card is above the viewport");
+        assert!(matches!(pulse_of(&app), crate::pulse::PulseState::ApprovalOutOfView { ref approval_id, .. } if approval_id == "21:fp21"),
+            "{w}: above the viewport");
+
+        // A settled approval clears the state on the next frame.
+        app.state.execs.get_mut(&21).expect("exec").pending_approval = None;
+        settle_frames(&mut app, w, h);
+        assert_eq!(app.state.approval_out_of_view, None, "{w}: settled");
+        assert_eq!(pulse_of(&app), crate::pulse::PulseState::Idle, "{w}: settled");
+    }
+}
+
+#[test]
+fn approval_out_of_view_clears_on_session_switch_and_yields_to_questions_and_teams() {
+    use vf_harness_proto::plan::{AskUserQuestion, AskUserRequest};
+    let mut app = approval_between_long_turns("cargo test");
+    app.transcript_scroll.follow_tail = false;
+    app.transcript_scroll.scroll_y = 0.0;
+    settle_frames(&mut app, 1440.0, 900.0);
+    let approval = crate::pulse::PulseState::ApprovalOutOfView { command: "cargo test".to_owned(), approval_id: "21:fp21".to_owned(), allow_inline: true };
+    assert_eq!(pulse_of(&app), approval);
+    let frame = app.last_frame.clone().expect("frame");
+    assert!(frame.hit_regions.iter().any(|r| r.action == "approval:allow_once" && r.payload == "21:fp21"),
+        "a short command offers Allow once in the pulse");
+
+    // An out-of-view question wins over the approval.
+    app.state.pending_questions.insert(30, AskUserRequest {
+        call_node_id: 30,
+        fingerprint: "fp-30".to_owned(),
+        run_id: 5,
+        question: AskUserQuestion {
+            question: "Ship it?".to_owned(),
+            options: Vec::new(),
+            multiple: false,
+            allow_custom: true,
+            placeholder: None,
+        },
+    });
+    app.state.question_out_of_view = Some((30, "Ship it?".to_owned()));
+    assert_eq!(pulse_of(&app), crate::pulse::PulseState::QuestionOutOfView { question: "Ship it?".to_owned(), call_node_id: 30 });
+    app.state.pending_questions.clear();
+    app.state.question_out_of_view = None;
+
+    // A team stage never shows the single session approval pulse.
+    let team = team::TeamState::new(serde_json::from_value(json!({"team": 1, "lead": "lead",
+        "members": [{"session": "lead", "name": "lead", "lead": true, "status": "active"}]})).expect("team"));
+    let in_team = crate::bridge::build_pulse_state(&app.state, Some(&team), &app.telemetry, app.now_ms, app.job_wall_ms());
+    assert_eq!(in_team, crate::pulse::PulseState::Idle);
+
+    // Another session drops the approval before any frame draws.
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "other", "branch": "main"}, "head": 1, "rev": 1,
+        "branches": [{"session_uid": "other", "id": "main", "name": "main", "head_node_id": 1, "rev": 1, "updated_ms": 0}],
+        "nodes": [{"id": 1, "session_uid": "other", "kind": "user", "body": "hi", "created_ms": 1}],
+    })).expect("other snapshot"));
+    assert_eq!(app.state.approval_out_of_view, None);
+    assert_eq!(pulse_of(&app), crate::pulse::PulseState::Idle);
+}
+
+/// Whether `Mod+Enter` or `Mod+Shift+Enter` on call `21`, focused for 900 ms, asks to allow it.
+fn keyboard_allows_call_21(app: &mut VfWebApp) -> bool {
+    app.focused_node_id = Some(21);
+    app.focused_approval = Some(ApprovalId { call_node_id: 21, fingerprint: "fp21".to_owned() });
+    app.focused_card_at_ms = Some((21, app.now_ms));
+    app.now_ms += 900;
+    [false, true].into_iter().any(|shift| {
+        let (_, intents) = app.route_key_down(true, false, false, shift, "Enter".to_owned(), "sum", "main");
+        intents.iter().any(|i| matches!(i,
+            ClientIntent::ResolveApproval { decision: ApprovalDecision::Allow | ApprovalDecision::AllowSession, .. }))
+    })
+}
+
+fn pulse_bar_texts(app: &VfWebApp, pulse: &crate::pulse::PulseState) -> Vec<String> {
+    let pal = Palette2026::for_mode(ThemeMode::Light);
+    let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
+    let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+    crate::pulse::render_pulse_bar(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), pulse,
+        vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H), 0, false, crate::ui::Keycaps::default());
+    scene.finish().all_commands().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn the_pulse_previews_only_shell_commands_and_allows_only_plain_bash_calls_of_this_branch() {
+    let subtask = json!({"addr": {"session": "sum", "branch": "sub-1"}, "run_id": 6, "principal": "sub-1"});
+    for (case, tool, args, extra, command, allow) in [
+        ("write with a stray command", "write", json!({"path": "a.txt", "content": "x", "command": "cargo test"}), json!({}), "", false),
+        ("plugin tool", "ops.restart", json!({"command": "restart", "host": "prod-db"}), json!({}), "", false),
+        ("job_start", "job_start", json!({"command": "cargo test"}), json!({}), "cargo test", false),
+        ("bash with a reason", "bash", json!({"command": "cargo test"}), json!({"reason": "reaches the network"}), "cargo test", false),
+        ("bash with a wider scope", "bash", json!({"command": "cargo test"}), json!({"scope_tags": ["bash", "network"]}), "cargo test", false),
+        ("bash of a subtask", "bash", json!({"command": "cargo test"}), json!({"source": subtask}), "cargo test", false),
+        ("bash with a blank reason and its own tag", "bash", json!({"command": "cargo test"}), json!({"reason": "  ", "scope_tags": ["bash"]}), "cargo test", true),
+        ("plain bash", "bash", json!({"command": "cargo test"}), json!({}), "cargo test", true),
+    ] {
+        let mut app = approval_session(tool, args, extra, true);
+        app.transcript_scroll.follow_tail = false;
+        app.transcript_scroll.scroll_y = 0.0;
+        let frame = settle_frames(&mut app, 1440.0, 900.0);
+        let pulse = pulse_of(&app);
+        assert_eq!(pulse, crate::pulse::PulseState::ApprovalOutOfView {
+            command: command.to_owned(), approval_id: "21:fp21".to_owned(), allow_inline: allow }, "{case}");
+        assert_eq!(frame.scene.hit_regions.iter().any(|r| r.action == "approval:allow_once"), allow, "{case}");
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "pulse:jump_approval"), "{case}");
+        let texts = pulse_bar_texts(&app, &pulse);
+        assert!(!texts.iter().any(|t| t.contains("restart") || t.contains("prod-db")), "{case}: {texts:?}");
+        assert_eq!(texts.iter().any(|t| t == "cargo test"), !command.is_empty(), "{case}: {texts:?}");
+        assert_eq!(keyboard_allows_call_21(&mut app), allow, "{case}");
+    }
+}
+
+#[test]
+fn a_pause_card_out_of_view_keeps_send_placeholder_and_escape_as_in_view() {
+    let deck = |app: &mut VfWebApp| {
+        let frame = settle_frames(app, 1440.0, 900.0);
+        let vm = crate::deck_vm::build_deck_vm(app, pulse_of(app), String::new(), false, false, false);
+        app.composer.focused = true;
+        let (_, intents) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "sum", "main");
+        let hits: Vec<&str> = frame.scene.hit_regions.iter().map(|r| r.action.as_str())
+            .filter(|a| a.starts_with("composer:s")).collect();
+        (vm.running, vm.placeholder, format!("{intents:?}"), hits.contains(&"composer:stop"), pulse_of(app))
+    };
+    let mut in_view = approval_session("bash", json!({"command": "cargo test"}), json!({}), false);
+    let mut out_of_view = approval_session("bash", json!({"command": "cargo test"}), json!({}), false);
+    out_of_view.transcript_scroll.follow_tail = false;
+    out_of_view.transcript_scroll.scroll_y = 0.0;
+    let (in_running, in_placeholder, in_escape, in_stop, in_pulse) = deck(&mut in_view);
+    let (out_running, out_placeholder, out_escape, out_stop, out_pulse) = deck(&mut out_of_view);
+    assert_eq!(in_pulse, crate::pulse::PulseState::Idle);
+    assert!(matches!(out_pulse, crate::pulse::PulseState::ApprovalOutOfView { .. }));
+    assert!(!in_running && !out_running, "a parked run is not working");
+    assert!(!in_stop && !out_stop, "the primary key stays Send: in={in_stop} out={out_stop}");
+    assert_eq!(in_placeholder, out_placeholder);
+    assert_eq!(in_escape, out_escape);
+
+    let question = crate::pulse::PulseState::QuestionOutOfView { question: "Ship it?".to_owned(), call_node_id: 30 };
+    let vm = crate::deck_vm::build_deck_vm(&out_of_view, question, String::new(), false, false, false);
+    assert!(!vm.running, "a question out of view keeps Send");
+    assert_eq!(vm.placeholder, out_placeholder);
+}
+
+#[test]
+fn jump_to_an_approval_at_the_end_lands_in_one_frame_and_follows_new_output() {
+    let mut app = approval_session("bash", json!({"command": "cargo test"}), json!({}), false);
+    app.transcript_scroll.follow_tail = false;
+    app.transcript_scroll.scroll_y = 0.0;
+    settle_frames(&mut app, 1440.0, 900.0);
+    assert!(matches!(pulse_of(&app), crate::pulse::PulseState::ApprovalOutOfView { .. }));
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("pulse:jump_approval", "21:fp21", &mut intents));
+    let landed = app.transcript_scroll.scroll_y;
+    let total = |app: &VfWebApp| app.last_transcript_metrics.iter().map(|m| m.height).sum::<f32>();
+    assert!((landed - (total(&app) - app.last_transcript_viewport_h)).abs() <= 1.0, "jump clamps to the end: {landed}");
+    assert!(app.transcript_scroll.follow_tail, "a jump to the end follows the tail");
+    app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.transcript_scroll.scroll_y, landed, "the first frame after the jump does not move again");
+    assert_eq!(pulse_of(&app), crate::pulse::PulseState::Idle);
+
+    let before = total(&app);
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 100,
+        event: vf_harness_proto::events::ServerEvent::NodeCommitted {
+            session_uid: "sum".to_owned(),
+            branch_id: "main".to_owned(),
+            node: serde_json::from_value(json!({"id": 23, "session_uid": "sum", "parent_id": 21, "kind": "assistant",
+                "gen_id": 6, "created_ms": 2_300,
+                "body": (1..=20).map(|i| format!("Note {i} about the check.")).collect::<Vec<_>>().join("\n\n")}))
+                .expect("node"),
+        },
+    });
+    settle_frames(&mut app, 1440.0, 900.0);
+    assert!(total(&app) > before + 300.0, "the new reply makes the stream longer");
+    assert!((app.transcript_scroll.scroll_y - (total(&app) - app.last_transcript_viewport_h)).abs() <= 1.0,
+        "the view follows the new end: {} of {}", app.transcript_scroll.scroll_y, total(&app));
 }

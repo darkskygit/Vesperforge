@@ -2026,6 +2026,7 @@ impl VfWebApp {
         self.state.toast = None;
         self.state.toast_action = None;
         self.state.question_out_of_view = None;
+        self.state.approval_out_of_view = None;
         self.state.member_view = None;
         self.processes.open = false;
         self.processes.syncing = false;
@@ -3384,7 +3385,11 @@ impl VfWebApp {
         let mut frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
         self.finish_plugin_frame();
         frame.intents.append(&mut self.frame_intents);
-        if self.team.is_none() { self.sync_pause_cards_after_render(viewport_h); }
+        // A pause card that left or entered the view changes the Pulse Bar, so the browser asks for
+        // one more frame even when this frame had nothing else to animate.
+        if self.team.is_none() && self.sync_pause_cards_after_render(viewport_h) {
+            frame.next_timer_ms = self.compute_next_timer_ms();
+        }
         frame
     }
 
@@ -3462,21 +3467,38 @@ impl VfWebApp {
         }
     }
 
-    fn sync_pause_cards_after_render(&mut self, viewport_h: f32) {
-        let Some(req) = self.state.active_question() else {
-            self.state.question_out_of_view = None;
-            return;
-        };
-        let cid = req.call_node_id;
-        let q = req.question.question.clone();
-        if let Some(&(top, bottom)) = self.fold.ask_card_bounds.get(&cid) {
-            let view_top = self.transcript_scroll.scroll_y;
-            let view_bottom = view_top + (viewport_h - 160.0).max(120.0);
-            let out = bottom < view_top || top > view_bottom;
-            self.state.question_out_of_view = out.then_some((cid, q));
-        } else {
-            self.state.question_out_of_view = None;
-        }
+    /// Records which pending question or approval card sits outside the viewport. Returns whether
+    /// that changed.
+    fn sync_pause_cards_after_render(&mut self, viewport_h: f32) -> bool {
+        let view_top = self.transcript_scroll.scroll_y;
+        let view_bottom = view_top + (viewport_h - 160.0).max(120.0);
+        let outside = |(top, bottom): (f32, f32)| bottom < view_top || top > view_bottom;
+        let question = self.state.active_question().and_then(|req| {
+            let bounds = *self.fold.ask_card_bounds.get(&req.call_node_id)?;
+            outside(bounds).then(|| (req.call_node_id, req.question.question.clone()))
+        });
+        // The bar points at an approval only while none of the drawn approval cards is in view.
+        let drawn: Vec<(&ApprovalId, (f32, f32))> = self
+            .state
+            .pending_approvals()
+            .into_iter()
+            .filter_map(|(call_id, _)| {
+                Some((self.state.visible_approval(call_id)?, *self.fold.approval_card_bounds.get(&call_id)?))
+            })
+            .collect();
+        let approval = (!drawn.iter().any(|&(_, bounds)| !outside(bounds)))
+            .then(|| {
+                drawn.iter()
+                    .find(|(approval, _)| self.focused_approval.as_ref() == Some(*approval))
+                    .or(drawn.first())
+            })
+            .flatten()
+            .and_then(|(approval, _)| self.state.hidden_approval(approval.call_node_id));
+        let changed = self.state.question_out_of_view != question || self.state.approval_out_of_view != approval;
+        self.needs_rerender |= changed;
+        self.state.question_out_of_view = question;
+        self.state.approval_out_of_view = approval;
+        changed
     }
 
     /// Title of the open session or team, from the session list when it has the row.

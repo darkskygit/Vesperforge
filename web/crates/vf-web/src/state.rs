@@ -259,6 +259,16 @@ pub enum SandboxDecisionState {
 }
 
 /// Combined execution ledger and UI display details for one tool call.
+/// A pending approval whose stream card is outside the viewport, as the Pulse Bar shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenApproval {
+    pub approval: ApprovalId,
+    /// The shell command to preview, empty for other tools.
+    pub command: String,
+    /// Whether the bar may offer `Allow once` when the whole command fits.
+    pub allow_inline: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecOverlay {
     pub record: ExecRecord,
@@ -1463,6 +1473,8 @@ pub struct ClientState {
     pub plan: Option<PlanSnapshot>,
     pub pending_questions: BTreeMap<i64, AskUserRequest>,
     pub question_out_of_view: Option<(i64, String)>,
+    /// The pending approval whose stream card sits outside the viewport.
+    pub approval_out_of_view: Option<HiddenApproval>,
     pub workspace_skills: Vec<SkillEntry>,
     pub skills_loaded: bool,
     pub workspace_files: Vec<String>,
@@ -1595,6 +1607,7 @@ impl ClientState {
             plan: None,
             pending_questions: BTreeMap::new(),
             question_out_of_view: None,
+            approval_out_of_view: None,
             workspace_skills: Vec::new(),
             skills_loaded: false,
             workspace_files: Vec::new(),
@@ -1822,6 +1835,7 @@ impl ClientState {
         self.plan = None;
         self.pending_questions.clear();
         self.question_out_of_view = None;
+        self.approval_out_of_view = None;
         self.execs.clear();
         self.approval_scope_tags.clear();
         self.jobs.clear();
@@ -3740,6 +3754,28 @@ impl ClientState {
     pub(crate) fn keep_external_approval(&mut self, previous: Option<i64>) {
         self.external_approval_call = previous;
         self.external_approval_call = self.external_approval().map(|(call_id, _)| call_id);
+    }
+
+    /// What the Pulse Bar may show for a pending approval whose card is out of view. Only a shell
+    /// call previews its command. Only a plain `bash` call of this branch, with no reason and no
+    /// scope beyond its tool, may be allowed from the bar.
+    pub(crate) fn hidden_approval(&self, call_id: i64) -> Option<HiddenApproval> {
+        let approval = self.visible_approval(call_id)?.clone();
+        let exec = self.execs.get(&call_id)?;
+        let tool = exec.tool_name.as_str();
+        let command = if matches!(tool, "bash" | "job_start") {
+            let meta_args = self.nodes.get(&call_id).and_then(|node| node.meta.as_ref()?.get("args"));
+            let args = exec.record.final_args.as_ref().filter(|v| !v.is_null()).or(meta_args).unwrap_or(&exec.ui_details);
+            args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str).unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        };
+        let active = self.active_branch_id().unwrap_or("main");
+        let allow_inline = tool == "bash"
+            && exec.approval_source.as_ref().is_none_or(|source| source.addr.branch == active)
+            && exec.approval_reason.as_deref().is_none_or(|reason| reason.trim().is_empty())
+            && self.approval_scope_tags.get(&call_id).is_none_or(|tags| tags.iter().all(|tag| tag == tool));
+        Some(HiddenApproval { approval, command, allow_inline })
     }
 
     pub(crate) fn visible_approval(&self, call_id: i64) -> Option<&ApprovalId> {

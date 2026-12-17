@@ -692,6 +692,7 @@ pub fn render_workbench_frame(
         // Active / Team / Completed Single-Axis Work Stream
         let pulse = build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms());
         let pulse_open = !matches!(pulse, PulseState::Idle);
+        let pulse_works = pulse.shows_work();
         if pulse_open {
             app.last_active_pulse = Some(pulse.clone());
         }
@@ -724,7 +725,7 @@ pub fn render_workbench_frame(
             deck_rect.y += full_h - anim_h;
             deck_rect.h = anim_h;
         }
-        let deck_running = pulse_open
+        let deck_running = pulse_works
             || app
                 .state
                 .active_branch_id()

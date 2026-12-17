@@ -44,6 +44,9 @@ pub enum PulseState {
     ApprovalOutOfView {
         command: String,
         approval_id: String,
+        /// Whether the call may be allowed from the bar at all. The bar still hides `Allow once`
+        /// when the command does not fit on one line.
+        allow_inline: bool,
     },
     /// Out-of-view pending `ask_user` question card: icon, question text, click jumps to card.
     QuestionOutOfView {
@@ -58,6 +61,12 @@ pub enum PulseState {
 }
 
 impl PulseState {
+    /// Whether the bar shows a run at work. A pause card out of view names what a parked run waits
+    /// for, so the Deck keeps `Send` as it does while the card is in view.
+    pub fn shows_work(&self) -> bool {
+        !matches!(self, Self::Idle | Self::QuestionOutOfView { .. } | Self::ApprovalOutOfView { .. })
+    }
+
     pub fn height(&self) -> f32 {
         match self {
             Self::Idle => 0.0,
@@ -346,6 +355,7 @@ pub fn render_pulse_bar(
         PulseState::ApprovalOutOfView {
             command,
             approval_id,
+            allow_inline,
         } => {
             row.left_dot_box(scene, 7.0, 7.0, pal.amber_dot, None);
             row.left_text(scene, measurer, "Awaiting approval", pal.amber, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
@@ -360,7 +370,8 @@ pub fn render_pulse_bar(
             let jump = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Jump").meta();
             let jump_w = jump.width(measurer);
             let both_cmd_max = (row.remaining_w() - allow_w - 14.0 - jump_w - PULSE_GAP - 10.0).max(0.0);
-            let show_allow = !command.trim().is_empty()
+            let show_allow = *allow_inline
+                && !command.trim().is_empty()
                 && !command.contains(['\n', '\r'])
                 && measurer.measure_width(command, mono_tm.size, true) <= both_cmd_max;
             if show_allow {
@@ -734,6 +745,7 @@ mod tests {
         let pulse = PulseState::ApprovalOutOfView {
             command: "rm -rf /tmp/demo".to_owned(),
             approval_id: "appr-1".to_owned(),
+            allow_inline: true,
         };
 
         let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
@@ -748,6 +760,7 @@ mod tests {
         let empty = PulseState::ApprovalOutOfView {
             command: "   ".to_owned(),
             approval_id: "appr-2".to_owned(),
+            allow_inline: true,
         };
         let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
         let wide_empty = draw_at_width(&empty, wide_w, false);
@@ -780,6 +793,7 @@ mod tests {
         let pulse = PulseState::ApprovalOutOfView {
             command: long_cmd.to_owned(),
             approval_id: "appr-long".to_owned(),
+            allow_inline: true,
         };
         let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
         let wide = draw_at_width(&pulse, wide_w, false);
@@ -795,6 +809,7 @@ mod tests {
         let pulse = PulseState::ApprovalOutOfView {
             command: "ls".to_owned(),
             approval_id: "appr-short".to_owned(),
+            allow_inline: true,
         };
         let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
         let mut threshold_w = None;
@@ -816,6 +831,11 @@ mod tests {
         assert!(texts(&at_threshold).iter().any(|t| t == "Jump"));
         assert!(texts(&at_threshold).iter().any(|t| t == "Allow once"));
         assert!(at_threshold.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
+        let PulseState::ApprovalOutOfView { command, approval_id, .. } = &pulse else { unreachable!() };
+        let barred = PulseState::ApprovalOutOfView { command: command.clone(), approval_id: approval_id.clone(), allow_inline: false };
+        let barred = draw_at_width(&barred, 1200.0, false);
+        assert!(texts(&barred).iter().any(|t| t == "ls"), "a barred call still previews its command");
+        assert!(!barred.hit_regions.iter().any(|h| h.action == "approval:allow_once"), "a barred call is never allowed from the bar");
 
         let narrow = draw_at_width(&pulse, narrow_w, true);
         let expect_narrow_allow = narrow_w >= threshold_w;
@@ -830,6 +850,7 @@ mod tests {
             let pulse = PulseState::ApprovalOutOfView {
                 command: cmd.to_owned(),
                 approval_id: "appr-nl".to_owned(),
+                allow_inline: true,
             };
             let wide = draw_at_width(&pulse, wide_w, false);
             let wide_labels = texts(&wide);
