@@ -3,12 +3,14 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CHIP, R_DECK, R_DECK_BTN, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK, R_DECK_BTN, RectExt, TypeRole};
+
+const FIELD_FOCUS_STROKE: f32 = 1.0;
 
 pub(crate) fn text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, invalid: bool) {
     let border = if invalid { pal.red } else { pal.accent };
     scene.fill_rect(rect, pal.bg1, R_CHIP);
-    scene.stroke_rect(rect, border, 1.0, R_CHIP, false);
+    scene.stroke_rect(rect, border, FIELD_FOCUS_STROKE, R_CHIP, false);
     scene.stroke_rect(rect.inset(-2.0, -2.0), border.faded(0.22), 2.0, R_DECK_BTN, false);
 }
 
@@ -17,7 +19,7 @@ pub(crate) fn deck_focus_ring(scene: &mut SceneBuilder, pal: &Palette2026, rect:
     if drop_target {
         scene.stroke_rect(rect, accent, 2.0, R_DECK, true);
     } else {
-        scene.stroke_rect(rect, pal.line2, 1.0, R_DECK, false);
+        scene.stroke_rect(rect, pal.line2, HAIRLINE, R_DECK, false);
     }
     if pulse > 0.001 {
         scene.stroke_rect(rect, accent.faded(0.60 * pulse.clamp(0.0, 1.0)), 1.5, R_DECK, false);
@@ -80,7 +82,8 @@ pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Re
     let track = number_track(rect);
     let hovered = enabled && scene.motion(&format!("view:slide:{id}")).hover > 0.0;
     if hovered || focused {
-        scene.stroke_rect(rect, if focused { pal.accent } else { pal.line2 }, 1.0, R_CHIP, false);
+        let (ink, width) = if focused { (pal.accent, FIELD_FOCUS_STROKE) } else { (pal.line2, HAIRLINE) };
+        scene.stroke_rect(rect, ink, width, R_CHIP, false);
     }
     track_fill(scene, pal, track, fraction, enabled);
     let tm = TypeRole::mono_meta();

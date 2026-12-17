@@ -11,7 +11,7 @@ use vf_harness_proto::{
 
 use crate::{
     state::ClientState,
-    tokens::{PHONE_BREAKPOINT, Palette2026, RectExt, TypeRole},
+    tokens::{HAIRLINE, PHONE_BREAKPOINT, Palette2026, RectExt, TypeRole},
     ui::{self, ButtonHit, ButtonKind, status::StatusDot, toggle::ControlSurface},
 };
 
@@ -563,9 +563,9 @@ impl Draw<'_, '_> {
                 }
                 if let Some(caption) = shared_captions[i] { metrics.caption = caption; }
                 let start = y;
-                let divide = prefix == "side" && section_seen;
-                y += if divide { 1.0 } else { 0.0 };
+                if prefix == "side" && section_seen { y += 8.0; }
                 let top = y;
+                let card_start = card.then(|| self.scene.checkpoint());
                 let has_bar = *collapsible || !title.is_empty() || !summary.is_empty()
                     || lead.is_some() || !actions.is_empty() || modified;
                 y += inset;
@@ -633,7 +633,7 @@ impl Draw<'_, '_> {
                     if lead.is_some() {
                         y += 4.0;
                         if prefix != "side" {
-                            self.scene.line(x, y + 0.5, x + w, y + 0.5, self.pal.line, 1.0);
+                            self.scene.line(x, y + 0.5, x + w, y + 0.5, self.pal.line, HAIRLINE);
                             y += 1.0;
                         }
                     }
@@ -652,13 +652,10 @@ impl Draw<'_, '_> {
                     } else { y + pad };
                 }
                 if y > top + inset {
-                    if card {
+                    if let Some(start) = card_start {
                         y += inset;
-                        ui::row::workbench_card(self.scene, self.pal, Rect::new(x - inset, top, w + 2.0 * inset, y - top));
+                        ui::row::workbench_card(self.scene, &start, self.pal, Rect::new(x - inset, top, w + 2.0 * inset, y - top));
                         y += 8.0;
-                    }
-                    if divide {
-                        self.scene.line(rect.x, start + 0.5, rect.right(), start + 0.5, self.pal.line, 1.0);
                     }
                     section_seen = true;
                 } else {
@@ -830,9 +827,7 @@ impl Draw<'_, '_> {
         let copy_h = if detail.is_empty() { 28.0 } else { 44.0 };
         let copy_h = copy_h - 8.0;
         let height = copy_h + 24.0 + if shown.is_empty() { 0.0 } else { h + 8.0 };
-        ui::row::workbench_notice(self.scene, self.pal, Rect { h: height, ..rect }, notice.tone);
-        ui::row::workbench_copy(self.scene, self.pal,
-            Rect::new(rect.x + 12.0, rect.y + 12.0, (rect.w - 24.0).max(0.0), copy_h), &text, &detail);
+        ui::row::workbench_notice(self.scene, self.pal, Rect { h: height, ..rect }, notice.tone, copy_h, &text, &detail);
         let mut x = rect.x + 12.0;
         let limit = ((rect.w - 24.0) / shown.len().max(1) as f32 - 6.0).max(h);
         for (i, control) in shown {
@@ -1076,13 +1071,14 @@ impl Draw<'_, '_> {
                     };
                     if card && group_index > 0 { y += 8.0; }
                     let top = y;
+                    let card_start = card.then(|| self.scene.checkpoint());
                     if card { y += 8.0; }
                     let meta = group_meta.as_deref().map(|expr| self.group_meta(expr, &rows));
                     if !group.is_empty() || meta.is_some() {
                         if tiles || meta.is_some() {
                             if group_index > 0 && !card {
                                 y += 20.0;
-                                self.scene.line(rect.x, y + 0.5, rect.right(), y + 0.5, self.pal.line, 1.0);
+                                self.scene.line(rect.x, y + 0.5, rect.right(), y + 0.5, self.pal.line, HAIRLINE);
                                 y += 13.0;
                             }
                             let count = format!("{n} {}", if n == 1 { "image" } else { "images" });
@@ -1137,9 +1133,9 @@ impl Draw<'_, '_> {
                             row_h = 0.0;
                         }
                     }
-                    if card {
+                    if let Some(start) = card_start {
                         y += 8.0;
-                        ui::row::workbench_card(self.scene, self.pal, Rect { y: top, h: y - top, ..outer });
+                        ui::row::workbench_card(self.scene, &start, self.pal, Rect { y: top, h: y - top, ..outer });
                     }
                 }
                 y - rect.y
@@ -2036,7 +2032,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_rules_separate_folded_sections_by_37_pixels() {
+    fn sidebar_leaves_eight_pixels_between_folded_sections() {
         let section = |name, summary| json!({"kind":"section","title":name,"summary":summary,"collapsible":true,"open":false,
             "children":[{"kind":"field","label":"Name","control":{
                 "kind":"input","value":"null","on_submit":{"kind":"set_local","key":"name"}
@@ -2049,11 +2045,12 @@ mod tests {
         })).unwrap();
         let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
         let scene = draw_at_width(&mut app, view.clone(), false, 1440.0);
-        let lines: Vec<_> = scene.commands.iter().filter_map(|command| match command {
-            DrawCommand::Line { x1: 0.0, x2: 420.0, y1, y2, width: 1.0, .. } if y1 == y2 => Some(*y1),
-            _ => None,
-        }).collect();
-        assert_eq!(lines, [96.5, 133.5, 170.5]);
+        let tops: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.action == "view:fold")
+            .map(|hit| hit.rect.y).collect();
+        assert_eq!(tops, [60.0, 104.0, 148.0, 192.0]);
+        assert!(scene.commands.iter().all(|command| !matches!(command,
+            DrawCommand::Line { x1: 0.0, x2: 420.0, y1, y2, .. } if y1 == y2
+        )));
         let summary = |scene: &vf_gpui::scene::SceneFrame| scene.commands.iter().find_map(|cmd| match cmd {
             DrawCommand::Text { text, x, y, size: 13.0, .. } if text == "One" => Some((*x,*y)),
             _ => None,
@@ -2348,10 +2345,23 @@ mod tests {
             ]}
         })).unwrap();
         let scene = draw_at_width(&mut app, view, false, 1440.0);
-        for label in ["File one", "File two"] {
-            assert_eq!(scene.commands.iter().filter(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label)).count(), 1);
+        let well = Palette2026::light().card_well.to_css();
+        let cards: Vec<_> = scene.commands.iter().enumerate().filter_map(|(index, cmd)| match cmd {
+            DrawCommand::FillRect { rect, color, radius: crate::tokens::R_CARD }
+                if *color == well => Some((index, *rect)),
+            _ => None,
+        }).collect();
+        assert_eq!(cards.len(), 2);
+        for (label, (card, bounds)) in ["File one", "File two"].into_iter().zip(cards) {
+            let rows: Vec<_> = scene.commands.iter().enumerate().filter_map(|(index, cmd)| match cmd {
+                DrawCommand::Text { text, x, y, .. } if text == label => Some((index, *x, *y)),
+                _ => None,
+            }).collect();
+            assert_eq!(rows.len(), 1);
+            let (row, x, y) = rows[0];
+            assert!(card < row && bounds.contains(x, y));
         }
-        assert_eq!(scene.commands.iter().filter(|cmd| matches!(cmd, DrawCommand::StrokeRect { radius: 9.5, .. })).count(), 2);
+        assert!(scene.commands.iter().all(|cmd| !matches!(cmd, DrawCommand::StrokeRect { .. })));
     }
 
     #[test]

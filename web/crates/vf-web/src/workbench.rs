@@ -1707,7 +1707,7 @@ fn render_toast(
     let r = Rect::new((area.right() - tw).max(area.x), (area.bottom() - th).max(area.y), tw, th);
     let is_danger = tone == crate::state::ToastTone::Danger;
     let text_col = if is_danger { pal.red } else { pal.fg1 };
-    float(scene, pal, r, FloatKind::Toast { danger: is_danger, opaque }, depth, plates);
+    float(scene, pal, r, FloatKind::Toast { opaque }, depth, plates);
     crate::ui::block_hits(scene, r, "toast:bg");
     for (i, line) in lines.iter().enumerate() {
         scene.text(

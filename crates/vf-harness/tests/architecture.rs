@@ -771,6 +771,7 @@ struct CraftCounts {
     corner_radii: usize,
     middledot: usize,
     raw_draws: usize,
+    non_hairline_strokes: usize,
     demo_motion: usize,
     accent_uses: usize,
     link_uses: usize,
@@ -872,8 +873,17 @@ fn float_literal(expr: &syn::Expr) -> Option<f64> {
 fn corner_slot(method: &str) -> Option<usize> {
     match method {
         "fill_rect" => Some(2),
+        "fill_rect_before" => Some(3),
         "stroke_rect" => Some(3),
         "shadow" | "glass" => Some(1),
+        _ => None,
+    }
+}
+
+fn stroke_width_slot(method: &str) -> Option<usize> {
+    match method {
+        "stroke_rect" => Some(2),
+        "line" => Some(5),
         _ => None,
     }
 }
@@ -1022,6 +1032,12 @@ impl<'ast> Visit<'ast> for CraftScan {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.production(&call.attrs, |scan| {
             let method = call.method.to_string();
+            if !scan.demo
+                && stroke_width_slot(&method).and_then(|index| call.args.iter().nth(index))
+                    .and_then(float_literal) == Some(1.0)
+            {
+                scan.counts.non_hairline_strokes += 1;
+            }
             scan.counts.type_scale += type_slots(&method)
                 .iter()
                 .filter(|&&index| {
@@ -1119,6 +1135,7 @@ fn may_hold_craft_nodes(text: &str) -> bool {
             matches!(word, "TypeRole" | "Semibold" | "link" | "selection_wash")
                 || is_motion_method(word)
                 || corner_slot(word).is_some()
+                || stroke_width_slot(word).is_some()
                 || !type_slots(word).is_empty()
         })
 }
@@ -1275,25 +1292,25 @@ fn craft_ratchet_component_boundaries() {
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
             ("deck.rs", 10),
-            ("deck_popovers.rs", 13),
+            ("deck_popovers.rs", 10),
             ("dialogs.rs", 7),
             ("inspector.rs", 17),
-            ("launchpad.rs", 14),
+            ("launchpad.rs", 9),
             ("layout_row.rs", 1),
             ("lightbox.rs", 2),
             ("member.rs", 8),
             ("palette.rs", 4),
-            ("pause_card.rs", 4),
+            ("pause_card.rs", 2),
             ("plan_row.rs", 2),
             ("pulse.rs", 7),
             ("rail.rs", 2),
             ("review_card.rs", 7),
             ("ring0.rs", 10),
             ("rollback.rs", 9),
-            ("stream.rs", 37),
-            ("team_feed.rs", 9),
-            ("team_strip.rs", 9),
-            ("team_tab.rs", 5),
+            ("stream.rs", 32),
+            ("team_feed.rs", 8),
+            ("team_strip.rs", 5),
+            ("team_tab.rs", 3),
             ("topbar.rs", 2),
             ("tray_attachments.rs", 6),
             ("tray_queue.rs", 3),
@@ -1311,6 +1328,22 @@ fn craft_ratchet_component_boundaries() {
             }
         },
     );
+}
+
+#[test]
+fn craft_ratchet_hairline_strokes() {
+    assert_craft_ceiling("literal one-pixel strokes", BTreeMap::new(), |_, c| c.non_hairline_strokes);
+
+    let gpui = root().join("../../web/crates/vf-gpui/src");
+    for (path, text) in rust_files(&gpui) {
+        if !text.contains("stroke_rect") && !text.contains(".line(") {
+            continue;
+        }
+        let file = syn::parse_file(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+        let mut scan = CraftScan::default();
+        scan.production(&file.attrs, |scan| scan.visit_file(&file));
+        assert_eq!(scan.counts.non_hairline_strokes, 0, "{} uses literal one-pixel strokes", path.display());
+    }
 }
 
 #[test]

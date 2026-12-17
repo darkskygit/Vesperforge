@@ -4,7 +4,7 @@ use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::plan::{PlanItem, PlanStatus};
 
 use crate::prose;
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{hit, hit_styled, hit_with_tooltip};
 
 /// Data needed to render a collapsed or expanded Plan row in the work stream.
@@ -323,7 +323,7 @@ pub fn render_plan_row(
                 }
             }
             if iy > body_top + 2.0 {
-                scene.line(rail_x, body_top + 2.0, rail_x, iy - 4.0, pal.line, 1.0);
+                scene.line(rail_x, body_top + 2.0, rail_x, iy - 4.0, pal.line, TREE_GUIDE_STROKE);
             }
         };
         if opened && reveal >= 0.999 {

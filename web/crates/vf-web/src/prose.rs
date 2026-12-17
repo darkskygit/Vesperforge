@@ -18,7 +18,7 @@ use vf_gpui::text::{TextMeasurer, TextRun, TypeMetrics, wrap_text_runs};
 use vf_gpui::theme::Color;
 
 use crate::syntax::{SyntaxKind, highlight_line, lang_from_path, syntax_color};
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole};
 use crate::ui::hit;
 
 const CODE_LINE_H: f32 = TypeRole::Mono.metrics().line_height;
@@ -43,6 +43,7 @@ enum Role {
     Line,
     Line2,
     Bg2,
+    CodeBg,
 }
 
 impl Role {
@@ -55,6 +56,7 @@ impl Role {
             Self::Line => pal.line,
             Self::Line2 => pal.line2,
             Self::Bg2 => pal.bg2,
+            Self::CodeBg => pal.code_bg,
         }
     }
 }
@@ -1219,7 +1221,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                 scene.fill_rect(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), role.color(pal), *radius);
             }
             Item::Stroke { rect, role, radius } => {
-                scene.stroke_rect(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), role.color(pal), 1.0, *radius, false);
+                scene.stroke_rect(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), role.color(pal), HAIRLINE, *radius, false);
             }
             Item::Check { rect, checked } => {
                 let r = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
@@ -1244,7 +1246,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                     let color = span.role.color(pal);
                     let (offset, ink, weight) = if span.style.code {
                         let bh = (span.size + 6.0).min(*h);
-                        scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), pal.bg2, R_CHIP - 2.0);
+                        scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), Role::CodeBg.color(pal), R_CHIP - 2.0);
                         (CODE_INSET, pal.fg1, FontWeight::Regular)
                     } else {
                         (0.0, color, span.weight)
@@ -1255,11 +1257,11 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                     let text_w = span.trimmed_width;
                     if span.style.strike {
                         let sy = ly + h * 0.5 + 0.5;
-                        scene.line(sx, sy, sx + text_w, sy, color, 1.0);
+                        scene.line(sx, sy, sx + text_w, sy, color, HAIRLINE);
                     }
                     if let Some(url) = &span.link {
                         let uy = ly + h * 0.5 + span.size * 0.5;
-                        scene.line(sx, uy, sx + text_w, uy, color.faded(0.45), 1.0);
+                        scene.line(sx, uy, sx + text_w, uy, color.faded(0.45), HAIRLINE);
                         hit(scene, Rect::new(sx, ly, span.width, *h), "prose:link", url.as_str());
                     }
                 }
@@ -1270,7 +1272,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                 let z = scene.hit_count();
                 scene.push_context(card, ContextKind::Code, source.as_str(), z);
                 scene.fill_rect(card, pal.well, R_CHIP);
-                scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
+                scene.stroke_rect(card, pal.line, HAIRLINE, R_CHIP, false);
                 let meta = TypeRole::mono_meta();
                 if !lang.is_empty() {
                     scene.text(card.x + 12.0, card.y + 5.0, lang.as_str(), pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);

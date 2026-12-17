@@ -18,7 +18,7 @@ use vf_harness_proto::rollback::{
 use vf_harness_proto::tree::NodeKind;
 
 use crate::state::ClientState;
-use crate::tokens::{Palette2026, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole};
 use crate::ui::{
     ButtonHit, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, block_hits, button_face, button_width, focus_ring, format_bytes,
     hit, hit_styled, label, meta_row, mono_label, short_hash,
@@ -1135,7 +1135,7 @@ fn render_blocked(
     }
     for (title, lines) in rows {
         y += 2.0 * u;
-        scene.line(x, y, x + inner, y, ctx.c("sep"), 1.0);
+        scene.line(x, y, x + inner, y, ctx.c("sep"), HAIRLINE);
         y += u;
         meta_row(
             scene, ctx.measurer, Rect::new(x, y, inner, ctx.sm.line_height), ctx.sm,
@@ -1842,14 +1842,14 @@ fn render_drawer(
         rect.w,
         (rect.h - header_h - footer_h).max(80.0),
     );
-    scene.line(body.x, body.y, body.x + body.w, body.y, ctx.c("sep"), 1.0);
+    scene.line(body.x, body.y, body.x + body.w, body.y, ctx.c("sep"), HAIRLINE);
     scene.line(
         body.x,
         body.y + body.h,
         body.x + body.w,
         body.y + body.h,
         ctx.c("sep"),
-        1.0,
+        HAIRLINE,
     );
 
     let show_list = !narrow || !dialog.narrow_compare;
@@ -1974,7 +1974,7 @@ fn render_drawer_list(
         rect.x + rect.w,
         rect.y + rect.h,
         ctx.c("sep"),
-        1.0,
+        HAIRLINE,
     );
     let mut entries = Vec::new();
     let push_files = |entries: &mut Vec<ListEntry>, status: FileRollbackStatus| {
@@ -2207,7 +2207,7 @@ fn render_compare_pane(
         tx += tw + u;
     }
     y += 32.0;
-    scene.line(inner.x, y, inner.x + inner.w, y, ctx.c("sep"), 1.0);
+    scene.line(inner.x, y, inner.x + inner.w, y, ctx.c("sep"), HAIRLINE);
     y += u;
 
     let choosable = matches!(
@@ -2749,7 +2749,7 @@ pub fn render_record_card(
     if focused {
         crate::ui::focus_ring_with_radius(scene, theme, mode, bounds.inset(3.0, 3.0), geom.radius_card - 3.0);
     } else {
-        scene.stroke_rect(bounds, c("sep"), 1.0, geom.radius_card, false);
+        scene.stroke_rect(bounds, c("sep"), HAIRLINE, geom.radius_card, false);
     }
     hit_styled(scene, bounds, "card:focus", node_id.to_string(), HitHoverStyle::None);
     let partial = rows.iter().any(|r| r.partial);
@@ -2760,7 +2760,7 @@ pub fn render_record_card(
     };
     let cap_w = measurer.measure_weighted(cap_text, xs.size, false, FontWeight::Medium) + 4.0 * u;
     let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, cap_w, 20.0);
-    scene.stroke_rect(cap, cap_color, 1.0, crate::tokens::R_CARD, false);
+    scene.stroke_rect(cap, cap_color, HAIRLINE, crate::tokens::R_CARD, false);
     label(
         scene,
         cap.x + 2.0 * u,
@@ -2803,7 +2803,7 @@ pub fn render_record_card(
         bounds.x + bounds.w - 2.0,
         bounds.y + 31.5,
         c("sep"),
-        1.0,
+        HAIRLINE,
     );
 
     let layout = RecordLayout::new(rows, allow_undo, bounds.w, u, sm, measurer);

@@ -7,7 +7,7 @@ use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 
 use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
-use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, button_face, icon_button};
 use crate::ui::{Keycaps, MetaOverflow, hit, meta_row};
 
@@ -177,10 +177,7 @@ pub fn render_plan_card(
     } else {
         R_CHIP + (R_CARD - R_CHIP) * t
     };
-    scene.fill_rect(card, pal.bg1, radius);
-    if t > 0.01 {
-        scene.stroke_rect(card, pal.amber_line.faded(t), 1.0, radius, false);
-    }
+    scene.fill_rect(card, pal.pause_card, radius);
 
     let paint_contents = |scene: &mut SceneBuilder| {
         if t < 0.999 {
@@ -371,8 +368,7 @@ pub fn render_ask_card(
     let card_h = header_h + 2.0 + options_h + other_h + footer_h + 12.0;
     let card = Rect::new(x, y, w, card_h);
 
-    scene.fill_rect(card, pal.bg1, R_CARD);
-    scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
+    scene.fill_rect(card, pal.pause_card, R_CARD);
 
     // Card header: Chat icon (amber) + question + Skip X button.
     let hy = card.y + 12.0;
@@ -705,7 +701,7 @@ pub fn render_ask_row(
             iy += 24.0;
         }
         if iy > body_top + 2.0 {
-            scene.line(rail_x, body_top + 2.0, rail_x, iy - 4.0, pal.line, 1.0);
+            scene.line(rail_x, body_top + 2.0, rail_x, iy - 4.0, pal.line, TREE_GUIDE_STROKE);
         }
         scene.pop_clip();
         cur_y = body_top + shown_h;

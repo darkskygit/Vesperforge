@@ -4,7 +4,7 @@ use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilde
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
-use crate::tokens::{Palette2026, R_CHIP, R_DECK_BTN, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK_BTN, RectExt, TypeRole};
 
 use super::hit::hit_id;
 
@@ -132,7 +132,7 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
         scene.fill_rect(r, if style.disabled && solid { pal.well } else { fill }, style.size.radius());
     }
     if style.kind == ButtonKind::Secondary {
-        scene.stroke_rect(r, pal.line2, 1.0, style.size.radius(), false);
+        scene.stroke_rect(r, pal.line2, HAIRLINE, style.size.radius(), false);
     }
     if style.focused && !style.disabled {
         focus_outline(scene, r, pal.accent, style.size.radius());
@@ -244,7 +244,7 @@ pub(crate) fn page_icon_button(scene: &mut SceneBuilder, pal: &Palette2026, face
     if let Some(icon) = icon {
         scene.icon(icon, glyph, fg, ICON_STROKE);
     } else {
-        scene.stroke_rect(glyph.inset(0.5, 0.5), fg, 1.0, R_CHIP / 3.0, false);
+        scene.stroke_rect(glyph, fg, HAIRLINE, R_CHIP / 3.0, false);
     }
 }
 

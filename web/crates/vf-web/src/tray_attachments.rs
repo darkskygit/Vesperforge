@@ -11,7 +11,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::VfWebApp;
 use crate::composer::{AttachmentUploadState, DraftAttachment};
 use crate::lightbox::ViewerItem;
-use crate::tokens::{M_EXIT, Palette2026, R_CHIP, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, M_EXIT, Palette2026, R_CHIP, RectExt, TypeRole};
 use crate::ui::{ButtonHit, ButtonKind, icon_button};
 use crate::ui::{KeyedPresenceAnimator, block_hits, hit_with_tooltip};
 
@@ -294,12 +294,12 @@ fn draw_thumb(
     }
     if failed {
         scene.fill_rect(r, pal.red_bg, R_CHIP);
-        scene.stroke_rect(r, pal.red_line, 1.0, R_CHIP, false);
+        scene.stroke_rect(r, pal.red_line, HAIRLINE, R_CHIP, false);
         // A disc under the retry mark keeps it readable on any picture.
         scene.fill_rect(Rect::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0), pal.raised, crate::tokens::capsule_radius(24.0));
         scene.icon(IconId::Retry, Rect::new(r.x + 16.0, r.y + 16.0, 16.0, 16.0), pal.red, ICON_STROKE);
     } else {
-        scene.stroke_rect(r, pal.line, 1.0, R_CHIP, false);
+        scene.stroke_rect(r, pal.line, HAIRLINE, R_CHIP, false);
     }
     if let AttachmentUploadState::Uploading { progress_pct } = a.state {
         // Direct value, no easing: it repaints only when a progress event arrives.

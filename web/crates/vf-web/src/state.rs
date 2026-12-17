@@ -335,12 +335,12 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// User-selected glass rendering preference in the host menu.
+/// User-selected floating surface material in Settings.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GlassPreference {
-    #[default]
     Auto,
+    #[default]
     Solid,
 }
 
@@ -1603,7 +1603,7 @@ impl ClientState {
             can_sign_out: false,
             member_view: None,
             theme_preference: ThemePreference::System,
-            glass_preference: GlassPreference::Auto,
+            glass_preference: GlassPreference::default(),
             notify_when_away: false,
             stream_fenced: false,
             connection: ConnectionStatus::LoadingHistory,

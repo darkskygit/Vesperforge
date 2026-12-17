@@ -10,7 +10,7 @@ use crate::deck_popovers::{
 use crate::launchpad::ModelResidency;
 use crate::pulse::{PulseState, render_pulse_bar};
 use crate::tokens::{
-    DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
+    HAIRLINE, DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
     RectExt, TypeRole, single_axis_bounds, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, button_face, icon_button};
@@ -523,7 +523,7 @@ pub(crate) fn render_command_deck_with_pointer(
                 scene.text(hx, cy - 9.0, *word, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
                 hx -= 6.0 + kbd_w;
                 let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
-                scene.stroke_rect(kr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
+                scene.stroke_rect(kr, pal.line, HAIRLINE, crate::tokens::R_CHIP - 2.0, false);
                 scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                 hx -= 12.0;
             }
@@ -553,7 +553,7 @@ pub(crate) fn render_command_deck_with_pointer(
             if vm.send == SendState::Uploading {
                 scene.spinner(kr.x + 9.0, cy, 5.5, white.faded(0.85), (now_ms % 900) as f32 * 0.4);
             } else {
-                scene.stroke_rect(kr, white.faded(0.32), 1.0, crate::tokens::R_CHIP - 2.0, false);
+                scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, crate::tokens::R_CHIP - 2.0, false);
                 scene.text(kr.x + 5.5, cy - meta_tm.line_height * 0.5, "↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
         }

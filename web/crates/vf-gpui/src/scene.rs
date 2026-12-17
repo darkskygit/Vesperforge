@@ -964,25 +964,47 @@ impl SceneBuilder {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: Color, radius: f32) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
-            return;
+        if let Some(command) = self.fill_rect_command(rect, color, radius) {
+            self.emit(command);
         }
-        self.emit(DrawCommand::FillRect {
+    }
+
+    /// Fills behind content painted since the checkpoint, in its original layer and clip.
+    pub fn fill_rect_before(&mut self, start: &SceneCheckpoint, rect: Rect, color: Color, radius: f32) {
+        if let Some(command) = self.fill_rect_command(rect, color, radius) {
+            let layer = start.layer.index();
+            self.queues[layer].insert(start.queue_lens[layer], command);
+        }
+    }
+
+    fn fill_rect_command(&self, rect: Rect, color: Color, radius: f32) -> Option<DrawCommand> {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+            return None;
+        }
+        Some(DrawCommand::FillRect {
             rect: rect.snap(self.dpr),
             color: color.to_css(),
             radius: radius.max(0.0),
-        });
+        })
+    }
+
+    fn stroke_width(&self, width: f32) -> (f32, f32) {
+        let dev_px = (width * self.dpr).round().max(1.0);
+        let half = if (dev_px as i32) % 2 == 1 { 0.5 } else { 0.0 };
+        (dev_px / self.dpr, half)
     }
 
     pub fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32, dashed: bool) {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 || width <= 0.0 {
             return;
         }
+        let (width, half) = self.stroke_width(width);
+        let inset = half / self.dpr;
         self.emit(DrawCommand::StrokeRect {
-            rect: rect.snap(self.dpr),
+            rect: rect.snap(self.dpr).inset(inset, inset),
             color: color.to_css(),
             width,
-            radius: radius.max(0.0),
+            radius: (radius - inset).max(0.0),
             dashed,
         });
     }
@@ -991,6 +1013,18 @@ impl SceneBuilder {
         if color.a == 0 || width <= 0.0 {
             return;
         }
+        let (x1, y1, x2, y2, width) =
+            if (y1 - y2).abs() < 1e-4 {
+                let (width, half) = self.stroke_width(width);
+                let y = ((y1 * self.dpr).floor() + half) / self.dpr;
+                (x1, y, x2, y, width)
+            } else if (x1 - x2).abs() < 1e-4 {
+                let (width, half) = self.stroke_width(width);
+                let x = ((x1 * self.dpr).floor() + half) / self.dpr;
+                (x, y1, x, y2, width)
+            } else {
+                (x1, y1, x2, y2, width)
+            };
         self.emit(DrawCommand::Line {
             x1,
             y1,
@@ -1586,6 +1620,42 @@ fn round2(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hairline_rectangles_and_axis_lines_cover_one_device_pixel() {
+        let ink = Color::rgb(0, 0, 0);
+        for (dpr, width, offset) in [(1.0, 1.0, 0.5), (2.0, 0.5, 0.25)] {
+            let mut scene = SceneBuilder::new(120.0, 80.0, dpr);
+            let outer = Rect::new(10.0, 12.0, 20.0, 24.0);
+            scene.stroke_rect(outer, ink, 0.5, 4.0, false);
+            scene.line(4.0, 12.0, 20.0, 12.0, ink, 0.5);
+            scene.line(10.5, 4.0, 10.5, 24.0, ink, 0.5);
+            scene.line(4.0, 4.0, 20.0, 20.0, ink, 0.5);
+            let frame = scene.finish();
+            assert!(matches!(&frame.commands[0], DrawCommand::StrokeRect {
+                rect, width: w, radius, ..
+            } if *rect == outer.inset(offset, offset) && *w == width && *radius == 4.0 - offset));
+            assert!(matches!(&frame.commands[1], DrawCommand::Line { y1, y2, width: w, .. }
+                if *y1 == 12.0 + offset && y1 == y2 && *w == width));
+            let x = (10.5_f32 * dpr).floor() / dpr + offset;
+            assert!(matches!(&frame.commands[2], DrawCommand::Line { x1, x2, width: w, .. }
+                if *x1 == x && x1 == x2 && *w == width));
+            assert!(matches!(&frame.commands[3], DrawCommand::Line { x1: 4.0, y1: 4.0, x2: 20.0, y2: 20.0, width: 0.5, .. }));
+        }
+    }
+
+    #[test]
+    fn even_device_widths_snap_to_pixel_edges() {
+        let ink = Color::rgb(0, 0, 0);
+        let mut scene = SceneBuilder::new(120.0, 80.0, 2.0);
+        let rect = Rect::new(10.1, 12.2, 20.1, 20.1);
+        scene.stroke_rect(rect, ink, 1.0, 0.0, true);
+        scene.line(4.0, 12.7, 20.0, 12.7, ink, 1.0);
+        let frame = scene.finish();
+        assert!(matches!(&frame.commands[0], DrawCommand::StrokeRect { rect: r, width: 1.0, radius: 0.0, dashed: true, .. }
+            if *r == rect.snap(2.0)));
+        assert!(matches!(&frame.commands[1], DrawCommand::Line { y1: 12.5, y2: 12.5, width: 1.0, .. }));
+    }
 
     #[test]
     fn context_regions_stay_out_of_hits_and_follow_clip_inert_and_rollback() {

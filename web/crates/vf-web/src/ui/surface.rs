@@ -3,7 +3,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{DrawCommand, LayerId, SceneBuilder, SceneFrame};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
-use crate::tokens::{Palette2026, R_CARD, R_CHIP, R_DECK, R_DECK_BTN, RectExt};
+use crate::tokens::{HAIRLINE, Palette2026, R_CARD, R_CHIP, R_DECK, R_DECK_BTN, RectExt, SHADOW_MENU, SHADOW_PANEL, SHADOW_XS};
 
 pub(crate) fn bar_backdrop(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
     scene.fill_rect(rect, pal.bg1, 0.0);
@@ -182,7 +182,7 @@ pub(crate) enum FloatKind {
     Panel,
     Dialog,
     Tooltip,
-    Toast { danger: bool, opaque: bool },
+    Toast { opaque: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,10 +210,6 @@ pub(crate) fn float(
         FloatKind::Tooltip => (R_CHIP, ShadowTier::Menu),
         FloatKind::Menu | FloatKind::HostMenu { .. } | FloatKind::DeckMenu => (R_CARD, ShadowTier::Menu),
     };
-    let border = match kind {
-        FloatKind::Toast { danger: true, .. } => pal.red.faded(0.55),
-        _ => pal.line2,
-    };
     let fill = depth.color(pal);
 
     let may_use_plate = matches!(kind,
@@ -222,14 +218,6 @@ pub(crate) fn float(
     if may_use_plate && depth == FloatDepth::Base && !plates.has_drawer() {
         scene.set_layer(LayerId::Overlay);
         let solid = matches!(kind, FloatKind::HostMenu { .. });
-        let tinted = matches!(kind, FloatKind::Toast { danger: true, .. });
-        let (top, bottom) = if solid {
-            (border, border)
-        } else if tinted {
-            (border, border.faded(0.4))
-        } else {
-            (pal.glass_border_top, pal.glass_border_bottom)
-        };
         plates.glass.push(GlassPlateSpec {
             rect: rect.snap(scene.dpr()),
             radius,
@@ -237,8 +225,8 @@ pub(crate) fn float(
             saturate: if pal.bg1.r < 128 { 1.5 } else { 1.6 },
             fill: pal.glass_fill.to_css(),
             solid_fill: fill.to_hex(),
-            border_top: top.to_css(),
-            border_bottom: bottom.to_css(),
+            border_top: pal.glass_border_top.to_css(),
+            border_bottom: pal.line2.to_css(),
             shadow_tier: tier,
             shadow_color: pal.shadow_float.to_css(),
             opacity: 1.0,
@@ -250,19 +238,21 @@ pub(crate) fn float(
         plates.record_float(scene, rect);
     }
 
-    let shadow = match kind {
-        FloatKind::Tooltip => None,
-        FloatKind::Toast { .. } => Some((6.0, 20.0)),
-        _ => Some(match tier {
-            ShadowTier::Menu => (8.0, 24.0),
-            ShadowTier::Panel => (16.0, 40.0),
-        }),
-    };
-    if let Some((y, blur)) = shadow {
+    if !matches!(kind, FloatKind::Tooltip) {
+        let (y, blur) = match tier {
+            ShadowTier::Menu => SHADOW_MENU,
+            ShadowTier::Panel => SHADOW_PANEL,
+        };
         scene.shadow(rect, radius, y, blur, pal.shadow_float);
     }
     scene.fill_rect(rect, fill, radius);
-    scene.stroke_rect(rect, border, 1.0, radius, false);
+    scene.stroke_rect(rect, pal.line2, HAIRLINE, radius, false);
+}
+
+pub(crate) fn raised_control(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, fill: Color, radius: f32) {
+    let (y, blur) = SHADOW_XS;
+    scene.shadow(rect, radius, y, blur, pal.shadow_float);
+    scene.fill_rect(rect, fill, radius);
 }
 
 pub(crate) fn dialog_shell(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, plates: &mut Plates) {

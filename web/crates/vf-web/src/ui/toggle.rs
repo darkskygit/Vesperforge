@@ -3,7 +3,7 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
-use crate::tokens::{Palette2026, R_CHIP, TypeRole, pointer_size};
+use crate::tokens::{DOT_STROKE, HAIRLINE, Palette2026, R_CHIP, TypeRole, pointer_size};
 
 use super::hit;
 
@@ -86,8 +86,8 @@ pub(crate) fn segmented_for_pointer(
     let t = (selected - lo as f32).clamp(0.0, 1.0);
     if let (Some(a), Some(b)) = (cells.get(lo), cells.get(hi)) {
         let thumb = Rect::new(a.x + (b.x - a.x) * t, track.y + 2.0, a.w + (b.w - a.w) * t, SEG_H - 4.0);
-        scene.fill_rect(thumb, surface.color(pal), R_CHIP - 2.0);
-        scene.stroke_rect(thumb, pal.line2, 1.0, R_CHIP - 2.0, false);
+        super::surface::raised_control(scene, pal, thumb, surface.color(pal), R_CHIP - 2.0);
+        scene.stroke_rect(thumb, pal.line2, HAIRLINE, R_CHIP - 2.0, false);
     }
     for (i, ((label, payload), cell)) in segments.iter().zip(&cells).enumerate() {
         let id = format!("{action}:{payload}");
@@ -129,13 +129,13 @@ pub(crate) fn switch(scene: &mut SceneBuilder, pal: &Palette2026, surface: Contr
         scene.fill_rect(track, pal.fg1.faded(on * opacity), SWITCH_H * 0.5);
     }
     if on < 1.0 {
-        scene.stroke_rect(track, pal.line2.faded((1.0 - on) * opacity), 1.0, SWITCH_H * 0.5, false);
+        scene.stroke_rect(track, pal.line2.faded((1.0 - on) * opacity), HAIRLINE, SWITCH_H * 0.5, false);
     }
     let knob_x = track.x + 2.0 + (SWITCH_W - 16.0) * on;
     let knob = Rect::new(knob_x, track.y + 2.0, 12.0, 12.0);
     scene.fill_rect(knob, pal.bg1.mix(surface.color(pal), on).faded(opacity), R_CHIP);
     if on < 1.0 {
-        scene.stroke_rect(knob, pal.line2.faded((1.0 - on) * opacity), 1.0, R_CHIP, false);
+        scene.stroke_rect(knob, pal.line2.faded((1.0 - on) * opacity), HAIRLINE, R_CHIP, false);
     }
 }
 
@@ -155,12 +155,12 @@ pub fn checkbox(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMo
             ICON_STROKE,
         );
     } else {
-        scene.stroke_rect(rect, outline.faded(a), 1.0, R_CHIP - 2.0, false);
+        scene.stroke_rect(rect, outline.faded(a), HAIRLINE, R_CHIP - 2.0, false);
     }
 }
 
 pub(crate) fn radio(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, checked: bool) {
-    scene.stroke_rect(rect, pal.fg3, 1.0, rect.w * 0.5, false);
+    scene.stroke_rect(rect, pal.fg3, DOT_STROKE, rect.w * 0.5, false);
     if checked {
         let center = rect.inset(4.0, 4.0);
         scene.fill_rect(center, pal.fg1, center.w * 0.5);
@@ -174,7 +174,7 @@ pub(crate) fn option_checkbox(scene: &mut SceneBuilder, pal: &Palette2026, rect:
         scene.icon(IconId::Check, Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
             pal.bg1, ICON_STROKE);
     } else {
-        scene.stroke_rect(rect, pal.line2, 1.0, radius, false);
+        scene.stroke_rect(rect, pal.line2, HAIRLINE, radius, false);
     }
 }
 

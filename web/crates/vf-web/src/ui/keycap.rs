@@ -64,7 +64,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, SceneBuilder, TextAlign};
 use vf_gpui::theme::Color;
 
-use crate::tokens::{Palette2026, R_CHIP, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, TypeRole};
 
 #[derive(Clone, Copy)]
 pub(crate) enum KeycapStyle {
@@ -91,7 +91,7 @@ pub(crate) fn keycap(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, te
     if matches!(style, KeycapStyle::Tooltip) {
         scene.fill_rect(rect, pal.well, radius);
     }
-    scene.stroke_rect(rect, line, 1.0, radius, false);
+    scene.stroke_rect(rect, line, HAIRLINE, radius, false);
     let tm = if action { TypeRole::Meta.metrics() } else { TypeRole::mono_meta() };
     scene.label(rect, text, ink, tm.size, !action, FontWeight::Regular, TextAlign::Center);
 }

@@ -11,7 +11,7 @@ use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
 use crate::tokens::{
-    PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
+    HAIRLINE, PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, button, button_face, hit, hit_styled, hit_with_tooltip, icon_button, meta_row, split_button};
@@ -1333,7 +1333,7 @@ fn render_prompt_block(
     let hit_id = format!("turn:prompt:{}", turn.node_id);
 
     scene.fill_rect(card, pal.bg2, R_CARD);
-    if inspected { scene.stroke_rect(card, pal.line3, 1.0, R_CARD, false); }
+    if inspected { scene.stroke_rect(card, pal.line3, HAIRLINE, R_CARD, false); }
     scene.push_hit(HitRegion {
         id: hit_id,
         rect: card,
@@ -1385,7 +1385,7 @@ fn render_prompt_block(
             }
             crate::ui::hit_with_tooltip(scene, r, "turn:attachment", format!("{}:{idx}", turn.node_id), crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
         }
-        scene.stroke_rect(r, pal.line, 1.0, R_CHIP, false);
+        scene.stroke_rect(r, pal.line, HAIRLINE, R_CHIP, false);
     }
 
     // The menu button and sibling switcher use adjacent touch targets.
@@ -1536,7 +1536,7 @@ fn render_sticky_prompt_bar(
 ) {
     let bar = Rect::new(stage.x, stage.y - push_up, stage.w, STICKY_HEADER_H);
     scene.fill_rect(bar, pal.bg1, 0.0);
-    scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, 1.0);
+    scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, HAIRLINE);
 
     let spine_x = axis_x - if narrow { 16.0 } else { SPINE_OFFSET_X } + 1.0;
     let cy = bar.y + bar.h * 0.5;
@@ -2026,7 +2026,6 @@ fn render_step(
                 let overlay_r = Rect::new(x, y, w, h);
                 scene.with_hits_inert(|scene| {
                     scene.fill_rect(overlay_r, pal.amber_bg.faded(collapse_t), R_CARD);
-                    scene.stroke_rect(overlay_r, pal.amber_line.faded(collapse_t), 1.0, R_CARD, false);
                 });
                 y += h;
             } else {
@@ -2230,7 +2229,8 @@ fn render_step_list(
     }
     let rail_h = y - 6.0 - (top + 2.0);
     if rail_h > 0.0 {
-        scene.fill_rect(Rect::new(axis_x + 5.0, top + 2.0, 1.0, rail_h), pal.line, 0.0);
+        let x = axis_x + 5.5;
+        scene.line(x, top + 2.0, x, top + 2.0 + rail_h, pal.line, crate::tokens::TREE_GUIDE_STROKE);
     }
     y
 }
@@ -2574,7 +2574,7 @@ fn render_tool_output(
     let h = 12.0 + (shown.len().max(1) as f32) * 20.0 + note_h;
     let card = Rect::new(x, y + 2.0, w, h);
     scene.fill_rect(card, pal.well, R_CHIP);
-    scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
+    scene.stroke_rect(card, pal.line, HAIRLINE, R_CHIP, false);
     scene.push_clip(card.inset(1.0, 1.0));
     let mut ly = card.y + 6.0;
     if tail && let Some(n) = &note {
@@ -2741,9 +2741,9 @@ fn render_job_card(
             }
             scene.pop_clip();
         }
-        scene.line(x, head.bottom(), head.right(), head.bottom(), pal.line, 1.0);
+        scene.line(x, head.bottom(), head.right(), head.bottom(), pal.line, HAIRLINE);
     }
-    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+    scene.stroke_rect(card, pal.line, HAIRLINE, R_CARD, false);
 
     let cy = y + 18.0;
     let mut right = head.right() - 11.0;
@@ -2850,7 +2850,7 @@ fn render_stream_card(
             let tail_h = if tail.is_empty() { 0.0 } else { 12.0 + (tail.len() as f32) * 20.0 };
             let card = Rect::new(x, y, w, head_h + tail_h);
             scene.fill_rect(card, pal.bg1, R_CARD);
-            scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+            scene.stroke_rect(card, pal.line, HAIRLINE, R_CARD, false);
 
             let cy = card.y + 18.0;
             scene.icon(IconId::Terminal, Rect::new(card.x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
@@ -2874,7 +2874,7 @@ fn render_stream_card(
             if tail_h > 0.0 {
                 let tail_r = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, tail_h - 1.0);
                 scene.fill_rect(tail_r, pal.well, 0.0);
-                scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
+                scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, HAIRLINE);
                 let start = scene.selectable_len();
                 for (idx, line) in tail.iter().take(5).enumerate() {
                     let line_start = scene.selectable_len();
@@ -2901,7 +2901,6 @@ fn render_stream_card(
             let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
             let card = Rect::new(x, y, w, 64.0 + reason_h);
             scene.fill_rect(card, pal.red_bg, R_CARD);
-            scene.stroke_rect(card, pal.red_line, 1.0, R_CARD, false);
 
             let hy = card.y + 8.0;
             scene.icon(IconId::Warning, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.red, ICON_STROKE);
@@ -2992,7 +2991,6 @@ fn render_stream_card(
             let card_h = 11.0 + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
             let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
-            scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
 
             let hy = card.y + 11.0;
             scene.icon(IconId::Shield, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.amber, ICON_STROKE);
@@ -3201,13 +3199,12 @@ fn render_stream_card(
                 let radius = R_CHIP + (R_CARD - R_CHIP) * collapse_t;
                 let card = Rect::new(x, y, w, h);
                 scene.with_hits_inert(|scene| {
-                    scene.fill_rect(card, pal.bg1.faded(collapse_t), radius);
+                    scene.fill_rect(card, pal.pause_card.faded(collapse_t), radius);
                     scene.push_clip(card);
                     let _ = crate::pause_card::render_ask_row(
                         scene, pal, measurer, data, x, y, w, false, 0.0,
                     );
                     scene.pop_clip();
-                    scene.stroke_rect(card, pal.amber_line.faded(collapse_t), 1.0, radius, false);
                 });
                 card.bottom()
             } else {
@@ -3317,7 +3314,7 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let two_sp = measurer.measure_width("  ", mono_tm.size, true);
     let box_r = Rect::new(x, y, w, layout.height);
     scene.fill_rect(box_r, bg, R_CHIP);
-    scene.stroke_rect(box_r, pal.line, 1.0, R_CHIP, false);
+    scene.stroke_rect(box_r, pal.line, HAIRLINE, R_CHIP, false);
     let start = scene.selectable_len();
     let mut ry = box_r.y + 6.0;
     for (i, (line, brk)) in layout.head_lines.iter().enumerate() {

@@ -1,3 +1,4 @@
+use crate::tokens::HAIRLINE;
 use serde::{Deserialize, Serialize};
 use vf_gpui::{
     boundary::PluginHealthState,
@@ -153,7 +154,7 @@ pub(crate) fn render_rail(
         bounds.right() - 1.0,
         top + 0.5,
         pal.line,
-        1.0,
+        HAIRLINE,
     );
     let mut row = Rect::new(bounds.x + 6.0, top + 1.0, bounds.w - 12.0, row_h);
     let safe_note_fits = state.safe_mode && plugins.iter().all(|entry| {
@@ -501,7 +502,7 @@ pub(crate) fn topbar(
         bar.right(),
         tab_head.bottom() - 0.5,
         pal.line,
-        1.0,
+        HAIRLINE,
     );
     (
         Rect {
@@ -1139,6 +1140,6 @@ fn divider(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect) {
         row.right(),
         row.bottom() - 0.5,
         pal.line,
-        1.0,
+        HAIRLINE,
     );
 }

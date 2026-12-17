@@ -275,14 +275,12 @@ pub fn render_launchpad(
             let chip_rect = Rect::new(sx, sy, chip_w, chip_h);
             let hit_id = format!("launchpad:starter:{idx}");
             let motion = scene.motion(&hit_id);
-            if motion.hover > 0.0 {
-                scene.fill_rect(chip_rect, pal.hover.faded(motion.hover), R_CHIP);
-            }
-            scene.stroke_rect(chip_rect, pal.line, 1.0, R_CHIP, false);
+            let fill = if team_selected { pal.sel } else {
+                pal.hover.mix(pal.card_well, motion.hover * f32::from(pal.hover.a) / 255.0)
+            };
+            scene.fill_rect(chip_rect, fill, R_CHIP);
             scene.mark_hit_styled(&hit_id);
             if team_selected {
-                scene.fill_rect(chip_rect, pal.sel, R_CHIP);
-                scene.stroke_rect(chip_rect, pal.line2, 1.0, R_CHIP, false);
                 scene.icon(IconId::X, Rect::new(chip_rect.right() - 18.0, chip_rect.y + (chip_rect.h - 12.0) * 0.5, 12.0, 12.0), pal.fg3, ICON_STROKE);
             }
 
@@ -329,8 +327,7 @@ pub fn render_launchpad(
     } else if !models.is_empty() {
         let bar_y = next_y + 29.5;
         let bar_rect = Rect::new(axis_x, bar_y, axis_w, 40.0);
-        scene.fill_rect(bar_rect, pal.bg1, R_CARD);
-        scene.stroke_rect(bar_rect, pal.line, 1.0, R_CARD, false);
+        scene.fill_rect(bar_rect, pal.card_well, R_CARD);
 
         let cols = models.len().min(3);
         let col_w = bar_rect.w / (cols as f32);
@@ -340,19 +337,15 @@ pub fn render_launchpad(
         for (i, model) in models.iter().take(3).enumerate() {
             let cell = Rect::new(bar_rect.x + (i as f32) * col_w, bar_rect.y, col_w, bar_rect.h);
             if i > 0 {
-                scene.line(cell.x, cell.y, cell.x, cell.bottom(), pal.line, 1.0);
+                scene.line(cell.x, cell.y, cell.x, cell.bottom(), pal.line, crate::tokens::HAIRLINE);
             }
             let hit_id = format!("launchpad:model:{}", model.id);
             let motion = scene.motion(&hit_id);
-            let inner = Rect::new(
-                cell.x + if i == 0 { 1.0 } else { 0.5 },
-                cell.y + 1.0,
-                cell.w - if i == 0 || i + 1 == cols { 1.5 } else { 1.0 },
-                cell.h - 2.0,
-            );
-            let cell_r = if i == 0 || i + 1 == cols { R_CARD - 1.0 } else { 0.0 };
+            let inner = cell.inset(2.0, 2.0);
+            let cell_r = R_CARD - 2.0;
             if model.selected {
-                scene.fill_rect(inner, pal.bg2, cell_r);
+                let fill = if pal.bg1.r < 128 { pal.float } else { pal.bg1 };
+                crate::ui::surface::raised_control(scene, pal, inner, fill, cell_r);
             } else if motion.hover > 0.0 {
                 scene.fill_rect(inner, pal.hover.faded(motion.hover), cell_r);
             }

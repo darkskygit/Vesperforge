@@ -25,7 +25,15 @@ pub const R_DECK_BTN: f32 = 8.0;
 pub const R_CARD: f32 = 10.0;
 pub const R_DECK: f32 = 14.0;
 pub const R_PILL: f32 = 999.0;
+pub const HAIRLINE: f32 = 0.5;
+pub(crate) const DOT_STROKE: f32 = 1.0;
+pub(crate) const TREE_GUIDE_STROKE: f32 = 1.0;
 pub(crate) const MARKER_RADIUS: f32 = 0.5;
+
+/// Offset and blur in logical pixels.
+pub(crate) const SHADOW_XS: (f32, f32) = (1.0, 3.0);
+pub(crate) const SHADOW_MENU: (f32, f32) = (2.0, 8.0);
+pub(crate) const SHADOW_PANEL: (f32, f32) = (6.0, 20.0);
 
 pub(crate) const fn capsule_radius(thickness: f32) -> f32 {
     thickness * 0.5
@@ -77,6 +85,9 @@ pub struct Palette2026 {
     pub bg0: Color,
     pub bg1: Color,
     pub bg2: Color,
+    pub pause_card: Color,
+    pub code_bg: Color,
+    pub card_well: Color,
     pub well: Color,
     pub control_well: Color,
     pub page_segmented_well: Color,
@@ -99,7 +110,6 @@ pub struct Palette2026 {
     pub amber: Color,
     pub amber_dot: Color,
     pub amber_bg: Color,
-    pub amber_line: Color,
     pub red: Color,
     pub red_bg: Color,
     pub red_line: Color,
@@ -113,7 +123,6 @@ pub struct Palette2026 {
     pub float: Color,
     pub float_2: Color,
     pub glass_border_top: Color,
-    pub glass_border_bottom: Color,
     pub syntax_k: Color,
     pub syntax_f: Color,
     pub syntax_n: Color,
@@ -146,6 +155,9 @@ impl Palette2026 {
             bg0: Color::rgb(0xF3, 0xF3, 0xF1),
             bg1: Color::rgb(0xFF, 0xFF, 0xFF),
             bg2: Color::rgb(0xF4, 0xF4, 0xF2),
+            pause_card: Color::rgb(0xEB, 0xEB, 0xE8),
+            code_bg: Color::rgba(0, 0, 0, 15),
+            card_well: Color::rgb(0xF4, 0xF4, 0xF2),
             well: Color::rgba(0, 0, 0, 5),
             control_well,
             page_segmented_well: control_well,
@@ -168,7 +180,6 @@ impl Palette2026 {
             amber: Color::rgb(0xB4, 0x53, 0x09),
             amber_dot: Color::rgb(0xD9, 0x77, 0x06),
             amber_bg: Color::rgba(217, 119, 6, 15),
-            amber_line: Color::rgba(217, 119, 6, 87),
             red: Color::rgb(0xC6, 0x28, 0x28),
             red_bg: Color::rgba(198, 40, 40, 12),
             red_line: Color::rgba(198, 40, 40, 71),
@@ -177,12 +188,11 @@ impl Palette2026 {
             del_bg: Color::rgba(198, 40, 40, 20),
             scrim: Color::rgba(0, 0, 0, 18),
             shadow_deck: Color::rgba(0, 0, 0, 36),
-            shadow_float: Color::rgba(0, 0, 0, 64),
+            shadow_float: Color::rgba(0, 0, 0, 28),
             glass_fill: Color::rgba(252, 252, 251, 250),
             float: Color::rgb(252, 252, 251),
             float_2: Color::rgb(252, 252, 251),
             glass_border_top: line2,
-            glass_border_bottom: line2,
             syntax_k: Color::rgb(0x7A, 0x3F, 0xC4),
             syntax_f: Color::rgb(0x1F, 0x5F, 0xBF),
             syntax_n: Color::rgb(0xA2, 0x5B, 0x00),
@@ -201,6 +211,9 @@ impl Palette2026 {
             bg0: Color::rgb(0x0E, 0x0F, 0x11),
             bg1: Color::rgb(0x15, 0x16, 0x18),
             bg2: Color::rgb(0x1D, 0x1E, 0x21),
+            pause_card: Color::rgb(0x27, 0x29, 0x2D),
+            code_bg: Color::rgba(255, 255, 255, 18),
+            card_well: Color::rgb(0x1F, 0x21, 0x24),
             well: Color::rgba(0, 0, 0, 41),
             control_well: Color::rgba(0, 0, 0, 41),
             page_segmented_well: Color::rgba(0, 0, 0, 166),
@@ -223,7 +236,6 @@ impl Palette2026 {
             amber: Color::rgb(0xE3, 0xB3, 0x41),
             amber_dot: Color::rgb(0xE3, 0xB3, 0x41),
             amber_bg: Color::rgba(227, 179, 65, 18),
-            amber_line: Color::rgba(227, 179, 65, 82),
             red: Color::rgb(0xF4, 0x70, 0x67),
             red_bg: Color::rgba(244, 112, 103, 18),
             red_line: Color::rgba(244, 112, 103, 82),
@@ -237,7 +249,6 @@ impl Palette2026 {
             float: Color::rgb(46, 48, 52),
             float_2: Color::rgb(58, 60, 64),
             glass_border_top: Color::rgba(255, 255, 255, 56),
-            glass_border_bottom: Color::rgba(255, 255, 255, 13),
             syntax_k: Color::rgb(0xC2, 0x97, 0xFF),
             syntax_f: Color::rgb(0x8A, 0xB4, 0xFF),
             syntax_n: Color::rgb(0xE3, 0xB3, 0x41),

@@ -5,7 +5,7 @@ use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::lightbox::{ViewerItem, truncate_middle_with};
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TOUCH_TARGET, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TOUCH_TARGET, TypeRole};
 use crate::ui::{ButtonHit, ButtonKind, ControlSurface, META_GAP, MetaOverflow, hit::hit_id, hit_styled, icon_button, meta_row,
     segmented_for_pointer, segmented_width_for_pointer};
 use crate::ui::surface::FloatDepth;
@@ -30,7 +30,7 @@ pub(crate) fn framed_thumb_contain(
         scene.text(rect.x + (rect.w - width) * 0.5, rect.y + (rect.h - tm.line_height) * 0.5,
             text, vf_gpui::theme::Color::rgb(255, 255, 255), tm.size, tm.line_height, tm.mono, weight, false, None);
     }
-    scene.stroke_rect(rect, pal.line, 1.0, R_CHIP, false);
+    scene.stroke_rect(rect, pal.line, HAIRLINE, R_CHIP, false);
 }
 
 fn thumbnail(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>, cover: bool) {

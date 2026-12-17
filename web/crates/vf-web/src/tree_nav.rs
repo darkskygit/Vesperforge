@@ -10,8 +10,10 @@ use vf_harness_proto::tree::NodeKind;
 use crate::app::VfWebApp;
 use crate::bridge::tree;
 use crate::ui::{ControlSurface, SWITCH_W, segmented_for_pointer, segmented_width_for_pointer, switch};
-use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
+use crate::tokens::{DOT_STROKE, HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, match_label, match_spans};
+
+const TREE_BRANCH_STROKE: f32 = 1.5;
 
 #[derive(Clone)]
 pub(crate) struct TreeSnapshot {
@@ -131,7 +133,7 @@ pub(crate) fn render(
         scene.push_anchor(anchor);
     }
     let body_y = top + header_h + error_h;
-    scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, 1.0);
+    scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, HAIRLINE);
     if let Some(error) = &panel.error {
         text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0, false);
         let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
@@ -177,13 +179,13 @@ pub(crate) fn render(
         let color = if row.active { pal.fg1 } else { pal.fg3 };
         if !flat {
             for depth in row.ancestor_depths().take(max_depth) {
-                scene.line(spine(depth), r.y, spine(depth), r.bottom(), if depth == 0 { pal.line3 } else { pal.line2 }, 1.5);
+                scene.line(spine(depth), r.y, spine(depth), r.bottom(), if depth == 0 { pal.line3 } else { pal.line2 }, TREE_BRANCH_STROKE);
             }
             let start = row.depth > 0 && row.line == Some(row.id);
             let continues = rows.get(i + 1).is_some_and(|next| next.depth > row.depth || next.line == row.line);
-            if start { scene.line(spine(row.depth - 1), cy, nx, cy, pal.line2, 1.5); }
+            if start { scene.line(spine(row.depth - 1), cy, nx, cy, pal.line2, TREE_BRANCH_STROKE); }
             scene.line(nx, if start { cy } else { r.y }, nx, if continues { r.bottom() } else { cy },
-                if row.active { pal.line3 } else { pal.line2 }, 1.5);
+                if row.active { pal.line3 } else { pal.line2 }, TREE_BRANCH_STROKE);
         }
         // The steps and the reply of a turn sit one level in from its prompt.
         let nx = if row.inner && !flat { nx + 16.0 } else { nx };
@@ -192,7 +194,7 @@ pub(crate) fn render(
             scene.icon(if open { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(nx - 5.5, cy - 5.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
         } else if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) && !row.inner {
             // A summary replaced everything above it, so it reads as a divider, not a reply.
-            scene.line(nx - 6.0, cy, nx + 6.0, cy, color, 1.5);
+            scene.line(nx - 6.0, cy, nx + 6.0, cy, color, TREE_BRANCH_STROKE);
         } else if row.kind == NodeKind::User {
             if row.fork {
                 scene.path(&PathData::new().move_to(nx, cy - 4.5).line_to(nx + 4.5, cy)
@@ -200,7 +202,7 @@ pub(crate) fn render(
             } else {
                 let dot = Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0);
                 if row.active { scene.fill_rect(dot, color, crate::tokens::capsule_radius(7.0)); }
-                else { scene.stroke_rect(dot, color, 1.0, crate::tokens::capsule_radius(7.0), false); }
+                else { scene.stroke_rect(dot, color, DOT_STROKE, crate::tokens::capsule_radius(7.0), false); }
             }
         } else {
             scene.icon(if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { IconId::Handoff }
@@ -289,7 +291,7 @@ pub(crate) fn render(
     if let Some(p) = preview.filter(|_| footer) {
         let top = rect.bottom() - footer_h;
         let alpha = if stale { 0.45 } else { 1.0 };
-        scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, 1.0);
+        scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, HAIRLINE);
         let turns = match (p.leaves_turns, p.joins_other_line) {
             (0, false) => {
                 let mut abandoned = app.state.active_branch_path().into_iter()

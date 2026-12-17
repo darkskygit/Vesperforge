@@ -6,7 +6,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::deck::DeckMenu;
 use crate::launchpad::{ModelResidency, draw_half_dot};
 use vf_harness_proto::session::SpeedTotals;
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, icon_button};
 use crate::ui::{block_hits, hit};
 
@@ -228,7 +228,7 @@ pub(crate) fn render_model_menu(
     if let (Some(text), Some((used, limit))) = (footer, menu.wired) {
         let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
         let cy = rr.y + row_h * 0.5;
-        scene.fill_rect(Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, 1.0), pal.line, 0.0);
+        scene.line(rr.x + 8.0, rr.y, rr.right() - 8.0, rr.y, pal.line, HAIRLINE);
         let bar = Rect::new(rr.x + 8.0, cy - 2.0, 36.0, 4.0);
         let frac = (used as f32 / limit.max(1) as f32).clamp(0.0, 1.0);
         crate::ui::input::number_readout(scene, pal, bar, frac, &text);
@@ -289,11 +289,11 @@ pub(crate) fn render_deck_menu(
             crate::menu::menu_row_hover(scene, pal, row, &id);
         } else if i > 0 && !item.disabled {
             // A read-only fact sits under a rule, apart from the choices above it.
-            scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
+            scene.line(row.x + 8.0, row.y, row.right() - 8.0, row.y, pal.line, HAIRLINE);
         }
         let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
         if external_toggle {
-            scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
+            scene.line(row.x + 8.0, row.y, row.right() - 8.0, row.y, pal.line, HAIRLINE);
             crate::ui::toggle::switch(scene, pal, crate::ui::ControlSurface::Float(FloatDepth::Base), row.right() - 8.0, cy,
                 if item.checked { 1.0 } else { 0.0 }, 1.0);
         } else if item.checked {
@@ -416,9 +416,9 @@ fn draw_context_popover(
         }
         scene.mark_hit_styled(&id);
         if ctx.pending == Some(val) && !active {
-            scene.stroke_rect(pr, pal.fg3, 1.0, R_CHIP, true);
+            scene.stroke_rect(pr, pal.fg3, HAIRLINE, R_CHIP, true);
         } else {
-            scene.stroke_rect(pr, pal.line, 1.0, R_CHIP, false);
+            scene.stroke_rect(pr, pal.line, HAIRLINE, R_CHIP, false);
         }
         let lbl = format!("{val}%");
         let lw = measurer.measure_width(&lbl, meta_tm.size, true);

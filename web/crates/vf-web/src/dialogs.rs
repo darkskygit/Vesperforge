@@ -1,4 +1,4 @@
-use crate::tokens::{Palette2026, R_CARD};
+use crate::tokens::{HAIRLINE, Palette2026, R_CARD};
 use crate::ui::button::{ButtonHit, ButtonKind, button, button_face, button_progress, focus_ring};
 use std::collections::VecDeque;
 
@@ -894,7 +894,7 @@ fn render_trust_body(
     };
     let tier_w = measurer.measure_width(tier_label, xs.size, false) + 4.0 * u;
     let tier_rect = Rect::new(bx, y, tier_w, 20.0);
-    scene.stroke_rect(tier_rect, tier_border, 1.0, R_CARD, false);
+    scene.stroke_rect(tier_rect, tier_border, HAIRLINE, R_CARD, false);
     scene.text(
         tier_rect.x + 2.0 * u,
         tier_rect.y + 2.0,

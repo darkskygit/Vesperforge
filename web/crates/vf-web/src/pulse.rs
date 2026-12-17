@@ -5,7 +5,7 @@ use vf_gpui::scene::{FontWeight, HitHoverStyle, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{HRow, PULSE_GAP, PULSE_PAD_X, PULSE_PH_GAP, SPINNER_BOX, SPINNER_R, STAGE_TRACK_W};
-use crate::tokens::{PULSE_BAR_H, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{HAIRLINE, PULSE_BAR_H, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, Keycaps, button_face, hit_styled};
 
 /// 6 Pulse Bar states (`r2-fable-unified.md` §1.2 & `2026-deck-states-light.png`) plus Team pulse.
@@ -246,7 +246,7 @@ pub fn render_pulse_bar(
         rect.right(),
         rect.bottom() - 0.5,
         pal.line,
-        1.0,
+        HAIRLINE,
     );
 
     let ui_tm = TypeRole::Ui.metrics();

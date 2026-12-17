@@ -6,7 +6,7 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::events::BtwFrame;
 
-use crate::tokens::{Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
+use crate::tokens::{HAIRLINE, Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
 use crate::ui::{block_hits, hit_with_tooltip};
 
 /// Space between the card and the Deck top, and between the card and the stream end.
@@ -318,7 +318,7 @@ pub(crate) fn draw_card(
     // bottom while more text waits below.
     let max_scroll = (content_height(measurer, card, rect.w) - (rect.h - HEAD_H)).max(0.0);
     if scroll_y > 0.5 {
-        scene.line(rect.x + 1.0, body.y + 0.5, rect.right() - 1.0, body.y + 0.5, pal.line, 1.0);
+        scene.line(rect.x + 1.0, body.y + 0.5, rect.right() - 1.0, body.y + 0.5, pal.line, HAIRLINE);
     }
     if scroll_y < max_scroll - 0.5 {
         let fade = Rect::new(body.x, body.bottom() - FADE_H, body.w, FADE_H);

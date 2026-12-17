@@ -12,7 +12,7 @@ use crate::app::VfWebApp;
 use crate::bridge::turn_detail::{self, Detail, OutputLines, TurnInspector};
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, RightStageMetrics};
 use crate::stream::{format_duration_ms, format_receipt_duration, tool_icon};
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{MetaOverflow, format_clock, hit, hit_with_tooltip, meta_row};
 
 enum Content<'a> {
@@ -197,7 +197,7 @@ impl Draw<'_> {
         let limit = (self.measure.measure_width(longest, tm.size, true) + 24.0 - w).max(0.0);
         self.horizontal.insert(name.to_owned(), limit);
         self.scene.fill_rect(rect, self.pal.well, R_CHIP);
-        self.scene.stroke_rect(rect, self.pal.line, 1.0, R_CHIP, false);
+        self.scene.stroke_rect(rect, self.pal.line, HAIRLINE, R_CHIP, false);
         self.scene.push_hit(HitRegion {
             id: format!("detail:well:{name}"),
             rect,
@@ -260,7 +260,7 @@ impl Draw<'_> {
 
     fn section(&mut self, rect: Rect, name: &str, count: usize) {
         self.scene.fill_rect(rect, self.pal.bg1, 0.0);
-        self.scene.line(rect.x, rect.bottom() - 0.5, rect.right(), rect.bottom() - 0.5, self.pal.line, 1.0);
+        self.scene.line(rect.x, rect.bottom() - 0.5, rect.right(), rect.bottom() - 0.5, self.pal.line, HAIRLINE);
         let y = rect.y + (rect.h - 16.0) / 2.0;
         let count_x = rect.x + self.measure.measure_weighted(name, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
         for (x, text, mono) in [(rect.x, name.to_owned(), false), (count_x, count.to_string(), true)] {
@@ -474,7 +474,7 @@ pub(crate) fn render(
             d.button(r, icon, action, &turn.to_string(), tip, action == "detail:copy" || !app.run_busy());
         }
     }
-    d.scene.line(head.x, body_top - 0.5, head.right(), body_top - 0.5, pal.line, 1.0);
+    d.scene.line(head.x, body_top - 0.5, head.right(), body_top - 0.5, pal.line, HAIRLINE);
     d.scene.push_clip(bounds);
     let x = bounds.x + 17.0;
     let w = (bounds.w - 34.0).max(0.0);

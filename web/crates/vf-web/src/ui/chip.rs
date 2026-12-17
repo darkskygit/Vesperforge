@@ -3,7 +3,7 @@ use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{CHIP_GAP, ICON_BOX_16};
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
+use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, RectExt, TypeRole};
 
 pub(crate) const CHIP_H: f32 = 22.0;
 
@@ -22,11 +22,7 @@ pub(crate) fn chip(
         ChipTone::Warning => (pal.amber_bg, pal.amber),
     };
     scene.fill_rect(rect, fill, R_CHIP);
-    let mut x = rect.x + 5.0;
-    if matches!(tone, ChipTone::Warning) {
-        scene.stroke_rect(rect, pal.amber_line, 1.0, R_CHIP, false);
-        x = rect.x + 9.0;
-    }
+    let mut x = rect.x + if matches!(tone, ChipTone::Warning) { 9.0 } else { 5.0 };
     if let Some(icon) = leading {
         let icon_x = if text.is_empty() { rect.x + (rect.w - ICON_BOX_16) * 0.5 } else { x };
         let icon_y = rect.y + (rect.h - ICON_BOX_16) * 0.5;
@@ -116,6 +112,6 @@ pub(crate) fn chip_frame(
     } else if motion.hover > 0.0 {
         scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
     }
-    scene.stroke_rect(rect, pal.line, 1.0, R_CHIP, false);
+    scene.stroke_rect(rect, pal.line, HAIRLINE, R_CHIP, false);
     scene.mark_hit_styled(id);
 }

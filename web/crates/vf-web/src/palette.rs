@@ -11,7 +11,7 @@ use vf_harness_proto::search::{SearchHitKind, SearchHitView, SearchIndexStatus, 
 use vf_harness_proto::tree::NodeKind;
 
 use crate::tokens::{
-    NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
+    HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
     format_relative_time, truncate_end,
 };
 use crate::ui::{Keycaps, MetaOverflow, block_hits, hit, match_label, match_spans, meta_row};
@@ -536,7 +536,7 @@ fn draw_preview(
     strip: Rect,
     now_ms: u64,
 ) {
-    scene.line(strip.x, strip.y - 0.5, strip.right(), strip.y - 0.5, pal.line, 1.0);
+    scene.line(strip.x, strip.y - 0.5, strip.right(), strip.y - 0.5, pal.line, HAIRLINE);
     let lbl_tm = TypeRole::Meta.metrics();
     let ui_tm = TypeRole::Ui.metrics();
     let x = strip.x + 16.0;
@@ -698,7 +698,7 @@ pub(crate) fn render_omni_palette(
 
     // Search input header (`48px`)
     let head = Rect::new(rect.x, rect.y, rect.w, 48.0);
-    scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, 1.0);
+    scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, HAIRLINE);
     let cy = head.y + head.h * 0.5;
 
     let meta_tm = TypeRole::mono_meta();

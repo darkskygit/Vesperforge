@@ -9,7 +9,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::sessions::{RowEnd, SessionListView};
 use crate::state::{ClientState, SessionStatus, SessionSummary, abbreviate_home};
 use crate::tokens::{
-    NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
+    HAIRLINE, NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
     format_relative_time,
 };
 use crate::ui::{Keycaps, block_hits};
@@ -71,7 +71,7 @@ pub fn render_run_rail(
         rect.right() - 0.5,
         rect.bottom(),
         pal.line,
-        1.0,
+        HAIRLINE,
     );
     block_hits(scene, rect, "rail:bg");
 

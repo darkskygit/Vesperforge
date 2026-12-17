@@ -2,7 +2,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, pointer_size, truncate_end};
+use crate::tokens::{HAIRLINE, TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::status::{STATUS_DOT_W, StatusDot, status_dot};
 use crate::ui::{ButtonHit, ButtonKind, icon_button};
 use crate::ui::{hit::hit_id, label};
@@ -320,17 +320,20 @@ pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, measure: &
     }
 }
 
-pub(crate) fn workbench_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
-    scene.stroke_rect(rect.inset(0.5, 0.5), pal.line2, 1.0, R_CARD - 0.5, false);
+pub(crate) fn workbench_card(scene: &mut SceneBuilder, start: &vf_gpui::scene::SceneCheckpoint,
+    pal: &Palette2026, rect: Rect) {
+    scene.fill_rect_before(start, rect, pal.card_well, R_CARD);
 }
 
 pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, cover: bool, selected: bool) {
     scene.fill_rect(rect, pal.well, R_CARD);
     if cover { scene.image_cover(hash, rect, R_CARD); }
     else { scene.image_contain(hash, rect, R_CARD); }
-    let width = if selected { 2.0 } else { 1.0 };
-    scene.stroke_rect(rect.inset(width * 0.5, width * 0.5), if selected { pal.fg1 } else { pal.line },
-        width, R_CARD - width * 0.5, false);
+    if selected {
+        scene.stroke_rect(rect.inset(1.0, 1.0), pal.fg1, 2.0, R_CARD - 1.0, false);
+    } else {
+        scene.stroke_rect(rect, pal.line, HAIRLINE, R_CARD, false);
+    }
 }
 
 pub(crate) fn tile_action_plate(scene: &mut SceneBuilder, face: Rect) {
@@ -491,12 +494,12 @@ pub(crate) fn choice_pills(scene: &mut SceneBuilder, pal: &Palette2026, measure:
 }
 
 pub(crate) fn workbench_divider(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
-    scene.line(rect.x, rect.y, rect.x, rect.bottom(), pal.line, 1.0);
+    scene.line(rect.x, rect.y, rect.x, rect.bottom(), pal.line, HAIRLINE);
 }
 
 pub(crate) fn workbench_footer(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
     scene.fill_rect(rect, pal.bg1, 0.0);
-    scene.line(rect.x, rect.y + 0.5, rect.right(), rect.y + 0.5, pal.line, 1.0);
+    scene.line(rect.x, rect.y + 0.5, rect.right(), rect.y + 0.5, pal.line, HAIRLINE);
 }
 
 pub(crate) fn workbench_copy(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, detail: &str) {
@@ -539,21 +542,23 @@ pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026,
 }
 
 pub(crate) fn workbench_notice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
-    tone: vf_harness_proto::view::NoticeTone) {
+    tone: vf_harness_proto::view::NoticeTone, copy_h: f32, text: &str, detail: &str) {
     use vf_harness_proto::view::NoticeTone;
-    let (fill, line) = match tone {
-        NoticeTone::Info => (pal.well, pal.line),
-        NoticeTone::Warning => (pal.amber_bg, pal.amber_line),
-        NoticeTone::Error => (pal.red_bg, pal.red_line),
+    let (fill, icon, ink) = match tone {
+        NoticeTone::Info => (pal.well, IconId::Chat, pal.fg2),
+        NoticeTone::Warning => (pal.amber_bg, IconId::Warning, pal.amber),
+        NoticeTone::Error => (pal.red_bg, IconId::X, pal.red),
     };
     scene.fill_rect(rect, fill, R_CARD);
-    scene.stroke_rect(rect, line, 1.0, R_CARD, false);
+    scene.icon(icon, Rect::new(rect.x + 12.0, rect.y + 14.0, 16.0, 16.0), ink, ICON_STROKE);
+    workbench_copy(scene, pal, Rect::new(rect.x + 36.0, rect.y + 12.0, (rect.w - 48.0).max(0.0), copy_h),
+        text, detail);
 }
 
 pub(crate) fn workbench_indent(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, depth: u64) {
     for i in 0..depth {
         let x = rect.x + i as f32 * 14.0 + 5.0;
-        scene.line(x, rect.y, x, rect.bottom(), pal.line, 1.0);
+        scene.line(x, rect.y, x, rect.bottom(), pal.line, TREE_GUIDE_STROKE);
     }
 }
 

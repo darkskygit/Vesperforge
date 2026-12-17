@@ -3382,17 +3382,19 @@ fn signout_keeps_draft_and_fences_stream() {
     assert_eq!(theme_proj["kind"], "set_theme");
     assert_eq!(theme_proj["preference"], "dark");
 
-    let mut glass_intents = Vec::new();
-    app.handle_hit_action("ring0:set_glass", "solid", &mut glass_intents);
-    assert_eq!(
-        app.state.glass_preference,
-        crate::state::GlassPreference::Solid
-    );
-    let glass_proj = glass_intents[0]
-        .project(&mut app.state)
-        .unwrap_or_else(|e| panic!("project glass: {e}"));
-    assert_eq!(glass_proj["kind"], "set_glass");
-    assert_eq!(glass_proj["mode"], "solid");
+    use crate::state::GlassPreference;
+    assert_eq!(app.state.glass_preference, GlassPreference::Solid);
+    for (mode, preference) in [("auto", GlassPreference::Auto), ("solid", GlassPreference::Solid)] {
+        let mut glass_intents = Vec::new();
+        app.handle_hit_action("ring0:set_glass", mode, &mut glass_intents);
+        assert_eq!(app.state.glass_preference, preference);
+        assert_eq!(glass_intents.len(), 1);
+        let glass_proj = glass_intents[0]
+            .project(&mut app.state)
+            .unwrap_or_else(|e| panic!("project glass: {e}"));
+        assert_eq!(glass_proj["kind"], "set_glass");
+        assert_eq!(glass_proj["mode"], mode);
+    }
 
     // 3. Sign out preserves the active composer draft and fences stale SSE events.
     app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -5193,10 +5195,18 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
             .find(|r| r.action == "topbar:danger_badge")
             .expect("narrow danger badge exists");
         assert_eq!((danger.rect.w, danger.rect.h), (44.0, 44.0));
-        assert!(frame.scene.commands.iter().any(|c| matches!(
+        let wash = crate::tokens::Palette2026::light().amber_bg.to_css();
+        let face = frame.scene.commands.iter().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. }
+                if rect.w == 28.0 && rect.h == 22.0 && *color == wash
+                    && danger.rect.contains(rect.x, rect.y) => Some(*rect),
+            _ => None,
+        }).expect("the icon-only wash stays compact inside the touch target");
+        assert!(frame.scene.commands.iter().all(|c| !matches!(
             c, vf_gpui::scene::DrawCommand::StrokeRect { rect, .. }
-                if rect.w == 28.0 && rect.h == 22.0 && danger.rect.contains(rect.x, rect.y)
-        )), "the icon-only face stays compact inside the touch target");
+                if rect.w >= face.w - 1.0 && rect.h >= face.h - 1.0
+                    && face.contains(rect.x, rect.y) && face.contains(rect.right(), rect.bottom())
+        )), "the warning wash has no outline");
         assert!(
             !frame.scene.commands.iter().any(|c| matches!(
                 c,
@@ -7589,11 +7599,16 @@ fn host_menu_sign_in_label_narrow_plugin_hash_and_no_trailing_separator() {
         !narrow_texts.iter().any(|t| t.contains("abcdef1")),
         "390 px plugin row hides content hash: {narrow_texts:?}"
     );
+    let plugins_y = narrow_frame.scene.overlay.iter().find_map(|cmd| match cmd {
+        vf_gpui::scene::DrawCommand::Text { text, y, .. } if text == "Plugins" => Some(*y),
+        _ => None,
+    }).expect("plugin group has a heading");
     let line_count = narrow_frame
         .scene
         .overlay
         .iter()
-        .filter(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Line { .. }))
+        .filter(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Line { y1, y2, .. }
+            if *y1 > plugins_y && y1 == y2))
         .count();
     assert_eq!(line_count, 0, "single last plugin row has no trailing separator line");
 }

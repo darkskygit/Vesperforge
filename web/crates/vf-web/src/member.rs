@@ -1,3 +1,4 @@
+use crate::tokens::HAIRLINE;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
@@ -63,7 +64,7 @@ impl MemberView {
             rect.x + rect.w,
             rect.y + rect.h - 1.0,
             theme.color(mode, "sep"),
-            1.0,
+            HAIRLINE,
         );
 
         let cy = rect.y + rect.h * 0.5;

@@ -240,22 +240,7 @@ pub(crate) fn render_bento_strip(
             card_h,
         );
         let id = format!("team:peek:{}", card.session_uid);
-        let hovered = scene.motion(&id).hover > 0.0;
-        scene.fill_rect(rect, if card.selected { pal.bg2 } else { pal.bg1 }, R_CARD);
-        scene.stroke_rect(
-            rect,
-            if card.selected {
-                pal.line3
-            } else if hovered {
-                pal.line2
-            } else {
-                pal.line
-            },
-            1.0,
-            R_CARD,
-            false,
-        );
-        scene.mark_hit_styled(&id);
+        bento_face(scene, pal, rect, &id, card.selected);
         hit_with_tooltip(
             scene,
             rect,
@@ -328,12 +313,20 @@ pub(crate) fn render_bento_strip(
     }
     if overflow {
         let rect = Rect::new(x + 3.0 * (card_w + gap), y + card_h + gap, card_w, card_h);
-        scene.fill_rect(rect, pal.bg1, R_CARD);
-        scene.stroke_rect(rect, pal.line, 1.0, R_CARD, false);
+        bento_face(scene, pal, rect, "inspector:tab:team", false);
         more(scene, pal, rect, count - visible);
     }
     scene.pop_clip();
     y + height + 18.0
+}
+
+fn bento_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str, selected: bool) {
+    let fill = if selected { pal.sel } else {
+        let hover = scene.motion(id).hover;
+        pal.hover.mix(pal.card_well, hover * f32::from(pal.hover.a) / 255.0)
+    };
+    scene.fill_rect(rect, fill, R_CARD);
+    scene.mark_hit_styled(id);
 }
 
 fn more(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, count: usize) {
@@ -376,11 +369,8 @@ pub(crate) fn render_sticky(
     let axis = Rect::new(x, stage.y, width, height);
     scene.fill_rect(bar, pal.bg1, 0.0);
     block_hits(scene, bar, "team:sticky_surface");
-    scene.fill_rect(
-        Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0),
-        pal.line,
-        0.0,
-    );
+    let edge = bar.bottom() - crate::tokens::HAIRLINE;
+    scene.line(bar.x, edge, bar.right(), edge, pal.line, crate::tokens::HAIRLINE);
     scene.push_clip(axis);
     if narrow {
         scroll_hit(scene, axis);

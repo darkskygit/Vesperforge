@@ -69,7 +69,7 @@ let contentCommands = [];
 let overlayCommands = [];
 let contentHasImages = false;
 let overlayHasImages = false;
-let glassMode = "auto";
+let glassMode = "solid";
 let themePreference = "system";
 
 function effectiveDark() {

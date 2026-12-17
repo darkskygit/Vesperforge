@@ -12,7 +12,7 @@ use vf_harness_proto::review::{
 };
 
 use crate::inspector::ChangedFileSummary;
-use crate::tokens::{M_ENTER, M_EXIT, Palette2026, R_CARD, RectExt, TypeRole};
+use crate::tokens::{DOT_STROKE, HAIRLINE, M_ENTER, M_EXIT, Palette2026, R_CARD, RectExt, TypeRole};
 use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, button_face, icon_button};
 use crate::ui::{hit, inert_with_tooltip};
 
@@ -354,7 +354,7 @@ pub fn draw_gutter_dot(
     let cy = row_y + row_h * 0.5;
     let dot = Rect::new(gutter_x + 3.0, cy - 3.0, 6.0, 6.0);
     if steered {
-        scene.stroke_rect(dot, color, 1.0, crate::tokens::capsule_radius(6.0), false);
+        scene.stroke_rect(dot, color, DOT_STROKE, crate::tokens::capsule_radius(6.0), false);
     } else {
         scene.fill_rect(dot, color, crate::tokens::capsule_radius(6.0));
     }
@@ -437,11 +437,11 @@ pub fn draw_card(
         scene.fill_rect(rect, pal.hover, radius);
     }
     if rounded {
-        scene.stroke_rect(rect, pal.line, 1.0, radius, false);
+        scene.stroke_rect(rect, pal.line, HAIRLINE, radius, false);
     } else {
-        scene.line(rect.x, rect.y + 0.5, rect.right(), rect.y + 0.5, pal.line, 1.0);
+        scene.line(rect.x, rect.y + 0.5, rect.right(), rect.y + 0.5, pal.line, HAIRLINE);
         let full_bottom = rect.y + layout.h - 0.5;
-        scene.line(rect.x, full_bottom, rect.right(), full_bottom, pal.line, 1.0);
+        scene.line(rect.x, full_bottom, rect.right(), full_bottom, pal.line, HAIRLINE);
     }
     let bar_inset = if rounded { R_CARD * 0.5 } else { 1.0 };
     scene.fill_rect(

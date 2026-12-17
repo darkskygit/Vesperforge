@@ -25,7 +25,7 @@ pub(crate) fn status_dot(scene: &mut SceneBuilder, pal: &Palette2026, x: f32, cy
             return;
         }
         StatusDot::Inactive => {
-            scene.stroke_rect(rect.inset(0.5, 0.5), pal.fg3, 1.0, radius - 0.5, false);
+            scene.stroke_rect(rect, pal.fg3, crate::tokens::DOT_STROKE, radius, false);
             return;
         }
         StatusDot::Attention => pal.amber_dot,

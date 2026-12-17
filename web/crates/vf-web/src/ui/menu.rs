@@ -25,7 +25,7 @@ pub fn menu_row_hover(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect, id
 
 /// Draws a separator in the menu `r` at `y` and returns the y below it.
 pub fn menu_separator(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, y: f32) -> f32 {
-    scene.fill_rect(Rect::new(r.x + 8.0, y + 4.0, r.w - 16.0, 1.0), pal.line, 0.0);
+    scene.line(r.x + 8.0, y + 4.0, r.right() - 8.0, y + 4.0, pal.line, crate::tokens::HAIRLINE);
     y + MENU_SEP_H
 }
 

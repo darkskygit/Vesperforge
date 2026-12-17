@@ -1,3 +1,4 @@
+use crate::tokens::HAIRLINE;
 use crate::ui::button::{ButtonHit, ButtonKind, button, icon_button};
 use crate::ui::status::{StatusDot, status_dot};
 use crate::ui::surface::{FloatDepth, FloatKind, Plates, float};
@@ -548,7 +549,7 @@ fn draw_host_menu(
         for (row_idx, rec) in list.iter().enumerate() {
             cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene, plates);
             if !(is_last_group && row_idx + 1 == list.len()) {
-                scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, 1.0);
+                scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, HAIRLINE);
             }
         }
     }
@@ -1146,7 +1147,7 @@ pub fn render_reload_strip(
                 strip.x + strip.w,
                 strip.y + strip.h - 1.0,
                 theme.color(mode, "sep"),
-                1.0,
+                HAIRLINE,
             );
             scene.icon(
                 IconId::CheckCircle,
@@ -1265,7 +1266,7 @@ pub fn render_reload_strip(
     scene.stroke_rect(
         det_rect,
         theme.color(mode, "sep"),
-        1.0,
+        HAIRLINE,
         geom.capsule(det_rect.h),
         false,
     );
@@ -1430,7 +1431,7 @@ pub fn render_reload_strip(
         bounds.x + bounds.w,
         bounds.y + total_h - 1.0,
         theme.color(mode, "sep"),
-        1.0,
+        HAIRLINE,
     );
     total_h
 }

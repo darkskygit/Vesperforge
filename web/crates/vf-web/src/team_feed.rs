@@ -11,7 +11,7 @@ use crate::app::team::{TeamMainEntry, TeamState};
 use crate::state::ClientState;
 use crate::stream::{StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
 use crate::tokens::{
-    PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
+    HAIRLINE, PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
 use crate::ui::{format_clock, hit, hit_with_tooltip};
 use vf_harness_proto::team::{TeamDiffStats, TeamPostView};
@@ -903,14 +903,7 @@ fn question(
     let h = h - (h - 24.0 - prose_h) * progress;
     let card = Rect::new(x, y, width, h);
     scene.push_clip(card);
-    scene.fill_rect(card, pal.bg1.faded(1.0 - progress), crate::tokens::R_CARD);
-    scene.stroke_rect(
-        card,
-        if focused { pal.amber } else { pal.amber_line }.faded(1.0 - progress),
-        1.0,
-        crate::tokens::R_CARD,
-        false,
-    );
+    scene.fill_rect(card, pal.pause_card.faded(1.0 - progress), crate::tokens::R_CARD);
     if collapse.is_none() {
         hit(
             scene,
@@ -995,7 +988,7 @@ fn question(
                 if picked {
                     scene.fill_rect(icon, pal.fg1, crate::tokens::R_CHIP - 3.0);
                 } else {
-                    scene.stroke_rect(icon, pal.line3, 1.0, crate::tokens::R_CHIP - 3.0, false);
+                    scene.stroke_rect(icon, pal.line3, HAIRLINE, crate::tokens::R_CHIP - 3.0, false);
                 }
                 if picked {
                     scene.icon(IconId::Check, icon, pal.bg1, ICON_STROKE);

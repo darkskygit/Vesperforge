@@ -527,17 +527,11 @@ pub(crate) fn preview_header(
         center - 6.0,
         now_ms,
     );
-    scene.fill_rect(
-        Rect::new(title.x, title.bottom() - 1.0, title.w, 1.0),
-        pal.line,
-        0.0,
-    );
+    let edge = title.bottom() - crate::tokens::HAIRLINE;
+    scene.line(title.x, edge, title.right(), edge, pal.line, crate::tokens::HAIRLINE);
     if subbar {
-        scene.fill_rect(
-            Rect::new(title.x, title.bottom() + 39.0, title.w, 1.0),
-            pal.line,
-            0.0,
-        );
+        let edge = title.bottom() + 40.0 - crate::tokens::HAIRLINE;
+        scene.line(title.x, edge, title.right(), edge, pal.line, crate::tokens::HAIRLINE);
     }
     let top = title.bottom() + if subbar { 40.0 } else { 0.0 };
     let speed = team.snapshot.members.iter().find(|m| m.session == uid).and_then(|m| m.speed);

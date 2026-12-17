@@ -7,7 +7,7 @@ use vf_gpui::text::TextMeasurer;
 
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
-    INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
+    HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, Keycaps, button, button_face, icon_button, block_hits, hit, hit_with_tooltip};
 
@@ -204,7 +204,7 @@ pub(crate) fn render_right_stage(
     }
 
     scene.fill_rect(rect, pal.bg1, 0.0);
-    scene.line(rect.x + 0.5, rect.y, rect.x + 0.5, rect.bottom(), pal.line, 1.0);
+    scene.line(rect.x + 0.5, rect.y, rect.x + 0.5, rect.bottom(), pal.line, HAIRLINE);
     block_hits(scene, rect, "inspector:bg");
 
     // Draggable left edge handle (desktop docked mode only)
@@ -229,7 +229,7 @@ pub(crate) fn render_right_stage(
         TOPBAR_H
     };
     let head = Rect::new(rect.x, rect.y, rect.w, head_h);
-    scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, 1.0);
+    scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, HAIRLINE);
 
     let ui_tm = TypeRole::Ui.metrics();
     let cy = head.y + head.h * 0.5 - 0.5;
@@ -559,7 +559,7 @@ pub(crate) fn render_right_stage(
                 if let Some(key) = review_key.filter(|_| diff_state.narrow) {
                     draw_key(scene, actions_x + 2.0, sy, key);
                 }
-                scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
+                scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, HAIRLINE);
                 Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0))
             } else {
                 body
@@ -1198,7 +1198,7 @@ pub(crate) fn render_diff_file_card_measured(
         } else {
             scene.fill_rect(code_rect, well, 0.0);
         }
-        scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
+        scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, HAIRLINE);
         let lang = lang_from_path(&file.path);
         scene.push_clip(code_rect);
         if opts.historical {
@@ -1563,7 +1563,7 @@ pub(crate) fn render_diff_file_card_measured(
         hit(scene, target, "diff:expand", &file.path);
     }
 
-    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+    scene.stroke_rect(card, pal.line, HAIRLINE, R_CARD, false);
     (card.bottom(), max_scroll_x)
 }
 
@@ -1704,7 +1704,7 @@ pub(crate) fn render_apply_preflight_dialog(
     scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     if !keys.hide_shortcuts {
         let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-        scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
+        scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, R_CHIP - 2.0, false);
         scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }
 
@@ -1853,7 +1853,7 @@ pub(crate) fn render_irreversible_revert_dialog(
     );
     if !keys.hide_shortcuts {
         let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-        scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
+        scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, R_CHIP - 2.0, false);
         scene.text(kr.x + 4.0, by + 6.0, &confirm_key, white.faded(0.85),
             meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }

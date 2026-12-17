@@ -5,7 +5,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
 use crate::state::{ClientState, PermissionMode};
 use crate::tokens::{
-    NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TOUCH_TARGET, TypeRole,
+    HAIRLINE, NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TOUCH_TARGET, TypeRole,
     pointer_size, truncate_end,
 };
 use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, chip, icon_button};
@@ -83,7 +83,7 @@ pub(crate) fn render_topbar(
     };
 
     scene.fill_rect(bar, pal.bg1, 0.0);
-    scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, 1.0);
+    scene.line(bar.x, bar.bottom() - 0.5, bar.right(), bar.bottom() - 0.5, pal.line, HAIRLINE);
     block_hits(scene, bar, "topbar:bg");
 
     let ui_tm = TypeRole::Ui.metrics();
