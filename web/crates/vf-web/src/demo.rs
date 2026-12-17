@@ -68,6 +68,8 @@ pub struct DemoOverride {
     pub hovered: Vec<String>,
     /// A plugin trust dialog is open with its key hint showing.
     pub trust_dialog: bool,
+    /// The trust dialog shows a failed reload.
+    pub trust_error: bool,
     /// A toast with an action: its text and action label.
     pub undo_toast: Option<(String, String)>,
     /// Work rows that start open.
@@ -763,6 +765,45 @@ pub(crate) fn tree_steps_view() -> vf_harness_proto::tree::SessionTreeView {
     view
 }
 
+/// The tree cache and open panel a tree scene starts with.
+pub(crate) fn tree_fixture(name: &str) -> Option<(vf_harness_proto::tree::SessionTreeView, crate::bridge::tree::TreePanel)> {
+    use crate::bridge::tree::TreePanel;
+    use vf_harness_proto::tree::TreeNavigatePreview;
+    let rewind = |restore_files: u64, other_line: bool| TreeNavigatePreview {
+        target_node_id: 1, effective_head_node_id: Some(1), lca_node_id: Some(1), leaves_turns: 1,
+        leaves_has_reply: false, joins_other_line: false, restore_files, conflicted_files: 0,
+        other_line_modified_files: other_line, running_jobs: 0,
+    };
+    match name {
+        "tree-reply-heading" => Some((tree_reply_view(), TreePanel { filter: 1, selected: Some(2), ..Default::default() })),
+        "tree-steps" => Some((tree_steps_view(), TreePanel { filter: 1, selected: Some(1), ..Default::default() })),
+        "tree-long-title" => {
+            let mut view = tree_steps_view();
+            for (node, minutes) in view.nodes.iter_mut().zip([42, 7]) {
+                node.created_ms = SEARCH_WALL_MS as i64 - minutes * 60_000;
+            }
+            view.nodes[0].prompt_preview =
+                "Trace every retry path through the network client, list each timeout it can hit and say which of them the tests already cover with a fixed clock".to_owned();
+            Some((view, TreePanel { filter: 0, selected: Some(1), ..Default::default() }))
+        }
+        "tree-rewind-plain" | "tree-rewind-other-line" => {
+            let preview = if name == "tree-rewind-plain" { rewind(0, false) } else { rewind(2, true) };
+            Some((tree_steps_view(), TreePanel {
+                filter: 0, selected: Some(1), preview: Some(preview), restore_files: true, ..Default::default()
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// The failed reload a trust dialog shows in `dialog-trust-error`.
+pub(crate) fn trust_error_state() -> crate::dialogs::TrustApplyState {
+    crate::dialogs::TrustApplyState::Error {
+        stage: "restart".to_owned(),
+        message: "the worker exited with code 1".to_owned(),
+    }
+}
+
 fn rewind_plan(untracked: bool) -> serde_json::Value {
     serde_json::json!({
         "kind": "file_rollback_plan",
@@ -1053,7 +1094,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
     "ctx-popover-zero", "danger",
     "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
-    "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "drawer-narrow-apply-row",
+    "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "dialog-trust-error", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty",
     "global-draft-replaced", "global-page-direct", "global-page-return", "global-rail-eight",
@@ -1113,7 +1154,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
-    "tray-queue-editing", "tray-queue-paused", "tree-reply-heading", "tree-steps", "viewer-100", "viewer-fit", "work-row-open",
+    "tray-queue-editing", "tray-queue-paused", "tree-long-title", "tree-reply-heading",
+    "tree-rewind-other-line", "tree-rewind-plain", "tree-steps", "viewer-100", "viewer-fit", "work-row-open",
 ];
 
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
@@ -1894,13 +1936,16 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 .to_vec(),
             ..base(mode)
         },
-        "dialog-host-menu" | "dialog-keycap" => DemoOverride {
+        "dialog-host-menu" | "dialog-keycap" | "dialog-trust-error" => DemoOverride {
             pulse: None,
             trust_dialog: true,
+            trust_error: name == "dialog-trust-error",
             host_menu_open: name == "dialog-host-menu",
             ..base(mode)
         },
-        "tree-reply-heading" | "tree-steps" => DemoOverride { pulse: None, ..base(mode) },
+        "tree-reply-heading" | "tree-steps" | "tree-long-title" | "tree-rewind-plain" | "tree-rewind-other-line" => {
+            DemoOverride { pulse: None, ..base(mode) }
+        }
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
         "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
         "rail-archive-undo" => DemoOverride {

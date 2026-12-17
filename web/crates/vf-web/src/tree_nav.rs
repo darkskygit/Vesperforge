@@ -14,6 +14,10 @@ use crate::tokens::{DOT_STROKE, HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, Palett
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, match_label, match_spans};
 
 const TREE_BRANCH_STROKE: f32 = 1.5;
+/// Clear space between a row title and the time or hidden count to its right.
+const TITLE_READOUT_GAP: f32 = 8.0;
+/// Clear space between a line of text and the full width button under it in the stacked footer.
+const STACKED_BUTTON_GAP: f32 = 8.0;
 
 #[derive(Clone)]
 pub(crate) struct TreeSnapshot {
@@ -87,7 +91,18 @@ pub(crate) fn render(
     let summary = preview.is_some_and(|p| p.leaves_has_reply);
     let other_files = preview.is_some_and(|p| p.other_line_modified_files);
     let footer_h = if !footer { 0.0 } else if stacked {
-        82.0 + 44.0 * (usize::from(files) + usize::from(summary)) as f32 + if other_files { 22.0 } else { 0.0 }
+        // The turns line, the 44 high switch rows from 28 down, the note on other line files 5
+        // below them, then the 44 high button and 6 under it. Text keeps the button gap clear of it.
+        let ui_lh = TypeRole::Ui.metrics().line_height;
+        let switches_bottom = 28.0 + 44.0 * (usize::from(files) + usize::from(summary)) as f32;
+        let over_button = if other_files {
+            switches_bottom + 5.0 + ui_lh + STACKED_BUTTON_GAP
+        } else if files || summary {
+            switches_bottom + 4.0
+        } else {
+            11.0 + ui_lh + STACKED_BUTTON_GAP
+        };
+        over_button + 44.0 + 6.0
     } else { 40.0 + if other_files { 20.0 } else { 0.0 } };
     let error_h = if panel.error.is_some() { row_h } else { 0.0 };
     let menu_h = if panel.touch_menu { 44.0 } else { 0.0 };
@@ -214,6 +229,7 @@ pub(crate) fn render(
             hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
         let mut right = r.right() - 8.0;
+        let mut title_gap = 0.0;
         let tx = nx + 13.0;
         if let Some(label) = panel.label.as_ref().filter(|_| selected) {
             let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
@@ -251,13 +267,15 @@ pub(crate) fn render(
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
                 right -= 45.0;
                 meta_text(scene, right, cy - 9.0, &time, pal.fg3, 42.0);
+                title_gap = TITLE_READOUT_GAP;
             }
         }
         if row.hidden > 0 {
             right -= 28.0;
             meta_text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0);
+            title_gap = TITLE_READOUT_GAP;
         }
-        let width = (right - tx).max(0.0);
+        let width = (right - title_gap - tx).max(0.0);
         let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, width);
         let query = panel.query.trim().to_lowercase();
         let mut indices = Vec::new();
@@ -332,7 +350,8 @@ pub(crate) fn render(
                 "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
         }
         if other_files {
-            text(scene, x + 12.0, if stacked { button.y - 21.0 } else { top + 38.0 },
+            let note_y = button.y - STACKED_BUTTON_GAP - TypeRole::Ui.metrics().line_height;
+            text(scene, x + 12.0, if stacked { note_y } else { top + 38.0 },
                 "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
@@ -387,3 +406,65 @@ mod tests {
         assert_eq!(chip_text(&measurer, "发布确认", 52.0, TypeRole::Meta.metrics()), ("发布确认".to_owned(), 52.0));
     }
 }
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod geometry_tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    fn tree_frame(scene: &str, vw: f32, vh: f32) -> (VfWebApp, vf_gpui::scene::SceneFrame) {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state(scene);
+        let _ = app.render_frame(vw, vh, 2.0);
+        let frame = app.render_frame(vw, vh, 2.0).scene;
+        (app, frame)
+    }
+
+    fn texts(frame: &vf_gpui::scene::SceneFrame) -> Vec<(f32, f32, String)> {
+        frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, .. } => Some((*x, *y, text.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    fn text_y(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> f32 {
+        texts(frame).into_iter().find(|(_, _, t)| t == needle).map(|(_, y, _)| y)
+            .unwrap_or_else(|| panic!("no text {needle}"))
+    }
+
+    #[test]
+    fn truncated_title_keeps_8_clear_of_the_time_on_its_right() {
+        let (app, frame) = tree_frame("tree-long-title", 1440.0, 900.0);
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let all = texts(&frame);
+        let (tx, ty, title) = all.iter().find(|(_, _, t)| t.starts_with("Trace every")).cloned().expect("title");
+        assert!(title.ends_with('…'), "the fixture title is truncated: {title}");
+        let title_right = tx + measurer.measure_width(&title, TypeRole::Ui.metrics().size, false);
+        let readout_x = all.iter()
+            .filter(|(x, y, t)| *x > tx && (y - ty).abs() <= 2.0 && t.len() == 5 && t.as_bytes()[2] == b':')
+            .map(|(x, _, _)| *x).fold(f32::MAX, f32::min);
+        assert!(readout_x < f32::MAX, "the selected row shows its time");
+        assert!(readout_x - title_right >= TITLE_READOUT_GAP, "title ends {title_right}, time starts {readout_x}");
+    }
+
+    #[test]
+    fn stacked_footer_text_keeps_8_clear_of_the_button() {
+        let ui_lh = TypeRole::Ui.metrics().line_height;
+        for (scene, text_over_button) in [
+            ("tree-rewind-plain", "Leaves 1 turn"),
+            ("tree-rewind-other-line", "Files from the other line are not reapplied."),
+        ] {
+            let (_, frame) = tree_frame(scene, 390.0, 844.0);
+            let button = frame.hit_regions.iter().find(|h| h.action == "nav:commit").map(|h| h.rect)
+                .unwrap_or_else(|| panic!("{scene}: no commit button"));
+            assert_eq!(button.y - (text_y(&frame, text_over_button) + ui_lh), STACKED_BUTTON_GAP, "{scene}");
+        }
+        // The note keeps its place under the switches.
+        let (_, frame) = tree_frame("tree-rewind-other-line", 390.0, 844.0);
+        let switch = frame.hit_regions.iter().find(|h| h.action == "nav:restore").map(|h| h.rect).expect("restore switch");
+        assert_eq!(text_y(&frame, "Files from the other line are not reapplied.") - switch.bottom(), 5.0);
+    }
+}
+

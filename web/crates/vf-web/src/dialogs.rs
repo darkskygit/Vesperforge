@@ -21,6 +21,13 @@ const ARM_DELAY_DEFAULT_MS: u64 = 500;
 const ARM_DELAY_PROTECTED_READ_MS: u64 = 1500;
 const KEY_HINT_DURATION_MS: u64 = 2000;
 const COPIED_DURATION_MS: u64 = 1500;
+const FIELD_ROW_H: f32 = 24.0;
+const PERMISSION_ROW_H: f32 = 28.0;
+
+/// Top of an item of `item_h` centered in a row of `row_h` that starts at `row_y`.
+fn center_in_row(row_y: f32, row_h: f32, item_h: f32) -> f32 {
+    row_y + (row_h - item_h) * 0.5
+}
 
 /// Elevation modal visual variant determined by the most sensitive grant item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,7 +645,7 @@ pub(crate) fn render_security_dialog(
         let qw = measurer.measure_width(&q_label, xs.size, false);
         scene.text(
             dlg_rect.x + dlg_rect.w - pad - qw,
-            dlg_rect.y + pad + 3.0,
+            dlg_rect.y + pad + (title_tm.line_height - xs.line_height) * 0.5,
             q_label,
             theme.color(mode, "ink-3"),
             xs.size,
@@ -704,7 +711,8 @@ pub(crate) fn render_security_dialog(
         );
     }
 
-    let footer_top = dlg_rect.y + dlg_rect.h - pad - footer_h + 6.0 * u;
+    // The reload error is the first footer row, so the buttons sit below it.
+    let footer_top = dlg_rect.y + dlg_rect.h - pad - footer_h + 6.0 * u + footer_error_h;
     if let QueuedSecurityDialog::Trust(t) = &active.payload
         && let TrustApplyState::Error { stage, message } = &t.apply_state
     {
@@ -976,7 +984,7 @@ fn render_trust_body(
         if prev.adds.is_empty() && prev.removes.is_empty() {
             scene.text(
                 box_rect.x + 3.0 * u,
-                cy + 3.0,
+                center_in_row(cy, FIELD_ROW_H, sm.line_height),
                 "Same permissions. Only the content changed.",
                 theme.color(mode, "ink-3"),
                 sm.size,
@@ -1003,7 +1011,8 @@ fn render_trust_body(
                 );
                 draw_risk_tag(
                     box_rect.x + w - 3.0 * u,
-                    cy + 4.0,
+                    cy,
+                    FIELD_ROW_H,
                     add.risk,
                     theme,
                     mode,
@@ -1082,9 +1091,10 @@ fn render_trust_body(
             PermissionRisk::Elevated => ("[!]", theme.color(mode, "warn")),
             PermissionRisk::Plain => ("[.]", theme.color(mode, "ink-3")),
         };
+        let text_y = center_in_row(y, PERMISSION_ROW_H, sm.line_height);
         scene.text(
             x,
-            y + 5.0,
+            center_in_row(y, PERMISSION_ROW_H, xs.line_height),
             icon,
             icon_col,
             xs.size,
@@ -1096,7 +1106,7 @@ fn render_trust_body(
         );
         scene.text(
             x + 20.0,
-            y + 5.0,
+            text_y,
             perm.verb.clone(),
             theme.color(mode, "ink-3"),
             sm.size,
@@ -1108,7 +1118,7 @@ fn render_trust_body(
         );
         scene.text(
             x + 92.0,
-            y + 5.0,
+            text_y,
             truncate_middle(&perm.detail, 46),
             theme.color(mode, "ink"),
             sm.size,
@@ -1118,8 +1128,8 @@ fn render_trust_body(
             false,
             Some((w - 160.0).max(80.0)),
         );
-        draw_risk_tag(x + w, y + 5.0, perm.risk, theme, mode, measurer, scene);
-        y += 28.0;
+        draw_risk_tag(x + w, y, PERMISSION_ROW_H, perm.risk, theme, mode, measurer, scene);
+        y += PERMISSION_ROW_H;
     }
 
     if sorted_perms.len() > 8 {
@@ -1416,14 +1426,14 @@ fn render_elevation_body(
     y += 24.0 + 2.0 * u;
 
     if let ElevationVariant::ProtectedRead { target_path } = &el.variant {
-        let cb_rect = Rect::new(x, y + 3.0, 16.0, 16.0);
+        let cb_rect = Rect::new(x, center_in_row(y, FIELD_ROW_H, 16.0), 16.0, 16.0);
         crate::ui::toggle::checkbox(scene, theme, mode, cb_rect, el.checkbox_checked, false);
         if focus == DialogFocusTarget::ProtectedCheckbox {
             focus_ring(scene, theme, mode, cb_rect);
         }
         scene.text(
             x + 24.0,
-            y + 2.0,
+            center_in_row(y, FIELD_ROW_H, sm.line_height),
             format!("I understand this call can read {target_path}"),
             theme.color(mode, "ink"),
             sm.size,
@@ -1643,10 +1653,11 @@ fn draw_field_row(
     scene: &mut SceneBuilder,
 ) {
     let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+    let text_y = center_in_row(row.y, FIELD_ROW_H, sm.line_height);
     if !row.label.is_empty() {
         scene.text(
             row.x,
-            row.y + 3.0,
+            text_y,
             row.label,
             theme.color(mode, "ink-3"),
             sm.size,
@@ -1659,7 +1670,7 @@ fn draw_field_row(
     }
     scene.text(
         row.x + 96.0,
-        row.y + 3.0,
+        text_y,
         row.value,
         row.value_color,
         sm.size,
@@ -1673,7 +1684,8 @@ fn draw_field_row(
 
 fn draw_risk_tag(
     right_x: f32,
-    y: f32,
+    row_y: f32,
+    row_h: f32,
     risk: PermissionRisk,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
@@ -1694,7 +1706,7 @@ fn draw_risk_tag(
     let ww = measurer.measure_width(word, xs.size, false);
     scene.text(
         right_x - ww,
-        y,
+        center_in_row(row_y, row_h, xs.line_height),
         word,
         color,
         xs.size,
@@ -1897,6 +1909,68 @@ mod geometry_tests {
                 }
             }
         }
+    }
+
+    fn text_y(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> f32 {
+        frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { y, text, .. } if text == needle => Some(*y),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no text {needle}"))
+    }
+
+    fn region(frame: &vf_gpui::scene::SceneFrame, id: &str) -> vf_gpui::layout::Rect {
+        frame.hit_regions.iter().find(|hit| hit.id == id).map(|hit| hit.rect)
+            .unwrap_or_else(|| panic!("no region {id}"))
+    }
+
+    #[test]
+    fn trust_reload_error_is_the_first_footer_row() {
+        let plain = frame("dialog-keycap", 1.0);
+        let failed = frame("dialog-trust-error", 1.0);
+        let gap_under_body = |f: &vf_gpui::scene::SceneFrame, top: f32| top - region(f, "dialog:scroll").bottom();
+        let plain_approve = hit_rect(&plain, "dialog:approve");
+        let approve = hit_rect(&failed, "dialog:approve");
+        let error_y = text_y(&failed, "Reload failed at restart: the worker exited with code 1");
+        assert_eq!(gap_under_body(&plain, plain_approve.y), 24.0, "body to buttons");
+        assert_eq!(gap_under_body(&failed, error_y), 24.0, "body to error");
+        assert_eq!(approve.y - (error_y + 16.0), 8.0, "error to buttons");
+        assert_eq!(region(&failed, "dialog:surface").bottom() - approve.bottom(),
+            region(&plain, "dialog:surface").bottom() - plain_approve.bottom(), "bottom under the buttons");
+    }
+
+    #[test]
+    fn security_dialog_rows_center_their_text() {
+        use crate::state::{PermissionRisk, PreviousTrustInfo};
+        use vf_harness_proto::session::PluginPermissionDiff;
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.load_demo_state("dialog-keycap");
+        let mut req = crate::demo::trust_request();
+        req.plugin_id = "lint-bot-next".to_owned();
+        req.previous_trust = Some(PreviousTrustInfo {
+            content_hash: "0".repeat(64),
+            trusted_at: "2026-01-01T00:00:00Z".to_owned(),
+            adds: vec![PluginPermissionDiff { detail: "net example.com".to_owned(), risk: PermissionRisk::High }],
+            removes: Vec::new(),
+        });
+        app.dialogs = super::SecurityDialogQueue::new();
+        app.dialogs.enqueue_trust(req, 0, None);
+        app.dialogs.enqueue_trust(crate::demo::trust_request(), 0, None);
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+        // A 24 high field row and its risk tag, both 16 high text.
+        assert_eq!(text_y(&frame, "Adds"), text_y(&frame, "net example.com"));
+        assert_eq!(text_y(&frame, "Adds"), text_y(&frame, "high"), "risk tag shares the field row");
+        // A 28 high permission row: icon, verb, detail and risk tag on one line.
+        let run_y = text_y(&frame, "Run");
+        for part in ["[!]", "cargo clippy", "elevated"] {
+            assert_eq!(text_y(&frame, part), run_y, "{part}");
+        }
+        assert_eq!((text_y(&frame, "Read") - run_y).abs(), 28.0, "rows are 28 apart");
+        // The queue count centers on the 24 high title line.
+        let title = text_y(&frame, "Plugin changed. Trust the new version?");
+        assert_eq!(text_y(&frame, "1 of 2"), title + 4.0);
     }
 
     #[test]

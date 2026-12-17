@@ -1389,18 +1389,9 @@ impl VfWebApp {
         self.state.popover_overflow_plugin =
             (name == "host-menu-plugin-overflow").then(|| crate::demo::DEMO_PLUGINS[0].to_owned());
         self.tree_nav = Default::default();
-        if name == "tree-reply-heading" {
-            let view = crate::demo::tree_reply_view();
+        if let Some((view, panel)) = crate::demo::tree_fixture(name) {
             self.tree_nav.cache = Some(view);
-            self.tree_nav.open = Some(crate::bridge::tree::TreePanel {
-                filter: 1,
-                selected: Some(2),
-                ..Default::default()
-            });
-        }
-        if name == "tree-steps" {
-            self.tree_nav.cache = Some(crate::demo::tree_steps_view());
-            self.tree_nav.open = Some(crate::bridge::tree::TreePanel { filter: 1, selected: Some(1), ..Default::default() });
+            self.tree_nav.open = Some(panel);
         }
         if let (true, Some(session), Some(branch)) = (name.starts_with("handoff-") && name != "handoff-done",
             self.state.session.as_ref(), self.state.active_branch())
@@ -1461,6 +1452,9 @@ impl VfWebApp {
             self.dialogs.enqueue_trust(crate::demo::trust_request(), 0, None);
             if let Some(active) = self.dialogs.active.as_mut() {
                 active.key_hint_until_ms = Some(u64::MAX);
+                if self.demo.trust_error && let QueuedSecurityDialog::Trust(t) = &mut active.payload {
+                    t.apply_state = crate::demo::trust_error_state();
+                }
             }
         }
         self.fold = crate::stream::StreamFold::default();

@@ -279,6 +279,35 @@ pub fn render_plan_card(
     card.bottom()
 }
 
+const OPTION_INSET: f32 = 8.0;
+const OPTION_KEYCAP: f32 = 18.0;
+const OPTION_CHECKBOX: f32 = 14.0;
+
+/// Horizontal layout of an option row. Measuring and drawing both read it, so a row wraps exactly
+/// when its drawn text would not fit on one line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OptionTextSpan {
+    badge_x: f32,
+    badge_w: f32,
+    tx: f32,
+    right_limit: f32,
+}
+
+impl OptionTextSpan {
+    fn new(inner_x: f32, inner_w: f32, multiple: bool, show_keycap: bool) -> Self {
+        let badge_x = inner_x + OPTION_INSET;
+        let badge_w = if multiple { OPTION_CHECKBOX } else if show_keycap { OPTION_KEYCAP } else { 0.0 };
+        let tx = badge_x + if badge_w > 0.0 { badge_w + OPTION_INSET } else { 0.0 };
+        let trailing_keycap = if multiple && show_keycap { OPTION_KEYCAP + OPTION_INSET } else { 0.0 };
+        let right_limit = inner_x + inner_w - OPTION_INSET - trailing_keycap;
+        Self { badge_x, badge_w, tx, right_limit }
+    }
+
+    fn avail(&self) -> f32 {
+        (self.right_limit - self.tx).max(40.0)
+    }
+}
+
 /// Renders a pending `ask_user` question card (single or multi-select, optional `Other`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_ask_card(
@@ -308,17 +337,10 @@ pub fn render_ask_card(
     // Pre-measure option rows so card height is exact.
     let inner_x = x + 13.0;
     let inner_w = (w - 26.0).max(120.0);
+    let span = OptionTextSpan::new(inner_x, inner_w, data.multiple, show_keycap);
     let mut row_heights: Vec<(f32, bool)> = Vec::with_capacity(data.options.len());
     for opt in &data.options {
-        let prefix_w = if data.multiple {
-            24.0
-        } else if !show_keycap {
-            8.0
-        } else {
-            26.0
-        };
-        let suffix_w = if data.multiple && show_keycap { 28.0 } else { 10.0 };
-        let text_avail = (inner_w - prefix_w - suffix_w).max(60.0);
+        let text_avail = span.avail();
         let label_w = measurer.measure_width(&opt.label, ui_tm.size, false);
         let wrap_detail = opt.detail.as_deref().is_some_and(|d| {
             !d.trim().is_empty()
@@ -369,9 +391,7 @@ pub fn render_ask_card(
 
     // Options
     let mut oy = card.y + header_h + 2.0;
-    let badge_w = if data.multiple { 14.0 } else if show_keycap { 18.0 } else { 0.0 };
-    let badge_x = inner_x + 8.0;
-    let tx = badge_x + if badge_w > 0.0 { badge_w + 8.0 } else { 0.0 };
+    let OptionTextSpan { badge_x, badge_w, tx, right_limit } = span;
     for (idx, opt) in data.options.iter().enumerate() {
         let (rh, wrap_detail) = row_heights.get(idx).copied().unwrap_or((base_row_h, false));
         let row_r = Rect::new(inner_x, oy, inner_w, rh);
@@ -395,14 +415,13 @@ pub fn render_ask_card(
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
         }
 
-        let mut right_limit = row_r.right() - 8.0;
         if data.multiple && show_keycap {
-            let kb = Rect::new(row_r.right() - 8.0 - 18.0, rcy - 9.0, 18.0, 18.0);
+            let kb = Rect::new(row_r.right() - OPTION_INSET - OPTION_KEYCAP, rcy - OPTION_KEYCAP * 0.5,
+                OPTION_KEYCAP, OPTION_KEYCAP);
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
-            right_limit = kb.x - 8.0;
         }
 
-        let avail = (right_limit - tx).max(40.0);
+        let avail = span.avail();
         let shown_lbl = truncate_end(measurer, &opt.label, ui_tm.size, false, avail);
         let lbl_w = measurer.measure_width(&shown_lbl, ui_tm.size, false);
         scene.text(
@@ -663,4 +682,70 @@ pub fn render_ask_row(
         cur_y = body_top + shown_h;
     }
     cur_y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_gpui::theme::ThemeMode;
+
+    fn text_at(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> Option<(f32, f32, String)> {
+        frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, .. } if text.starts_with(needle) => Some((*x, *y, text.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn option_rows_wrap_exactly_when_the_drawn_text_would_overflow() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let size = TypeRole::Ui.metrics().size;
+        let (card_x, card_w) = (0.0, 600.0);
+        for (multiple, can_hover) in [(false, false), (false, true), (true, false), (true, true)] {
+            let span = OptionTextSpan::new(card_x + 13.0, card_w - 26.0, multiple, can_hover);
+            let avail = span.right_limit - span.tx;
+            for (extra, wraps) in [(0.0, false), (1.0, true)] {
+                let case = format!("multiple={multiple} keycap={can_hover} extra={extra}");
+                let mut measurer = CachedTextMeasurer::new();
+                measurer.insert_width("Label", size, false, FontWeight::Regular, 100.0);
+                measurer.insert_width("Detail", size, false, FontWeight::Regular, avail - 108.0 + extra);
+                let data = AskCardData {
+                    call_node_id: 1,
+                    fingerprint: "fp".to_owned(),
+                    question: "Pick one".to_owned(),
+                    options: vec![AskUserOption {
+                        id: "a".to_owned(),
+                        label: "Label".to_owned(),
+                        detail: Some("Detail".to_owned()),
+                        recommended: false,
+                    }],
+                    multiple,
+                    allow_custom: false,
+                    armed: true,
+                    focused: false,
+                    cursor: 0,
+                    selected: BTreeSet::new(),
+                    has_draft: false,
+                };
+                let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
+                let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, false, can_hover);
+                let frame = scene.finish();
+                let (label_x, label_y, _) = text_at(&frame, "Label").expect("label");
+                let (detail_x, detail_y, detail) = text_at(&frame, "Deta").expect("detail");
+                assert_eq!(label_x, span.tx, "{case}: label starts at the measured text edge");
+                assert_eq!(detail, "Detail", "{case}: the detail is never cut");
+                let row_h = if wraps { 50.0 } else { 32.0 };
+                let header_h = 22.0 + TypeRole::Title.metrics().line_height;
+                let submit_h = if multiple { 12.0 + 28.0 } else { 0.0 };
+                assert_eq!(card_h, header_h + 2.0 + row_h + submit_h + 12.0, "{case}: card height");
+                if wraps {
+                    assert_eq!((detail_x, detail_y > label_y), (span.tx, true), "{case}: detail on the second line");
+                } else {
+                    assert_eq!((detail_x, detail_y), (span.tx + 108.0, label_y), "{case}: detail beside the label");
+                }
+            }
+        }
+    }
 }
