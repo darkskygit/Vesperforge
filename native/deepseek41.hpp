@@ -40,6 +40,7 @@ struct Model {
     Weights weights;
     std::string prefix = "language_model";
     std::vector<std::optional<Woa8Policy>> woa8_policies;
+    std::vector<std::optional<Woa8Policy>> dspark_woa8_policies;
     // Lanes own their deferred state. The model tracks live cohorts to cap the
     // number of midpoint rings when the prefill scheduler switches cohorts.
     mutable std::array<std::weak_ptr<ConeCohort>, MAX_PREFILL_LANES> prefill_cones;
@@ -49,6 +50,7 @@ struct Model {
         : config(std::move(cfg)), weights(std::move(w)), prefix(std::move(pfx)) {
         config.validate();
         woa8_policies.resize(static_cast<size_t>(config.num_layers));
+        dspark_woa8_policies.resize(static_cast<size_t>(std::max(0, config.dspark_num_stages)));
     }
 
     // Deduplicated total resident byte size of all loaded model tensors.
@@ -76,12 +78,38 @@ struct Model {
         return woa8_policies[idx];
     }
 
+    void set_dspark_woa8_policy(int stage, Woa8Policy policy) {
+        if (stage < 0) {
+            return;
+        }
+        const auto idx = static_cast<size_t>(stage);
+        if (dspark_woa8_policies.size() <= idx) {
+            dspark_woa8_policies.resize(idx + 1);
+        }
+        dspark_woa8_policies[idx] = policy;
+    }
+
+    std::optional<Woa8Policy> dspark_woa8_policy(int stage) const {
+        if (stage < 0) {
+            return std::nullopt;
+        }
+        const auto idx = static_cast<size_t>(stage);
+        if (idx >= dspark_woa8_policies.size()) {
+            return std::nullopt;
+        }
+        return dspark_woa8_policies[idx];
+    }
+
     std::string key(const std::string& suffix) const {
         return prefix.empty() ? suffix : (prefix + "." + suffix);
     }
 
     std::string layer_key(int layer) const {
         return key("layers." + std::to_string(layer));
+    }
+
+    std::string dspark_stage_key(int stage) const {
+        return key("mtp." + std::to_string(stage));
     }
 };
 

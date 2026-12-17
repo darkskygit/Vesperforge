@@ -567,6 +567,21 @@ impl EngramFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Woa8Target {
+    Layer(usize),
+    Mtp(usize),
+}
+
+impl Woa8Target {
+    fn key(self) -> String {
+        match self {
+            Self::Layer(layer) => format!("layers.{layer}.attn.wo_a.weight"),
+            Self::Mtp(stage) => format!("mtp.{stage}.attn.wo_a.weight"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DeepSeek41Manifest {
     pub config: DeepSeek41Config,
@@ -578,8 +593,8 @@ pub struct DeepSeek41Manifest {
     base_bytes: u64,
     vision_bytes: u64,
     table_bytes: StreamableTableBytes,
-    woa8: BTreeMap<usize, u64>,
-    woa8_savings: BTreeMap<usize, u64>,
+    woa8: BTreeMap<Woa8Target, u64>,
+    woa8_savings: BTreeMap<Woa8Target, u64>,
     /// Rotated routed expert banks (`"omlx_oqh"`), keyed like `tensors`.
     oqh: Option<OqhConfig>,
     /// The signs of each rotated projection that loads.
@@ -723,27 +738,41 @@ impl DeepSeek41Manifest {
         }
         let (tables, table_bytes, engram_format) = engram_specs(&config, &tensors, &external, &engram_main)?;
         let quant = packed_projections(&tensors, oqh.as_ref())?;
+        let dspark_stages = config.dspark_config().map_or(0, |d| d.num_stages);
         let mut base_bytes = 0u64;
         let mut woa8_savings = BTreeMap::new();
         for (key, tensor) in &tensors {
             base_bytes = base_bytes
                 .checked_add(tensor.bytes())
                 .ok_or("checkpoint byte count overflows")?;
-            if let Some(layer) = woa8_layer(key) {
-                if layer >= config.num_hidden_layers || tensor.shape.len() != 2 {
+            if let Some(target) = woa8_target(key) {
+                match target {
+                    Woa8Target::Layer(layer) if layer >= config.num_hidden_layers => {
+                        return Err(format!("invalid attention output weight {key}"));
+                    }
+                    Woa8Target::Mtp(_) if dspark_stages == 0 => continue,
+                    Woa8Target::Mtp(stage) if stage >= dspark_stages => {
+                        return Err(format!("invalid attention output weight {key}"));
+                    }
+                    _ => {}
+                }
+                if tensor.shape.len() != 2 {
                     return Err(format!("invalid attention output weight {key}"));
                 }
                 if key.strip_suffix(".weight")
                     .and_then(|name| quant.get(name))
-                    .is_some_and(|spec| spec.mode == Mode::Affine)
+                    .is_some_and(|spec| spec.mode == Mode::Affine || matches!(target, Woa8Target::Mtp(_)))
                 {
                     continue;
                 }
                 if tensor.dtype != "BF16" || tensor.shape[1] % MX_GROUP != 0 {
+                    if matches!(target, Woa8Target::Mtp(_)) {
+                        continue;
+                    }
                     return Err(format!("invalid BF16 attention output weight {key}"));
                 }
                 let elements = tensor.bytes() / 2;
-                woa8_savings.insert(layer, elements - elements / MX_GROUP as u64);
+                woa8_savings.insert(target, elements - elements / MX_GROUP as u64);
             }
         }
         let manifest = Self {
@@ -827,6 +856,8 @@ impl DeepSeek41Manifest {
         }
         self.base_bytes = self.base_bytes.saturating_sub(removed);
         self.quant.retain(|k, _| !k.starts_with("mtp."));
+        self.woa8_savings.retain(|target, _| !matches!(target, Woa8Target::Mtp(_)));
+        self.woa8.retain(|target, _| !matches!(target, Woa8Target::Mtp(_)));
     }
 
     /// Layouts for tensors already packed in the checkpoint.
@@ -849,8 +880,8 @@ impl DeepSeek41Manifest {
         self.base_bytes - self.woa8_savings.values().sum::<u64>()
     }
 
-    pub(crate) fn woa8_candidate_layer(&self, key: &str) -> Option<usize> {
-        woa8_layer(key).filter(|layer| self.woa8_savings.contains_key(layer))
+    pub(crate) fn woa8_candidate(&self, key: &str) -> Option<Woa8Target> {
+        woa8_target(key).filter(|target| self.woa8_savings.contains_key(target))
     }
 
     pub fn streamable_table_bytes(&self) -> StreamableTableBytes {
@@ -894,15 +925,34 @@ impl DeepSeek41Manifest {
         rows: usize,
         cols: usize,
     ) -> Option<Woa8Encoded> {
-        let weight = self
-            .tensors
-            .get(&format!("layers.{layer}.attn.wo_a.weight"))?;
+        self.woa8_reencode(Woa8Target::Layer(layer), bf16_bytes, rows, cols)
+    }
+
+    /// Try 1x32 encodings for a DSpark draft stage and keep BF16 if any bit changes.
+    pub fn woa8_reencode_mtp(
+        &self,
+        stage: usize,
+        bf16_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Option<Woa8Encoded> {
+        self.woa8_reencode(Woa8Target::Mtp(stage), bf16_bytes, rows, cols)
+    }
+
+    pub(crate) fn woa8_reencode(
+        &self,
+        target: Woa8Target,
+        bf16_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Option<Woa8Encoded> {
+        let weight = self.tensors.get(&target.key())?;
         if !weight.matches("BF16", &[rows, cols]) || weight.bytes() != bf16_bytes.len() as u64 {
             return None;
         }
         let (weight_codes, scale_codes) = encode_woa8(bf16_bytes, cols)?;
         Some(Woa8Encoded {
-            layer,
+            target,
             rows,
             cols,
             weight_codes,
@@ -914,7 +964,7 @@ impl DeepSeek41Manifest {
 
     /// Call after the native projection has passed stock output parity.
     pub fn adopt_woa8_layer(&mut self, encoded: &Woa8Encoded, stock_output_matches: bool) -> bool {
-        let key = format!("layers.{}.attn.wo_a.weight", encoded.layer);
+        let key = encoded.target.key();
         let Some(weight) = self.tensors.get(&key) else {
             return false;
         };
@@ -922,11 +972,11 @@ impl DeepSeek41Manifest {
             return false;
         }
         if !stock_output_matches {
-            self.woa8.remove(&encoded.layer);
+            self.woa8.remove(&encoded.target);
             return false;
         }
         self.woa8
-            .insert(encoded.layer, weight.bytes() - encoded.bytes());
+            .insert(encoded.target, weight.bytes() - encoded.bytes());
         true
     }
 }
@@ -1080,11 +1130,19 @@ fn entry_bytes(entry: &Entry) -> Option<usize> {
     })
 }
 
-fn woa8_layer(key: &str) -> Option<usize> {
-    key.strip_prefix("layers.")?
+fn woa8_target(key: &str) -> Option<Woa8Target> {
+    if let Some(layer) = key
+        .strip_prefix("layers.")
+        .and_then(|rest| rest.strip_suffix(".attn.wo_a.weight"))
+        .and_then(|num| num.parse().ok())
+    {
+        return Some(Woa8Target::Layer(layer));
+    }
+    key.strip_prefix("mtp.")?
         .strip_suffix(".attn.wo_a.weight")?
         .parse()
         .ok()
+        .map(Woa8Target::Mtp)
 }
 
 fn engram_specs(
@@ -1325,7 +1383,7 @@ fn packed_projections(
 /// E4M3 codes in row order and one E8M0 exponent per 32 columns.
 #[derive(Debug)]
 pub struct Woa8Encoded {
-    layer: usize,
+    target: Woa8Target,
     rows: usize,
     cols: usize,
     weight_codes: Vec<u8>,

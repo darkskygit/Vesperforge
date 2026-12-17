@@ -6507,6 +6507,40 @@ int vf_dsv41_load_shard(void* handle, int fd, const char* path, const char* cons
     });
 }
 
+static std::optional<vf::dsv41::Woa8Policy> adopt_dsv41_woa8_prefix(
+    vf::dsv41::Model& model, const std::string& prefix,
+    const uint8_t* codes, const uint8_t* exponents) {
+    const auto& cfg = model.config;
+    const auto& source = model.weights.get(prefix + ".weight");
+    const int rows = cfg.o_groups * cfg.o_lora_rank;
+    const int cols = cfg.num_heads / cfg.o_groups * cfg.head_dim;
+    if (source.shape() != vf::mx::Shape{rows, cols}) {
+        throw std::invalid_argument("invalid DeepSeek attention output shape");
+    }
+    auto packed = vf::mx::contiguous(
+        vf::mx::view(vf::Array(codes, {rows, cols}, vf::mx::uint8), vf::mx::uint32));
+    auto scales = vf::mx::contiguous(vf::Array(exponents, {rows, cols / 32}, vf::mx::uint8));
+    const auto make_probe = [&](int width) {
+        auto pattern = vf::mx::arange(cfg.o_groups * width * cols);
+        auto phases = vf::mx::multiply(vf::mx::astype(pattern, vf::mx::float32), vf::Array(0.113f));
+        auto probe = vf::mx::astype(
+            vf::mx::reshape(vf::mx::sin(phases), {width, cfg.o_groups, cols}),
+            vf::mx::bfloat16);
+        return vf::dsv41::quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
+    };
+    const auto policy = vf::dsv41::woa8_probe_policy(
+        packed, scales, source, cfg.o_groups, cfg.o_lora_rank, cols, make_probe);
+    if (!policy) {
+        return std::nullopt;
+    }
+    vf::mx::eval(packed, scales);
+    model.weights.tensors.insert_or_assign(prefix + ".weight", std::move(packed));
+    model.weights.tensors.insert_or_assign(prefix + ".scales", std::move(scales));
+    model.weights.overrides.insert_or_assign(prefix, vf::Quant{32, 8});
+    model.weights.modes.insert_or_assign(prefix, vf::quant_mode(3));
+    return policy;
+}
+
 int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
                       const uint8_t* exponents, bool* adopted, char* error,
                       size_t capacity) noexcept {
@@ -6515,41 +6549,30 @@ int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
         if (!vf::dsv41::woa8_enabled()) {
             return;
         }
-        const auto adopt = [&] {
-            auto& model = *static_cast<vf::Model*>(handle)->deepseek;
-            const auto& cfg = model.config;
-            const auto prefix = model.layer_key(layer) + ".attn.wo_a";
-            const auto& source = model.weights.get(prefix + ".weight");
-            const int rows = cfg.o_groups * cfg.o_lora_rank;
-            const int cols = cfg.num_heads / cfg.o_groups * cfg.head_dim;
-            if (source.shape() != vf::mx::Shape{rows, cols}) {
-                throw std::invalid_argument("invalid DeepSeek attention output shape");
-            }
-            auto packed = vf::mx::contiguous(
-                vf::mx::view(vf::Array(codes, {rows, cols}, vf::mx::uint8), vf::mx::uint32));
-            auto scales = vf::mx::contiguous(vf::Array(exponents, {rows, cols / 32}, vf::mx::uint8));
-            const auto make_probe = [&](int width) {
-                auto pattern = vf::mx::arange(cfg.o_groups * width * cols);
-                auto phases = vf::mx::multiply(vf::mx::astype(pattern, vf::mx::float32), vf::Array(0.113f));
-                auto probe = vf::mx::astype(
-                    vf::mx::reshape(vf::mx::sin(phases), {width, cfg.o_groups, cols}),
-                    vf::mx::bfloat16);
-                return vf::dsv41::quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
-            };
-            const auto policy = vf::dsv41::woa8_probe_policy(
-                packed, scales, source, cfg.o_groups, cfg.o_lora_rank, cols, make_probe);
-            if (!policy) {
-                return;
-            }
-            vf::mx::eval(packed, scales);
-            model.weights.tensors.insert_or_assign(prefix + ".weight", std::move(packed));
-            model.weights.tensors.insert_or_assign(prefix + ".scales", std::move(scales));
-            model.weights.overrides.insert_or_assign(prefix, vf::Quant{32, 8});
-            model.weights.modes.insert_or_assign(prefix, vf::quant_mode(3));
+        auto& model = *static_cast<vf::Model*>(handle)->deepseek;
+        if (const auto policy = adopt_dsv41_woa8_prefix(
+                model, model.layer_key(layer) + ".attn.wo_a", codes, exponents)) {
             model.set_woa8_policy(layer, *policy);
             *adopted = true;
-        };
-        adopt();
+        }
+        vf::mx::clear_cache();
+    });
+}
+
+int vf_dsv41_try_dspark_woa8(void* handle, int stage, const uint8_t* codes,
+                             const uint8_t* exponents, bool* adopted, char* error,
+                             size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        *adopted = false;
+        if (!vf::dsv41::woa8_enabled()) {
+            return;
+        }
+        auto& model = *static_cast<vf::Model*>(handle)->deepseek;
+        if (const auto policy = adopt_dsv41_woa8_prefix(
+                model, model.dspark_stage_key(stage) + ".attn.wo_a", codes, exponents)) {
+            model.set_dspark_woa8_policy(stage, *policy);
+            *adopted = true;
+        }
         vf::mx::clear_cache();
     });
 }

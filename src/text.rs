@@ -1159,21 +1159,29 @@ impl DeepSeekLayerHost {
                 continue;
             }
             for (key, _) in &tensors {
-                let Some(layer) = self.manifest.woa8_candidate_layer(key) else {
+                let Some(target) = self.manifest.woa8_candidate(key) else {
                     continue;
                 };
                 let tensor = &self.manifest.tensors()[key];
                 let mut bytes = vec![0; tensor.bytes() as usize];
                 crate::weight_digest::read_exact_aligned_at(&shard.file, tensor.range.start, &mut bytes)
                     .map_err(|err| file_error(&tensor.path, err))?;
-                let Some(encoded) = self.manifest.woa8_reencode_layer(layer, &bytes, tensor.shape[0], tensor.shape[1])
+                let Some(encoded) = self.manifest.woa8_reencode(target, &bytes, tensor.shape[0], tensor.shape[1])
                 else {
                     continue;
                 };
                 let mut adopted = false;
                 native_call(|err, cap| unsafe {
-                    vf_dsv41_try_woa8(self.native.as_ptr(), layer as i32, encoded.weight_codes().as_ptr(),
-                                      encoded.scale_codes().as_ptr(), &mut adopted, err, cap)
+                    match target {
+                        crate::deepseek41_loader::Woa8Target::Layer(layer) => vf_dsv41_try_woa8(
+                            self.native.as_ptr(), layer as i32, encoded.weight_codes().as_ptr(),
+                            encoded.scale_codes().as_ptr(), &mut adopted, err, cap,
+                        ),
+                        crate::deepseek41_loader::Woa8Target::Mtp(stage) => vf_dsv41_try_dspark_woa8(
+                            self.native.as_ptr(), stage as i32, encoded.weight_codes().as_ptr(),
+                            encoded.scale_codes().as_ptr(), &mut adopted, err, cap,
+                        ),
+                    }
                 })?;
             }
         }
@@ -2676,6 +2684,7 @@ impl TextModel {
         // Re-encode each layer's wo_a right after its shard loads so BF16 buffers do not stack up.
         let woa8_enabled = env::var_os("VESPERFORGE_DSV41_WOA8").is_none_or(|v| v != "0");
         let mut adopted = Vec::new();
+        let mut adopted_mtp = Vec::new();
         for (file, tensors) in shards {
             crate::signal::check().map_err(|_| TextError::interrupted())?;
             let Some(shard) = pinned_files.get(&file) else {
@@ -2703,7 +2712,7 @@ impl TextModel {
             })?;
             if woa8_enabled {
                 for (key, _) in &tensors {
-                    let Some(layer) = manifest.woa8_candidate_layer(key) else {
+                    let Some(target) = manifest.woa8_candidate(key) else {
                         continue;
                     };
                     let Some((len, start, rows, cols, path)) = manifest
@@ -2716,16 +2725,27 @@ impl TextModel {
                     let mut bytes = vec![0; len];
                     crate::weight_digest::read_exact_aligned_at(&shard.file, start, &mut bytes)
                         .map_err(|err| file_error(&path, err))?;
-                    let Some(encoded) = manifest.woa8_reencode_layer(layer, &bytes, rows, cols) else {
+                    let Some(encoded) = manifest.woa8_reencode(target, &bytes, rows, cols) else {
                         continue;
                     };
                     let mut stock_matches = false;
                     native_call(|err, cap| unsafe {
-                        vf_dsv41_try_woa8(native, layer as i32, encoded.weight_codes().as_ptr(),
-                                         encoded.scale_codes().as_ptr(), &mut stock_matches, err, cap)
+                        match target {
+                            crate::deepseek41_loader::Woa8Target::Layer(layer) => vf_dsv41_try_woa8(
+                                native, layer as i32, encoded.weight_codes().as_ptr(),
+                                encoded.scale_codes().as_ptr(), &mut stock_matches, err, cap,
+                            ),
+                            crate::deepseek41_loader::Woa8Target::Mtp(stage) => vf_dsv41_try_dspark_woa8(
+                                native, stage as i32, encoded.weight_codes().as_ptr(),
+                                encoded.scale_codes().as_ptr(), &mut stock_matches, err, cap,
+                            ),
+                        }
                     })?;
                     if manifest.adopt_woa8_layer(&encoded, stock_matches) {
-                        adopted.push(layer as u8);
+                        match target {
+                            crate::deepseek41_loader::Woa8Target::Layer(layer) => adopted.push(layer as u8),
+                            crate::deepseek41_loader::Woa8Target::Mtp(stage) => adopted_mtp.push(stage as u8),
+                        }
                     }
                 }
             }
@@ -2735,6 +2755,7 @@ impl TextModel {
             yield_load_step().await;
         }
         adopted.sort_unstable();
+        adopted_mtp.sort_unstable();
         // Verify no pinned shard descriptor was mutated in place while loading.
         for (shard_path, shard) in &pinned_files {
             shard.verify().map_err(|err| {
@@ -2747,6 +2768,10 @@ impl TextModel {
         effective.update(&engram_digest);
         effective.update(&[u8::from(cone)]);
         effective.update(&adopted);
+        if !adopted_mtp.is_empty() {
+            effective.update(b"mtp-woa8");
+            effective.update(&adopted_mtp);
+        }
         model.effective_weight_fingerprint = effective.finalize();
         // The native snapshot identity reads this digest, so the rotations join it first.
         if let Some(config) = manifest.oqh() {
@@ -8762,6 +8787,10 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_try_woa8(
         model: *mut c_void, layer: i32, codes: *const u8, exponents: *const u8,
+        adopted: *mut bool, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_try_dspark_woa8(
+        model: *mut c_void, stage: i32, codes: *const u8, exponents: *const u8,
         adopted: *mut bool, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_calib_unload(model: *mut c_void, prefix: *const c_char, error: *mut c_char, capacity: usize) -> i32;

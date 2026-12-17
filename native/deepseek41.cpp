@@ -2054,7 +2054,8 @@ DsparkProposal forward_dspark_propose(const Model& model,
     ProfileTimer draft(profile ? &profile->totals.phase(ProfilePhase::dspark_draft) : nullptr);
     return propose_dspark_block(model.weights, model.prefix, model.config, session,
                                 anchor_token, max_drafts, confidence_threshold,
-                                exact_lanes, causal_block_for_test, always_eval_confidence);
+                                exact_lanes, causal_block_for_test, always_eval_confidence,
+                                model.dspark_woa8_policies);
 }
 
 std::vector<DsparkProposal> forward_dspark_propose_batch(
@@ -2078,7 +2079,8 @@ std::vector<DsparkProposal> forward_dspark_propose_batch(
     ProfileTimer draft(profile ? &profile->totals.phase(ProfilePhase::dspark_draft) : nullptr);
     return propose_dspark_block_batch(model.weights, model.prefix, model.config, lanes,
                                       confidence_threshold, exact_lanes,
-                                      causal_block_for_test, always_eval_confidence);
+                                      causal_block_for_test, always_eval_confidence,
+                                      model.dspark_woa8_policies);
 }
 
 namespace {

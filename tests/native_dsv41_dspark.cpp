@@ -1368,6 +1368,242 @@ void test_batched_dspark_cohort_verify_and_rollback() {
     }
 }
 
+void test_dspark_woa8_zero_ulp_parity() {
+    std::printf("[11/12] DSpark mtp.{0..2}.attn.wo_a lossless WOA8 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config();
+    Model bf16_model = build_mini_dspark_model(cfg, 404u);
+
+    const int rows = cfg.o_groups * cfg.o_lora_rank;
+    const int cols = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
+
+    // Replace each stage's wo_a.weight with exact MXFP8-representable BF16 values.
+    std::vector<std::pair<Array, Array>> stage_packed;
+    stage_packed.reserve(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string ap = bf16_model.dspark_stage_key(s) + ".attn.wo_a";
+        auto raw = synth_array({rows, cols}, mx::bfloat16, 8000u + static_cast<uint32_t>(s), 0.125f);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto exact_bf16 = mx::dequantize(q[0], q[1], std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16);
+        mx::eval({q[0], q[1], exact_bf16});
+        bf16_model.weights.tensors.insert_or_assign(ap + ".weight", exact_bf16);
+        stage_packed.emplace_back(std::move(q[0]), std::move(q[1]));
+    }
+
+    Model woa8_model = build_mini_dspark_model(cfg, 404u);
+    const auto make_probe = [&](int width) {
+        auto pattern = mx::arange(cfg.o_groups * width * cols);
+        auto phases = mx::multiply(mx::astype(pattern, mx::float32), Array(0.113f));
+        auto probe = mx::astype(mx::reshape(mx::sin(phases), {width, cfg.o_groups, cols}), mx::bfloat16);
+        return quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
+    };
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string ap = woa8_model.dspark_stage_key(s) + ".attn.wo_a";
+        const auto& src = bf16_model.weights.get(ap + ".weight");
+        const auto policy = woa8_probe_policy(
+            stage_packed[static_cast<size_t>(s)].first,
+            stage_packed[static_cast<size_t>(s)].second,
+            src, cfg.o_groups, cfg.o_lora_rank, cols, make_probe);
+        require(policy.has_value(), "DSpark stage " + std::to_string(s) + " WOA8 probe must certify");
+        woa8_model.weights.tensors.insert_or_assign(ap + ".weight", stage_packed[static_cast<size_t>(s)].first);
+        woa8_model.weights.tensors.insert_or_assign(ap + ".scales", stage_packed[static_cast<size_t>(s)].second);
+        woa8_model.weights.overrides.insert_or_assign(ap, Quant{32, 8});
+        woa8_model.weights.modes.insert_or_assign(ap, quant_mode(3));
+        woa8_model.set_dspark_woa8_policy(s, *policy);
+    }
+
+    std::vector<Session> sessions;
+    for (int i = 0; i < 4; ++i) {
+        sessions.emplace_back(cfg);
+        std::vector<int32_t> prompt(6 + i);
+        for (size_t j = 0; j < prompt.size(); ++j) {
+            prompt[j] = static_cast<int32_t>((i * 19 + static_cast<int>(j) * 7 + 5) % cfg.vocab_size);
+        }
+        PrefillSegment seg{prompt, {}, true, false, false};
+        std::vector<Session*> sess_ptrs{&sessions.back()};
+        std::vector<Array> out_logits;
+        forward_prefill_cohort(bf16_model, sess_ptrs, {seg}, nullptr, vf::precision::exact, false, out_logits);
+    }
+
+    for (int limit : {1, 4}) {
+        const auto ref = forward_dspark_propose(bf16_model, sessions[0], 17u, limit, 0.0f, limit > 1, false, true);
+        const auto got = forward_dspark_propose(woa8_model, sessions[0], 17u, limit, 0.0f, limit > 1, false, true);
+        require(got.draft_tokens == ref.draft_tokens, "DSpark WOA8 W=1 draft_tokens mismatch");
+        require(!ref.confidence_logits.empty(), "DSpark WOA8 W=1 confidence_logits must be non-empty");
+        require(got.confidence_logits.size() == ref.confidence_logits.size(), "DSpark WOA8 conf size mismatch");
+        for (size_t j = 0; j < ref.confidence_logits.size(); ++j) {
+            require(std::bit_cast<uint32_t>(got.confidence_logits[j]) ==
+                    std::bit_cast<uint32_t>(ref.confidence_logits[j]),
+                    "DSpark WOA8 W=1 confidence_logits bit mismatch");
+        }
+    }
+
+    std::vector<DsparkProposeLane> lanes{
+        {&sessions[0], 11u, 4},
+        {&sessions[1], 29u, 2},
+        {&sessions[2], 43u, 3},
+        {&sessions[3], 61u, 1},
+    };
+    const auto ref_batch = forward_dspark_propose_batch(bf16_model, lanes, 0.0f, true, false, true);
+    const auto got_batch = forward_dspark_propose_batch(woa8_model, lanes, 0.0f, true, false, true);
+    require(got_batch.size() == ref_batch.size(), "DSpark WOA8 W=4 batch size mismatch");
+    for (size_t i = 0; i < ref_batch.size(); ++i) {
+        require(got_batch[i].draft_tokens == ref_batch[i].draft_tokens,
+                "DSpark WOA8 W=4 draft_tokens mismatch");
+        require(!ref_batch[i].confidence_logits.empty(),
+                "DSpark WOA8 W=4 confidence_logits must be non-empty");
+        require(got_batch[i].confidence_logits.size() == ref_batch[i].confidence_logits.size(),
+                "DSpark WOA8 W=4 confidence_logits size mismatch");
+        for (size_t j = 0; j < ref_batch[i].confidence_logits.size(); ++j) {
+            require(std::bit_cast<uint32_t>(got_batch[i].confidence_logits[j]) ==
+                    std::bit_cast<uint32_t>(ref_batch[i].confidence_logits[j]),
+                    "DSpark WOA8 W=4 confidence_logits bit mismatch");
+        }
+    }
+}
+
+void test_dspark_markov_fused_zero_ulp_parity() {
+    std::printf("[12/12] Fused markov_head kernel (V=4096/4097, R=128/256, W=1/W=4, cancellation, tie + NaN) 0-ULP parity...\n");
+    constexpr int steps = 4;
+    constexpr int lanes = 4;
+
+    auto verify_shape = [&](int vocab, int rank, uint32_t seed_base) {
+        auto embed_w = synth_array({vocab, rank}, mx::bfloat16, seed_base + 1u, 0.25f);
+        auto head_w = synth_array({vocab, rank}, mx::bfloat16, seed_base + 2u, 0.25f);
+        auto base_w1 = synth_array({steps, vocab}, mx::float32, seed_base + 3u, 1.5f);
+        auto base_w4 = synth_array({lanes * steps, vocab}, mx::float32, seed_base + 4u, 1.5f);
+        mx::eval({embed_w, head_w, base_w1, base_w4});
+
+        Weights head_weights;
+        head_weights.tensors.emplace("markov_head.weight", head_w);
+
+        // W=1 multi-step autoregressive 0-ULP parity against production decode_linear(..., false).
+        {
+            int32_t prev_ref_val = 37;
+            int32_t prev_fus_val = 37;
+            Array prev_ref(&prev_ref_val, {1}, mx::int32);
+            Array prev_fus(&prev_fus_val, {1}, mx::int32);
+            const uint64_t before = dspark_markov_fused_calls;
+            for (int step = 0; step < steps; ++step) {
+                auto lat_ref = mx::take(embed_w, prev_ref, 0);
+                auto bias_ref = mx::astype(decode_linear(head_weights, lat_ref, "markov_head", false), mx::float32);
+                auto row_base = mx::slice(base_w1, {step, 0}, {step + 1, vocab});
+                auto readout_ref = vf::verify_readout(mx::add(row_base, bias_ref));
+
+                int32_t ridx = step;
+                auto res = dspark_markov_step_fused(
+                    base_w1, embed_w, head_w, prev_fus, Array(&ridx, {1}, mx::int32));
+
+                mx::eval({readout_ref, res.readout, res.next_tok});
+                const uint32_t* r_ptr = readout_ref.data<uint32_t>();
+                const uint32_t* f_ptr = res.readout.data<uint32_t>();
+                require(r_ptr[0] == f_ptr[0] && r_ptr[1] == f_ptr[1],
+                        "fused markov W=1 readout mismatch (V=" + std::to_string(vocab) +
+                        " R=" + std::to_string(rank) + " step=" + std::to_string(step) + ")");
+                const int32_t expected_next = r_ptr[0] ? static_cast<int32_t>(r_ptr[1]) : 0;
+                require(res.next_tok.data<int32_t>()[0] == expected_next, "fused markov W=1 next_tok mismatch");
+                prev_ref = Array(&expected_next, {1}, mx::int32);
+                prev_fus = std::move(res.next_tok);
+            }
+            require(dspark_markov_fused_calls == before + steps, "fused markov call count mismatch");
+        }
+
+        // W=4 batched 0-ULP parity against production decode_linear(..., true).
+        {
+            std::vector<int32_t> init_toks{13, 511, 2047, vocab - 1};
+            Array prev_fus(init_toks.data(), {lanes}, mx::int32);
+            Array prev_ref(init_toks.data(), {lanes}, mx::int32);
+            for (int step = 0; step < steps; ++step) {
+                std::vector<int32_t> ridxs{step, steps + std::min(step, 1), 2 * steps + std::min(step, 2), 3 * steps};
+                Array ridx_arr(ridxs.data(), {lanes}, mx::int32);
+                auto lat_ref = mx::take(embed_w, prev_ref, 0);
+                auto bias_ref = mx::astype(decode_linear(head_weights, lat_ref, "markov_head", true), mx::float32);
+                auto row_base = mx::take(base_w4, ridx_arr, 0);
+                auto readout_ref = vf::verify_readout(mx::add(row_base, bias_ref));
+
+                auto res = dspark_markov_step_fused(base_w4, embed_w, head_w, prev_fus, ridx_arr);
+                mx::eval({readout_ref, res.readout, res.next_tok});
+                const uint32_t* r_ptr = readout_ref.data<uint32_t>();
+                const uint32_t* f_ptr = res.readout.data<uint32_t>();
+                std::vector<int32_t> next_ref_vec(lanes);
+                for (int l = 0; l < lanes; ++l) {
+                    require(r_ptr[2 * l] == f_ptr[2 * l] && r_ptr[2 * l + 1] == f_ptr[2 * l + 1],
+                            "fused markov W=4 readout mismatch (V=" + std::to_string(vocab) +
+                            " R=" + std::to_string(rank) + ")");
+                    next_ref_vec[static_cast<size_t>(l)] = r_ptr[2 * l] ? static_cast<int32_t>(r_ptr[2 * l + 1]) : 0;
+                    require(res.next_tok.data<int32_t>()[l] == next_ref_vec[static_cast<size_t>(l)],
+                            "fused markov W=4 next_tok mismatch");
+                }
+                prev_ref = Array(next_ref_vec.data(), {lanes}, mx::int32);
+                prev_fus = std::move(res.next_tok);
+            }
+        }
+    };
+
+    verify_shape(4096, 256, 9100u);
+    verify_shape(4097, 256, 9200u);
+    verify_shape(4097, 128, 9300u);
+
+    // Reduction-order cancellation check at R=256:
+    // Row 10 has values {2^26, -2^26, 1.0} in columns {0, 128, 129}. Row 20 has 0.5 in column 0.
+    // Exact 32-lane strided reduction cancels 2^26 + (-2^26) on lane 0, preserving 1.0 > 0.5.
+    {
+        constexpr int vocab = 4097;
+        constexpr int rank = 256;
+        auto emb_f32 = mx::ones({vocab, rank}, mx::float32);
+        auto emb_bf16 = mx::astype(emb_f32, mx::bfloat16);
+        std::vector<float> head_vals(static_cast<size_t>(vocab) * static_cast<size_t>(rank), 0.0f);
+        head_vals[static_cast<size_t>(10) * rank + 0] = 67108864.0f;   // +2^26
+        head_vals[static_cast<size_t>(10) * rank + 128] = -67108864.0f; // -2^26
+        head_vals[static_cast<size_t>(10) * rank + 129] = 1.0f;
+        head_vals[static_cast<size_t>(20) * rank + 0] = 0.5f;
+        auto head_bf16 = mx::astype(Array(head_vals.data(), {vocab, rank}, mx::float32), mx::bfloat16);
+        auto zero_base = mx::zeros({1, vocab}, mx::float32);
+        mx::eval({emb_bf16, head_bf16, zero_base});
+
+        Weights w;
+        w.tensors.emplace("markov_head.weight", head_bf16);
+        int32_t zero_i32 = 0;
+        Array prev(&zero_i32, {1}, mx::int32);
+        auto ref_bias = mx::astype(decode_linear(w, mx::take(emb_bf16, prev, 0), "markov_head", false), mx::float32);
+        auto ref_ro = vf::verify_readout(mx::add(zero_base, ref_bias));
+        auto fus_res = dspark_markov_step_fused(zero_base, emb_bf16, head_bf16, prev, prev);
+        mx::eval({ref_ro, fus_res.readout, fus_res.next_tok});
+        const uint32_t* rp = ref_ro.data<uint32_t>();
+        const uint32_t* fp = fus_res.readout.data<uint32_t>();
+        require(rp[0] == 1u && fp[0] == 1u && rp[1] == fp[1] && fp[1] == 10u,
+                "fused markov R=256 cancellation order must match stock decode_linear and pick row 10");
+    }
+
+    // Exact lowest-ID tie-break and NaN propagation checks (including non-16-divisible tail V=4097).
+    constexpr int vocab = 4097;
+    constexpr int rank = 256;
+    auto zero_emb = mx::zeros({vocab, rank}, mx::bfloat16);
+    auto zero_head = mx::zeros({vocab, rank}, mx::bfloat16);
+    std::vector<float> tie_vals(vocab, -1.0f);
+    tie_vals[777] = 5.0f;
+    tie_vals[4096] = 5.0f;
+    Array tie_base(tie_vals.data(), {1, vocab}, mx::float32);
+    int32_t zero_i32 = 0;
+    auto tie_res = dspark_markov_step_fused(
+        tie_base, zero_emb, zero_head, Array(&zero_i32, {1}, mx::int32),
+        Array(&zero_i32, {1}, mx::int32));
+    mx::eval({tie_res.readout, tie_res.next_tok});
+    require(tie_res.readout.data<uint32_t>()[0] == 1u &&
+            tie_res.readout.data<uint32_t>()[1] == 777u &&
+            tie_res.next_tok.data<int32_t>()[0] == 777,
+            "fused markov tie-break must pick lowest ID");
+
+    tie_vals[4096] = std::numeric_limits<float>::quiet_NaN();
+    Array nan_base(tie_vals.data(), {1, vocab}, mx::float32);
+    auto nan_res = dspark_markov_step_fused(
+        nan_base, zero_emb, zero_head, Array(&zero_i32, {1}, mx::int32),
+        Array(&zero_i32, {1}, mx::int32));
+    mx::eval({nan_res.readout, nan_res.next_tok});
+    require(nan_res.readout.data<uint32_t>()[0] == 0u &&
+            nan_res.next_tok.data<int32_t>()[0] == 0,
+            "fused markov NaN on tail row must clear ok flag and emit next_tok=0");
+}
+
 }  // namespace
 
 int main() {
@@ -1384,6 +1620,8 @@ int main() {
         test_end_to_end_dspark_loop_zero_ulp();
         test_batched_dspark_propose_zero_ulp();
         test_batched_dspark_cohort_verify_and_rollback();
+        test_dspark_woa8_zero_ulp_parity();
+        test_dspark_markov_fused_zero_ulp_parity();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {

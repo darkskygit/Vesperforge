@@ -437,6 +437,83 @@ fn woa8_accounts_only_bit_exact_layers_that_pass_output_parity() {
     assert_eq!(manifest.resident_bytes(true), baseline - 62);
 }
 
+#[test]
+fn woa8_accounts_mtp_stages_and_clears_on_drop_mtp() {
+    let scratch = manifest_fixture();
+    let mut cfg = config();
+    cfg["text_config"]["num_nextn_predict_layers"] = json!(1);
+    cfg["text_config"]["dspark_block_size"] = json!(4);
+    cfg["text_config"]["dspark_noise_token_id"] = json!(3);
+    cfg["text_config"]["dspark_target_layer_ids"] = json!([1, 14]);
+    fs::write(scratch.0.join("config.json"), cfg.to_string()).unwrap();
+
+    let mtp_tensors: [TensorFixture<'_>; 1] = [
+        ("language_model.mtp.0.attn.wo_a.weight", "BF16", &[2, 32], 128),
+    ];
+    write_header(&scratch.0.join("mtp.safetensors"), &mtp_tensors);
+    let index_path = scratch.0.join("model.safetensors.index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["weight_map"].as_object_mut().unwrap().insert(
+        "language_model.mtp.0.attn.wo_a.weight".to_owned(),
+        json!("mtp.safetensors"),
+    );
+    fs::write(&index_path, index.to_string()).unwrap();
+
+    let mut manifest = DeepSeek41Manifest::inspect(&scratch.0, true).unwrap();
+    let baseline = manifest.resident_bytes(false);
+    // 2 trunk layers (62 bytes each) + 1 MTP stage (62 bytes) = 186 bytes.
+    assert_eq!(manifest.woa8_candidate_bytes(), baseline - 186);
+
+    let row: Vec<_> = [
+        0x3f80u16, 0xbf80, 0x0000, 0x8000, 0x3f00, 0x3fc0, 0x3e80, 0x4000,
+    ]
+    .into_iter()
+    .flat_map(u16::to_le_bytes)
+    .cycle()
+    .take(128)
+    .collect();
+    let encoded = manifest.woa8_reencode_mtp(0, &row, 2, 32).unwrap();
+    assert_eq!(encoded.shape(), [2, 32]);
+    assert!(manifest.adopt_woa8_layer(&encoded, true));
+    assert_eq!(manifest.resident_bytes(true), baseline - 62);
+
+    manifest.drop_mtp();
+    let trunk_only = DeepSeek41Manifest::inspect(&scratch.0, false).unwrap();
+    assert_eq!(manifest.resident_bytes(true), trunk_only.resident_bytes(false));
+    assert_eq!(manifest.woa8_candidate_bytes(), trunk_only.woa8_candidate_bytes());
+}
+
+#[test]
+fn woa8_skips_non_bf16_mtp_wo_a_without_error() {
+    let scratch = manifest_fixture();
+    let mut cfg = config();
+    cfg["text_config"]["num_nextn_predict_layers"] = json!(1);
+    cfg["text_config"]["dspark_block_size"] = json!(4);
+    cfg["text_config"]["dspark_noise_token_id"] = json!(3);
+    cfg["text_config"]["dspark_target_layer_ids"] = json!([1, 14]);
+    fs::write(scratch.0.join("config.json"), cfg.to_string()).unwrap();
+
+    let mtp_tensors: [TensorFixture<'_>; 1] = [
+        ("language_model.mtp.0.attn.wo_a.weight", "F16", &[2, 32], 128),
+    ];
+    write_header(&scratch.0.join("mtp.safetensors"), &mtp_tensors);
+    let index_path = scratch.0.join("model.safetensors.index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index["weight_map"].as_object_mut().unwrap().insert(
+        "language_model.mtp.0.attn.wo_a.weight".to_owned(),
+        json!("mtp.safetensors"),
+    );
+    fs::write(&index_path, index.to_string()).unwrap();
+
+    let manifest = DeepSeek41Manifest::inspect(&scratch.0, true).unwrap();
+    let trunk_only = DeepSeek41Manifest::inspect(&scratch.0, false).unwrap();
+    // F16 mtp.0.attn.wo_a (128 B) + mtp.0.norm (4 B) are counted in resident_bytes,
+    // while WOA8 savings come only from the 2 trunk layers (124 B total, 0 from F16 MTP).
+    assert_eq!(manifest.resident_bytes(false), trunk_only.resident_bytes(false) + 128 + 4);
+    assert_eq!(manifest.woa8_candidate_bytes(), manifest.resident_bytes(false) - 124);
+    assert!(manifest.woa8_reencode_mtp(0, &vec![0u8; 128], 2, 32).is_none());
+}
+
 // Values recorded from the reference tokenizer and hash layout.
 const EXACT_MULTIPLIERS: [[i64; 4]; 2] = [
     [
