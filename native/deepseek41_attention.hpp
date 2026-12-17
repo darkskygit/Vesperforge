@@ -1560,7 +1560,9 @@ inline bool indexer_nax_split_k(int q_len, int kn) {
     return q_len * 32 <= 64 || kn <= 64;
 }
 
-inline constexpr int indexer_nax_rows = 8;
+inline constexpr int indexer_nax_rows = 16;
+// Split K stages all 32 dots per key instead of reusing the 16-head reduction buffer.
+inline constexpr int indexer_nax_split_rows = 8;
 inline constexpr int indexer_nax_tiles = 8;
 
 // Score keys [k_offset, k_offset + kn) of the FP4 index cache without a BF16 key copy or a dots
@@ -1613,6 +1615,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
         threadgroup bfloat bank[tile * bank_stride];
         threadgroup bfloat reduced[SPLIT_K ? ROWS : 1][heads][dot_stride];
         threadgroup bfloat terms[SPLIT_K ? 1 : ROWS][16][dot_stride];
+        static_assert(sizeof(bank) + sizeof(reduced) + sizeof(terms) < 32 * 1024);
 
         using Extents = metal::dextents<int32_t, 2>;
         using Strides = metal::array<int32_t, 2>;
@@ -1792,7 +1795,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
     std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
     Array params(std::move(pbuf), {8}, mx::int32);
 
-    const int rows = std::min(q_len, indexer_nax_rows);
+    const int rows = std::min(q_len, split_k ? indexer_nax_split_rows : indexer_nax_rows);
     const int spans = (kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
     const int groups = (q_len + rows - 1) / rows;
     const mx::Shape shape{q_len, kn};
@@ -2497,6 +2500,9 @@ inline bool use_compact_cone(const Config& cfg, int max_vis) {
     return cfg.candidate_block_size == 8 && cfg.candidate_topk_blocks == 2048 &&
            cfg.index_head_dim == 128 && cfg.index_topk <= 16384 && max_vis > 16384;
 }
+
+// Gathering and dequantizing per row pays off for large prefill chunks with a long prefix.
+inline constexpr int compact_cone_prefill_min_rows = 16;
 
 // Eight SIMD groups share a dequantized KV tile through both matrix products.
 // The shared tile, scores, probabilities and online softmax state take 24,656 bytes.
@@ -5004,8 +5010,13 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
             const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
             Array idx_k_view = pool.index_view(max_vis_len);
 
-            if (uses_cands && seqlen == 1 && shared.cand_blocks && shared.cand_mask &&
-                use_compact_cone(cfg, max_vis_len)) {
+            const bool compact = use_compact_cone(cfg, max_vis_len) &&
+                (seqlen == 1 || (shard_prefill && seqlen >= compact_cone_prefill_min_rows &&
+                                 max_vis_len >= indexer_long_visible &&
+                                 indexer_nax_route(iq->dtype(), cfg.index_n_heads,
+                                                   cfg.index_head_dim, cfg.index_k_group_size)));
+            const bool select_compact = uses_cands && compact && shared.cand_blocks && shared.cand_mask;
+            if (select_compact && seqlen == 1) {
                 shared.topk_idxs = select_cone_index_gpu(
                     *iq, *iw, idx_k_view, *shared.cand_blocks, *shared.cand_mask, start_pos,
                     ratio, cfg.index_k_group_size, cfg.index_topk);
@@ -5013,22 +5024,53 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                 // Pre-dequantize index_k once per layer when <= 64 MiB (<= 262144 rows),
                 // so all query tiles share the BF16 key buffer without re-unpacking FP4.
                 std::optional<Array> pre_dequant_k;
-                if (max_vis_len >= 256 && max_vis_len <= 262144 &&
+                if (!select_compact && max_vis_len >= 256 && max_vis_len <= 262144 &&
                     !indexer_nax_route(iq->dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
                     pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_view, cfg.index_head_dim, cfg.index_k_group_size);
                 }
 
                 // Tile along queries so intermediate [tile, max_vis_len] score buffers stay bounded
                 // even at 1M context (never materializing B x T x T).
-                const int q_tile = std::min(seqlen, max_vis_len > indexer_long_visible ? indexer_long_query_tile : 64);
+                const int full_tile_rows = max_vis_len > indexer_long_visible ? indexer_long_query_tile : 64;
+                // Larger compact chunks amortize dispatch across wider gathers.
+                const int compact_tile_rows = seqlen >= 768 ? 16 : 4;
                 std::vector<Array> topk_tiles;
                 std::vector<Array> cand_tiles;
+                std::vector<Array> block_tiles;
                 const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
                 const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
+                const int block_cols = select_compact ? shared.cand_blocks->shape(1) : 0;
 
                 if (is_cand_src) shared.cand_blocks.reset();
-                for (int q0 = 0; q0 < seqlen; q0 += q_tile) {
-                    const int qn = std::min(q_tile, seqlen - q0);
+                for (int q0 = 0; q0 < seqlen; q0 += full_tile_rows) {
+                    const int qn = std::min(full_tile_rows, seqlen - q0);
+                    if (select_compact && qn != 2) {
+                        const bool sharded = shard_prefill && iq->dtype() == mx::bfloat16 &&
+                            use_sharded_indexer(qn, max_vis_len, cfg.index_topk);
+                        const int tail_k = sharded ? max_vis_len % indexer_shard_width(qn) : 0;
+                        // Both paths split K for one row. A two-row full tile or short key shard
+                        // splits K in the full selector while a multi-row compact batch uses serial K.
+                        if (qn == 1 || tail_k == 0 || tail_k > 64) {
+                            for (int sub = 0; sub < qn; ) {
+                                const int remaining = qn - sub;
+                                // Keep a multi-row tile from ending in a single split-K row.
+                                const int sub_qn = remaining == compact_tile_rows + 1
+                                    ? compact_tile_rows - 1 : std::min(compact_tile_rows, remaining);
+                                const int first = q0 + sub;
+                                const int end = first + sub_qn;
+                                auto iq_sub = mx::slice(*iq, {first, 0, 0}, {end, cfg.index_n_heads, cfg.index_head_dim});
+                                auto iw_sub = mx::slice(*iw, {first, 0}, {end, cfg.index_n_heads});
+                                auto blocks = mx::slice(*shared.cand_blocks, {first, 0}, {end, block_cols});
+                                auto mask = mx::slice(*shared.cand_mask, {first, 0}, {end, cand_words});
+                                topk_tiles.push_back(select_cone_index_gpu(
+                                    iq_sub, iw_sub, idx_k_view, blocks, mask, start_pos + first, ratio,
+                                    cfg.index_k_group_size, cfg.index_topk));
+                                sub += sub_qn;
+                            }
+                            continue;
+                        }
+                    }
+
                     auto iq_t = (q0 == 0 && qn == seqlen) ? *iq : mx::slice(*iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
                     auto iw_t = (q0 == 0 && qn == seqlen) ? *iw : mx::slice(*iw, {q0, 0}, {q0 + qn, cfg.index_n_heads});
                     Array cm_t = uses_cands && shared.cand_mask
@@ -5055,14 +5097,16 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                                       ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
                                       : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
                     cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
-                    if (seqlen == 1 && use_compact_cone(cfg, max_vis_len)) {
-                        shared.cand_blocks = mx::sort(top_b, -1);
-                    }
+                    if (compact) block_tiles.push_back(mx::sort(top_b, -1));
                     topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
                 }
                 shared.topk_idxs = (topk_tiles.size() == 1) ? topk_tiles[0] : mx::concatenate(topk_tiles, 0);
                 if (is_cand_src) {
                     shared.cand_mask = (cand_tiles.size() == 1) ? cand_tiles[0] : mx::concatenate(cand_tiles, 0);
+                    if (!block_tiles.empty()) {
+                        shared.cand_blocks = block_tiles.size() == 1
+                            ? std::move(block_tiles[0]) : mx::concatenate(block_tiles, 0);
+                    }
                 }
             }
         }

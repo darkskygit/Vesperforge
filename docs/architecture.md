@@ -213,6 +213,13 @@ and no dots buffer. Scores and keys match the stock dequantize, matmul and
 reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_NAX=0` to run that stock
 graph in an A/B run.
 
+On NAX GPUs, prefill with at least 16 query rows and 65,536 visible keys lets
+candidate consumers reuse the source layer's sorted blocks and gather only
+those keys for each query row. The consumers keep the full selector's
+accumulation order and use full scoring for tiles where the orders differ.
+Set `VESPERFORGE_DSV41_INDEXER_NAX=0` or `VESPERFORGE_DSV41_STOCK_INDEXER=1`
+to disable this prefill path.
+
 Set `VESPERFORGE_DSV41_PROFILE=1` before creating sessions to print
 `[dsv41-profile]` JSON to stderr at the end of prefill and generation.
 Sessions that share a dispatch report together. Prefill counts evaluated

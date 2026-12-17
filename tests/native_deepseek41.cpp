@@ -5870,6 +5870,158 @@ void test_compact_candidate_cone() {
     std::puts("[candidate cone] masked full vs compact, four rows and global ties, exact");
 }
 
+void test_prefill_compact_candidate_cone() {
+    const Config cfg = Config::checkpoint(40);
+    constexpr int queries = 1025;
+    constexpr int visible = 65539;
+    constexpr int source = 20;
+    constexpr int consumer = 24;
+    const int start = visible - queries;
+    const int heads = cfg.index_n_heads;
+    const int dim = cfg.index_head_dim;
+    const int gs = cfg.index_k_group_size;
+    auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({queries, heads, dim}, mx::bfloat16, 814u, 0.7f), gs);
+    auto iw = synth_array({queries, heads}, mx::bfloat16, 815u, 0.7f);
+    if (!indexer_nax_route(iq.dtype(), heads, dim, gs)) return;
+
+    Session session(cfg);
+    auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(source))];
+    auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, dim}, mx::bfloat16, 816u, 0.7f), gs);
+    pool.append_gpu(mx::zeros({visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+
+    LaneSharedAttn compact;
+    attention_select_globals(&iq, &iw, start, queries, source, session, compact, true);
+    require_true(compact.cand_blocks && compact.cand_mask &&
+                 compact.cand_blocks->shape(0) == queries &&
+                 compact.cand_blocks->shape(1) == cfg.candidate_topk_blocks,
+                 "candidate source must retain sorted blocks for every prefill row");
+    auto stock = compact;
+    stock.cand_blocks.reset();
+    auto [global, selected, has_global] = attention_select_globals(
+        &iq, &iw, start, queries, consumer, session, compact, true);
+    auto [stock_global, expected, stock_has_global] = attention_select_globals(
+        &iq, &iw, start, queries, consumer, session, stock, true);
+    require_true(has_global && stock_has_global && global.shape() == stock_global.shape() &&
+                 mx::array_equal(selected, expected).item<bool>(),
+                 "multi-row compact selection must match the full masked selector bitwise");
+
+    auto picks = mx::contiguous(selected);
+    auto mask = mx::contiguous(*compact.cand_mask);
+    mx::eval(picks, mask);
+    const int topk = picks.shape(1);
+    const int words = mask.shape(1);
+    for (int t = 0; t < queries; ++t) {
+        for (int k = 0; k < topk; ++k) {
+            const int pos = picks.data<int32_t>()[static_cast<size_t>(t) * topk + k];
+            if (pos < 0) continue;
+            const int block = pos / cfg.candidate_block_size;
+            require_true(pos < (start + t + 1) / cfg.compress_ratio(consumer) &&
+                         (mask.data<uint32_t>()[static_cast<size_t>(t) * words + block / 32] &
+                          (1u << (block % 32))) != 0,
+                         "compact prefill selected a future key or a key outside the row's cone");
+        }
+    }
+    std::puts("[candidate cone] compact prefill tail, row-specific candidates and causal frontier exact");
+
+    struct CancellationCase {
+        int rows;
+        int visible;
+        uint64_t full_tiles;
+        uint64_t full_rows;
+        bool keeps_last_key;
+    };
+    const std::array cases{
+        CancellationCase{21, 65536, 0, 0, true},
+        CancellationCase{21, 131072, 0, 0, true},
+        CancellationCase{18, 131072, 1, 2, false},
+        CancellationCase{1026, 131072, 1, 2, false},
+        CancellationCase{16, 65539, 1, 16, false},
+        CancellationCase{1025, 65539, 64, 1024, false},
+    };
+    std::vector<float> cancellation_values(dim, 0.0f);
+    cancellation_values[0] = 1.0f;
+    cancellation_values[64] = -1.0f;
+    cancellation_values[96] = 0x1p-27f;
+    const auto cancellation = mx::astype(Array(cancellation_values.data(), {1, dim}), mx::bfloat16);
+    std::vector<float> competitor_values(dim, 0.0f);
+    competitor_values[96] = 0x1p-28f;
+    const auto competitors = mx::broadcast_to(
+        mx::astype(Array(competitor_values.data(), {1, dim}), mx::bfloat16), {cfg.index_topk, dim});
+    const auto& stats = indexer_shard_stats(true);
+    for (const auto& test : cases) {
+        const int ratio = cfg.compress_ratio(consumer);
+        const int pos = test.visible * ratio - test.rows;
+        // The source pins the last visible block, which holds the cancellation key.
+        const int key_id = test.visible - 2;
+        auto keys = mx::zeros({test.visible, dim}, mx::bfloat16);
+        keys = mx::slice_update(keys, competitors, {0, 0}, {cfg.index_topk, dim});
+        keys = mx::slice_update(keys, cancellation, {key_id, 0}, {key_id + 1, dim});
+        Session fixture(cfg);
+        fixture.global_pools[static_cast<size_t>(cfg.kv_source_index(source))].append_gpu(
+            mx::zeros({test.visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8),
+            quant::pack_fp4_ue8m0_gpu(keys, gs));
+        auto query = mx::ones({test.rows, heads, dim}, mx::bfloat16);
+        auto weight = mx::broadcast_to(mx::astype(mx::arange(heads) == 0, mx::bfloat16), {test.rows, heads});
+        LaneSharedAttn compact_case;
+        attention_select_globals(&query, &weight, pos, test.rows, source, fixture, compact_case, true);
+        const std::string label = "compact cancellation Q=" + std::to_string(test.rows) +
+                                  " V=" + std::to_string(test.visible);
+        require_true(compact_case.cand_blocks && compact_case.cand_mask, label + " missing candidates");
+        auto full_case = compact_case;
+        full_case.cand_blocks.reset();
+
+        const auto calls_before = stats.calls.load(std::memory_order_relaxed);
+        const auto rows_before = stats.rows.load(std::memory_order_relaxed);
+        auto [main, got, has_main] = attention_select_globals(
+            &query, &weight, pos, test.rows, consumer, fixture, compact_case, true);
+        require_true(stats.calls.load(std::memory_order_relaxed) - calls_before == test.full_tiles &&
+                     stats.rows.load(std::memory_order_relaxed) - rows_before == test.full_rows,
+                     label + " unexpected full selector tiles or rows");
+        auto [full_main, want, has_full_main] = attention_select_globals(
+            &query, &weight, pos, test.rows, consumer, fixture, full_case, true);
+        require_true(has_main && has_full_main && mx::array_equal(got, want).item<bool>(),
+                     label + " differs from the full selector");
+
+        // Serial K leaves 2^-27, which displaces one of the 512 competitors. Split K leaves zero.
+        auto last = mx::slice(got, {test.rows - 1, 0}, {test.rows, cfg.index_topk});
+        require_true(mx::any(last == key_id).item<bool>() == test.keeps_last_key,
+                     label + " cancellation key reached the wrong side of the top-k cutoff");
+        std::printf("[candidate cone] Q=%d V=%d cancellation exact, full tiles=%llu rows=%llu\n",
+                    test.rows, test.visible, static_cast<unsigned long long>(test.full_tiles),
+                    static_cast<unsigned long long>(test.full_rows));
+    }
+}
+
+void test_wide_indexer_scores() {
+    constexpr int heads = 32, dim = 128, gs = 32, block = 8, ratio = 2;
+    if (!indexer_nax_route(mx::bfloat16, heads, dim, gs)) return;
+    for (int visible : {35, 513}) {
+        auto packed = quant::pack_fp4_ue8m0_gpu(
+            synth_array({visible, dim}, mx::bfloat16, 817u, 0.7f), gs);
+        for (int rows : {15, 16, 17, 33, 65}) {
+            const int words = (visible + block * 32 - 1) / (block * 32);
+            std::vector<uint32_t> mask_bits(static_cast<size_t>(rows) * words);
+            for (int q = 0; q < rows; ++q) {
+                std::fill_n(mask_bits.data() + static_cast<size_t>(q) * words, words,
+                            q % 2 == 0 ? 0xaaaaaaaau : 0x55555555u);
+            }
+            const Array mask(mask_bits.data(), {rows, words}, mx::uint32);
+            const int start = visible * ratio - rows;
+            auto iq = quant::fp4_ue8m0_bf16_gpu(
+                synth_array({rows, heads, dim}, mx::bfloat16, 818u, 0.7f), gs);
+            auto iw = synth_array({rows, heads}, mx::bfloat16, 819u, 0.7f);
+            auto got = indexer_score_nax_gpu<true>(iq, iw, packed, mask, 0, visible, start, ratio,
+                                                   block, words, true, gs, indexer_nax_split_k(rows, visible));
+            auto [scores, keys] = indexer_score_and_keys_gpu(
+                mx::astype(iq, mx::float32), iw, packed, mask, start, ratio, block, words, true, gs);
+            require_true(mx::array_equal(mx::view(got[0], mx::uint32), mx::view(scores, mx::uint32)).item<bool>() &&
+                         mx::array_equal(got[1], keys).item<bool>(),
+                         "NAX indexer query tails and causal masks must match scalar score and key bits");
+        }
+    }
+    std::puts("[wide indexer] split and non-split query tails match scalar score and key bits");
+}
+
 void test_shared_indexer_scores() {
     constexpr const char* control = "VESPERFORGE_DSV41_INDEXER_NAX";
     const char* initial = std::getenv(control);
@@ -7708,6 +7860,8 @@ int main(int argc, char** argv) {
         test_sharded_indexer_cone_replay();
         test_shared_indexer_scores();
         test_compact_candidate_cone();
+        test_prefill_compact_candidate_cone();
+        test_wide_indexer_scores();
         test_verify_readout();
         test_moe_route_zero_ulp();
         test_profile_expert_counts();
