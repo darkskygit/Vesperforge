@@ -1102,7 +1102,7 @@ pub fn render_work_stream(
         };
         let spine_h = (spine_end - spine_start).max(0.0);
         if spine_h > 0.0 && spine_start <= *spine_view.end() && spine_end >= *spine_view.start() {
-            let spine_col = if (info.is_live || info.is_approval) && !info.is_error {
+            let spine_col = if info.is_live && !info.is_approval && !info.is_error {
                 pal.activity
             } else {
                 pal.line2
@@ -3942,6 +3942,58 @@ mod tests {
         t.prompt = "Fix the bug\n\nin net.rs".to_owned();
         assert_eq!(turn_markdown(&t), "> Fix the bug\n>\n> in net.rs\n\nFixed it.\n");
         assert_eq!(conversation_markdown("Bug", &[t]), "# Bug\n\n> Fix the bug\n>\n> in net.rs\n\nFixed it.\n");
+    }
+
+    #[test]
+    fn awaiting_approval_spine_uses_neutral_line2_while_live_uses_activity() {
+        let stage = Rect::new(0.0, 40.0, 1280.0, 600.0);
+        let (axis_x, _) = single_axis_bounds(stage.x, stage.w, false);
+        let expected_spine_x = axis_x - SPINE_OFFSET_X;
+        for mode in [vf_gpui::theme::ThemeMode::Light, vf_gpui::theme::ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let render = |turns: &[StreamTurn]| {
+                let mut scene = SceneBuilder::new(1280.0, 640.0, 1.0);
+                render_work_stream(
+                    &mut scene, &pal, &Fixed, stage, 0.0, turns, None, None,
+                    &mut StreamFold::default(), &mut Vec::new(), 0,
+                    false, 100.0, false, false, Keycaps::default(), false, None,
+                );
+                scene.finish()
+            };
+            let spine_color = |frame: &vf_gpui::scene::SceneFrame| {
+                frame.all_commands().find_map(|c| match c {
+                    vf_gpui::scene::DrawCommand::FillRect { rect, color, .. }
+                        if (rect.x - expected_spine_x).abs() < 0.01
+                            && (rect.w - SPINE_W).abs() < 0.01
+                            && rect.h > 8.0 => Some(color.clone()),
+                    _ => None,
+                })
+            };
+
+            let approval_turn = turn(&[B::Text("Need permission."), B::Approval], false);
+            assert!(approval_turn.is_approval && !approval_turn.is_live);
+            let approval_frame = render(&[approval_turn]);
+            assert_eq!(spine_color(&approval_frame), Some(pal.line2.to_css()));
+            assert!(
+                approval_frame.all_commands().any(|c| match c {
+                    vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } => {
+                        (rect.w - 7.0).abs() < 0.01
+                            && (rect.h - 7.0).abs() < 0.01
+                            && *color == pal.amber_dot.to_css()
+                    }
+                    _ => false,
+                }),
+                "awaiting approval turn must keep 7px amber end dot"
+            );
+
+            let live_approval = turn(&[B::Text("Need permission."), B::Approval], true);
+            assert!(live_approval.is_approval && live_approval.is_live);
+            assert_eq!(spine_color(&render(&[live_approval])), Some(pal.line2.to_css()));
+
+            let live_turn = turn(&[B::Live, B::Text("Working...")], true);
+            assert!(live_turn.is_live && !live_turn.is_approval);
+            assert_eq!(spine_color(&render(&[live_turn])), Some(pal.activity.to_css()));
+        }
     }
 
 }
