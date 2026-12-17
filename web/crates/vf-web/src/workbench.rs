@@ -1130,7 +1130,7 @@ pub fn render_workbench_frame(
     if security_dialog_open {
         let prev = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        crate::topbar::draw_host_menu_button(&mut scene, &pal, host_button);
+        crate::topbar::draw_host_menu_button(&mut scene, &pal, host_button, &app.state);
         scene.set_layer(prev);
     }
     let menu_top = topbar_h + 4.0;

@@ -175,7 +175,7 @@ pub(crate) fn viewer_cell(
     scene.label(Rect { w: name_width, ..title }, text, white.faded(0.9),
         tm.size, false, FontWeight::Regular, TextAlign::Left);
     if active {
-        scene.stroke_rect(cell.inset(0.75, 0.75), white.faded(0.72), 1.5, RADIUS - 0.75, false);
+        scene.stroke_rect(cell.inset(1.0, 1.0), white.faded(0.72), 2.0, RADIUS - 1.0, false);
         hit_styled(scene, cell, "viewer:image", "", HitHoverStyle::None);
     } else {
         hit_styled(scene, cell, "viewer:focus_cell", index.to_string(), HitHoverStyle::None);

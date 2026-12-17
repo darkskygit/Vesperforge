@@ -2899,7 +2899,37 @@ fn render_stream_card(
             let title_tm = TypeRole::Title.metrics();
             let reason_lines = crate::pause_card::wrap_lines(measurer, reason, title_tm.size, FontWeight::Medium, reason_w, usize::MAX);
             let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
-            let card = Rect::new(x, y, w, 64.0 + reason_h);
+            let avail_w = (w - 26.0).max(80.0);
+            let gap = 8.0;
+            let leading = 33.0;
+            let buttons = [
+                Some(("Switch model", IconId::Chip, ButtonKind::Reversed, ButtonHit::new("error:switch_model", ""))),
+                has_image.then(|| ("Remove image and retry", IconId::Retry, ButtonKind::Secondary,
+                    ButtonHit::new("error:remove_image_retry", turn_node.to_string()))),
+                Some(("Edit prompt", IconId::Pencil, ButtonKind::Secondary, ButtonHit::new("error:edit_prompt", turn_node.to_string()))),
+            ];
+            let mut rows = vec![Vec::new()];
+            let mut row_width = 0.0;
+            for (label, icon, kind, hit) in buttons.into_iter().flatten() {
+                let trailing = if kind == ButtonKind::Reversed { 28.0 } else { 11.0 };
+                let natural_width = leading + measurer.measure_width(label, ui_tm.size, false) + trailing;
+                let width = natural_width.min(avail_w);
+                let label = if natural_width > avail_w {
+                    truncate_end(measurer, label, ui_tm.size, false, avail_w - leading - trailing)
+                } else {
+                    label.to_owned()
+                };
+                if row_width + width > avail_w {
+                    rows.push(Vec::new());
+                    row_width = 0.0;
+                }
+                rows.last_mut().unwrap().push((label, icon, kind, hit, width));
+                row_width += width + gap;
+            }
+            let touch = narrow || fold.coarse_pointer;
+            let extra_rows = (rows.len() - 1) as f32;
+            let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
+            let card = Rect::new(x, y, w, 64.0 + reason_h + extra_rows * row_step);
             scene.fill_rect(card, pal.red_bg, R_CARD);
 
             let hy = card.y + 8.0;
@@ -2911,34 +2941,24 @@ fn render_stream_card(
                 scene.text(card.right() - cw, hy + 6.0, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
 
-            // Recovery buttons
             let by = hy + reason_h + 14.0;
-            let mut bx = card.x + 13.0;
-            let sw_label = "Switch model";
-            let sw_w = 11.0 + 22.0 + measurer.measure_width(sw_label, ui_tm.size, false) + 28.0;
-            let sw_r = Rect::new(bx, by, sw_w, 28.0);
-            button_face(scene, pal, sw_r, ButtonKind::Reversed.style(), Some(ButtonHit::new("error:switch_model", "")));
-            scene.icon(IconId::Chip, Rect::new(sw_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.bg1, ICON_STROKE);
-            scene.text(sw_r.x + 33.0, by + 5.0, sw_label, pal.bg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            scene.icon(IconId::ChevDown, Rect::new(sw_r.right() - 22.0, by + 8.0, 12.0, 12.0), pal.bg1, ICON_STROKE);
-            bx = sw_r.right() + 8.0;
-
-            if *has_image {
-                let rm_label = "Remove image and retry";
-                let rm_w = 11.0 + 22.0 + measurer.measure_width(rm_label, ui_tm.size, false) + 11.0;
-                let rm_r = Rect::new(bx, by, rm_w, 28.0);
-                button_face(scene, pal, rm_r, ButtonKind::Secondary.style(), Some(ButtonHit::new("error:remove_image_retry", turn_node.to_string())));
-                scene.icon(IconId::Retry, Rect::new(rm_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-                scene.text(rm_r.x + 33.0, by + 5.0, rm_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                bx = rm_r.right() + 8.0;
+            for (idx, row) in rows.into_iter().enumerate() {
+                let row_y = by + (extra_rows - idx as f32) * row_step;
+                let mut bx = card.x + 13.0;
+                for (label, icon, kind, mut hit, width) in row {
+                    let r = Rect::new(bx, row_y, width, 28.0);
+                    hit.target = Some(if touch { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r });
+                    let (_, fg) = button_face(scene, pal, r, kind.style(), Some(hit));
+                    let reversed = kind == ButtonKind::Reversed;
+                    let icon_fg = if reversed { fg } else { pal.fg2 };
+                    scene.icon(icon, Rect::new(r.x + 11.0, r.y + 6.0, 16.0, 16.0), icon_fg, ICON_STROKE);
+                    scene.text(r.x + leading, r.y + 5.0, label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                    if reversed {
+                        scene.icon(IconId::ChevDown, Rect::new(r.right() - 22.0, r.y + 8.0, 12.0, 12.0), fg, ICON_STROKE);
+                    }
+                    bx = r.right() + gap;
+                }
             }
-
-            let ed_label = "Edit prompt";
-            let ed_w = 11.0 + 22.0 + measurer.measure_width(ed_label, ui_tm.size, false) + 11.0;
-            let ed_r = Rect::new(bx, by, ed_w, 28.0);
-            button_face(scene, pal, ed_r, ButtonKind::Secondary.style(), Some(ButtonHit::new("error:edit_prompt", turn_node.to_string())));
-            scene.icon(IconId::Pencil, Rect::new(ed_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(ed_r.x + 33.0, by + 5.0, ed_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
 
             card.bottom()
         }

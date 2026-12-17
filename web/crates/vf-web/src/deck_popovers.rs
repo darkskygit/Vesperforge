@@ -1,6 +1,6 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::deck::DeckMenu;
@@ -428,11 +428,15 @@ fn draw_context_popover(
         px += pw + 4.0;
     }
     // A text key needs no tooltip, so nothing covers the numbers above it.
-    let now_w = measurer.measure_width("Hand off now", TypeRole::Ui.metrics().size, false) + 16.0;
+    let now_w = measurer.measure_width("Hand off now", label_tm.size, false) + 16.0;
     let hr = Rect::new(pop.right() - 6.0 - now_w, py, now_w, 22.0);
+    let disabled = ctx.running || !ctx.hand_off;
     let now_hit = ButtonHit::new("composer:handoff_now", "");
-    crate::ui::button(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off), "Hand off now",
-        if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit });
+    let now_hit = if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit };
+    let (face, _) = crate::ui::button_face(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(disabled), Some(now_hit));
+    let label = face.inset(8.0, (face.h - label_tm.line_height) * 0.5);
+    scene.label(label, "Hand off now", if disabled { pal.fg3 } else { pal.fg1 }, label_tm.size,
+        label_tm.mono, FontWeight::Regular, TextAlign::Center);
 
     if let Some(line) = ctx.cache {
         draw_cache_line(scene, pal, measurer, pop, line);

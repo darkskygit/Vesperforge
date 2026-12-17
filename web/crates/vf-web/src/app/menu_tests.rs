@@ -471,3 +471,25 @@ fn every_hand_off_control_is_the_top_hit_at_its_center() {
         }
     }
 }
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn hand_off_now_uses_meta_type_and_state_ink() {
+    for (fixture, running) in [("ctx-popover-full", false), ("ctx-popover-pending", true)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state(fixture);
+        let frame = app.render_frame(390.0, 844.0, 2.0).scene;
+        let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+        let meta = crate::tokens::TypeRole::Meta.metrics();
+        let ink = if running { pal.fg3 } else { pal.fg1 }.to_css();
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, size, line_height, color, .. }
+            if text == "Hand off now" && *size == meta.size && *line_height == meta.line_height
+                && *color == ink
+        )), "{fixture}");
+        let button = frame.hit_regions.iter().find(|hit| hit.id == "composer:handoff_now").expect("hand off button");
+        assert_eq!(button.action, if running { "" } else { "composer:handoff_now" });
+        assert_eq!(frame.tooltips.contains_key(&button.id), running);
+    }
+}

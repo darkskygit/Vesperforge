@@ -1,6 +1,79 @@
 use super::*;
 use crate::tokens::{Palette2026, RectExt, TypeRole};
 
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn image_error_recovery_wraps_above_the_primary_touch_target() {
+    use vf_gpui::input::hit_test_touch;
+    use vf_gpui::scene::DrawCommand;
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = Palette2026::for_mode(mode);
+        let mut app = VfWebApp::new(mode, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state("cmdk-error");
+        app.command_palette_open = false;
+        let frame = app.render_frame(390.0, 844.0, 2.0).scene;
+        let card = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, color, .. } if *color == pal.red_bg.to_css() => Some(*rect),
+            _ => None,
+        }).expect("recovery card");
+        let hits = ["error:switch_model", "error:remove_image_retry", "error:edit_prompt"].map(|action| {
+            frame.hit_regions.iter().find(|hit| hit.action == action).unwrap_or_else(|| panic!("missing {action}"))
+        });
+        let [primary, remove, edit] = hits.map(|hit| hit.rect);
+        assert_eq!(primary.x, card.x + 13.0);
+        assert!(remove.bottom() <= primary.y && edit.bottom() <= primary.y);
+        for (idx, hit) in hits.iter().enumerate() {
+            let target = hit.rect;
+            assert_eq!(target.h, 44.0);
+            assert!(target.x >= card.x + 13.0 && target.right() <= card.right() - 13.0);
+            assert!(target.y >= card.y && target.bottom() <= card.bottom());
+            let face = vf_gpui::layout::Rect::new(target.x, target.y + 8.0, target.w, 28.0);
+            let snapped = face.snap(frame.dpr);
+            assert!(frame.all_commands().any(|cmd| match cmd {
+                DrawCommand::FillRect { rect, color, .. } if idx == 0 => *rect == snapped && *color == pal.fg1.to_css(),
+                DrawCommand::StrokeRect { rect, width, color, .. } if idx != 0 => {
+                    *rect == snapped.inset(width * 0.5, width * 0.5) && *color == pal.line2.to_css()
+                }
+                _ => false,
+            }), "missing face for {}", hit.id);
+            assert!(snapped.x >= card.x + 13.0 && snapped.right() <= card.right() - 13.0);
+            assert_eq!(hit_test_touch(&frame.hit_regions, face.x + face.w * 0.5, face.y + face.h * 0.5), Some(*hit));
+            for other in &hits[..idx] {
+                let overlap = target.intersect(other.rect);
+                assert!(overlap.w == 0.0 || overlap.h == 0.0, "{} overlaps {}", hit.id, other.id);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn plugins_settings_marks_the_host_menu_with_a_round_error_dot() {
+    use vf_gpui::scene::DrawCommand;
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let pal = Palette2026::for_mode(mode);
+        let mut app = VfWebApp::new(mode, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state("global-settings-plugins");
+        let frame = app.render_frame(390.0, 844.0, 2.0).scene;
+        let menu = frame.hit_regions.iter().find(|hit| hit.id == "ring0:menu").expect("host menu").rect;
+        let lines = frame.all_commands().filter(|cmd| matches!(cmd,
+            DrawCommand::Line { x1, y1, x2, y2, .. }
+                if menu.contains(*x1, *y1) && menu.contains(*x2, *y2)
+        )).count();
+        assert_eq!(lines, 0);
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::FillRect { rect, color, radius }
+                if rect.w == 6.0 && rect.h == 6.0 && *radius == 3.0 && *color == pal.red.to_css()
+                    && rect.x + 3.0 == menu.x + menu.w * 0.5 + 6.0
+                    && rect.y + 3.0 == menu.y + menu.h * 0.5 - 8.0
+        )));
+    }
+}
+
 /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
 /// reads, a command, a file write, a denied call, a pending approval and a failed run.
 pub(super) fn rich_app(narrow: bool) -> VfWebApp {

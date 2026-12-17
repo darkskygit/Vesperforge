@@ -335,7 +335,7 @@ pub(crate) fn topbar(
         },
         ("Toggle sidebar", None),
     );
-    crate::topbar::draw_host_menu_button(scene, pal, menu);
+    crate::topbar::draw_host_menu_button(scene, pal, menu, &app.state);
 
     let mut right = menu.x - 4.0;
     if !phone {
@@ -389,19 +389,6 @@ pub(crate) fn topbar(
             ui::chip::ChipTone::Warning,
         );
         right -= w + 8.0;
-    }
-    if !app.state.safe_mode && let Some(issue) = crate::ring0::plugin_issue(&app.state) {
-        status_dot(
-            scene,
-            pal,
-            menu.x + menu.w * 0.5 + 8.0,
-            menu.y + menu.h * 0.5 - 7.0,
-            if issue == "err" {
-                StatusDot::Failed
-            } else {
-                StatusDot::Attention
-            },
-        );
     }
     let mut tabs = Vec::new();
     let (title, active) =

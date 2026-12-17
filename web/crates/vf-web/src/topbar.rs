@@ -40,10 +40,13 @@ pub fn host_menu_button(viewport_w: f32, coarse: bool) -> Rect {
 
 /// Draws the `···` host menu button with its hit region. A security dialog's scrim lies under
 /// a second copy, so Safe mode and Recovery stay one click away.
-pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_rect: Rect) {
+pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_rect: Rect, state: &ClientState) {
     icon_button(scene, pal, menu_rect, ButtonKind::Ghost.style(), IconId::More,
         ButtonHit { id: Some("ring0:menu"), target: Some(menu_rect), ..ButtonHit::new("ring0:toggle_host_menu", "") },
         ("Host menu", None));
+    if !state.safe_mode && let Some(issue) = crate::ring0::plugin_issue(state) {
+        crate::ui::status::host_menu_dot(scene, pal, menu_rect, issue);
+    }
 }
 
 /// Renders the solid Ring 0 topbar.
@@ -102,7 +105,7 @@ pub(crate) fn render_topbar(
     // 2. Right-side anchors first so we know max width for breadcrumb
     // `···` host menu
     let menu_rect = host_menu_button(viewport_w, coarse);
-    draw_host_menu_button(scene, pal, menu_rect);
+    draw_host_menu_button(scene, pal, menu_rect, state);
     let mut rx = menu_rect.x - button_gap;
 
     // Session details drawer toggle, on every session.
