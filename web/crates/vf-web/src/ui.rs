@@ -224,7 +224,7 @@ impl KeyedPresenceAnimator {
 /// covers. Each region drawn after the surface that touches it must carry one of
 /// `allowed_actions` and stay inside it, and on a 5 by 5 grid the topmost hit is the surface or
 /// one of those regions, so nothing underneath or drawn later takes a click through it. The
-/// overlay canvas or a glass plate must paint a panel on the surface's bounds. `layer_after` is the
+/// overlay canvas or a float plate must paint a panel on the surface's bounds. `layer_after` is the
 /// builder's layer once the overlay is drawn, when the caller drew it on its own builder, and it
 /// must be back on the content layer.
 #[cfg(test)]
@@ -240,7 +240,7 @@ pub fn assert_overlay_wins_hit_and_restores_layer(
 #[cfg(test)]
 pub(crate) fn assert_overlay_panel_and_hits(
     frame: &vf_gpui::scene::SceneFrame,
-    glass_plates: &[crate::ui::surface::GlassPlateSpec],
+    float_plates: &[crate::ui::surface::FloatPlateSpec],
     overlay_action: &str,
     allowed_actions: &[&str],
     layer_after: Option<vf_gpui::scene::LayerId>,
@@ -255,7 +255,7 @@ pub(crate) fn assert_overlay_panel_and_hits(
     let matches_surface = |rect: Rect| {
         near(rect.x, surface.x) && near(rect.y, surface.y) && near(rect.w, surface.w) && near(rect.h, surface.h)
     };
-    let panel = glass_plates.iter().any(|plate| matches_surface(plate.rect)) || frame.overlay.iter().any(|c| match c {
+    let panel = float_plates.iter().any(|plate| matches_surface(plate.rect)) || frame.overlay.iter().any(|c| match c {
         DrawCommand::FillRect { rect, .. } => {
             matches_surface(*rect)
         }

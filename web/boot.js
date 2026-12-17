@@ -1,7 +1,6 @@
 import init, { WasmClient } from "./pkg/vf_web.js";
 
-// Two stacked canvases: content below, overlay above. Glass on the overlay blurs the finished
-// content canvas, and overlay only changes never repaint the content.
+// Two stacked canvases: content below, overlay above. Overlay only changes never repaint the content.
 const canvas = document.getElementById("vf-layer-content");
 const ctx = canvas.getContext("2d");
 const overlayCanvas = document.getElementById("vf-layer-overlay");
@@ -11,7 +10,7 @@ const ephemeralInput = document.getElementById("vf-ephemeral-input");
 const ephemeralTextarea = document.getElementById("vf-ephemeral-textarea");
 const surfacesRoot = document.getElementById("vf-surfaces");
 const scrimPlate = document.getElementById("vf-scrim-plate");
-const glassPlates = [...document.querySelectorAll(".vf-glass-plate")];
+const floatPlates = [...document.querySelectorAll(".vf-float-plate")];
 const stage = document.getElementById("vf-stage");
 const liveRegion = document.getElementById("vf-live-region");
 const bootRing0 = document.getElementById("vf-boot-ring0");
@@ -21,12 +20,8 @@ const params = new URLSearchParams(window.location.search);
 const safeMode = params.get("safe") === "1";
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-const reducedTransparencyQuery = window.matchMedia("(prefers-reduced-transparency: reduce)");
-let reduceTransparency = reducedTransparencyQuery.matches;
 const coarseQuery = window.matchMedia("(pointer: coarse)");
 const hoverQuery = window.matchMedia("(hover: hover)");
-const supportsBackdrop = CSS.supports("backdrop-filter", "blur(1px)") ||
-  CSS.supports("-webkit-backdrop-filter", "blur(1px)");
 const macKeyboard = navigator.userAgentData?.platform === "macOS" ||
   /Macintosh|iPad|iPhone/.test(navigator.userAgent);
 
@@ -69,7 +64,6 @@ let contentCommands = [];
 let overlayCommands = [];
 let contentHasImages = false;
 let overlayHasImages = false;
-let glassMode = "solid";
 let themePreference = "system";
 
 function effectiveDark() {
@@ -603,7 +597,7 @@ function renderFrame() {
     }
   }
 
-  // Apply backdrop styles after the input pool has focused and laid out its anchor.
+  // Apply plate styles after the input pool has focused and laid out its anchor.
   syncPlates(frame);
   if (typeof client.load_demo_state === "function") {
     frame.scene.commands = contentCommands;
@@ -840,53 +834,38 @@ function drawRoundedRect(c, rect, radius) {
 
 let overlayPainted = false;
 let overlayWarmed = false;
-let activePlates = null;
-let appliedSolid = null;
-export function setGlassMode(mode) {
-  if (!["auto", "translucent", "solid"].includes(mode) || mode === glassMode) return;
-  glassMode = mode;
-  scheduleRender();
-}
-
 function syncPlates(frame) {
-  const forceSolid = glassMode === "solid" || reduceTransparency || !supportsBackdrop;
-  if (!frame.overlay_unchanged) activePlates = frame;
-  else if (forceSolid === appliedSolid) return;
-  appliedSolid = forceSolid;
-  const scrim = activePlates?.scrim;
+  if (frame.overlay_unchanged) return;
+  const scrim = frame.scrim;
   scrimPlate.style.backgroundColor = scrim?.color ?? "";
   scrimPlate.style.opacity = scrim?.opacity ?? 0;
-  const specs = activePlates?.glass_plates ?? [];
-  while (glassPlates.length < specs.length) {
+  const specs = frame.float_plates ?? [];
+  while (floatPlates.length < specs.length) {
     const plate = document.createElement("div");
-    plate.className = "vf-glass-plate";
+    plate.className = "vf-float-plate";
     plate.setAttribute("aria-hidden", "true");
-    glassPlates.at(-1).after(plate);
-    glassPlates.push(plate);
+    floatPlates.at(-1).after(plate);
+    floatPlates.push(plate);
   }
-  for (const [index, plate] of glassPlates.entries()) {
+  for (const [index, plate] of floatPlates.entries()) {
     const spec = specs[index];
     if (!spec) {
-      plate.classList.remove("vf-glass-active");
+      plate.classList.remove("vf-float-active");
       continue;
     }
     const { x, y, w, h } = spec.rect;
-    const solid = forceSolid || spec.solid;
-    const filter = solid ? "none" : `blur(${spec.blur_px}px) saturate(${spec.saturate})`;
     Object.assign(plate.style, {
       width: `${w}px`,
       height: `${h}px`,
       borderRadius: `${spec.radius}px`,
-      backgroundColor: solid ? spec.solid_fill : spec.fill,
-      backdropFilter: filter,
-      webkitBackdropFilter: filter,
+      backgroundColor: spec.fill,
       boxShadow: `var(--vf-shadow-${spec.shadow_tier}) ${spec.shadow_color}`,
     });
     plate.style.setProperty("--vf-border-top", spec.border_top);
     plate.style.setProperty("--vf-border-bottom", spec.border_bottom);
     plate.style.setProperty("--vf-plate-opacity", spec.opacity);
     plate.style.setProperty("--vf-plate-translation", `translate3d(${x}px, ${y}px, 0)`);
-    plate.classList.add("vf-glass-active");
+    plate.classList.add("vf-float-active");
   }
 }
 
@@ -3239,10 +3218,6 @@ function wireDomListeners() {
     }
     dispatchAndExecute({ type: "visibility", hidden: document.hidden });
   });
-  reducedTransparencyQuery.addEventListener("change", (event) => {
-    reduceTransparency = event.matches;
-    scheduleRender();
-  });
   window.addEventListener("pagehide", leavePage);
   window.addEventListener("beforeunload", flushDrafts);
   window.addEventListener("pageshow", (event) => {
@@ -3735,7 +3710,6 @@ async function boot() {
           client.free();
           client = null;
         }
-        activePlates = null;
         inputModality = "";
         InputAnchorPool.rename = null;
         securityDialogOpen = false;

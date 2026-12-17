@@ -14,7 +14,7 @@ fn root() -> PathBuf {
 
 #[test]
 fn craft_ratchet_boot_js_lines() {
-    const MAX_BOOT_JS_LINES: usize = 3_815;
+    const MAX_BOOT_JS_LINES: usize = 3_783;
     let lines = include_str!("../../../web/boot.js").lines().count();
     assert!(lines <= MAX_BOOT_JS_LINES, "web/boot.js has {lines} lines, limit is {MAX_BOOT_JS_LINES}");
 }
@@ -876,7 +876,7 @@ fn corner_slot(method: &str) -> Option<usize> {
         "fill_rect" => Some(2),
         "fill_rect_before" => Some(3),
         "stroke_rect" => Some(3),
-        "shadow" | "glass" => Some(1),
+        "shadow" => Some(1),
         _ => None,
     }
 }
@@ -1505,7 +1505,6 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             scene.fill_rect(rect, color, 0.0);
             scene.stroke_rect(rect, color, 1.0, (6.0), false);
             scene.shadow(rect, R_CARD, 2.0, 4.0, color);
-            scene.glass(rect, concentric(R_CARD, 2.0), tier);
             format!("a \u{00b7} {}", '•');
             custom!(pair => ("・"));
             let _ = (pal.accent, Palette { accent_bg: c("accent-fill") });
@@ -1556,7 +1555,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.semibold, 1);
     assert_eq!(scan.counts.corner_radii, 1);
     assert_eq!(scan.counts.middledot, 3);
-    assert_eq!(scan.counts.raw_draws, 4);
+    assert_eq!(scan.counts.raw_draws, 3);
     assert_eq!(scan.counts.raw_texts, 2);
     assert_eq!(scan.counts.button_faces, 1);
     assert_eq!(scan.counts.demo_motion, 8);

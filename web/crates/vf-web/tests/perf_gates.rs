@@ -221,7 +221,7 @@ fn pg4_presence_interrupt_c1_and_exit_frame0_inert_and_focus_release() {
     load(&mut app, "motion", 1);
     frame(&mut app, 1_000);
     palette_key(&mut app, "k");
-    let alpha = |frame: &RenderedAppFrame| frame.glass_plates.last().unwrap().opacity;
+    let alpha = |frame: &RenderedAppFrame| frame.float_plates.last().unwrap().opacity;
     let entered = frame(&mut app, 1_016);
     assert!(alpha(&entered) > 0.0 && alpha(&entered) < 1.0);
     assert_eq!(entered.ephemeral_opacity, Some(alpha(&entered)));
@@ -246,7 +246,7 @@ fn pg4_presence_interrupt_c1_and_exit_frame0_inert_and_focus_release() {
     assert_eq!(open.next_timer_ms, None);
     palette_key(&mut app, "Escape");
     let closed = advance(&mut app, 1_500, 2_000);
-    assert!(closed.glass_plates.is_empty());
+    assert!(closed.float_plates.is_empty());
     assert!(!closed.scene.dom_anchors.iter().any(|anchor| anchor.id == "vf-cmdk"));
     assert_eq!(closed.next_timer_ms, None);
 }

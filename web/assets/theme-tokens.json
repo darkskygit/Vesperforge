@@ -23,9 +23,6 @@
     "diff-add-ink",
     "diff-del",
     "diff-del-ink",
-    "glass-thin",
-    "glass-regular",
-    "glass-thick",
     "sep",
     "sep-strong",
     "hover",
@@ -116,18 +113,6 @@
       "diff-del-ink": {
         "hex": "#C62828",
         "oklch": "oklch(0.539 0.194 26.7)"
-      },
-      "glass-thin": {
-        "hex": "#FFFFFFA3",
-        "oklch": "oklch(1.000 0.000 0.0 / 0.64)"
-      },
-      "glass-regular": {
-        "hex": "#FFFFFFCC",
-        "oklch": "oklch(1.000 0.000 0.0 / 0.80)"
-      },
-      "glass-thick": {
-        "hex": "#FCFCFBE0",
-        "oklch": "oklch(0.991 0.001 106.4 / 0.88)"
       },
       "sep": {
         "hex": "#00000014",
@@ -230,18 +215,6 @@
       "diff-del-ink": {
         "hex": "#F47067",
         "oklch": "oklch(0.702 0.164 26.1)"
-      },
-      "glass-thin": {
-        "hex": "#1E1F22A3",
-        "oklch": "oklch(0.239 0.006 271.2 / 0.64)"
-      },
-      "glass-regular": {
-        "hex": "#1E1F22C7",
-        "oklch": "oklch(0.239 0.006 271.2 / 0.78)"
-      },
-      "glass-thick": {
-        "hex": "#1C1D20E0",
-        "oklch": "oklch(0.231 0.006 271.2 / 0.88)"
       },
       "sep": {
         "hex": "#FFFFFF14",
@@ -1855,7 +1828,7 @@
       "note": "A user global theme may retune status colors for color vision needs but must keep the hue within 20 degrees of the default and must pass every contrast constraint. Ring 0 never reads overrides."
     },
     "color": {
-      "alpha": "Only glass, separator, hover and selected tokens may carry alpha. Every other token must be fully opaque. Alpha below 1 on another token is rejected with invalid_color.",
+      "alpha": "Only separator, hover and selected tokens may carry alpha. Every other token must be fully opaque. Alpha below 1 on another token is rejected with invalid_color.",
       "gamut": "Values outside sRGB are mapped into sRGB by reducing OKLCH chroma at fixed lightness and hue.",
       "algorithm": [
         "Parse the value as hex or oklch. Reject anything else with code invalid_color.",
@@ -2112,11 +2085,7 @@
             "role": "text"
           }
         ]
-      },
-      "alpha_min": {
-        "glass-thick": 0.8
-      },
-      "alpha_clamp": "An alpha below alpha_min is raised to it and emits alpha_clamped."
+      }
     },
     "geometry": {
       "rule": "Numeric values outside [min, max] are clamped to the nearest bound and emit geometry_clamped. Non numeric values are rejected with invalid_value. Locked tokens emit token_locked and keep the default."

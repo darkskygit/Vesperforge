@@ -67,7 +67,7 @@ pub enum IslandItem {
 }
 
 /// Placed island controls. The left island starts at the stage's left edge and the right island
-/// ends at its right edge. Both are glass capsules drawn after every other layer.
+/// ends at its right edge. Both are capsules drawn after every other layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IslandLayout {
     pub left: Rect,

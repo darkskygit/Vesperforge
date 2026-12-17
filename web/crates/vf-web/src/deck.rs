@@ -580,7 +580,7 @@ pub(crate) fn render_deck_overlays(
         app.sync_presence(key, snapshot, snap_exit, SpringSpec::OVERLAY);
         let Some(entry) = app.presence.get(&key) else { continue };
         let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false, scene);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let model_scroll = motion.paint(scene, |scene| {
             match entry.snapshot {

@@ -543,7 +543,7 @@ pub struct RenderedAppFrame {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scrim: Option<crate::ui::surface::ScrimPlateSpec>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub glass_plates: Vec<crate::ui::surface::GlassPlateSpec>,
+    pub float_plates: Vec<crate::ui::surface::FloatPlateSpec>,
     pub composer_text: String,
     pub composer_placeholder: String,
     pub composer_disabled: bool,

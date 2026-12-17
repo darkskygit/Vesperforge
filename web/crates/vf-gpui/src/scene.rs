@@ -344,7 +344,7 @@ impl HostGeometry {
 }
 
 /// Canvas a draw command lands on. The host stacks one canvas per layer, so overlay content can
-/// change without repainting the content below it, and glass samples the finished content.
+/// change without repainting the content below it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerId {

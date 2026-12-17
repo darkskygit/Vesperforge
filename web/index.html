@@ -65,14 +65,14 @@
       outline: 0;
     }
     #vf-scrim-plate,
-    .vf-glass-plate {
+    .vf-float-plate {
       position: absolute;
       z-index: 6;
       pointer-events: none !important;
       opacity: 0;
     }
     #vf-scrim-plate { inset: 0; }
-    .vf-glass-plate {
+    .vf-float-plate {
       --vf-shadow-menu: 0 2px 8px;
       --vf-shadow-panel: 0 6px 20px;
       --vf-plate-opacity: 0;
@@ -85,12 +85,12 @@
       transform: translate3d(-9999px, 0, 0);
       will-change: transform, opacity;
     }
-    .vf-glass-active {
+    .vf-float-active {
       visibility: visible;
       opacity: var(--vf-plate-opacity);
       transform: var(--vf-plate-translation);
     }
-    .vf-glass-plate::before {
+    .vf-float-plate::before {
       content: "";
       position: absolute;
       inset: 0;
@@ -103,7 +103,7 @@
       mask-composite: exclude;
     }
     @media (min-resolution: 2dppx) {
-      .vf-glass-plate::before { --vf-border-width: 0.5px; padding: 0.5px; }
+      .vf-float-plate::before { --vf-border-width: 0.5px; padding: 0.5px; }
     }
     #vf-layer-overlay {
       z-index: 7;
@@ -177,9 +177,9 @@
     <canvas id="vf-layer-content" tabindex="-1"></canvas>
     <div id="vf-surfaces"></div>
     <div id="vf-scrim-plate" aria-hidden="true"></div>
-    <div class="vf-glass-plate" aria-hidden="true"></div>
-    <div class="vf-glass-plate" aria-hidden="true"></div>
-    <div class="vf-glass-plate" aria-hidden="true"></div>
+    <div class="vf-float-plate" aria-hidden="true"></div>
+    <div class="vf-float-plate" aria-hidden="true"></div>
+    <div class="vf-float-plate" aria-hidden="true"></div>
     <canvas id="vf-layer-overlay" aria-hidden="true"></canvas>
     <div id="vf-live-region" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;"></div>
     <textarea id="vf-composer" class="vf-anchor-parked" aria-hidden="true" placeholder="Ask, or type / for commands" rows="3"></textarea>

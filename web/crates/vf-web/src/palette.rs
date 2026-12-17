@@ -639,7 +639,7 @@ fn soft_breaks(measurer: &dyn TextMeasurer, text: &str, width: f32, size: f32) -
     out
 }
 
-/// Renders the `⌘K` Omni-Palette (`560px` wide, `top: 96px`, glass surface + scrim).
+/// Renders the `⌘K` Omni-Palette (`560px` wide, `top: 96px`, float surface + scrim).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_omni_palette(
     scene: &mut SceneBuilder,

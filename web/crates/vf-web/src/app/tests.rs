@@ -1315,7 +1315,7 @@ fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
         } else {
             ("composer:usage_popover", USAGE_KEYS)
         };
-        crate::ui::assert_overlay_panel_and_hits(&frame.scene, &frame.glass_plates, surface, keys, None);
+        crate::ui::assert_overlay_panel_and_hits(&frame.scene, &frame.float_plates, surface, keys, None);
         let pop = frame.scene.hit_regions.iter().find(|r| r.action == surface).map(|r| r.rect);
         let Some(pop) = pop else { panic!("{opener} opens its surface") };
         // Every thumbnail point the popover covers answers to the popover.
@@ -1340,7 +1340,7 @@ fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
         &mut plates,
     );
     let layer = scene.layer();
-    crate::ui::assert_overlay_panel_and_hits(&scene.finish(), &plates.glass, "composer:usage_popover", USAGE_KEYS, Some(layer));
+    crate::ui::assert_overlay_panel_and_hits(&scene.finish(), &plates.floats, "composer:usage_popover", USAGE_KEYS, Some(layer));
 }
 
 #[test]
@@ -3591,7 +3591,7 @@ fn signout_keeps_draft_and_fences_stream() {
         "host limits must remain read-only"
     );
 
-    // 2. can_sign_out = true shows Sign out; theme & glass switches update state & emit intents.
+    // 2. can_sign_out = true shows Sign out; theme switches update state & emit intents.
     app.load_path_snapshot(make_snap(true));
     app.host_menu_open = true;
     let frame_signout = app.render_frame(1440.0, 857.0, 1.0);
@@ -6692,7 +6692,7 @@ fn btw_and_search_fixtures_keep_to_the_copy_whitelist_and_stay_still() {
                     sources.extend(hit.preview.lines().map(flat));
                 }
                 sources.push(fixture.search.as_ref().map(|(q, _)| q.clone()).unwrap_or_default());
-                // The palette draws on the overlay layer. Content text is the scene under its glass.
+                // The palette draws on the overlay layer. Content text is the scene under it.
                 let under: Vec<String> = frame.scene.commands.iter().filter_map(|c| match c {
                     vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
                     _ => None,
@@ -6854,12 +6854,11 @@ fn the_host_menu_uses_a_plate_only_with_an_empty_overlay() {
     app.reduced_motion = true;
     app.host_menu_open = true;
     let frame = app.render_frame(1440.0, 900.0, 2.0);
-    assert_eq!(frame.glass_plates.len(), 1);
-    assert!(frame.glass_plates.first().is_some_and(|plate| plate.solid));
+    assert_eq!(frame.float_plates.len(), 1);
 
     open_test_surface(&mut app, SurfaceId::Rollback);
     let frame = app.render_frame(1440.0, 900.0, 2.0);
-    assert!(frame.glass_plates.is_empty());
+    assert!(frame.float_plates.is_empty());
 }
 
 #[cfg(feature = "visual-fixture")]
@@ -6887,7 +6886,7 @@ fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
     let frame = app.render_frame(390.0, 844.0, 2.0);
     let menu = frame.scene.hit_regions.iter().find(|hit| hit.id == "host_menu:bg")
         .unwrap_or_else(|| panic!("missing Host menu"));
-    assert!(frame.glass_plates.is_empty());
+    assert!(frame.float_plates.is_empty());
     assert!(frame.scene.overlay.iter().any(|command| {
         matches!(command, DrawCommand::FillRect { rect, color, .. }
             if *rect == menu.rect.snap(2.0) && *color == Palette2026::for_mode(app.mode).float.to_css())

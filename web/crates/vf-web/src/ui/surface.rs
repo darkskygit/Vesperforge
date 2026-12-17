@@ -17,19 +17,15 @@ pub struct ScrimPlateSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GlassPlateSpec {
+pub struct FloatPlateSpec {
     pub rect: Rect,
     pub radius: f32,
-    pub blur_px: f32,
-    pub saturate: f32,
     pub fill: String,
-    pub solid_fill: String,
     pub border_top: String,
     pub border_bottom: String,
     pub shadow_tier: ShadowTier,
     pub shadow_color: String,
     pub opacity: f32,
-    pub solid: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,7 +41,7 @@ pub(crate) struct Plates {
     drawers: Vec<Rect>,
     canvas_floats: Vec<Rect>,
     pub(crate) dialog_bounds: Option<Rect>,
-    pub glass: Vec<GlassPlateSpec>,
+    pub floats: Vec<FloatPlateSpec>,
 }
 
 impl Plates {
@@ -106,7 +102,7 @@ impl Plates {
             overlap.w > 0.0 && overlap.h > 0.0
         };
         if self.canvas_floats.iter().copied().any(overlaps)
-            || self.glass.iter().any(|plate| plate.opacity > 0.0 && overlaps(plate.rect))
+            || self.floats.iter().any(|plate| plate.opacity > 0.0 && overlaps(plate.rect))
         {
             FloatDepth::Nested
         } else {
@@ -217,20 +213,15 @@ pub(crate) fn float(
     );
     if may_use_plate && depth == FloatDepth::Base && !plates.has_drawer() {
         scene.set_layer(LayerId::Overlay);
-        let solid = matches!(kind, FloatKind::HostMenu { .. });
-        plates.glass.push(GlassPlateSpec {
+        plates.floats.push(FloatPlateSpec {
             rect: rect.snap(scene.dpr()),
             radius,
-            blur_px: 22.0,
-            saturate: if pal.bg1.r < 128 { 1.5 } else { 1.6 },
-            fill: pal.glass_fill.to_css(),
-            solid_fill: fill.to_hex(),
-            border_top: pal.glass_border_top.to_css(),
+            fill: fill.to_hex(),
+            border_top: pal.float_border_top.to_css(),
             border_bottom: pal.line2.to_css(),
             shadow_tier: tier,
             shadow_color: pal.shadow_float.to_css(),
             opacity: 1.0,
-            solid,
         });
         return;
     }

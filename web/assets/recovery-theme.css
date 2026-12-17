@@ -23,9 +23,6 @@
   --diff-add-ink: #197C36;
   --diff-del: #FAEEEE;
   --diff-del-ink: #C62828;
-  --glass-thin: rgba(255, 255, 255, 0.64);
-  --glass-regular: rgba(255, 255, 255, 0.80);
-  --glass-thick: rgba(252, 252, 251, 0.88);
   --sep: rgba(0, 0, 0, 0.08);
   --sep-strong: rgba(0, 0, 0, 0.14);
   --hover: rgba(0, 0, 0, 0.04);
@@ -68,9 +65,6 @@
     --diff-add-ink: #57AB5A;
     --diff-del: #342323;
     --diff-del-ink: #F47067;
-    --glass-thin: rgba(30, 31, 34, 0.64);
-    --glass-regular: rgba(30, 31, 34, 0.78);
-    --glass-thick: rgba(28, 29, 32, 0.88);
     --sep: rgba(255, 255, 255, 0.08);
     --sep-strong: rgba(255, 255, 255, 0.14);
     --hover: rgba(255, 255, 255, 0.05);

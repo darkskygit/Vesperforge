@@ -336,7 +336,7 @@ pub(crate) fn render_context_popover(
     ctx: &ContextPopover,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    // The glass surface moves drawing to the overlay layer. The caller's layer comes back.
+    // The float surface moves drawing to the overlay layer. The caller's layer comes back.
     let prev = scene.layer();
     draw_context_popover(scene, pal, measurer, anchor, ctx, plates);
     scene.set_layer(prev);

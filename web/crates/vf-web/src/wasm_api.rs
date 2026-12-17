@@ -175,7 +175,7 @@ impl WasmClient {
         if frame.overlay_unchanged {
             frame.scene.overlay.clear();
             frame.scrim = None;
-            frame.glass_plates.clear();
+            frame.float_plates.clear();
         }
         serde_json::to_string(&frame)
             .map_err(|err| JsValue::from_str(&format!("serialize frame: {err}")))

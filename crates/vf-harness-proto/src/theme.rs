@@ -243,7 +243,6 @@ pub struct ThemeTokenStore {
     locked_all: BTreeSet<String>,
     locked_project_session: BTreeSet<String>,
     user_global_hue_band_deg: f64,
-    alpha_min: BTreeMap<String, f32>,
     constraints: BTreeMap<String, Vec<ContrastConstraint>>,
     cached_overrides: Vec<(Origin, f32, ThemeOverrideRequest)>,
     pub diagnostics: Vec<ThemeDiagnostic>,
@@ -370,7 +369,6 @@ impl ThemeTokenStore {
                 .into_iter()
                 .collect(),
             user_global_hue_band_deg: doc.override_clamp.locked.user_global_hue_band_deg,
-            alpha_min: doc.override_clamp.color.alpha_min,
             constraints,
             cached_overrides: Vec::new(),
             diagnostics: Vec::new(),
@@ -504,7 +502,7 @@ impl ThemeTokenStore {
                 continue;
             }
             let parsed = match parse_override_color(raw_val, token_allows_alpha(token)) {
-                Ok(c) => self.clamp_alpha(mode, req, token, raw_val, c),
+                Ok(c) => c,
                 Err(code) => {
                     self.diagnostics.push(ThemeDiagnostic {
                         code: code.to_owned(),
@@ -648,37 +646,6 @@ impl ThemeTokenStore {
             ratio_after: None,
             plugin_id: req.plugin_id.clone(),
         });
-    }
-
-    /// Raises the alpha of a translucent override to the token's floor and records `alpha_clamped`.
-    fn clamp_alpha(
-        &mut self,
-        mode: ThemeMode,
-        req: &ThemeOverrideRequest,
-        token: &str,
-        raw_val: &str,
-        color: Color,
-    ) -> Color {
-        let Some(&min) = self.alpha_min.get(token) else {
-            return color;
-        };
-        let floor = (min.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if color.a >= floor {
-            return color;
-        }
-        let applied = Color { a: floor, ..color };
-        self.diagnostics.push(ThemeDiagnostic {
-            code: "alpha_clamped".to_owned(),
-            token: token.to_owned(),
-            theme: mode.as_str().to_owned(),
-            requested: raw_val.to_owned(),
-            applied: applied.to_css(),
-            pair: None,
-            ratio_before: None,
-            ratio_after: None,
-            plugin_id: req.plugin_id.clone(),
-        });
-        applied
     }
 
     /// Built-in value of `token` in `mode`. Overrides never reach it, so the host islands read it.
@@ -844,7 +811,6 @@ impl ThemeTokenStore {
             locked_all: BTreeSet::new(),
             locked_project_session: BTreeSet::new(),
             user_global_hue_band_deg: 20.0,
-            alpha_min: BTreeMap::new(),
             constraints: BTreeMap::new(),
             cached_overrides: Vec::new(),
             diagnostics: Vec::new(),
@@ -971,10 +937,9 @@ fn parse_raw_color_entry(entry: &RawColorEntry, allow_alpha: bool) -> Result<Col
     }
 }
 
-/// Only glass, separator and state layer tokens may carry alpha. Every other token is opaque.
+/// Only separator and state layer tokens may carry alpha. Every other token is opaque.
 fn token_allows_alpha(token: &str) -> bool {
-    token.starts_with("glass-")
-        || token == "sep"
+    token == "sep"
         || token.starts_with("sep-")
         || matches!(token, "hover" | "selected")
 }
@@ -1148,7 +1113,6 @@ struct RawLocked {
 
 #[derive(Deserialize)]
 struct RawColorClamp {
-    alpha_min: BTreeMap<String, f32>,
     constraints: BTreeMap<String, Vec<RawConstraint>>,
 }
 
@@ -1216,8 +1180,8 @@ mod tests {
     #[test]
     fn loads_semantic_tokens_radius_ladder_and_workbench_palette() {
         let store = ThemeTokenStore::from_embedded();
-        assert_eq!(store.semantic_token_names().len(), 28);
-        assert_eq!(store.total_token_count(), 39);
+        assert_eq!(store.semantic_token_names().len(), 25);
+        assert_eq!(store.total_token_count(), 36);
         let cases = [
             (ThemeMode::Light, "canvas", "#F3F3F1"),
             (ThemeMode::Light, "paper", "#FFFFFF"),
@@ -1309,7 +1273,6 @@ mod tests {
                         ("ink-3", faint),
                         ("err", "#00FF00"),
                         ("paper", "#FCFDFE80"),
-                        ("glass-thick", "oklch(0.5 0.01 250 / 0.3)"),
                         ("sep", "#11223340"),
                         ("background", "#FFFFFF"),
                     ],
@@ -1333,7 +1296,6 @@ mod tests {
             assert!(has_diag(&store, "contrast_clamped", "ink-3"), "{m}");
             assert!(has_diag(&store, "token_locked", "err"), "{m}");
             assert!(has_diag(&store, "invalid_color", "paper"), "{m}");
-            assert!(has_diag(&store, "alpha_clamped", "glass-thick"), "{m}");
             assert!(has_diag(&store, "unknown_token", "background"), "{m}");
             assert!(
                 has_diag(&store, "token_locked", "host-island-height"),
@@ -1344,7 +1306,6 @@ mod tests {
                 store.color(mode, "paper"),
                 store.default_color(mode, "paper")
             );
-            assert_eq!(store.color(mode, "glass-thick").a, 204, "{m}");
             assert_eq!(
                 store.color(mode, "sep"),
                 Color::rgba(0x11, 0x22, 0x33, 0x40)

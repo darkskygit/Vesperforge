@@ -180,7 +180,7 @@ impl SurfaceMotion {
 
     pub(crate) fn plates(self, plates: &mut crate::ui::surface::Plates, first: usize, dpr: f32) {
         if self.alpha < 1.0 {
-            for plate in &mut plates.glass[first..] {
+            for plate in &mut plates.floats[first..] {
                 plate.rect = self.rect(plate.rect).snap(dpr);
                 plate.opacity *= self.alpha;
             }
@@ -1026,7 +1026,7 @@ pub fn render_workbench_frame(
             crate::tray_attachments::sync(app, app.now_ms);
         }
         // The card stays on the content layer: the Deck menus, the `@` and `/` popovers and the
-        // narrow drawers cover it, and the `⌘K` glass blurs it.
+        // narrow drawers cover it, and the `⌘K` palette covers it.
         let btw = crate::btw_card::snapshot(&mut app.btw, btw_layout)
             .map(|(rect, card)| PresenceSnapshot::Btw(rect, Box::new(card)));
         let other_branch = app.presence.get(&PresenceKey::Btw).is_some_and(|entry| {
@@ -1079,7 +1079,7 @@ pub fn render_workbench_frame(
         && let PresenceSnapshot::Palette(query, list, sel) = entry.snapshot
     {
         let motion = SurfaceMotion::new(&entry, (vw * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, true, &scene);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         scrim(&mut scene, &mut plates, Scrim::Workbench(&pal), motion.alpha);
         let (input_rect, scroll_rect, max_scroll) = motion.paint(&mut scene, |scene| render_omni_palette(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -1141,7 +1141,7 @@ pub fn render_workbench_frame(
         false, SpringSpec::OVERLAY);
     if let Some(entry) = app.presence.get(&PresenceKey::HostMenu) {
         let motion = SurfaceMotion::new(&entry, (0.0, 0.0), -4.0, false, &scene);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         let css_plate = !scene.has_overlay();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
         let rect = motion.paint(&mut scene, |scene| render_host_menu(
@@ -1200,7 +1200,7 @@ pub fn render_workbench_frame(
             )
         };
         let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 8.0, false, &scene);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         let modal = app.presence.get(&PresenceKey::Dialog).is_some();
         let opaque = archive || modal || plates.has_drawer();
         let top = topbar_h + 12.0;
@@ -1266,7 +1266,7 @@ pub fn render_workbench_frame(
         let motion = SurfaceMotion::new(&entry, (stage.x + stage.w * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, !narrow, &scene);
         let previous = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         scrim(&mut scene, &mut plates, Scrim::Workbench(&pal), motion.alpha);
         let (rect, offset, max_scroll) = motion.paint(&mut scene, |scene| {
             crate::tree_nav::render(app, tree, scene, &pal, stage, keys, &mut plates, motion)
@@ -1296,7 +1296,7 @@ pub fn render_workbench_frame(
         let motion = SurfaceMotion::new(&entry, menu.at, 0.0, true, &scene);
         let previous = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        let first = plates.glass.len();
+        let first = plates.floats.len();
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         motion.paint(&mut scene, |scene| crate::context_menu::render(scene, &pal, &measurer, menu, (vw, vh), &mut plates));
         motion.plates(&mut plates, first, dpr);
@@ -1399,7 +1399,7 @@ pub fn render_workbench_frame(
         content_damage,
         overlay_unchanged,
         scrim: plates.scrim_spec(),
-        glass_plates: plates.glass,
+        float_plates: plates.floats,
         composer_text: draft_text,
         composer_placeholder: placeholder,
         composer_disabled: composer_blocked,

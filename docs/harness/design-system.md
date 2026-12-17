@@ -42,7 +42,7 @@ The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry 
 | `well` | 2 percent black | 16 percent black | Recess for code, diffs and output over their parent surface |
 | `control_well` | 5 percent black | 16 percent black | Recess for segmented controls and switches |
 | `page_segmented_well` | 5 percent black | 65 percent black | Recess for a segmented control on a plugin page |
-| `float` | `#FCFCFB` | `#2E3034` | Solid menus, panels, dialogs, tooltips and glass fallback |
+| `float` | `#FCFCFB` | `#2E3034` | Solid menus, panels, dialogs and tooltips |
 | `float_2` | `#FCFCFB` | `#3A3C40` | A menu or tooltip drawn over another float |
 | `bubble` | `#F4F4F2` | `#1D1E21` | Prompt blocks and the pinned prompt row |
 | `pause_card` | `#EBEBE8` | `#27292D` | Ask and Plan cards, including Team questions |
@@ -71,15 +71,14 @@ The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry 
 | `diff-add-ink` | `#197C36` | `#57AB5A` | Added line signs and counts |
 | `diff-del` | `#FAEEEE` | `#342323` | Removed line background |
 | `diff-del-ink` | `#C62828` | `#F47067` | Removed line signs and counts |
-| Glass tint | `rgba(252, 252, 251, 0.98)` | `rgba(50, 52, 56, 0.92)` | Plate fill with 22 px backdrop blur and saturation 1.6 light or 1.5 dark |
-| Solid plate | `#FCFCFB` | `#2E3034` | Default floating material with the same geometry in Auto |
+| Float plate | `#FCFCFB` | `#2E3034` | Opaque DOM plate under menus, panels and toasts |
 | Plate edge | `HAIRLINE` in `line2` | `HAIRLINE` in `line2` with a white highlight at 22% along the top of DOM plates | One device pixel at 1× and 2× |
 | `sep` | `#00000014` | `#FFFFFF14` | Hairlines |
 | `sep-strong` | `#00000024` | `#FFFFFF24` | Field borders, button outlines and stronger dividers |
 | `hover` | `#0000000A` | `#FFFFFF0D` | Hover layer on rows and buttons |
 | `selected` | `#00000011` | `#FFFFFF16` | Selected rows and chips |
 
-Of the theme overrides, only glass, separator, `hover` and `selected` accept alpha (the last two hex digits). The diff backgrounds are the status color at 10 and 8 percent (light) or 16 and 14 percent (dark) over `paper`, stored opaque. The workbench composites internal overlays such as `code_bg` over their host surface.
+Of the theme overrides, only separator, `hover` and `selected` accept alpha (the last two hex digits). The diff backgrounds are the status color at 10 and 8 percent (light) or 16 and 14 percent (dark) over `paper`, stored opaque. The workbench composites internal overlays such as `code_bg` over their host surface.
 
 Host materials sit outside the token set and never take overrides. `scrim` dims the stage under the command palette and dialogs (`#00000012` light, `#00000052` dark).
 
@@ -212,12 +211,12 @@ Touch targets expand around their center to at least 44 by 44 CSS px. An expande
 
 User themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
 
-`host-island-height` is locked for every origin. `ok`, `warn`, `warn-dot`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than glass, a separator, `hover` or `selected` is rejected with `invalid_color`. `glass-thick` keeps an alpha of at least 0.80. A lower request is raised to 0.80 and emits `alpha_clamped`.
+`host-island-height` is locked for every origin. `ok`, `warn`, `warn-dot`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than a separator, `hover` or `selected` is rejected with `invalid_color`.
 
 **Color rules.**
 
 1. Accept `#RRGGBB` or `oklch(L C H)`. Anything else is rejected with `invalid_color`.
-2. Only glass, separator, `hover` and `selected` tokens accept alpha, as stated above.
+2. Only separator, `hover` and `selected` tokens accept alpha, as stated above.
 3. Colors outside sRGB map into sRGB by lowering OKLCH chroma at fixed lightness and hue.
 4. Each token carries its constraint list in `theme-tokens.json` (`override_clamp.color.constraints`) with the minimums of section 3.5.
 5. If a pair fails, the host moves the OKLCH lightness of the foreground away from its background in steps of 0.005 until the ratio reaches the minimum plus 0.05. Hue stays fixed. If only the background came from the override, the host moves the background instead.

@@ -212,7 +212,7 @@ async function main() {
     sizes: { type: "string" }, themes: { type: "string" }, dpr: { type: "string" },
     concurrency: { type: "string", short: "c" }, tar: { type: "string" },
     "web-dir": { type: "string" }, list: { type: "boolean" }, elevation: { type: "boolean" },
-    "glass-mode": { type: "string" }, input: { type: "string" },
+    input: { type: "string" },
   } });
   const known = await demoScenes();
   if (values.list) {
@@ -230,8 +230,6 @@ async function main() {
   const input = values.input ?? "desktop";
   assert(["desktop", "touch", "auto"].includes(input), "--input must be desktop, touch or auto");
   const inputMode = width => input === "auto" ? (width < 900 ? "touch" : "desktop") : input;
-  const glassMode = values["glass-mode"] ?? "auto";
-  assert(["auto", "solid"].includes(glassMode), "--glass-mode must be auto or solid");
   assert(Number.isFinite(dpr) && dpr > 0 && dpr <= 4, "--dpr must be greater than 0 and at most 4");
   const concurrency = Number(values.concurrency ?? 4);
   assert(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16,
@@ -379,14 +377,6 @@ async function main() {
             assert(offscreen > 0, `${scene}: empty mixed-script measurement`);
             assert.equal(offscreen, main, `${scene}: ${size}px ${mono ? "mono" : "sans"} ${weight}`);
           }
-          if (glassMode === "solid") await evaluate(`(async () => {
-            (await import("/boot.js")).setGlassMode("solid");
-            window.__vfRenderNow();
-            const plates = [...document.querySelectorAll(".vf-glass-active")];
-            if (!plates.length || plates.some(plate => getComputedStyle(plate).backdropFilter !== "none")) {
-              throw new Error("The requested Solid fixture has no opaque plates");
-            }
-          })()`);
           if (scene === "host-menu-rollback") await evaluate(`(() => {
             const { scene } = window.__vfLastFrame;
             const menu = scene.hit_regions.find(hit => hit.id === "host_menu:bg");
@@ -395,15 +385,14 @@ async function main() {
             if (!menu || dialog < 0 || menuHit <= dialog || !scene.overlay.some(cmd =>
               cmd.op === "fill_rect" && cmd.rect.x === menu.rect.x && cmd.rect.y === menu.rect.y
               && cmd.rect.w === menu.rect.w && cmd.rect.h === menu.rect.h)) {
-              throw new Error("The Solid Host menu must paint above the rollback dialog");
+              throw new Error("The Host menu must paint above the rollback dialog");
             }
           })()`);
           const { data } = await send("Page.captureScreenshot", { format: "png" });
           const png = Buffer.from(data, "base64");
           assert.equal(png.readUInt32BE(16), Math.round(width * dpr), `${scene}: screenshot width`);
           assert.equal(png.readUInt32BE(20), Math.round(height * dpr), `${scene}: screenshot height`);
-          const materialSuffix = glassMode === "solid" ? "-solid" : "";
-          const file = `${scene}${materialSuffix}.${theme}.${width}x${height}.png`;
+          const file = `${scene}.${theme}.${width}x${height}.png`;
           await writeFile(join(out, file), png);
           const captureClick = async (action, payload, suffix, verify) => {
             try {
@@ -465,11 +454,11 @@ async function main() {
             const rect = await evaluate(`window.__vfLastFrame.scene.hit_regions
               .find(hit => hit.action === ${JSON.stringify(elevationAction)})?.rect`);
             assert(rect, `${scene}: elevation panel hit region missing`);
-            const composition = await evaluate(`[...document.querySelectorAll(".vf-glass-active")].map(plate => {
+            const composition = await evaluate(`[...document.querySelectorAll(".vf-float-active")].map(plate => {
               const style = getComputedStyle(plate);
-              return { filter: style.backdropFilter, fill: style.backgroundColor, shadow: style.boxShadow };
+              return { fill: style.backgroundColor, shadow: style.boxShadow };
             })`);
-            const original = await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-glass-plate")]
+            const original = await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-float-plate")]
               .map(layer => {
                 const display = layer.style.display;
                 layer.style.display = "none";
@@ -482,7 +471,7 @@ async function main() {
               await writeFile(join(out, target), Buffer.from(underlay.data, "base64"));
               row.elevation = { rect, composition, underlay: target };
             } finally {
-              await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-glass-plate")]
+              await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-float-plate")]
                 .forEach((layer, index) => { layer.style.display = ${JSON.stringify(original)}[index]; })`);
             }
           }

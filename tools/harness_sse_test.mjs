@@ -44,7 +44,7 @@ function viewportBrowser({ innerHeight = 844, height = innerHeight, onScheduleRe
     InputAnchorPool: { ephemeralPurpose: "" },
     document: Object.assign(target(), { fonts: target(), documentElement: target() }),
     coarseQuery: target(), hoverQuery: target(), darkQuery: target(), reducedMotionQuery: target(),
-    reducedTransparencyQuery: target(), textarea: target(), ephemeralInput: target(), ephemeralTextarea: target(),
+    textarea: target(), ephemeralInput: target(), ephemeralTextarea: target(),
     updateInputModality() {}, leavePage() {}, flushDrafts() {},
     performance: { now: () => 0 }, syncLocalClock() {},
     syncAwayIcon() {}, syncDomAnchors() {}, syncPlates() {},

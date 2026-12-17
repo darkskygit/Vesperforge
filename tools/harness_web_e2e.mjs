@@ -10,7 +10,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 
 const replayDeltas = ["Review", " is ready", " today."];
-const streamGlassDeltas = 240;
 
 export async function fixtureOptions(script, sceneViewports, webFixtures = false) {
   const fixtureFlags = ["viewport", "dpr", "theme", "clock-ms", "spinner-phase", "stream-frame"];
@@ -183,17 +182,17 @@ const sampleIcons = [
   "spark", "chip", "logout", "warning", "clock", "sliders", "image", "user", "globe", "box", "pause",
 ];
 
-// Edge, hairline and shadow values of the glass tiers. The tints come from the theme tokens.
-const sampleGlass = {
+// Edge, hairline and shadow values of the sample panels. The fill comes from the theme tokens.
+const sampleEdges = {
   light: {
     edge: ["rgba(255, 255, 255, 0.95)", "rgba(255, 255, 255, 0.30)"], hair: "rgba(21, 26, 31, 0.10)",
-    regular: [[0.5, 1, "rgba(13, 23, 32, 0.10)"], [4, 14, "rgba(13, 23, 32, 0.09)"]],
-    thick: [[1, 2, "rgba(13, 23, 32, 0.10)"], [14, 40, "rgba(13, 23, 32, 0.17)"]],
+    menu: [[0.5, 1, "rgba(13, 23, 32, 0.10)"], [4, 14, "rgba(13, 23, 32, 0.09)"]],
+    panel: [[1, 2, "rgba(13, 23, 32, 0.10)"], [14, 40, "rgba(13, 23, 32, 0.17)"]],
   },
   dark: {
     edge: ["rgba(255, 255, 255, 0.22)", "rgba(255, 255, 255, 0.05)"], hair: "rgba(0, 0, 0, 0.40)",
-    regular: [[0.5, 1, "rgba(0, 0, 0, 0.40)"], [6, 18, "rgba(0, 0, 0, 0.34)"]],
-    thick: [[1, 2, "rgba(0, 0, 0, 0.40)"], [16, 44, "rgba(0, 0, 0, 0.50)"]],
+    menu: [[0.5, 1, "rgba(0, 0, 0, 0.40)"], [6, 18, "rgba(0, 0, 0, 0.34)"]],
+    panel: [[1, 2, "rgba(0, 0, 0, 0.40)"], [16, 44, "rgba(0, 0, 0, 0.50)"]],
   },
 };
 
@@ -214,7 +213,7 @@ function arcPath(cx, cy, r, startDeg, sweepDeg) {
 // Draw commands for the primitives scene and the points the browser probes in it, in CSS pixels.
 function primitiveSample(tokens, theme) {
   const color = name => tokens[name].hex;
-  const glass = sampleGlass[theme];
+  const edges = sampleEdges[theme];
   const commands = [];
   const rect = (x, y, w, h) => ({ x, y, w, h });
   const text = (x, y, value, tone, size = 12, weight = 500) => commands.push({
@@ -226,23 +225,22 @@ function primitiveSample(tokens, theme) {
 
   // Stripes vary only along x, so a pixel keeps its backdrop at every height.
   const band = rect(32, 72, 728, 284);
-  text(32, 50, "Glass edge and outer shadow over a striped backdrop", "ink-3");
+  text(32, 50, "Edge and outer shadow over a striped backdrop", "ink-3");
   commands.push({ op: "fill_rect", rect: band, color: color("paper"), radius: 16 });
   commands.push({ op: "push_clip", rect: band });
   const stripes = ["accent", "ok", "warn", "err", "deny"];
   for (let x = band.x, i = 0; x < band.x + band.w; x += 32, i += 1) {
     commands.push({ op: "fill_rect", rect: rect(x, band.y, 16, band.h), color: color(stripes[i % 5]), radius: 0 });
   }
-  const panels = [["Thin", "glass-thin", []], ["Regular", "glass-regular", glass.regular],
-    ["Thick", "glass-thick", glass.thick]].map(([name, tint, shadows], i) => {
+  const panels = [["Flat", []], ["Menu", edges.menu], ["Panel", edges.panel]].map(([name, shadows], i) => {
     const shape = rect(64 + i * 224, 112, 192, 128);
     for (const [offsetY, blur, shade] of shadows) {
       commands.push({ op: "shadow", rect: shape, radius: 16, offset_y: offsetY, blur, color: shade });
     }
-    commands.push({ op: "fill_rect", rect: shape, color: color(tint), radius: 16 });
+    commands.push({ op: "fill_rect", rect: shape, color: color("bubble"), radius: 16 });
     commands.push({ op: "stroke_rect", rect: rect(shape.x - 0.25, shape.y - 0.25, shape.w + 0.5, shape.h + 0.5),
-      color: glass.hair, width: 0.5, radius: 16.25, dashed: false });
-    commands.push({ op: "gradient_stroke", rect: shape, radius: 16, top: glass.edge[0], bottom: glass.edge[1] });
+      color: edges.hair, width: 0.5, radius: 16.25, dashed: false });
+    commands.push({ op: "gradient_stroke", rect: shape, radius: 16, top: edges.edge[0], bottom: edges.edge[1] });
     text(shape.x + 16, shape.y + 14, name, "ink", 13);
     text(shape.x + 16, shape.y + 34, shadows.length ? "two shadow layers" : "no shadow", "ink-2", 12, 400);
     return { name, shape, shadowed: shadows.length > 0 };
@@ -302,130 +300,6 @@ function showPrimitiveSample(commands) {
     }
     return value;
   };
-}
-
-function glassSample(tokens, width, height) {
-  const rect = (x, y, w, h) => ({ x, y, w, h });
-  const color = name => tokens[name].hex;
-  const content = [];
-  const overlay = [];
-  const glassPlates = [];
-  let commands = content;
-  const fill = (rect, tone, radius = 0) => commands.push({
-    op: "fill_rect", rect, color: color(tone), radius,
-  });
-  const label = (text, x, y, size = 13, weight = 500, tone = "ink") => commands.push({
-    op: "text", text, x, y, size, weight, color: color(tone),
-    line_height: size + 6, mono: false, italic: false, max_width: null,
-  });
-  const dark = Number.parseInt(color("canvas").slice(1, 3), 16) < 128;
-  const plate = (rect, radius, shadow_tier = "menu") => glassPlates.push({
-    rect, radius, blur_px: 22, saturate: dark ? 1.5 : 1.6,
-    fill: dark ? "rgba(50,52,56,0.92)" : "rgba(252,252,251,0.98)",
-    solid_fill: dark ? "#2E3034" : "#FCFCFB",
-    border_top: dark ? "rgba(255,255,255,0.22)" : color("sep-strong"),
-    border_bottom: dark ? "rgba(255,255,255,0.05)" : color("sep-strong"),
-    shadow_tier,
-    shadow_color: dark ? "rgba(0,0,0,0.71)" : "rgba(0,0,0,0.25)",
-    opacity: 1,
-    solid: false,
-  });
-  const icon = (id, x, y) => commands.push({
-    op: "icon", id, rect: rect(x, y, 16, 16), color: color("ink"), stroke: 1.5,
-  });
-  const dock = rect((width - 752) / 2, height - 122, 752, 98);
-  fill(rect(0, 0, width, height), "canvas");
-  fill(rect(0, 0, 206, height), "well");
-  fill(rect(18, 21, 174, 43), "bubble", 12);
-  fill(rect(width - 260, 24, 210, 32), "bubble", 10);
-  fill(rect(width - 196, 22, 38, 36), "diff-add", 8);
-  label("Sessions", 24, 92, 13, 600);
-  label("Release review", 24, 124, 13);
-  fill(rect(240, 90, 700, 124), "paper", 16);
-  label("Release review", 264, 113, 19, 600);
-  label("Run the final checks and share the results.", 264, 150, 14, 400);
-  fill(rect(240, 244, 700, 165), "card", 16);
-  label("Verification", 264, 265, 14, 600);
-  fill(rect(264, 307, 652, 32), "diff-add", 8);
-  label("Browser checks passed", 280, 314, 13, 500, "diff-add-ink");
-  fill(rect(264, 345, 652, 32), "diff-del", 8);
-  label("Remove the temporary cache after the run", 280, 352, 13, 500, "diff-del-ink");
-  fill(rect(dock.x - 6, dock.y + 40, dock.w + 12, 80), "well", 16);
-  for (let i = 0; i < 8; i += 1) {
-    fill(rect(dock.x + 16 + i * 92, dock.y + 42, 46, 36), i % 2 ? "diff-add" : "diff-del", 4);
-  }
-  commands = overlay;
-  plate(rect(20, 20, 305, 36), 18);
-  icon("sidebar", 34, 30);
-  label("Release review", 62, 28, 13, 600);
-  icon("chev_down", 292, 30);
-  plate(rect(width - 226, 20, 206, 36), 18);
-  icon("shield", width - 212, 30);
-  label("Ask", width - 185, 28, 13, 600);
-  icon("inspector", width - 83, 30);
-  icon("more", width - 50, 30);
-  plate(dock, 24, "panel");
-  label("Ask, or type / for commands", dock.x + 20, dock.y + 15, 14, 400);
-  icon("plus", dock.x + 20, dock.y + 64);
-  label("Default model", dock.x + 52, dock.y + 61, 13, 500);
-  fill(rect(dock.x + dock.w - 84, dock.y + 54, 64, 32), "accent", 16);
-  label("Send", dock.x + dock.w - 69, dock.y + 61, 13, 600, "on-accent");
-  return { content, overlay, glassPlates, alternate: color("paper") };
-}
-
-function installGlassSample({ content, overlay, glassPlates, alternate }) {
-  if (window !== window.top) return;
-  const sample = globalThis.glassSample = { changeBackdrop: false, extraPlate: false };
-  let painted = 0;
-  let flip = false;
-  let finish;
-  let passes = [];
-  const parse = JSON.parse;
-  JSON.parse = function (...args) {
-    const frame = parse.apply(this, args);
-    if (frame?.scene?.commands) {
-      const view = [...content];
-      if (sample.changeBackdrop && (flip = !flip)) view[0] = { ...view[0], color: alternate };
-      Object.assign(frame.scene, { commands: view, overlay, hit_regions: [], dom_anchors: [] });
-      Object.assign(frame, {
-        intents: [], next_timer_ms: null, content_damage: null, content_unchanged: painted > 0 && !sample.changeBackdrop && !flip,
-        overlay_unchanged: false,
-        glass_plates: sample.extraPlate ? [...glassPlates, {
-          ...glassPlates[0], rect: { x: 180, y: 300, w: 120, h: 44 },
-        }] : glassPlates,
-      });
-      if (!sample.changeBackdrop) flip = false;
-      painted += 1;
-      passes = [];
-    }
-    return frame;
-  };
-  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
-  CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
-    if (source.id === "vf-layer-content") passes.push("sample");
-    return drawImage.call(this, source, ...args);
-  };
-  const clearRect = CanvasRenderingContext2D.prototype.clearRect;
-  CanvasRenderingContext2D.prototype.clearRect = function (...args) {
-    if (this.canvas.id === "vf-layer-content") passes.push("content");
-    return clearRect.apply(this, args);
-  };
-  const realNow = Performance.prototype.now.bind(performance);
-  const animationFrame = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = callback => animationFrame(time => {
-    const initialFrame = painted;
-    const start = realNow();
-    callback(time);
-    if (painted !== initialFrame && finish) {
-      const resolve = finish;
-      finish = null;
-      resolve({ ms: realNow() - start, time: document.timeline.currentTime, passes });
-    }
-  });
-  sample.paint = () => new Promise(resolve => {
-    finish = resolve;
-    window.dispatchEvent(new Event("resize"));
-  });
 }
 
 function installImageSample() {
@@ -572,7 +446,7 @@ async function checkTextRunSample(readPixels, commands) {
   assert(ink.some(pixel => channelGap(pixel, hexRgb(keyword.color)) < 40), "Syntax keyword did not paint in its color");
 }
 
-// Checks the painted canvas: no shadow inside a translucent shape, a shadow below it, a lighter
+// Checks the painted canvas: no shadow inside a shape, a shadow below it, a lighter
 // top edge, rings in their tone, and every icon inside its own 16 px cell.
 async function checkPrimitiveSample(read, { panels, rings, cells, paper, colors }) {
   const at = (x, y) => ({ x, y });
@@ -925,17 +799,6 @@ async function receiveModelRequest(req, res, state, replay) {
       writeReplayFrame(delta => chunk(delta, null), replay.streamFrame);
       return;
     }
-    if (replay?.scene === "stream-glass") {
-      // A long reply in small deltas, paced by rendered frames so rows grow at the tail.
-      for (let i = 0; i < streamGlassDeltas; i += 1) {
-        const paragraphEnd = i % 24 === 23 ? "\n\n" : " ";
-        chunk(i === 0 ? { role: "assistant", content: "Streaming" } : { content: `word${i}${paragraphEnd}` }, null);
-        if (state.streamGlassStep) await state.streamGlassStep(i);
-      }
-      chunk({}, "stop", { prompt_tokens: 33, completion_tokens: streamGlassDeltas, total_tokens: 33 + streamGlassDeltas });
-      res.end("data: [DONE]\n\n");
-      return;
-    }
     if (write) {
       chunk({ role: "assistant", tool_calls: [{
         index: 0, id: "fixture-write", type: "function",
@@ -964,8 +827,6 @@ async function main() {
     session: "1440x857", drawer: "1024x768", stream: "1440x857", primitives: "1200x757", dock: "1440x857",
     "rich-text": "640x240",
     images: "640x300",
-    glass: "1200x757",
-    "stream-glass": "1440x857",
     "sessions-scroll": "1440x857",
     "sessions-rename": "1440x857",
     "long-title": "390x844",
@@ -1158,176 +1019,6 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     return [...network.values()].filter(record => new URL(record.url).pathname === path && record.status);
   }
 
-  async function checkGlassSample() {
-    await evaluate(`(async () => {
-      glassSample.setMode = (await import("/boot.js")).setGlassMode;
-    })()`);
-    const paint = () => evaluate("glassSample.paint()");
-    const setMode = mode => evaluate(`glassSample.setMode(${JSON.stringify(mode)})`);
-    const changeBackdrop = enabled => evaluate(`glassSample.changeBackdrop = ${enabled}`);
-    const plateStyles = () => evaluate(`[...document.querySelectorAll(".vf-glass-active")].map(plate => {
-      const style = getComputedStyle(plate);
-      const { x, y, width, height } = plate.getBoundingClientRect();
-      return { x, y, width, height, radius: style.borderRadius, shadow: style.boxShadow, filter: style.backdropFilter };
-    })`);
-    await setMode("solid");
-    assert.deepEqual((await paint()).passes, [], "Solid keeps the content canvas resident");
-    const solidStyles = await plateStyles();
-    assert.equal(solidStyles.length, 3);
-    assert(solidStyles.every(plate => plate.filter === "none" && plate.shadow !== "none"));
-    const solid = await capture(cdp, screenshotsDir, "glass-solid", replay);
-    await evaluate("glassSample.extraPlate = true");
-    await paint();
-    assert.equal((await plateStyles()).length, 4, "The plate pool grows with the scene");
-    assert(await evaluate(`[...document.querySelectorAll(".vf-glass-plate")].every(
-      plate => plate.compareDocumentPosition(document.getElementById("vf-layer-overlay")) & Node.DOCUMENT_POSITION_FOLLOWING
-    )`), "Every plate comes before the overlay canvas");
-    await evaluate("glassSample.extraPlate = false");
-    await paint();
-    assert.equal((await plateStyles()).length, 3, "The extra plate returns to the pool");
-
-    await setMode("translucent");
-    await changeBackdrop(true);
-    assert.deepEqual((await paint()).passes, ["content"], "The underlying canvas is the only backdrop source");
-    assert.deepEqual((await paint()).passes, ["content"], "A changed backdrop repaints without sampling");
-    await changeBackdrop(false);
-    await paint();
-    assert.deepEqual((await paint()).passes, [], "An unchanged backdrop never repaints the content");
-    const style = await plateStyles();
-    assert(style.every(plate => plate.filter.includes("blur(22px)")));
-    assert.deepEqual(style.map(({ filter, ...geometry }) => geometry),
-      solidStyles.map(({ filter, ...geometry }) => geometry), "Material preserves position, radius and shadow");
-    const glass = await capture(cdp, screenshotsDir, "glass", replay);
-    assert(!glass.equals(solid), "The translucent material must show the underlying colors");
-    const tokens = (await api("/assets/theme-tokens.json")).themes[replay.theme];
-    const dockLeft = (replay.width - 752) / 2;
-    const contrastPoints = [
-      { x: 168, y: 37 }, { x: 277, y: 37 }, { x: replay.width - 138, y: 42 },
-      { x: dockLeft + 132, y: replay.height - 74 }, { x: dockLeft + 218, y: replay.height - 74 },
-    ];
-    const pixels = await composedPixels(glass, contrastPoints);
-    assert(pixels.every(point => point.length > 0), "Every contrast point must be visible");
-    const relativeLuma = rgb => luma(rgb.map(value => {
-      const srgb = value / 255;
-      return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
-    }));
-    const ink = relativeLuma(hexRgb(tokens.ink.hex));
-    const contrast = Math.min(...pixels.flat().map(pixel => {
-      const background = relativeLuma(pixel);
-      return (Math.max(background, ink) + 0.05) / (Math.min(background, ink) + 0.05);
-    }));
-    assert(contrast >= 4.5, `Glass label contrast was only ${contrast.toFixed(2)}:1`);
-    console.log(`Glass label contrast at five backdrop points ${contrast.toFixed(2)}:1`);
-
-    // Record callback wall time and frame intervals with the real browser clock.
-    const costs = {};
-    for (const [path, mode, changes, passes] of [
-      ["direct", "solid", false, []],
-      ["updated", "translucent", true, ["content"]],
-      ["resident", "translucent", false, []],
-    ]) {
-      const frames = await evaluate(`(async () => {
-        glassSample.setMode(${JSON.stringify(mode)});
-        glassSample.changeBackdrop = ${changes};
-        for (let i = 0; i < 12; i += 1) await glassSample.paint();
-        const frames = [];
-        for (let i = 0; i < 60; i += 1) frames.push(await glassSample.paint());
-        return frames;
-      })()`);
-      for (const frame of frames) assert.deepEqual(frame.passes, passes, path);
-      const quantiles = values => {
-        const sorted = values.toSorted((a, b) => a - b);
-        return Object.fromEntries([50, 95, 99].map(p => [`p${p}`, sorted[Math.ceil(p * sorted.length / 100) - 1]]));
-      };
-      costs[path] = {
-        frames: frames.length,
-        callback_ms: quantiles(frames.map(frame => frame.ms)),
-        interval_ms: quantiles(frames.slice(1).map((frame, i) => frame.time - frames[i].time)),
-      };
-    }
-    console.log(`Glass frame costs ${JSON.stringify(costs)}`);
-    await writeFile(join(screenshotsDir, "glass-cost.json"), JSON.stringify(costs, null, 2) + "\n");
-    await cdp.send("Emulation.setEmulatedMedia", {
-      features: [
-        { name: "prefers-color-scheme", value: replay.theme },
-        { name: "prefers-reduced-transparency", value: "reduce" },
-      ],
-    });
-    await setMode("auto");
-    assert.equal(await evaluate('matchMedia("(prefers-reduced-transparency: reduce)").matches'), true);
-    assert.deepEqual((await paint()).passes, [], "Auto obeys reduced transparency");
-    const reduced = await capture(cdp, screenshotsDir, "glass-reduced", replay);
-    assert(reduced.equals(solid), "Auto with reduced transparency must paint the same solid surface");
-    console.log("PASS native glass stacking, resident backdrop, solid mode, and Auto reduced transparency");
-  }
-
-  // Frame cost while a reply streams under translucent islands and composer. Each rendered frame
-  // records the callback time, how many backdrops it sampled, and whether the content before the
-  // first glass command changed, which is when a key over all of that content would resample.
-  async function checkStreamGlass(enter) {
-    await evaluate(`(async () => {
-      (await import("/boot.js")).setGlassMode("translucent");
-      const realNow = Performance.prototype.now.bind(performance);
-      const record = globalThis.streamGlass = { frames: [], samples: 0 };
-      const drawImage = CanvasRenderingContext2D.prototype.drawImage;
-      CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
-        if (source.id === "vf-layer-content") record.samples += 1;
-        return drawImage.call(this, source, ...args);
-      };
-      const animationFrame = window.requestAnimationFrame.bind(window);
-      let previous = null;
-      let previousContent = null;
-      window.requestAnimationFrame = callback => animationFrame(time => {
-        const samples = record.samples;
-        const start = realNow();
-        callback(time);
-        const ms = realNow() - start;
-        const frame = harnessObservations.frame;
-        if (!record.on || frame === previous) return;
-        previous = frame;
-        const content = JSON.stringify(frame.scene.commands);
-        record.frames.push({ ms, samples: record.samples - samples, contentChanged: content !== previousContent });
-        previousContent = content;
-      });
-    })()`);
-    state.streamGlassStep = async index => {
-      if ((index + 1) % 4 !== 0) return;
-      const target = `word${index}`;
-      await until(target, () => canvasText(target), 15_000);
-    };
-    try {
-      await evaluate("streamGlass.on = true");
-      await submitPrompt("Stream a long reply", enter);
-      await until("streamed reply", async () =>
-        !(await readBranch()).run && await canvasText(`word${streamGlassDeltas - 1}`), 60_000);
-    } finally {
-      state.streamGlassStep = null;
-    }
-    const frames = await evaluate("streamGlass.on = false, streamGlass.frames");
-    assert(frames.length >= 30, `Only ${frames.length} streamed frames`);
-    const quantiles = values => {
-      const sorted = values.toSorted((a, b) => a - b);
-      return Object.fromEntries([50, 95, 99].map(p => [`p${p}`, sorted[Math.ceil(p * sorted.length / 100) - 1]]));
-    };
-    const sampled = frames.filter(frame => frame.samples > 0);
-    const reused = frames.filter(frame => frame.samples === 0);
-    const cost = {
-      frames: frames.length,
-      frames_sampling: sampled.length,
-      backdrop_samples: frames.reduce((sum, frame) => sum + frame.samples, 0),
-      frames_with_changed_content: frames.filter(frame => frame.contentChanged).length,
-      callback_ms: quantiles(frames.map(frame => frame.ms)),
-      callback_ms_sampling: sampled.length ? quantiles(sampled.map(frame => frame.ms)) : null,
-      callback_ms_reusing: reused.length ? quantiles(reused.map(frame => frame.ms)) : null,
-    };
-    console.log(`Streaming glass frame costs ${JSON.stringify(cost)}`);
-    await mkdir(screenshotsDir, { recursive: true });
-    await writeFile(join(screenshotsDir, "stream-glass-cost.json"), JSON.stringify(cost, null, 2) + "\n");
-    assert(cost.frames_with_changed_content > 0 && cost.backdrop_samples === 0,
-      "Streaming updates the canvas without CPU backdrop sampling");
-    await capture(cdp, screenshotsDir, "stream-glass", replay, addr.session);
-  }
-
   async function checkImageSample(otherSession) {
     const tokens = (await api("/assets/theme-tokens.json")).themes[replay.theme];
     const images = await evaluate(`(${uploadImageFixtures.toString()})()`);
@@ -1463,13 +1154,6 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     console.log("PASS session list rename with Enter, Escape and blur, and archive");
   }
 
-  async function setGlassMode(mode) {
-    await evaluate(`(async () => {
-      (await import("/boot.js")).setGlassMode(${JSON.stringify(mode)});
-      for (let i = 0; i < 3; i += 1) await new Promise(resolve => requestAnimationFrame(resolve));
-    })()`);
-  }
-
   const composedPixels = (png, points) => evaluate(`(async () => {
     const bytes = Uint8Array.from(atob("${png.toString("base64")}"), ch => ch.charCodeAt(0));
     const blob = new Blob([bytes], { type: "image/png" });
@@ -1485,14 +1169,14 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     ]);
   })()`);
 
-  // A panel must cast the same visible shadow in both materials.
+  // A panel must cast a visible shadow.
   async function assertPanelShadow() {
     const key = { key: "k", code: "KeyK", windowsVirtualKeyCode: 75,
       modifiers: await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))') ? 4 : 2 };
     await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
     const point = await until("palette shadow", () => evaluate(`(() => {
-      const panel = document.querySelector(".vf-glass-active");
+      const panel = document.querySelector(".vf-float-active");
       if (!panel) return null;
       const { x, bottom, width } = panel.getBoundingClientRect();
       return { x: x + width / 2, y: bottom + 8 };
@@ -1501,14 +1185,11 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
       return luma((await composedPixels(Buffer.from(shot.data, "base64"), [point]))[0][0]);
     };
-    const glass = await sample();
-    await setGlassMode("solid");
-    const solid = await sample();
-    await evaluate("document.querySelector('.vf-glass-active').style.boxShadow = 'none'");
+    const shadow = await sample();
+    await evaluate("document.querySelector('.vf-float-active').style.boxShadow = 'none'");
     const fill = await sample();
-    assert(glass < fill - 2 && solid < fill - 2, "The panel casts a visible shadow in both materials");
-    assert(Math.abs(glass - solid) <= 1, "The two materials cast the same shadow");
-    console.log(`PASS panel shadow ${glass.toFixed(1)} glass, ${solid.toFixed(1)} solid, ${fill.toFixed(1)} fill`);
+    assert(shadow < fill - 2, "The panel casts a visible shadow");
+    console.log(`PASS panel shadow ${shadow.toFixed(1)} against ${fill.toFixed(1)} fill`);
   }
 
   async function assertNoSqueezedText() {
@@ -1691,12 +1372,6 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
       source: `(${showPrimitiveSample.toString()})(${JSON.stringify(sample.commands)});`,
     });
-  } else if (replay?.scene === "glass") {
-    const tokens = (await api("/assets/theme-tokens.json")).themes[replay.theme];
-    const fixture = glassSample(tokens, replay.width, replay.height);
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(${installGlassSample.toString()})(${JSON.stringify(fixture)});`,
-    });
   } else if (replay?.scene === "images") {
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${installImageSample.toString()})();` });
   }
@@ -1709,12 +1384,8 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
   if (replay) {
     const enter = () => pressKey(cdp, "Enter", 13);
     const verifyLayout = replay.scene === "session" && replay.fontScale === 1.3 && [320, 390].includes(replay.width);
-    // Pin the replay material independently of the browser preference.
-    if (replay.scene !== "glass") await setGlassMode("translucent");
     if (replay.fontScale > 1 && !verifyLayout) await applyFontScale(replay.fontScale);
-    if (replay.scene === "glass") {
-      await checkGlassSample();
-    } else if (replay.scene === "images") {
+    if (replay.scene === "images") {
       await checkImageSample(otherSession);
     } else if (sample) {
       const op = replay.scene === "primitives" ? "icon" : "text_run";
@@ -1748,8 +1419,6 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
     } else if (replay.scene === "sessions-rename") {
       await prompt("What changed?", "Fixture reply 1", enter);
       await checkRenameKeepsRows();
-    } else if (replay.scene === "stream-glass") {
-      await checkStreamGlass(enter);
     } else if (replay.scene === "stream") {
       await submitPrompt("What changed?", enter);
       const answer = replayFrameText(replay.streamFrame);
@@ -1779,7 +1448,7 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
         await until("visible tree navigator", () => hit("nav:panel"));
       }
     }
-    if (!["images", "glass", "stream-glass"].includes(replay.scene)) {
+    if (replay.scene !== "images") {
       const png = await capture(cdp, screenshotsDir, replay.scene, replay, addr.session);
       if (replay.verifyDefaultScale) {
         await applyFontScale(1);
