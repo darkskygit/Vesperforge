@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::{
-    TextMeasurer, TextRun, TypeMetrics, TypeStep, truncate_middle, type_metrics, wrap_text_runs,
+    TextMeasurer, TypeMetrics, TypeStep, truncate_middle, type_metrics,
 };
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::rollback::{
@@ -20,8 +20,8 @@ use vf_harness_proto::tree::NodeKind;
 use crate::state::ClientState;
 use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole};
 use crate::ui::{
-    ButtonHit, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, block_hits, button_face, button_width, focus_ring, format_bytes,
-    hit, hit_styled, label, meta_row, mono_label, short_hash,
+    BadgeStyle, ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, Keycaps, MetaOverflow, badge,
+    badge_width, block_hits, focus_ring, format_bytes, hit, hit_styled, label, label_in, meta_row, mono_label, short_hash,
 };
 
 pub const ARM_DELAY_MS: u64 = 500;
@@ -1049,11 +1049,11 @@ fn render_process_blocked(
     }
     if dialog.plan.running_jobs > 0 {
         let text = if dialog.stopping_jobs { "Stopping…" } else { "Stop them" };
-        let stop = Rect::new(rect.x + 20.0, y + 8.0, button_width(ctx.measurer, text, ctx.base, ctx.u), 30.0);
-        rollback_button(scene, ctx.mode, stop, text, ctx.base, ctx.u, ButtonKind::Secondary.style().disabled(dialog.stopping_jobs),
-            ButtonHit::new("proc:stop_for_rollback", ""));
+        let style = ButtonKind::Secondary.style().disabled(dialog.stopping_jobs);
+        let stop = Rect::new(rect.x + 20.0, y + 8.0, ButtonSpec::new(style, text).width(ctx.measurer), 30.0);
+        rollback_button(scene, ctx.measurer, ctx.mode, stop, text, style, ButtonHit::new("proc:stop_for_rollback", ""));
     }
-    footer_buttons(dialog, rect.right() - 20.0, rect.bottom() - 48.0, now_ms, reduced_motion, ctx, scene);
+    footer_buttons(dialog, (rect.x + 20.0, rect.right() - 20.0), rect.bottom() - 48.0, now_ms, reduced_motion, ctx, scene);
 }
 
 fn render_blocked(
@@ -1159,7 +1159,7 @@ fn render_blocked(
     scene.pop_clip();
     footer_buttons(
         dialog,
-        x + inner,
+        (x, x + inner),
         body.y + body.h + 4.0 * u,
         now_ms,
         reduced_motion,
@@ -1218,16 +1218,16 @@ fn title_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rollback_button(scene: &mut SceneBuilder, mode: ThemeMode, rect: Rect, text: &str, tm: TypeMetrics, u: f32, style: ButtonStyle, hit: ButtonHit<'_>) {
-    let (r, fg) = button_face(scene, &Palette2026::for_mode(mode), rect, style, Some(hit));
-    label(scene, r.x + 2.5 * u, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Medium, r.w - 4.0 * u);
+fn rollback_button(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, mode: ThemeMode, rect: Rect, text: &str,
+    style: ButtonStyle, hit: ButtonHit<'_>) {
+    ButtonSpec::new(style, text).render(scene, &Palette2026::for_mode(mode), measurer, rect, Some(hit));
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `row` holds the left and right edges the buttons must stay within.
 fn footer_buttons(
     dialog: &RollbackDialog,
-    right: f32,
+    row: (f32, f32),
     y: f32,
     now_ms: u64,
     reduced_motion: bool,
@@ -1253,29 +1253,15 @@ fn footer_buttons(
     };
     let show_hint = !ctx.keys.hide_shortcuts && !process_blocked && !applying && !refused && dialog.restore_count() > 0;
     let hint = ctx.keys.chord("Mod+Enter");
-    let hint_w = if show_hint {
-        ctx.measurer.measure_width(&hint, ctx.xs.size, false) + 2.0 * u
-    } else {
-        0.0
-    };
-    let spin_w = if applying { 18.0 } else { 0.0 };
-    let approve_w = (button_width(ctx.measurer, &text, ctx.base, u) + hint_w + spin_w).max(120.0);
-    let approve = Rect::new(right - approve_w, y, approve_w, 32.0);
     let cancel_label = if dialog.run_blocked() {
         "Close"
     } else {
         "Cancel"
     };
-    let cancel_w = button_width(ctx.measurer, cancel_label, ctx.base, u).max(88.0);
-    let cancel = Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0);
-    let (cancel, cancel_ink) = button_face(
-        scene, &pal, cancel,
+    let cancel_spec = ButtonSpec::new(
         ButtonKind::Secondary.style().focused(dialog.focus == RollbackFocus::Cancel).disabled(applying),
-        Some(ButtonHit::new("rollback:cancel", "")),
+        cancel_label,
     );
-    let label_w = ctx.measurer.measure_weighted(cancel_label, ctx.base.size, false, FontWeight::Medium);
-    label(scene, cancel.x + (cancel.w - label_w) * 0.5, cancel.y + (cancel.h - ctx.base.line_height) * 0.5,
-        cancel_label, cancel_ink, ctx.base, FontWeight::Medium, label_w);
     let enabled = if refused {
         true
     } else {
@@ -1285,47 +1271,33 @@ fn footer_buttons(
     let gate = enabled && !applying;
     let action = if refused { "rollback:check_again" } else { "rollback:apply" };
     let style = kind.style().disabled(!gate).focused(dialog.focus == RollbackFocus::Approve);
-    let (approve, fg) = button_face(scene, &pal, approve, style, Some(ButtonHit::new(action, "")));
-    if !process_blocked && !armed && !reduced_motion && !applying && !refused {
-        let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
-            .clamp(0.0, 1.0);
-        crate::ui::button::button_progress(scene, &pal, approve, p);
-    }
-    let mut tx = approve.x + 2.5 * u;
+    let mut approve_spec = ButtonSpec::new(style, &text);
     if applying {
         let phase = if reduced_motion {
             0.0
         } else {
             (now_ms % 1000) as f32 * 0.36
         };
-        scene.spinner(tx + 6.0, approve.y + approve.h * 0.5, 6.0, fg, phase);
-        tx += spin_w;
-    } else if ctx.keys.hide_shortcuts {
-        let text_w = ctx.measurer.measure_weighted(&text, ctx.base.size, false, FontWeight::Medium);
-        tx = approve.x + (approve.w - text_w) * 0.5;
+        approve_spec = approve_spec.leading(ButtonLeading::Spinner { phase_deg: phase, radius: 6.0 });
     }
-    label(
-        scene,
-        tx,
-        approve.y + (approve.h - ctx.base.line_height) * 0.5,
-        text,
-        fg,
-        ctx.base,
-        FontWeight::Medium,
-        approve.w - hint_w - 4.0 * u - spin_w,
-    );
-    if show_hint {
-        label(
-            scene,
-            approve.x + approve.w - hint_w,
-            approve.y + (approve.h - ctx.xs.line_height) * 0.5,
-            hint.as_str(),
-            fg.faded(0.7),
-            ctx.xs,
-            FontWeight::Regular,
-            hint_w,
-        );
+    let (left, right) = row;
+    let cancel_w = cancel_spec.width(ctx.measurer).max(88.0).ceil();
+    let keyed = approve_spec.trailing(ButtonTrailing::Keycap(&hint));
+    if show_hint && crate::dialogs::footer_keeps_keycap(right - left, 2.0 * u, cancel_w,
+        keyed.width(ctx.measurer).max(120.0).ceil()) {
+        approve_spec = keyed;
     }
+    if !process_blocked && !armed && !reduced_motion && !applying && !refused {
+        let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
+            .clamp(0.0, 1.0);
+        approve_spec = approve_spec.arm_progress(p);
+    }
+    // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
+    let approve_w = approve_spec.width(ctx.measurer).max(120.0).ceil();
+    let approve = Rect::new(right - approve_w, y, approve_w, 32.0);
+    let cancel = cancel_spec.render(scene, &pal, ctx.measurer, Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0),
+        Some(ButtonHit::new("rollback:cancel", "")));
+    let approve = approve_spec.render(scene, &pal, ctx.measurer, approve, Some(ButtonHit::new(action, "")));
     if dialog.hint_until_ms.is_some_and(|t| now_ms < t) {
         label(
             scene,
@@ -1579,7 +1551,7 @@ fn render_small(
     }
     footer_buttons(
         dialog,
-        rect.x + rect.w - pad,
+        (rect.x + pad, rect.x + rect.w - pad),
         fy,
         now_ms,
         reduced_motion,
@@ -1921,11 +1893,10 @@ fn render_drawer(
     );
     rollback_button(
         scene,
+        ctx.measurer,
         ctx.mode,
         det,
         "Details",
-        ctx.sm,
-        ctx.u,
         ButtonKind::Ghost.style().compact().focused(dialog.focus == RollbackFocus::Details),
         ButtonHit::new("rollback:toggle_details", ""),
     );
@@ -1945,7 +1916,7 @@ fn render_drawer(
     }
     footer_buttons(
         dialog,
-        rect.x + rect.w - pad,
+        (rect.x + pad, rect.x + rect.w - pad),
         fy,
         now_ms,
         reduced_motion,
@@ -2091,11 +2062,10 @@ fn render_compare_pane(
         let back = Rect::new(x, y, 56.0, 24.0);
         rollback_button(
             scene,
+            ctx.measurer,
             ctx.mode,
             back,
             "Back",
-            ctx.sm,
-            ctx.u,
             ButtonKind::Ghost.style().compact(),
             ButtonHit::new("rollback:back", ""),
         );
@@ -2592,26 +2562,27 @@ const RECORD_FILE_H: f32 = 20.0;
 const RECORD_ACTION_H: f32 = 28.0;
 const RECORD_VERSION_H: f32 = 40.0;
 
-pub(crate) fn fitted_label(
+fn fitted_label(
     scene: &mut SceneBuilder,
     measurer: &dyn TextMeasurer,
     bounds: Rect,
-    run: TextRun<'_>,
+    text: &str,
+    tm: TypeMetrics,
+    weight: FontWeight,
+    color: Color,
 ) {
-    if bounds.w <= 0.0 || run.text.is_empty() {
+    if bounds.w <= 0.0 || text.is_empty() {
         return;
     }
-    let width = |text: &str| {
-        measurer.measure_weighted(text, run.metrics.size, run.metrics.mono, run.weight)
-    };
-    let mut fitted = run.text.to_owned();
+    let width = |text: &str| measurer.measure_weighted(text, tm.size, tm.mono, weight);
+    let mut fitted = text.to_owned();
     if width(&fitted) > bounds.w {
         let mut low = 5;
         let mut high = fitted.chars().count();
         fitted.clear();
         while low <= high {
             let keep = low + (high - low) / 2;
-            let trial = truncate_middle(run.text, keep);
+            let trial = truncate_middle(text, keep);
             if width(&trial) <= bounds.w {
                 fitted = trial;
                 low = keep + 1;
@@ -2623,18 +2594,7 @@ pub(crate) fn fitted_label(
             fitted.push('…');
         }
     }
-    if let Some(line) = wrap_text_runs(
-        measurer,
-        &[TextRun {
-            text: &fitted,
-            ..run
-        }],
-        f32::INFINITY,
-    )
-    .first()
-    {
-        scene.text_run_line(bounds.x, bounds.y + (bounds.h - line.height) * 0.5, line);
-    }
+    label_in(scene, bounds, fitted, color, tm, weight, TextAlign::Left);
 }
 
 struct RecordLayout {
@@ -2673,9 +2633,9 @@ impl RecordLayout {
         let save_width = rows
             .iter()
             .any(|r| !r.versions.is_empty())
-            .then(|| button_width(measurer, RECORD_SAVE, sm, u).min(body_width));
+            .then(|| ButtonSpec::new(ButtonKind::Ghost.style().compact(), RECORD_SAVE).width(measurer).min(body_width));
         let undo_width = (allow_undo && rows.iter().any(|r| r.restored))
-            .then(|| button_width(measurer, RECORD_UNDO, sm, u).min(body_width));
+            .then(|| ButtonSpec::new(ButtonKind::Secondary.style().compact(), RECORD_UNDO).width(measurer).min(body_width));
         let wrap_actions = save_width
             .zip(undo_width)
             .is_some_and(|(save, undo)| save + undo + 2.0 * u > body_width);
@@ -2761,19 +2721,9 @@ pub fn render_record_card(
     } else {
         ("(o) Files rolled back", c("ok"))
     };
-    let cap_w = measurer.measure_weighted(cap_text, xs.size, false, FontWeight::Medium) + 4.0 * u;
-    let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, cap_w, 20.0);
-    scene.stroke_rect(cap, cap_color, HAIRLINE, crate::tokens::R_CARD, false);
-    label(
-        scene,
-        cap.x + 2.0 * u,
-        cap.y + 2.0,
-        cap_text,
-        cap_color,
-        xs,
-        FontWeight::Medium,
-        cap_w,
-    );
+    let cap_style = BadgeStyle::new(cap_color, xs).outline(cap_color).weight(FontWeight::Medium);
+    let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, badge_width(measurer, cap_text, cap_style), 20.0);
+    badge(scene, measurer, cap, cap_text, cap_style);
     let tw = measurer.measure_width(time_label, xs.size, false);
     let time_x = bounds.x + bounds.w - 3.0 * u - tw;
     let step = format!("to before step {}", meta.range.first_step);
@@ -2782,24 +2732,13 @@ pub fn render_record_card(
         scene,
         measurer,
         Rect::new(step_x, bounds.y + 6.0, time_x - step_x - u, 20.0),
-        TextRun {
-            text: &step,
-            metrics: sm,
-            weight: FontWeight::Medium,
-            color: c("ink"),
-            background: None,
-        },
+        &step,
+        sm,
+        FontWeight::Medium,
+        c("ink"),
     );
-    label(
-        scene,
-        time_x,
-        bounds.y + 9.0,
-        time_label,
-        c("ink-3"),
-        xs,
-        FontWeight::Regular,
-        tw + 2.0,
-    );
+    label_in(scene, Rect::new(time_x, bounds.y + 6.0, tw + 2.0, 20.0), time_label, c("ink-3"), xs,
+        FontWeight::Regular, TextAlign::Left);
     scene.line(
         bounds.x + 2.0,
         bounds.y + 31.5,
@@ -2854,13 +2793,10 @@ pub fn render_record_card(
             scene,
             measurer,
             Rect::new(path_x, y, path_width, RECORD_FILE_H),
-            TextRun {
-                text: &r.path,
-                metrics: code,
-                weight: FontWeight::Regular,
-                color: c("ink"),
-                background: None,
-            },
+            &r.path,
+            code,
+            FontWeight::Regular,
+            c("ink"),
         );
         if details.is_empty() {
             label(
@@ -2896,11 +2832,10 @@ pub fn render_record_card(
         let r = Rect::new(body_x, y, w, 24.0);
         rollback_button(
             scene,
+            measurer,
             mode,
             r,
             RECORD_UNDO,
-            sm,
-            u,
             ButtonKind::Secondary.style().compact(),
             ButtonHit::new("rollback:undo", node_id.to_string()),
         );
@@ -2917,11 +2852,10 @@ pub fn render_record_card(
         let r = Rect::new(x, y, w, 24.0);
         rollback_button(
             scene,
+            measurer,
             mode,
             r,
             RECORD_SAVE,
-            sm,
-            u,
             ButtonKind::Ghost.style().compact(),
             ButtonHit::new("rollback:save_menu", node_id.to_string()),
         );
@@ -2929,7 +2863,7 @@ pub fn render_record_card(
     y += layout.actions_height();
     if save_open {
         let download = "Download";
-        let download_width = button_width(measurer, download, sm, u);
+        let download_width = ButtonSpec::new(ButtonKind::Ghost.style().compact(), download).width(measurer);
         for r in rows {
             for version in &r.versions {
                 let row = Rect::new(body_x, y, layout.body_width, RECORD_VERSION_H);
@@ -2954,9 +2888,9 @@ pub fn render_record_card(
                     (row.w - download_width - u).max(1.0),
                 );
                 rollback_button(
-                    scene, mode,
+                    scene, measurer, mode,
                     Rect::new(right - download_width, row.y + 14.0, download_width, 24.0),
-                    download, sm, u, ButtonKind::Ghost.style().compact(),
+                    download, ButtonKind::Ghost.style().compact(),
                     ButtonHit {
                         target: Some(row),
                         ..ButtonHit::new("rollback:save_blob", format!("{}|{}", version.hash, version.download_path))
@@ -3295,6 +3229,41 @@ mod tests {
             &mut scene,
         );
         scene.finish()
+    }
+
+    #[test]
+    fn record_card_head_line_stays_centered_at_every_font_scale() {
+        use crate::dialogs::centering::{assert_centered, labels};
+        let row: FileRollbackFileRow = must(serde_json::from_value(json!({
+            "node_id": 900, "path": "src/net.rs", "state": "done", "outcome": "restored"
+        })));
+        let meta: FileRollbackMeta = must(serde_json::from_value(json!({
+            "range": {"anchor_node_id": 812, "tip_node_id": 845, "steps": 6, "first_step": 3},
+            "plan_fp": "c2d4",
+            "files": [{"path": "src/net.rs", "change": "modified", "choice": "restore_before"}]
+        })));
+        let rows = record_rows(&meta, &[row]);
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        for scale in [1.0, 1.25] {
+            let mut theme = ThemeTokenStore::from_embedded();
+            theme.set_font_scale(scale);
+            for dpr in [1.0, 2.0] {
+                let height = measure_record_card(&rows, false, true, 360.0, &theme, &measurer);
+                let mut scene = SceneBuilder::new(360.0, height, dpr);
+                render_record_card(900, &meta, &rows, "10:15", false, false, true,
+                    Rect::new(0.0, 0.0, 360.0, height), &theme, ThemeMode::Light, &measurer, &mut scene);
+                let frame = scene.finish();
+                let case = format!("record card x{scale}");
+                assert_centered(&frame, &["(o) Files rolled back"], dpr, true, &case);
+                assert_centered(&frame, &[RECORD_UNDO], dpr, true, &case);
+                // The step and time labels share the badge's 20px band.
+                let tol = if dpr >= 2.0 { 0.25 } else { 0.5 };
+                for text in ["to before step 3", "10:15"] {
+                    let part = labels(&frame, text)[0];
+                    assert!((part.cy - 16.0).abs() <= tol, "{case} @{dpr}x: {text} center {}", part.cy);
+                }
+            }
+        }
     }
 
     fn scene_text(scene: &vf_gpui::scene::SceneFrame) -> String {

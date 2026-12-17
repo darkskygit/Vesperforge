@@ -1,8 +1,9 @@
 use crate::tokens::HAIRLINE;
-use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
+use vf_gpui::scene::{FontWeight, IconId, SceneBuilder, TextAlign};
+use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, type_metrics};
+
+use crate::ui::{BadgeStyle, ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, badge, badge_width, label_in};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
 use crate::composer::format_tokens;
@@ -76,57 +77,28 @@ impl MemberView {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("Team");
-        let back_w = (measurer.measure_width(back_label, sm.size, false) + 28.0).max(64.0);
+        let back = ButtonSpec::new(ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() }, back_label)
+            .leading(ButtonLeading::Icon { id: IconId::ChevLeft, color: Some(theme.color(mode, "ink-2")), size: 14.0 });
+        let back_w = back.width(measurer).max(64.0).ceil();
         let back_rect = Rect::new(lx, cy - 13.0, back_w, 26.0);
-        let back_r = geom.capsule(back_rect.h);
-        scene.fill_rect(back_rect, crate::tokens::Palette2026::for_mode(mode).well, back_r);
-        scene.icon(
-            IconId::ChevLeft,
-            Rect::new(back_rect.x + 6.0, back_rect.y + 6.0, 14.0, 14.0),
-            theme.color(mode, "ink-2"),
-            1.5,
-        );
-        scene.text(
-            back_rect.x + 22.0,
-            back_rect.y + (back_rect.h - sm.line_height) * 0.5,
-            back_label,
-            theme.color(mode, "ink"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some((back_rect.w - 28.0).max(12.0)),
-        );
-        let hover_id = "member:back_to_team".to_owned();
-        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(back_rect.h) });
-        scene.push_hit(HitRegion {
-            id: hover_id,
-            rect: back_rect,
-            cursor: CursorKind::Pointer,
-            action: "member:back_to_team".to_owned(),
-            payload: meta.team_id.map(|id| id.to_string()).unwrap_or_default(),
-        });
+        let payload = meta.team_id.map(|id| id.to_string()).unwrap_or_default();
+        back.render(scene, &crate::tokens::Palette2026::for_mode(mode), measurer, back_rect,
+            Some(ButtonHit {
+                id: Some("member:back_to_team"),
+                // The face is the compact 22px button. The pointer target keeps the 28px row height.
+                target: Some(Rect::new(lx, cy - 14.0, back_w, 28.0)),
+                ..ButtonHit::new("member:back_to_team", payload)
+            }));
         lx = back_rect.x + back_rect.w + 10.0;
 
         let mut rx = rect.x + rect.w - 3.0 * u;
         let ro_label = "Read-only";
-        let ro_w = (measurer.measure_width(ro_label, xs.size, false) + 14.0).max(60.0);
+        let ro_style = BadgeStyle::new(theme.color(mode, "ink-3"), xs)
+            .fill(crate::tokens::Palette2026::for_mode(mode).well)
+            .weight(FontWeight::Medium);
+        let ro_w = badge_width(measurer, ro_label, ro_style).max(60.0);
         let ro_rect = Rect::new(rx - ro_w, cy - 10.0, ro_w, 20.0);
-        scene.fill_rect(ro_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(ro_rect.h));
-        let ro_tw = measurer.measure_width(ro_label, xs.size, false);
-        scene.text(
-            ro_rect.x + ((ro_rect.w - ro_tw) * 0.5).max(4.0),
-            ro_rect.y + (ro_rect.h - xs.line_height) * 0.5,
-            ro_label,
-            theme.color(mode, "ink-3"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(ro_rect.w - 4.0),
-        );
+        badge(scene, measurer, ro_rect, ro_label, ro_style);
         rx = ro_rect.x - 8.0;
 
         // Short linear context bar (never a ring)
@@ -169,18 +141,8 @@ impl MemberView {
                     }
                 }
                 let text_x = pill.x + 7.0 + bar_w + bar_gap;
-                scene.text(
-                    text_x,
-                    pill.y + (pill.h - xs.line_height) * 0.5,
-                    txt,
-                    theme.color(mode, "ink-3"),
-                    xs.size,
-                    xs.line_height,
-                    true,
-                    FontWeight::Medium,
-                    false,
-                    Some(tw + 2.0),
-                );
+                label_in(scene, Rect::new(text_x, pill.y, tw + 2.0, pill.h), txt, theme.color(mode, "ink-3"),
+                    TypeMetrics { mono: true, ..xs }, FontWeight::Medium, TextAlign::Left);
                 rx = pill.x - 8.0;
             }
         }
@@ -189,40 +151,16 @@ impl MemberView {
         let name_w = measurer
             .measure_width(&meta.name, sm.size, false)
             .min((rx - lx - 90.0).max(48.0));
-        scene.text(
-            lx,
-            cy - sm.line_height * 0.5,
-            meta.name.clone(),
-            theme.color(mode, "ink"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(name_w + 4.0),
-        );
-        lx += name_w + 8.0;
+        label_in(scene, Rect::new(lx, cy - 13.0, name_w + 4.0, 26.0), meta.name.clone(), theme.color(mode, "ink"), sm,
+            FontWeight::Medium, TextAlign::Left);
+        // Badges after the name start on a whole pixel so their fill and label snap together.
+        lx += (name_w + 8.0).ceil();
 
         let pal = crate::tokens::Palette2026::for_mode(mode);
         if meta.lead && lx + 44.0 <= rx {
             let lead_rect = Rect::new(lx, cy - 9.0, 40.0, 18.0);
-            scene.fill_rect(
-                lead_rect,
-                theme.color(mode, "bubble"),
-                geom.capsule(lead_rect.h),
-            );
-            scene.text(
-                lead_rect.x + 7.0,
-                lead_rect.y + (lead_rect.h - xs.line_height) * 0.5,
-                "Lead",
-                pal.active,
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(28.0),
-            );
+            badge(scene, measurer, lead_rect, "Lead",
+                BadgeStyle::new(pal.active, xs).fill(theme.color(mode, "bubble")).weight(FontWeight::Medium));
             lx = lead_rect.x + lead_rect.w + 6.0;
         }
 
@@ -232,24 +170,46 @@ impl MemberView {
             "exited" => ("Exited", theme.color(mode, "ink-3")),
             _ => ("Active", theme.color(mode, "ok")),
         };
-        let st_w = (measurer.measure_width(status_lbl, xs.size, false) + 12.0).max(44.0);
+        let st_style = BadgeStyle::new(status_color, xs).fill(pal.well).weight(FontWeight::Medium);
+        let st_w = badge_width(measurer, status_lbl, st_style).max(44.0);
         if lx + st_w <= rx {
-            let st_rect = Rect::new(lx, cy - 9.0, st_w, 18.0);
-            scene.fill_rect(st_rect, pal.well, geom.capsule(st_rect.h));
-            let slw = measurer.measure_width(status_lbl, xs.size, false);
-            scene.text(
-                st_rect.x + ((st_rect.w - slw) * 0.5).max(4.0),
-                st_rect.y + (st_rect.h - xs.line_height) * 0.5,
-                status_lbl,
-                status_color,
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(st_rect.w - 4.0),
-            );
+            badge(scene, measurer, Rect::new(lx, cy - 9.0, st_w, 18.0), status_lbl, st_style);
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialogs::centering::assert_centered;
+    use vf_gpui::input::hit_test_touch;
+
+    #[test]
+    fn header_badges_center_and_the_compact_back_button_keeps_pointer_and_touch_targets() {
+        let meta = MemberDetailMeta {
+            team_id: Some(7),
+            team_name: Some("Docs crew".to_owned()),
+            session_uid: "s-1".to_owned(),
+            name: "Rowan".to_owned(),
+            lead: true,
+            status: "running".to_owned(),
+        };
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        for dpr in [1.0, 2.0] {
+            let mut scene = SceneBuilder::new(900.0, 80.0, dpr);
+            MemberView::render_header(&ClientState::default(), &meta, Rect::new(0.0, 0.0, 900.0, MEMBER_HEADER_H),
+                &theme, ThemeMode::Light, &measurer, &mut scene);
+            let frame = scene.finish();
+            assert_centered(&frame, &["Docs crew", "Lead", "Running", "Read-only"], dpr, true, "member header");
+            let back = frame.hit_regions.iter().find(|hit| hit.action == "member:back_to_team").expect("back hit");
+            assert!(back.rect.h >= 28.0, "back target {:?}", back.rect);
+            let (cx, cy) = (back.rect.x + back.rect.w * 0.5, back.rect.y + back.rect.h * 0.5);
+            for dy in [-21.5, 21.5] {
+                assert_eq!(hit_test_touch(&frame.hit_regions, cx, cy + dy).map(|hit| hit.action.as_str()),
+                    Some("member:back_to_team"), "touch at {dy}");
+            }
+        }
+    }
 }

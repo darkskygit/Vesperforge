@@ -13,7 +13,7 @@ use vf_harness_proto::review::{
 
 use crate::inspector::ChangedFileSummary;
 use crate::tokens::{DOT_STROKE, HAIRLINE, M_ENTER, M_EXIT, Palette2026, R_CARD, RectExt, TypeRole};
-use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, button_face, icon_button};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonSpec, icon_button};
 use crate::ui::{hit, inert_with_tooltip};
 
 /// Text lines a finding card shows before `+N lines`, on a wide and a narrow drawer.
@@ -259,6 +259,7 @@ fn severity_color(pal: &Palette2026, severity: ReviewSeverity) -> vf_gpui::theme
 pub fn draw_review_key(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
     rect: Rect,
     target: Option<Rect>,
     key: ReviewKey,
@@ -281,11 +282,12 @@ pub fn draw_review_key(
                 } else {
                     ((now_ms as f32 / 900.0) * 360.0) % 360.0
                 };
-                scene.spinner(rect.x + 14.0, rect.y + 14.0, 5.5, pal.activity, phase);
                 if can_cancel {
-                    button_face(scene, pal, rect, ButtonKind::Ghost.style(),
+                    ButtonSpec::new(ButtonKind::Ghost.style(), "").render(scene, pal, measurer, rect,
                         Some(hit("review:cancel").tip("Stop review", None)));
-                } else {
+                }
+                scene.spinner(rect.x + rect.w * 0.5, rect.center_y(), 5.5, pal.activity, phase);
+                if !can_cancel {
                     inert_with_tooltip(scene, rect, "review:starting", "review:starting", "Review changes");
                 }
             }

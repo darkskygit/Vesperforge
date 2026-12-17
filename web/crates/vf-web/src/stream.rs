@@ -4,8 +4,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use vf_gpui::input::{CursorKind, HitRegion};
-use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::layout::{InlineRow, Rect};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder, TextAlign};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
@@ -14,7 +14,7 @@ use crate::tokens::{
     HAIRLINE, PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, button, button_face, hit, hit_styled, hit_with_tooltip, icon_button, meta_row, split_button};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, KeycapStyle, Keycaps, MetaOverflow, button, hit, hit_styled, hit_with_tooltip, icon_button, keycap, keycap_width, label_in, meta_row, split_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -1246,18 +1246,7 @@ fn render_prompt_line_with_mentions(
                 let pw = measurer.measure_width(tok, mono_tm.size, true) + 8.0;
                 let pill_r = Rect::new(x, y + 1.0, pw, 20.0);
                 scene.fill_rect(pill_r, pal.sel, R_CHIP - 2.0);
-                scene.text(
-                    pill_r.x + 4.0,
-                    pill_r.y + 0.5,
-                    tok,
-                    pal.fg1,
-                    mono_tm.size,
-                    mono_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    None,
-                );
+                label_in(scene, pill_r, tok, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Center);
                 scene.record_selectable_text(Rect::new(pill_r.x + 4.0, y, 0.0, prompt_tm.line_height),
                     tok, measurer, mono_tm, FontWeight::Regular);
                 if let Some(rest) = tok.strip_prefix('@')
@@ -2895,8 +2884,9 @@ fn render_stream_card(
             rx -= ew + 8.0;
             if let Some(passed) = passed_label {
                 let pw = measurer.measure_width(passed, TypeRole::Meta.metrics().size, false);
-                scene.text(rx - pw, cy - 7.5, passed, pal.green, TypeRole::Meta.metrics().size, TypeRole::Meta.metrics().line_height, false, FontWeight::Regular, false, None);
-                scene.icon(IconId::Check, Rect::new(rx - pw - 16.0, cy - 5.5, 12.0, 12.0), pal.green, ICON_STROKE);
+                let passed_slot = Rect::new(rx - pw, cy - 18.0, pw, 36.0);
+                label_in(scene, passed_slot, passed, pal.green, TypeRole::Meta.metrics(), FontWeight::Regular, TextAlign::Left);
+                scene.icon(IconId::Check, Rect::new(rx - pw - 16.0, cy - 18.0, 12.0, 36.0).centered(12.0, 12.0), pal.green, ICON_STROKE);
             } else if *running {
                 let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
                 scene.spinner(rx - 6.0, cy, 4.5, pal.activity, phase);
@@ -2932,7 +2922,7 @@ fn render_stream_card(
             let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
             let avail_w = (w - 26.0).max(80.0);
             let gap = 8.0;
-            let leading = 33.0;
+            let icon_ink = pal.fg2;
             let buttons = [
                 Some(("Switch model", IconId::Chip, ButtonKind::Reversed, ButtonHit::new("error:switch_model", ""))),
                 has_image.then(|| ("Remove image and retry", IconId::Retry, ButtonKind::Secondary,
@@ -2942,11 +2932,12 @@ fn render_stream_card(
             let mut rows = vec![Vec::new()];
             let mut row_width = 0.0;
             for (label, icon, kind, hit) in buttons.into_iter().flatten() {
-                let trailing = if kind == ButtonKind::Reversed { 28.0 } else { 11.0 };
-                let natural_width = leading + measurer.measure_width(label, ui_tm.size, false) + trailing;
+                let natural_width = recovery_button(label, icon, kind, icon_ink).width(measurer);
                 let width = natural_width.min(avail_w);
                 let label = if natural_width > avail_w {
-                    truncate_end(measurer, label, ui_tm.size, false, avail_w - leading - trailing)
+                    let weight = if kind == ButtonKind::Reversed { FontWeight::Medium } else { FontWeight::Regular };
+                    let chrome = natural_width - measurer.measure_weighted(label, ui_tm.size, false, weight);
+                    truncate_end(measurer, label, ui_tm.size, false, avail_w - chrome)
                 } else {
                     label.to_owned()
                 };
@@ -2979,14 +2970,7 @@ fn render_stream_card(
                 for (label, icon, kind, mut hit, width) in row {
                     let r = Rect::new(bx, row_y, width, 28.0);
                     hit.target = Some(if touch { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r });
-                    let (_, fg) = button_face(scene, pal, r, kind.style(), Some(hit));
-                    let reversed = kind == ButtonKind::Reversed;
-                    let icon_fg = if reversed { fg } else { pal.fg2 };
-                    scene.icon(icon, Rect::new(r.x + 11.0, r.y + 6.0, 16.0, 16.0), icon_fg, ICON_STROKE);
-                    scene.text(r.x + leading, r.y + 5.0, label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                    if reversed {
-                        scene.icon(IconId::ChevDown, Rect::new(r.right() - 22.0, r.y + 8.0, 12.0, 12.0), fg, ICON_STROKE);
-                    }
+                    recovery_button(&label, icon, kind, icon_ink).render(scene, pal, measurer, r, Some(hit));
                     bx = r.right() + gap;
                 }
             }
@@ -3072,28 +3056,34 @@ fn render_stream_card(
             let by = cmd_bottom + btn_top_gap;
             let hit_btn = |r: Rect| if narrow { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
             let mut bx = card.x + 13.0;
-            let allow_lbl = "Allow once";
-            let allow_lbl_w = measurer.measure_weighted(allow_lbl, ui_tm.size, false, FontWeight::Medium);
             let allow_key = keys.chord("Mod+Enter");
             let show_keycap = !keys.hide_shortcuts && !narrow;
-            let kbd_w = if !show_keycap { 0.0 } else { measurer.measure_width(&allow_key, meta_tm.size, true) + 10.0 };
-            let allow_w = 11.0 + allow_lbl_w + if !show_keycap { 0.0 } else { 6.0 + kbd_w } + 11.0;
-            let allow_r = Rect::new(bx, by, allow_w, 28.0);
             let style = ButtonKind::Primary.style().disabled(!armed);
+            let mut allow = ButtonSpec::new(style, "Allow once");
+            if show_keycap {
+                allow = allow.trailing(ButtonTrailing::Keycap(&allow_key));
+            }
+            let allow_w = allow.width(measurer);
+            let allow_r = Rect::new(bx, by, allow_w, 28.0);
+            let main = ButtonHit { target: Some(hit_btn(allow_r)), ..ButtonHit::new("approval:allow_once", approval_id) };
             let split_w = if session_rule.is_some() { 24.0 } else { 0.0 };
             let full_allow_r = Rect::new(bx, by, allow_w + split_w, 28.0);
-            let main = ButtonHit { target: Some(hit_btn(allow_r)), ..ButtonHit::new("approval:allow_once", approval_id) };
-            let (_, white) = if session_rule.is_some() {
+            if session_rule.is_some() {
                 let split = Rect::new(allow_r.right(), by, split_w, 28.0);
                 let tail = ButtonHit { target: Some(hit_btn(split)), ..ButtonHit::new("approval:split_menu", approval_id) };
-                split_button(scene, pal, full_allow_r, style, main, tail)
+                // The split face paints the fill, so lay the label and keycap out with the same row the button uses.
+                let (main_r, white) = split_button(scene, pal, full_allow_r, style, main, tail);
+                let label_w = measurer.measure_weighted("Allow once", ui_tm.size, false, FontWeight::Medium);
+                let key_w = if show_keycap { keycap_width(measurer, &allow_key) } else { 0.0 };
+                let gap = if show_keycap { 6.0 } else { 0.0 };
+                let mut row = InlineRow::centered(main_r, label_w + gap + key_w, gap);
+                if show_keycap {
+                    let slot = row.take_right(key_w);
+                    keycap(scene, pal, slot.centered(key_w, KEYCAP_H), &allow_key, KeycapStyle::OnAccent { enabled: *armed });
+                }
+                label_in(scene, row.rest(), "Allow once", white, ui_tm, FontWeight::Medium, TextAlign::Left);
             } else {
-                button_face(scene, pal, allow_r, style, Some(main))
-            };
-            scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-            if show_keycap {
-                let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
-                crate::ui::keycap(scene, pal, kbd_r, &allow_key, crate::ui::KeycapStyle::OnAccent { enabled: *armed });
+                allow.render(scene, pal, measurer, allow_r, Some(main));
             }
             if let Some(rule) = session_rule {
                 if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
@@ -3479,6 +3469,17 @@ pub(crate) fn render_deferred_split_menu(
     scene.set_layer(prev_layer);
 }
 
+/// A recovery action: a leading icon, the label and, on the reversed action, a menu chevron.
+fn recovery_button(label: &str, icon: IconId, kind: ButtonKind, icon_ink: vf_gpui::theme::Color) -> ButtonSpec<'_> {
+    let reversed = kind == ButtonKind::Reversed;
+    let spec = ButtonSpec::new(kind.style(), label).leading(ButtonLeading::Icon {
+        id: icon,
+        color: (!reversed).then_some(icon_ink),
+        size: 16.0,
+    });
+    if reversed { spec.trailing(ButtonTrailing::Chevron) } else { spec }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3698,6 +3699,36 @@ mod tests {
         let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
         let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default(), false, None);
         (layout, tops, scene.finish())
+    }
+
+    #[test]
+    fn prompt_file_pills_and_command_results_center_their_text() {
+        use crate::dialogs::centering::assert_centered;
+        let mut t = turn(&[], false);
+        t.prompt = "Read @src/net.rs first".to_owned();
+        t.blocks = vec![TurnBlock::Card(StreamCard::Command {
+            call_node_id: 10,
+            job: None,
+            cmd: "cargo test".to_owned(),
+            passed_label: Some("12 passed".to_owned()),
+            elapsed: "4.2s".to_owned(),
+            running: false,
+            tail: Vec::new(),
+        })];
+        t.ends_ms = vec![0];
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        for dpr in [1.0, 2.0] {
+            let mut scene = SceneBuilder::new(1280.0, 600.0, dpr);
+            let mut fold = StreamFold::default();
+            let mut tops = Vec::new();
+            render_work_stream(&mut scene, &pal, &measurer, Rect::new(0.0, 40.0, 1280.0, 560.0), 0.0,
+                std::slice::from_ref(&t), None, None, &mut fold, &mut tops, 0, false, 100.0, false, false,
+                Keycaps::default(), false, None);
+            let frame = scene.finish();
+            assert_centered(&frame, &["@src/net.rs"], dpr, true, "file pill");
+            assert_centered(&frame, &["12 passed"], dpr, false, "command result");
+        }
     }
 
     #[test]

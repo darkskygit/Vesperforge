@@ -7,9 +7,9 @@ use vf_gpui::text::TextMeasurer;
 
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
-    HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
+    HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, Keycaps, button, button_face, icon_button, block_hits, hit, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonTrailing, Keycaps, button, icon_button, block_hits, hit, hit_with_tooltip};
 
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -249,6 +249,7 @@ pub(crate) fn render_right_stage(
         crate::review_card::draw_review_key(
             scene,
             pal,
+            measurer,
             face,
             touch_drawer.then_some(target),
             key,
@@ -648,25 +649,13 @@ fn draw_apply_header_actions(
     payload: &str,
     touch: bool,
 ) -> f32 {
-    let ui_tm = TypeRole::Ui.metrics();
-    let apply_w = 10.0 + measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium) + 10.0;
+    let apply = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Apply");
+    let apply_w = apply.width(measurer).ceil();
     let apply_target_w = pointer_size(apply_w, touch);
     let apply_r = Rect::new(rx - (apply_target_w + apply_w) * 0.5, cy - 11.0, apply_w, 22.0);
     let apply_target = touch.then(|| Rect::new(rx - apply_target_w, cy - TOUCH_TARGET * 0.5, apply_target_w, TOUCH_TARGET));
-    let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().compact(),
+    apply.render(scene, pal, measurer, apply_r,
         Some(ButtonHit { target: apply_target, ..ButtonHit::new(apply_action, payload) }));
-    scene.text(
-        apply_r.x + 10.0,
-        cy - ui_tm.line_height * 0.5,
-        "Apply",
-        white,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        None,
-    );
     let copy_size = pointer_size(28.0, touch);
     let copy = Rect::new(rx - apply_target_w - 6.0 - copy_size, cy - copy_size * 0.5, copy_size, copy_size);
     let cp_r = copy.inset((copy_size - 28.0) * 0.5, (copy_size - 28.0) * 0.5);
@@ -1498,9 +1487,9 @@ pub(crate) fn render_diff_file_card_measured(
                     if let Some(started_ms) = hunk_pending_started
                         && opts.now_ms.saturating_sub(started_ms) >= 150
                     {
-                        let (r, fg) = button_face(scene, pal, hunk_btn_r, style, None);
                         let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
-                        scene.spinner(r.x + r.w * 0.5, r.y + r.h * 0.5, 4.5, fg, phase);
+                        ButtonSpec::new(style, "").leading(ButtonLeading::Spinner { phase_deg: phase, radius: 4.5 })
+                            .render(scene, pal, measurer, hunk_btn_r, None);
                     } else {
                         icon_button(scene, pal, hunk_btn_r, style, IconId::Undo,
                             ButtonHit { target, ..ButtonHit::new("diff:revert_hunk", format!("{}:{hunk_idx}", file.path)) },
@@ -1695,22 +1684,19 @@ pub(crate) fn render_apply_preflight_dialog(
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
-    let kbd_w = if !keys.hide_shortcuts { measurer.measure_width(&apply_key, meta_tm.size, true) + 8.0 } else { 0.0 };
-    let apply_lbl_w = measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium);
-    let apply_w = 14.0 + apply_lbl_w + if !keys.hide_shortcuts { 8.0 + kbd_w } else { 4.0 } + 10.0;
+    let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
+    let cancel_w = cancel.width(measurer).ceil();
+    let plain = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_apply), "Apply");
+    let keyed = plain.trailing(ButtonTrailing::Keycap(&apply_key));
+    let keep = !keys.hide_shortcuts
+        && crate::dialogs::footer_keeps_keycap(w - 40.0, 8.0, cancel_w, keyed.width(measurer).ceil());
+    let apply = if keep { keyed } else { plain };
+    let apply_w = apply.width(measurer).ceil();
     let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
-    let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().disabled(!can_apply),
-        Some(ButtonHit::new("worktree:apply_confirm", "")));
-    scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    if !keys.hide_shortcuts {
-        let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-        scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, R_CHIP - 2.0, false);
-        scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-    }
+    apply.render(scene, pal, measurer, apply_r, Some(ButtonHit::new("worktree:apply_confirm", "")));
 
-    let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
-    button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:apply_cancel", ""));
+    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("worktree:apply_cancel", "")));
 }
 
 pub(crate) fn render_archive_worktree_dialog(
@@ -1833,47 +1819,20 @@ pub(crate) fn render_irreversible_revert_dialog(
     let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let confirm_key = keys.chord("Mod+Enter");
-    let kbd_w = if !keys.hide_shortcuts { measurer.measure_width(&confirm_key, meta_tm.size, true) + 8.0 } else { 0.0 };
-    let rev_lbl_w = measurer.measure_weighted("Revert", ui_tm.size, false, FontWeight::Medium);
-    let rev_w = 14.0 + rev_lbl_w + if !keys.hide_shortcuts { 8.0 + kbd_w } else { 4.0 } + 10.0;
+    // Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
+    let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
+    let cancel_w = cancel.width(measurer).ceil();
+    let plain = ButtonSpec::new(ButtonKind::Reversed.style().disabled(!armed), "Revert");
+    let keyed = plain.trailing(ButtonTrailing::Keycap(&confirm_key));
+    let keep = !keys.hide_shortcuts
+        && crate::dialogs::footer_keeps_keycap(r.w - 40.0, 8.0, cancel_w, keyed.width(measurer).ceil());
+    let revert = if keep { keyed } else { plain };
+    let rev_w = revert.width(measurer).ceil();
     let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
-    let (_, white) = button_face(scene, pal, rev_r, ButtonKind::Reversed.style().disabled(!armed),
-        Some(ButtonHit::new("diff:revert_confirm_apply", "")));
-    scene.text(
-        rev_r.x + 14.0,
-        by + 5.0,
-        "Revert",
-        white,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        None,
-    );
-    if !keys.hide_shortcuts {
-        let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-        scene.stroke_rect(kr, white.faded(0.32), HAIRLINE, R_CHIP - 2.0, false);
-        scene.text(kr.x + 4.0, by + 6.0, &confirm_key, white.faded(0.85),
-            meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-    }
+    revert.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("diff:revert_confirm_apply", "")));
 
-    let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
-    let (_, fg) = button_face(scene, pal, cancel_r, ButtonKind::Secondary.style(),
-        Some(ButtonHit::new("diff:revert_confirm_cancel", "")));
-    scene.text(
-        cancel_r.x + 14.0,
-        by + 5.0,
-        "Cancel",
-        fg,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        None,
-    );
+    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("diff:revert_confirm_cancel", "")));
 
     if show_hint {
         let hint = format!("Press {confirm_key} to confirm");

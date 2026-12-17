@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::ui::button::{button, ButtonHit, ButtonKind};
 use serde_json::Value;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
@@ -26,22 +26,8 @@ pub(crate) fn label(
     mono: bool,
     medium: bool,
 ) {
-    scene.text(
-        rect.x,
-        rect.y,
-        text,
-        color,
-        size,
-        rect.h,
-        mono,
-        if medium {
-            FontWeight::Medium
-        } else {
-            FontWeight::Regular
-        },
-        false,
-        Some(rect.w.max(0.0)),
-    );
+    let weight = if medium { FontWeight::Medium } else { FontWeight::Regular };
+    scene.label(rect, text, color, size, mono, weight, TextAlign::Left);
 }
 
 enum FeedRow<'a> {
@@ -1080,15 +1066,8 @@ fn question(
                 crate::ui::toggle::option_checkbox(scene, pal, icon, picked);
             } else if i < 4 && i < post.options.len() {
                 scene.fill_rect(icon, pal.bg2, crate::tokens::R_CHIP - 3.0);
-                label(
-                    scene,
-                    Rect::new(icon.x + 4.0, icon.y - 1.0, 10.0, 16.0),
-                    &(i + 1).to_string(),
-                    pal.fg3,
-                    TypeRole::Meta.metrics().size,
-                    true,
-                    false,
-                );
+                scene.label(icon, (i + 1).to_string(), pal.fg3, TypeRole::Meta.metrics().size, true,
+                    FontWeight::Regular, TextAlign::Center);
             }
             let text_width = row.w - 37.0;
             let detail_room = if detail.is_some() && !narrow {

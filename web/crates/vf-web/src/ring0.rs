@@ -1,15 +1,17 @@
 use crate::tokens::HAIRLINE;
-use crate::ui::button::{ButtonHit, ButtonKind, button, icon_button};
+use crate::tokens::Palette2026;
+use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, button, icon_button};
+use crate::ui::label_in;
 use crate::ui::status::{StatusDot, status_dot};
 use crate::ui::surface::{FloatDepth, FloatKind, Plates, float};
 use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, ReloadStageStatus};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, HOST_ISLAND_TOP, HitHoverStyle, ICON_STROKE, IconId,
-    SceneBuilder,
+    FontWeight, HOST_ISLAND_TOP, ICON_STROKE, IconId,
+    SceneBuilder, TextAlign,
 };
-use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
+use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::events::{RunPhase, ServiceHealthView};
 use vf_harness_proto::ext::SandboxMode;
@@ -1155,17 +1157,14 @@ pub fn render_reload_strip(
                 theme.color(mode, "ok"),
                 ICON_STROKE,
             );
-            scene.text(
-                strip.x + 3.0 * u + 22.0,
-                strip.y + 7.0,
+            label_in(
+                scene,
+                Rect::new(strip.x + 3.0 * u + 22.0, strip.y, (strip.w - 6.0 * u).max(80.0), strip.h),
                 format!("{pid} reloaded. Now running {}.", short7(new_hash)),
                 theme.color(mode, "ok"),
-                sm.size,
-                sm.line_height,
-                false,
+                sm,
                 FontWeight::Medium,
-                false,
-                Some((strip.w - 6.0 * u).max(80.0)),
+                TextAlign::Left,
             );
             return 32.0;
         }
@@ -1206,91 +1205,34 @@ pub fn render_reload_strip(
     }
     rx -= u;
 
-    let reload_w = if is_reloading { 86.0 } else { 58.0 };
-    rx -= reload_w;
-    let reload_rect = Rect::new(rx, strip.y + 4.0, reload_w, 24.0);
-    scene.fill_rect(
-        reload_rect,
-        crate::tokens::Palette2026::for_mode(mode).well,
-        geom.capsule(reload_rect.h),
-    );
-    if is_reloading {
+    let reload_style = ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() };
+    let reload = if is_reloading {
         let phase = ((now_ms / 16) % 360) as f32;
-        scene.spinner(
-            reload_rect.x + 12.0,
-            reload_rect.y + 12.0,
-            5.0,
-            theme.color(mode, "ink"),
-            phase,
-        );
-        scene.text(
-            reload_rect.x + 22.0,
-            reload_rect.y + 4.0,
-            "Reloading",
-            theme.color(mode, "ink-3"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
+        ButtonSpec::new(reload_style.disabled(true), "Reloading")
+            .meta()
+            .leading(ButtonLeading::Spinner { phase_deg: phase, radius: 5.0 })
     } else {
-        scene.text(
-            reload_rect.x + 10.0,
-            reload_rect.y + 4.0,
-            "Reload",
-            theme.color(mode, "ink"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
-        let hover_id = "reload_strip:reload".to_owned();
-        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reload_rect.h) });
-        scene.push_hit(HitRegion {
-            id: hover_id,
-            rect: reload_rect,
-            cursor: CursorKind::Pointer,
-            action: "reload:rerun".to_owned(),
-            payload: String::new(),
-        });
-    }
+        ButtonSpec::new(reload_style, "Reload").meta()
+    };
+    let reload_w = reload.width(measurer).ceil();
+    rx -= reload_w;
+    reload.render(scene, &Palette2026::for_mode(mode), measurer, Rect::new(rx, strip.y + 4.0, reload_w, 24.0),
+        (!is_reloading).then(|| ButtonHit {
+            id: Some("reload_strip:reload"),
+            target: Some(Rect::new(rx, strip.y + 2.0, reload_w, 28.0)),
+            ..ButtonHit::new("reload:rerun", "")
+        }));
     rx -= u;
 
-    let det_w = 58.0;
+    let details = ButtonSpec::new(ButtonKind::Secondary.style().compact(), "Details").meta();
+    let det_w = details.width(measurer).ceil();
     rx -= det_w;
-    let det_rect = Rect::new(rx, strip.y + 4.0, det_w, 24.0);
-    scene.stroke_rect(
-        det_rect,
-        theme.color(mode, "sep"),
-        HAIRLINE,
-        geom.capsule(det_rect.h),
-        false,
-    );
-    scene.text(
-        det_rect.x + 10.0,
-        det_rect.y + 4.0,
-        "Details",
-        theme.color(mode, "ink"),
-        xs.size,
-        xs.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        None,
-    );
-    let hover_id = "reload_strip:details".to_owned();
-    scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(det_rect.h) });
-    scene.push_hit(HitRegion {
-        id: hover_id,
-        rect: det_rect,
-        cursor: CursorKind::Pointer,
-        action: "reload:toggle_details".to_owned(),
-        payload: String::new(),
-    });
+    details.render(scene, &Palette2026::for_mode(mode), measurer, Rect::new(rx, strip.y + 4.0, det_w, 24.0),
+        Some(ButtonHit {
+            id: Some("reload_strip:details"),
+            target: Some(Rect::new(rx, strip.y + 2.0, det_w, 28.0)),
+            ..ButtonHit::new("reload:toggle_details", "")
+        }));
 
     scene.icon(
         IconId::Warning,
@@ -1306,17 +1248,14 @@ pub fn render_reload_strip(
     {
         let lead = format!("{} reload failed", rec.plugin_id);
         let lead_w = measurer.measure_width(&lead, sm.size, false);
-        scene.text(
-            tx,
-            strip.y + 7.0,
+        label_in(
+            scene,
+            Rect::new(tx, strip.y, avail_text_w, strip.h),
             lead,
             theme.color(mode, "warn"),
-            sm.size,
-            sm.line_height,
-            false,
+            sm,
             FontWeight::Medium,
-            false,
-            Some(avail_text_w),
+            TextAlign::Left,
         );
         tx += lead_w;
         let rest_w = (rx - tx - u).max(0.0);
@@ -1338,62 +1277,50 @@ pub fn render_reload_strip(
                 0.0
             };
             let suffix_room = rest_w - note_room;
-            scene.text(
-                tx,
-                strip.y + 7.0,
+            label_in(
+                scene,
+                Rect::new(tx, strip.y, suffix_room, strip.h),
                 suffix,
                 theme.color(mode, "ink"),
-                sm.size,
-                sm.line_height,
-                false,
+                sm,
                 FontWeight::Regular,
-                false,
-                Some(suffix_room),
+                TextAlign::Left,
             );
             if note_room > 0.0 {
-                scene.text(
-                    tx + suffix_w.min(suffix_room) + 8.0,
-                    strip.y + 8.0,
+                label_in(
+                    scene,
+                    Rect::new(tx + suffix_w.min(suffix_room) + 8.0, strip.y, measurer.measure_width(&note, xs.size, false) + 1.0, strip.h),
                     note,
                     theme.color(mode, "ink-3"),
-                    xs.size,
-                    xs.line_height,
-                    false,
+                    xs,
                     FontWeight::Regular,
-                    false,
-                    None,
+                    TextAlign::Left,
                 );
             }
         }
     } else {
         let lead = format!("{} plugin reloads failed.", active_failures.len());
         let lead_w = measurer.measure_width(&lead, sm.size, false);
-        scene.text(
-            tx,
-            strip.y + 7.0,
+        label_in(
+            scene,
+            Rect::new(tx, strip.y, avail_text_w, strip.h),
             lead,
             theme.color(mode, "warn"),
-            sm.size,
-            sm.line_height,
-            false,
+            sm,
             FontWeight::Medium,
-            false,
-            Some(avail_text_w),
+            TextAlign::Left,
         );
         tx += lead_w;
         let rest_w = (rx - tx - u).max(0.0);
         if rest_w > 24.0 {
-            scene.text(
-                tx,
-                strip.y + 7.0,
+            label_in(
+                scene,
+                Rect::new(tx, strip.y, rest_w, strip.h),
                 " Still running the last good versions.",
                 theme.color(mode, "ink"),
-                sm.size,
-                sm.line_height,
-                false,
+                sm,
                 FontWeight::Regular,
-                false,
-                Some(rest_w),
+                TextAlign::Left,
             );
         }
     }
@@ -1509,17 +1436,14 @@ fn render_reload_stages_block(
         } else {
             msg
         };
-        scene.text(
-            diag_rect.x + 8.0,
-            diag_rect.y + 8.0,
+        label_in(
+            scene,
+            diag_rect.pad_x(8.0, 8.0),
             truncate_middle(&txt, 72),
             theme.color(mode, "ink"),
-            xs.size,
-            xs.line_height,
-            true,
+            TypeMetrics { mono: true, ..xs },
             FontWeight::Regular,
-            false,
-            Some((diag_rect.w - 16.0).max(40.0)),
+            TextAlign::Left,
         );
     }
 
@@ -1542,4 +1466,58 @@ fn service_health_labels_keep_stderr_out_of_ring_zero_summary() {
         ("restarting after 1 crash".into(), Some(reason.clone())));
     assert_eq!(service_labels(&ServiceHealthView::Quarantined { crash_count: 5, span_s: 23, reason, stderr }),
         ("isolated after 5 service crashes".into(), Some("exited with code 29   5 times in 23 s".into())));
+}
+
+#[cfg(test)]
+#[test]
+fn reload_strip_buttons_and_diagnostic_center_their_text() {
+    use vf_gpui::boundary::ReloadStageStep;
+    use crate::dialogs::centering::assert_centered;
+
+    let step = |name: &str, status| ReloadStageStep {
+        name: name.to_owned(),
+        status,
+        code: None,
+        message: matches!(status, ReloadStageStatus::Failed).then(|| "probe exited with code 3".to_owned()),
+        pointer: None,
+    };
+    let mut state = ClientState::default();
+    state.boundary.record_reload_failure("lint-bot", "3f9a1c0e7b2d", ReloadReport {
+        target_hash: "8e1c3b5d7f9a".to_owned(),
+        failed_stage_index: 3,
+        failed_stage_name: "Self test".to_owned(),
+        agent_initiated: false,
+        steps: vec![
+            step("Validate", ReloadStageStatus::Passed),
+            step("Handshake", ReloadStageStatus::Passed),
+            step("Self test", ReloadStageStatus::Failed),
+            step("Swap", ReloadStageStatus::NotReached),
+        ],
+    });
+    state.reload_details_open = true;
+    let theme = ThemeTokenStore::from_embedded();
+    let measurer = vf_gpui::text::CachedTextMeasurer::new();
+    for reloading in [false, true] {
+        if reloading {
+            state.reload_reloading.insert("lint-bot".to_owned());
+        }
+        let label = if reloading { "Reloading" } else { "Reload" };
+        for dpr in [1.0, 2.0] {
+            let mut scene = SceneBuilder::new(960.0, 240.0, dpr);
+            render_reload_strip(&state, Rect::new(0.0, 0.0, 960.0, 240.0), 1_000, &theme, ThemeMode::Light, &measurer, &mut scene);
+            let frame = scene.finish();
+            assert_centered(&frame, &[label, "Details"], dpr, true, "reload strip");
+            // The faces are compact 22px buttons. Pointer targets keep 28px and touch resolves 44px.
+            for action in ["reload:rerun", "reload:toggle_details"].into_iter().filter(|a| !reloading || *a != "reload:rerun") {
+                let hit = frame.hit_regions.iter().find(|hit| hit.action == action).expect("strip hit");
+                assert!(hit.rect.h >= 28.0, "{action} target {:?}", hit.rect);
+                let (cx, cy) = (hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5);
+                for dy in [-21.5, 21.5] {
+                    assert_eq!(vf_gpui::input::hit_test_touch(&frame.hit_regions, cx, cy + dy).map(|hit| hit.action.as_str()),
+                        Some(action), "{action} touch at {dy}");
+                }
+            }
+            assert_centered(&frame, &["probe exited with code 3"], dpr, false, "reload diagnostic");
+        }
+    }
 }

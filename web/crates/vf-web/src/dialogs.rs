@@ -1,5 +1,6 @@
-use crate::tokens::{HAIRLINE, Palette2026, R_CARD};
-use crate::ui::button::{ButtonHit, ButtonKind, button, button_face, button_progress, focus_ring};
+use crate::tokens::Palette2026;
+use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonTrailing, button, focus_ring};
+use crate::ui::{BadgeStyle, badge, badge_width};
 use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -575,7 +576,6 @@ pub(crate) fn render_security_dialog(
     let inner_w = (dlg_w - 2.0 * pad).max(120.0);
 
     let title_tm = TypeRole::Title.metrics();
-    let base = type_metrics(geom.text_base, TypeStep::Base);
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
@@ -593,7 +593,8 @@ pub(crate) fn render_security_dialog(
     } else {
         0.0
     };
-    let footer_h = 6.0 * u + 32.0 + footer_error_h + hint_extra_h;
+    let footer_rows_h = footer_rows_height(active, now_ms, reduced_motion, keys, measurer, inner_w, u);
+    let footer_h = 6.0 * u + footer_rows_h + footer_error_h + hint_extra_h;
     let content_h = measure_dialog_body_height(&active.payload, inner_w, u, theme, measurer);
 
     let ideal_h = 2.0 * pad + title_h + content_h + footer_h;
@@ -723,13 +724,12 @@ pub(crate) fn render_security_dialog(
 
     render_dialog_footer(
         active,
-        Rect::new(dlg_rect.x + pad, footer_top, inner_w, 32.0),
+        Rect::new(dlg_rect.x + pad, footer_top, inner_w, footer_rows_h),
         now_ms,
         reduced_motion,
         theme,
         mode,
         measurer,
-        &base,
         &xs,
         keys,
         scene,
@@ -892,43 +892,21 @@ fn render_trust_body(
         PluginTier::C1 => theme.color(mode, "warn"),
         _ => theme.color(mode, "sep"),
     };
-    let tier_w = measurer.measure_width(tier_label, xs.size, false) + 4.0 * u;
-    let tier_rect = Rect::new(bx, y, tier_w, 20.0);
-    scene.stroke_rect(tier_rect, tier_border, HAIRLINE, R_CARD, false);
-    scene.text(
-        tier_rect.x + 2.0 * u,
-        tier_rect.y + 2.0,
-        tier_label,
-        tier_col,
-        xs.size,
-        xs.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(tier_w),
-    );
+    let tier_style = BadgeStyle::new(tier_col, xs).outline(tier_border).weight(FontWeight::Medium);
+    let tier_w = badge_width(measurer, tier_label, tier_style);
+    badge(scene, measurer, Rect::new(bx, y, tier_w, 20.0), tier_label, tier_style);
     bx += tier_w + 2.0 * u;
 
+    let cap_style = BadgeStyle::new(theme.color(mode, "ink"), xs)
+        .fill(Palette2026::for_mode(mode).well)
+        .weight(FontWeight::Medium);
     for cap in &t.req.capabilities {
-        let cw = measurer.measure_width(cap, xs.size, false) + 3.0 * u;
+        let cw = badge_width(measurer, cap, cap_style);
         if bx + cw > x + w {
             bx = x;
             y += 24.0;
         }
-        let crect = Rect::new(bx, y, cw, 20.0);
-        scene.fill_rect(crect, Palette2026::for_mode(mode).well, R_CARD);
-        scene.text(
-            crect.x + 1.5 * u,
-            crect.y + 2.0,
-            cap.clone(),
-            theme.color(mode, "ink"),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(cw),
-        );
+        badge(scene, measurer, Rect::new(bx, y, cw, 20.0), cap, cap_style);
         bx += cw + u;
     }
     y += 20.0 + 3.0 * u;
@@ -1491,27 +1469,17 @@ fn render_elevation_body(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_dialog_footer(
-    active: &ActiveSecurityDialog,
-    rect: Rect,
-    now_ms: u64,
-    reduced_motion: bool,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    measurer: &dyn TextMeasurer,
-    base: &vf_gpui::text::TypeMetrics,
-    xs: &vf_gpui::text::TypeMetrics,
-    keys: crate::ui::Keycaps,
-    scene: &mut SceneBuilder,
-) {
-    let geom = theme.geometry();
-    let u = geom.space_unit;
+/// Labels of a security dialog's footer buttons.
+struct FooterLabels {
+    safe: &'static str,
+    approve: String,
+    destructive: bool,
+}
+
+fn footer_labels(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion: bool) -> FooterLabels {
     let is_applying = active.is_applying();
     let armed = active.is_armed(now_ms);
-    let gate_met = active.approve_gate_met(now_ms);
-
-    let (safe_label, approve_base_label, is_destructive) = match &active.payload {
+    let (safe, approve_base, destructive) = match &active.payload {
         QueuedSecurityDialog::Trust(t) => match &t.apply_state {
             TrustApplyState::Idle => ("Keep read-only preview", "Trust this hash", false),
             TrustApplyState::Applying { .. } => ("Keep read-only preview", "Trusting", false),
@@ -1524,8 +1492,7 @@ fn render_dialog_footer(
             }
         },
     };
-
-    let approve_label = if !armed && reduced_motion && !is_applying {
+    let approve = if !armed && reduced_motion && !is_applying {
         let rem_ms = active
             .opened_at_ms
             .saturating_add(active.arm_delay_ms)
@@ -1533,95 +1500,110 @@ fn render_dialog_footer(
         let secs = (rem_ms as f32 / 1000.0).max(0.1);
         format!("Ready in {secs:.1} s")
     } else {
-        approve_base_label.to_owned()
+        approve_base.to_owned()
     };
+    FooterLabels { safe, approve, destructive }
+}
 
-    let hint_text = keys.chord("Mod+Enter");
-    let hint_text = hint_text.as_str();
-    let show_hint_in_btn = !keys.hide_shortcuts && armed && !is_applying;
-    let approve_text_w = measurer.measure_weighted(&approve_label, base.size, false, FontWeight::Medium);
-    let hint_text_w = measurer.measure_weighted(hint_text, xs.size, false, FontWeight::Medium);
-    let hint_w = if show_hint_in_btn {
-        hint_text_w + 2.0 * u
-    } else {
-        0.0
-    };
-    let spinner_w = if is_applying { 18.0 } else { 0.0 };
-    let approve_w = (approve_text_w + hint_w + spinner_w + 6.0 * u).max(120.0);
-    let safe_w = (measurer.measure_width(safe_label, base.size, false) + 5.0 * u).max(104.0);
+/// Whole pixel widths keep each button that is placed from the right edge on the pixel grid.
+fn footer_width(spec: &ButtonSpec<'_>, measurer: &dyn TextMeasurer, min: f32) -> f32 {
+    spec.width(measurer).max(min).ceil()
+}
 
-    let approve_rect = Rect::new(rect.x + rect.w - approve_w, rect.y, approve_w, 32.0);
-    let safe_rect = Rect::new(approve_rect.x - 2.0 * u - safe_w, rect.y, safe_w, 32.0);
+/// Whether a footer row keeps the primary button's keycap: only when both buttons fit on one
+/// line with it, the same rule the plan card uses.
+pub(crate) fn footer_keeps_keycap(avail: f32, gap: f32, secondary_w: f32, primary_with_keycap_w: f32) -> bool {
+    secondary_w + gap + primary_with_keycap_w <= avail
+}
 
-    let pal = Palette2026::for_mode(mode);
+/// The footer buttons of a security dialog and whether the primary shows its keycap.
+#[allow(clippy::too_many_arguments)]
+fn footer_specs<'a>(active: &ActiveSecurityDialog, labels: &'a FooterLabels, hint: &'a str, keys: crate::ui::Keycaps,
+    now_ms: u64, reduced_motion: bool, measurer: &dyn TextMeasurer, avail: f32, u: f32,
+) -> (ButtonSpec<'a>, ButtonSpec<'a>, bool) {
+    let is_applying = active.is_applying();
+    let armed = active.is_armed(now_ms);
+    let kind = if labels.destructive { ButtonKind::Reversed } else { ButtonKind::Primary };
+    let approve_style = kind.style()
+        .disabled(!active.approve_gate_met(now_ms))
+        .focused(active.focus == DialogFocusTarget::ApproveButton);
+    let mut approve = ButtonSpec::new(approve_style, &labels.approve);
+    if is_applying {
+        let phase = ((now_ms / 16) % 360) as f32;
+        approve = approve.leading(ButtonLeading::Spinner { phase_deg: phase, radius: 6.0 });
+    }
+    if !armed && !reduced_motion && !is_applying && active.arm_delay_ms > 0 {
+        let elapsed = now_ms.saturating_sub(active.opened_at_ms);
+        approve = approve.arm_progress(elapsed as f32 / active.arm_delay_ms as f32);
+    }
     let safe_style = ButtonKind::Secondary.style()
         .disabled(is_applying)
         .focused(active.focus == DialogFocusTarget::SafeButton);
-    let (safe_rect, safe_fg) = button_face(scene, &pal, safe_rect, safe_style,
+    let safe = ButtonSpec::new(safe_style, labels.safe);
+    let with_keycap = approve.trailing(ButtonTrailing::Keycap(hint));
+    let keycap = !keys.hide_shortcuts && armed && !is_applying && footer_keeps_keycap(avail, 2.0 * u,
+        footer_width(&safe, measurer, 104.0), footer_width(&with_keycap, measurer, 120.0));
+    (safe, if keycap { with_keycap } else { approve }, keycap)
+}
+
+/// Height of a security dialog's footer row or rows.
+fn footer_rows_height(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion: bool, keys: crate::ui::Keycaps,
+    measurer: &dyn TextMeasurer, avail: f32, u: f32) -> f32 {
+    let labels = footer_labels(active, now_ms, reduced_motion);
+    let hint = keys.chord("Mod+Enter");
+    let (safe, approve, _) = footer_specs(active, &labels, &hint, keys, now_ms, reduced_motion, measurer, avail, u);
+    if footer_width(&safe, measurer, 104.0) + 2.0 * u + footer_width(&approve, measurer, 120.0) > avail {
+        2.0 * 32.0 + 2.0 * u
+    } else {
+        32.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dialog_footer(
+    active: &ActiveSecurityDialog,
+    rect: Rect,
+    now_ms: u64,
+    reduced_motion: bool,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    xs: &vf_gpui::text::TypeMetrics,
+    keys: crate::ui::Keycaps,
+    scene: &mut SceneBuilder,
+) {
+    let geom = theme.geometry();
+    let u = geom.space_unit;
+    let is_applying = active.is_applying();
+    let gate_met = active.approve_gate_met(now_ms);
+
+    let labels = footer_labels(active, now_ms, reduced_motion);
+    let hint_text = keys.chord("Mod+Enter");
+    let hint_text = hint_text.as_str();
+    let (safe, approve, _) = footer_specs(active, &labels, hint_text, keys, now_ms, reduced_motion, measurer, rect.w, u);
+    let (safe_w, approve_w) = (footer_width(&safe, measurer, 104.0), footer_width(&approve, measurer, 120.0));
+    let wrap = safe_w + 2.0 * u + approve_w > rect.w;
+
+    // When the row does not fit, the primary button moves below and keeps the right edge.
+    let approve_y = if wrap { rect.y + 32.0 + 2.0 * u } else { rect.y };
+    let approve_rect = Rect::new(rect.x + rect.w - approve_w, approve_y, approve_w, 32.0);
+    let safe_rect = if wrap {
+        Rect::new(rect.x + rect.w - safe_w.min(rect.w), rect.y, safe_w.min(rect.w), 32.0)
+    } else {
+        Rect::new(approve_rect.x - 2.0 * u - safe_w, rect.y, safe_w, 32.0)
+    };
+
+    let pal = Palette2026::for_mode(mode);
+    safe.render(scene, &pal, measurer, safe_rect,
         (!is_applying).then(|| ButtonHit {
             target: Some(safe_rect),
             ..ButtonHit::new("dialog:safe", "")
         }));
-    scene.text(
-        safe_rect.x + 2.5 * u,
-        safe_rect.y + (safe_rect.h - base.line_height) * 0.5,
-        safe_label,
-        safe_fg,
-        base.size,
-        base.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(safe_w - 4.0 * u),
-    );
-
-    let kind = if is_destructive { ButtonKind::Reversed } else { ButtonKind::Primary };
-    let approve_style = kind.style()
-        .disabled(!gate_met)
-        .focused(active.focus == DialogFocusTarget::ApproveButton);
-    let (approve_rect, btn_fg) = button_face(scene, &pal, approve_rect, approve_style,
+    let approve_rect = approve.render(scene, &pal, measurer, approve_rect,
         gate_met.then(|| ButtonHit {
             target: Some(approve_rect),
             ..ButtonHit::new("dialog:approve", "")
         }));
-
-    if !armed && !reduced_motion && !is_applying && active.arm_delay_ms > 0 {
-        let elapsed = now_ms.saturating_sub(active.opened_at_ms);
-        button_progress(scene, &pal, approve_rect, elapsed as f32 / active.arm_delay_ms as f32);
-    }
-
-    let mut label_x = approve_rect.x + 2.5 * u;
-    if is_applying {
-        let phase = ((now_ms / 16) % 360) as f32;
-        scene.spinner(label_x + 6.0, approve_rect.y + approve_rect.h * 0.5, 6.0, btn_fg, phase);
-        label_x += 16.0;
-    }
-    scene.text(
-        label_x,
-        approve_rect.y + (approve_rect.h - base.line_height) * 0.5,
-        approve_label,
-        btn_fg,
-        base.size,
-        base.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(approve_text_w + 4.0),
-    );
-    if show_hint_in_btn {
-        scene.text(
-            approve_rect.x + approve_rect.w - 2.5 * u - hint_text_w,
-            approve_rect.y + (approve_rect.h - xs.line_height) * 0.5,
-            hint_text,
-            btn_fg.faded(0.70),
-            xs.size,
-            xs.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
-    }
 
     if active.key_hint_until_ms.is_some_and(|until| now_ms < until) {
         let msg = format!("Press {hint_text} to confirm");
@@ -1735,7 +1717,7 @@ pub(crate) fn render_plugin_confirmation(
     scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps, narrow: bool,
     confirmation: &crate::app::plugin_pages::Confirmation, plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::{tokens::RectExt, ui::{self, KeycapStyle}};
+    use crate::{tokens::RectExt, ui};
     let viewport = Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height());
     let width = 392.0_f32.min(viewport.w - 32.0);
     let rect = Rect::new((viewport.w - width) * 0.5, (viewport.h - 158.0) * 0.5, width, 158.0);
@@ -1756,20 +1738,280 @@ pub(crate) fn render_plugin_confirmation(
     let cancel = Rect::new(x, y, 76.0, 36.0);
     ui::button(scene, pal, cancel, ButtonKind::Secondary.style().focused(!confirmation.confirm_focused),
         "Cancel", ButtonHit::new("view:cancel", ""));
-    let tm = TypeRole::Ui.metrics();
-    let label_w = measure.measure_weighted(&confirmation.call.label, tm.size, false, FontWeight::Medium);
     let chord = (!keys.hide_shortcuts && !narrow).then(|| keys.chord("Mod+Enter"));
-    let key_w = chord.as_ref().map_or(0.0, |key| measure.measure_width(key, TypeRole::mono_meta().size, true) + 10.0);
-    let confirm_w = (label_w + key_w + 25.0).min(w - 84.0);
-    let confirm = Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, 36.0);
-    if let Some(chord) = chord {
-        let (_, ink) = ui::button_face(scene, pal, confirm, ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
-            Some(ButtonHit::new("view:confirm", "")));
-        ui::label(scene, confirm.x + 10.0, y + 9.0, &confirmation.call.label, ink, tm, FontWeight::Medium, confirm_w - key_w - 25.0);
-        ui::keycap(scene, pal, Rect::new(confirm.right() - key_w - 7.0, y + 9.0, key_w, 18.0), &chord, KeycapStyle::Reversed);
-    } else {
-        ui::button(scene, pal, confirm, ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
-            &confirmation.call.label, ButtonHit::new("view:confirm", ""));
+    let mut confirm = ButtonSpec::new(ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
+        &confirmation.call.label);
+    if let Some(chord) = &chord {
+        confirm = confirm.trailing(ButtonTrailing::Keycap(chord));
     }
+    let confirm_w = confirm.width(measure).ceil().min(w - 84.0);
+    confirm.render(scene, pal, measure, Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, 36.0),
+        Some(ButtonHit::new("view:confirm", "")));
     scene.set_layer(layer);
+}
+
+/// Geometry checks shared by the centering tests of cards, dialogs and strips.
+#[cfg(test)]
+pub(crate) mod centering {
+    use crate::tokens::RectExt;
+    use vf_gpui::layout::Rect;
+    use vf_gpui::scene::{DrawCommand, FontWeight, SceneFrame, TextAlign};
+    use vf_gpui::text::{CachedTextMeasurer, TextMeasurer};
+
+    /// Horizontal extent and vertical center of one painted part.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Part {
+        pub left: f32,
+        pub right: f32,
+        pub cy: f32,
+    }
+
+    fn text_part<'a>(cmd: &'a DrawCommand, measurer: &dyn TextMeasurer) -> Option<(&'a str, Part)> {
+        let DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, max_width, .. } = cmd else {
+            return None;
+        };
+        let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
+        // Canvas squeezes text that overshoots its slot by a snapped fraction of a pixel, so only a
+        // real overflow clips the measured extent.
+        let natural = measurer.measure_weighted(text, *size, *mono, weight);
+        let w = match max_width {
+            Some(max) if natural > max + 1.0 => *max,
+            _ => natural,
+        };
+        let left = match align {
+            TextAlign::Left => *x,
+            TextAlign::Center => x - w * 0.5,
+            TextAlign::Right => x - w,
+        };
+        Some((text.as_str(), Part { left, right: left + w, cy: y + line_height * 0.5 }))
+    }
+
+    /// Single line faces: pills, buttons, badges, keycaps and fixed strips.
+    fn faces(frame: &SceneFrame) -> Vec<Rect> {
+        frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. }
+                if (13.5..=40.0).contains(&rect.h) => Some(*rect),
+            _ => None,
+        }).collect()
+    }
+
+    fn parts(frame: &SceneFrame, measurer: &dyn TextMeasurer, face: Rect) -> Vec<Part> {
+        let inside = |p: Part| p.left >= face.x - 0.01 && p.right <= face.right() + 0.01 && p.cy > face.y && p.cy < face.bottom();
+        frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { .. } => text_part(cmd, measurer).map(|(_, p)| p),
+            DrawCommand::Icon { rect, .. } => Some(Part { left: rect.x, right: rect.right(), cy: rect.center_y() }),
+            DrawCommand::Dot { cx, cy, radius, .. } | DrawCommand::Spinner { cx, cy, radius, .. } => {
+                Some(Part { left: cx - radius, right: cx + radius, cy: *cy })
+            }
+            // An outline is inset by half its width, so its painted edge lies that far outside.
+            DrawCommand::StrokeRect { rect, width, .. } if rect.h < face.h - 1.0 => {
+                Some(Part { left: rect.x - width * 0.5, right: rect.right() + width * 0.5, cy: rect.center_y() })
+            }
+            DrawCommand::FillRect { rect, .. } if rect.h < 10.0 => {
+                Some(Part { left: rect.x, right: rect.right(), cy: rect.center_y() })
+            }
+            _ => None,
+        }).filter(|p| inside(*p)).collect()
+    }
+
+    /// The smallest face that holds the part.
+    pub(crate) fn face_of(frame: &SceneFrame, part: Part) -> Option<Rect> {
+        faces(frame).into_iter()
+            .filter(|f| part.left >= f.x - 0.01 && part.right <= f.right() + 0.01 && part.cy > f.y && part.cy < f.bottom())
+            .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+    }
+
+    /// Text parts painted with `label`.
+    pub(crate) fn labels(frame: &SceneFrame, label: &str) -> Vec<Part> {
+        let measurer = CachedTextMeasurer::new();
+        frame.all_commands().filter_map(|cmd| text_part(cmd, &measurer))
+            .filter(|(text, _)| *text == label).map(|(_, p)| p).collect()
+    }
+
+    /// Asserts that each `label` sits on the vertical center of its face. With `symmetric`, the
+    /// face's whole content also keeps equal margins on both sides.
+    pub(crate) fn assert_centered(frame: &SceneFrame, labels_to_check: &[&str], dpr: f32, symmetric: bool, case: &str) {
+        assert_centered_in(frame, labels_to_check, 0.0, dpr, symmetric, case);
+    }
+
+    /// Like `assert_centered`, but only checks the copies of each label whose face is at least
+    /// `min_face_h` tall, so a same-named control elsewhere in a full frame does not count.
+    pub(crate) fn assert_centered_in(frame: &SceneFrame, labels_to_check: &[&str], min_face_h: f32, dpr: f32,
+        symmetric: bool, case: &str) {
+        let measurer = CachedTextMeasurer::new();
+        let v_tol = if dpr >= 2.0 { 0.25 } else { 0.5 };
+        for label in labels_to_check {
+            let found: Vec<_> = labels(frame, label).into_iter()
+                .map(|part| (part, face_of(frame, part)))
+                .filter(|(_, face)| face.is_none_or(|f| f.h >= min_face_h))
+                .collect();
+            assert!(!found.is_empty(), "{case} @{dpr}x: no text {label:?}");
+            for (part, face) in found {
+                let face = face.unwrap_or_else(|| panic!("{case} @{dpr}x: {label:?} has no face"));
+                let dy = part.cy - face.center_y();
+                assert!(dy.abs() <= v_tol, "{case} @{dpr}x: {label:?} is {dy:+.2}px off the center of {face:?}");
+                if symmetric {
+                    let content = parts(frame, &measurer, face);
+                    let left = content.iter().map(|p| p.left).fold(f32::MAX, f32::min);
+                    let right = content.iter().map(|p| p.right).fold(f32::MIN, f32::max);
+                    let skew = (left - face.x) - (face.right() - right);
+                    // Each part lands on whole device pixels, so the margins can differ by one device pixel.
+                    assert!(skew.abs() <= 1.0 / dpr + 0.01, "{case} @{dpr}x: {label:?} margins differ by {skew:+.2}px in {face:?} {content:?}");
+                    for p in &content {
+                        let dy = p.cy - face.center_y();
+                        assert!(dy.abs() <= v_tol, "{case} @{dpr}x: a part of {label:?} is {dy:+.2}px off center {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_and_dialog_files_draw_buttons_through_the_button_primitives() {
+        for (file, source) in [
+            ("btw_card.rs", include_str!("btw_card.rs")),
+            ("dialogs.rs", include_str!("dialogs.rs")),
+            ("inspector.rs", include_str!("inspector.rs")),
+            ("member.rs", include_str!("member.rs")),
+            ("pause_card.rs", include_str!("pause_card.rs")),
+            ("plan_row.rs", include_str!("plan_row.rs")),
+            ("review_card.rs", include_str!("review_card.rs")),
+            ("ring0.rs", include_str!("ring0.rs")),
+            ("rollback.rs", include_str!("rollback.rs")),
+            ("stream.rs", include_str!("stream.rs")),
+            ("team_feed.rs", include_str!("team_feed.rs")),
+            ("tray_attachments.rs", include_str!("tray_attachments.rs")),
+            ("tray_queue.rs", include_str!("tray_queue.rs")),
+            ("tree_nav.rs", include_str!("tree_nav.rs")),
+            ("turn_detail.rs", include_str!("turn_detail.rs")),
+        ] {
+            let needle = concat!("button", "_face");
+            assert!(!source.contains(needle), "{file} paints a raw button face");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod centering_tests {
+    use super::centering::assert_centered_in;
+    use crate::tokens::RectExt;
+    use crate::app::VfWebApp;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    fn frame(scene: &str, dpr: f32) -> vf_gpui::scene::SceneFrame {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.load_demo_state(scene);
+        let _ = app.render_frame(1440.0, 900.0, dpr);
+        app.render_frame(1440.0, 900.0, dpr).scene
+    }
+
+    #[test]
+    fn card_and_dialog_controls_center_their_content() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("dialog-keycap", &["JS worker", "tools", "Keep read-only preview", "Trust this hash"], true),
+            ("apply-preflight", &["Apply", "Cancel"], true),
+            ("revert-irreversible-dialog", &["Revert", "Cancel"], true),
+            ("changes-apply-header", &["Apply"], true),
+            ("approval-plain", &["Allow once"], true),
+            ("approval-split", &["Allow once"], false),
+            ("ask-card-multi", &["Submit"], true),
+            ("plan-card-pending", &["Implement", "Revise"], true),
+            ("cmdk-error", &["Switch model", "Edit prompt"], true),
+            ("hover-four-classes", &["Cancel"], true),
+        ];
+        for dpr in [1.0, 2.0] {
+            for (scene, labels, symmetric) in cases {
+                // Buttons and badges here are at least 20px tall (19px inside an outline). Smaller copies belong to other surfaces.
+                assert_centered_in(&frame(scene, dpr), labels, 19.0, dpr, *symmetric, scene);
+            }
+        }
+    }
+
+    const FOOTER_ACTIONS: [&str; 10] = [
+        "dialog:safe", "dialog:approve", "worktree:apply_confirm", "worktree:apply_cancel",
+        "diff:revert_confirm_apply", "diff:revert_confirm_cancel", "rollback:cancel", "rollback:apply",
+        "rollback:check_again", "view:confirm",
+    ];
+
+    fn narrow_frame(scene: &str, touch: bool) -> vf_gpui::scene::SceneFrame {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: touch, can_hover: !touch });
+        app.load_demo_state(scene);
+        let _ = app.render_frame(390.0, 844.0, 2.0);
+        app.render_frame(390.0, 844.0, 2.0).scene
+    }
+
+    #[test]
+    fn narrow_dialog_footers_stay_inside_the_dialog_and_drop_keycaps_first() {
+        // Each of these dialogs is the viewport minus 16px on both sides at 390px.
+        let container_x = 16.0;
+        for scene in ["dialog-keycap", "revert-irreversible-dialog", "apply-preflight", "apply-conflict",
+            "rollback-button-focused", "rollback-conflict-drawer", "host-menu-rollback", "hover-four-classes"] {
+            for touch in [false, true] {
+                let frame = narrow_frame(scene, touch);
+                let buttons: Vec<_> = frame.hit_regions.iter()
+                    .filter(|hit| FOOTER_ACTIONS.contains(&hit.action.as_str()))
+                    .map(|hit| hit.rect)
+                    .collect();
+                assert!(!buttons.is_empty(), "{scene}: no footer buttons");
+                let left = buttons.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+                // A focused button draws its ring 4px outside the face.
+                assert!(left - 4.0 >= container_x + 12.0, "{scene} touch={touch}: footer starts at {left}");
+                let keycaps = frame.all_commands().filter(|cmd| matches!(cmd,
+                    DrawCommand::Text { x, y, text, .. } if text.contains('↵')
+                        && buttons.iter().any(|r| r.contains(*x, *y + 1.0)))).count();
+                if touch {
+                    assert_eq!(keycaps, 0, "{scene}: a coarse pointer shows no keycap");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn question_option_numbers_center_in_their_boxes() {
+        for dpr in [1.0, 2.0] {
+            let frame = frame("team-question", dpr);
+            for label in ["1", "2"] {
+                let boxed: Vec<_> = super::centering::labels(&frame, label).into_iter()
+                    .filter_map(|p| super::centering::face_of(&frame, p).filter(|f| f.h <= 16.0).map(|f| (p, f)))
+                    .collect();
+                assert!(!boxed.is_empty(), "team-question @{dpr}x: no boxed {label}");
+                for (p, f) in boxed {
+                    let dx = (p.left + p.right) * 0.5 - (f.x + f.w * 0.5);
+                    let dy = p.cy - f.center_y();
+                    assert!(dx.abs() <= 0.5 && dy.abs() <= 0.5, "team-question @{dpr}x: {label} off by {dx:+.2},{dy:+.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_keycaps_are_even_and_sit_inside_their_buttons() {
+        for (scene, label) in [("apply-preflight", "Apply"), ("revert-irreversible-dialog", "Revert"), ("dialog-keycap", "Trust this hash")] {
+            for dpr in [1.0, 2.0] {
+                let frame = frame(scene, dpr);
+                let part = super::centering::labels(&frame, label)[0];
+                let face = super::centering::face_of(&frame, part).expect("button face");
+                let caps: Vec<_> = frame.all_commands().filter_map(|cmd| match cmd {
+                    DrawCommand::StrokeRect { rect, .. } if rect.h < face.h - 1.0
+                        && rect.x > part.right && rect.right() <= face.right() && rect.y >= face.y => Some(*rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(caps.len(), 1, "{scene} @{dpr}x keycap");
+                let cap_cy = caps[0].y + caps[0].h * 0.5;
+                assert!((cap_cy - face.center_y()).abs() <= 0.25, "{scene} @{dpr}x keycap off center");
+                let DrawCommand::StrokeRect { width, .. } = frame.all_commands().find(|cmd|
+                    matches!(cmd, DrawCommand::StrokeRect { rect, .. } if *rect == caps[0])).expect("keycap stroke") else {
+                    unreachable!()
+                };
+                // The outline is inset by half its width, so its outer edge is the keycap height.
+                assert_eq!(caps[0].h + width, crate::ui::KEYCAP_H, "{scene} @{dpr}x keycap height");
+            }
+        }
+    }
 }

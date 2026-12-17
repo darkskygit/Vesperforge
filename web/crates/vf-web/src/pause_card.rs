@@ -8,7 +8,7 @@ use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
 use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{ButtonHit, ButtonKind, button_face, icon_button};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing, icon_button};
 use crate::ui::{Keycaps, MetaOverflow, hit, meta_row};
 
 /// Pending Plan card data rendered inline in the stream.
@@ -141,7 +141,6 @@ pub fn render_plan_card(
     narrow: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let inner_x = x + 13.0;
     let inner_w = (w - 26.0).max(120.0);
 
@@ -249,58 +248,22 @@ pub fn render_plan_card(
         // Action row (28 px high, 12 px from bottom)
         let by = card.y + full_h - 40.0;
         let mut bx = card.x + 13.0;
-        let impl_lbl = "Implement";
-        let impl_lbl_w = measurer.measure_weighted(impl_lbl, ui_tm.size, false, FontWeight::Medium);
         let impl_key = keys.chord("Mod+Enter");
-        let show_keycap = !keys.hide_shortcuts && !narrow;
-        let kbd_w = if !show_keycap {
-            0.0
-        } else {
-            measurer.measure_width(&impl_key, meta_tm.size, true) + 10.0
-        };
-        let impl_w = 11.0 + impl_lbl_w + if !show_keycap { 0.0 } else { 6.0 + kbd_w } + 11.0;
-        let impl_r = Rect::new(bx, by, impl_w, 28.0);
+        let mut implement = ButtonSpec::new(ButtonKind::Primary.style().disabled(!data.armed), "Implement");
+        if !keys.hide_shortcuts && !narrow {
+            implement = implement.trailing(ButtonTrailing::Keycap(&impl_key));
+        }
+        let impl_r = Rect::new(bx, by, implement.width(measurer), 28.0);
         let mut action = ButtonHit::new("plan:implement", data.node_id.to_string());
         if let Some(tip) = &data.implement_tooltip {
             action = action.tip(tip, None);
         }
-        let (_, white) = button_face(scene, pal, impl_r, ButtonKind::Primary.style().disabled(!data.armed),
-            Some(action));
-        scene.text(
-            impl_r.x + 11.0,
-            by + (28.0 - ui_tm.line_height) * 0.5,
-            impl_lbl,
-            white,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
-        if show_keycap {
-            let kbd_r = Rect::new(impl_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
-            crate::ui::keycap(scene, pal, kbd_r, &impl_key, crate::ui::KeycapStyle::OnAccent { enabled: data.armed });
-        }
+        implement.render(scene, pal, measurer, impl_r, Some(action));
         bx = impl_r.right() + 8.0;
 
-        let rev_lbl = "Revise";
-        let rev_w = 22.0 + measurer.measure_width(rev_lbl, ui_tm.size, false);
-        let rev_r = Rect::new(bx, by, rev_w, 28.0);
-        let (_, fg) = button_face(scene, pal, rev_r, ButtonKind::Secondary.style(),
-            Some(ButtonHit::new("plan:revise", data.node_id.to_string())));
-        scene.text(
-            rev_r.x + 11.0,
-            by + (28.0 - ui_tm.line_height) * 0.5,
-            rev_lbl,
-            fg,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        let revise = ButtonSpec::new(ButtonKind::Secondary.style(), "Revise");
+        let rev_r = Rect::new(bx, by, revise.width(measurer), 28.0);
+        revise.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("plan:revise", data.node_id.to_string())));
 
         if t < 0.999 {
             scene.pop_clip();
@@ -529,25 +492,12 @@ pub fn render_ask_card(
     // Multi-select `Submit` button
     if data.multiple {
         let by = oy + 10.0;
-        let sub_lbl = "Submit";
-        let sub_w = 22.0 + measurer.measure_weighted(sub_lbl, ui_tm.size, false, FontWeight::Medium);
-        let sub_r = Rect::new(inner_x, by, sub_w, 28.0);
         let can_submit = data.armed && (!data.selected.is_empty() || data.has_draft);
+        let submit = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_submit), "Submit");
+        let sub_r = Rect::new(inner_x, by, submit.width(measurer), 28.0);
         let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - 8.0, sub_r.w.max(44.0), 44.0));
-        let (_, fg) = button_face(scene, pal, sub_r, ButtonKind::Primary.style().disabled(!can_submit),
+        submit.render(scene, pal, measurer, sub_r,
             Some(ButtonHit { target: sub_hit, ..ButtonHit::new("ask:submit", base_payload) }));
-        scene.text(
-            sub_r.x + 11.0,
-            by + (28.0 - ui_tm.line_height) * 0.5,
-            sub_lbl,
-            fg,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
     }
 
     card.bottom()
