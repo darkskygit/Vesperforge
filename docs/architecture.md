@@ -213,16 +213,23 @@ compression map and row hash.
 
 DeepSeek prefill with more than 65,536 visible Indexer keys keeps each shard's
 best keys and merges them before sorting the selected positions. The selector
-keeps the original score and key order. Layers that produce candidate block
-masks still use the full score array. Set `VESPERFORGE_DSV41_STOCK_INDEXER=1`
-to measure the full selector in an A/B run.
+keeps the original score and key order. On NAX, the prefill candidate
+source also emits each eight-key block maximum during FP4 scoring. It
+selects tokens and blocks from the shard keys without joining score arrays.
+Set `VESPERFORGE_DSV41_STOCK_INDEXER=1` to measure the full selector in an A/B
+run, or `VESPERFORGE_DSV41_INDEXER_BLOCK_MAX=0` to measure candidate selection
+with full score arrays while retaining NAX scoring.
 
 On NAX GPUs the DeepSeek Indexer scores the FP4 key cache in one kernel. It
 unpacks each 32-key tile in threadgroup memory, follows the MLX matmul
 accumulation order and reduces the heads in place, so it writes no BF16 key copy
-and no dots buffer. Scores and keys match the stock dequantize, matmul and
-reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_NAX=0` to run that stock
-graph in an A/B run.
+and no dots buffer. When more than 65,536 keys are visible, wide prefill
+tiles stream four query rows per simdgroup through the same key bank and
+reduce eight heads at a time. They keep the original key shard boundaries
+for the split-K tail. Scores and keys match the stock dequantize, matmul and
+reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_BM64=0` to measure
+16-row NAX tiles, or `VESPERFORGE_DSV41_INDEXER_NAX=0` to measure the stock
+graph.
 
 On NAX GPUs, prefill with at least 16 query rows and 65,536 visible keys lets
 candidate consumers reuse the source layer's sorted blocks and gather only
