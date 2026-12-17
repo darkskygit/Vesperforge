@@ -2173,7 +2173,7 @@ fn render_summary_row(
             let lx = label(scene, axis_x + 40.0, "Hand off failed");
             let retry_w = measurer.measure_width("Retry", ui_tm.size, false) + 16.0;
             let retry = Rect::new(right - retry_w, cy - 11.0, retry_w, 22.0);
-            crate::ui::button(scene, pal, retry, ButtonKind::Ghost.style().compact(), "Retry", ButtonHit::new("composer:handoff_now", ""));
+            crate::ui::button(scene, pal, retry, ButtonKind::Ghost.style().compact().link_ink(), "Retry", ButtonHit::new("composer:handoff_now", ""));
             right = retry.x - 8.0;
             if right - lx > 24.0 {
                 let shown = truncate_end(measurer, reason, ui_tm.size, false, right - lx);

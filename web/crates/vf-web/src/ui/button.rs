@@ -46,6 +46,7 @@ pub struct ButtonStyle {
     pub disabled: bool,
     pub selected: bool,
     pub tinted: bool,
+    pub link_ink: bool,
 }
 
 impl ButtonKind {
@@ -57,6 +58,7 @@ impl ButtonKind {
             disabled: false,
             selected: false,
             tinted: false,
+            link_ink: false,
         }
     }
 }
@@ -72,6 +74,10 @@ impl ButtonStyle {
 
     pub fn focused(self, focused: bool) -> Self {
         Self { focused, ..self }
+    }
+
+    pub fn link_ink(self) -> Self {
+        Self { link_ink: true, ..self }
     }
 }
 
@@ -124,6 +130,7 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
         ButtonKind::Reversed => (Some(pal.fg1), pal.bg1),
         ButtonKind::Secondary => (None, pal.fg1),
         ButtonKind::Ghost if style.selected => (Some(pal.sel), pal.fg1),
+        ButtonKind::Ghost if style.link_ink && !style.disabled => (None, pal.link),
         ButtonKind::Ghost if style.tinted => (Some(pal.hover), pal.fg2),
         ButtonKind::Ghost => (None, pal.fg2),
     };
@@ -272,6 +279,26 @@ mod tests {
     use super::*;
     use vf_gpui::input::ControlMotion;
     use vf_gpui::scene::DrawCommand;
+
+    #[test]
+    fn ghost_link_ink_depends_on_button_state() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let rect = Rect::new(8.0, 8.0, 96.0, 28.0);
+            let link = ButtonKind::Ghost.style().link_ink();
+            for (style, expected) in [
+                (link, pal.link),
+                (link.disabled(true), pal.fg3),
+                (ButtonStyle { selected: true, ..link }, pal.fg1),
+                (ButtonKind::Ghost.style(), pal.fg2),
+                (ButtonKind::Secondary.style().link_ink(), pal.fg1),
+            ] {
+                let mut scene = SceneBuilder::new(120.0, 90.0, 1.0);
+                let (_, ink) = button_face(&mut scene, &pal, rect, style, None);
+                assert_eq!(ink, expected);
+            }
+        }
+    }
 
     #[test]
     fn disabled_button_face_uses_neutral_ink_and_keeps_only_tooltip_hits() {

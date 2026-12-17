@@ -287,7 +287,9 @@ fn hand_off_now_shows_its_row_at_once_then_the_drop_or_a_retry() {
     }));
     assert!(app.state.toast.is_none(), "the row carries the reason");
     let frame = app.render_frame(W, H, 1.0).scene;
-    assert!(overlay_texts(&frame).iter().any(|t| t == "Retry"));
+    assert!(frame.all_commands().any(|cmd| matches!(cmd,
+        DrawCommand::Text { text, color, .. } if text == "Retry" && *color == crate::tokens::Palette2026::light().link.to_css()
+    )));
     let mut intents = Vec::new();
     app.handle_hit_action("composer:handoff_now", "", &mut intents);
     assert!(matches!(&intents[..], [ClientIntent::Compact { .. }]), "Retry asks again");
@@ -482,7 +484,7 @@ fn hand_off_now_uses_meta_type_and_state_ink() {
         let frame = app.render_frame(390.0, 844.0, 2.0).scene;
         let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
         let meta = crate::tokens::TypeRole::Meta.metrics();
-        let ink = if running { pal.fg3 } else { pal.fg1 }.to_css();
+        let ink = if running { pal.fg3 } else { pal.link }.to_css();
         assert!(frame.all_commands().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, size, line_height, color, .. }
             if text == "Hand off now" && *size == meta.size && *line_height == meta.line_height

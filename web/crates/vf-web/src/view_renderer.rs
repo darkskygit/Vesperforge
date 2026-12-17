@@ -1568,6 +1568,7 @@ impl Draw<'_, '_> {
                     else if icon.is_some() || *variant == ButtonVariant::Ghost { ButtonKind::Ghost }
                     else { ButtonKind::Secondary };
                 let mut style = kind.style().disabled(!enabled);
+                if kind == ButtonKind::Ghost && icon.is_none() && !primary && !id.starts_with("footer/secondary/") { style = style.link_ink(); }
                 if rect.h < 28.0 { style = style.compact(); }
                 if let Some(icon) = icon.as_deref().and_then(icon_named) {
                     let face = Rect::new(rect.x + (rect.w - 24.0) * 0.5, cy - 12.0, 24.0, 24.0);
@@ -1797,6 +1798,72 @@ mod tests {
     use super::*;
     use vf_gpui::{anchor::DomAnchorKind, scene::DrawCommand, text::CachedTextMeasurer};
     use vf_harness_proto::view::ViewKind;
+
+    #[test]
+    fn bare_ghost_button_uses_link_ink_and_other_controls_keep_their_ink() {
+        let action = json!({"kind":"set_local","key":"picked"});
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"actions","title":"Actions","spec":{"sections":[{"kind":"section","title":"Results","actions":[
+                {"kind":"button","label":"Compare","variant":"ghost","action":action},
+                {"kind":"button","label":"Unavailable","variant":"ghost","disabled":"true","action":action},
+                {"kind":"button","label":"Back to Create","action":action},
+                {"kind":"button","label":"Keep","variant":"ghost","icon":"star","action":action}
+            ],"children":[]}],"footer":{
+                "summary":"Fix the input",
+                "primary":{"kind":"button","label":"Generate","disabled":"true","action":action},
+                "secondary":[
+                    {"kind":"button","label":"Upscale","variant":"ghost","action":action},
+                    {"kind":"button","label":"Vary","variant":"ghost","action":action}
+                ],
+                "issue_action":{"kind":"button","label":"Show notes","variant":"ghost","action":action}
+            }}
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let frame = draw_at_width(&mut app, view, false, 800.0);
+        let pal = Palette2026::light();
+        for (label, ink) in [
+            ("Compare", pal.link), ("Unavailable", pal.fg3), ("Back to Create", pal.fg1),
+            ("Upscale", pal.fg2), ("Vary", pal.fg2), ("Show notes", pal.link),
+        ] {
+            assert!(frame.all_commands().any(|cmd| matches!(cmd,
+                DrawCommand::Text { text, color, .. } if text == label && *color == ink.to_css()
+            )), "{label}");
+        }
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Icon { id: IconId::Star, color, .. } if *color == pal.fg2.to_css()
+        )));
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn studio_page_tabs_and_back_use_neutral_ink() {
+        use vf_gpui::theme::ThemeMode;
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            let mut app = crate::app::VfWebApp::new(mode, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state("plugin-view-studio-gallery");
+            let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
+            for (tab, label, ink) in [("gallery", "Gallery", pal.fg1), ("create", "Create", pal.fg2)] {
+                let payload = format!("image-studio/{tab}");
+                let hit = frame.hit_regions.iter().find(|hit| hit.action == "global:tab" && hit.payload == payload)
+                    .expect("Studio page tab");
+                assert!(frame.all_commands().any(|cmd| matches!(cmd,
+                    DrawCommand::Text { x, y, text, color, .. }
+                        if hit.rect.contains(*x, *y) && text == label && *color == ink.to_css()
+                )), "{label}");
+            }
+
+            app.load_demo_state("plugin-view-studio-image");
+            let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
+            let back = frame.hit_regions.iter().find(|hit| hit.action == "global:back").expect("Studio back");
+            assert!(frame.all_commands().any(|cmd| matches!(cmd,
+                DrawCommand::Icon { id: IconId::ChevLeft, rect, color, .. }
+                    if back.rect.contains(rect.x, rect.y) && *color == pal.fg2.to_css()
+            )));
+        }
+    }
 
     #[test]
     fn touch_scroll_hides_clipped_hits_and_keeps_undersized_controls_visible_to_checks() {

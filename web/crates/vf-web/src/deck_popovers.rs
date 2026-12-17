@@ -438,7 +438,7 @@ fn draw_context_popover(
     let now_hit = if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit };
     let (face, _) = crate::ui::button_face(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(disabled), Some(now_hit));
     let label = face.inset(8.0, (face.h - label_tm.line_height) * 0.5);
-    scene.label(label, "Hand off now", if disabled { pal.fg3 } else { pal.fg1 }, label_tm.size,
+    scene.label(label, "Hand off now", if disabled { pal.fg3 } else { pal.link }, label_tm.size,
         label_tm.mono, FontWeight::Regular, TextAlign::Center);
 
     if let Some(line) = ctx.cache {
