@@ -94,6 +94,7 @@ pub struct BadgeStyle {
     pub fill: Option<Color>,
     pub outline: Option<Color>,
     pub icon: Option<IconId>,
+    pub icon_trailing: bool,
     pub tm: TypeMetrics,
     pub weight: FontWeight,
 }
@@ -110,7 +111,7 @@ const BADGE_GAP: f32 = 4.0;
 
 impl BadgeStyle {
     pub fn new(ink: Color, tm: TypeMetrics) -> Self {
-        Self { ink, fill: None, outline: None, icon: None, tm, weight: FontWeight::Regular }
+        Self { ink, fill: None, outline: None, icon: None, icon_trailing: false, tm, weight: FontWeight::Regular }
     }
 
     pub fn fill(self, fill: Color) -> Self {
@@ -122,7 +123,11 @@ impl BadgeStyle {
     }
 
     pub fn icon(self, icon: IconId) -> Self {
-        Self { icon: Some(icon), ..self }
+        Self { icon: Some(icon), icon_trailing: false, ..self }
+    }
+
+    pub fn trailing_icon(self, icon: IconId) -> Self {
+        Self { icon: Some(icon), icon_trailing: true, ..self }
     }
 
     pub fn weight(self, weight: FontWeight) -> Self {
@@ -157,7 +162,7 @@ pub fn badge(scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, rect: Rect, 
     };
     if let Some(icon) = style.icon {
         let side = badge_icon_size(text);
-        let slot = row.take_left(side);
+        let slot = if style.icon_trailing { row.take_right(side) } else { row.take_left(side) };
         scene.icon(icon, slot.centered(side, side), style.ink, ICON_STROKE);
     }
     if !text.is_empty() {
@@ -366,6 +371,54 @@ mod tests {
             assert_centered("badge", &frame, &measure, rect);
         }
         assert_eq!(badge_width(&measure, "", style), 28.0, "the icon-only badge keeps its 28px face");
+    }
+
+    #[test]
+    fn leading_and_trailing_icon_badges_share_width_and_insets() {
+        struct WholeWidth;
+        impl TextMeasurer for WholeWidth {
+            fn measure_width(&self, text: &str, _size: f32, _mono: bool) -> f32 {
+                text.chars().count() as f32 * 8.0
+            }
+
+            fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
+                self.measure_width(text, size, mono)
+            }
+        }
+
+        let measure = WholeWidth;
+        let pal = Palette2026::light();
+        let base = BadgeStyle::new(pal.fg1, TypeRole::Ui.metrics())
+            .fill(pal.sel)
+            .weight(FontWeight::Medium);
+        for text in ["@editor", "Lead", "Reply"] {
+            let leading = base.icon(IconId::Reply);
+            let trailing = base.trailing_icon(IconId::External);
+            let lead_w = badge_width(&measure, text, leading);
+            let trail_w = badge_width(&measure, text, trailing);
+            assert_eq!(lead_w, trail_w, "{text:?}");
+            let text_w = measure.measure_weighted(text, base.tm.size, base.tm.mono, base.weight);
+            for (style, is_trailing) in [(leading, false), (trailing, true)] {
+                let rect = Rect::new(10.0, 10.0, lead_w, 20.0);
+                let mut scene = SceneBuilder::new(300.0, 60.0, 1.0);
+                badge(&mut scene, &measure, rect, text, style);
+                let frame = scene.finish();
+                let icon = frame.commands.iter().find_map(|cmd| match cmd {
+                    DrawCommand::Icon { rect, .. } => Some(*rect),
+                    _ => None,
+                }).expect("badge icon");
+                let text_cx = frame.commands.iter().find_map(|cmd| match cmd {
+                    DrawCommand::Text { x, align: TextAlign::Center, .. } => Some(*x),
+                    _ => None,
+                }).expect("badge text");
+                let text_left = text_cx - text_w * 0.5;
+                let text_right = text_cx + text_w * 0.5;
+                let edge_gap = if is_trailing { rect.right() - icon.right() } else { icon.x - rect.x };
+                let icon_text_gap = if is_trailing { icon.x - text_right } else { text_left - icon.right() };
+                assert_eq!(edge_gap, 6.0, "{text:?} trailing={is_trailing}");
+                assert_eq!(icon_text_gap, 4.0, "{text:?} trailing={is_trailing}");
+            }
+        }
     }
 
     #[test]

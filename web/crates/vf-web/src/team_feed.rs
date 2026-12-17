@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::ui::button::{button, ButtonHit, ButtonKind};
+use crate::ui::button::{button, ButtonHit, ButtonKind, ButtonSize};
 use serde_json::Value;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
@@ -462,37 +462,45 @@ pub(crate) fn render(
                     "retired" => Some(("retired", IconId::Check, pal.fg3)),
                     _ => None,
                 } {
+                    const RUN_ROW_H: f32 = 28.0;
+                    const RUN_ICON_W: f32 = 16.0;
+                    const RUN_ICON_GAP: f32 = 6.0;
+                    const RUN_NAME_GAP: f32 = 6.0;
+                    let ui_tm = TypeRole::Ui.metrics();
+                    let text_y = y + (RUN_ROW_H - ui_tm.line_height) * 0.5;
+                    let icon_y = y + (RUN_ROW_H - RUN_ICON_W) * 0.5;
+                    let name_x = x + RUN_ICON_W + RUN_ICON_GAP;
                     let name = team.member_name(member);
                     let time = format_clock(at_ms.saturating_add(clock_offset_ms).max(0) as u64);
-                    scene.icon(icon, Rect::new(x, y + 6.0, 16.0, 16.0), color, ICON_STROKE);
+                    scene.icon(icon, Rect::new(x, icon_y, RUN_ICON_W, RUN_ICON_W), color, ICON_STROKE);
                     label(
                         scene,
-                        Rect::new(x + 22.0, y + 5.0, width - 70.0, 18.0),
+                        Rect::new(name_x, text_y, width - 70.0, ui_tm.line_height),
                         name,
                         pal.fg1,
-                        TypeRole::Ui.metrics().size,
+                        ui_tm.size,
                         false,
                         true,
                     );
                     let state_x =
-                        x + 28.0 + measure.measure_weighted(name, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
+                        name_x + measure.measure_weighted(name, ui_tm.size, false, FontWeight::Medium) + RUN_NAME_GAP;
                     label(
                         scene,
-                        Rect::new(state_x, y + 5.0, width - (state_x - x) - 44.0, 18.0),
+                        Rect::new(state_x, text_y, width - (state_x - x) - 44.0, ui_tm.line_height),
                         word,
                         pal.fg2,
-                        TypeRole::Ui.metrics().size,
+                        ui_tm.size,
                         false,
                         false,
                     );
                     if *applied == Some(true)
                         && let Some(TeamDiffStats { added, removed, .. }) = diff_stats
                     {
-                        let stats_x = state_x + measure.measure_width(word, TypeRole::Ui.metrics().size, false) + 8.0;
+                        let stats_x = state_x + measure.measure_width(word, ui_tm.size, false) + 8.0;
                         let add = format!("+{added}");
                         label(
                             scene,
-                            Rect::new(stats_x, y + 5.0, width - (stats_x - x), 18.0),
+                            Rect::new(stats_x, text_y, width - (stats_x - x), ui_tm.line_height),
                             &add,
                             pal.green,
                             TypeRole::Mono.metrics().size,
@@ -502,7 +510,7 @@ pub(crate) fn render(
                         let minus_x = stats_x + measure.measure_width(&add, TypeRole::Mono.metrics().size, true) + 6.0;
                         label(
                             scene,
-                            Rect::new(minus_x, y + 5.0, width - (minus_x - x), 18.0),
+                            Rect::new(minus_x, text_y, width - (minus_x - x), ui_tm.line_height),
                             &format!("−{removed}"),
                             pal.red,
                             TypeRole::Mono.metrics().size,
@@ -512,15 +520,15 @@ pub(crate) fn render(
                     }
                     label(
                         scene,
-                        Rect::new(x + width - 36.0, y + 5.0, 36.0, 18.0),
+                        Rect::new(x + width - 36.0, text_y, 36.0, ui_tm.line_height),
                         &time,
                         pal.fg3,
                         TypeRole::Meta.metrics().size,
                         true,
                         false,
                     );
-                    hit(scene, Rect::new(x, y, width, 28.0), "team:peek", member);
-                    y += 28.0;
+                    hit(scene, Rect::new(x, y, width, RUN_ROW_H), "team:peek", member);
+                    y += RUN_ROW_H;
                 }
                 previous = None;
             }
@@ -634,8 +642,12 @@ fn render_post(
     {
         let elapsed = now_ms.saturating_sub(started);
         if elapsed < 400 {
+            const LOCATE_HIGHLIGHT_H: f32 = 28.0;
+            const LOCATE_ROW_H: f32 = 22.0;
+            const LOCATE_BLEED_X: f32 = 4.0;
+            let locate_bleed_y = (LOCATE_HIGHLIGHT_H - LOCATE_ROW_H) * 0.5;
             scene.fill_rect(
-                Rect::new(x - 4.0, y - 3.0, width + 8.0, 28.0),
+                Rect::new(x - LOCATE_BLEED_X, y - locate_bleed_y, width + 2.0 * LOCATE_BLEED_X, LOCATE_HIGHLIGHT_H),
                 pal.accent_soft.faded(1.0 - elapsed as f32 / 400.0),
                 crate::tokens::R_CHIP,
             );
@@ -651,33 +663,44 @@ fn render_post(
             fit_post_hover(scene, first_hit, Rect::new(x, y, width, bottom - y));
             return bottom;
         }
+        const HEAD_ROW_H: f32 = 20.0;
+        const HEAD_ICON_W: f32 = 16.0;
+        const HEAD_ICON_GAP: f32 = 6.0;
+        const HEAD_TIME_GAP: f32 = 8.0;
+        const HEAD_BODY_GAP: f32 = 4.0;
+        const COPY_BTN_W: f32 = 22.0;
+        const COPY_BTN_GAP: f32 = 8.0;
         if !grouped {
+            let ui_tm = TypeRole::Ui.metrics();
             let icon = if *sender == team.snapshot.lead {
                 IconId::Star
             } else {
                 IconId::Agent
             };
+            let head_icon_y = y + (HEAD_ROW_H - HEAD_ICON_W) * 0.5;
+            let head_text_y = y + (HEAD_ROW_H - ui_tm.line_height) * 0.5;
+            let name_x = x + HEAD_ICON_W + HEAD_ICON_GAP;
             scene.icon(
                 icon,
-                Rect::new(x, y + 2.0, 16.0, 16.0),
+                Rect::new(x, head_icon_y, HEAD_ICON_W, HEAD_ICON_W),
                 pal.fg2,
                 ICON_STROKE,
             );
             label(
                 scene,
-                Rect::new(x + 22.0, y + 1.0, width - 65.0, 18.0),
+                Rect::new(name_x, head_text_y, width - 65.0, ui_tm.line_height),
                 &name,
                 pal.fg1,
-                TypeRole::Ui.metrics().size,
+                ui_tm.size,
                 false,
                 true,
             );
             let time_x =
-                x + 30.0 + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
+                name_x + measure.measure_weighted(&name, ui_tm.size, false, FontWeight::Medium) + HEAD_TIME_GAP;
             if hovered {
                 label(
                     scene,
-                    Rect::new(time_x, y + 1.0, 40.0, 18.0),
+                    Rect::new(time_x, head_text_y, 40.0, ui_tm.line_height),
                     &format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64),
                     pal.fg3,
                     TypeRole::Meta.metrics().size,
@@ -692,8 +715,8 @@ fn render_post(
             measure,
             &post.body,
             x,
-            if grouped { y } else { y + 24.0 },
-            (width - if grouped && !narrow { 30.0 } else { 0.0 }).min(PROSE_MAX_W),
+            if grouped { y } else { y + HEAD_ROW_H + HEAD_BODY_GAP },
+            (width - if grouped && !narrow { COPY_BTN_W + COPY_BTN_GAP } else { 0.0 }).min(PROSE_MAX_W),
             None,
             crate::prose::Surface::Stream,
         )
@@ -847,13 +870,19 @@ fn human_post(
     } else {
         vec![(reply.to_owned(), Some(IconId::Reply))]
     };
+    let base_badge = crate::ui::BadgeStyle::new(pal.fg1, TypeRole::Ui.metrics())
+        .fill(pal.sel)
+        .weight(FontWeight::Medium);
+    let pill_style = |icon: Option<IconId>| match icon {
+        Some(IconId::External) => base_badge.trailing_icon(IconId::External),
+        Some(id) => base_badge.icon(id),
+        None => base_badge,
+    };
     let tags: Vec<_> = tags
         .into_iter()
         .map(|(name, icon)| {
             let name = truncate_end(measure, &name, TypeRole::Ui.metrics().size, false, (width / 2.0 - 58.0).max(55.0));
-            let icon_w = if icon.is_some() { 17.0 } else { 0.0 };
-            let width =
-                measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + icon_w + 12.0;
+            let width = crate::ui::badge_width(measure, &name, pill_style(icon));
             (name, icon, width)
         })
         .collect();
@@ -879,32 +908,16 @@ fn human_post(
             ));
         }
     }
-    let text_offset = if single_line { 0.0 } else { 25.0 };
+    const PILL_TOP_DELTA: f32 = 1.0;
+    const PILL_H: f32 = 20.0;
+    const PILL_TEXT_GAP: f32 = 4.0;
+    let text_offset = if single_line { 0.0 } else { PILL_TOP_DELTA + PILL_H + PILL_TEXT_GAP };
     let h = 22.0 + text_offset + metrics.line_height * lines.len().max(1) as f32;
     scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, crate::tokens::R_CARD);
     let mut tx = x + 14.0;
     for (tag, icon, w) in tags {
-        let pill = Rect::new(tx, y + 12.0, w, 20.0);
-        scene.fill_rect(pill, pal.sel, crate::tokens::R_CHIP);
-        let reply = icon == Some(IconId::Reply);
-        if let Some(icon) = icon {
-            let icon_x = if reply { tx + 5.0 } else { pill.right() - 17.0 };
-            scene.icon(
-                icon,
-                Rect::new(icon_x, y + 16.0, 12.0, 12.0),
-                pal.fg2,
-                ICON_STROKE,
-            );
-        }
-        label(
-            scene,
-            Rect::new(tx + if reply { 23.0 } else { 6.0 }, y + 13.0, w, 18.0),
-            &tag,
-            pal.fg1,
-            TypeRole::Ui.metrics().size,
-            false,
-            true,
-        );
+        let pill = Rect::new(tx, y + 12.0, w, PILL_H);
+        crate::ui::badge(scene, measure, pill, &tag, pill_style(icon));
         if tag.starts_with('+') && targets.len() > show {
             let names = targets
                 .iter()
@@ -965,16 +978,22 @@ fn question(
     now_ms: u64,
     collapse: Option<f32>,
 ) -> f32 {
+    const CARD_PAD_X: f32 = 12.0;
+    const HEAD_ICON_W: f32 = 16.0;
+    const HEAD_ICON_GAP: f32 = 8.0;
+    const SUBMIT_GAP: f32 = 6.0;
+    let ui_tm = TypeRole::Ui.metrics();
+    let meta_tm = TypeRole::Meta.metrics();
     let focused = team.question_focus == Some(post.message);
     let row_h = if narrow { 44.0 } else { 32.0 };
-    let prose_w = (width - 26.0).min(PROSE_MAX_W);
+    let prose_w = (width - 2.0 * CARD_PAD_X).min(PROSE_MAX_W);
     let prose_h = crate::prose::cached_layout(measure, &post.body, prose_w, crate::prose::Surface::Card).height;
     let option_count =
         post.options.len() + usize::from(post.allow_custom && !post.options.is_empty());
     let actions_h = if post.options.is_empty() {
-        if narrow { 44.0 } else { 28.0 }
+        if narrow { 44.0 } else { ButtonSize::Regular.height() }
     } else {
-        row_h * option_count as f32 + if post.multiple { 34.0 } else { 0.0 }
+        row_h * option_count as f32 + if post.multiple { SUBMIT_GAP + ButtonSize::Regular.height() } else { 0.0 }
     };
     let progress = collapse.unwrap_or(0.0);
     let h = 40.0 + prose_h + 12.0 + actions_h + 12.0;
@@ -992,16 +1011,17 @@ fn question(
     }
     scene.icon(
         IconId::Chat,
-        Rect::new(x + 13.0, y + 12.0, 16.0, 16.0),
+        Rect::new(x + CARD_PAD_X, y + 12.0, HEAD_ICON_W, HEAD_ICON_W),
         pal.amber,
         ICON_STROKE,
     );
+    let head_name_offset = CARD_PAD_X + HEAD_ICON_W + HEAD_ICON_GAP;
     label(
         scene,
-        Rect::new(x + 37.0, y + 11.0, width - 50.0, 18.0),
+        Rect::new(x + head_name_offset, y + 11.0, width - head_name_offset - CARD_PAD_X, ui_tm.line_height),
         name,
         pal.fg1,
-        TypeRole::Ui.metrics().size,
+        ui_tm.size,
         false,
         true,
     );
@@ -1010,7 +1030,7 @@ fn question(
         pal,
         measure,
         &post.body,
-        x + 13.0 * (1.0 - progress),
+        x + CARD_PAD_X * (1.0 - progress),
         y + 40.0 - 16.0 * progress,
         prose_w,
         None,
@@ -1022,8 +1042,8 @@ fn question(
     }
     let key = post.message.to_string();
     if post.options.is_empty() {
-        let rect = Rect::new(x + 13.0, row_y, if focused && !narrow { 76.0 } else { 60.0 },
-            if narrow { 44.0 } else { 28.0 });
+        let rect = Rect::new(x + CARD_PAD_X, row_y, if focused && !narrow { 76.0 } else { 60.0 },
+            if narrow { 44.0 } else { ButtonSize::Regular.height() });
         button(
             scene,
             pal,
@@ -1037,6 +1057,12 @@ fn question(
             ButtonHit { target: Some(rect), ..ButtonHit::new("team:reply_to", &key) },
         );
     } else {
+        const OPTION_PAD_L: f32 = 8.0;
+        const OPTION_ICON_W: f32 = 14.0;
+        const OPTION_ICON_GAP: f32 = 8.0;
+        const OPTION_PAD_R: f32 = 8.0;
+        let option_text_offset = OPTION_PAD_L + OPTION_ICON_W + OPTION_ICON_GAP;
+        let stacked_top = (row_h - (ui_tm.line_height + meta_tm.line_height)) * 0.5;
         let chosen = team.question_choices.get(&post.message);
         for (i, (option, detail)) in post
             .options
@@ -1045,7 +1071,7 @@ fn question(
             .chain(post.allow_custom.then_some(("Other", None)))
             .enumerate()
         {
-            let row = Rect::new(x + 13.0, row_y, width - 26.0, row_h);
+            let row = Rect::new(x + CARD_PAD_X, row_y, width - 2.0 * CARD_PAD_X, row_h);
             let payload = format!("{}:{i}", post.message);
             let action = if i < post.options.len() {
                 "team:ask_option"
@@ -1060,16 +1086,16 @@ fn question(
             if picked || (focused && team.question_cursor == i) || hovered {
                 scene.fill_rect(row, if picked { pal.sel } else { pal.hover }, crate::tokens::R_CHIP);
             }
-            let center_y = row.y + (row_h - 18.0) * 0.5;
-            let icon = Rect::new(row.x + 7.0, center_y + 2.0, 14.0, 14.0);
+            let center_y = row.y + (row_h - ui_tm.line_height) * 0.5;
+            let icon = Rect::new(row.x + OPTION_PAD_L, center_y + 2.0, OPTION_ICON_W, OPTION_ICON_W);
             if post.multiple && i < post.options.len() {
                 crate::ui::toggle::option_checkbox(scene, pal, icon, picked);
             } else if i < 4 && i < post.options.len() {
                 scene.fill_rect(icon, pal.bg2, crate::tokens::R_CHIP - 3.0);
-                scene.label(icon, (i + 1).to_string(), pal.fg3, TypeRole::Meta.metrics().size, true,
+                scene.label(icon, (i + 1).to_string(), pal.fg3, meta_tm.size, true,
                     FontWeight::Regular, TextAlign::Center);
             }
-            let text_width = row.w - 37.0;
+            let text_width = row.w - option_text_offset - OPTION_PAD_R;
             let detail_room = if detail.is_some() && !narrow {
                 text_width * 0.40
             } else {
@@ -1077,35 +1103,35 @@ fn question(
             };
             let option_w = text_width - detail_room;
             let label_y = if narrow && detail.is_some() {
-                row.y + 5.0
+                row.y + stacked_top
             } else {
                 center_y
             };
-            let text = truncate_end(measure, option, TypeRole::Ui.metrics().size, false, option_w);
+            let text = truncate_end(measure, option, ui_tm.size, false, option_w);
             label(
                 scene,
-                Rect::new(row.x + 29.0, label_y, option_w, 18.0),
+                Rect::new(row.x + option_text_offset, label_y, option_w, ui_tm.line_height),
                 &text,
                 pal.fg1,
-                TypeRole::Ui.metrics().size,
+                ui_tm.size,
                 false,
                 true,
             );
             if let Some(detail) = detail {
                 let (dx, dy, dw) = if narrow {
-                    (row.x + 29.0, row.y + 23.0, text_width)
+                    (row.x + option_text_offset, row.y + stacked_top + ui_tm.line_height, text_width)
                 } else {
                     let offset =
-                        measure.measure_weighted(&text, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 8.0;
-                    (row.x + 29.0 + offset, center_y + 1.0, text_width - offset)
+                        measure.measure_weighted(&text, ui_tm.size, false, FontWeight::Medium) + 8.0;
+                    (row.x + option_text_offset + offset, center_y + 1.0, text_width - offset)
                 };
-                let detail = truncate_end(measure, detail, TypeRole::Meta.metrics().size, false, dw);
+                let detail = truncate_end(measure, detail, meta_tm.size, false, dw);
                 label(
                     scene,
-                    Rect::new(dx, dy, dw, 16.0),
+                    Rect::new(dx, dy, dw, meta_tm.line_height),
                     &detail,
                     pal.fg3,
-                    TypeRole::Meta.metrics().size,
+                    meta_tm.size,
                     false,
                     false,
                 );
@@ -1127,7 +1153,7 @@ fn question(
             button(
                 scene,
                 pal,
-                Rect::new(x + 13.0, row_y + 6.0, 68.0, 28.0),
+                Rect::new(x + CARD_PAD_X, row_y + SUBMIT_GAP, 68.0, ButtonSize::Regular.height()),
                 ButtonKind::Primary.style().disabled(!enabled),
                 "Submit",
                 ButtonHit::new("team:ask_submit", &key),

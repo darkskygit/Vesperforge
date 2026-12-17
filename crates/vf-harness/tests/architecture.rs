@@ -1462,7 +1462,7 @@ fn craft_ratchet_component_boundaries() {
             ("ring0.rs", 8),
             ("rollback.rs", 8),
             ("stream.rs", 32),
-            ("team_feed.rs", 6),
+            ("team_feed.rs", 5),
             ("team_strip.rs", 5),
             ("team_tab.rs", 2),
             ("topbar.rs", 2),

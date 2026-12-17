@@ -32,6 +32,14 @@ pub(crate) fn render(
     let start = body.y + 8.0 - scroll;
     let mut y = start;
     let large_actions = narrow || touch;
+    const MEMBER_PAD_L: f32 = 8.0;
+    const SHAPE_SIZE: f32 = 12.0;
+    const SHAPE_GAP: f32 = 6.0;
+    const TITLE_TOP: f32 = 7.0;
+    const STATS_PAD_R: f32 = 11.0;
+    const GAUGE_W: f32 = 34.0;
+    let ui_lh = TypeRole::Ui.metrics().line_height;
+    let title_offset = MEMBER_PAD_L + SHAPE_SIZE + SHAPE_GAP;
     let row_h = if large_actions { 56.0 } else { 48.0 };
     for card in cards {
         let row = Rect::new(x, y, width, row_h);
@@ -52,13 +60,13 @@ pub(crate) fn render(
         }
         scene.mark_hit_styled(&id);
         hit(scene, row, "team:peek", &card.session_uid);
-        shape(scene, pal, card.shape, x + 8.0, y + 10.0, now_ms);
-        let title_x = x + 26.0;
-        let title_width = (width - 26.0 - 108.0).max(35.0);
+        shape(scene, pal, card.shape, x + MEMBER_PAD_L, y + TITLE_TOP + (ui_lh - SHAPE_SIZE) * 0.5, now_ms);
+        let title_x = x + title_offset;
+        let title_width = (width - title_offset - 108.0).max(35.0);
         let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, title_width);
         label(
             scene,
-            Rect::new(title_x, y + 7.0, title_width, 18.0),
+            Rect::new(title_x, y + TITLE_TOP, title_width, ui_lh),
             &name,
             pal.fg1,
             TypeRole::Ui.metrics().size,
@@ -70,7 +78,7 @@ pub(crate) fn render(
                 title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
             let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::Meta.metrics()).fill(pal.sel);
             let tag_w = crate::ui::badge_width(measure, "lead", style);
-            crate::ui::badge(scene, measure, Rect::new(tag_x, y + 7.0, tag_w, 18.0), "lead", style);
+            crate::ui::badge(scene, measure, Rect::new(tag_x, y + TITLE_TOP, tag_w, ui_lh), "lead", style);
         }
         if show_buttons && !team.snapshot.archived {
             let right = row.right() - 5.0;
@@ -99,20 +107,20 @@ pub(crate) fn render(
                 );
             }
         } else {
-            stats(scene, pal, measure, card, row.right() - 11.0, y + 8.0);
+            stats(scene, pal, measure, card, row.right() - STATS_PAD_R, y + 8.0);
         }
         gauge(
             scene,
             pal,
             card,
-            Rect::new(row.right() - 45.0, y + if large_actions { 47.0 } else { 33.0 }, 34.0, 4.0),
+            Rect::new(row.right() - STATS_PAD_R - GAUGE_W, y + if large_actions { 47.0 } else { 33.0 }, GAUGE_W, 4.0),
         );
         activity(
             scene,
             pal,
             measure,
             card,
-            Rect::new(title_x, y + 27.0, width - 108.0, 16.0),
+            Rect::new(title_x, y + TITLE_TOP + ui_lh + 2.0, width - 108.0, 16.0),
             wall_ms,
         );
         y += row_h;
@@ -145,10 +153,10 @@ pub(crate) fn render(
                 };
                 let row = Rect::new(x, y, width, pointer_size(32.0, touch));
                 let cy = row.y + row.h * 0.5;
-                shape(scene, pal, MemberShape::Retired, x + 8.0, cy - 6.0, now_ms);
+                shape(scene, pal, MemberShape::Retired, x + MEMBER_PAD_L, cy - SHAPE_SIZE * 0.5, now_ms);
                 label(
                     scene,
-                    Rect::new(x + 26.0, cy - 9.0, width - 105.0, 18.0),
+                    Rect::new(x + title_offset, cy - ui_lh * 0.5, width - 105.0, ui_lh),
                     &card.name,
                     pal.fg2,
                     TypeRole::Ui.metrics().size,
@@ -156,7 +164,7 @@ pub(crate) fn render(
                     false,
                 );
                 if card.patch_state == TeamPatchState::Applied {
-                    stats(scene, pal, measure, &card, row.right() - 11.0, cy - 8.0);
+                    stats(scene, pal, measure, &card, row.right() - STATS_PAD_R, cy - 8.0);
                 }
                 hit(scene, row, "team:peek", &card.session_uid);
                 y += row.h;
@@ -308,7 +316,11 @@ fn group(
     unread: bool,
     can_hover: bool,
 ) {
-    let x = row.x + 21.0;
+    const CHEV_X: f32 = 4.0;
+    const CHEV_SIZE: f32 = 12.0;
+    const CHEV_GAP: f32 = 6.0;
+    let title_offset = CHEV_X + CHEV_SIZE + CHEV_GAP;
+    let x = row.x + title_offset;
     let cy = row.y + row.h * 0.5;
     if scene.motion(&format!("team:group:{id}")).hover > 0.0 || open || !can_hover {
         scene.icon(
@@ -317,14 +329,14 @@ fn group(
             } else {
                 IconId::ChevRight
             },
-            Rect::new(row.x + 4.0, cy - 6.0, 12.0, 12.0),
+            Rect::new(row.x + CHEV_X, cy - CHEV_SIZE * 0.5, CHEV_SIZE, CHEV_SIZE),
             pal.fg3,
             ICON_STROKE,
         );
     }
     label(
         scene,
-        Rect::new(x, cy - 8.0, row.w - 21.0, 16.0),
+        Rect::new(x, cy - 8.0, row.w - title_offset, 16.0),
         title,
         pal.fg3,
         TypeRole::Meta.metrics().size,
@@ -343,7 +355,7 @@ fn group(
         false,
     );
     if unread {
-        let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 7.0;
+        let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 6.0;
         scene.fill_rect(Rect::new(dot_x, cy - 3.0, 6.0, 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
     }
     hit(scene, row, "team:group", id);
@@ -403,13 +415,13 @@ pub(crate) fn preview_header(
     let mut rx = title.right() - 8.0;
     let can_message = !retired && !team.snapshot.archived;
     if can_message {
-        let text = "Message";
-        let width = crate::ui::button_width(measure, text, TypeRole::Ui.metrics(), 5.0).ceil();
+        let message_btn = crate::ui::ButtonSpec::new(crate::ui::ButtonKind::Secondary.style(), "Message");
+        let width = message_btn.width(measure).ceil();
         rx -= width;
         let target = Rect::new(rx, title.y, width, title.h);
         let face = Rect::new(rx, center - 14.0, width, 28.0);
-        crate::ui::button(scene, pal, face, crate::ui::ButtonKind::Secondary.style(), text,
-            crate::ui::ButtonHit { target: Some(target), ..crate::ui::ButtonHit::new("team:message", uid) });
+        message_btn.render(scene, pal, measure, face,
+            Some(crate::ui::ButtonHit { target: Some(target), ..crate::ui::ButtonHit::new("team:message", uid) }));
         rx -= 4.0;
     }
     let has_patch = card.has_copy && card.diff_stats.files > 0;
@@ -501,8 +513,11 @@ pub(crate) fn preview_header(
             }
         }
     }
+    const PREVIEW_SHAPE_GAP: f32 = 6.0;
+    const PREVIEW_SHAPE_SIZE: f32 = 12.0;
+    const PREVIEW_SHAPE_MIN_PAD: f32 = 2.0;
     let name_x = title.x + back_size + 14.0;
-    let name_w = (rx - name_x - 20.0).max(20.0);
+    let name_w = (rx - name_x - (PREVIEW_SHAPE_GAP + PREVIEW_SHAPE_SIZE + PREVIEW_SHAPE_MIN_PAD)).max(20.0);
     let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
     label(
         scene,
@@ -517,8 +532,8 @@ pub(crate) fn preview_header(
         scene,
         pal,
         card.shape,
-        name_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0,
-        center - 6.0,
+        name_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + PREVIEW_SHAPE_GAP,
+        center - PREVIEW_SHAPE_SIZE * 0.5,
         now_ms,
     );
     let edge = title.bottom() - crate::tokens::HAIRLINE;
@@ -580,29 +595,38 @@ pub(crate) fn changes(
         let Some(card) = build_agent(team, &member.session, None) else {
             continue;
         };
+        const MEMBER_HEAD_H: f32 = 28.0;
+        const MEMBER_HEAD_TEXT_H: f32 = 20.0;
+        let head_y = y + (MEMBER_HEAD_H - MEMBER_HEAD_TEXT_H) * 0.5;
         label(
             scene,
-            Rect::new(body.x + 16.0, y + 5.0, body.w - 116.0, 20.0),
+            Rect::new(body.x + 16.0, head_y, body.w - 116.0, MEMBER_HEAD_TEXT_H),
             &card.name,
             pal.fg1,
             TypeRole::Ui.metrics().size,
             false,
             true,
         );
-        stats(scene, pal, measure, &card, body.right() - 14.0, y + 5.0);
-        y += 28.0;
+        stats(scene, pal, measure, &card, body.right() - 14.0, head_y);
+        y += MEMBER_HEAD_H;
+        const FILE_ICON_X: f32 = 6.0;
+        const FILE_ICON_W: f32 = 14.0;
+        const FILE_ICON_GAP: f32 = 6.0;
+        const FILE_PAD_R: f32 = 4.0;
+        let path_offset = FILE_ICON_X + FILE_ICON_W + FILE_ICON_GAP;
         for file in files {
             let row = Rect::new(body.x + 12.0, y, body.w - 24.0, 30.0);
             scene.icon(
                 IconId::File,
-                Rect::new(row.x + 6.0, y + 8.0, 14.0, 14.0),
+                Rect::new(row.x + FILE_ICON_X, y + (row.h - FILE_ICON_W) * 0.5, FILE_ICON_W, FILE_ICON_W),
                 pal.fg2,
                 ICON_STROKE,
             );
-            let path = truncate_end(measure, &file.path, TypeRole::Mono.metrics().size, true, row.w - 30.0);
+            let path_max_w = row.w - path_offset - FILE_PAD_R;
+            let path = truncate_end(measure, &file.path, TypeRole::Mono.metrics().size, true, path_max_w);
             label(
                 scene,
-                Rect::new(row.x + 26.0, y + 6.0, row.w - 30.0, 18.0),
+                Rect::new(row.x + path_offset, y + 6.0, path_max_w, 18.0),
                 &path,
                 pal.fg2,
                 TypeRole::Mono.metrics().size,
@@ -689,7 +713,13 @@ pub(crate) fn confirmation(
         scene.set_layer(previous);
         return;
     };
-    use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
+    use crate::ui::{ButtonHit, ButtonKind, ButtonSize, ButtonSpec, ButtonTrailing};
+    const TOP_PAD: f32 = 16.0;
+    const BOTTOM_PAD: f32 = 14.0;
+    const TITLE_BODY_GAP: f32 = 4.0;
+    const WRAP_GAP: f32 = 6.0;
+    let btn_h = ButtonSize::Regular.height();
+    let wrap_step = btn_h + WRAP_GAP;
     let cap = keys.chord("Mod+Enter");
     // The buttons sit 14px inside the card. The primary keeps its keycap only for a fine pointer
     // and only when the row still fits with it. A row that does not fit moves the primary below.
@@ -707,24 +737,25 @@ pub(crate) fn confirmation(
     let wrap = retire_apply.is_some_and(|apply| others_w + 6.0 + apply.width(measure) > width - 28.0);
     let title_tm = TypeRole::Title.metrics();
     let lines = measure.wrap_lines(&message, width - 40.0, TypeRole::Ui.metrics().size, false);
-    let h = 97.0 + lines.len() as f32 * 18.0 + if wrap { 34.0 } else { 0.0 };
+    let h = 97.0 + lines.len() as f32 * 18.0 + if wrap { wrap_step } else { 0.0 };
     let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
     crate::ui::surface::dialog_shell(scene, pal, card, plates);
     label(
         scene,
-        Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, title_tm.line_height),
+        Rect::new(card.x + 20.0, card.y + TOP_PAD, width - 40.0, title_tm.line_height),
         &title,
         pal.fg1,
         title_tm.size,
         false,
         true,
     );
+    let body_y = card.y + TOP_PAD + title_tm.line_height + TITLE_BODY_GAP;
     for (i, line) in lines.iter().enumerate() {
         label(
             scene,
             Rect::new(
                 card.x + 20.0,
-                card.y + 44.0 + i as f32 * 18.0,
+                body_y + i as f32 * 18.0,
                 width - 40.0,
                 18.0,
             ),
@@ -735,11 +766,11 @@ pub(crate) fn confirmation(
             false,
         );
     }
-    let y = card.bottom() - 42.0;
+    let y = card.bottom() - (BOTTOM_PAD + btn_h);
     let mut right = card.right() - 14.0;
     if let (Some(retire), Some(apply)) = (retire, retire_apply) {
         let wide = apply.width(measure);
-        let apply_rect = Rect::new(right - wide, y, wide, 28.0);
+        let apply_rect = Rect::new(right - wide, y, wide, btn_h);
         apply.render(scene, pal, measure, apply_rect,
             Some(ButtonHit { target: Some(apply_rect), ..ButtonHit::new("team:retire_apply", "") }));
         if !wrap {
@@ -750,7 +781,7 @@ pub(crate) fn confirmation(
             scene,
             pal,
             measure,
-            Rect::new(right, if wrap { y - 34.0 } else { y }, discard_w, 28.0),
+            Rect::new(right, if wrap { y - wrap_step } else { y }, discard_w, btn_h),
             "Discard and retire",
             "team:retire_discard",
             "",
@@ -769,7 +800,7 @@ pub(crate) fn confirmation(
             scene,
             pal,
             measure,
-            Rect::new(right, y, w, 28.0),
+            Rect::new(right, y, w, btn_h),
             text,
             "team:archive_confirm",
             "",
@@ -778,7 +809,7 @@ pub(crate) fn confirmation(
         );
     }
     right -= confirm_width(measure, "Cancel") + 6.0;
-    let cancel = Rect::new(right, if wrap { y - 34.0 } else { y }, confirm_width(measure, "Cancel"), 28.0);
+    let cancel = Rect::new(right, if wrap { y - wrap_step } else { y }, confirm_width(measure, "Cancel"), btn_h);
     button(
         scene,
         pal,

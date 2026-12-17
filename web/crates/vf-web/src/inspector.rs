@@ -9,7 +9,7 @@ use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonTrailing, Keycaps, button, icon_button, block_hits, hit, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, Keycaps, icon_button, block_hits, hit, hit_with_tooltip};
 
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -945,19 +945,24 @@ pub(crate) fn render_diff_file_card_measured(
     let meta_tm = TypeRole::mono_meta();
 
     // Left: 11px chevron, 12px mono status letter, 12px mono path (dir fg3 + name fg1)
+    const HEAD_PAD_L: f32 = 10.0;
+    const CHEV_W: f32 = 11.0;
+    const CHEV_GAP: f32 = 5.0;
+    const STATUS_SLOT_W: f32 = 16.0;
     let chev = if body_h > 0.0 {
         IconId::ChevDown
     } else {
         IconId::ChevRight
     };
-    scene.icon(chev, Rect::new(card.x + 10.0, cy - 5.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+    scene.icon(chev, Rect::new(card.x + HEAD_PAD_L, cy - CHEV_W * 0.5, CHEV_W, CHEV_W), pal.fg3, ICON_STROKE);
     let status_col = match file.status_char {
         'A' | 'U' => pal.green,
         'D' => pal.red,
         _ => pal.fg2,
     };
+    let status_x = card.x + HEAD_PAD_L + CHEV_W + CHEV_GAP;
     scene.text(
-        card.x + 26.0,
+        status_x,
         cy - mono_tm.line_height * 0.5,
         file.status_char.to_string(),
         status_col,
@@ -1027,7 +1032,7 @@ pub(crate) fn render_diff_file_card_measured(
                 false,
                 None,
             );
-            rx -= dw + 5.0;
+            rx -= dw + 6.0;
         }
         if file.added > 0 {
             let aw = measurer.measure_width(&add_s, mono_tm.size, true);
@@ -1051,7 +1056,7 @@ pub(crate) fn render_diff_file_card_measured(
         rx = crate::review_card::draw_file_count(scene, pal, measurer, r.file(&file.path), rx, cy);
     }
 
-    let path_x = card.x + 42.0;
+    let path_x = status_x + STATUS_SLOT_W;
     let path_max_w = (rx - path_x).max(36.0);
     let (dir_part, name_part) = truncate_diff_path(measurer, &file.path, mono_tm.size, path_max_w);
     let mut tx = path_x;
@@ -1166,6 +1171,12 @@ pub(crate) fn render_diff_file_card_measured(
         }
     }
 
+    const CARD_BORDER_W: f32 = 1.0;
+    const NUM_COL_W: f32 = 40.0;
+    const SIGN_COL_W: f32 = 14.0;
+    // Left inset that visually centers the sign glyph inside the 14px sign column.
+    const SIGN_INSET_X: f32 = 3.0;
+    let sign_x = card.x + CARD_BORDER_W + NUM_COL_W + SIGN_INSET_X;
     let mut max_scroll_x = 0.0_f32;
     let mut footer_range_bar = false;
     if body_h > 0.0 {
@@ -1200,9 +1211,8 @@ pub(crate) fn render_diff_file_card_measured(
             });
         }
 
-        let num_col_w = 40.0;
-        let sign_col_w = 14.0;
-        let code_x = card.x + 1.0 + num_col_w + sign_col_w;
+        let num_col_w = NUM_COL_W;
+        let code_x = card.x + CARD_BORDER_W + NUM_COL_W + SIGN_COL_W;
         let code_clip = Rect::new(
             code_x,
             code_rect.y,
@@ -1313,7 +1323,7 @@ pub(crate) fn render_diff_file_card_measured(
             if line.sign != ' ' {
                 let sc = if line.sign == '+' { pal.green } else { pal.red };
                 scene.text(
-                    card.x + 1.0 + num_col_w + 3.0,
+                    sign_x,
                     ly,
                     line.sign.to_string(),
                     sc,
@@ -1529,16 +1539,18 @@ pub(crate) fn render_diff_file_card_measured(
             let bar_h = (foot_r.h - (R_CARD - 2.0)).max(1.0);
             scene.fill_rect(Rect::new(foot_r.x, foot_r.y, 2.0, bar_h), pal.marker, 0.0);
         }
+        const EXPAND_ICON_W: f32 = 12.0;
+        const EXPAND_ICON_GAP: f32 = 6.0;
         scene.icon(
             IconId::ChevDown,
-            Rect::new(card.x + 44.0, cy - 6.0, 12.0, 12.0),
+            Rect::new(sign_x, cy - EXPAND_ICON_W * 0.5, EXPAND_ICON_W, EXPAND_ICON_W),
             pal.fg3,
             ICON_STROKE,
         );
         let ml = format!("+{}", crate::tokens::counted(remaining_lines, "line"));
         let meta_tm = TypeRole::Meta.metrics();
         scene.text(
-            card.x + 62.0,
+            sign_x + EXPAND_ICON_W + EXPAND_ICON_GAP,
             cy - meta_tm.line_height * 0.5,
             &ml,
             pal.fg3,
@@ -1656,19 +1668,19 @@ pub(crate) fn render_apply_preflight_dialog(
     };
     let title_tm = TypeRole::Title.metrics();
     scene.text(r.x + 20.0, y, &title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, Some(w - 40.0));
-    y += 30.0;
+    y += title_tm.line_height + 6.0;
 
     for f in dlg.result.files.iter().take(8) {
         let is_conflict = dlg.result.conflicts.contains(f);
         let col = if is_conflict { pal.red } else { pal.fg1 };
         let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 48.0);
         scene.text(r.x + 20.0, y, clipped, col, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        y += 24.0;
+        y += mono_tm.line_height + 4.0;
     }
     if extra_files > 0 {
         let more = format!("+{extra_files} more");
         scene.text(r.x + 20.0, y, &more, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-        y += 22.0;
+        y += meta_tm.line_height + 6.0;
     }
 
     if has_err {
@@ -1681,7 +1693,8 @@ pub(crate) fn render_apply_preflight_dialog(
         scene.text(r.x + 20.0, y, clipped, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     }
 
-    let by = r.bottom() - 44.0;
+    let btn_h = ButtonSize::Regular.height();
+    let by = r.bottom() - (16.0 + btn_h);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
@@ -1693,10 +1706,10 @@ pub(crate) fn render_apply_preflight_dialog(
         && crate::dialogs::footer_keeps_keycap(w - 40.0, 8.0, cancel_w, keyed.width(measurer));
     let apply = if keep { keyed } else { plain };
     let apply_w = apply.width(measurer);
-    let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
+    let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, btn_h);
     apply.render(scene, pal, measurer, apply_r, Some(ButtonHit::new("worktree:apply_confirm", "")));
 
-    let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
+    let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, btn_h);
     cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("worktree:apply_cancel", "")));
 }
 
@@ -1724,11 +1737,11 @@ pub(crate) fn render_archive_worktree_dialog(
         else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
     let title_tm = TypeRole::Title.metrics();
     scene.text(r.x + 20.0, y, title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
-    y += 30.0;
+    y += title_tm.line_height + 6.0;
     for f in dlg.files.iter().take(6) {
         let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
         scene.text(r.x + 20.0, y, clipped, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        y += 22.0;
+        y += mono_tm.line_height + 2.0;
     }
 
     if dlg.running_jobs > 0 {
@@ -1738,15 +1751,18 @@ pub(crate) fn render_archive_worktree_dialog(
             false, FontWeight::Regular, false, Some(w - 40.0));
     }
 
-    let by = r.bottom() - 44.0;
-    let cancel_w = 16.0 + measurer.measure_weighted("Cancel", ui_tm.size, false, FontWeight::Medium) + 16.0;
-    let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, 28.0);
-    button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:archive_cancel", ""));
+    let btn_h = ButtonSize::Regular.height();
+    let by = r.bottom() - (16.0 + btn_h);
+    let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
+    let cancel_w = cancel.width(measurer);
+    let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, btn_h);
+    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("worktree:archive_cancel", "")));
 
     let disc_lbl = if shown > 0 { "Discard and archive" } else { "Archive" };
-    let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;
-    let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, 28.0);
-    button(scene, pal, disc_r, ButtonKind::Reversed.style(), disc_lbl, ButtonHit::new("worktree:archive_discard", ""));
+    let disc = ButtonSpec::new(ButtonKind::Reversed.style(), disc_lbl);
+    let disc_w = disc.width(measurer);
+    let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, btn_h);
+    disc.render(scene, pal, measurer, disc_r, Some(ButtonHit::new("worktree:archive_discard", "")));
 }
 
 /// Ring 0 confirmation shown only when the kernel cannot record an undo snapshot for a revert.
@@ -1792,9 +1808,12 @@ pub(crate) fn render_irreversible_revert_dialog(
     let path_max_w = (w - 40.0 - prefix_w).max(60.0);
     let (dir, name) = truncate_diff_path(measurer, raw_path, title_tm.size, path_max_w);
     let title = format!("Revert {dir}{name}?");
+    const TOP_PAD: f32 = 18.0;
+    const TITLE_BODY_GAP: f32 = 4.0;
+    const HINT_GAP: f32 = 6.0;
     scene.text(
         r.x + 20.0,
-        r.y + 18.0,
+        r.y + TOP_PAD,
         &title,
         pal.fg1,
         title_tm.size,
@@ -1806,7 +1825,7 @@ pub(crate) fn render_irreversible_revert_dialog(
     );
     scene.text(
         r.x + 20.0,
-        r.y + 46.0,
+        r.y + TOP_PAD + title_tm.line_height + TITLE_BODY_GAP,
         "This cannot be undone.",
         pal.fg2,
         ui_tm.size,
@@ -1817,7 +1836,8 @@ pub(crate) fn render_irreversible_revert_dialog(
         None,
     );
 
-    let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
+    let btn_h = ButtonSize::Regular.height();
+    let by = r.bottom() - (if show_hint { 12.0 + meta_tm.line_height + HINT_GAP } else { 16.0 } + btn_h);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let confirm_key = keys.chord("Mod+Enter");
     let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
@@ -1828,10 +1848,10 @@ pub(crate) fn render_irreversible_revert_dialog(
         && crate::dialogs::footer_keeps_keycap(r.w - 40.0, 8.0, cancel_w, keyed.width(measurer));
     let revert = if keep { keyed } else { plain };
     let rev_w = revert.width(measurer);
-    let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
+    let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, btn_h);
     revert.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("diff:revert_confirm_apply", "")));
 
-    let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
+    let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, btn_h);
     cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("diff:revert_confirm_cancel", "")));
 
     if show_hint {
@@ -1839,7 +1859,7 @@ pub(crate) fn render_irreversible_revert_dialog(
         let hw = measurer.measure_width(&hint, meta_tm.size, false);
         scene.text(
             r.right() - 20.0 - hw,
-            by + 34.0,
+            by + btn_h + HINT_GAP,
             &hint,
             pal.fg2,
             meta_tm.size,
