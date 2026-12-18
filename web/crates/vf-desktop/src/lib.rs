@@ -1,11 +1,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod clipboard;
 pub mod color;
 #[cfg(feature = "visual-fixture")]
 pub mod demo_assets;
 pub mod editor;
 pub mod endpoint;
+pub mod file_drop;
 pub mod http_sse;
+pub mod image_io;
 pub mod ime;
 pub mod live_transport;
 pub mod storage;

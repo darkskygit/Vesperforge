@@ -1856,6 +1856,18 @@ impl VfWebApp {
         self.presence.advance(self.now_ms as f64);
     }
 
+    pub fn selected_text(&self) -> String {
+        if self.detail_selection.has_selection() {
+            self.detail_selection.selected_text()
+        } else {
+            self.selection.selected_text()
+        }
+    }
+
+    pub fn team_text_only(&self) -> bool {
+        self.team_preset().is_some()
+    }
+
     pub(crate) fn is_empty_launchpad(&self) -> bool {
         self.team.is_none()
             && self.state.active_branch_path().iter().all(|node| node.kind == NodeKind::Config)

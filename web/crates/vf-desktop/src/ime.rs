@@ -588,6 +588,73 @@ impl TextInputHost {
         self.handle_ime_update(now_ms, false, TextEditState::undo)
     }
 
+    pub fn copy_active_selection(&self) -> Option<String> {
+        if !self.has_active_input() {
+            return None;
+        }
+        let ed = self.active_editor()?;
+        if !ed.has_selection() {
+            return None;
+        }
+        let (start, end) = ed.selection_range();
+        ed.text.get(start..end).map(ToOwned::to_owned)
+    }
+
+    pub fn cut_active_selection(&mut self, now_ms: u64) -> Option<(String, Vec<UiEvent>)> {
+        let selected = self.copy_active_selection()?;
+        let evs = self.handle_ime_update(now_ms, false, TextEditState::delete_backward);
+        Some((selected, evs))
+    }
+
+    pub fn paste_text(&mut self, text: &str, now_ms: u64) -> Vec<UiEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.handle_ime_update(now_ms, false, |ed| ed.insert_text(text))
+    }
+
+    pub fn insert_composer_token(&mut self, token: &str, now_ms: u64) -> Vec<UiEvent> {
+        if token.is_empty() {
+            return Vec::new();
+        }
+        let mut evs = self.focus_composer(false, now_ms);
+        let need_space = self
+            .composer
+            .text
+            .get(..self.composer.cursor)
+            .and_then(|s| s.chars().next_back())
+            .is_some_and(|c| !c.is_whitespace());
+        let insert = if need_space {
+            format!(" {token} ")
+        } else {
+            format!("{token} ")
+        };
+        if self.composer.insert_text(&insert) {
+            self.emit_text_sync(&mut evs, false);
+            self.touch_caret(now_ms);
+        }
+        evs
+    }
+
+    pub fn set_workspace_editor_text(&mut self, path: &str, now_ms: u64) -> Vec<UiEvent> {
+        let mut evs = Vec::new();
+        if let Some(eph) = &mut self.ephemeral
+            && eph.purpose == "workspace"
+            && !eph.geom.inert
+        {
+            eph.editor.set_text_external(path);
+            eph.editor.move_doc(true, false);
+            evs.push(UiEvent::EphemeralInput {
+                id: eph.id.clone(),
+                purpose: eph.purpose.clone(),
+                text: path.to_owned(),
+                is_composing: false,
+            });
+            self.touch_caret(now_ms);
+        }
+        evs
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn handle_key_down(
         &mut self,

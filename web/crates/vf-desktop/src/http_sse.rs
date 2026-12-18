@@ -314,11 +314,7 @@ impl SseParser {
         }
     }
 
-    pub fn finish(
-        &mut self,
-        on_activity: &mut dyn FnMut(),
-        on_event: &mut dyn FnMut(&str, &str),
-    ) {
+    pub fn finish(&mut self, on_activity: &mut dyn FnMut(), on_event: &mut dyn FnMut(&str, &str)) {
         if !self.line.is_empty() {
             let field_line = std::mem::take(&mut self.line);
             self.process_line(&field_line, on_activity, on_event);
@@ -341,7 +337,11 @@ impl SseParser {
                 let payload = self.data.join("\n");
                 let ev_type = std::mem::take(&mut self.event_type);
                 self.data.clear();
-                let kind = if ev_type.is_empty() { "message" } else { &ev_type };
+                let kind = if ev_type.is_empty() {
+                    "message"
+                } else {
+                    &ev_type
+                };
                 on_event(kind, &payload);
             } else {
                 self.event_type.clear();
@@ -460,7 +460,19 @@ impl<R: BufRead> Read for ChunkedReader<R> {
 pub fn http_request(req: &HttpRequest) -> Result<HttpResponse, String> {
     let parsed = ParsedUrl::parse(&req.url)?;
     match parsed.scheme {
-        Scheme::Http => http_request_plain(&parsed, req),
+        Scheme::Http => http_request_plain(&parsed, req, None),
+        Scheme::Https => https_request_native(req),
+    }
+}
+
+/// Executes one HTTP/1.1 request while reporting upload progress in steps of at least 2 percent.
+pub fn http_request_with_progress(
+    req: &HttpRequest,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<HttpResponse, String> {
+    let parsed = ParsedUrl::parse(&req.url)?;
+    match parsed.scheme {
+        Scheme::Http => http_request_plain(&parsed, req, Some(on_progress)),
         Scheme::Https => https_request_native(req),
     }
 }
@@ -483,6 +495,7 @@ fn write_http_request(
     method: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    mut on_progress: Option<&mut dyn FnMut(u8)>,
 ) -> io::Result<()> {
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
@@ -509,7 +522,24 @@ fn write_http_request(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     if let Some(payload) = body {
-        stream.write_all(payload)?;
+        if let Some(cb) = on_progress.as_deref_mut()
+            && !payload.is_empty()
+        {
+            let total = payload.len();
+            let mut sent = 0usize;
+            let mut shown = 0u8;
+            for chunk in payload.chunks(16 * 1024) {
+                stream.write_all(chunk)?;
+                sent = sent.saturating_add(chunk.len());
+                let pct = ((sent as u128 * 100) / (total as u128)).min(99) as u8;
+                if pct >= shown.saturating_add(2) {
+                    shown = pct;
+                    cb(pct);
+                }
+            }
+        } else {
+            stream.write_all(payload)?;
+        }
     }
     stream.flush()
 }
@@ -522,7 +552,9 @@ fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, S
     if n == 0 {
         return Err("connection closed before HTTP status line".to_owned());
     }
-    let mut parts = status_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = status_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let _version = parts
         .next()
         .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
@@ -578,13 +610,24 @@ fn read_bounded<R: Read>(reader: &mut R, limit: Option<usize>) -> io::Result<Vec
     Ok(out)
 }
 
-fn http_request_plain(parsed: &ParsedUrl, req: &HttpRequest) -> Result<HttpResponse, String> {
+fn http_request_plain(
+    parsed: &ParsedUrl,
+    req: &HttpRequest,
+    on_progress: Option<&mut dyn FnMut(u8)>,
+) -> Result<HttpResponse, String> {
     let timeout = req.timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT);
     let mut stream = connect_tcp(parsed, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    write_http_request(&mut stream, parsed, &req.method, &req.headers, req.body.as_deref())
-        .map_err(|err| format!("write HTTP request: {err}"))?;
+    write_http_request(
+        &mut stream,
+        parsed,
+        &req.method,
+        &req.headers,
+        req.body.as_deref(),
+        on_progress,
+    )
+    .map_err(|err| format!("write HTTP request: {err}"))?;
 
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;
@@ -666,7 +709,7 @@ pub fn stream_sse(
     let _ = stream.set_read_timeout(Some(SSE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DEFAULT_HTTP_TIMEOUT));
 
-    if let Err(err) = write_http_request(&mut stream, &parsed, method, &req_headers, body) {
+    if let Err(err) = write_http_request(&mut stream, &parsed, method, &req_headers, body, None) {
         cancel.clear_stream();
         return if cancel.is_cancelled() {
             Ok(SseStreamExit::Cancelled)
@@ -972,8 +1015,8 @@ mod macos_https {
         cancel: Option<&CancelHandle>,
     ) -> Result<(Retained<NSURLSession>, mpsc::Receiver<NativeChunk>), String> {
         let url_str = NSString::from_str(url);
-        let ns_url = NSURL::URLWithString(&url_str)
-            .ok_or_else(|| format!("invalid HTTPS URL: {url}"))?;
+        let ns_url =
+            NSURL::URLWithString(&url_str).ok_or_else(|| format!("invalid HTTPS URL: {url}"))?;
         let mutable = NSMutableURLRequest::requestWithURL(&ns_url);
         let method_ns = NSString::from_str(method);
         mutable.setHTTPMethod(&method_ns);
@@ -1034,7 +1077,10 @@ mod macos_https {
         let mut body = Vec::new();
         let res = loop {
             match rx.recv_timeout(timeout) {
-                Ok(NativeChunk::Head { status: s, headers: h }) => {
+                Ok(NativeChunk::Head {
+                    status: s,
+                    headers: h,
+                }) => {
                     status = s;
                     headers = h;
                 }
@@ -1077,11 +1123,12 @@ mod macos_https {
         on_activity: &mut dyn FnMut(),
         on_event: &mut dyn FnMut(&str, &str),
     ) -> Result<SseStreamExit, String> {
-        let (session, rx) = match start_task(url, method, headers, body, SSE_READ_TIMEOUT, Some(cancel)) {
-            Ok(pair) => pair,
-            Err(_) if cancel.is_cancelled() => return Ok(SseStreamExit::Cancelled),
-            Err(err) => return Err(err),
-        };
+        let (session, rx) =
+            match start_task(url, method, headers, body, SSE_READ_TIMEOUT, Some(cancel)) {
+                Ok(pair) => pair,
+                Err(_) if cancel.is_cancelled() => return Ok(SseStreamExit::Cancelled),
+                Err(err) => return Err(err),
+            };
         let mut parser = SseParser::new(last_event_id.clone());
         let mut carry = Vec::<u8>::new();
         let mut opened = false;
@@ -1235,11 +1282,9 @@ mod tests {
             "id: 43\ndata: uncommitted",
         ];
         for chunk in chunks {
-            parser.feed(
-                chunk,
-                &mut || activities += 1,
-                &mut |ty, data| events.push((ty.to_owned(), data.to_owned())),
-            );
+            parser.feed(chunk, &mut || activities += 1, &mut |ty, data| {
+                events.push((ty.to_owned(), data.to_owned()))
+            });
         }
         assert_eq!(activities, 1);
         assert_eq!(

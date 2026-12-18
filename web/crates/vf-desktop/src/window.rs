@@ -12,9 +12,10 @@ use objc2_quartz_core::{CAMetalLayer, CATransaction};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 use vf_gpui::input::{CursorKind, HitRegion, hit_test};
+use vf_gpui::scene::DrawCommand;
 use vf_gpui::theme::ThemeMode;
-use vf_web::app::{UiEvent, VfWebApp};
-use vf_web::state::{ClientIntent, InputModality};
+use vf_web::app::{RenderedAppFrame, UiEvent, VfWebApp};
+use vf_web::state::{ClientIntent, InputModality, ToastMessage, ToastTone};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -22,11 +23,16 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
+use crate::clipboard::{self, ClipboardContent};
 use crate::core_text::CoreTextMeasurer;
 use crate::endpoint::{DEFAULT_TOKEN_ENV, EndpointConfig, resolve_or_spawn_endpoint};
+use crate::file_drop::{self, DropAction};
 use crate::headless::HeadlessSurface;
+use crate::image_io;
 use crate::ime::{AnchorOverlay, ImeHostOp, KeyMods, TextInputHost};
-use crate::live_transport::{LiveTransport, TransportEvent};
+use crate::live_transport::{
+    HostEffect, LiveTransport, MAX_BLOB_BYTES, PendingUploadFile, TransportEvent,
+};
 use crate::renderer::MetalRenderer;
 use crate::storage::ui_state_path_for_data_dir;
 use crate::transport::{IntentSink, NoopIntentSink};
@@ -99,6 +105,51 @@ impl ActiveTransport {
         if let Self::Live(live) = self {
             live.flush_drafts(app, true);
             live.shutdown();
+        }
+    }
+
+    fn take_host_effects(&mut self) -> Vec<HostEffect> {
+        match self {
+            Self::Offline(_) => Vec::new(),
+            Self::Live(live) => live.take_host_effects(),
+        }
+    }
+
+    fn attach_files(&mut self, app: &mut VfWebApp, files: Vec<PendingUploadFile>, is_paste: bool) {
+        if let Self::Live(live) = self {
+            live.attach_files(app, files, is_paste);
+        }
+    }
+
+    fn request_scene_images(&mut self, needed: &[(String, bool)]) {
+        if let Self::Live(live) = self {
+            live.request_scene_images(needed);
+        }
+    }
+
+    fn remove_pending_upload(&mut self, id: &str) {
+        if let Self::Live(live) = self {
+            live.remove_pending_upload(id);
+        }
+    }
+
+    fn evict_loaded_image(&mut self, hash: &str) {
+        if let Self::Live(live) = self {
+            live.evict_loaded_image(hash);
+        }
+    }
+
+    fn is_local_preview(&self, hash: &str) -> bool {
+        match self {
+            Self::Offline(_) => false,
+            Self::Live(live) => live.is_local_preview(hash),
+        }
+    }
+
+    fn has_loaded_image(&self, hash: &str, full: bool) -> bool {
+        match self {
+            Self::Offline(_) => false,
+            Self::Live(live) => live.has_loaded_image(hash, full),
         }
     }
 }
@@ -325,6 +376,7 @@ struct DesktopApp {
     clicks: ClickTracker,
     native_input: bool,
     input_host: TextInputHost,
+    pending_dropped_files: Vec<PathBuf>,
     dirty: bool,
     next_deadline: Option<Instant>,
     fatal_error: Option<String>,
@@ -408,6 +460,7 @@ impl DesktopApp {
             clicks: ClickTracker::new(),
             native_input,
             input_host: TextInputHost::new(),
+            pending_dropped_files: Vec::new(),
             dirty: true,
             next_deadline: None,
             fatal_error: None,
@@ -443,6 +496,7 @@ impl DesktopApp {
             }
         }
         self.transport.execute(&mut self.app, intents);
+        self.drain_host_effects();
         if !followups.is_empty() {
             self.dispatch_ui_events(followups);
         }
@@ -453,8 +507,284 @@ impl DesktopApp {
 
     fn dispatch_ui_events(&mut self, events: Vec<UiEvent>) {
         for ev in events {
+            if let UiEvent::ComposerAttachmentRemoved { ref id } = ev {
+                self.transport.remove_pending_upload(id);
+            }
             let intents = self.app.dispatch_ui_event(ev);
             self.execute_intents(intents);
+        }
+    }
+
+    fn push_toast(&mut self, text: &str, tone: ToastTone) {
+        self.app.state.toast_action = None;
+        self.app.state.toast = Some(ToastMessage {
+            text: text.to_owned(),
+            tone,
+        });
+        self.dirty = true;
+    }
+
+    fn drain_host_effects(&mut self) {
+        loop {
+            let effects = self.transport.take_host_effects();
+            if effects.is_empty() {
+                break;
+            }
+            for eff in effects {
+                match eff {
+                    HostEffect::SetImageBgra {
+                        hash,
+                        width,
+                        height,
+                        bgra,
+                    } => {
+                        if let Ok(evicted) =
+                            self.renderer.set_image_bgra(&hash, width, height, &bgra)
+                        {
+                            if let Some(ev) = evicted {
+                                self.transport.evict_loaded_image(&ev);
+                            }
+                            self.renderer.invalidate_content_cache();
+                            self.dirty = true;
+                        }
+                    }
+                    HostEffect::RemoveImage { hash } => {
+                        self.renderer.remove_image(&hash);
+                    }
+                    HostEffect::CopyText { text } => {
+                        let _ = clipboard::write_clipboard_text(&text);
+                    }
+                    HostEffect::CopyImagePng { png_bytes } => {
+                        if !clipboard::write_clipboard_png(&png_bytes) {
+                            self.push_toast("Could not copy image to clipboard", ToastTone::Danger);
+                        }
+                    }
+                    HostEffect::PickAttachments => {
+                        let paths = file_drop::pick_attachments_panel();
+                        self.modifiers = ModifiersState::default();
+                        self.attach_local_paths(paths, false);
+                    }
+                    HostEffect::SaveFile { file_name, bytes } => {
+                        let res = file_drop::save_bytes_panel(&file_name, &bytes);
+                        self.modifiers = ModifiersState::default();
+                        if let Err(err) = res {
+                            self.push_toast(&err, ToastTone::Danger);
+                        }
+                    }
+                    HostEffect::OpenTarget {
+                        target_kind,
+                        target,
+                    } => {
+                        if let Err(err) = file_drop::open_target_native(&target_kind, &target) {
+                            self.push_toast(&err, ToastTone::Danger);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_local_paths(&mut self, paths: Vec<PathBuf>, is_paste: bool) {
+        let mut pending = Vec::new();
+        for path in paths {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > MAX_BLOB_BYTES as u64 {
+                self.push_toast(
+                    &format!("File exceeds 64 MiB limit: {}", path.display()),
+                    ToastTone::Danger,
+                );
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    let mime = image_io::mime_from_extension(&path).to_owned();
+                    pending.push(PendingUploadFile { name, mime, bytes });
+                }
+                Err(err) => {
+                    self.push_toast(
+                        &format!("Could not read {}: {err}", path.display()),
+                        ToastTone::Danger,
+                    );
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.transport
+                .attach_files(&mut self.app, pending, is_paste);
+            self.drain_host_effects();
+            self.dirty = true;
+        }
+    }
+
+    fn handle_paste(&mut self) {
+        match clipboard::read_clipboard() {
+            ClipboardContent::Files(paths) => self.attach_local_paths(paths, true),
+            ClipboardContent::ImagePng { bytes, file_name } => {
+                self.transport.attach_files(
+                    &mut self.app,
+                    vec![PendingUploadFile {
+                        name: file_name,
+                        mime: "image/png".to_owned(),
+                        bytes,
+                    }],
+                    true,
+                );
+                self.drain_host_effects();
+                self.dirty = true;
+            }
+            ClipboardContent::Text(text) => {
+                if self.native_input && self.input_host.has_active_input() {
+                    let evs = self.input_host.paste_text(&text, self.now_ms());
+                    self.dispatch_ui_events(evs);
+                    self.apply_ime_ops();
+                    self.dirty = true;
+                }
+            }
+            ClipboardContent::Empty => {}
+        }
+    }
+
+    fn process_dropped_files(&mut self) {
+        let paths = std::mem::take(&mut self.pending_dropped_files);
+        if paths.is_empty() {
+            return;
+        }
+        let clear = self
+            .app
+            .dispatch_ui_event(UiEvent::StageDragOver { active: false });
+        self.execute_intents(clear);
+        let option_held = self.modifiers.alt_key();
+        let workspace_drop_ready = self.app.workspace_editor.is_some()
+            || (self.app.state.nodes.is_empty() && self.app.team.is_none());
+        let session_cwd = self
+            .app
+            .state
+            .session
+            .as_ref()
+            .map(|s| PathBuf::from(&s.workspace_root))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        if paths.len() == 1
+            && let Some(single) = paths.first()
+        {
+            match file_drop::classify_drop(
+                single,
+                single.is_dir(),
+                option_held,
+                workspace_drop_ready,
+                session_cwd.as_deref(),
+            ) {
+                DropAction::SetWorkspaceDir(dir) => {
+                    if self.app.workspace_editor.is_some() {
+                        let evs = self
+                            .input_host
+                            .set_workspace_editor_text(&dir, self.now_ms());
+                        if evs.is_empty() {
+                            self.dispatch_ui_events(vec![UiEvent::EphemeralInput {
+                                id: "vf-ws-edit".to_owned(),
+                                purpose: "workspace".to_owned(),
+                                text: dir,
+                                is_composing: false,
+                            }]);
+                        } else {
+                            self.dispatch_ui_events(evs);
+                        }
+                        self.apply_ime_ops();
+                    } else if let Some(session) = &self.app.state.session {
+                        let expected_meta_rev = self
+                            .app
+                            .sessions
+                            .rows
+                            .iter()
+                            .find(|r| r.uid == session.uid)
+                            .map_or(1, |r| r.meta_rev);
+                        self.execute_intents(vec![ClientIntent::UpdateSession {
+                            session_uid: session.uid.clone(),
+                            expected_meta_rev,
+                            title: None,
+                            archived: None,
+                            cwd: Some(dir),
+                        }]);
+                    }
+                }
+                DropAction::InsertComposerText(token) => {
+                    let evs = self.input_host.insert_composer_token(&token, self.now_ms());
+                    self.dispatch_ui_events(evs);
+                    self.apply_ime_ops();
+                }
+                DropAction::UploadFiles(files) => self.attach_local_paths(files, false),
+                DropAction::Toast(msg) => self.push_toast(&msg, ToastTone::Default),
+            }
+            self.dirty = true;
+            return;
+        }
+
+        if option_held {
+            let now = self.now_ms();
+            for path in paths {
+                let token = file_drop::format_option_drop_token(&path, session_cwd.as_deref());
+                let evs = self.input_host.insert_composer_token(&token, now);
+                self.dispatch_ui_events(evs);
+            }
+            self.apply_ime_ops();
+            self.dirty = true;
+            return;
+        }
+
+        let mut upload_files = Vec::new();
+        let mut had_dir = false;
+        for path in paths {
+            if path.is_dir() {
+                had_dir = true;
+            } else {
+                upload_files.push(path);
+            }
+        }
+        if !upload_files.is_empty() {
+            self.attach_local_paths(upload_files, false);
+        } else if had_dir {
+            self.push_toast(
+                "Drop a folder on Launchpad to set workspace, or hold Option to insert its path",
+                ToastTone::Default,
+            );
+        }
+        self.dirty = true;
+    }
+
+    fn request_missing_scene_images(&mut self, frame: &RenderedAppFrame, dpr: f32) {
+        let mut needed = Vec::new();
+        let scan = frame
+            .scene
+            .commands
+            .iter()
+            .map(|c| (c, false))
+            .chain(frame.scene.overlay.iter().map(|c| (c, true)));
+        for (cmd, in_overlay) in scan {
+            if let DrawCommand::Image { hash, rect, .. } = cmd {
+                if !image_io::is_valid_blob_hash(hash) || self.transport.is_local_preview(hash) {
+                    continue;
+                }
+                let need_full =
+                    in_overlay || (rect.w.max(rect.h) * dpr > image_io::MAX_BITMAP_EDGE as f32);
+                let have_tex = self.renderer.has_image(hash);
+                if !have_tex || (need_full && !self.transport.has_loaded_image(hash, true)) {
+                    needed.push((hash.clone(), need_full));
+                }
+            }
+        }
+        if !needed.is_empty() {
+            self.transport.request_scene_images(&needed);
         }
     }
 
@@ -514,7 +844,7 @@ impl DesktopApp {
         } else {
             format!("{base}{entrypoint}?session={}", percent_encode(&sid))
         };
-        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+        let _ = file_drop::open_target_native("url", &url);
     }
 
     fn sync_clocks(&mut self) {
@@ -622,6 +952,7 @@ impl DesktopApp {
         }
         self.transport.flush_drafts(&mut self.app, false);
         self.transport.poll_turn_detail(&mut self.app);
+        self.request_missing_scene_images(&frame, dpr);
         self.last_hit_regions = frame.scene.hit_regions.clone();
         self.last_scene_cursor = frame.scene.cursor;
         let blink_ms = self
@@ -750,6 +1081,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 if self.transport.handle_event(&mut self.app, ev) {
                     self.dirty = true;
                 }
+                self.drain_host_effects();
             }
         }
     }
@@ -998,6 +1330,45 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         return;
                     }
                     let (sid, bid) = self.active_session_branch();
+                    if self.modifiers.super_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.shift_key()
+                        && !self.input_host.is_composing()
+                        && let Some(lower) = key_name.as_deref().map(str::to_ascii_lowercase)
+                    {
+                        match lower.as_str() {
+                            "c" => {
+                                if self.native_input
+                                    && let Some(selected) = self.input_host.copy_active_selection()
+                                {
+                                    let _ = clipboard::write_clipboard_text(&selected);
+                                    return;
+                                }
+                                let canvas_sel = self.app.selected_text();
+                                if !canvas_sel.is_empty() {
+                                    let _ = clipboard::write_clipboard_text(&canvas_sel);
+                                    return;
+                                }
+                            }
+                            "x" if self.native_input => {
+                                if let Some((selected, evs)) =
+                                    self.input_host.cut_active_selection(self.now_ms())
+                                {
+                                    let _ = clipboard::write_clipboard_text(&selected);
+                                    self.dispatch_ui_events(evs);
+                                    self.apply_ime_ops();
+                                    self.dirty = true;
+                                    return;
+                                }
+                            }
+                            "v" => {
+                                self.handle_paste();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if self.native_input && self.input_host.has_active_input() {
                         let now = self.now_ms();
                         let mods = KeyMods {
@@ -1073,6 +1444,24 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     }
                 }
             }
+            WindowEvent::HoveredFile(_) => {
+                let intents = self
+                    .app
+                    .dispatch_ui_event(UiEvent::StageDragOver { active: true });
+                self.execute_intents(intents);
+                self.dirty = true;
+            }
+            WindowEvent::HoveredFileCancelled => {
+                let intents = self
+                    .app
+                    .dispatch_ui_event(UiEvent::StageDragOver { active: false });
+                self.execute_intents(intents);
+                self.dirty = true;
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.pending_dropped_files.push(path);
+                self.dirty = true;
+            }
             WindowEvent::RedrawRequested => {
                 self.dirty = false;
                 self.render_now(false);
@@ -1085,6 +1474,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.pending_dropped_files.is_empty() {
+            self.process_dropped_files();
+        }
         if self.dirty {
             self.dirty = false;
             if let Some(window) = &self.window {

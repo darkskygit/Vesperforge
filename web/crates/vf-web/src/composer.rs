@@ -474,6 +474,12 @@ impl ComposerState {
         }
     }
 
+    pub fn has_attachment(&self, session_uid: &str, branch_id: &str, id: &str) -> bool {
+        self.drafts
+            .get(&(session_uid.to_owned(), branch_id.to_owned()))
+            .is_some_and(|d| d.attachments.iter().any(|a| a.id == id))
+    }
+
     pub fn clear_attachments(&mut self, session_uid: &str, branch_id: &str) {
         if let Some(d) = self
             .drafts

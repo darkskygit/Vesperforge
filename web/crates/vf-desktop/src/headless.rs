@@ -109,7 +109,7 @@ pub(crate) fn ensure_demo_images(
             && let Some((idx, w, h)) = crate::demo_assets::demo_image_info(hash)
         {
             let img = crate::demo_assets::generate_demo_image(idx, w, h);
-            renderer.set_image_bgra(hash, img.width, img.height, &img.bgra)?;
+            let _ = renderer.set_image_bgra(hash, img.width, img.height, &img.bgra)?;
         }
     }
     Ok(())

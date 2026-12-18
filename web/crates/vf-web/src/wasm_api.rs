@@ -296,7 +296,7 @@ impl WasmClient {
     }
 
     pub fn team_text_only(&self) -> bool {
-        self.app.team_preset().is_some()
+        self.app.team_text_only()
     }
 
     pub fn fail_team_create(&mut self, op: &str, message: &str) {
@@ -721,11 +721,7 @@ impl WasmClient {
 
     /// Returns the active canvas text selection for `Cmd+C` clipboard copy.
     pub fn selection_text(&self) -> String {
-        if self.app.detail_selection.has_selection() {
-            self.app.detail_selection.selected_text()
-        } else {
-            self.app.selection.selected_text()
-        }
+        self.app.selected_text()
     }
 
     /// Loads a deterministic 2026 visual-fixture state (`empty`, `active`,

@@ -31,7 +31,7 @@ use crate::metal_ctx::MetalContext;
 use crate::svg_path::{IconFill, PathOp, icon_spec, parse_svg_path};
 
 type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
-const MAX_IMAGES: usize = 16;
+const MAX_IMAGES: usize = 128;
 const MAX_MASKS: usize = 256;
 const MAX_MASK_DIM: u32 = 4096;
 
@@ -186,16 +186,17 @@ impl MetalRenderer {
         })
     }
 
-    /// Uploads or replaces a cached `BGRA8Unorm` image texture by content hash.
+    /// Uploads or replaces a cached `BGRA8Unorm` image texture by content hash, returning the
+    /// evicted cache key when LRU capacity is exceeded.
     pub fn set_image_bgra(
         &mut self,
         hash: &str,
         width: u32,
         height: u32,
         bgra: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         if width == 0 || height == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let tex = self.ctx.create_texture(
             width,
@@ -205,7 +206,7 @@ impl MetalRenderer {
         )?;
         self.ctx.upload_texture(&tex, width, height, 4, bgra);
         self.frame_tick = self.frame_tick.wrapping_add(1);
-        if self.images.len() >= MAX_IMAGES
+        let evicted = if self.images.len() >= MAX_IMAGES
             && !self.images.contains_key(hash)
             && let Some(evict) = self
                 .images
@@ -214,7 +215,10 @@ impl MetalRenderer {
                 .map(|(k, _)| k.clone())
         {
             self.images.remove(&evict);
-        }
+            Some(evict)
+        } else {
+            None
+        };
         self.images.insert(
             hash.to_owned(),
             CachedImage {
@@ -225,7 +229,13 @@ impl MetalRenderer {
             },
         );
         self.images_dirty = true;
-        Ok(())
+        Ok(evicted)
+    }
+
+    pub fn remove_image(&mut self, hash: &str) {
+        if self.images.remove(hash).is_some() {
+            self.images_dirty = true;
+        }
     }
 
     pub fn has_image(&self, hash: &str) -> bool {
