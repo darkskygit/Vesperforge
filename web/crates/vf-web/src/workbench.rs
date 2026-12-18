@@ -233,7 +233,7 @@ pub(crate) fn resolve_desktop_panes(
         };
     }
     let requested_right_w = if changes_maximized {
-        INSPECTOR_DEFAULT_W
+        inspector_w.clamp(INSPECTOR_DEFAULT_W, INSPECTOR_MAX_W)
     } else {
         inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
@@ -2106,6 +2106,8 @@ mod selection_tests {
             (960.0, true, true, true, 420.0, false, true, 608.0, 352.0),
             (900.0, true, true, true, 420.0, false, true, 548.0, 352.0),
             (700.0, false, true, true, 420.0, false, false, 348.0, 352.0),
+            (1100.0, true, true, true, 420.0, true, false, 516.0, 352.0),
+            (1100.0, true, true, true, 560.0, false, true, 748.0, 352.0),
         ];
         for (vw, want_rail, right_open, changes_max, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage) in cases {
             let layout = resolve_desktop_panes(vw, want_rail, right_open, false, changes_max, inspector_w);
@@ -2116,6 +2118,82 @@ mod selection_tests {
             assert_eq!(layout.stage_w, exp_stage, "vw={vw} max={changes_max} inspector_w={inspector_w}");
             assert!(layout.stage_w >= STAGE_MIN_W, "stage dropped below minimum at vw={vw} max={changes_max}");
         }
+    }
+
+    #[test]
+    fn every_sidebar_control_closes_a_blocking_right_pane_or_flips_the_rail() {
+        use crate::app::UiEvent;
+        use crate::inspector::RightStageMode;
+        let controls: [(&str, fn(&mut VfWebApp)); 3] = [
+            ("topbar", |app| {
+                app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+            }),
+            ("shortcut", |app| {
+                app.dispatch_ui_event(UiEvent::KeyDown {
+                    mod_primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    key: "b".to_owned(),
+                    repeat: false,
+                });
+            }),
+            ("host menu", |app| {
+                app.handle_hit_action("ring0:toggle_sidebar", "", &mut Vec::new());
+            }),
+        ];
+        // (vw, rail auto collapsed, right stage after, maximized after, rail override after)
+        let widths = [
+            (960.0, true, RightStageMode::Closed, false, Some(true)),
+            (1440.0, false, RightStageMode::Changes, true, Some(false)),
+        ];
+        for (name, toggle) in controls {
+            for (vw, collapsed, exp_stage, exp_max, exp_override) in widths.clone() {
+                let mut app = app(REPLY, 900.0);
+                app.set_reduced_motion(true);
+                app.rail_open_override = Some(true);
+                app.right_stage = RightStageMode::Changes;
+                app.inspector_maximized = true;
+                let frame = app.render_frame(vw, 900.0, 1.0);
+                assert_eq!(
+                    !frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
+                    collapsed,
+                    "{name} at {vw}",
+                );
+
+                toggle(&mut app);
+                assert_eq!(app.right_stage, exp_stage, "{name} at {vw}");
+                assert_eq!(app.inspector_maximized, exp_max, "{name} at {vw}");
+                assert_eq!(app.rail_open_override, exp_override, "{name} at {vw}");
+                let frame = app.render_frame(vw, 900.0, 1.0);
+                assert_eq!(
+                    frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
+                    exp_override == Some(true),
+                    "{name} at {vw}",
+                );
+
+                if collapsed {
+                    // Reopening Changes after a sidebar close matches reopening after `inspector:close`.
+                    app.handle_hit_action("topbar:changes", "", &mut Vec::new());
+                    assert_eq!(app.right_stage, RightStageMode::Changes, "{name} at {vw}");
+                    assert!(!app.inspector_maximized, "{name} at {vw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_from_a_maximized_pane_starts_at_the_drawn_width() {
+        use crate::inspector::RightStageMode;
+        let mut app = app(REPLY, 900.0);
+        app.set_reduced_motion(true);
+        app.rail_open_override = Some(true);
+        app.right_stage = RightStageMode::Changes;
+        app.inspector_w = 420.0;
+        app.inspector_maximized = true;
+        app.render_frame(1100.0, 900.0, 1.0);
+        app.handle_hit_action("inspector:resize", "", &mut Vec::new());
+        assert_eq!(app.inspector_drag.map(|(_, start_w)| start_w), Some(516.0));
     }
 
     #[test]

@@ -5686,24 +5686,56 @@ impl VfWebApp {
     }
 
     /// Shows or hides the session sidebar: docked on a wide viewport, as a drawer otherwise.
+    /// Every sidebar control (top bar button, shortcut and host menu) calls this one function.
     fn toggle_sidebar_left(&mut self) {
-        if self.last_viewport.0 >= crate::tokens::NARROW_BREAKPOINT {
-            let current = self.rail_open_override.unwrap_or_else(|| {
+        let vw = self.last_viewport.0;
+        if vw < crate::tokens::NARROW_BREAKPOINT {
+            self.panels.drawer_left_open = !self.panels.drawer_left_open;
+            if self.panels.drawer_left_open && self.right_stage.is_drawer() {
+                self.close_right_stage();
+            }
+            return;
+        }
+        let right_open = self.global.route.is_none() && self.right_stage.is_drawer();
+        let plugin_panel = self.global.route.is_none()
+            && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
+        let panes = crate::workbench::resolve_desktop_panes(
+            vw,
+            true,
+            right_open,
+            plugin_panel && self.plugin_views.full_stage,
+            !plugin_panel && self.inspector_maximized,
+            self.inspector_w,
+        );
+        let open = if panes.rail_auto_collapsed {
+            // The right pane holds the space the rail needs, so close it instead of a silent flip.
+            self.close_right_stage();
+            true
+        } else {
+            !self.rail_open_override.unwrap_or_else(|| {
                 self.global.route.is_some() || !crate::rail::should_auto_collapse_rail(
                     &self.sessions,
                     self.team.is_some(),
                     self.active_rail_uid(),
-                    self.last_viewport.0,
+                    vw,
                 )
-            });
-            self.rail_open_override = Some(!current);
-            self.panels.sidebar_left = !current;
+            })
+        };
+        self.rail_open_override = Some(open);
+        self.panels.sidebar_left = open;
+    }
+
+    /// Closes the Right Stage and drops its maximized state, scroll and transient menus.
+    fn close_right_stage(&mut self) {
+        if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
+            self.plugin_views.full_stage = false;
         } else {
-            self.panels.drawer_left_open = !self.panels.drawer_left_open;
-            if self.panels.drawer_left_open && self.right_stage.is_drawer() {
-                self.right_stage = crate::inspector::RightStageMode::Closed;
-            }
+            self.inspector_maximized = false;
         }
+        self.save_plugin_scroll();
+        self.right_stage = crate::inspector::RightStageMode::Closed;
+        self.peek_stream = None;
+        self.file_action_menu = None;
     }
 
     /// Shows or hides the on-demand Right Stage (`Changes` / `Closed`).

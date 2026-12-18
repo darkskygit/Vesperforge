@@ -97,44 +97,7 @@ impl VfWebApp {
             return true;
         }
         if action == "topbar:sidebar" {
-            let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
-            if narrow {
-                self.panels.drawer_left_open = !self.panels.drawer_left_open;
-                if self.panels.drawer_left_open && self.right_stage.is_drawer() {
-                    self.right_stage = crate::inspector::RightStageMode::Closed;
-                }
-            } else {
-                let right_open = self.global.route.is_none() && self.right_stage.is_drawer();
-                let plugin_panel = self.global.route.is_none()
-                    && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
-                let plugin_full = plugin_panel && self.plugin_views.full_stage;
-                let changes_maximized = !plugin_panel && self.inspector_maximized;
-                let panes = crate::workbench::resolve_desktop_panes(
-                    self.last_viewport.0,
-                    true,
-                    right_open,
-                    plugin_full,
-                    changes_maximized,
-                    self.inspector_w,
-                );
-                if panes.rail_auto_collapsed {
-                    self.save_plugin_scroll();
-                    self.right_stage = crate::inspector::RightStageMode::Closed;
-                    self.peek_stream = None;
-                    self.file_action_menu = None;
-                    self.rail_open_override = Some(true);
-                } else {
-                    let current = self.rail_open_override.unwrap_or_else(|| {
-                        !crate::rail::should_auto_collapse_rail(
-                            &self.sessions,
-                            self.team.is_some(),
-                            self.state.session.as_ref().map(|s| s.uid.as_str()),
-                            self.last_viewport.0,
-                        )
-                    });
-                    self.rail_open_override = Some(!current);
-                }
-            }
+            self.toggle_sidebar_left();
             return true;
         }
         if action == "topbar:cmdk" {
@@ -202,15 +165,7 @@ impl VfWebApp {
             return true;
         }
         if action == "inspector:close" || action == "inspector:scrim" {
-            if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
-                self.plugin_views.full_stage = false;
-            } else {
-                self.inspector_maximized = false;
-            }
-            self.save_plugin_scroll();
-            self.right_stage = crate::inspector::RightStageMode::Closed;
-            self.peek_stream = None;
-            self.file_action_menu = None;
+            self.close_right_stage();
             return true;
         }
         if action == "inspector:maximize" {
@@ -2219,7 +2174,15 @@ impl VfWebApp {
                     .as_ref()
                     .and_then(|f| f.hit_regions.iter().find(|r| r.action == "inspector:resize"))
                     .map_or(0.0, |r| r.rect.x + r.rect.w * 0.5);
-                self.inspector_drag = Some((x, self.inspector_w));
+                // A maximized pane is wider than `inspector_w`, so start from the drawn width.
+                let start_w = if self.inspector_maximized
+                    && !matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. })
+                {
+                    (self.last_viewport.0 - x).clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W)
+                } else {
+                    self.inspector_w
+                };
+                self.inspector_drag = Some((x, start_w));
             }
             "team:copy_patch" => {
                 let loaded = self.team.as_ref().and_then(|team| {
