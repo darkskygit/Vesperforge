@@ -85,6 +85,7 @@ impl Plan {
     pub const C_QWEN_DFLASH_QMM: Self = Self(1 << 7);
     pub const C_VERIFY_NAX_QMV: Self = Self(1 << 20);
     pub const C_VERIFY_NAX_SDPA: Self = Self(1 << 21);
+    /// Metal 4 NAX sparse attention for compatible DeepSeek prefill chunks of at least 16 rows.
     pub const C_DS41_PREFILL: Self = Self(1 << 22);
     /// Affine NAX verify projections for weights with groups of 32, such as repacked GGUF
     /// tensors. `C_VERIFY_NAX_QMV` covers groups of 64 and 128. Only an explicit candidate sets it.
@@ -350,7 +351,7 @@ pub struct Certification {
 }
 
 /// Version of the certification table. Bump it when certification changes.
-pub const CERTIFICATION_VERSION: u32 = 8;
+pub const CERTIFICATION_VERSION: u32 = 9;
 
 const QWEN27_DFLASH2_QMV_RECEIPT_SHA256: &str =
     "f2c931701804f8e97a00ecd501f47383e8c008f397143582d9c7a9c11fcf8281";
@@ -366,7 +367,10 @@ const QWEN27_DFLASH2_QMV_RECEIPT_SHA256: &str =
 /// an exception for one to four greedy lanes on Qwen3.8-27B at every context length on NAX GPUs,
 /// including external DFlash2 verification. One eligible external Qwen27 lane also uses
 /// `C_VERIFY_NAX_QMV` for eight-row verification.
-/// `--precision exact`, sampled or constrained lanes and GPUs without NAX keep `Plan::EXACT`.
+/// DeepSeek-V4.1 uses `C_DS41_PREFILL` for compatible sparse attention in prefill chunks
+/// of at least 16 rows on NAX GPUs. Its decode plan stays exact.
+/// `--precision exact` and GPUs without NAX keep exact kernels. Sampled and constrained
+/// lanes keep exact decode kernels.
 pub const AUTO_CERTIFIED: &[Certification] = &[
     Certification {
         model: ModelKind::Qwen27,
@@ -407,6 +411,14 @@ pub const AUTO_CERTIFIED: &[Certification] = &[
         external_draft: true,
         plan: Plan::C_VERIFY_NAX_QMV,
         receipt_sha256: QWEN27_DFLASH2_QMV_RECEIPT_SHA256,
+    },
+    Certification {
+        model: ModelKind::DeepSeek41,
+        buckets: (0, 5),
+        widths: (1, usize::MAX),
+        external_draft: false,
+        plan: Plan::C_DS41_PREFILL,
+        receipt_sha256: "935e42ed7669082dfc9da1c18910422a9d865b002965f2c54fb0d0b6ef032f61",
     },
 ];
 
@@ -519,13 +531,14 @@ pub fn effective_decode_plans(plans: &[Plan]) -> Vec<Plan> {
     effective_decode_plans_with_nax_guard(plans, |_| false)
 }
 
-/// Normalize scheduled lanes before partitioning, keeping explicit NAX candidates active.
+/// Group DeepSeek lanes independently of sparse prefill while keeping explicit NAX decode candidates active.
 pub fn effective_decode_plans_with_nax_guard(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
     plans.iter().enumerate().map(|(lane, &plan)| {
+        let plan = plan.without(Plan::C_DS41_PREFILL);
         if plan.intersects(Plan::C_QWEN_WIDE_M4 | Plan::C_VERIFY_NAX_QMV) {
-            let matching = plans.iter().filter(|&&other| other == plan).count();
+            let matching = plans.iter().filter(|&&other| other.without(Plan::C_DS41_PREFILL) == plan).count();
             plan.for_active_decode_width(matching, guard_nax(lane))
         } else {
             plan
@@ -1032,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek41_sparse_nax_plan_is_explicit_and_prefill_only() {
+    fn deepseek41_sparse_nax_plan_is_certified_for_prefill_only() {
         let plan = Plan::C_DS41_PREFILL;
         assert_eq!(plan.bits(), 1 << 22);
         assert!(Plan::C_MASK.contains(plan));
@@ -1041,9 +1054,17 @@ mod tests {
         assert_eq!(plan.for_prefill(), plan);
         assert_eq!(plan.for_decode(), Plan::EXACT);
         assert_eq!(parse_candidate_plan_override(Some("C_DS41_PREFILL")), Ok(Some(plan)));
-        for width in 1..=4 {
+        assert_eq!(effective_decode_plans(&[plan, Plan::EXACT]), [Plan::EXACT; 2]);
+        let verify = Plan::C_DS41_VERIFY_NAX;
+        assert_eq!(effective_decode_plans(&[plan | verify, verify]), [verify; 2]);
+        for width in [1, 2, 4, 16, 32, 33, usize::MAX] {
             for context in CONTEXT_BUCKETS {
-                assert_eq!(auto_plan_for(ModelKind::DeepSeek41, context, width), Plan::EXACT);
+                assert_eq!(auto_plan_for(ModelKind::DeepSeek41, context, width), plan);
+                for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
+                    let expected = if mode == PrecisionMode::Exact { Plan::EXACT } else { plan };
+                    assert_eq!(resolve_with_candidate(mode, ModelKind::DeepSeek41, context, width, false, None), expected);
+                    assert_eq!(resolve_with_candidate(mode, ModelKind::DeepSeek41, context, width, true, None), Plan::EXACT);
+                }
             }
         }
     }
@@ -1084,8 +1105,6 @@ mod tests {
         for context in [1, 8192, 65_536, 262_145, 1_048_576] {
             for width in [1, 2, 4, 32] {
                 for draft in [false, true] {
-                    assert_eq!(resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, draft, None), Plan::EXACT);
-                    assert_eq!(resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, draft, None), Plan::EXACT);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Auto, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Fast, ModelKind::DeepSeek41, context, width, draft, Some(plan)), plan);
                     assert_eq!(resolve_with_candidate(PrecisionMode::Exact, ModelKind::DeepSeek41, context, width, draft, Some(plan)), Plan::EXACT);
@@ -1168,13 +1187,14 @@ mod tests {
     #[test]
     fn certified_tables_match_gate_receipts() {
         use ModelKind::*;
-        assert_eq!(CERTIFICATION_VERSION, 8);
+        assert_eq!(CERTIFICATION_VERSION, 9);
         let receipts = [
             (Qwen27, false, Plan::C_VERIFY_NAX_QMV, "01bfbf08278ea7887cfcd1116610c514839181186320c0de6eba7e50bde1164e"),
             (Qwen4Moe35B, false, Plan::C_VERIFY_NAX_QMV, "1b9f60cd4d1b458fd84ad6b54f86e10f229eea9983c588b7b5f9fad96491638c"),
             (Qwen27, false, Plan::C_VERIFY_NAX_SDPA, "96edf7e2453839233ff1f3dafd80608eac935f27f2481e960a7e55a30c9b7ac8"),
             (Qwen27, true, Plan::C_VERIFY_NAX_SDPA, "1f4acc9fa28d2704fb7cebfb22e76b64e5a0d9a1977d515ad8fbebe62579acfa"),
             (Qwen27, true, Plan::C_VERIFY_NAX_QMV, "f2c931701804f8e97a00ecd501f47383e8c008f397143582d9c7a9c11fcf8281"),
+            (DeepSeek41, false, Plan::C_DS41_PREFILL, "935e42ed7669082dfc9da1c18910422a9d865b002965f2c54fb0d0b6ef032f61"),
         ];
         assert_eq!(AUTO_CERTIFIED.len(), receipts.len());
         assert!(FAST_CERTIFIED.is_empty());
@@ -1310,8 +1330,6 @@ mod tests {
         assert_eq!(plan.names(), ["C_TF32_PREFILL", "W_HOT_HI6"]);
         assert_eq!(format!("{:?}", Plan::EXACT), "Plan::EXACT");
         assert_eq!(serde_json::to_string(&plan).unwrap(), "4097");
-        assert_eq!(resolve(PrecisionMode::Auto, ModelKind::DeepSeek41, 204_800, 4), Plan::EXACT);
-        assert_eq!(resolve(PrecisionMode::Fast, ModelKind::DeepSeek41, 204_800, 4), Plan::EXACT);
     }
 
     #[test]

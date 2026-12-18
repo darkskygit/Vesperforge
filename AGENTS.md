@@ -57,20 +57,21 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 ### Exact by default
 
 - `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
-  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The exceptions
-  are the `AUTO_CERTIFIED` plans `C_VERIFY_NAX_QMV` and `C_VERIFY_NAX_SDPA`. Two to four greedy lanes on Qwen3.8-27B
+  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The decode
+  exceptions are the `AUTO_CERTIFIED` plans `C_VERIFY_NAX_QMV` and `C_VERIFY_NAX_SDPA`. Two to four greedy lanes on Qwen3.8-27B
   or Qwen4-35B-A3B use affine NAX decode projections (`C_VERIFY_NAX_QMV`), and one to four greedy lanes on Qwen3.8-27B
   use Metal 4 NAX 4-SG Split-D BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) at every context length on NAX GPUs.
   Native `2W` MTP and external DFlash2 verification both support this attention route (`docs/runtime.md`).
   A single greedy Qwen3.8-27B lane with a Q4 DFlash2 draft that supplies eight rows and supported affine target
   projections also uses `C_VERIFY_NAX_QMV` for eight-row verification.
   A fused kernel enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows
-  `0 ULP` against the stock MLX graph, with six approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
+  `0 ULP` against the stock MLX graph, with seven approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
   stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
   `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
   `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), Ling-3.2 fused Metal kernels, ERNIE-5.5
-  prefill kernels (`Plan::C_ERNIE55_PREFILL`), affine NAX decode projections for Qwen3.8-27B and Qwen4-35B-A3B
+  prefill kernels (`Plan::C_ERNIE55_PREFILL`), DeepSeek-V4.1 sparse prefill attention
+  (`Plan::C_DS41_PREFILL`), affine NAX decode projections for Qwen3.8-27B and Qwen4-35B-A3B
   (`Plan::C_VERIFY_NAX_QMV`), and Metal 4 NAX 4-SG Split-D BF16 decode SDPA for Qwen3.8-27B (`Plan::C_VERIFY_NAX_SDPA`).
   Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
   `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
@@ -85,7 +86,10 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   against the FP32 reference within tolerance, with structural rollback and width parity, native MTP parity or
   external DFlash2 verification, and a paired session benchmark without accuracy loss. `--precision exact`,
   sampled or constrained lanes, Qwen4-35B-A3B at `W = 1` and GPUs without NAX keep bit-exact paths.
-  Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
+  DeepSeek-V4.1 uses `AUTO_CERTIFIED` `C_DS41_PREFILL` for compatible sparse attention
+  on NAX GPUs with at least 16 rows per prefill chunk. The kernel matches the FP32
+  reference within tolerance. Decode, shorter chunks and `--precision exact` use
+  exact kernels. Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

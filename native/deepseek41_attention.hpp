@@ -2940,7 +2940,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
     std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
     Array params(std::move(pbuf), {9}, mx::int32);
 
-    if (nax_prefill && seqlen >= 1 && num_heads % 16 == 0 && head_dim == 512 &&
+    if (nax_prefill && seqlen >= 16 && num_heads % 16 == 0 && head_dim == 512 &&
         swa_gs == 32 && global_gs == 16 &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
         static const auto nax_kernel = vf::metal_kernel(

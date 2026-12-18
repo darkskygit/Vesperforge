@@ -327,7 +327,7 @@ pub enum Action {
     Record,
     /// Roll back to the exact frontier and rerun with `Plan::EXACT`.
     Rewind,
-    /// Visible output already streamed: keep it and mark the receipt.
+    /// Keep the output and mark the receipt when rollback is unavailable.
     Recommend,
     /// The token bucket is empty: keep going and mark `fallback_suppressed`.
     Suppress,
@@ -340,8 +340,8 @@ pub struct LaneFacts {
     pub lossy: bool,
     /// The lane already used its single attempt (it is an exact rerun).
     pub rerun: bool,
-    /// A visible token was already streamed.
-    pub visible: bool,
+    /// The exact frontier is available and no visible output has been sent.
+    pub can_rewind: bool,
     /// GPU seconds a rerun from the frontier would cost.
     pub rerun_cost: f64,
 }
@@ -418,7 +418,7 @@ impl Sentinel {
         if !active || !lane.lossy || lane.rerun {
             return Action::Record;
         }
-        if lane.visible {
+        if !lane.can_rewind {
             stats.recommended += 1;
             return Action::Recommend;
         }
@@ -766,7 +766,7 @@ mod tests {
     }
 
     fn lane(lossy: bool, rerun: bool, visible: bool) -> LaneFacts {
-        LaneFacts { lossy, rerun, visible, rerun_cost: 1.0 }
+        LaneFacts { lossy, rerun, can_rewind: !visible, rerun_cost: 1.0 }
     }
 
     #[test]

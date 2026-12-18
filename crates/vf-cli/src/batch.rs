@@ -1956,7 +1956,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         let facts = LaneFacts {
             lossy: lane.has_lossy_state(),
             rerun: lane.guard.rewound_for.is_some(),
-            visible: lane.guard.visible_stream.visible(),
+            can_rewind: lane.guard.frontier.is_some() && !lane.guard.visible_stream.visible(),
             rerun_cost: lane.decode_seconds,
         };
         match self.sentinel.decide(trigger, facts, ready_at.as_secs_f64()) {
@@ -1967,23 +1967,6 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             }
             Action::Suppress => {
                 lane.guard.fallback_suppressed = true;
-                Ok(false)
-            }
-            Action::Rewind if lane.guard.frontier.is_none() => {
-                // No exact frontier to return to: keep the output and say so. A streamed lane
-                // that already sent events gets an advisory; the sent stream is never altered.
-                lane.guard.fallback_recommended = true;
-                if lane.core.stream && lane.core.sealed {
-                    let event = SemanticEvent::SentinelRewind {
-                        from_position: (lane.input_tokens + lane.generation.ids.len()) as u64,
-                        to_position: lane.input_tokens as u64,
-                        reason: serde_json::to_value(trigger).ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_else(|| format!("{trigger:?}")),
-                    };
-                    let lane = slots[slot].as_mut().expect("active slot");
-                    self.send_events(&lane.id, &mut lane.core, vec![event])?;
-                }
                 Ok(false)
             }
             Action::Rewind => {
@@ -2989,9 +2972,15 @@ fn prefill_cohort<'model>(
             && !lane.core.special
             && continuing_cohort.is_none_or(|id| lane.session.prefill_cohort_id() == Some(id))
             && (!exact_cones_full || lane.session.prefill_cohort_id().is_some())
-            && plan.is_none_or(|plan| plan == lane.plan.for_prefill())
         {
             let lane_plan = lane.plan.for_prefill();
+            if plan.is_some_and(|plan| plan != lane_plan) {
+                // Keep the earlier slot ahead of later slots that may refill first.
+                if wide_deepseek {
+                    break;
+                }
+                continue;
+            }
             let exact = lane.session.precision_mode() == PrecisionMode::Exact;
             if let Err(error) = lane.capture_snapshot() {
                 run.recover_prefill(&mut slots[slot], error)?;
@@ -4860,6 +4849,63 @@ mod tests {
         for visible in [false, true] {
             check_nax_mtp_nonfinite(MtpNonfiniteRun { visible, keep_frontier: visible, exact_replay: false });
         }
+    }
+
+    #[test]
+    fn sentinel_active_recommends_without_spending_budget_for_prefill_only_loss() {
+        let fixture = bailing_fixture::session_fixture("batch-sentinel-prefill", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let chat = Chat::load(fixture.root()).unwrap();
+        let mut output = Vec::new();
+        let mut run = Run {
+            observer: &mut (),
+            chat: &chat,
+            core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
+            output: &mut output, comparison: None, token_sink: None,
+            observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(1),
+            sentinel: Sentinel::with_bucket(SentinelMode::Active, sentinel::TokenBucket::new(0.0, 1.0)),
+            rotation: Rotation::default(), retired: Retired::default(),
+            noted_lane_draft_disabled: false, noted_wide_draft: false,
+        };
+        let request = serde_json::from_value(json!({
+            "id": "prefill-only",
+            "prompt_ids": [1, 3, 7],
+            "contract": "json",
+        })).unwrap();
+        let mut lane = admit(
+            &model, &chat, &run.core, request, 64, Duration::ZERO, 0,
+            (PrecisionMode::Auto, PrecisionMode::Auto), 1, (None, None), None, None, false, false, SentinelMode::Active,
+        ).unwrap();
+        assert_eq!(lane.plan, Plan::C_BAILING_PREFILL);
+        assert_eq!(lane.plan.for_decode(), Plan::EXACT);
+        assert!(lane.session.prefill_step_greedy().unwrap().is_some());
+        if let Some(cfg) = lane.core.parser_cfg.as_mut() {
+            cfg.starts_in_reasoning = true;
+        }
+        lane.core.restart(&chat, &[]).unwrap();
+        let mut slots = [Some(lane)];
+        assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
+        let lane = slots[0].as_mut().unwrap();
+        assert!(lane.guard.frontier.is_none());
+        assert!(!lane.guard.visible_stream.visible());
+        lane.decode_seconds = 0.75;
+        let budget = run.sentinel.summary(0.0, None)["bucket_available_seconds"].clone();
+        assert!(!run.accept(&mut slots, 0, chat.eos_token_ids[0], None, Duration::ZERO).unwrap());
+        assert!(slots[0].is_none());
+
+        let summary = run.sentinel.summary(0.0, None);
+        assert_eq!(summary["triggers"]["contract"]["triggered"], 1);
+        assert_eq!(summary["triggers"]["contract"]["recommended"], 1);
+        assert_eq!(summary["triggers"]["contract"]["rewound"], 0);
+        assert_eq!(summary["rerun_gpu_seconds"], 0.0);
+        assert_eq!(summary["bucket_available_seconds"], budget);
+        let row: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(row["id"], "prefill-only");
+        assert_eq!(row["stop_reason"], "eos");
+        assert_eq!(row["output"]["content"], "");
+        assert_eq!(row["fallback_recommended"], true);
+        assert!(row.get("fallback").is_none());
     }
 
     #[test]

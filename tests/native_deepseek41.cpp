@@ -3186,18 +3186,29 @@ void test_sparse_nax_prefill() {
             synth_array({1, dim}, mx::bfloat16, 8107u, 0.5f), global_gs);
         const auto indices = mx::zeros({max_rows, 1}, mx::int32);
         for (bool has_global : {false, true}) {
-            const auto attend = [&](const Array& queries, const Array& selected, int pos) {
+            const auto attend = [&](const Array& queries, const Array& selected, int pos, bool nax) {
                 return sparse_attn_gpu(queries, swa, global, selected, sink, pos, window, ring,
-                                       0, 0, false, has_global, swa_gs, global_gs, false, true);
+                                       0, 0, false, has_global, swa_gs, global_gs, false, nax);
             };
-            for (int seq : {17, 31, 33}) {
+            for (int rows = 1; rows < 16; ++rows) {
+                const auto before = calls();
+                const auto queries = mx::slice(q, {split, 0, 0}, {split + rows, heads, dim});
+                const auto selected = mx::slice(indices, {split, 0}, {split + rows, 1});
+                const auto exact = attend(queries, selected, split, false);
+                const auto candidate = attend(queries, selected, split, true);
+                const auto label = std::string(has_global ? "SWA and global tail" : "SWA only tail")
+                    + " rows=" + std::to_string(rows);
+                require_true(compare_exact_bf16(exact, candidate, label).equal, label + " exact fallback");
+                require_true(calls() == before, label + " must use the exact kernel");
+            }
+            for (int seq : {32, 33}) {
                 const auto before = calls();
                 auto whole = attend(mx::slice(q, {0, 0, 0}, {seq, heads, dim}),
-                                    mx::slice(indices, {0, 0}, {seq, 1}), 0);
+                                    mx::slice(indices, {0, 0}, {seq, 1}), 0, true);
                 auto front = attend(mx::slice(q, {0, 0, 0}, {split, heads, dim}),
-                                    mx::slice(indices, {0, 0}, {split, 1}), 0);
+                                    mx::slice(indices, {0, 0}, {split, 1}), 0, true);
                 auto tail = attend(mx::slice(q, {split, 0, 0}, {seq, heads, dim}),
-                                   mx::slice(indices, {split, 0}, {seq, 1}), split);
+                                   mx::slice(indices, {split, 0}, {seq, 1}), split, true);
                 const auto label = std::string(has_global ? "initial SWA and global" : "initial SWA only")
                     + " rows=" + std::to_string(seq);
                 require_true(compare_exact_bf16(whole, mx::concatenate({front, tail}, 0), label).equal,

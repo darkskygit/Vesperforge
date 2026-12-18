@@ -44,11 +44,16 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    projections also uses `C_VERIFY_NAX_QMV` for eight-row verification. Under
    `--precision auto`, concurrent streams (`W > 1`) share ragged cohort
    prefill tails and preserve exact batched decode outside these routes.
+   DeepSeek-V4.1 without an external draft uses `Plan::C_DS41_PREFILL` at every
+   context length and width. On NAX GPUs the plan uses compatible sparse
+   attention kernels for prefill chunks of at least 16 rows. The kernels
+   qualify as a named FP32 reference tolerance exception. Shorter chunks
+   and decode keep exact kernels.
    Sampled or constrained streams, Qwen4 MoE at width one and GPUs without
    NAX use `Plan::EXACT` on these models. Flash Next uses exact decode by
    default and uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
    Use `--precision exact` to guarantee identical output across widths. Every
-   other model, context length and batch width runs bit-exact (`0 ULP`) fused kernels under `--precision auto`, with six
+   other model, context length and batch width runs bit-exact (`0 ULP`) fused kernels under `--precision auto`, with seven
    approved exceptions: QSA
    sparse prefill attention on NAX and non-NAX GPUs keeps bit-exact block
    selection and chunk/cohort self-consistency while verifying attention output
@@ -64,7 +69,8 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    4-SG Split-D prefill attention and `BF16` absorbed MLA matmul in `auto` and
    `fast` verified within tolerance against the `FP32` reference (while
    `--precision exact`, single-row and batched decode, and DSpark verification
-   keep bit-exact `FP32`/reference paths), `C_VERIFY_NAX_QMV` affine NAX
+   keep bit-exact `FP32`/reference paths), DeepSeek-V4.1 sparse prefill
+   attention (`Plan::C_DS41_PREFILL`), `C_VERIFY_NAX_QMV` affine NAX
    decode projections on `Qwen3.8-27B` and `Qwen4-35B-A3B` verify against the
    `FP32` reference within tolerance for two to four greedy streams on NAX
    GPUs and for eligible single-stream Qwen3.8-27B DFlash2 eight-row verification.
