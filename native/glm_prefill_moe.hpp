@@ -448,7 +448,7 @@ inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packe
 // padding. GLM-5.3 at 4,096 cohort rows routes 32,768 rows over 288 experts
 // (113.8 per expert), which takes 128-row segmented tiles with 128-deep K steps.
 struct Plan {
-    int sched; // 0: segmented (seg), 1: double-buffered 64-deep (db)
+    int sched; // 0: segmented (seg), 1: double-buffered 64-deep (db), 2/3: single-buffered pipelined 16-row SG (sb)
     int bm;
     int bk;
     int gx;
@@ -574,14 +574,14 @@ inline Tiles down_tiles_for(const Array& sorted_ids, int experts, const Tiles& g
     return scan_tiles(sorted_ids, experts, down_plan);
 }
 
-inline constexpr int seg_wm(int bm) {
-    return bm / (bm <= 32 ? 16 : 32);
+inline constexpr int seg_wm(int bm, int sched = 0) {
+    return bm / ((bm <= 32 || sched == 2 || sched == 3) ? 16 : 32);
 }
 
 inline std::tuple<int, int, int> seg_grid(const Tiles& tiles, int n) {
     const int n_cols = (n + 63) / 64;
     const auto& plan = tiles.plan;
-    const int wm = seg_wm(plan.bm);
+    const int wm = seg_wm(plan.bm, plan.sched);
     if (plan.gx) {
         const int groups = (tiles.max_tiles + plan.gx - 1) / plan.gx;
         return {plan.gx * 32, groups * n_cols * 2, wm};
@@ -608,7 +608,7 @@ inline Array seg_gate_up(const Array& tokens, const Packed& gate, const Packed& 
         {tokens, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
          tiles.tiles, tiles.count, Array({n, k}), mx::reshape(Array(limit, tokens.dtype()), {1}, stream),
          row_map},
-        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm)},
+        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm, plan.sched)},
         {{"T", tokens.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 2}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}},
@@ -630,7 +630,7 @@ inline Array seg_down(const Array& activated, const Packed& down, const Tiles& t
     return project(
         {mx::contiguous(activated, false, stream), down.weight, down.scales, down.biases,
          tiles.tiles, tiles.count, Array({n, k})},
-        {{routes, 1, n}}, {activated.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm)},
+        {{routes, 1, n}}, {activated.dtype()}, {gx, gy, gz}, {32, 2, seg_wm(plan.bm, plan.sched)},
         {{"T", activated.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
          {"ALIGN_N", n % 64 == 0}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm},
          {"BK", plan.bk}, {"GX", plan.gx}, {"PAD", plan.pad}},
@@ -909,7 +909,8 @@ inline bool seg_available(Plan plan, int group = 64) {
 }
 
 inline std::string plan_name(Plan plan) {
-    return std::string(plan.sched == 0 ? "seg" : "db") + std::to_string(plan.bm);
+    const char* prefix = plan.sched == 0 ? "seg" : (plan.sched == 1 ? "db" : "sb");
+    return std::string(prefix) + std::to_string(plan.bm);
 }
 
 // Routed experts of the sorted prefill MoE. The gate/up and down projections

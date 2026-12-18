@@ -99,12 +99,19 @@ inline constexpr Plan plan_for() {
     return {1, 32, 64, 4, 0};
 }
 
+inline constexpr Plan plan_for_prefill() {
+    return {2, 64, 128, 4, 0};
+}
+
 inline constexpr Plan plan_for_wide() {
-    return {1, 64, 64, 4, 0};
+    return {3, 64, 128, 4, 0};
 }
 
 inline constexpr Plan plan_for(int routes, int experts) {
-    return experts > 0 && routes > 32 * experts ? plan_for_wide() : plan_for();
+    if (experts <= 0 || routes < 16 * experts) {
+        return plan_for();
+    }
+    return routes > 32 * experts ? plan_for_wide() : plan_for_prefill();
 }
 
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
@@ -124,7 +131,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
          up.weight, up.scales, up.biases, tiles.tiles, tiles.count, Array({inner * 2, k}),
          mx::reshape(Array(limit, mx::float32), {1}, stream), row_map,
          mx::contiguous(row_w, false, stream)},
-        {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, gp::seg_wm(plan.bm)},
+        {{routes, 1, inner}}, {tokens.dtype()}, grid, {32, 2, gp::seg_wm(plan.bm, plan.sched)},
         {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 4}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}}, std::nullopt, false, stream)[0];
@@ -468,7 +475,7 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
     if (const auto b = banks(weights, prefix, hidden, limit)) {
         experts = b->shape.experts;
         const auto d = down_bank(weights, prefix, hidden, b->shape.experts, b->shape.inner, true);
-        for (const Plan plan : {plan_for(), plan_for_wide()}) {
+        for (const Plan plan : {plan_for(), plan_for_prefill(), plan_for_wide()}) {
             (void)qualify(plan, b->shape);
             if (d) {
                 (void)qualify_down(plan, {hidden, b->shape.inner, b->shape.experts, d->second});
@@ -483,7 +490,7 @@ inline void prewarm(const Weights& weights, const std::string& prefix, int hidde
                 experts = w.shape(0);
                 const int inner = s.shape(2) * group;
                 if (const auto d = down_bank(weights, prefix, hidden, experts, inner, true)) {
-                    for (const Plan plan : {plan_for(), plan_for_wide()}) {
+                    for (const Plan plan : {plan_for(), plan_for_prefill(), plan_for_wide()}) {
                         (void)qualify_down(plan, {hidden, inner, experts, d->second});
                     }
                 }

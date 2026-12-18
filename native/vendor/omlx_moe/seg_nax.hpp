@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from installed oMLX 0.8.4, omlx/patches/m5_gather_qmm_nax.py.
 // Source SHA-256 a5ca8e9fdffd3a586554c648c4b6cb49e51a244c05e985ecbe112370f235b557.
-// The full segmented (seg) and double-buffered (db) sorted NAX gather schedules
-// with BM 16/32/64/96/128, BK 64/128, the tile-on-x layout and threadgroup padding:
-// the plain affine product (MoE down projection) and the row-mapped split
-// affine clamped SwiGLU (MoE gate/up). The FP4 operand is left out.
-// Extended locally with 2/3/5/6-bit TileLoader unpacking and weighted SwiGLU.
+// The full segmented (seg), double-buffered (db) and single-buffered (sb) sorted
+// NAX gather schedules with BM 16/32/64/96/128, BK 64/128, the tile-on-x layout
+// and threadgroup padding: the plain affine product (MoE down projection) and
+// the row-mapped split affine clamped SwiGLU (MoE gate/up). The FP4 operand is
+// left out.
+// Extended locally with 2/3/5/6-bit TileLoader unpacking, weighted SwiGLU and
+// single-buffered software-pipelined 16-row simdgroup schedules.
 #pragma once
 
 #include <string>
@@ -30,11 +32,11 @@ STEEL_CONST short kTK = kSK / 16;
 // weight tile, each kVPT consecutive values of one weight row: every
 // thread when they split the tile evenly, else the largest power of two
 // below the thread count (96-row tiles: 128 of 192).
-template <int BM, int BK>
+template <int BM, int BK, short SM = (BM <= 32 ? short(16) : short(32))>
 struct Geo {
   STEEL_CONST int kBM = BM;
   STEEL_CONST int kBK = BK;
-  STEEL_CONST short kSM = BM <= 32 ? short(16) : short(32);
+  STEEL_CONST short kSM = SM;
   STEEL_CONST short kTM = kSM / 16;
   STEEL_CONST int kWM = BM / kSM;
   STEEL_CONST int kThreads = kWM * kWN * 32;
@@ -43,7 +45,7 @@ struct Geo {
       : (kThreads > 256 ? 256 : (kThreads > 128 ? 128 : 64));
   STEEL_CONST int kVPT = kBN * BK / kLT;
   STEEL_CONST int kTPR = BK / kVPT;
-  static_assert((BM == 16 || BM % 32 == 0) && BK % kSK == 0, "tile geometry");
+  static_assert((BM == 16 || BM % 32 == 0) && BM % SM == 0 && BK % kSK == 0, "tile geometry");
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
 };
 
@@ -180,9 +182,21 @@ struct TileLoader {
 
   METAL_FUNC void fetch(const int kb) thread {
     const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      raw[i] = ptr[i];
+    if constexpr (kWords == 4) {
+      const uint4 v = *(const device packed_uint4*)ptr;
+      raw[0] = v.x;
+      raw[1] = v.y;
+      raw[2] = v.z;
+      raw[3] = v.w;
+    } else if constexpr (kWords == 2) {
+      const uint2 v = *(const device packed_uint2*)ptr;
+      raw[0] = v.x;
+      raw[1] = v.y;
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kWords; i++) {
+        raw[i] = ptr[i];
+      }
     }
     STEEL_PRAGMA_UNROLL
     for (short g = 0; g < kNG; g++) {
@@ -230,18 +244,18 @@ struct TileLoader {
     } else if constexpr (FULL && kBits == 3) {
       STEEL_PRAGMA_UNROLL
       for (short g8 = 0; g8 < kVPT; g8 += 8) {
+        const short bit0 = g8 * 3;
+        const short w0 = bit0 / 32;
+        const short s0 = bit0 % 32;
+        uint32_t bits24 = raw[w0] >> s0;
+        if (s0 > 8 && w0 + 1 < kWords) {
+          bits24 |= raw[w0 + 1] << (32 - s0);
+        }
+        const auto pg = p[g8 / kGV];
         vec<WT, 8> v;
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 8; ++j) {
-          const short i = g8 + j;
-          const short bit = i * kBits;
-          const short word = bit / 32;
-          const short shift = bit % 32;
-          uint32_t code = raw[word] >> shift;
-          if (shift > 32 - kBits && word + 1 < kWords) {
-            code |= raw[word + 1] << (32 - shift);
-          }
-          v[j] = Q::dq(p[i / kGV], code & kMask);
+          v[j] = Q::dq(pg, (bits24 >> (j * 3)) & 7u);
         }
         *(threadgroup vec<WT, 8>*)(dst + g8) = v;
       }
@@ -764,6 +778,231 @@ METAL_FUNC void gather_db(
   }
 }
 
+// sb: single-buffered software-pipelined schedule with BK-deep K steps (128
+// deep fits in half the threadgroup memory of double buffering) and 16-row
+// simdgroup tiles (kSM = 16, kTM = 1). Packed weights for step kb + 1 are
+// fetched into registers while NAX runs the sub-steps of step kb.
+template <
+    typename T,
+    typename Q,
+    typename G,
+    bool ALIGN_N,
+    bool ALIGN_K,
+    int EPI = 0,
+    bool MAP = false,
+    bool SPLIT = false,
+    bool SKIP_INACTIVE = true>
+METAL_FUNC void gather_sb(
+    const device T* x,
+    const device uint32_t* rmap,
+    const device uint8_t* w,
+    thread Q& q,
+    const uint4 desc,
+    const int y_col,
+    device T* y,
+    const int N,
+    const int K,
+    threadgroup typename Q::WT* Ws,
+    const uint sgid,
+    const uint lane,
+    const ActArgs<T> args = ActArgs<T>{}) {
+  using WT = typename Q::WT;
+  constexpr bool kPair = EPI != 0;
+  static_assert(!kPair || ALIGN_N, "paired gate/up tiles are full");
+  constexpr int BKP = G::kBK + 16 / sizeof(WT);
+  const int row_start = int(desc.x);
+  const uint32_t expert = desc.y;
+  const int tile_rows = int(desc.z);
+
+  const int K_w = K * Q::kBits / 8;
+  const int K_g = K / Q::kGroup;
+  const int K_it = K / G::kBK;
+  const int k_remain = K - K_it * G::kBK;
+  const short tgp_bn = ALIGN_N ? short(kBN) : short(min(kBN, N - y_col));
+  const int half_n = N / 2;
+  const int w_col = kPair ? y_col / 2 : y_col;
+
+  const uint lid = sgid * 32 + lane;
+  const bool loads = G::kLT == G::kThreads || lid < uint(G::kLT);
+  const size_t w_row = size_t(expert) * (SPLIT ? half_n : N) + w_col;
+  q.advance(w_row * K_g);
+  TileLoader<Q, G, kPair> loader(
+      w + w_row * K_w, K, q, loads ? lid : 0u, SPLIT ? 0 : half_n);
+  const bool row_live = ALIGN_N || loader.row < tgp_bn;
+
+  constexpr short kSM = GeoRows<G>::kSM;
+  constexpr short kTM = GeoRows<G>::kTM;
+  const int m0 = kSM * int(sgid / kWN);
+  const int tn = kSN * int(sgid % kWN);
+  const int rows = min(int(kSM), tile_rows - m0);
+  const short sgp_sn =
+      ALIGN_N ? kSN : short(min(int(kSN), max(0, N - (y_col + tn))));
+  const device T* xs = MAP
+      ? x
+      : x + size_t(row_start + max(0, min(m0, tile_rows - 1))) * K;
+
+  const short2 sc = BaseNAXFrag::get_coord();
+  metal::conditional_t<MAP, uint, int> x_off[kTM][2];
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kTM; i++) {
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; h++) {
+      const int r = min(int(i * 16 + sc.y + h * 8), max(rows, 1) - 1);
+      if constexpr (MAP) {
+        x_off[i][h] = rmap[row_start + min(m0 + r, tile_rows - 1)] * uint(K) +
+            uint(sc.x);
+      } else {
+        x_off[i][h] = r * K + sc.x;
+      }
+    }
+  }
+  const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
+  const threadgroup WT* wsg = Ws + tn * BKP;
+
+  NAXTile<float, kTM, kTN> D;
+  D.clear();
+
+  if (K_it > 0) {
+    if (loads && row_live) {
+      loader.fetch(0);
+    }
+    for (int kb = 0; kb < K_it; kb++) {
+      if (loads) {
+        if (row_live) {
+          loader.store(Ws);
+        } else {
+          loader.zero(Ws);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (kb + 1 < K_it) {
+        if (loads && row_live) {
+          loader.fetch(kb + 1);
+        }
+      } else if constexpr (!ALIGN_K) {
+        if (k_remain > 0 && loads && row_live) {
+          loader.fetch_tail(K_it, k_remain);
+        }
+      }
+      if (!SKIP_INACTIVE || m_frags > 0) {
+        STEEL_PRAGMA_UNROLL
+        for (short kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
+          NAXTile<WT, kTN, 2> Btile;
+          Btile.template load<WT, BKP, 1>(wsg + kk1);
+          const int k = kb * G::kBK + kk1;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < kTM; i++) {
+            if (i < m_frags) {
+              NAXTile<T, 1, 2> Atile;
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const device T* xp = xs + x_off[i][h] + k;
+                const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+                const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) {
+                  Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+                  Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+                }
+              }
+              STEEL_PRAGMA_UNROLL
+              for (short kk = 0; kk < 2; kk++) {
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < kTN; j += 2) {
+                  BaseNAXFrag::mma(
+                      D.frag_at(i, j),
+                      D.frag_at(i, j + 1),
+                      Atile.frag_at(0, kk),
+                      metal::bool_constant<false>{},
+                      Btile.frag_at(j, kk),
+                      Btile.frag_at(j + 1, kk),
+                      metal::bool_constant<true>{});
+                }
+              }
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if constexpr (!ALIGN_K) {
+    if (k_remain > 0) {
+      if (K_it == 0 && loads && row_live) {
+        loader.fetch_tail(0, k_remain);
+      }
+      if (loads) {
+        if (row_live) {
+          loader.store_words(Ws, k_remain);
+        } else {
+          loader.zero(Ws);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!SKIP_INACTIVE || m_frags > 0) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
+          NAXTile<WT, kTN, 2> Btile;
+          Btile.template load<WT, BKP, 1>(wsg + kk1);
+          const int k = K_it * G::kBK + kk1;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < kTM; i++) {
+            if (i < m_frags) {
+              NAXTile<T, 1, 2> Atile;
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const device T* xp = xs + x_off[i][h] + k;
+                const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+                const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) {
+                  Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+                  Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+                }
+              }
+              STEEL_PRAGMA_UNROLL
+              for (short kk = 0; kk < 2; kk++) {
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < kTN; j += 2) {
+                  BaseNAXFrag::mma(
+                      D.frag_at(i, j),
+                      D.frag_at(i, j + 1),
+                      Atile.frag_at(0, kk),
+                      metal::bool_constant<false>{},
+                      Btile.frag_at(j, kk),
+                      Btile.frag_at(j + 1, kk),
+                      metal::bool_constant<true>{});
+                }
+              }
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if constexpr (kPair) {
+    if (rows > 0) {
+      store_act<T, EPI>(
+          D,
+          y + size_t(row_start + m0) * half_n + w_col + (kSN / 2) * (sgid % kWN),
+          half_n,
+          rows,
+          row_start + m0,
+          args);
+    }
+  } else {
+    device T* yb = y + size_t(row_start + m0) * N + y_col + tn;
+    if (rows >= kSM && sgp_sn == kSN) {
+      D.store(yb, N);
+    } else if (rows > 0 && sgp_sn > 0) {
+      D.store_safe(yb, N, short2(sgp_sn, short(rows)));
+    }
+  }
+}
+
 // The row tile and output column of this threadgroup. GX == 0: grid
 // (columns, tiles) as mlx lays it out. GX > 0: tile t on grid x t % GX and
 // (t / GX, column) on y, so all threadgroups of a row tile share one x
@@ -884,7 +1123,8 @@ METAL_FUNC void store_act(
 // Templates T, GS, BITS, SCHED, ALIGN_N, ALIGN_K, BM, BK, GX, PAD.
 inline constexpr auto plain_source = R"nax(
     using Q = omlx_gqmm::AffineQ<T, GS, BITS>;
-    using G = omlx_gqmm::Geo<BM, BK>;
+    constexpr short kGeoSM = (BM <= 32 || SCHED == 2 || SCHED == 3) ? short(16) : short(32);
+    using G = omlx_gqmm::Geo<BM, BK, kGeoSM>;
     using WT = typename Q::WT;
     constexpr int BKP = BK + 16 / sizeof(WT);
     threadgroup WT Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP +
@@ -902,6 +1142,11 @@ inline constexpr auto plain_source = R"nax(
             x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup);
+    } else if constexpr (SCHED == 2 || SCHED == 3) {
+        omlx_gqmm::gather_sb<T, Q, G, ALIGN_N, ALIGN_K, 0, false, false, SCHED == 2>(
+            x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+            params[1], Ws, simdgroup_index_in_threadgroup,
+            thread_index_in_simdgroup);
     } else {
         omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K>(
             x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
@@ -916,7 +1161,8 @@ inline constexpr auto plain_source = R"nax(
 inline std::string split_act_source(const char* operands = "    const omlx_gqmm::ActArgs<T> args{lim[0]};\n") {
     return std::string(R"nax(
     using Q = omlx_gqmm::AffineQ<T, GS, BITS>;
-    using G = omlx_gqmm::Geo<BM, BK>;
+    constexpr short kGeoSM = (BM <= 32 || SCHED == 2 || SCHED == 3) ? short(16) : short(32);
+    using G = omlx_gqmm::Geo<BM, BK, kGeoSM>;
     using WT = typename Q::WT;
     constexpr int BKP = BK + 16 / sizeof(WT);
     threadgroup WT Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP +
@@ -935,6 +1181,11 @@ inline std::string split_act_source(const char* operands = "    const omlx_gqmm:
 )nax") + operands + R"nax(
     if constexpr (SCHED == 1) {
         omlx_gqmm::gather_db<T, Q, G, EPI, true, true>(
+            x, rmap, w_sel, q, desc, y_col, y, params[0],
+            params[1], Ws, simdgroup_index_in_threadgroup,
+            thread_index_in_simdgroup, args);
+    } else if constexpr (SCHED == 2 || SCHED == 3) {
+        omlx_gqmm::gather_sb<T, Q, G, true, ALIGN_K, EPI, true, true, SCHED == 2>(
             x, rmap, w_sel, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup, args);
