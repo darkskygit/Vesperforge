@@ -94,9 +94,9 @@ pub enum CacheLine {
 impl ContextPopover {
     pub fn height(&self) -> f32 {
         let context = match (self.window, self.cache) {
-            (None, _) => 38.0,
-            (Some(_), None) => 86.0,
-            (Some(_), Some(_)) => 104.0,
+            (None, _) => CONTEXT_GAP_Y + CONTEXT_HEADER_H + CONTEXT_GAP_Y,
+            (Some(_), None) => CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y,
+            (Some(_), Some(_)) => CONTEXT_CACHE_Y + CONTEXT_CACHE_H + CONTEXT_GAP_Y,
         };
         context + SPEED_H
     }
@@ -341,6 +341,16 @@ pub(crate) fn render_deck_menu(
 
 /// Width of the context popover. Its fourth row fits `Hand off at`, the presets and `Hand off now`.
 const CONTEXT_POPOVER_W: f32 = 300.0;
+const CONTEXT_PAD_X: f32 = 12.0;
+const CONTEXT_GAP_Y: f32 = 8.0;
+const CONTEXT_LABEL_GAP: f32 = 6.0;
+const CONTEXT_HEADER_H: f32 = 20.0;
+const CONTEXT_BAR_H: f32 = 6.0;
+const CONTEXT_CACHE_H: f32 = TypeRole::Meta.metrics().line_height;
+const CONTEXT_BAR_Y: f32 = CONTEXT_GAP_Y + CONTEXT_HEADER_H + CONTEXT_GAP_Y;
+const CONTEXT_HANDOFF_Y: f32 = CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y;
+const CONTEXT_CACHE_Y: f32 = CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y;
+const CONTEXT_HANDOFF_PAD_R: f32 = 4.0;
 
 /// Renders the context popover above `anchor`: the fill, the cached prefix, the labeled handoff
 /// presets with a text key that hands off now, and the cache reuse line.
@@ -375,11 +385,11 @@ fn draw_context_popover(
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let label_y = pop.y + 11.0;
-    let val_y = label_y + (label_tm.line_height - val_tm.line_height) * 0.5;
-    let mut hx = pop.x + 12.0;
+    let val_y = pop.y + CONTEXT_GAP_Y;
+    let label_y = val_y + (val_tm.line_height - label_tm.line_height) * 0.5;
+    let mut hx = pop.x + CONTEXT_PAD_X;
     scene.text(hx, label_y, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-    hx += measurer.measure_width("Context", label_tm.size, false) + 5.0;
+    hx += measurer.measure_width("Context", label_tm.size, false) + CONTEXT_LABEL_GAP;
     let Some(win) = ctx.window else {
         // Without a window there is no fraction, no line and nothing to pick.
         let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
@@ -396,7 +406,8 @@ fn draw_context_popover(
         crate::composer::format_tokens(win)
     );
     let of_w = measurer.measure_width(&of_s, meta_tm.size, true);
-    scene.text(pop.right() - 12.0 - of_w, pop.y + 11.5, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    let of_y = val_y + (val_tm.line_height - meta_tm.line_height) * 0.5;
+    scene.text(pop.right() - CONTEXT_PAD_X - of_w, of_y, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(hard) = ctx.hard {
         let r = Rect::new(pop.right() - 16.0 - of_w, pop.y + 6.0, of_w + 8.0, 24.0);
         let tip = format!("Hard cap {}", crate::composer::format_tokens(hard));
@@ -404,14 +415,14 @@ fn draw_context_popover(
     }
 
     // The cached prefix is the darker part of the fill.
-    let bar = Rect::new(pop.x + 12.0, pop.y + 34.5, pop.w - 24.0, 6.0);
-    scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(6.0));
+    let bar = Rect::new(pop.x + CONTEXT_PAD_X, pop.y + CONTEXT_BAR_Y, pop.w - 2.0 * CONTEXT_PAD_X, CONTEXT_BAR_H);
+    scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(CONTEXT_BAR_H));
     if ctx.fraction > 0.001 {
         let fill_w = (bar.w * ctx.fraction.clamp(0.0, 1.0)).max(3.0);
-        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, 6.0), pal.fg2.faded(0.45), crate::tokens::capsule_radius(6.0));
+        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, CONTEXT_BAR_H), pal.fg2.faded(0.45), crate::tokens::capsule_radius(CONTEXT_BAR_H));
         let cached = ctx.cached_fraction.unwrap_or(0.0).clamp(0.0, ctx.fraction);
         if cached > 0.001 {
-            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * cached).max(3.0), 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
+            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * cached).max(3.0), CONTEXT_BAR_H), pal.fg2, crate::tokens::capsule_radius(CONTEXT_BAR_H));
         }
     }
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
@@ -422,7 +433,12 @@ fn draw_context_popover(
         ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off).link_ink(),
         "Hand off now",
     ).meta();
-    let mut row = InlineRow::new(Rect::new(pop.x, pop.y + 50.0, pop.w, HANDOFF_ROW_H), 12.0, 6.0, 8.0);
+    let mut row = InlineRow::new(
+        Rect::new(pop.x, pop.y + CONTEXT_HANDOFF_Y, pop.w, HANDOFF_ROW_H),
+        CONTEXT_PAD_X,
+        CONTEXT_HANDOFF_PAD_R,
+        CONTEXT_GAP_Y,
+    );
     let now_rect = row.take_right(now.width(measurer));
     let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false));
     crate::ui::label_in(scene, lead, "Hand off at", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
@@ -454,8 +470,8 @@ const HANDOFF_ROW_H: f32 = 22.0;
 const HANDOFF_PRESET_W: f32 = 34.0;
 
 /// Height of the `Speed` group: the hairline, a header row and three rows.
-const SPEED_H: f32 = 88.0;
 const SPEED_ROW_H: f32 = 18.0;
+const SPEED_H: f32 = CONTEXT_GAP_Y + SPEED_ROW_H * 3.0 + TypeRole::Meta.metrics().line_height + CONTEXT_GAP_Y;
 const SPEED_COL_GAP: f32 = 16.0;
 /// A cell without a measured call.
 pub(crate) const NO_SPEED: &str = "\u{2013}";
@@ -489,7 +505,7 @@ fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let label_tm = TypeRole::Meta.metrics();
     let meta_tm = TypeRole::mono_meta();
     let top = pop.bottom() - SPEED_H;
-    let (left, right) = (pop.x + 12.0, pop.right() - 12.0);
+    let (left, right) = (pop.x + CONTEXT_PAD_X, pop.right() - CONTEXT_PAD_X);
     crate::menu::menu_separator(scene, pal, Rect::new(left - 8.0, top, right - left + 16.0, SPEED_H), top - 4.0);
     let labels = ["Speed", "Prefill", "Decode", "Tokens"];
     let session = speed_cells(speed.session);
@@ -508,7 +524,7 @@ fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let last_w = col_w("Last turn", &last);
     let show_last = speed_columns_fit(label_w, session_w, last_w, right - left);
     let session_right = if show_last { right - last_w - SPEED_COL_GAP } else { right };
-    let y0 = top + 9.0;
+    let y0 = top + CONTEXT_GAP_Y;
     for (row, label) in labels.iter().enumerate() {
         let y = y0 + SPEED_ROW_H * row as f32;
         scene.text(left, y, *label, pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
@@ -538,7 +554,7 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let ky = pop.y + 80.0;
+    let ky = pop.y + CONTEXT_CACHE_Y;
     let (swatch, value, value_fg, tokens, tip) = match line {
         CacheLine::Hit { percent, tokens } => (
             pal.fg2,
@@ -550,16 +566,16 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
         CacheLine::Zero => (pal.line2, "0%".to_owned(), pal.fg3, None, "Nothing to reuse. The next request prefills everything."),
         CacheLine::Off => (pal.line2, "off".to_owned(), pal.fg3, None, "The engine runs without --context-cache"),
     };
-    let mut kx = pop.x + 12.0;
+    let mut kx = pop.x + CONTEXT_PAD_X;
     scene.fill_rect(Rect::new(kx, ky + (label_tm.line_height - 6.0) * 0.5, 6.0, 6.0), swatch, crate::tokens::R_CHIP * 0.25);
     kx += 6.0 + 6.0;
     scene.text(kx, ky, "Cached", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-    kx += measurer.measure_width("Cached", label_tm.size, false) + 5.0;
+    kx += measurer.measure_width("Cached", label_tm.size, false) + CONTEXT_LABEL_GAP;
     scene.text(kx, ky + (label_tm.line_height - val_tm.line_height) * 0.5, &value, value_fg, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(tokens) = tokens {
         let t = crate::composer::format_tokens(tokens);
         let tw = measurer.measure_width(&t, meta_tm.size, true);
-        scene.text(pop.right() - 12.0 - tw, ky + 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(pop.right() - CONTEXT_PAD_X - tw, ky, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }
     let row = Rect::new(pop.x + 8.0, ky - 4.0, pop.w - 16.0, 24.0);
     crate::ui::inert_with_tooltip(scene, row, "composer:context_cache", "composer:usage_popover", tip);
@@ -737,5 +753,147 @@ mod tests {
             _ => None,
         }).expect("toggle label");
         assert_eq!(label_x, menu_bg.x + MENU_PAD + MENU_TEXT_X);
+    }
+
+    #[test]
+    fn context_popover_spacing_and_right_alignment_across_states() {
+        let pal = Palette2026::light();
+        let measurer = CachedTextMeasurer::new();
+        let meta_tm = TypeRole::Meta.metrics();
+        let anchor = Rect::new(40.0, 780.0, 50.0, 28.0);
+        assert_eq!(SPEED_H, 86.0);
+
+        let cases = [
+            ("no_window", None, None, 36.0_f32),
+            ("window_no_cache", Some(262_144), None, 80.0_f32),
+            (
+                "window_with_cache",
+                Some(262_144),
+                Some(CacheLine::Hit { percent: 50, tokens: 131_072 }),
+                104.0_f32,
+            ),
+        ];
+
+        for (name, window, cache, upper_h) in cases {
+            let ctx = ContextPopover {
+                window,
+                used: Some(19_000),
+                fraction: 0.07,
+                cached_fraction: cache.map(|_| 0.04),
+                preset: 60,
+                cache,
+                hand_off: true,
+                ..Default::default()
+            };
+            assert_eq!(ctx.height(), upper_h + 86.0, "{name} height");
+
+            let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
+            let mut plates = crate::ui::surface::Plates::default();
+            render_context_popover(&mut scene, &pal, &measurer, anchor, &ctx, &mut plates);
+            let frame = scene.finish();
+            let commands: Vec<_> = frame.all_commands().collect();
+            let pop = frame
+                .hit_regions
+                .iter()
+                .find(|h| h.id == "composer:usage_popover")
+                .map(|h| h.rect)
+                .expect("context popover hit");
+            assert_eq!(pop.h, upper_h + 86.0, "{name} popover height");
+
+            let text_cmd = |needle: &str| {
+                commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCommand::Text { text, x, y, size, mono, align, .. } if text == needle => {
+                            Some((*x, *y, *size, *mono, *align))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{name}: missing text {needle:?}"))
+            };
+
+            let (ctx_x, ctx_y, ctx_sz, ctx_mono, _) = text_cmd("Context");
+            let val_text = if window.is_some() { "7%" } else { "19k" };
+            let (val_x, val_y, ..) = text_cmd(val_text);
+            assert_eq!(val_y - pop.y, 8.0, "{name}: top gap to value row");
+            assert_eq!(ctx_y - pop.y, 10.0, "{name}: Context label centered in 20px row");
+            assert!(
+                (val_x - (ctx_x + measurer.measure_width("Context", ctx_sz, ctx_mono)) - 6.0).abs() <= 0.01,
+                "{name}: Context label to value gap"
+            );
+
+            let (sep_center, sep_w) = commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    DrawCommand::Line { y1, y2, width, .. } if (*y1 - *y2).abs() < 0.01 => Some((*y1, *width)),
+                    _ => None,
+                })
+                .expect("separator line");
+            let sep_top = sep_center - sep_w * 0.5;
+            assert_eq!(sep_top - pop.y, upper_h, "{name}: separator sits at upper_h");
+
+            let (_, speed_y, ..) = text_cmd("Speed");
+            let (_, tokens_y, ..) = text_cmd("Tokens");
+            assert_eq!(speed_y - sep_top, 8.0, "{name}: separator to Speed header");
+            assert_eq!(tokens_y - speed_y, 3.0 * SPEED_ROW_H, "{name}: Speed row stride");
+            assert_eq!(pop.bottom() - (tokens_y + meta_tm.line_height), 8.0, "{name}: Speed bottom gap");
+
+            if window.is_some() {
+                let (of_x, of_y, of_sz, of_mono, _) = text_cmd("19k of 262k");
+                let of_right = of_x + measurer.measure_width("19k of 262k", of_sz, of_mono);
+                assert_eq!(of_y - pop.y, 10.0, "{name}: token ratio aligned with Context");
+                assert!((pop.right() - of_right - 12.0).abs() <= 0.01, "{name}: token ratio right inset");
+
+                let bar = commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCommand::FillRect { rect, .. }
+                            if (rect.h - 6.0).abs() < 0.01 && (rect.w - (pop.w - 24.0)).abs() < 0.01 =>
+                        {
+                            Some(*rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("progress bar");
+                assert_eq!(bar.y - pop.y, 36.0, "{name}: progress bar y");
+
+                let now_hit_rect = frame
+                    .hit_regions
+                    .iter()
+                    .find(|h| h.action == "composer:handoff_now")
+                    .map(|h| h.rect)
+                    .expect("handoff_now hit");
+                assert!(
+                    (pop.right() - now_hit_rect.right() - 4.0).abs() <= 0.01,
+                    "{name}: Hand off now button right inset is 4px"
+                );
+                let (now_x, _, now_sz, now_mono, now_align) = text_cmd("Hand off now");
+                let now_w = measurer.measure_width("Hand off now", now_sz, now_mono);
+                let now_right = match now_align {
+                    TextAlign::Left => now_x + now_w,
+                    TextAlign::Center => now_x + now_w * 0.5,
+                    TextAlign::Right => now_x,
+                };
+                assert!(
+                    (pop.right() - now_right - 12.0).abs() <= 0.5,
+                    "{name}: Hand off now text right edge aligns to 12px inset within snap (got {})",
+                    pop.right() - now_right
+                );
+            }
+
+            if cache.is_some() {
+                let (c_x, c_y, c_sz, c_mono, _) = text_cmd("Cached");
+                let (p_x, ..) = text_cmd("50%");
+                let (t_x, t_y, t_sz, t_mono, _) = text_cmd("131k");
+                assert_eq!(c_y - pop.y, 80.0, "{name}: Cached y");
+                assert_eq!(t_y - pop.y, 80.0, "{name}: Cached tokens y without 0.5 offset");
+                assert!(
+                    (p_x - (c_x + measurer.measure_width("Cached", c_sz, c_mono)) - 6.0).abs() <= 0.01,
+                    "{name}: Cached label to value gap"
+                );
+                let t_right = t_x + measurer.measure_width("131k", t_sz, t_mono);
+                assert!((pop.right() - t_right - 12.0).abs() <= 0.01, "{name}: Cached tokens right inset");
+            }
+        }
     }
 }
