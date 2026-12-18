@@ -131,10 +131,12 @@ while IFS= read -r line; do
                     case "$line" in
                         *'"hold":true'*)
                             waiting=$id
-                            printf 'ready' > cancel-ready
+                            exec 3<>cancel-ready
+                            printf 'ready\n' >&3
                             ;;
                         *'"check":true'*)
                             test "${canceled:-}" = "$waiting"
+                            exec 3<&-
                             text "$id" canceled
                             ;;
                         *)
@@ -315,6 +317,16 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("fixture did not settle")
+}
+
+/// Reads one line from `fifo`. The stub holds the fifo open for reading and writing while it
+/// writes the line, so this `open` never waits for a writer that has already closed.
+async fn read_line(fifo: &Path) -> std::io::Result<String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = tokio::io::BufReader::new(tokio::fs::File::open(fifo).await?);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    Ok(line)
 }
 
 async fn call(registry: &Registry, workspace: &Path, args: Value) -> ToolOutput {
@@ -574,7 +586,7 @@ async fn stderr_flood_reverse_request_and_crash_do_not_deadlock_the_client() {
         let pending = call(&registry, &f.work, json!({"hold":true}));
         tokio::pin!(pending);
         tokio::select! {
-            ready = bounded(tokio::fs::read(&fifo)) => assert_eq!(ready.unwrap(), b"ready"),
+            ready = bounded(read_line(&fifo)) => assert_eq!(ready.unwrap(), "ready\n"),
             result = &mut pending => panic!("held request returned: {result:?}"),
         }
     }

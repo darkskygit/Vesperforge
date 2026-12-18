@@ -5,7 +5,8 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -235,27 +236,56 @@ async fn spawn_http(kernel: SessionKernel) -> (String, tokio::task::JoinHandle<(
     (format!("http://{addr}"), handle)
 }
 
-/// Spawns a blocking thread that opens `fifo` for reading and waits until all writers close.
-/// It sends `Ok(())` at EOF and the error when `open` or `read` fails.
+/// Shell that waits for one line on the `hold` fifo. It holds the fifo open for reading and
+/// writing, so `release_fifo` never waits in `open` and its line stays buffered until the shell
+/// reads it. A writer that only opens and closes the fifo can miss a reader still inside `open`.
+fn hold_fifo_cmd(hold: &Path) -> String {
+    format!("exec 3<>'{}'; read -r _ <&3; exec 3<&-", hold.display())
+}
+
+fn release_fifo(hold: &Path) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(hold)
+        .unwrap()
+        .write_all(b"go\n")
+        .unwrap();
+}
+
+/// Watches `fifo` until every writer closes it. The command under test writes one byte to the
+/// fifo right after it opens it. The watcher opens its read end beside a writer of its own before
+/// it returns, so no `open` on either side waits for the other end, and lets go of that writer
+/// once the byte arrives. It sends `Ok(())` at EOF and the error when `open` or `read` fails.
 fn watch_fifo_eof(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let opened = open_fifo_reader(&fifo);
     std::thread::spawn(move || {
-        let _ = tx.send(read_to_eof(&fifo));
+        let _ = tx.send(opened.and_then(|(mut reader, held)| {
+            reader.read_exact(&mut [0u8; 1])?;
+            drop(held);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest)?;
+            if rest.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!("unexpected fifo bytes {rest:?}")))
+            }
+        }));
     });
     rx
 }
 
-fn read_to_eof(path: &Path) -> std::io::Result<()> {
-    let mut file = fs::File::open(path)?;
-    let mut buf = [0u8; 64];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
+/// Opens a blocking read end of `fifo` and a writer that keeps it from reaching EOF. A
+/// nonblocking reader opened first lets the writer open without waiting.
+fn open_fifo_reader(fifo: &Path) -> std::io::Result<(fs::File, fs::File)> {
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)?;
+    let held = fs::OpenOptions::new().write(true).open(fifo)?;
+    let reader = fs::File::open(fifo)?;
+    drop(probe);
+    Ok((reader, held))
 }
 
 #[tokio::test]
@@ -280,11 +310,11 @@ async fn job_start_wait_live_output_rollback_interlock_and_hunk_revert() {
     mkfifo(&hold);
     mkfifo(&done);
 
-    // Command opens `done` on FD 3, prints READY, spawns a grandchild reading `hold`, and waits.
-    // As long as the shell or its grandchild is alive, `done` stays open. SIGKILL on the group
-    // closes FD 3 immediately and delivers EOF to `done_eof`.
+    // Command opens `done` on FD 3, sends the watcher its byte, prints READY, spawns a grandchild
+    // reading `hold`, and waits. As long as the shell or its grandchild is alive, `done` stays
+    // open. SIGKILL on the group closes FD 3 immediately and delivers EOF to `done_eof`.
     let bg_cmd = format!(
-        "exec 3>'{}'; printf 'READY\\n'; (cat '{}' > /dev/null) & wait",
+        "exec 3>'{}'; printf x >&3; printf 'READY\\n'; (cat '{}' > /dev/null) & wait",
         done.display(),
         hold.display()
     );
@@ -329,7 +359,7 @@ async fn job_start_wait_live_output_rollback_interlock_and_hunk_revert() {
         .unwrap();
     let mut stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
 
-    // Start EOF watcher on `done` FIFO (will unblock once child opens FD 3 and then dies).
+    // Start EOF watcher on `done` FIFO (will unblock once the child sends its byte and then dies).
     let done_eof = watch_fifo_eof(done.clone());
 
     kernel
@@ -737,7 +767,7 @@ async fn job_archive_kills_grandchildren_without_wake() {
     mkfifo(&done);
 
     let bg_cmd = format!(
-        "exec 3>'{}'; printf 'ALIVE\\n'; (cat '{}' > /dev/null) & wait",
+        "exec 3>'{}'; printf x >&3; printf 'ALIVE\\n'; (cat '{}' > /dev/null) & wait",
         done.display(),
         hold.display()
     );
@@ -805,8 +835,8 @@ async fn job_exit_wakes_idle_branch_and_queues_while_busy() {
         let hold = root.join("wake-hold.fifo");
         mkfifo(&hold);
         let bg_cmd = format!(
-            "printf 'UP\\n'; cat '{}' > /dev/null; exit 7",
-            hold.display()
+            "printf 'UP\\n'; {}; exit 7",
+            hold_fifo_cmd(&hold)
         );
 
         let model = ScriptModel::new(vec![
@@ -835,7 +865,7 @@ async fn job_exit_wakes_idle_branch_and_queues_while_busy() {
         let _ = wait_run_done(&mut stream).await;
 
         // Release `hold` FIFO so the background job exits with status 7 while branch is idle.
-        drop(fs::OpenOptions::new().write(true).open(&hold).unwrap());
+        release_fifo(&hold);
 
         // Wait for the wake turn to complete.
         let _ = wait_run_done(&mut stream).await;
@@ -863,8 +893,8 @@ async fn job_exit_wakes_idle_branch_and_queues_while_busy() {
         let hold = root.join("busy-hold.fifo");
         mkfifo(&hold);
         let bg_cmd = format!(
-            "printf 'UP\\n'; cat '{}' > /dev/null; exit 0",
-            hold.display()
+            "printf 'UP\\n'; {}; exit 0",
+            hold_fifo_cmd(&hold)
         );
 
         let entered = Arc::new(Notify::new());
@@ -907,7 +937,7 @@ async fn job_exit_wakes_idle_branch_and_queues_while_busy() {
         let seen_during_busy = model.seen_count();
 
         // Now let the background job exit while the second turn is actively running.
-        drop(fs::OpenOptions::new().write(true).open(&hold).unwrap());
+        release_fifo(&hold);
 
         // Wait until JobUpdated(Exited) arrives on the stream.
         while let Some(env) = stream.next().await {
@@ -1183,7 +1213,7 @@ async fn job_wake_skips_plan_mode_move_head_and_preserves_title_preview() {
         fs::create_dir_all(&root).unwrap();
         let hold = root.join("plan-hold.fifo");
         mkfifo(&hold);
-        let bg_cmd = format!("printf 'UP\\n'; cat '{}' > /dev/null; exit 0", hold.display());
+        let bg_cmd = format!("printf 'UP\\n'; {}; exit 0", hold_fifo_cmd(&hold));
         let model = ScriptModel::new(vec![
             ScriptStep::Reply(call_turn("wp1", "job_start", json!({ "command": bg_cmd }))),
             ScriptStep::Dynamic(Box::new(|req| {
@@ -1210,7 +1240,7 @@ async fn job_wake_skips_plan_mode_move_head_and_preserves_title_preview() {
         kernel
             .set_permission_mode(&addr.session, PermissionMode::Plan)
             .unwrap();
-        drop(fs::OpenOptions::new().write(true).open(&hold).unwrap());
+        release_fifo(&hold);
         while let Some(env) = stream.next().await {
             if matches!(
                 env.ev,
@@ -1240,7 +1270,7 @@ async fn job_wake_skips_plan_mode_move_head_and_preserves_title_preview() {
         fs::create_dir_all(&root).unwrap();
         let hold = root.join("move-hold.fifo");
         mkfifo(&hold);
-        let bg_cmd = format!("printf 'UP\\n'; cat '{}' > /dev/null; exit 0", hold.display());
+        let bg_cmd = format!("printf 'UP\\n'; {}; exit 0", hold_fifo_cmd(&hold));
         let model = ScriptModel::new(vec![
             ScriptStep::Reply(call_turn("wm1", "job_start", json!({ "command": bg_cmd }))),
             ScriptStep::Dynamic(Box::new(|req| {
@@ -1281,7 +1311,7 @@ async fn job_wake_skips_plan_mode_move_head_and_preserves_title_preview() {
             .unwrap();
 
         let calls_before = model.seen_count();
-        drop(fs::OpenOptions::new().write(true).open(&hold).unwrap());
+        release_fifo(&hold);
         while let Some(env) = stream.next().await {
             if matches!(
                 env.ev,
@@ -1351,12 +1381,12 @@ async fn job_wake_dedup_cancel_clear_batching_and_tail_summary() {
         mkfifo(&hold1);
         mkfifo(&hold2);
         let cmd1 = format!(
-            "printf 'OUT_ONE\\n'; cat '{}' > /dev/null; exit 2",
-            hold1.display()
+            "printf 'OUT_ONE\\n'; {}; exit 2",
+            hold_fifo_cmd(&hold1)
         );
         let cmd2 = format!(
-            "printf 'OUT_TWO\\n'; cat '{}' > /dev/null; exit 3",
-            hold2.display()
+            "printf 'OUT_TWO\\n'; {}; exit 3",
+            hold_fifo_cmd(&hold2)
         );
 
         let entered = Arc::new(Notify::new());
@@ -1407,8 +1437,8 @@ async fn job_wake_dedup_cancel_clear_batching_and_tail_summary() {
         entered.notified().await;
         let seen_before_release = model.seen_count();
 
-        drop(fs::OpenOptions::new().write(true).open(&hold1).unwrap());
-        drop(fs::OpenOptions::new().write(true).open(&hold2).unwrap());
+        release_fifo(&hold1);
+        release_fifo(&hold2);
 
         let mut exited_count = 0usize;
         while let Some(env) = stream.next().await {
@@ -1462,7 +1492,7 @@ async fn job_wake_dedup_cancel_clear_batching_and_tail_summary() {
         fs::create_dir_all(&root).unwrap();
         let hold = root.join("c-hold.fifo");
         mkfifo(&hold);
-        let bg_cmd = format!("printf 'UP\\n'; cat '{}' > /dev/null; exit 0", hold.display());
+        let bg_cmd = format!("printf 'UP\\n'; {}; exit 0", hold_fifo_cmd(&hold));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let model = ScriptModel::new(vec![
@@ -1499,7 +1529,7 @@ async fn job_wake_dedup_cancel_clear_batching_and_tail_summary() {
         entered.notified().await;
         let seen_at_cancel = model.seen_count();
 
-        drop(fs::OpenOptions::new().write(true).open(&hold).unwrap());
+        release_fifo(&hold);
         while let Some(env) = stream.next().await {
             if matches!(
                 env.ev,
@@ -1610,8 +1640,8 @@ async fn stop_job_completes_when_detached_grandchild_holds_pipe() {
     // process group and keeps stdout open while waiting on `detach_hold`. The main job blocks on
     // `hold`. POSIX `setsid()` comes from Perl because macOS has no `setsid` command.
     let bg_cmd = format!(
-        "perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"printf 'READY\\n'; cat '{}' > /dev/null\" < /dev/null & cat '{}' > /dev/null",
-        detach_hold.display(),
+        "perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"printf 'READY\\n'; {}\" < /dev/null & cat '{}' > /dev/null",
+        hold_fifo_cmd(&detach_hold),
         hold.display()
     );
     let model = ScriptModel::new(vec![
@@ -1642,7 +1672,7 @@ async fn stop_job_completes_when_detached_grandchild_holds_pipe() {
     assert_eq!(stopped.status, JobStatus::Stopped);
 
     // Cleanly release the detached grandchild so no test process lingers.
-    drop(fs::OpenOptions::new().write(true).open(&detach_hold).unwrap());
+    release_fifo(&detach_hold);
 }
 
 #[tokio::test]
@@ -1655,13 +1685,14 @@ async fn reaper_kills_same_pgrp_orphan_after_leader_exits() {
     mkfifo(&hold);
     mkfifo(&done);
 
-    // Leader shell spawns a same-pgrp background child holding `done` open on FD 3 (with stdout
-    // and stderr closed so pipes hit EOF immediately) and exits 0. The reaper must still kill the
-    // process group so `done` reaches EOF promptly.
+    // Leader shell opens `done` on FD 3 and sends the watcher its byte, then spawns a same-pgrp
+    // background child that inherits FD 3 (with stdout and stderr closed so pipes hit EOF
+    // immediately) and exits 0. The reaper must still kill the process group so `done` reaches
+    // EOF promptly.
     let bg_cmd = format!(
-        "(cat '{}' > /dev/null 3>'{}' >/dev/null 2>&1) & exit 0",
-        hold.display(),
-        done.display()
+        "exec 3>'{}'; printf x >&3; (cat '{}' >/dev/null 2>&1) & exit 0",
+        done.display(),
+        hold.display()
     );
     let model = ScriptModel::new(vec![
         ScriptStep::Reply(call_turn("op1", "job_start", json!({ "command": bg_cmd }))),

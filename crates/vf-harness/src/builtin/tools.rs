@@ -1503,7 +1503,8 @@ mod tests {
         }
         // The background process blocks on `hold`, which never gets a writer, and is the only
         // writer of `done` once the shell lets go of it. So `done` reads to its end exactly when
-        // that process has exited. A blocking reader thread sees that end on every platform.
+        // that process has exited. The shell sends the reader its byte before it starts that
+        // process.
         let done = read_fifo_to_end(dir.path().join("done"));
         let ctx = ToolCtx {
             caller_env: None,
@@ -1512,7 +1513,7 @@ mod tests {
         };
         let out = tool("bash")
             .call(
-                json!({ "command": "exec 3>done; cat hold >/dev/null 2>&1 & exec 3>&-; echo $!" }),
+                json!({ "command": "exec 3>done; printf x >&3; cat hold >/dev/null 2>&1 & exec 3>&-; echo $!" }),
                 &ctx,
             )
             .await;
@@ -1537,15 +1538,32 @@ mod tests {
         assert!(rest.is_empty());
     }
 
-    /// Opens `fifo` for reading on a blocking thread and sends what it reads once every writer
-    /// has closed it.
+    /// Reads `fifo` on a blocking thread and sends what follows its first byte once every writer
+    /// has closed it. The writer under test sends that byte right after it opens the fifo. The
+    /// read end opens beside a writer of its own before this returns, so no `open` on either
+    /// side waits for the other end, and that writer closes once the byte arrives. A nonblocking
+    /// reader opened first lets that writer open without waiting.
     #[cfg(unix)]
     fn read_fifo_to_end(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Result<Vec<u8>>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let opened = (|| {
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)?;
+            let held = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+            let reader = std::fs::File::open(&fifo)?;
+            drop(probe);
+            Ok((reader, held))
+        })();
         std::thread::spawn(move || {
-            let read = std::fs::File::open(&fifo).and_then(|mut file| {
+            let read = opened.and_then(|(mut reader, held): (std::fs::File, std::fs::File)| {
+                reader.read_exact(&mut [0u8; 1])?;
+                drop(held);
                 let mut rest = Vec::new();
-                std::io::Read::read_to_end(&mut file, &mut rest).map(|_| rest)
+                reader.read_to_end(&mut rest).map(|_| rest)
             });
             let _ = tx.send(read);
         });
