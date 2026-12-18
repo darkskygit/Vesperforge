@@ -623,29 +623,33 @@ impl ReadPool {
         &self,
         body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
-        blocking(|| {
-            let permit = self.ready.clone().try_acquire_owned().unwrap_or_else(|_| {
-                // The calling thread parks here. A cooperative wake deferred to the
-                // Tokio scheduler would wait for that same thread to resume.
-                wait_for(tokio::task::unconstrained(self.permit()))
-            });
-            let mut guard = self.borrow(permit)?;
-            body(&mut guard)
-        })
+        blocking(|| self.read_parked(body))
     }
 
     pub(super) async fn read_async<T: Send + 'static>(
         self: &Arc<Self>,
         body: impl FnOnce(&mut Connection) -> Result<T, KernelError> + Send + 'static,
     ) -> Result<T, KernelError> {
-        let permit = self.permit().await;
         let pool = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = pool.borrow(permit)?;
-            body(&mut guard)
-        })
+        tokio::task::spawn_blocking(move || pool.read_parked(body))
             .await
             .map_err(std::io::Error::other)?
+    }
+
+    // Every permit waiter is a parked thread. The semaphore grants a released permit to the
+    // first waiter before that waiter runs. A granted async task would keep the permit until
+    // its runtime polls it, and a current thread runtime cannot poll it while its only thread
+    // waits here. Unconstrained keeps the Tokio budget from deferring the wake to this same
+    // thread.
+    fn read_parked<T>(
+        &self,
+        body: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let permit = self.ready.clone().try_acquire_owned().unwrap_or_else(|_| {
+            wait_for(tokio::task::unconstrained(self.permit()))
+        });
+        let mut guard = self.borrow(permit)?;
+        body(&mut guard)
     }
 }
 
@@ -1063,4 +1067,31 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select_one(conn: &mut Connection) -> Result<i64, KernelError> {
+        Ok(conn.query_row("SELECT 1", [], |row| row.get(0))?)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sync_read_on_the_runtime_thread_finishes_while_an_async_read_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(open(&path).unwrap());
+        let pool = Arc::new(ReadPool::open(&path).unwrap());
+        let mut held: Vec<_> = std::iter::from_fn(|| pool.ready.clone().try_acquire_owned().ok()).collect();
+        let queued = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.read_async(select_one).await }
+        });
+        tokio::task::yield_now().await;
+        held.pop();
+        assert_eq!(pool.read(select_one).unwrap(), 1);
+        drop(held);
+        assert_eq!(queued.await.unwrap().unwrap(), 1);
+    }
 }
