@@ -782,11 +782,62 @@ fn gptq(groups: &mut Vec<Group>) {
     }
 }
 
+fn nax41(groups: &mut Vec<Group>) {
+    const N: u64 = 4096;
+    const SPECS: [(&str, i64, &str, i64, i64, i64, u64); 11] = [
+        ("int8", 0, "tgsram", 0, 64, 4, 1),
+        ("int8", 0, "inline", 1, 64, 4, 1),
+        ("int8", 0, "tgsram", 0, 32, 4, 1),
+        ("int8", 0, "tgsram", 0, 64, 1, 1),
+        ("uint8", 3, "tgsram", 0, 64, 4, 1),
+        ("fp8", 1, "tgsram", 0, 64, 4, 1),
+        ("fp8", 1, "inline", 1, 64, 4, 1),
+        ("fp8", 1, "tgsram", 0, 32, 4, 1),
+        ("fp8", 1, "tgsram", 0, 64, 1, 1),
+        ("fp4", 2, "tgsram", 0, 64, 4, 0),
+        ("fp4", 2, "inline", 1, 64, 4, 0),
+    ];
+    let cases = SPECS
+        .iter()
+        .map(|&(dtype_name, dt, layout_name, lay, bk, sg, elem_bytes)| {
+            let in_bytes = if elem_bytes == 0 {
+                N * N / 2
+            } else {
+                N * N * elem_bytes
+            };
+            Case {
+                id: format!("hw.nax41.{dtype_name}.{layout_name}.sg{sg}.bk{bk}.n{N}.v1"),
+                route: "nax41",
+                variant: [dt, lay, bk, sg],
+                shape: shape(&[
+                    ("m", json!(N)),
+                    ("n", json!(N)),
+                    ("k", json!(N)),
+                    ("dtype", json!(dtype_name)),
+                    ("layout", json!(layout_name)),
+                    ("bk", json!(bk)),
+                    ("simdgroups", json!(sg)),
+                ]),
+                bytes: 2 * in_bytes + N * N * 4,
+                flops: 2 * N * N * N,
+                metric: Metric::Compute,
+            }
+        })
+        .collect();
+    groups.push(Group {
+        kind: "nax41",
+        args: vec![N as i64],
+        memory_bytes: 384 * MIB,
+        cases,
+    });
+}
+
 /// Every group in run order: hardware rulers first, then engine kernels.
 pub fn groups() -> Vec<Group> {
     let mut groups = Vec::new();
     memory(&mut groups);
     gemm(&mut groups);
+    nax41(&mut groups);
     sched(&mut groups);
     qmm(&mut groups);
     gather(&mut groups);
@@ -825,7 +876,7 @@ mod tests {
             }
         }
         // A new case is a deliberate change: update the count with it.
-        assert_eq!(seen.len(), 760);
+        assert_eq!(seen.len(), 771);
     }
 
     #[test]
@@ -841,6 +892,7 @@ mod tests {
             "qsa.attn.nax.h24.m2048.kv8192.v1",
             "hw.read.f32.1024mib.v1",
             "hw.gemm.bf16.n4096.v1",
+            "hw.nax41.int8.tgsram.sg4.bk64.n4096.v1",
         ] {
             assert!(ids.contains(id), "{id}");
         }

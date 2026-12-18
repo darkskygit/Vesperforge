@@ -16,6 +16,7 @@
 #include "flash_prefill_pipeline.hpp"
 #include "gdn_native.hpp"
 #include "gguf_repack.hpp"
+#include "metal41_nax.hpp"
 #include "nax_verify_qmv.hpp"
 #include "qsa_block_keys.hpp"
 #include "qsa_native.hpp"
@@ -1044,11 +1045,200 @@ void run_gptq(Out& out, const Spec& group, const std::vector<Spec>&, int hot) {
     }
 }
 
+void run_nax41(Out& out, const Spec& group, const std::vector<Spec>& specs, int hot) {
+    if (!vf::apple11_nax_available()) {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            out.line("skip", i, "requires_nax", "the GPU does not support Apple11 Metal 4.1 NAX");
+        }
+        return;
+    }
+
+    const int n = int(group.at(0));
+    constexpr int check_rows = 16;
+
+    // Pre-check Uint8 support once on a 64x64x64 tile outside the timed window.
+    bool uint8_qualified = true;
+    std::string uint8_skip_detail;
+    for (const auto& spec : specs) {
+        if (static_cast<vf::metal41::MatmulDtype>(int(spec.at(0))) == vf::metal41::MatmulDtype::Uint8) {
+            try {
+                auto probe_a = mx::full({64, 64}, uint8_t(200), mx::uint8);
+                auto probe_b = mx::full({64, 64}, uint8_t(1), mx::uint8);
+                auto probe_out = vf::metal41::matmul(
+                    probe_a, probe_b,
+                    vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Uint8, vf::metal41::MatmulLayout::TgSram, 64, 4});
+                mx::eval(probe_out);
+                mx::synchronize();
+            } catch (const std::exception& error) {
+                uint8_qualified = false;
+                uint8_skip_detail = error.what();
+            }
+            break;
+        }
+    }
+
+    // Synthetic int8 in [-15, 15] and uint8 in [0, 15] (with >= 128 values in the check
+    // rows to verify unsigned arithmetic) stay inside float32's exact 24-bit integer range.
+    auto i8_a = mx::astype(mx::random::randint(-15, 16, {n, n}, mx::int32, mx::random::key(411)), mx::int8);
+    mx::eval(i8_a);
+    auto i8_b = mx::astype(mx::random::randint(-15, 16, {n, n}, mx::int32, mx::random::key(412)), mx::int8);
+    mx::eval(i8_b);
+
+    auto make_u8 = [&](int seed) {
+        std::mt19937 rng(seed);
+        std::vector<uint8_t> host(size_t(n) * n);
+        for (auto& byte : host) {
+            byte = uint8_t(rng() % 16);
+        }
+        // Inject >= 128 values into the first 64 columns of check_rows so signed vs unsigned
+        // interpretation differs immediately while keeping dot products < 2^24.
+        const int inject_rows = std::min(n, check_rows);
+        const int inject_cols = std::min(n, 64);
+        for (int r = 0; r < inject_rows; ++r) {
+            for (int c = 0; c < inject_cols; ++c) {
+                host[size_t(r) * n + c] = uint8_t(180 + (r + c) % 40);
+            }
+        }
+        auto arr = Array(host.data(), {n, n}, mx::uint8);
+        mx::eval(arr);
+        return arr;
+    };
+    auto u8_a = make_u8(413);
+    auto u8_b = make_u8(414);
+
+    // Representative finite OCP FP8 E4M3FN codes. Row 0 tests 0x7E (+448.0, would be
+    // Inf/NaN in IEEE E4M3); row 1 isolates subnormal 0x01 (2^-9) against 1.0 in B row 0.
+    std::vector<uint8_t> fp8_lut;
+    fp8_lut.reserve(96);
+    for (uint8_t sign : {uint8_t(0x00), uint8_t(0x80)}) {
+        for (uint8_t exp = 3; exp <= 8; ++exp) {
+            for (uint8_t mant = 0; mant < 8; ++mant) {
+                fp8_lut.push_back(uint8_t(sign | (exp << 3) | mant));
+            }
+        }
+    }
+    auto make_fp8 = [&](int seed, bool is_a) {
+        std::mt19937 rng(seed);
+        std::vector<uint8_t> host(size_t(n) * n);
+        for (auto& byte : host) {
+            byte = fp8_lut[rng() % fp8_lut.size()];
+        }
+        if (n >= 16) {
+            if (is_a) {
+                host[0] = 0x7E; // +448.0 in OCP E4M3FN
+                for (int c = 0; c < n; ++c) {
+                    host[size_t(n) + c] = 0x01; // +2^-9 subnormal on dedicated row 1
+                }
+            } else {
+                for (int c = 0; c < n; ++c) {
+                    host[c] = 0x38; // +1.0 on row 0 so C[1, 0] = n * 2^-9
+                }
+            }
+        }
+        auto arr = Array(host.data(), {n, n}, mx::uint8);
+        mx::eval(arr);
+        return arr;
+    };
+    auto fp8_a = make_fp8(415, true);
+    auto fp8_b = make_fp8(416, false);
+
+    auto make_fp4 = [&](int seed) {
+        std::mt19937 rng(seed);
+        std::vector<uint8_t> host(size_t(n) * (n / 2));
+        for (auto& byte : host) {
+            byte = uint8_t(rng() & 0xFFu);
+        }
+        auto arr = Array(host.data(), {n, n / 2}, mx::uint8);
+        mx::eval(arr);
+        return arr;
+    };
+    auto fp4_a = make_fp4(417);
+    auto fp4_b = make_fp4(418);
+
+    auto decode_fp8_rows = [&](const Array& arr, int rows) {
+        std::vector<float> f(size_t(rows) * n);
+        const auto* raw = arr.data<uint8_t>();
+        for (size_t i = 0; i < f.size(); ++i) {
+            f[i] = vf::metal41::decode_fp8_e4m3fn(raw[i]);
+        }
+        auto out_arr = Array(f.data(), {rows, n}, mx::float32);
+        mx::eval(out_arr);
+        return out_arr;
+    };
+    auto decode_fp4_rows = [&](const Array& arr, int rows) {
+        std::vector<float> f(size_t(rows) * n);
+        const auto* raw = arr.data<uint8_t>();
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < n; c += 2) {
+                const uint8_t packed = raw[size_t(r) * (n / 2) + (c / 2)];
+                f[size_t(r) * n + c] = vf::metal41::decode_fp4_e2m1fn(packed & 0x0Fu);
+                f[size_t(r) * n + c + 1] = vf::metal41::decode_fp4_e2m1fn((packed >> 4) & 0x0Fu);
+            }
+        }
+        auto out_arr = Array(f.data(), {rows, n}, mx::float32);
+        mx::eval(out_arr);
+        return out_arr;
+    };
+
+    std::vector<Variant> variants;
+    for (const auto& spec : specs) {
+        const auto dt = static_cast<vf::metal41::MatmulDtype>(int(spec.at(0)));
+        const auto lay = static_cast<vf::metal41::MatmulLayout>(int(spec.at(1)));
+        const int bk = int(spec.at(2));
+        const int num_sg = int(spec.at(3));
+        const vf::metal41::MatmulConfig cfg{dt, lay, bk, num_sg};
+
+        auto run_fn = [&, cfg, dt]() -> Arrays {
+            if (dt == vf::metal41::MatmulDtype::Uint8 && !uint8_qualified) {
+                throw Skip{"not_qualified", uint8_skip_detail};
+            }
+            const auto& a = dt == vf::metal41::MatmulDtype::Int8    ? i8_a
+                            : dt == vf::metal41::MatmulDtype::Uint8 ? u8_a
+                            : dt == vf::metal41::MatmulDtype::Fp8   ? fp8_a
+                                                                    : fp4_a;
+            const auto& b = dt == vf::metal41::MatmulDtype::Int8    ? i8_b
+                            : dt == vf::metal41::MatmulDtype::Uint8 ? u8_b
+                            : dt == vf::metal41::MatmulDtype::Fp8   ? fp8_b
+                                                                    : fp4_b;
+            return Arrays{vf::metal41::matmul(a, b, cfg)};
+        };
+
+        auto ref_fn = [&, dt]() -> Arrays {
+            if (dt == vf::metal41::MatmulDtype::Int8) {
+                auto a_sub = mx::astype(mx::slice(i8_a, {0, 0}, {check_rows, n}), mx::float32);
+                auto b_f32 = mx::astype(i8_b, mx::float32);
+                return Arrays{mx::astype(mx::matmul(a_sub, mx::transpose(b_f32)), mx::int32)};
+            }
+            if (dt == vf::metal41::MatmulDtype::Uint8) {
+                auto a_sub = mx::astype(mx::slice(u8_a, {0, 0}, {check_rows, n}), mx::float32);
+                auto b_f32 = mx::astype(u8_b, mx::float32);
+                return Arrays{mx::astype(mx::matmul(a_sub, mx::transpose(b_f32)), mx::int32)};
+            }
+            if (dt == vf::metal41::MatmulDtype::Fp8) {
+                auto a_sub = decode_fp8_rows(fp8_a, check_rows);
+                auto b_f32 = decode_fp8_rows(fp8_b, n);
+                return Arrays{mx::matmul(a_sub, mx::transpose(b_f32))};
+            }
+            auto a_sub = decode_fp4_rows(fp4_a, check_rows);
+            auto b_f32 = decode_fp4_rows(fp4_b, n);
+            return Arrays{mx::matmul(a_sub, mx::transpose(b_f32))};
+        };
+
+        const Tolerance tol =
+            (dt == vf::metal41::MatmulDtype::Int8 || dt == vf::metal41::MatmulDtype::Uint8)
+                ? Tolerance{0.0f, 0.0f}
+                : Tolerance{0.0f, 2e-3f};
+        variants.push_back({std::move(run_fn), std::move(ref_fn),
+                            [n](const Arrays& y) { return Arrays{mx::slice(y[0], {0, 0}, {check_rows, n})}; }, tol});
+    }
+    trial(out, variants, hot);
+}
+
 using Runner = void (*)(Out&, const Spec&, const std::vector<Spec>&, int);
 
 Runner runner(std::string_view kind) {
     static const std::pair<std::string_view, Runner> table[] = {
-        {"mem", run_mem}, {"gemm", run_gemm}, {"qmm", run_qmm}, {"gather", run_gather},
+        {"mem", run_mem}, {"gemm", run_gemm}, {"nax41", run_nax41}, {"qmm", run_qmm}, {"gather", run_gather},
         {"sdpa", run_sdpa}, {"gdn", run_gdn}, {"sched", run_sched}, {"qsa_attention", run_qsa_attention},
         {"qsa_rows", run_qsa_rows}, {"hc", run_hc}, {"pipeline", run_pipeline}, {"row", run_row},
         {"moe", run_moe}, {"prefill_moe", run_prefill_moe}, {"gptq", run_gptq},
@@ -1083,6 +1273,7 @@ extern "C" int vf_probe_device(void (*emit)(void*, const char*), void* context) 
         }
         out.line("metal", 1);
         out.line("nax", mx::metal::is_nax_available() ? 1 : 0);
+        out.line("apple11_nax", vf::apple11_nax_available() ? 1 : 0);
         for (const auto& [key, value] : mx::device_info(mx::Device::gpu)) {
             out.line("info." + key, one_line(text_of(value)));
         }

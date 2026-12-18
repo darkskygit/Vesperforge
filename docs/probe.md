@@ -32,6 +32,7 @@ is reported as `skipped` with a reason, so every result holds every id of the ru
 | --- | --- |
 | `hw.read`, `hw.copy`, `hw.take` | FP32 read, read and write, and random 4 KiB row gathers of 16 MiB to 4 GiB |
 | `hw.gemm` | BF16, FP16 and FP32 square GEMM of 2048 and 4096 |
+| `hw.nax41` | Metal 4.1 Apple11 NAX `matmul2d` for INT8, UINT8, FP8 E4M3FN and FP4 E2M1FN at 4096, comparing double-buffered threadgroup SRAM and `tensor_inline`, `BK=64` and `BK=32`, and 4-SG and 1-SG launches |
 | `hw.qmm` | `quantized_matmul` at two projection shapes, six group and bit pairs, 1 to 4096 rows |
 | `hw.gather_qmm` | MoE `gather_qmm` for the Flash-Next and Qwen4-35B expert banks, sorted and unsorted, balanced and skewed routes |
 | `hw.sdpa` | MLX attention with 256-wide heads and two K/V heads, decode and causal prefill |
@@ -132,7 +133,7 @@ that did not pass has a reason from a fixed list.
 | `protocol` | `p1`. A new timing method or field meaning takes a new version |
 | `scope` | `kernels-only` for synthetic kernels without a model, or `cli-batch-w1-greedy-auto` for `--model` |
 | `tool` | `version`, `commit` (release builds) and `mlx_version` |
-| `host` | `chip`, `model_id`, `cpu_cores`, `performance_cores`, `efficiency_cores`, `gpu_name`, `gpu_cores`, `gpu_architecture`, `nax`, `virtual_gpu`, `virtual_machine`, `ram_bytes`, `metal_limit_bytes`, `metal_max_buffer_bytes`, `os` |
+| `host` | `chip`, `model_id`, `cpu_cores`, `performance_cores`, `efficiency_cores`, `gpu_name`, `gpu_cores`, `gpu_architecture`, `nax`, `apple11_nax`, `virtual_gpu`, `virtual_machine`, `ram_bytes`, `metal_limit_bytes`, `metal_max_buffer_bytes`, `os` |
 | `guard` | `sampling_failed`, `swap_start_bytes`, `swap_end_bytes`, `swap_peak_increase_bytes`, `swapout_pages_delta`, `compressed_pages_start`, `compressed_pages_end`, `peak_phys_bytes`, `mlx_peak_bytes` and `aborts` (`kind`, `reason`). Counters that could not be read are left out and `sampling_failed` is true |
 | `kernel_run` | `warmup_rounds`, `hot_rounds`, `order`, `selection` (`all` or `only`), `budget_bytes`, `started_unix_s`, `duration_ns`, `planned`, `ok`, `skipped`, `failed`, `roofs` and `cleared_environment_count` (the names print on the terminal only) |
 | `kernel_run.roofs` | `read_bytes_per_s` (best read of 256 MiB or more) and `bf16_flops_per_s` (best BF16 GEMM) on this Mac |

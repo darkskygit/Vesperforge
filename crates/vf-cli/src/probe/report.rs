@@ -241,10 +241,12 @@ pub fn virtual_banner(host: &Map<String, Value>) -> Option<String> {
 }
 
 /// Headline cases shown in the terminal when they ran.
-const HEADLINES: [(&str, &str); 10] = [
+const HEADLINES: [(&str, &str); 12] = [
     ("hw.read.f32.1024mib.v1", "read 1 GiB"),
     ("hw.copy.f32.1024mib.v1", "read and write 1 GiB"),
     ("hw.gemm.bf16.n4096.v1", "BF16 GEMM 4096"),
+    ("hw.nax41.int8.tgsram.sg4.bk64.n4096.v1", "NAX41 INT8 TG-SRAM 4096"),
+    ("hw.nax41.fp8.tgsram.sg4.bk64.n4096.v1", "NAX41 FP8 TG-SRAM 4096"),
     ("hw.qmm.bf16.n8192.k2048.g64b4.m1.v1", "4-bit QMV 8192x2048"),
     ("hw.sched.fence.v1", "tiny kernel with fence"),
     (
@@ -287,7 +289,9 @@ pub fn summary(document: &Value, details: &[(String, String)], path: &str) -> St
         host.get("gpu_architecture")
             .and_then(Value::as_str)
             .unwrap_or("?"),
-        if host.get("nax") == Some(&json!(true)) {
+        if host.get("apple11_nax") == Some(&json!(true)) {
+            "yes (Apple11)"
+        } else if host.get("nax") == Some(&json!(true)) {
             "yes"
         } else {
             "no"
@@ -468,6 +472,7 @@ pub fn compare(documents: &[(String, Value)]) -> String {
         "gpu_cores",
         "gpu_architecture",
         "nax",
+        "apple11_nax",
         "virtual_gpu",
         "ram_bytes",
         "metal_limit_bytes",

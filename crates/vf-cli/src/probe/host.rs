@@ -123,6 +123,9 @@ impl Gpu {
     pub fn nax(&self) -> bool {
         self.get("nax") == Some("1")
     }
+    pub fn apple11_nax(&self) -> bool {
+        self.get("apple11_nax") == Some("1")
+    }
     pub fn metal(&self) -> bool {
         self.get("metal") == Some("1")
     }
@@ -174,6 +177,7 @@ pub fn describe(gpu: &Gpu) -> Map<String, Value> {
     );
     put("gpu_architecture", json!(gpu.get("info.architecture")));
     put("nax", json!(gpu.nax()));
+    put("apple11_nax", json!(gpu.apple11_nax()));
     put("virtual_gpu", json!(virtual_gpu));
     put("virtual_machine", json!(vm));
     put("ram_bytes", json!(sysctl_int("hw.memsize")));
@@ -205,12 +209,14 @@ mod tests {
             lines: vec![
                 ("gpu_name".into(), "Apple M9".into()),
                 ("nax".into(), "1".into()),
+                ("apple11_nax".into(), "1".into()),
                 ("recommended_working_set_bytes".into(), "1024".into()),
             ],
         };
         let host = describe(&gpu);
         assert_eq!(host["gpu_name"], "Apple M9");
         assert_eq!(host["nax"], true);
+        assert_eq!(host["apple11_nax"], true);
         assert_eq!(host["virtual_gpu"], false);
         assert_eq!(host["metal_limit_bytes"], 1024);
         for key in host.keys() {
