@@ -1122,7 +1122,7 @@ pub fn btw_search_fixture(name: &str) -> Option<BtwSearchFixture> {
 pub const DEMO_SCENES: &[&str] = &[
     "active", "apply-conflict", "apply-preflight", "approval-device", "approval-plain", "approval-split",
     "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "archive-running-session",
-    "ask-card-focused", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
+    "ask-card-focused", "ask-card-long-detail", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
     "ask-row-skipped", "at-empty-query", "at-files", "at-folder-drill", "at-team-members",
     "btw-asking", "btw-done", "btw-error", "btw-kept-toast",
     "btw-long-scroll", "btw-over-mention", "btw-streaming", "btw-with-approval",
@@ -3348,6 +3348,52 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                     elapsed_s: 8.4,
                 }),
             ))
+        }
+        "ask-card-long-detail" => {
+            let card = AskCardData {
+                call_node_id: 44,
+                fingerprint: "fp-44".to_owned(),
+                question: "How should the release workspace update before resuming the turn?".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "keep".to_owned(),
+                        label: "Keep current base".to_owned(),
+                        detail: Some("Fastest path".to_owned()),
+                        recommended: false,
+                    },
+                    AskUserOption {
+                        id: "replay".to_owned(),
+                        label: "Replay pending commits onto the refreshed release branch and verify the lockfile".to_owned(),
+                        detail: Some("Keeps linear history with no extra merge commit.".to_owned()),
+                        recommended: true,
+                    },
+                    AskUserOption {
+                        id: "rebuild".to_owned(),
+                        label: "Rebuild the workspace cache and regenerate every snapshot".to_owned(),
+                        detail: Some(
+                            "Clears all cached build artifacts across the workspace, rewrites the fixture index from the active branch, runs the full browser verification pass from scratch, and records a fresh baseline before resuming the paused turn so stale outputs from earlier builds never mask layout or geometry regressions."
+                                .to_owned(),
+                        ),
+                        recommended: false,
+                    },
+                ],
+                multiple: false,
+                allow_custom: false,
+                armed: true,
+                focused: false,
+                cursor: 0,
+                selected: BTreeSet::new(),
+                has_draft: false,
+            };
+            let t = mk_turn(
+                1,
+                "Prepare the release workspace update.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(vec![t], None))
         }
         "ask-card-single" => {
             let card = AskCardData {

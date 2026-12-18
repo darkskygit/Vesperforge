@@ -1110,7 +1110,7 @@ fn question(
             if picked || (focused && team.question_cursor == i) || hovered {
                 scene.fill_rect(row, if picked { pal.sel } else { pal.hover }, crate::tokens::R_CHIP);
             }
-            let label_cy = text.draw(scene, pal, measure, row, row.x + option_text_offset, text_width, *layout);
+            let label_cy = text.draw(scene, pal, measure, row, row.x + option_text_offset, text_width, layout);
             let icon = Rect::new(row.x + OPTION_PAD_L, label_cy - OPTION_ICON_W * 0.5, OPTION_ICON_W, OPTION_ICON_W);
             if post.multiple && i < post.options.len() {
                 crate::ui::toggle::option_checkbox(scene, pal, icon, picked);
@@ -1452,6 +1452,82 @@ mod tests {
         for (above, below, want) in cases {
             let gap = post(below).y - post(above).bottom();
             assert!((gap - want).abs() < 0.01, "{above} to {below}: gap {gap}, want {want}");
+        }
+    }
+
+    #[test]
+    fn team_question_multiline_detail_grows_card_and_aligns_bottom() {
+        let long = "Clears all cached build artifacts across the workspace, rewrites the fixture index from the active branch, runs the full browser verification pass from scratch, and records a fresh baseline before resuming the paused turn.";
+        let team = TeamState::new(serde_json::from_value(json!({
+            "team": 1, "lead": "s-lead",
+            "members": [
+                {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+                {"session": "s-a", "name": "Ada", "status": "active"}
+            ],
+            "main": [
+                {
+                    "type": "post",
+                    "message": 70,
+                    "from": "s-a",
+                    "to": "user",
+                    "body": "Which build strategy should run next?",
+                    "created_ms": 1_000,
+                    "needs_reply": true,
+                    "options": [
+                        {"id": "fast", "label": "Keep base", "detail": "Fast"},
+                        {"id": "replay", "label": "Replay commits", "detail": "Keeps linear history with no extra merge commit."},
+                        {"id": "rebuild", "label": "Rebuild cache", "detail": long}
+                    ]
+                }
+            ]
+        })).unwrap());
+        let post = match &team.snapshot.main[0] {
+            TeamMainEntry::Post(p) => p,
+            _ => panic!("expected post entry"),
+        };
+        let pal = Palette2026::light();
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        let (ui, meta) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
+        for (width, coarse) in [(560.0, false), (360.0, true)] {
+            let text_width = width - 2.0 * CARD_PAD_X - (8.0 + 14.0 + 8.0) - 8.0;
+            let want = OptionText::new("Rebuild cache", Some(long)).layout(&measurer, text_width, coarse);
+            assert!(want.detail_lines.len() >= 3, "width={width}: expected >= 3 detail lines");
+            let mut scene = SceneBuilder::new(800.0, 900.0, 1.0);
+            let card_bottom = question(
+                &mut scene, &pal, &measurer, &team, post, "Ada", 40.0, 20.0, width, coarse, coarse, 5_000, None,
+            );
+            let frame = scene.finish();
+            let rows: Vec<Rect> = frame.hit_regions.iter()
+                .filter(|h| h.action == "team:ask_option")
+                .map(|h| h.rect)
+                .collect();
+            assert_eq!(rows.len(), 3, "width={width}");
+            assert_eq!(rows[0].h, crate::ui::option_row::single_line_height(coarse), "width={width}");
+            assert_eq!(
+                rows[2].h,
+                crate::ui::option_row::two_line_height(coarse) + (want.detail_lines.len() - 1) as f32 * meta.line_height,
+                "width={width}: multiline option height"
+            );
+            for pair in rows.windows(2) {
+                assert!((pair[1].y - pair[0].bottom() - OPTION_GAP).abs() < 0.01, "width={width}: option gap");
+            }
+            assert!((card_bottom - rows[2].bottom() - CARD_PAD_Y).abs() < 0.01, "width={width}: card bottom aligns");
+            let label_y = frame.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Text { y, text, .. } if text == "Rebuild cache" => Some(*y),
+                _ => None,
+            }).expect("label");
+            let label_cy = label_y + ui.line_height * 0.5;
+            let badge_cy = frame.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Text { y, line_height, text, .. } if text == "3" => Some(*y + *line_height * 0.5),
+                _ => None,
+            }).expect("badge 3");
+            assert!((badge_cy - label_cy).abs() <= 0.5, "width={width}: badge centers on label line");
+            for line in &want.detail_lines {
+                assert!(
+                    frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == line)),
+                    "width={width}: missing wrapped detail line {line:?}"
+                );
+            }
         }
     }
 }

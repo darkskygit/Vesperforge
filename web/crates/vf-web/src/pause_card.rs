@@ -381,7 +381,7 @@ pub fn render_ask_card(
         let hit_id = format!("{action}:{opt_payload}");
         crate::ui::menu::menu_row(scene, pal, row_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
 
-        let rcy = text.draw(scene, pal, measurer, row_r, tx, span.avail(), *layout);
+        let rcy = text.draw(scene, pal, measurer, row_r, tx, span.avail(), layout);
         if data.multiple {
             let checked = data.selected.contains(&opt.id);
             let cb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
@@ -668,7 +668,10 @@ mod tests {
             let rows: Vec<Rect> = frame.hit_regions.iter()
                 .filter(|h| matches!(h.action.as_str(), "ask:pick" | "ask:toggle" | "ask:other")).map(|h| h.rect).collect();
             assert_eq!(rows.len(), 3 + usize::from(custom), "{case}");
-            assert_eq!(rows[1].h, option_row::two_line_height(touch), "{case}: the long detail wraps");
+            let span = OptionTextSpan::new(CARD_PAD_X, 420.0 - 2.0 * CARD_PAD_X, multiple, !touch);
+            let want_long = OptionText::new("Rebase", Some(long)).layout(&measurer, span.avail(), touch);
+            assert!(want_long.wraps(), "{case}: the long detail wraps");
+            assert_eq!(rows[1].h, want_long.height, "{case}: wrapped row matches measured height");
             for pair in rows.windows(2) {
                 assert_eq!(pair[1].y - pair[0].bottom(), OPTION_GAP, "{case}");
             }
@@ -757,5 +760,62 @@ mod tests {
             _ => None,
         }).expect("chevron");
         assert_eq!(chev.y, row_y + (28.0 - chev.h) * 0.5);
+    }
+
+    #[test]
+    fn multiline_option_detail_grows_card_and_aligns_following_rows_and_badges() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let (ui, meta) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
+        let measurer = CachedTextMeasurer::new();
+        let long = "Clears all cached build artifacts across the workspace, rewrites the fixture index from the active branch, runs the full browser verification pass from scratch, and records a fresh baseline before resuming the paused turn.";
+        let data = ask(
+            vec![
+                ("Keep base", Some("Fast")),
+                ("Replay commits", Some("Keeps linear history with no extra merge commit.")),
+                ("Rebuild cache", Some(long)),
+            ],
+            false,
+            false,
+        );
+        let card_w = 420.0;
+        for touch in [false, true] {
+            let can_hover = !touch;
+            let span = OptionTextSpan::new(CARD_PAD_X, card_w - 2.0 * CARD_PAD_X, false, can_hover);
+            let want = OptionText::new("Rebuild cache", Some(long)).layout(&measurer, span.avail(), touch);
+            assert!(want.detail_lines.len() >= 3, "touch={touch}: expected >= 3 lines");
+            let mut scene = SceneBuilder::new(800.0, 900.0, 1.0);
+            let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, 0.0, 0.0, card_w, touch, can_hover);
+            let frame = scene.finish();
+            let rows: Vec<Rect> = frame.hit_regions.iter()
+                .filter(|h| h.action == "ask:pick")
+                .map(|h| h.rect)
+                .collect();
+            assert_eq!(rows.len(), 3, "touch={touch}");
+            assert_eq!(rows[0].h, option_row::single_line_height(touch), "touch={touch}: short option");
+            assert_eq!(
+                rows[2].h,
+                option_row::two_line_height(touch) + (want.detail_lines.len() - 1) as f32 * meta.line_height,
+                "touch={touch}: multiline row height"
+            );
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].y - pair[0].bottom(), OPTION_GAP, "touch={touch}");
+            }
+            assert_eq!(card_h - rows[2].bottom(), CARD_PAD_Y, "touch={touch}: card bottom aligns");
+            let (_, label_y, _) = text_at(&frame, "Rebuild cache").expect("label");
+            let label_cy = label_y + ui.line_height * 0.5;
+            if can_hover {
+                let keycap_y = frame.all_commands().find_map(|cmd| match cmd {
+                    DrawCommand::Text { y, text, line_height, .. } if text == "3" => Some(*y + *line_height * 0.5),
+                    _ => None,
+                }).expect("keycap 3");
+                assert!((keycap_y - label_cy).abs() <= 0.5, "touch={touch}: keycap aligns to label center");
+            }
+            for line in &want.detail_lines {
+                assert!(
+                    frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == line)),
+                    "touch={touch}: missing wrapped detail line {line:?}"
+                );
+            }
+        }
     }
 }

@@ -242,6 +242,7 @@ fn pg8_coarse_pointer_targets() {
         "approval-split",
         "approval-split-menu-bottom",
         "ask-card-focused",
+        "ask-card-long-detail",
         "hover-four-classes",
         "rail-groups",
         "rail-menu-export",
