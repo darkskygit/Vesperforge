@@ -131,7 +131,8 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 ## Build and test
 
 Harness and Web changes run Linux tests and browser checks in `.github/workflows/harness-ci.yml`. Every run keeps
-`crates/vf-harness/tests/architecture.rs`, and harness crate changes also run the harness tests on macOS.
+`crates/vf-harness/tests/architecture.rs`, and harness crate changes outside `tests/architecture.rs` also run the
+harness tests on macOS.
 Run the checks for the paths you changed before you push.
 
 ```sh

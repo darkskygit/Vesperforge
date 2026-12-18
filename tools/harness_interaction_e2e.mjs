@@ -1430,6 +1430,54 @@ async function main() {
     await until("changes drawer closed", async () => !(await hits()).some(h => h.action === "diff:revert_file"), 3000).catch(() => null);
     check(!(await hits()).some(h => h.action === "diff:revert_file"), "the inspector button closes the Changes drawer");
 
+    // Mid-width desktop layout (800x900): a docked right pane auto-collapses the rail, Mod+B opens
+    // the rail as an overlay without closing the right pane, Escape closes only the overlay rail,
+    // and picking another session switches sessions and collapses the overlay rail.
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 900, deviceScaleFactor: 2, mobile: false });
+    await until("800px desktop frame renders with a docked rail", async () =>
+      (await evaluate("vfObserved.frame?.scene.width === 800")) &&
+      Boolean(await hit("sessions:new")) && !(await hit("rail:scrim")));
+    check(Boolean(await hit("sessions:new")) && !(await hit("rail:scrim")),
+      "800x900 desktop docks the left rail without a scrim");
+    await click("topbar:changes", pill?.payload);
+    await until("800px right pane docks and collapses the rail", async () =>
+      Boolean(await hit("inspector:close")) && Boolean(await hit("inspector:bg")) &&
+      !(await hit("inspector:scrim")) && !(await hit("sessions:new")) && !(await hit("rail:scrim")));
+    const midComposerReady = await evaluate(`(() => {
+      const c = document.getElementById("vf-composer");
+      return Boolean(c && !c.disabled && !c.inert && !c.classList.contains("vf-anchor-parked")
+        && getComputedStyle(c).pointerEvents !== "none" && c.getClientRects().length
+        && vfObserved.frame && !vfObserved.frame.composer_disabled);
+    })()`);
+    check(Boolean(await hit("inspector:close")) && !(await hit("inspector:scrim")) &&
+      !(await hit("sessions:new")) && !(await hit("rail:scrim")) && midComposerReady,
+      "800x900 docks the right pane, collapses the rail without a scrim, and keeps the composer interactive");
+    await key("b", "KeyB", 66, mac ? 4 : 2);
+    await until("Mod+B opens the overlay rail at 800px", async () =>
+      Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:new")) && Boolean(await hit("inspector:close")));
+    check(Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:new")) && Boolean(await hit("inspector:close")),
+      "Mod+B opens the left rail as an overlay drawer without closing the docked right pane");
+    await key("Escape", "Escape", 27);
+    await until("Escape closes only the overlay rail at 800px", async () =>
+      !(await hit("rail:scrim")) && !(await hit("sessions:new")) &&
+      Boolean(await hit("inspector:close")) && !(await hit("inspector:scrim")) &&
+      await evaluate("Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled)"));
+    check(!(await hit("rail:scrim")) && !(await hit("sessions:new")) &&
+      Boolean(await hit("inspector:close")) && !(await hit("inspector:scrim")) &&
+      await evaluate("Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled)"),
+      "Escape closes only the overlay rail, leaves the right pane docked, and restores composer input");
+    await key("b", "KeyB", 66, mac ? 4 : 2);
+    await until("Mod+B reopens the overlay rail with another session row", async () =>
+      Boolean(await hit("rail:scrim")) && Boolean(await hit("sessions:open", detailSession.session)));
+    await click("sessions:open", detailSession.session);
+    await until("picking a session from the overlay rail switches sessions and closes the drawer", async () =>
+      (await evaluate("location.search")).includes(detailSession.session) && !(await hit("rail:scrim")));
+    check((await evaluate("location.search")).includes(detailSession.session) && !(await hit("rail:scrim")),
+      "picking another session from the overlay rail switches sessions and collapses the drawer");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await until("1440px desktop frame restored", () => evaluate("vfObserved.frame?.scene.width === 1440"));
+    log("PASS 800x900 mid-width desktop docking, Mod+B overlay rail, Escape layering, and session switch");
+
     // One step is its own row, never wrapped in a work row.
     const oneSession = await api("/v1/sessions", { cwd: workspace });
     await open(oneSession);

@@ -88,7 +88,8 @@ jobs:
             exit 0
           fi
           changed=$(git -c core.quotepath=false diff --name-only "$base" HEAD)
-          matches() { grep -qE "$1" <<< "$changed"; }
+          changed_non_arch=$(printf '%s\n' "$changed" | grep -vx 'crates/vf-harness/tests/architecture.rs' || true)
+          matches() { grep -qE "$1" <<< "$changed_non_arch"; }
           workspace='|Cargo\.toml$|Cargo\.lock$|web/assets/theme-tokens\.json$|web/assets/recovery-theme\.css$|\.github/workflows/harness-ci\.yml$'
           if matches "^(crates/vf-harness/|crates/vf-harness-proto/|plugins/${workspace})"; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
