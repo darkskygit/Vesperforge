@@ -1096,6 +1096,7 @@ fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "text_layers": receipt.text_layers,
         "quantized_dit_layers": receipt.quantized_dit_layers,
         "quantized_text_layers": receipt.quantized_text_layers,
+        "resident_dit_layers": receipt.resident_dit_layers,
         "seconds": receipt.total_seconds,
         "encode_seconds": receipt.encode_seconds,
         "denoise_seconds": receipt.denoise_seconds,

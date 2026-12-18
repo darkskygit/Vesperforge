@@ -132,6 +132,56 @@ Array run_text_fusion_and_txt_in(const Weights& w,
 // Drops txtfusion.* and txtmlp.* weights and bypasses once hoisted outside the loop.
 void unload_text_fusion(Weights& w, LoraBypassMap* loras = nullptr);
 
+// Timestep embedding (tmlp) and block modulation (tproj) for one sigma.
+struct TimestepMod {
+    Array temb;     // [1, D] float32 (used directly by the final layer)
+    Array temb_mod; // [1, 6 * D] float32 (used by transformer blocks)
+
+    TimestepMod() : temb(0.0f), temb_mod(0.0f) {}
+};
+
+TimestepMod compute_timestep_mod(const Weights& w,
+                                 float sigma,
+                                 const DitConfig& cfg,
+                                 const LoraBypassMap* loras = nullptr);
+
+// Drops tmlp.* and tproj.* weights and bypasses once every step's TimestepMod is evaluated.
+void unload_timestep_mlp(Weights& w, LoraBypassMap* loras = nullptr);
+
+// Linear weights of DiT blocks [resident_layers, num_layers) that each step reads again
+// from the checkpoint. Every source is an unevaluated load that is only copied, never
+// evaluated, so a block holds memory only while it runs. The forward pass reads the next
+// block while the current one computes, so at most two streamed blocks are live.
+struct DitLayerStream {
+    int resident_layers = 0;
+    std::vector<std::vector<std::pair<std::string, Array>>> sources; // per block
+};
+
+// Live activation bytes of one DiT block over seq_rows joint tokens.
+size_t dit_activation_bytes(int seq_rows, const DitConfig& cfg);
+
+// Returns how many leading DiT blocks stay resident so that the weights, two streamed
+// blocks and activation_bytes fit in budget_bytes. Returns num_layers when every block
+// fits. Only block weights that are still unevaluated loads can stream.
+int dit_resident_layers(const Weights& w,
+                        const DitConfig& cfg,
+                        size_t activation_bytes,
+                        size_t budget_bytes);
+
+// Moves the unevaluated block weights of blocks >= resident_layers from w into the stream.
+DitLayerStream split_streamed_layers(Weights& w, const DitConfig& cfg, int resident_layers);
+
+// Runs the DiT for one condition with a precomputed TimestepMod, reading blocks
+// >= stream->resident_layers from the stream when it is set.
+Array dit_forward_with_mod(const Weights& w,
+                           const Array& latent_nchw,
+                           const Array& txt_cond,
+                           const Rope3DTable& rope,
+                           const TimestepMod& tm,
+                           const DitConfig& cfg,
+                           const LoraBypassMap* loras = nullptr,
+                           const DitLayerStream* stream = nullptr);
+
 // Runs one Krea 2 DiT step for a single condition (txt_cond: [L_txt, hidden_size]).
 Array dit_forward_step(const Weights& w,
                        const Array& latent_nchw,
@@ -142,15 +192,17 @@ Array dit_forward_step(const Weights& w,
                        const LoraBypassMap* loras = nullptr);
 
 // Runs paired conditional and unconditional forward passes sharing timestep
-// modulation and emitting mx::async_eval between branches.
+// modulation. Fully resident runs overlap branches with vf::async_eval;
+// streamed runs evaluate v_cond first so at most two streamed blocks are live.
 std::pair<Array, Array> dit_forward_pair(const Weights& w,
                                          const Array& latent_nchw,
                                          const Array& cond_txt,
                                          const Array& uncond_txt,
                                          const Rope3DTable& rope,
-                                         float sigma,
+                                         const TimestepMod& tm,
                                          const DitConfig& cfg,
-                                         const LoraBypassMap* loras = nullptr);
+                                         const LoraBypassMap* loras = nullptr,
+                                         const DitLayerStream* stream = nullptr);
 
 Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next);
 
@@ -210,6 +262,7 @@ struct VfKrea2Receipt {
     int32_t text_layers;
     int32_t quantized_dit_layers;
     int32_t quantized_text_layers;
+    int32_t resident_dit_layers;
 };
 struct VfKrea2Run;
 enum VfKrea2RunStage : uint32_t {

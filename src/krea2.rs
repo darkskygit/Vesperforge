@@ -209,6 +209,8 @@ pub struct Krea2Receipt {
     pub text_layers: i32,
     pub quantized_dit_layers: i32,
     pub quantized_text_layers: i32,
+    /// Leading DiT blocks kept in memory. The rest stream from the checkpoint each step.
+    pub resident_dit_layers: i32,
 }
 
 #[repr(C)]
@@ -278,6 +280,7 @@ struct NativeKrea2Receipt {
     text_layers: i32,
     quantized_dit_layers: i32,
     quantized_text_layers: i32,
+    resident_dit_layers: i32,
 }
 
 #[repr(C)]
@@ -516,12 +519,36 @@ fn build_er_sde3_step_coeffs(sigmas: &[f32]) -> Vec<NativeKrea2ErSde3StepCoeffs>
     out
 }
 
+const KREA2_STREAM_CACHE_CEILING_BYTES: u64 = 128 << 20;
+
+fn update_stream_cache_lease<'a, B: crate::governor::LimitBackend>(
+    arbiter: &'a crate::governor::WiredLimitArbiter<B>,
+    lease: &mut Option<crate::governor::WiredLease<'a, B>>,
+    step: Krea2RunStep,
+    dit_layers: i32,
+    resident_dit_layers: i32,
+) -> Result<()> {
+    let streaming = dit_layers > 0 && resident_dit_layers < dit_layers;
+    if step.stage == Krea2RunStage::PrepareDit && streaming && lease.is_none() {
+        *lease = Some(arbiter.cache_ceiling_lease(KREA2_STREAM_CACHE_CEILING_BYTES)?);
+    } else if (step.stage == Krea2RunStage::DenoiseStep
+        && step.step_index + 1 == step.total_steps)
+        || step.done
+    {
+        if let Some(mut active) = lease.take() {
+            active.finish()?;
+        }
+    }
+    Ok(())
+}
+
 /// Stateful staged-streaming Krea 2 run handle that yields at stage and denoise step boundaries.
 pub struct Krea2Run {
     raw: NonNull<c_void>,
     meta: Krea2Receipt,
     last_raw_receipt: NativeKrea2Receipt,
     last_step: Option<Krea2RunStep>,
+    stream_cache_lease: Option<crate::governor::WiredLease<'static>>,
 }
 
 impl Krea2Run {
@@ -652,6 +679,7 @@ impl Krea2Run {
             text_layers: 0,
             quantized_dit_layers: 0,
             quantized_text_layers: 0,
+            resident_dit_layers: 0,
         };
 
         Ok(Self {
@@ -659,6 +687,7 @@ impl Krea2Run {
             meta,
             last_raw_receipt: NativeKrea2Receipt::default(),
             last_step: None,
+            stream_cache_lease: None,
         })
     }
 
@@ -707,6 +736,13 @@ impl Krea2Run {
             done: raw_step.done,
         };
         self.last_step = Some(step);
+        update_stream_cache_lease(
+            crate::governor::WiredLimitArbiter::global(),
+            &mut self.stream_cache_lease,
+            step,
+            raw_receipt.dit_layers,
+            raw_receipt.resident_dit_layers,
+        )?;
         Ok(step)
     }
 
@@ -782,6 +818,7 @@ impl Krea2Run {
         r.text_layers = self.last_raw_receipt.text_layers;
         r.quantized_dit_layers = self.last_raw_receipt.quantized_dit_layers;
         r.quantized_text_layers = self.last_raw_receipt.quantized_text_layers;
+        r.resident_dit_layers = self.last_raw_receipt.resident_dit_layers;
         r
     }
 }
@@ -1000,12 +1037,14 @@ mod tests {
             text_layers: 35,
             quantized_dit_layers: 28,
             quantized_text_layers: 35,
+            resident_dit_layers: 22,
         };
         let json = serde_json::to_value(&receipt).unwrap();
         assert_eq!(json["cfg"], 4.5);
         assert_eq!(json["krea_guidance_scale"], 3.5);
         assert_eq!(json["quantized_dit_layers"], 28);
         assert_eq!(json["quantized_text_layers"], 35);
+        assert_eq!(json["resident_dit_layers"], 22);
     }
 
     #[test]

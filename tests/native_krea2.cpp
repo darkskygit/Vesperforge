@@ -642,7 +642,8 @@ void test_cfg_offset_and_paired_0_ulp() {
 
     const Array vc = dit_forward_step(w, lat, cond_txt, rope, 0.8f, cfg);
     const Array vu = dit_forward_step(w, lat, uncond_txt, rope, 0.8f, cfg);
-    const auto [pc, pu] = dit_forward_pair(w, lat, cond_txt, uncond_txt, rope, 0.8f, cfg);
+    const auto [pc, pu] = dit_forward_pair(w, lat, cond_txt, uncond_txt, rope,
+                                           compute_timestep_mod(w, 0.8f, cfg), cfg);
     check(bit_equal_f32(vc, pc) && bit_equal_f32(vu, pu), "dit_forward_pair_0_ulp_vs_single");
 
     const float g = 3.5f;
@@ -1053,6 +1054,48 @@ void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
               "vf_krea2_generate_dump_stages_all_keys");
     }
 
+    // Streaming the last blocks from the checkpoint keeps the stages bit-exact.
+    check(receipt.resident_dit_layers == 2, "vf_krea2_generate_resident_layers_default_all");
+    for (const char* resident : {"1", "0"}) {
+        const auto stream_dump = dir / (std::string("dump_r") + resident);
+        std::filesystem::create_directories(stream_dump);
+        const std::string stream_dump_str = stream_dump.string();
+        const std::string stream_png = (dir / (std::string("out_r") + resident + ".png")).string();
+        VfKrea2Request stream_req = req;
+        stream_req.output = stream_png.c_str();
+        stream_req.dump_stages_dir = stream_dump_str.c_str();
+        setenv("VESPERFORGE_KREA2_RESIDENT_LAYERS", resident, 1);
+        VfKrea2Receipt stream_receipt{};
+        std::memset(err, 0, sizeof(err));
+        const int stream_rc = vf_krea2_generate(&stream_req, &stream_receipt, err, sizeof(err));
+        unsetenv("VESPERFORGE_KREA2_RESIDENT_LAYERS");
+        bool same = false;
+        if (stream_rc == 0) {
+            auto [a, ma] = mx::load_safetensors(stages_file.string());
+            auto [b, mb] = mx::load_safetensors((stream_dump / "krea2_stages.safetensors").string());
+            (void)ma;
+            (void)mb;
+            same = bit_equal_f32(a.at("step_0_velocity"), b.at("step_0_velocity")) &&
+                bit_equal_f32(a.at("final_latent"), b.at("final_latent")) &&
+                bit_equal_f32(a.at("vae_rgb"), b.at("vae_rgb"));
+        } else {
+            std::printf("  [stream err] %s\n", err);
+        }
+        const std::string name = std::string("vf_krea2_generate_lora_streamed_r") + resident + "_stages_0_ulp";
+        check(same && stream_receipt.resident_dit_layers == std::atoi(resident), name.c_str());
+    }
+    setenv("VESPERFORGE_KREA2_RESIDENT_LAYERS", "3", 1);
+    VfKrea2Receipt over_receipt{};
+    std::memset(err, 0, sizeof(err));
+    const auto over_png = (dir / "out_over.png").string();
+    VfKrea2Request over_req = req;
+    over_req.output = over_png.c_str();
+    over_req.dump_stages_dir = nullptr;
+    const int over_rc = vf_krea2_generate(&over_req, &over_receipt, err, sizeof(err));
+    unsetenv("VESPERFORGE_KREA2_RESIDENT_LAYERS");
+    check(over_rc != 0 && std::string(err).find("VESPERFORGE_KREA2_RESIDENT_LAYERS") != std::string::npos,
+          "vf_krea2_generate_resident_layers_out_of_range_rejected");
+
     // Exercise ER-SDE-3 + CFG > 0.0 branch in vf_krea2_generate
     const std::vector<uint32_t> neg_ids = {1, 2, 5, 6};
     const VfKrea2ErSde3StepCoeffs er_coeffs[2] = {
@@ -1061,9 +1104,12 @@ void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
     };
     const auto cfg_png = dir / "cfg_ersde.png";
     const std::string cfg_out_str = cfg_png.string();
+    const auto cfg_dump = dir / "dump_cfg";
+    std::filesystem::create_directories(cfg_dump);
+    const std::string cfg_dump_str = cfg_dump.string();
     VfKrea2Request cfg_req = req;
     cfg_req.output = cfg_out_str.c_str();
-    cfg_req.dump_stages_dir = nullptr;
+    cfg_req.dump_stages_dir = cfg_dump_str.c_str();
     cfg_req.neg_ids = neg_ids.data();
     cfg_req.neg_ids_len = neg_ids.size();
     cfg_req.neg_prefix_drop = 2;
@@ -1075,6 +1121,36 @@ void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
     const int cfg_rc = vf_krea2_generate(&cfg_req, &receipt, err, sizeof(err));
     check(cfg_rc == 0 && std::filesystem::is_regular_file(cfg_png),
           "vf_krea2_generate_cfg_and_ersde3");
+
+    // Streamed CFG (dit_forward_pair) stays 0-ULP bit-exact against fully resident CFG.
+    {
+        const auto cfg_stream_dump = dir / "dump_cfg_r0";
+        std::filesystem::create_directories(cfg_stream_dump);
+        const std::string cfg_stream_dump_str = cfg_stream_dump.string();
+        const std::string cfg_stream_png = (dir / "cfg_ersde_r0.png").string();
+        VfKrea2Request cfg_stream_req = cfg_req;
+        cfg_stream_req.output = cfg_stream_png.c_str();
+        cfg_stream_req.dump_stages_dir = cfg_stream_dump_str.c_str();
+        setenv("VESPERFORGE_KREA2_RESIDENT_LAYERS", "0", 1);
+        VfKrea2Receipt cfg_stream_receipt{};
+        std::memset(err, 0, sizeof(err));
+        const int cfg_stream_rc = vf_krea2_generate(&cfg_stream_req, &cfg_stream_receipt, err, sizeof(err));
+        unsetenv("VESPERFORGE_KREA2_RESIDENT_LAYERS");
+        bool same = false;
+        if (cfg_stream_rc == 0) {
+            auto [a, ma] = mx::load_safetensors((cfg_dump / "krea2_stages.safetensors").string());
+            auto [b, mb] = mx::load_safetensors((cfg_stream_dump / "krea2_stages.safetensors").string());
+            (void)ma;
+            (void)mb;
+            same = bit_equal_f32(a.at("step_0_velocity"), b.at("step_0_velocity")) &&
+                bit_equal_f32(a.at("final_latent"), b.at("final_latent")) &&
+                bit_equal_f32(a.at("vae_rgb"), b.at("vae_rgb"));
+        } else {
+            std::printf("  [cfg stream err] %s\n", err);
+        }
+        check(same && cfg_stream_receipt.resident_dit_layers == 0,
+              "vf_krea2_generate_cfg_streamed_r0_stages_0_ulp");
+    }
 
     // Fail-closed on non-finite NaN output
     auto bad_dmap = dmap;
@@ -1094,6 +1170,171 @@ void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
     check(bad_rc != 0 && err[0] != '\0' && !std::filesystem::exists(bad_png),
           "vf_krea2_generate_isfinite_fail_closed");
 
+    std::filesystem::remove_all(dir);
+}
+
+void test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 5;
+    const auto raw = build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, true, 5100);
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_stream_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto dit_path = dir / "dit.safetensors";
+    mx::save_safetensors(dit_path.string(), raw);
+
+    uint32_t seed = 5200;
+    std::unordered_map<std::string, Array> lora;
+    for (const char* target : {"blocks.0.mlp.up", "blocks.3.attn.wq", "blocks.4.mlp.down"}) {
+        const std::string t(target);
+        const bool down = t.ends_with("mlp.down");
+        const int in = down ? cfg.ffn_size : cfg.hidden_size;
+        const int out = t.ends_with("attn.wq") ? cfg.num_heads * cfg.head_dim : cfg.hidden_size;
+        lora.emplace("diffusion_model." + t + ".lora_down.weight", synth_typed({4, in}, seed, mx::bfloat16));
+        lora.emplace("diffusion_model." + t + ".lora_up.weight", synth_typed({out, 4}, seed, mx::bfloat16));
+    }
+
+    const Array cond_txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array uncond_txt = synth_typed({3, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat0 = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+    const float sigmas[3] = {1.0f, 0.6f, 0.0f};
+
+    struct Run {
+        Array latent;
+        Array pair_delta;
+        int streamed_sources;
+        bool sources_unevaluated;
+        bool timestep_mlp_dropped;
+    };
+    const auto run = [&](int resident, bool with_lora) {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        LoraBypassMap bypass;
+        if (with_lora) {
+            apply_lora_tensors(w, lora, 0.75f, &bypass);
+        }
+        std::vector<TimestepMod> mods;
+        for (int k = 0; k < 2; ++k) {
+            mods.push_back(compute_timestep_mod(w, sigmas[k], c, &bypass));
+            mx::eval(mods.back().temb, mods.back().temb_mod);
+        }
+        unload_timestep_mlp(w, &bypass);
+        const bool dropped = !w.has("tmlp.0.weight") && !w.has("tmlp.2.weight") && !w.has("tproj.1.weight");
+        auto stream = split_streamed_layers(w, c, resident);
+        Array lat = lat0;
+        Array pair_delta(0.0f);
+        for (int k = 0; k < 2; ++k) {
+            const Array v = dit_forward_with_mod(w, lat, cond_txt, rope, mods[k], c, &bypass, &stream);
+            lat = euler_step(lat, v, sigmas[k], sigmas[k + 1]);
+            mx::eval(lat);
+        }
+        const auto [pc, pu] = dit_forward_pair(w, lat, cond_txt, uncond_txt, rope, mods[1], c, &bypass, &stream);
+        pair_delta = pc - pu;
+        mx::eval(pair_delta);
+        int count = 0;
+        bool unevaluated = true;
+        for (const auto& layer : stream.sources) {
+            for (const auto& [key, source] : layer) {
+                ++count;
+                unevaluated = unevaluated && !source.is_available();
+            }
+        }
+        return Run{lat, pair_delta, count, unevaluated, dropped};
+    };
+
+    for (const bool with_lora : {false, true}) {
+        const Run full = run(cfg.num_layers, with_lora);
+        check(full.streamed_sources == 0 && full.timestep_mlp_dropped,
+              with_lora ? "resident_lora_drops_timestep_mlp" : "resident_drops_timestep_mlp");
+        for (const int resident : {4, 3, 1, 0}) {
+            const Run streamed = run(resident, with_lora);
+            const bool ok = bit_equal_f32(full.latent, streamed.latent) &&
+                bit_equal_f32(full.pair_delta, streamed.pair_delta) &&
+                streamed.streamed_sources == 8 * (cfg.num_layers - resident) &&
+                streamed.sources_unevaluated;
+            const std::string name = std::string(with_lora ? "lora_" : "") + "streamed_r" +
+                std::to_string(resident) + "_vs_resident_0_ulp_sources_unevaluated";
+            check(ok, name.c_str());
+        }
+    }
+
+    // Precomputed TimestepMod with the MLP dropped matches the in-loop sigma path.
+    {
+        DitConfig c = cfg;
+        Weights w_ref = load_krea2_dit_weights(dit_path, c);
+        const Array v_ref = dit_forward_step(w_ref, lat0, cond_txt, rope, sigmas[0], c);
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        const auto tm = compute_timestep_mod(w, sigmas[0], c);
+        mx::eval(tm.temb, tm.temb_mod);
+        unload_timestep_mlp(w);
+        const Array v = dit_forward_with_mod(w, lat0, cond_txt, rope, tm, c);
+        check(bit_equal_f32(v_ref, v), "precomputed_timestep_mod_after_unload_0_ulp");
+    }
+
+    // Skipping h1/h2 construction when no LoRA targets a fused int8 block matches the
+    // explicit h1/h2 path (forced via zero-scale LoRA bypasses) at 0 ULP.
+    {
+        DitConfig c = cfg;
+        Weights w = load_krea2_dit_weights(dit_path, c);
+        const auto tm = compute_timestep_mod(w, sigmas[0], c);
+        mx::eval(tm.temb, tm.temb_mod);
+        const Array v_skip = dit_forward_with_mod(w, lat0, cond_txt, rope, tm, c, nullptr);
+
+        LoraBypassMap zero_bypass;
+        std::unordered_map<std::string, Array> zero_lora;
+        uint32_t zseed = 5400;
+        for (int i = 0; i < c.num_layers; ++i) {
+            const std::string blk = "blocks." + std::to_string(i);
+            zero_lora.emplace("diffusion_model." + blk + ".attn.wq.lora_down.weight",
+                              synth_typed({4, c.hidden_size}, zseed, mx::bfloat16));
+            zero_lora.emplace("diffusion_model." + blk + ".attn.wq.lora_up.weight",
+                              mx::zeros({c.num_heads * c.head_dim, 4}, mx::bfloat16));
+            zero_lora.emplace("diffusion_model." + blk + ".mlp.gate.lora_down.weight",
+                              synth_typed({4, c.hidden_size}, zseed, mx::bfloat16));
+            zero_lora.emplace("diffusion_model." + blk + ".mlp.gate.lora_up.weight",
+                              mx::zeros({c.ffn_size, 4}, mx::bfloat16));
+        }
+        apply_lora_tensors(w, zero_lora, 1.0f, &zero_bypass);
+        check(zero_bypass.size() == static_cast<size_t>(2 * c.num_layers), "skip_h1_h2_zero_lora_bypass_active");
+        const Array v_materialized = dit_forward_with_mod(w, lat0, cond_txt, rope, tm, c, &zero_bypass);
+        check(bit_equal_f32(v_skip, v_materialized), "skip_h1_h2_vs_materialized_0_ulp");
+    }
+
+    // Resident block count follows the budget: everything, nothing, or the blocks that fit
+    // beside a two-block read window.
+    {
+        DitConfig c = cfg;
+        const Weights w = load_krea2_dit_weights(dit_path, c);
+        size_t total = 0;
+        size_t block = 0;
+        for (const auto& [key, value] : w.tensors) {
+            total += value.nbytes();
+            if (key.starts_with("blocks.0.") && key.ends_with(".weight")) {
+                block += value.nbytes();
+            }
+        }
+        const size_t act = dit_activation_bytes(30, c);
+        check(act == 30u * (static_cast<size_t>(c.hidden_size) * 32u + static_cast<size_t>(c.ffn_size) * 6u),
+              "dit_activation_bytes_formula");
+        check(dit_resident_layers(w, c, act, total + act) == c.num_layers, "resident_layers_all_fit");
+        check(dit_resident_layers(w, c, act, 0) == 0, "resident_layers_none_fit");
+        // With r resident blocks the need is total - (num_layers - r - 2) * block, because two
+        // streamed blocks are live at once.
+        check(dit_resident_layers(w, c, act, total - block + act) == c.num_layers - 3, "resident_layers_partial_fit");
+        check(dit_resident_layers(w, c, act, total - block + act - 1) == c.num_layers - 4,
+              "resident_layers_partial_fit_minus_one");
+        // When no block weights are unevaluated loads, all layers remain resident.
+        Weights eval_w = load_krea2_dit_weights(dit_path, c);
+        std::vector<Array> all_arrays;
+        all_arrays.reserve(eval_w.tensors.size());
+        for (const auto& [key, value] : eval_w.tensors) {
+            all_arrays.push_back(value);
+        }
+        mx::eval(all_arrays);
+        check(dit_resident_layers(eval_w, c, act, 0) == c.num_layers, "resident_layers_non_streamable_keeps_all");
+    }
     std::filesystem::remove_all(dir);
 }
 
@@ -1396,6 +1637,7 @@ int main() {
     test_compact_vs_padded_masked_vlm_textfusion_dit_0_ulp();
     test_hoisted_vs_inloop_textfusion_0_ulp();
     test_cfg_offset_and_paired_0_ulp();
+    test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

@@ -4,13 +4,17 @@
 #include "krea2.hpp"
 #include "h3_image.hpp"
 #include "image_vae_qwen16.hpp"
+#include "pinned_fd_reader.hpp"
 #include "stream_sync.hpp"
 
 #include <mlx/compile.h>
+#include <mlx/primitives.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +38,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vf::krea2 {
@@ -256,7 +261,21 @@ std::vector<std::filesystem::path> collect_safetensors(const std::filesystem::pa
 std::unordered_map<std::string, Array> load_raw_safetensors(const std::filesystem::path& path) {
     std::unordered_map<std::string, Array> out;
     for (const auto& shard : collect_safetensors(path)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        // Uncached reads keep the weights out of the file cache, and the pinned
+        // descriptor keeps streamed blocks on the same file.
+        const int fd = ::open(shard.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open Krea 2 weight shard: " + shard.string());
+        }
+        std::shared_ptr<vf::PinnedFdReader> reader;
+        try {
+            reader = std::make_shared<vf::PinnedFdReader>(fd, shard.string(), true);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
+        ::close(fd);
+        auto [tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
         (void)metadata;
         for (auto& [k, v] : tensors) {
             out.emplace(k, std::move(v));
@@ -630,17 +649,65 @@ Array run_fusion_block(const Weights& w,
     return x;
 }
 
-struct TimestepMod {
-    Array temb;     // [1, D] float32 (used directly by final_layer)
-    Array temb_mod; // [1, 6 * D] float32 (used by transformer blocks)
+// Copies an unevaluated load so that evaluating the copy reads the file again
+// and leaves the source unevaluated.
+Array fresh_load(const Array& source) {
+    return Array(source.shape(), source.dtype(), source.primitive_ptr(), source.inputs());
+}
 
-    TimestepMod() : temb(0.0f), temb_mod(0.0f) {}
-};
+bool is_unevaluated_load(const Array& a) {
+    return a.has_primitive() && !a.is_available() && a.inputs().empty() &&
+        std::string_view(a.primitive().name()) == "Load";
+}
 
-TimestepMod compute_timestep_mod_fp32(const Weights& w,
-                                      float sigma,
-                                      const DitConfig& cfg,
-                                      const LoraBypassMap* loras) {
+std::string block_prefix(int layer) {
+    return "blocks." + std::to_string(layer) + ".";
+}
+
+bool is_block_weight(std::string_view key, std::string_view prefix) {
+    return starts_with(key, prefix) && ends_with(key, ".weight");
+}
+
+// Builds the weight view of one streamed block: its resident tensors from w and
+// fresh loads of its streamed weights.
+Weights materialize_streamed_block(const Weights& w, const DitLayerStream& stream, int layer) {
+    const std::string prefix = block_prefix(layer);
+    Weights lw;
+    for (const auto& [key, value] : w.tensors) {
+        if (starts_with(key, prefix)) {
+            lw.tensors.emplace(key, value);
+        }
+    }
+    for (const auto& [key, id] : w.validated_convrot_prefixes) {
+        if (starts_with(key, prefix)) {
+            lw.validated_convrot_prefixes.emplace(key, id);
+        }
+    }
+    for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
+        lw.tensors.emplace(key, fresh_load(source));
+    }
+    return lw;
+}
+
+void async_eval_weights(const Weights& w) {
+    std::vector<Array> pending;
+    pending.reserve(w.tensors.size());
+    for (const auto& [key, value] : w.tensors) {
+        if (!value.is_available()) {
+            pending.push_back(value);
+        }
+    }
+    if (!pending.empty()) {
+        vf::async_eval(std::move(pending));
+    }
+}
+
+} // namespace
+
+TimestepMod compute_timestep_mod(const Weights& w,
+                                 float sigma,
+                                 const DitConfig& cfg,
+                                 const LoraBypassMap* loras) {
     const Array ts = timestep_sinusoidal_cos_sin(sigma, cfg.timestep_embed_dim);
     TimestepMod out;
     const auto t1 = gelu_tanh(linear_typed(ts, w, "tmlp.0", loras));
@@ -655,7 +722,8 @@ Array dit_forward_with_mod(const Weights& w,
                            const Rope3DTable& rope,
                            const TimestepMod& tm,
                            const DitConfig& cfg,
-                           const LoraBypassMap* loras) {
+                           const LoraBypassMap* loras,
+                           const DitLayerStream* stream) {
     if (latent_nchw.ndim() != 4 || latent_nchw.shape(0) != 1 ||
         latent_nchw.shape(1) != cfg.latent_channels) {
         throw std::runtime_error("Krea 2 DiT expected latent [1, C, H_lat, W_lat]");
@@ -672,7 +740,20 @@ Array dit_forward_with_mod(const Weights& w,
     const int dh = cfg.head_dim;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dh));
 
-    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(w.get("blocks.0.attn.wq.weight"));
+    const int resident_layers = stream ? stream->resident_layers : cfg.num_layers;
+    if (stream && (resident_layers < 0 || resident_layers > cfg.num_layers ||
+                   stream->sources.size() != static_cast<size_t>(cfg.num_layers))) {
+        throw std::runtime_error("Krea 2 DiT layer stream does not match the block count");
+    }
+    const auto is_streamed = [&](int layer) {
+        return layer >= resident_layers && layer < cfg.num_layers;
+    };
+    std::optional<Weights> streamed_block;
+    if (is_streamed(0)) {
+        streamed_block.emplace(materialize_streamed_block(w, *stream, 0));
+    }
+    const Weights& first_block = streamed_block ? *streamed_block : w;
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(first_block.get("blocks.0.attn.wq.weight"));
     const auto patches = patchify_symmetric(latent_nchw, cfg.patch_h, cfg.patch_w);
     const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
     const auto img_tokens = linear_typed(patches_typed, w, "first", loras);
@@ -692,9 +773,30 @@ Array dit_forward_with_mod(const Weights& w,
         return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
     };
 
+    // Streamed blocks run one at a time: the previous block finishes and drops its
+    // weights before the next block starts to read, so at most two streamed blocks are live.
+    std::optional<Weights> next_block;
     for (int i = 0; i < cfg.num_layers; ++i) {
+        if (is_streamed(i)) {
+            if (i > 0 && is_streamed(i - 1)) {
+                mx::eval(x);
+            }
+            if (next_block) {
+                streamed_block = std::move(next_block);
+                next_block.reset();
+            } else if (i > 0) {
+                streamed_block.emplace(materialize_streamed_block(w, *stream, i));
+            }
+        } else {
+            streamed_block.reset();
+        }
+        if (is_streamed(i + 1)) {
+            next_block.emplace(materialize_streamed_block(w, *stream, i + 1));
+            async_eval_weights(*next_block);
+        }
+        const Weights& bw = streamed_block ? *streamed_block : w;
         const std::string blk = "blocks." + std::to_string(i);
-        const auto& mod_lin_raw = w.get(blk + ".mod.lin");
+        const auto& mod_lin_raw = bw.get(blk + ".mod.lin");
         const auto mod_lin_f32 = mx::reshape(
             mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
             {6, d});
@@ -709,34 +811,50 @@ Array dit_forward_with_mod(const Weights& w,
 
         // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
         {
-            const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-            const auto& norm_scale1 = w.get(blk + ".prenorm.scale");
+            const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
             const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
-            const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
             const auto gain1 = Array(1.0f, mx::float32) + scale1;
-            const auto h1_f32 = gain1 * norm1 + shift1;
-            const auto h1 = h1_f32.dtype() == trunk_dtype ? h1_f32 : mx::astype(h1_f32, trunk_dtype);
 
             const std::string wqk = blk + ".attn.wq";
             const std::string wkk = blk + ".attn.wk";
             const std::string wvk = blk + ".attn.wv";
             const std::string wgk = blk + ".attn.gate";
+            const bool q_i8 = vf::image_proj::is_int8_convrot_layer(bw, wqk);
+            const bool k_i8 = vf::image_proj::is_int8_convrot_layer(bw, wkk);
+            const bool v_i8 = vf::image_proj::is_int8_convrot_layer(bw, wvk);
+            const bool g_i8 = vf::image_proj::is_int8_convrot_layer(bw, wgk);
+            const bool any_i8 = q_i8 || k_i8 || v_i8 || g_i8;
+            const bool all_i8 = q_i8 && k_i8 && v_i8 && g_i8;
+            const bool any_lora = !find_loras(loras, wqk).empty() ||
+                !find_loras(loras, wkk).empty() ||
+                !find_loras(loras, wvk).empty() ||
+                !find_loras(loras, wgk).empty();
+            const bool skip_h1 = all_i8 && !any_lora &&
+                mx::default_device() == mx::Device::gpu &&
+                x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                x.dtype() == trunk_dtype &&
+                norm_weight1.shape() == mx::Shape{d};
+
+            Array h1 = x;
+            if (!skip_h1) {
+                const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
+                const auto h1_f32 = gain1 * norm1 + shift1;
+                h1 = h1_f32.dtype() == trunk_dtype ? h1_f32 : mx::astype(h1_f32, trunk_dtype);
+            }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
-            if (vf::image_proj::is_int8_convrot_layer(w, wqk) ||
-                vf::image_proj::is_int8_convrot_layer(w, wkk) ||
-                vf::image_proj::is_int8_convrot_layer(w, wvk) ||
-                vf::image_proj::is_int8_convrot_layer(w, wgk)) {
+            if (any_i8) {
                 qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
                     x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
             }
             const auto* shared = qh ? &*qh : nullptr;
-            auto q = mx::reshape(linear_typed_shared(h1, shared, w, wqk, loras), {seq, hq, dh});
-            auto k = mx::reshape(linear_typed_shared(h1, shared, w, wkk, loras), {seq, hkv, dh});
-            const auto v = mx::reshape(linear_typed_shared(h1, shared, w, wvk, loras), {seq, hkv, dh});
-            const auto sig_gate = mx::sigmoid(linear_typed_shared(h1, shared, w, wgk, loras));
+            auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
+            auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
+            const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
+            const auto sig_gate = mx::sigmoid(linear_typed_shared(h1, shared, bw, wgk, loras));
 
-            q = zero_center_rms_norm(q, w.get(blk + ".attn.qnorm.scale"), cfg.norm_eps);
-            k = zero_center_rms_norm(k, w.get(blk + ".attn.knorm.scale"), cfg.norm_eps);
+            q = zero_center_rms_norm(q, bw.get(blk + ".attn.qnorm.scale"), cfg.norm_eps);
+            k = zero_center_rms_norm(k, bw.get(blk + ".attn.knorm.scale"), cfg.norm_eps);
 
             // Text positions are (0, 0, 0) so RoPE is identity on [0, l_txt).
             const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
@@ -752,7 +870,7 @@ Array dit_forward_with_mod(const Weights& w,
             const auto attn = mx::fast::scaled_dot_product_attention(
                 pack(q), pack(k), pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-            const auto wo_out = linear_typed(attn_flat * sig_gate, w, blk + ".attn.wo", loras);
+            const auto wo_out = linear_typed(attn_flat * sig_gate, bw, blk + ".attn.wo", loras);
             const auto wo_f32 = wo_out.dtype() == mx::float32 ? wo_out : mx::astype(wo_out, mx::float32);
             const auto gated_f32 = gate1 * wo_f32;
             x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
@@ -760,35 +878,50 @@ Array dit_forward_with_mod(const Weights& w,
 
         // 2. SwiGLU FFN
         {
-            const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-            const auto& norm_scale2 = w.get(blk + ".postnorm.scale");
+            const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
             const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
-            const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
             const auto gain2 = Array(1.0f, mx::float32) + scale2;
-            const auto h2_f32 = gain2 * norm2 + shift2;
-            const auto h2 = h2_f32.dtype() == trunk_dtype ? h2_f32 : mx::astype(h2_f32, trunk_dtype);
 
             const std::string fgk = blk + ".mlp.gate";
             const std::string fuk = blk + ".mlp.up";
+            const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(bw, fgk);
+            const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(bw, fuk);
+            const bool any_i8 = fg_i8 || fu_i8;
+            const bool all_i8 = fg_i8 && fu_i8;
+            const bool any_lora = !find_loras(loras, fgk).empty() ||
+                !find_loras(loras, fuk).empty();
+            const bool skip_h2 = all_i8 && !any_lora &&
+                mx::default_device() == mx::Device::gpu &&
+                x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                x.dtype() == trunk_dtype &&
+                norm_weight2.shape() == mx::Shape{d};
+
+            Array h2 = x;
+            if (!skip_h2) {
+                const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
+                const auto h2_f32 = gain2 * norm2 + shift2;
+                h2 = h2_f32.dtype() == trunk_dtype ? h2_f32 : mx::astype(h2_f32, trunk_dtype);
+            }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
-            if (vf::image_proj::is_int8_convrot_layer(w, fgk) ||
-                vf::image_proj::is_int8_convrot_layer(w, fuk)) {
+            if (any_i8) {
                 qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
                     x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
             }
             const auto* shared = qh ? &*qh : nullptr;
-            const auto g = silu(linear_typed_shared(h2, shared, w, fgk, loras));
-            const auto up = linear_typed_shared(h2, shared, w, fuk, loras);
-            const auto ff_out = linear_typed(g * up, w, blk + ".mlp.down", loras);
+            const auto g = silu(linear_typed_shared(h2, shared, bw, fgk, loras));
+            const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
+            const auto ff_out = linear_typed(g * up, bw, blk + ".mlp.down", loras);
             const auto ff_f32 = ff_out.dtype() == mx::float32 ? ff_out : mx::astype(ff_out, mx::float32);
             const auto gated_f32 = gate2 * ff_f32;
             x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
         }
 
-        if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
+        if ((is_streamed(i) || (i + 1) % 4 == 0) && (i + 1) < cfg.num_layers) {
             vf::async_eval(x);
         }
     }
+    streamed_block.reset();
 
     // Final layer uses raw temb (not temb_mod) + last.modulation.lin -> (scale, shift).
     const auto x_img = mx::slice(x, {l_txt, 0}, {seq, d});
@@ -808,6 +941,8 @@ Array dit_forward_with_mod(const Weights& w,
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
     return unpatchify_symmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
 }
+
+namespace {
 
 template <class T>
 using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
@@ -957,6 +1092,30 @@ int count_quantized_text_layers(const Weights& w, int num_layers) {
         }
     }
     return count;
+}
+
+// Picks the resident DiT block count for this device. VESPERFORGE_KREA2_RESIDENT_LAYERS
+// sets the count directly for an A/B run against the fully resident or streamed path.
+int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activation_bytes) {
+    if (const char* forced = std::getenv("VESPERFORGE_KREA2_RESIDENT_LAYERS"); forced && forced[0] != '\0') {
+        int value = -1;
+        if (std::strlen(forced) > 6 || !parse_nonneg_int(forced, value) || value > cfg.num_layers) {
+            throw std::runtime_error("VESPERFORGE_KREA2_RESIDENT_LAYERS must be an integer from 0 to the block count");
+        }
+        return value;
+    }
+    const auto& info = mx::device_info(mx::Device::gpu);
+    const auto it = info.find("max_recommended_working_set_size");
+    if (it == info.end() || !std::holds_alternative<size_t>(it->second)) {
+        return cfg.num_layers;
+    }
+    const size_t working_set = std::get<size_t>(it->second);
+    if (working_set == 0) {
+        return cfg.num_layers;
+    }
+    // Reserve 12% of the Metal working set for allocator cache and runtime overhead.
+    const size_t budget = (working_set / 100u) * 88u;
+    return dit_resident_layers(w, cfg, activation_bytes, budget);
 }
 
 int count_quantized_dit_layers(const Weights& w, int num_layers) {
@@ -1432,6 +1591,90 @@ void unload_text_fusion(Weights& w, LoraBypassMap* loras) {
     mx::clear_cache();
 }
 
+void unload_timestep_mlp(Weights& w, LoraBypassMap* loras) {
+    const auto is_timestep_mlp = [](const std::string& key) {
+        return starts_with(key, "tmlp.") || starts_with(key, "tproj.");
+    };
+    std::erase_if(w.tensors, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_convrot_prefixes, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    if (loras) {
+        std::erase_if(*loras, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+}
+
+size_t dit_activation_bytes(int seq_rows, const DitConfig& cfg) {
+    // One block keeps up to eight FP32 hidden-width rows (residual, norm, modulated input,
+    // RoPE query and key, attention output, gated sum) and three FFN-width rows of the
+    // trunk dtype (gate, up and their product) live at once.
+    const size_t rows = static_cast<size_t>(std::max(seq_rows, 0));
+    const size_t hidden = static_cast<size_t>(cfg.hidden_size) * 8u * sizeof(float);
+    const size_t ffn = static_cast<size_t>(cfg.ffn_size) * 3u * 2u;
+    return rows * (hidden + ffn);
+}
+
+int dit_resident_layers(const Weights& w,
+                        const DitConfig& cfg,
+                        size_t activation_bytes,
+                        size_t budget_bytes) {
+    size_t total = 0;
+    for (const auto& [key, value] : w.tensors) {
+        total += value.nbytes();
+    }
+    std::vector<size_t> streamable(static_cast<size_t>(cfg.num_layers), 0);
+    bool any_streamable = false;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string prefix = block_prefix(i);
+        for (const auto& [key, value] : w.tensors) {
+            if (is_block_weight(key, prefix) && is_unevaluated_load(value)) {
+                streamable[static_cast<size_t>(i)] += value.nbytes();
+                any_streamable = true;
+            }
+        }
+    }
+    if (!any_streamable || total + activation_bytes <= budget_bytes) {
+        return cfg.num_layers;
+    }
+    // Stream the last blocks until the resident weights, the worst-case two-block read
+    // window over [r, num_layers) and the activations fit the budget.
+    size_t resident = total;
+    for (int r = cfg.num_layers - 1; r >= 0; --r) {
+        resident -= streamable[static_cast<size_t>(r)];
+        size_t window = streamable[static_cast<size_t>(r)];
+        for (int i = r; i + 1 < cfg.num_layers; ++i) {
+            window = std::max(window,
+                              streamable[static_cast<size_t>(i)] + streamable[static_cast<size_t>(i + 1)]);
+        }
+        if (resident + window + activation_bytes <= budget_bytes) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+DitLayerStream split_streamed_layers(Weights& w, const DitConfig& cfg, int resident_layers) {
+    if (resident_layers < 0 || resident_layers > cfg.num_layers) {
+        throw std::runtime_error("Krea 2 resident DiT layer count out of range");
+    }
+    DitLayerStream stream;
+    stream.resident_layers = resident_layers;
+    stream.sources.resize(static_cast<size_t>(cfg.num_layers));
+    for (int i = resident_layers; i < cfg.num_layers; ++i) {
+        const std::string prefix = block_prefix(i);
+        auto& sources = stream.sources[static_cast<size_t>(i)];
+        for (auto it = w.tensors.begin(); it != w.tensors.end();) {
+            if (is_block_weight(it->first, prefix) && is_unevaluated_load(it->second)) {
+                sources.emplace_back(it->first, std::move(it->second));
+                it = w.tensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return stream;
+}
+
 Array dit_forward_step(const Weights& w,
                        const Array& latent_nchw,
                        const Array& txt_cond,
@@ -1439,7 +1682,7 @@ Array dit_forward_step(const Weights& w,
                        float sigma,
                        const DitConfig& cfg,
                        const LoraBypassMap* loras) {
-    const auto tm = compute_timestep_mod_fp32(w, sigma, cfg, loras);
+    const auto tm = compute_timestep_mod(w, sigma, cfg, loras);
     return dit_forward_with_mod(w, latent_nchw, txt_cond, rope, tm, cfg, loras);
 }
 
@@ -1448,13 +1691,17 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w,
                                          const Array& cond_txt,
                                          const Array& uncond_txt,
                                          const Rope3DTable& rope,
-                                         float sigma,
+                                         const TimestepMod& tm,
                                          const DitConfig& cfg,
-                                         const LoraBypassMap* loras) {
-    const auto tm = compute_timestep_mod_fp32(w, sigma, cfg, loras);
-    auto v_cond = dit_forward_with_mod(w, latent_nchw, cond_txt, rope, tm, cfg, loras);
-    vf::async_eval(v_cond);
-    auto v_uncond = dit_forward_with_mod(w, latent_nchw, uncond_txt, rope, tm, cfg, loras);
+                                         const LoraBypassMap* loras,
+                                         const DitLayerStream* stream) {
+    auto v_cond = dit_forward_with_mod(w, latent_nchw, cond_txt, rope, tm, cfg, loras, stream);
+    if (stream && stream->resident_layers < cfg.num_layers) {
+        mx::eval(v_cond);
+    } else {
+        vf::async_eval(v_cond);
+    }
+    auto v_uncond = dit_forward_with_mod(w, latent_nchw, uncond_txt, rope, tm, cfg, loras, stream);
     return {std::move(v_cond), std::move(v_uncond)};
 }
 
@@ -1530,6 +1777,8 @@ struct VfKrea2Run {
 
     vf::krea2::DitConfig dcfg{};
     std::optional<vf::Weights> dit_weights;
+    std::optional<vf::krea2::DitLayerStream> dit_stream;
+    std::vector<vf::krea2::TimestepMod> timestep_mods;
     vf::krea2::LoraBypassMap bypasses;
     std::optional<vf::Array> pos_txt;
     std::optional<vf::Array> neg_txt;
@@ -1548,6 +1797,8 @@ struct VfKrea2Run {
         pos_vlm_taps.reset();
         neg_vlm_taps.reset();
         dit_weights.reset();
+        dit_stream.reset();
+        timestep_mods.clear();
         bypasses.clear();
         pos_txt.reset();
         neg_txt.reset();
@@ -1823,6 +2074,20 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                     run->stage_dump.emplace("txtfusion_out", mx::astype(*run->pos_txt, mx::float32));
                 }
 
+                // Every step's timestep modulation depends only on its sigma, so compute all of
+                // them now and drop the timestep MLP before the blocks load.
+                run->timestep_mods.clear();
+                run->timestep_mods.reserve(run->steps);
+                std::vector<Array> step_mods;
+                for (uint32_t k = 0; k < run->steps; ++k) {
+                    run->timestep_mods.push_back(compute_timestep_mod(
+                        *run->dit_weights, run->sigmas[k], run->dcfg, &run->bypasses));
+                    step_mods.push_back(run->timestep_mods.back().temb);
+                    step_mods.push_back(run->timestep_mods.back().temb_mod);
+                }
+                mx::eval(step_mods);
+                unload_timestep_mlp(*run->dit_weights, &run->bypasses);
+
                 std::vector<Array> static_modulations;
                 for (auto& [name, value] : run->dit_weights->tensors) {
                     if ((ends_with(name, ".mod.lin") || name == "last.modulation.lin") &&
@@ -1836,6 +2101,16 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 run->rope.emplace(build_3d_interleaved_rope(
                     lat_h / run->dcfg.patch_h, lat_w / run->dcfg.patch_w, run->dcfg));
                 mx::eval(run->rope->cos, run->rope->sin);
+
+                const int txt_rows = std::max(run->pos_txt->shape(0), run->neg_txt ? run->neg_txt->shape(0) : 0);
+                const int seq_rows = txt_rows + run->rope->cos.shape(0);
+                const int resident = resolve_resident_layers(
+                    *run->dit_weights, run->dcfg, dit_activation_bytes(seq_rows, run->dcfg));
+                run->receipt.resident_dit_layers = resident;
+                run->dit_stream.reset();
+                if (resident < run->dcfg.num_layers) {
+                    run->dit_stream.emplace(split_streamed_layers(*run->dit_weights, run->dcfg, resident));
+                }
                 run->transformer.check();
                 for (const auto& [lora, scale] : run->loras) {
                     lora.check();
@@ -1862,15 +2137,17 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 const float sigma = run->sigmas[k];
                 const float sigma_next = run->sigmas[k + 1];
                 Array vel(0.0f);
+                const auto& tm = run->timestep_mods[k];
+                const DitLayerStream* stream = run->dit_stream ? &*run->dit_stream : nullptr;
                 if (run->use_cfg) {
                     auto [v_cond, v_uncond] = dit_forward_pair(
                         *run->dit_weights, *run->latents, *run->pos_txt, *run->neg_txt,
-                        *run->rope, sigma, run->dcfg, &run->bypasses);
+                        *run->rope, tm, run->dcfg, &run->bypasses, stream);
                     vel = v_cond + Array(run->krea_guidance_scale, mx::float32) * (v_cond - v_uncond);
                 } else {
-                    vel = dit_forward_step(
+                    vel = dit_forward_with_mod(
                         *run->dit_weights, *run->latents, *run->pos_txt,
-                        *run->rope, sigma, run->dcfg, &run->bypasses);
+                        *run->rope, tm, run->dcfg, &run->bypasses, stream);
                 }
 
                 if (run->sampler_kind == 1) {
@@ -1911,6 +2188,8 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                         throw std::runtime_error("Krea 2 DiT produced non-finite latent values");
                     }
                     run->dit_weights.reset();
+                    run->dit_stream.reset();
+                    run->timestep_mods.clear();
                     run->bypasses.clear();
                     run->pos_txt.reset();
                     run->neg_txt.reset();
