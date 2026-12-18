@@ -6589,6 +6589,65 @@ void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead re
     model.deepseek_engram_group_size = engram_group_size;
     model.deepseek_identity.weight_digest = weight_digest;
     model.deepseek_identity.config_digest = config_digest;
+    if (!model.deepseek || prefetch_decode == nullptr || vf::mx::default_device() != vf::mx::Device::gpu) {
+        return;
+    }
+    try {
+        auto& dsv = *model.deepseek;
+        const auto& cfg = dsv.config;
+        std::vector<vf::Array> warm;
+        if (cfg.vocab_size >= 2) {
+            auto scores = vf::mx::zeros({1, cfg.vocab_size}, vf::mx::float32);
+            auto health = vf::health_arrays(scores);
+            warm.push_back(std::move(health.top1));
+            warm.push_back(std::move(health.margin));
+            warm.push_back(std::move(health.lse));
+            warm.push_back(std::move(health.finite));
+            warm.push_back(std::move(health.argmax));
+        }
+        if (!cfg.engram_layers.empty()) {
+            if (engram_bits == 0) {
+                warm.push_back(vf::dsv41::detail::dequantize_engram_fp8_gpu(
+                    vf::mx::zeros({1, 6144}, vf::mx::uint8),
+                    vf::mx::zeros({1, 192}, vf::mx::uint8)));
+            }
+            if (cfg.hidden_size > 64 && cfg.hidden_size % 4 == 0 && cfg.hc_mult >= 2) {
+                auto h = vf::mx::zeros({1, cfg.hc_mult, cfg.hidden_size}, vf::mx::bfloat16);
+                auto kv = vf::mx::zeros({1, (cfg.hc_mult + 1) * cfg.hidden_size}, vf::mx::bfloat16);
+                auto qw = vf::mx::zeros({cfg.hc_mult, cfg.hidden_size}, vf::mx::bfloat16);
+                auto kw = vf::mx::zeros({cfg.hc_mult, cfg.hidden_size}, vf::mx::bfloat16);
+                auto mask = vf::Array({true}, {1}, vf::mx::bool_);
+                vf::mx::eval({h, kv, qw, kw, mask});
+                warm.push_back(vf::dsv41::detail::engram_merge(
+                    h, kv, qw, kw, std::nullopt, cfg.hc_mult, cfg.hidden_size, cfg.norm_eps));
+                warm.push_back(vf::dsv41::detail::engram_merge(
+                    h, kv, qw, kw, mask, cfg.hc_mult, cfg.hidden_size, cfg.norm_eps));
+            }
+            const std::string wkv_key = dsv.layer_key(cfg.engram_layers.front()) + ".engram.wkv";
+            if (dsv.weights.has(wkv_key + ".weight") && dsv.weights.has(wkv_key + ".scales") &&
+                dsv.weights.mode(wkv_key) == vf::QuantMode::mxfp8 && !dsv.weights.biases(wkv_key).has_value()) {
+                const auto q = dsv.weights.quant(wkv_key);
+                const auto& w = dsv.weights.get(wkv_key + ".weight");
+                const auto& s = dsv.weights.get(wkv_key + ".scales");
+                if (q.group_size == 32 && q.bits == 8 && w.ndim() == 2 && s.ndim() == 2) {
+                    const int cols = w.shape(1) * 4;
+                    for (int rows : {1, 64, 256}) {
+                        auto x = vf::mx::zeros({rows, cols}, vf::mx::bfloat16);
+                        warm.push_back(vf::mx::quantized_matmul(
+                            x, w, s, std::nullopt, true, 32, 8, "mxfp8"));
+                    }
+                }
+            }
+        }
+        if (!warm.empty()) {
+            vf::mx::eval(warm);
+            warm.clear();
+            vf::mx::synchronize();
+        }
+    } catch (...) {
+        // Warmup is best effort inside noexcept FFI finalization.
+    }
+    vf::mx::clear_cache();
 }
 
 // Calibrated 2/3-bit quantization of DeepSeek-V4.1 (`vesperforge quantize --recipe oqe`).

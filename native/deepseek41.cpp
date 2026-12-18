@@ -491,7 +491,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
                                                shared_attns, swa_valid_start,
-                                               shard_prefill, verify_nax);
+                                               shard_prefill, wide_nax);
         }
         std::optional<Array> q_all_rot;
         std::vector<Array> batched_swa_sources;
@@ -620,7 +620,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 split_lanes, model.weights.get(ap + ".attn_sink"),
                 cfg.swa_main_group_size, cfg.global_kv_group_size,
                 &*q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
-                &inv_freqs, cfg.rope_head_dim, verify_nax);
+                &inv_freqs, cfg.rope_head_dim, wide_nax);
         }
         const Array& q_src = q_all_rot ? *q_all_rot : q_all;
         std::vector<Array> o_parts;

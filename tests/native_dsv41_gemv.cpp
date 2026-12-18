@@ -2028,7 +2028,24 @@ void test_engram_merge_parity() {
         val[2 * dim + 3] != 8.0625f || val[3 * dim + 3] != 8.0f) {
         throw std::runtime_error("stock Engram did not distinguish the signed zero and small dot cases");
     }
-    std::puts("PASS [engram_merge_parity]: W=1/4/16/32, token mask, signed zero and small dots, 2-byte offset, lazy slice and dense transpose");
+    // Materialized zero inputs used by load-time warmup must dispatch the custom kernel.
+    {
+        auto h_zero = mx::zeros({1, hc, dim}, mx::bfloat16);
+        auto kv_zero = mx::zeros({1, (hc + 1) * dim}, mx::bfloat16);
+        auto qw_zero = mx::zeros({hc, dim}, mx::bfloat16);
+        auto kw_zero = mx::zeros({hc, dim}, mx::bfloat16);
+        auto mask_zero = array({true}, {1}, mx::bool_);
+        mx::eval({h_zero, kv_zero, qw_zero, kw_zero, mask_zero});
+        auto no_mask = detail::engram_merge(h_zero, kv_zero, qw_zero, kw_zero, std::nullopt, hc, dim, cfg.norm_eps);
+        auto with_mask = detail::engram_merge(h_zero, kv_zero, qw_zero, kw_zero, mask_zero, hc, dim, cfg.norm_eps);
+        if (std::string_view(no_mask.primitive().name()) != "CustomKernel" ||
+            std::string_view(with_mask.primitive().name()) != "CustomKernel") {
+            throw std::runtime_error("materialized zero engram_merge warmup declined CustomKernel");
+        }
+        mx::eval({no_mask, with_mask});
+    }
+
+    std::puts("PASS [engram_merge_parity]: W=1/4/16/32, token mask, signed zero and small dots, 2-byte offset, lazy slice, dense transpose and materialized zero warmup");
 }
 
 void test_engram_fp8_dequant_parity() {

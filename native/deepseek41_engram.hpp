@@ -209,8 +209,13 @@ inline Array engram_merge(const Array& h, const Array& kv, const Array& q_weight
     }
 
     const int vectors = dim / 4;
-    const int threads = dim <= 512 ? 32 : dim <= 1024 ? 128 :
+    const int red_threads = dim <= 512 ? 32 : dim <= 1024 ? 128 :
         std::min(1024, ((vectors + 31) / 32) * 32);
+    const int threads = (red_threads > 256 && (red_threads % 256) == 0) ? 256 : red_threads;
+    const int vgroups_per_sg = red_threads / threads;
+    const int steps_per_vg = (vectors + red_threads - 1) / red_threads;
+    const int cache_slots = vgroups_per_sg * steps_per_vg;
+    const bool cache_h = cache_slots <= 8;
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_engram_merge", {"h", "kv", "q_weight", "k_weight", "token_mask", "params"}, {"out"},
         R"metal(
@@ -229,26 +234,41 @@ inline Array engram_merge(const Array& h, const Array& kv, const Array& q_weight
         auto output = (device bfloat4*)out + size_t(row) * VECTORS;
         threadgroup float3 partials[32];
         threadgroup float shared_gate;
+        bfloat4 q_cache[CACHE_H ? CACHE_SLOTS : 1];
 
         float gate = 0.0f;
         if (!HAS_MASK || token_mask[token]) {
-            float3 sums(0.0f);
-            for (uint v = tid; v < VECTORS; v += THREADS) {
-                const float4 q = float4(query[v]);
-                const float4 k = float4(key[v]);
-                const float4 w = float4(qw[v]) * float4(kw[v]);
-                const float4 weighted = (q * w) * k;
-                for (uint i = 0; i < 4; ++i) {
-                    sums += float3(q[i] * q[i], k[i] * k[i], weighted[i]);
+            float3 sg_sums(0.0f);
+            for (uint vg_i = 0; vg_i < VGROUPS_PER_SG; ++vg_i) {
+                const uint vg = group + vg_i * (THREADS / 32u);
+                const uint vtid = vg * 32u + lane;
+                float3 vsum(0.0f);
+                for (uint s = 0; s < STEPS_PER_VG; ++s) {
+                    const uint v = vtid + s * RED_THREADS;
+                    if (v >= VECTORS) break;
+                    const bfloat4 qb = bfloat4(query[v]);
+                    if (CACHE_H) q_cache[vg_i * STEPS_PER_VG + s] = qb;
+                    const float4 q = float4(qb);
+                    const float4 k = float4(key[v]);
+                    const float4 w = float4(qw[v]) * float4(kw[v]);
+                    const float4 weighted = (q * w) * k;
+                    for (uint i = 0; i < 4; ++i) {
+                        vsum += float3(q[i] * q[i], k[i] * k[i], weighted[i]);
+                    }
+                }
+                vsum = float3(simd_sum(vsum.x), simd_sum(vsum.y), simd_sum(vsum.z));
+                if (RED_THREADS > 32) {
+                    if (lane == 0) partials[vg] = vsum;
+                } else {
+                    sg_sums = vsum;
                 }
             }
 
-            sums = float3(simd_sum(sums.x), simd_sum(sums.y), simd_sum(sums.z));
-            if (THREADS > 32) {
-                if (lane == 0) partials[group] = sums;
+            float3 sums = sg_sums;
+            if (RED_THREADS > 32) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (group == 0) {
-                    sums = lane < THREADS / 32 ? partials[lane] : float3(0.0f);
+                    sums = lane < RED_THREADS / 32 ? partials[lane] : float3(0.0f);
                     sums = float3(simd_sum(sums.x), simd_sum(sums.y), simd_sum(sums.z));
                 }
             }
@@ -267,17 +287,36 @@ inline Array engram_merge(const Array& h, const Array& kv, const Array& q_weight
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             gate = shared_gate;
+        } else if (CACHE_H) {
+            for (uint vg_i = 0; vg_i < VGROUPS_PER_SG; ++vg_i) {
+                const uint vg = group + vg_i * (THREADS / 32u);
+                const uint vtid = vg * 32u + lane;
+                for (uint s = 0; s < STEPS_PER_VG; ++s) {
+                    const uint v = vtid + s * RED_THREADS;
+                    if (v >= VECTORS) break;
+                    q_cache[vg_i * STEPS_PER_VG + s] = bfloat4(query[v]);
+                }
+            }
         }
 
-        for (uint v = tid; v < VECTORS; v += THREADS) {
-            output[v] = bfloat4(float4(query[v]) + gate * float4(val[v]));
+        for (uint vg_i = 0; vg_i < VGROUPS_PER_SG; ++vg_i) {
+            const uint vg = group + vg_i * (THREADS / 32u);
+            const uint vtid = vg * 32u + lane;
+            for (uint s = 0; s < STEPS_PER_VG; ++s) {
+                const uint v = vtid + s * RED_THREADS;
+                if (v >= VECTORS) break;
+                const float4 q = CACHE_H ? float4(q_cache[vg_i * STEPS_PER_VG + s]) : float4(query[v]);
+                output[v] = bfloat4(q + gate * float4(val[v]));
+            }
         }
         )metal");
     const float params[] = {eps, 1.0f / std::sqrt(static_cast<float>(dim))};
     return kernel({h, kv, q_weight, k_weight, token_mask.value_or(Array({true}, {1}, mx::bool_)),
                    Array(params, {2}, mx::float32)},
                   {h.shape()}, {mx::bfloat16}, {threads, static_cast<int>(rows), 1}, {threads, 1, 1},
-                  {{"HC", hc}, {"VECTORS", vectors}, {"THREADS", threads}, {"HAS_MASK", token_mask.has_value()}},
+                  {{"HC", hc}, {"VECTORS", vectors}, {"THREADS", threads}, {"RED_THREADS", red_threads},
+                   {"VGROUPS_PER_SG", vgroups_per_sg}, {"STEPS_PER_VG", steps_per_vg},
+                   {"CACHE_SLOTS", cache_slots}, {"CACHE_H", cache_h}, {"HAS_MASK", token_mask.has_value()}},
                   std::nullopt, false, {})[0];
 }
 

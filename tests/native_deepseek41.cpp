@@ -7665,8 +7665,9 @@ void test_sparse_split_nax_decode() {
     };
 
     const Array empty_q(0.0f);
-    // 1. Full widths W=1, 4, 16, 32 (both independent and shared KV, exercising single-chunk and wide-PV).
-    for (int width : {1, 4, 16, 32}) {
+    // 1. Narrow widths W=1, 4, 15 fall back to 0-ULP scalar split, and W=16, 32 take NAX.
+    for (int width : {1, 4, 15, 16, 32}) {
+        const bool expect_nax = has_nax && width >= kVerifyNaxMinRows;
         for (bool shared_kv : {false, true}) {
             const int kv_count = shared_kv ? 1 : width;
             std::vector<Array> swas, globs;
@@ -7697,7 +7698,7 @@ void test_sparse_split_nax_decode() {
                                  inv_freqs, pos, 128, ring_size, pos - 127, 0, true, true});
             }
             verify_pair(lanes, sink, &q, &topk, &inv_freqs, rope_dim,
-                        "nax-split W=" + std::to_string(width) + (shared_kv ? " shared" : " indep"), has_nax);
+                        "nax-split W=" + std::to_string(width) + (shared_kv ? " shared" : " indep"), expect_nax);
         }
     }
 
@@ -7722,38 +7723,47 @@ void test_sparse_split_nax_decode() {
         auto glob = quant::pack_fp4_e4m3_gpu(synth_array({bank_rows, head_dim}, mx::bfloat16, 9802u, 0.5f), global_gs);
         auto sink = synth_array({num_heads}, mx::float32, 9803u, 2.0f);
 
-        // 3a. Fully masked row (all SWA expired, all global topk == -1) -> exact 0.0f.
-        auto q1 = synth_array({1, num_heads, head_dim}, mx::bfloat16, 9804u, 0.7f);
+        // 3a. Fully masked rows (all SWA expired, all global topk == -1) -> exact 0.0f.
+        auto q_masked = synth_array({kVerifyNaxMinRows, num_heads, head_dim}, mx::bfloat16, 9804u, 0.7f);
         Array tk_masked = mx::full({1, 37}, -1, mx::int32);
-        std::vector<SparseAttnLane> masked_lanes{
-            {q1, swa, glob, tk_masked, inv_freqs, 200, 128, ring_size, 250, 0, true, true}};
+        std::vector<SparseAttnLane> masked_lanes;
+        masked_lanes.reserve(kVerifyNaxMinRows);
+        for (int r = 0; r < kVerifyNaxMinRows; ++r) {
+            masked_lanes.push_back({mx::slice(q_masked, {r, 0, 0}, {r + 1, num_heads, head_dim}),
+                                    swa, glob, tk_masked, inv_freqs, 200 + r, 128, ring_size, 250 + r, 0, true, true});
+        }
         verify_pair(masked_lanes, sink, nullptr, nullptr, &inv_freqs, rope_dim,
                     "nax-split fully-masked", has_nax, true);
 
         // 3b. Shared-SWA causal draft steps with 0 < start_pos < window_size - 1 (negative swa_origin half-block mask).
-        auto q_draft = synth_array({4, num_heads, head_dim}, mx::bfloat16, 9806u, 0.7f);
+        auto q_draft = synth_array({kVerifyNaxMinRows, num_heads, head_dim}, mx::bfloat16, 9806u, 0.7f);
         Array tk_none = mx::full({1, 1}, -1, mx::int32);
         std::vector<SparseAttnLane> draft_lanes;
-        for (int r = 0; r < 4; ++r) {
+        draft_lanes.reserve(kVerifyNaxMinRows);
+        for (int r = 0; r < kVerifyNaxMinRows; ++r) {
             draft_lanes.push_back({empty_q, swa, glob, tk_none, inv_freqs,
-                                   17 + r, 128, ring_size, 0, 0, true, false});
+                                   17 + (r % 4), 128, ring_size, 0, 0, true, false});
         }
         verify_pair(draft_lanes, sink, &q_draft, nullptr, &inv_freqs, rope_dim,
                     "nax-split neg-swa-origin", has_nax);
 
         // 3c. Ragged mixed cohort: start_pos==0 SWA-only + tail-19 SWA+Global + fully-masked lane + no-RoPE check.
-        auto q_rag = synth_array({3, num_heads, head_dim}, mx::bfloat16, 9805u, 0.7f);
+        auto q_rag = synth_array({kVerifyNaxMinRows, num_heads, head_dim}, mx::bfloat16, 9805u, 0.7f);
         std::vector<int32_t> tk19(19);
         for (int i = 0; i < 19; ++i) tk19[static_cast<size_t>(i)] = (i % 5 == 0) ? -1 : (i * 23 % bank_rows);
         Array tk_small(tk19.data(), {1, 19}, mx::int32);
-        std::vector<SparseAttnLane> ragged_lanes{
-            {mx::slice(q_rag, {0, 0, 0}, {1, num_heads, head_dim}), swa, glob, tk_none, inv_freqs,
-             0, 128, ring_size, 0, 0, true, false},
-            {mx::slice(q_rag, {1, 0, 0}, {2, num_heads, head_dim}), swa, glob, tk_small, inv_freqs,
-             512, 19, ring_size, 494, 0, true, true},
-            {mx::slice(q_rag, {2, 0, 0}, {3, num_heads, head_dim}), swa, glob, tk_masked, inv_freqs,
-             300, 64, ring_size, 310, 0, true, true},
-        };
+        std::vector<SparseAttnLane> ragged_lanes;
+        ragged_lanes.reserve(kVerifyNaxMinRows);
+        for (int r = 0; r < kVerifyNaxMinRows; ++r) {
+            auto q_row = mx::slice(q_rag, {r, 0, 0}, {r + 1, num_heads, head_dim});
+            if (r % 3 == 0) {
+                ragged_lanes.push_back({q_row, swa, glob, tk_none, inv_freqs, 0, 128, ring_size, 0, 0, true, false});
+            } else if (r % 3 == 1) {
+                ragged_lanes.push_back({q_row, swa, glob, tk_small, inv_freqs, 512, 19, ring_size, 494, 0, true, true});
+            } else {
+                ragged_lanes.push_back({q_row, swa, glob, tk_masked, inv_freqs, 300, 64, ring_size, 310, 0, true, true});
+            }
+        }
         verify_pair(ragged_lanes, sink, nullptr, nullptr, &inv_freqs, rope_dim, "nax-split ragged-rope", has_nax);
         verify_pair(ragged_lanes, sink, nullptr, nullptr, nullptr, 0, "nax-split ragged-norope", has_nax);
     }
@@ -7803,20 +7813,20 @@ void test_sparse_split_nax_decode() {
             clean_lanes.reserve(adv_rows);
             poison_lanes.reserve(adv_rows);
             for (int r = 0; r < adv_rows; ++r) {
-                const int pos = 55 + r;  // all live SWA rows stay in [8..59] (< 64)
+                const int pos = 55 + (r % 5);  // all live SWA rows stay in [8..59] (< 64)
                 clean_lanes.push_back({empty_q, swa_clean, global_clean, mx::slice(tk_adv, {r, 0}, {r + 1, top}),
                                        inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
                 poison_lanes.push_back({empty_q, swa_poison, global_poison, mx::slice(tk_adv, {r, 0}, {r + 1, top}),
                                         inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
             }
             const auto before = calls();
-            auto clean_out = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
-                                                   &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
-            auto poison_out = sparse_attn_split_gpu(poison_lanes, sink_adv, swa_gs, global_gs,
-                                                    &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+            auto clean_out = sparse_attn_decode_nax_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
+                                                        &q_adv, &tk_adv, &inv_freqs, rope_dim);
+            auto poison_out = sparse_attn_decode_nax_gpu(poison_lanes, sink_adv, swa_gs, global_gs,
+                                                         &q_adv, &tk_adv, &inv_freqs, rope_dim);
             mx::eval(clean_out, poison_out);
             const std::string tag = "nax-decode NaN-poisoned tail top=" + std::to_string(top);
-            require_true(calls() - before == 2, tag + " must launch NAX");
+            require_true(calls() == before, tag + " direct decode NAX call");
             require_true(compare_exact_bf16(clean_out, poison_out, tag).equal, tag + " exact parity");
             const auto* pdata = poison_out.data<mx::bfloat16_t>();
             for (size_t i = 0; i < poison_out.size(); ++i) {
@@ -7836,13 +7846,13 @@ void test_sparse_split_nax_decode() {
                 std::vector<SparseAttnLane> compact_lanes;
                 compact_lanes.reserve(adv_rows);
                 for (int r = 0; r < adv_rows; ++r) {
-                    const int pos = 55 + r;
+                    const int pos = 55 + (r % 5);
                     compact_lanes.push_back({empty_q, swa_poison, global_poison,
                                              mx::slice(tk_compact, {r, 0}, {r + 1, 21}),
                                              inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
                 }
-                auto compact_out = sparse_attn_split_gpu(compact_lanes, sink_adv, swa_gs, global_gs,
-                                                         &q_adv, &tk_compact, &inv_freqs, rope_dim, true);
+                auto compact_out = sparse_attn_decode_nax_gpu(compact_lanes, sink_adv, swa_gs, global_gs,
+                                                              &q_adv, &tk_compact, &inv_freqs, rope_dim);
                 require_true(compare_exact_bf16(poison_out, compact_out, tag + " compact empty-tile").equal,
                              tag + " compact empty-tile parity");
 
@@ -7870,20 +7880,24 @@ void test_sparse_split_nax_decode() {
                 std::vector<SparseAttnLane> unaligned_lanes;
                 unaligned_lanes.reserve(adv_rows);
                 for (int r = 0; r < adv_rows; ++r) {
-                    const int pos = 55 + r;
+                    const int pos = 55 + (r % 5);
                     unaligned_lanes.push_back({empty_q, swa_unaligned, global_unaligned,
                                                mx::slice(tk_adv, {r, 0}, {r + 1, top}),
                                                inv_freqs, pos, window, ring_size, pos - window + 1, 0, true, true});
                 }
-                auto unaligned_out = sparse_attn_split_gpu(unaligned_lanes, sink_adv, swa_gs, global_gs,
-                                                           &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+                auto unaligned_out = sparse_attn_decode_nax_gpu(unaligned_lanes, sink_adv, swa_gs, global_gs,
+                                                                &q_adv, &tk_adv, &inv_freqs, rope_dim);
                 require_true(compare_exact_bf16(poison_out, unaligned_out, tag + " unaligned slice").equal,
                              tag + " unaligned slice parity");
 
-                // Exact GPU reference check against sparse_attn_split_gpu(..., false).
+                // Exact GPU reference check against sparse_attn_split_gpu(..., false), plus R<16 gate fallback check.
                 auto exact_ref = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
                                                        &q_adv, &tk_adv, &inv_freqs, rope_dim, false);
-                mx::eval(exact_ref);
+                auto gated_ref = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
+                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+                mx::eval(exact_ref, gated_ref);
+                require_true(compare_exact_bf16(exact_ref, gated_ref, tag + " R<16 gate fallback").equal,
+                             tag + " R<16 gate must fall back to 0-ULP scalar split");
                 const auto* ep = exact_ref.data<mx::bfloat16_t>();
                 const auto* np = clean_out.data<mx::bfloat16_t>();
                 auto bf_ord = [](mx::bfloat16_t v) -> int32_t {
@@ -7951,7 +7965,7 @@ void test_sparse_split_nax_decode() {
                     int32_t max_ulp_sig = 0;
                     int sign_flips = 0;
                     for (int r = 0; r < adv_rows; ++r) {
-                        const int pos = 55 + r;
+                        const int pos = 55 + (r % 5);
                         std::vector<const float*> keys;
                         keys.reserve(static_cast<size_t>(window + top));
                         for (int kp = pos - window + 1; kp <= pos; ++kp) {
@@ -8168,18 +8182,20 @@ void test_sparse_split_nax_decode() {
         for (int width : {1, 4, 8, 15, 16}) {
             std::vector<int32_t> tokens(static_cast<size_t>(width));
             std::iota(tokens.begin(), tokens.end(), 19);
-            run_case("decode", width, width, true, has_nax, [&](auto& lanes, auto plan) {
+            run_case("decode", width, width, true, has_nax && width >= kVerifyNaxMinRows,
+                     [&](auto& lanes, auto plan) {
                 Array logits(0.0f);
                 forward_decode_batch(model, lanes, tokens, nullptr, nullptr, plan, logits);
                 return logits;
             });
         }
         const sampling::Params sample{314159, 12, 1.0f, sampling::top_p_one, 3, 0};
-        for (int rows : {2, 3, 4}) {
+        for (int rows : {2, 3, 4, 16}) {
             std::vector<int32_t> tokens(static_cast<size_t>(rows));
             std::iota(tokens.begin(), tokens.end(), 22);
             for (const auto* params : {static_cast<const sampling::Params*>(nullptr), &sample}) {
-                run_case(params ? "sampled verify" : "single verify", 1, rows, false, has_nax && !params,
+                run_case(params ? "sampled verify" : "single verify", 1, rows, false,
+                         has_nax && !params && rows >= kVerifyNaxMinRows,
                          [&](auto& lanes, auto plan) {
                     Array logits(0.0f);
                     (void)forward_verify_step(model, *lanes[0], tokens, nullptr, nullptr, plan, 1, {},
@@ -8188,9 +8204,11 @@ void test_sparse_split_nax_decode() {
                 });
             }
         }
-        for (const auto& lengths : {std::array{1, 1, 1, 1}, std::array{1, 2, 2, 3}, std::array{2, 3, 3, 4}}) {
+        for (const auto& lengths : {std::array{1, 1, 1, 1}, std::array{1, 2, 2, 3},
+                                    std::array{2, 3, 3, 4}, std::array{4, 4, 4, 4}}) {
             const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
-            run_case("cohort verify", 4, rows, false, has_nax, [&](auto& lanes, auto plan) {
+            run_case("cohort verify", 4, rows, false, has_nax && rows >= kVerifyNaxMinRows,
+                     [&](auto& lanes, auto plan) {
                 std::array<std::array<int32_t, 4>, 4> tokens{};
                 std::array<VerifyCohortLane, 4> verify{};
                 for (size_t i = 0; i < verify.size(); ++i) {

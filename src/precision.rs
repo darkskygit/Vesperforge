@@ -89,8 +89,9 @@ impl Plan {
     /// Affine NAX verify projections for weights with groups of 32, such as repacked GGUF
     /// tensors. `C_VERIFY_NAX_QMV` covers groups of 64 and 128. Only an explicit candidate sets it.
     pub const C_VERIFY_NAX_QMV_G32: Self = Self(1 << 23);
-    /// NAX sparse attention for greedy DeepSeek-V4.1 decode and verification from one target
-    /// row, plus NAX projections and segmented MoE from 16 rows. Only an explicit candidate sets it.
+    /// Narrow group-64 affine NAX dense projections from 4 Q4 or 6 Q8 rows, plus single-pass NAX
+    /// sparse attention, wide projections (including wo_a and WOA8) and segmented routed MoE from
+    /// 16 rows for greedy DeepSeek-V4.1 decode and verification. Only an explicit candidate sets it.
     pub const C_DS41_VERIFY_NAX: Self = Self(1 << 25);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
@@ -168,6 +169,7 @@ impl Plan {
             }
             // The explicit NAX remote attention candidate keeps DSpark verification.
             ModelKind::Inkling2 => decode.without(Self::C_VERIFY_NAX_SDPA).is_exact(),
+            ModelKind::DeepSeek41 => decode.without(Self::C_DS41_VERIFY_NAX).is_exact(),
             _ => decode.is_exact(),
         }
     }
@@ -531,7 +533,9 @@ pub fn effective_decode_plans_with_nax_guard(
     }).collect()
 }
 
-/// Normalize plain-decode plans. A single DeepSeek row can use NAX sparse attention.
+/// Normalize plain-decode plans. DeepSeek keeps narrow group-64 affine NAX dense projections
+/// from 4 Q4 or 6 Q8 rows and enables NAX sparse attention, wide projections and routed MoE
+/// from 16 rows.
 pub fn effective_plain_decode_plans(
     plans: &[Plan], guard_nax: impl Fn(usize) -> bool,
 ) -> Vec<Plan> {
@@ -1057,6 +1061,10 @@ mod tests {
         assert_eq!(plan.for_prefill(), Plan::EXACT);
         assert_eq!(plan.for_decode(), plan);
         assert_eq!(plan.for_sampled_decode(), Plan::EXACT);
+        assert!(plan.allows_mtp(ModelKind::DeepSeek41));
+        assert!(!plan.allows_mtp(ModelKind::Qwen27));
+        assert!(!plan.allows_mtp(ModelKind::Inkling2));
+        assert!(!(plan | Plan::K_QWEN_KV_Q8).allows_mtp(ModelKind::DeepSeek41));
         assert_eq!(plan.for_verify_rows(0), Plan::EXACT);
         assert_eq!(plan.for_verify_rows(1), plan);
         assert_eq!(plan.for_verify_rows(15), plan);

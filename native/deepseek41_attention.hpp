@@ -5230,7 +5230,8 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
     const int num_heads = q_batched ? q_batched->shape(1) : lanes[0].q.shape(1);
     const int head_dim = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
     const bool nax_active =
-        use_nax_sparse_attn && sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
+        use_nax_sparse_attn && static_cast<int>(lanes.size()) >= kVerifyNaxMinRows &&
+        sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
     if (nax_active) {
         auto out = sparse_attn_decode_nax_gpu(lanes, attn_sink, swa_gs, global_gs, q_batched, topk_batched,
                                               inv_freqs, rope_dim);
