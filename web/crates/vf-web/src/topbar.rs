@@ -81,7 +81,6 @@ pub(crate) fn render_topbar(
     coarse: bool,
     keys: Keycaps,
 ) -> (Rect, Option<Rect>) {
-    let narrow = viewport_w < NARROW_BREAKPOINT;
     let bar = Rect::new(rect.x, rect.y, rect.w, height(viewport_w, coarse));
     let phone = viewport_w < PHONE_BREAKPOINT;
     let tablet_touch = coarse && !phone;
@@ -119,14 +118,104 @@ pub(crate) fn render_topbar(
         IconId::Inspector, ButtonHit { target: Some(details_rect), ..ButtonHit::new("topbar:details", "") }, ("Session details", None));
     rx = details_rect.x - button_gap;
 
+    // Conditional Ring 0 Danger Pill: ONLY when `Full access` or `Safe mode`!
+    let full_access = team_full_access.unwrap_or_else(|| {
+        team_archived.is_none() && state.permissions.as_ref().is_some_and(|p| p.mode == PermissionMode::FullAccess)
+    });
+    let danger = state.safe_mode || full_access;
+    let danger_label = if state.safe_mode { "Safe mode" } else { "Full access" };
+    let danger_icon = if state.safe_mode { IconId::Shield } else { IconId::Warning };
+    let danger_style = BadgeStyle::new(pal.amber, ui_tm).fill(pal.amber_bg).icon(danger_icon).weight(FontWeight::Medium);
+    let danger_label_w = pointer_size(badge_width(measurer, danger_label, danger_style), tablet_touch);
+
+    let (process_count, process_opacity, process_open, has_processes) = processes;
+    let process_label = process_count.to_string();
+    let process_parts = [
+        PillPart::Icon { id: IconId::Terminal, color: pal.fg2 },
+        PillPart::Text { text: &process_label, color: pal.fg1 },
+    ];
+    let process_width = pointer_size(topbar_pill_width(measurer, &process_parts), tablet_touch);
+    let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
+
+    let cmdk_key = keys.chord("Mod+K");
+    let key_w = measurer.measure_width(&cmdk_key, meta_tm.size, true);
+    let cmdk_content = |keycap: bool| if keycap { SEARCH_ICON + CHIP_GAP + key_w } else { SEARCH_ICON };
+    // An empty pill measures its two pads.
+    let cmdk_width = |keycap: bool| pointer_size(cmdk_content(keycap) + topbar_pill_width(measurer, &[]), tablet_touch);
+
+    let count_str = changes.files.to_string();
+    let add_str = format!("+{}", changes.added);
+    let del_str = format!("−{}", changes.removed);
+    let changes_lead = match changes.reviewing {
+        Some(phase) => PillPart::Spinner { phase_deg: f32::from(phase), color: pal.activity },
+        None => PillPart::Icon { id: IconId::Diff, color: if changes_open { pal.fg1 } else { pal.fg2 } },
+    };
+    let changes_count = PillPart::Text { text: &count_str, color: pal.fg1 };
+    // Only the parts that show take width, so the pill never keeps room for a zero count.
+    let changes_parts = |count: bool, diff: bool| {
+        let mut parts = vec![changes_lead];
+        if count {
+            parts.push(changes_count);
+        }
+        if diff && changes.added > 0 {
+            parts.push(PillPart::Text { text: &add_str, color: pal.green });
+        }
+        if diff && changes.removed > 0 {
+            parts.push(PillPart::Text { text: &del_str, color: pal.red });
+        }
+        parts
+    };
+
+    let branch_count_s = branch_count.to_string();
+    let branch_icon = PillPart::Icon { id: IconId::Fork, color: if tree_open { pal.fg1 } else { pal.fg2 } };
+    let branch_count_part = PillPart::Text { text: &branch_count_s, color: pal.fg3 };
+    let worktree_label = state
+        .worktree_info
+        .as_ref()
+        .filter(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree)
+        .and_then(|w| w.source_label.as_deref())
+        .filter(|s| !s.is_empty() && team_archived.is_none());
+    let workspace_w = if workspace_name.is_empty() { 0.0 } else { measurer.measure_width(workspace_name, ui_tm.size, false) + 16.0 };
+    let worktree_w = worktree_label.map_or(0.0, |lbl| 14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0);
+    let chev_w = if is_empty { 0.0 } else { 16.0 };
+    let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
+    let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
+    let archive_w = if archived { 16.0 } else { 0.0 };
+
+    // The bar drops optional details one at a time until the title has room. A phone bar starts compact.
+    let title_room = |d: TopbarDetails| {
+        let mut right = rx;
+        if !phone {
+            right -= cmdk_width(d.keycap && !keys.hide_shortcuts) + 4.0;
+        }
+        if danger {
+            right -= danger_label_w + button_gap;
+        }
+        if changes.files > 0 {
+            right -= pointer_size(topbar_pill_width(measurer, &changes_parts(true, d.diff_counts)), tablet_touch) + 4.0;
+        }
+        right -= process_reserved;
+        let branch_w = if branch_count > 1 {
+            topbar_pill_width(measurer, &branch_parts(branch_icon, d.branch_name.then_some(branch_name), pal.fg2, Some(branch_count_part))) + 12.0
+        } else {
+            12.0
+        };
+        right - lx - branch_w - if d.workspace { workspace_w } else { 0.0 } - if d.worktree { worktree_w } else { 0.0 }
+            - archive_w - chev_w - team_icon_w - 12.0
+    };
+    let title_need = measurer.measure_weighted(session_title, ui_tm.size, false, FontWeight::Medium).min(TITLE_MIN_W);
+    let details = if phone {
+        TopbarDetails::COMPACT
+    } else {
+        TopbarDetails::LEVELS.into_iter().find(|&d| title_room(d) >= title_need).unwrap_or(TopbarDetails::COMPACT)
+    };
+    let compact = details == TopbarDetails::COMPACT;
+
     // `⌘K` Omni-Palette chip
     if !phone {
-        let cmdk_key = keys.chord("Mod+K");
-        let show_keycap = !keys.hide_shortcuts && !narrow;
-        let key_w = if show_keycap { measurer.measure_width(&cmdk_key, meta_tm.size, true) } else { 0.0 };
-        let content = if show_keycap { SEARCH_ICON + CHIP_GAP + key_w } else { SEARCH_ICON };
-        // An empty pill measures its two pads.
-        let cmdk_w = pointer_size(content + topbar_pill_width(measurer, &[]), tablet_touch);
+        let show_keycap = !keys.hide_shortcuts && details.keycap;
+        let content = cmdk_content(show_keycap);
+        let cmdk_w = cmdk_width(show_keycap);
         let cmdk_rect = pill_rect(rx - cmdk_w, cy, cmdk_w);
         crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
         let mut row = InlineRow::centered(cmdk_rect.snap(scene.dpr()), content, CHIP_GAP);
@@ -138,31 +227,15 @@ pub(crate) fn render_topbar(
         rx = cmdk_rect.x - 4.0;
     }
 
-    // Conditional Ring 0 Danger Pill: ONLY when `Full access` or `Safe mode`!
-    let full_access = team_full_access.unwrap_or_else(|| {
-        team_archived.is_none() && state.permissions.as_ref().is_some_and(|p| p.mode == PermissionMode::FullAccess)
-    });
-    let danger = state.safe_mode || full_access;
-    let (process_count, process_opacity, process_open, has_processes) = processes;
     let slot = |right| Rect::new(right - TOUCH_TARGET, cy - TOUCH_TARGET * 0.5, TOUCH_TARGET, TOUCH_TARGET);
     if danger {
-        let danger_label = if state.safe_mode {
-            "Safe mode"
-        } else {
-            "Full access"
-        };
-        let danger_icon = if state.safe_mode {
-            IconId::Shield
-        } else {
-            IconId::Warning
-        };
-        let danger_slot = phone || (narrow && tablet_touch);
-        let danger_text = if narrow { "" } else { danger_label };
-        let danger_style = BadgeStyle::new(pal.amber, ui_tm).fill(pal.amber_bg).icon(danger_icon).weight(FontWeight::Medium);
-        let dw = if narrow { 28.0 } else { pointer_size(badge_width(measurer, danger_text, danger_style), tablet_touch) };
+        // A compact bar keeps the icon and moves the words into the tooltip.
+        let danger_slot = phone || (compact && tablet_touch);
+        let danger_text = if compact { "" } else { danger_label };
+        let dw = if compact { 28.0 } else { danger_label_w };
         let d_rect = Rect::new(rx - if danger_slot { (TOUCH_TARGET + dw) * 0.5 } else { dw }, cy - BADGE_H * 0.5, dw, BADGE_H);
         badge(scene, measurer, d_rect, danger_text, danger_style);
-        if !narrow {
+        if !compact {
             hit(scene, hit_rect(d_rect), "topbar:danger_badge", "");
         } else {
             hit_with_tooltip(scene, if danger_slot { slot(rx) } else { d_rect }, "topbar:danger_badge", "", danger_label, None);
@@ -171,14 +244,7 @@ pub(crate) fn render_topbar(
     }
 
     let compact_process = phone && process_opacity > 0.0;
-    let process_label = process_count.to_string();
-    let process_parts = [
-        PillPart::Icon { id: IconId::Terminal, color: pal.fg2 },
-        PillPart::Text { text: &process_label, color: pal.fg1 },
-    ];
-    let process_width = pointer_size(topbar_pill_width(measurer, &process_parts), tablet_touch);
-    let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
-    let narrow_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
+    let compact_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
 
     // Changes pill `[± N  +A −D]` (only when `changes.files > 0`)
     if phone && !danger && !compact_process && changes.files > 0 && rx - lx - TOUCH_TARGET >= bar.w * 0.4 {
@@ -188,30 +254,10 @@ pub(crate) fn render_topbar(
             "topbar:changes", &tip, true);
         rx = r.x;
     } else if !phone && changes.files > 0 {
-        let count_str = changes.files.to_string();
-        let add_str = format!("+{}", changes.added);
-        let del_str = format!("−{}", changes.removed);
-        let lead = match changes.reviewing {
-            Some(phase) => PillPart::Spinner { phase_deg: f32::from(phase), color: pal.activity },
-            None => PillPart::Icon { id: IconId::Diff, color: if changes_open { pal.fg1 } else { pal.fg2 } },
-        };
-        let count = PillPart::Text { text: &count_str, color: pal.fg1 };
-        let narrow_width = topbar_pill_width(measurer, &[lead, count]);
-        let icon_only = narrow && process_reserved > 0.0
-            && rx - lx - narrow_width - 4.0 - process_reserved < narrow_title_space;
-        // Only the parts that show take width, so the pill never keeps room for a zero count.
-        let mut parts = vec![lead];
-        if !icon_only {
-            parts.push(count);
-        }
-        if !narrow {
-            if changes.added > 0 {
-                parts.push(PillPart::Text { text: &add_str, color: pal.green });
-            }
-            if changes.removed > 0 {
-                parts.push(PillPart::Text { text: &del_str, color: pal.red });
-            }
-        }
+        let counted_width = topbar_pill_width(measurer, &changes_parts(true, false));
+        let icon_only = compact && process_reserved > 0.0
+            && rx - lx - counted_width - 4.0 - process_reserved < compact_title_space;
+        let parts = changes_parts(!icon_only, details.diff_counts);
         let cw = pointer_size(topbar_pill_width(measurer, &parts), tablet_touch);
         let c_rect = pill_rect(rx - cw, cy, cw);
         topbar_pill(scene, pal, measurer, c_rect, &parts, "topbar:changes", changes_open);
@@ -240,14 +286,11 @@ pub(crate) fn render_topbar(
     } else { None };
 
     // 3. Branch chip (only if `branch_count > 1`), placed after breadcrumb
-    let branch_compact = narrow && process_reserved > 0.0
+    let branch_compact = compact && process_reserved > 0.0
         && rx - lx - 47.0 - 7.0 < 88.0;
-    let branch_count_s = branch_count.to_string();
-    let branch_icon = PillPart::Icon { id: IconId::Fork, color: if tree_open { pal.fg1 } else { pal.fg2 } };
-    let branch_count_part = PillPart::Text { text: &branch_count_s, color: pal.fg3 };
     let branch_count_part = (!branch_compact).then_some(branch_count_part);
     let branch_chip_w = if !phone && branch_count > 1 {
-        topbar_pill_width(measurer, &branch_parts(branch_icon, (!narrow).then_some(branch_name), pal.fg2, branch_count_part))
+        topbar_pill_width(measurer, &branch_parts(branch_icon, details.branch_name.then_some(branch_name), pal.fg2, branch_count_part))
     } else {
         0.0
     };
@@ -258,38 +301,19 @@ pub(crate) fn render_topbar(
     };
 
     // 4. Breadcrumb `workspace / [branch] / title ▾`
-    let narrow_processes = narrow && process_reserved > 0.0;
+    let compact_processes = compact && process_reserved > 0.0;
     let max_crumb_w = if phone {
         (rx - lx).max(0.0)
-    } else if narrow_processes || tablet_touch {
+    } else if compact_processes || tablet_touch {
         (rx - lx - branch_chip_w - if branch_count > 1 { 7.0 } else { 0.0 }).max(0.0)
     } else {
         (rx - lx - branch_chip_w - 12.0).max(80.0)
     };
-    let ws_text = if narrow { "" } else { workspace_name };
-    let ws_w = if ws_text.is_empty() {
-        0.0
-    } else {
-        measurer.measure_width(ws_text, ui_tm.size, false) + 16.0
-    };
-    let wt_label = if narrow || team_archived.is_some() {
-        None
-    } else {
-        state
-            .worktree_info
-            .as_ref()
-            .filter(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree)
-            .and_then(|w| w.source_label.as_deref())
-            .filter(|s| !s.is_empty())
-    };
-    let wt_w = wt_label.map_or(0.0, |lbl| {
-        14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0
-    });
-    let chev_w = if is_empty { 0.0 } else { 16.0 };
-    let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
-    let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
-    let archive_w = if archived { 16.0 } else { 0.0 };
-    let title_floor = if phone || narrow_processes || tablet_touch { 0.0 } else { 40.0 };
+    let ws_text = if details.workspace { workspace_name } else { "" };
+    let ws_w = if details.workspace { workspace_w } else { 0.0 };
+    let wt_label = worktree_label.filter(|_| details.worktree);
+    let wt_w = if wt_label.is_some() { worktree_w } else { 0.0 };
+    let title_floor = if phone || compact_processes || tablet_touch { 0.0 } else { 40.0 };
     let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
@@ -362,12 +386,12 @@ pub(crate) fn render_topbar(
         let b_rect = pill_rect(lx, cy, branch_chip_w);
         // A touch pill clamped below its natural width shortens the branch name to fit.
         let spare = b_rect.w - topbar_pill_width(measurer, &branch_parts(branch_icon, Some(""), pal.fg2, branch_count_part));
-        let name = if tablet_touch && !narrow {
+        let name = if tablet_touch && details.branch_name {
             truncate_end(measurer, branch_name, meta_tm.size, true, spare.max(0.0))
         } else {
             branch_name.to_owned()
         };
-        topbar_pill(scene, pal, measurer, b_rect, &branch_parts(branch_icon, (!narrow).then_some(name.as_str()), pal.fg2, branch_count_part), "topbar:branch", tree_open);
+        topbar_pill(scene, pal, measurer, b_rect, &branch_parts(branch_icon, details.branch_name.then_some(name.as_str()), pal.fg2, branch_count_part), "topbar:branch", tree_open);
         scene.push_hit(vf_gpui::input::HitRegion {
             id: "topbar:branch".to_owned(),
             rect: hit_rect(b_rect),
@@ -386,6 +410,33 @@ fn branch_parts<'a>(icon: PillPart<'a>, name: Option<&'a str>, ink: Color, count
     parts.extend(name.map(|text| PillPart::Text { text, color: ink }));
     parts.extend(count);
     parts
+}
+
+/// Narrowest title the top bar keeps before it drops an optional detail.
+const TITLE_MIN_W: f32 = 120.0;
+
+/// The optional top bar details that show. A bar short of room drops them in the order of
+/// `LEVELS`, and a bar that still has no room turns compact: the danger badge keeps only its icon,
+/// and the changes and branch pills may drop their counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopbarDetails {
+    keycap: bool,
+    worktree: bool,
+    branch_name: bool,
+    diff_counts: bool,
+    workspace: bool,
+}
+
+impl TopbarDetails {
+    const ALL: Self = Self { keycap: true, worktree: true, branch_name: true, diff_counts: true, workspace: true };
+    const COMPACT: Self = Self { keycap: false, worktree: false, branch_name: false, diff_counts: false, workspace: false };
+    const LEVELS: [Self; 5] = [
+        Self::ALL,
+        Self { keycap: false, ..Self::ALL },
+        Self { keycap: false, worktree: false, ..Self::ALL },
+        Self { keycap: false, worktree: false, branch_name: false, ..Self::ALL },
+        Self { workspace: true, ..Self::COMPACT },
+    ];
 }
 
 /// Side of the drawn search glyph box.
@@ -519,6 +570,63 @@ mod tests {
             }
         }
         assert!(checked > 0, "some tablet width shows the icon-only pill");
+    }
+
+    fn texts(frame: &SceneFrame) -> Vec<String> {
+        frame.commands.iter().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_mouse_bar_keeps_every_detail_wherever_the_title_has_room() {
+        let measure = CachedTextMeasurer::new();
+        let changes = TopbarChanges { files: 3, added: 39, removed: 1, reviewing: None };
+        let cmdk = Keycaps::default().chord("Mod+K");
+        let details = ["vesperforge", "Full access", "+39", "−1", "Fix the retry loop", cmdk.as_str()];
+        for w in [800.0, 960.0, 1440.0] {
+            let shown = texts(&render(&measure, &changes, w, false, 0));
+            for detail in details {
+                assert!(shown.iter().any(|t| t == detail), "{w}: {detail} missing from {shown:?}");
+            }
+        }
+        // A phone bar is compact: the danger badge keeps its icon and the crumb keeps the title.
+        let phone = render(&measure, &changes, 390.0, true, 0);
+        let shown = texts(&phone);
+        for hidden in ["vesperforge", "Full access", "+39", cmdk.as_str()] {
+            assert!(!shown.iter().any(|t| t == hidden), "390: {hidden} in {shown:?}");
+        }
+        assert_eq!(phone.tooltips["topbar:danger_badge"].label, "Full access");
+    }
+
+    #[test]
+    fn a_short_bar_drops_details_in_order_and_never_overlaps() {
+        let measure = CachedTextMeasurer::new();
+        let changes = TopbarChanges { files: 3, added: 39, removed: 1, reviewing: None };
+        let cmdk = Keycaps::default().chord("Mod+K");
+        // Each detail, in the order the bar drops it.
+        let order = [cmdk.as_str(), "main", "+39", "vesperforge"];
+        let mut last_dropped = 0;
+        for w in (480..=960).rev().step_by(8) {
+            for coarse in [false, true] {
+                let frame = render(&measure, &changes, w as f32, coarse, 2);
+                let shown = texts(&frame);
+                let dropped = order.iter().take_while(|d| !shown.iter().any(|t| t == *d)).count();
+                assert!(order[dropped..].iter().all(|d| shown.iter().any(|t| t == *d)), "{w} coarse={coarse}: {shown:?}");
+                if !coarse {
+                    assert!(dropped >= last_dropped, "{w}: a narrower bar shows more");
+                    last_dropped = dropped;
+                }
+                let parts: Vec<Rect> = ["topbar:crumb", "topbar:branch", "proc:toggle", "topbar:changes", "topbar:danger_badge",
+                    "topbar:cmdk", "topbar:details", "ring0:toggle_host_menu"].iter()
+                    .filter_map(|a| frame.hit_regions.iter().find(|h| h.action == *a)).map(|h| h.rect).collect();
+                for pair in parts.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x + 0.01, "{w} coarse={coarse}: {pair:?} overlap");
+                }
+            }
+        }
+        assert!(last_dropped > 0, "some width drops a detail");
     }
 
     #[test]

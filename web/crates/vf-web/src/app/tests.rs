@@ -558,7 +558,7 @@ fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
         let stage = vf_gpui::layout::Rect::new(232.0, 40.0, 1048.0, 760.0);
         let deck_rect = crate::deck::bottom_deck_rect(stage, &vm.pulse, false);
         let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
-        crate::deck::render_command_deck(&mut scene, &pal, &measurer, stage, deck_rect, 0.0, &vm, false, 0, false);
+        crate::deck::render_command_deck(&mut scene, &pal, &measurer, stage, deck_rect, 0.0, &vm, false, 0);
         let deck_frame = scene.finish();
         assert!(deck_frame.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::StrokeRect { rect, color, width, dashed: false, .. }
@@ -579,7 +579,7 @@ fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
             implement_tooltip: None,
             collapse_t: 1.0,
         };
-        let _ = render_plan_card(&mut plan_scene, &pal, &measurer, &plan, 100.0, 100.0, 600.0, crate::ui::Keycaps::default(), false);
+        let _ = render_plan_card(&mut plan_scene, &pal, &measurer, &plan, 100.0, 100.0, 600.0, crate::ui::Keycaps::default());
         let plan_frame = plan_scene.finish();
         let plan_rings: Vec<_> = plan_frame.commands.iter().filter(|cmd| matches!(cmd,
             DrawCommand::StrokeRect { color, width, dashed: false, .. }
@@ -606,7 +606,7 @@ fn focus_ring_is_exclusive_between_composer_and_pause_cards() {
             selected: std::collections::BTreeSet::new(),
             has_draft: false,
         };
-        let _ = render_ask_card(&mut ask_scene, &pal, &measurer, &ask, 100.0, 100.0, 600.0, false, false, true);
+        let _ = render_ask_card(&mut ask_scene, &pal, &measurer, &ask, 100.0, 100.0, 600.0, false, true);
         let ask_frame = ask_scene.finish();
         let ask_rings: Vec<_> = ask_frame.commands.iter().filter(|cmd| matches!(cmd,
             DrawCommand::StrokeRect { color, width, dashed: false, .. }
@@ -672,7 +672,7 @@ fn team_recipient_pill_highlights_non_lead_and_keeps_lead_neutral() {
         let deck_rect = crate::deck::bottom_deck_rect(stage, &lead_vm.pulse, false);
 
         let mut lead_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
-        crate::deck::render_command_deck(&mut lead_scene, &pal, &measurer, stage, deck_rect, 0.0, &lead_vm, false, 0, false);
+        crate::deck::render_command_deck(&mut lead_scene, &pal, &measurer, stage, deck_rect, 0.0, &lead_vm, false, 0);
         let lead_frame = lead_scene.finish();
         assert!(lead_frame.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, color, .. } if text == "@Lead" && *color == pal.fg1.to_css())));
@@ -682,7 +682,7 @@ fn team_recipient_pill_highlights_non_lead_and_keeps_lead_neutral() {
         let mut peer_vm = lead_vm;
         peer_vm.recipient_label = Some("@north".to_owned());
         let mut peer_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
-        crate::deck::render_command_deck(&mut peer_scene, &pal, &measurer, stage, deck_rect, 0.0, &peer_vm, false, 0, false);
+        crate::deck::render_command_deck(&mut peer_scene, &pal, &measurer, stage, deck_rect, 0.0, &peer_vm, false, 0);
         let peer_frame = peer_scene.finish();
         assert!(peer_frame.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, color, .. } if text == "@north" && *color == pal.accent_ink.to_css())));
@@ -9366,7 +9366,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
     let copied_mcp = app_sel_mcp.selection.selected_text();
     assert!(copied_mcp.contains("query  line one"), "copied mcp missing key/value gap: {copied_mcp:?}");
 
-    // 9. MCP split dropdown uses Plugins icon, stays inside 390 viewport, hides keycap and wraps full name.
+    // 9. MCP split dropdown uses Plugins icon, stays inside 390 viewport, keeps its keycap and wraps full name.
     let long_mcp = "mcp__enterprise_docs_server__search_indexed_knowledge_base";
     let long_rule = vf_harness_proto::events::SessionRuleView {
         id: format!("mcp:{long_mcp}"),
@@ -9384,8 +9384,11 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
         vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
-    assert!(!overlay_mono.iter().any(|t| t.contains("Shift") || t.contains('\u{2026}')), "narrow menu must hide keycap and not truncate: {overlay_mono:?}");
-    assert_eq!(overlay_mono.join(""), long_mcp, "narrow menu must wrap full MCP tool name: {overlay_mono:?}");
+    // A keyboard keeps the keycap at every width, and the name wraps beside it.
+    let (keycaps, label): (Vec<&str>, Vec<&str>) = overlay_mono.iter().partition(|t| t.contains('\u{21b5}'));
+    assert_eq!(keycaps.len(), 1, "narrow menu keeps the session keycap: {overlay_mono:?}");
+    assert!(!label.iter().any(|t| t.contains('\u{2026}')), "narrow menu must not truncate: {overlay_mono:?}");
+    assert_eq!(label.join(""), long_mcp, "narrow menu must wrap full MCP tool name: {overlay_mono:?}");
 
     // 10. Narrow `N more lines` hit height stays at least 44 px.
     let mut app_narrow_write = setup_app("write", json!({ "path": "src/out.txt", "content": forty }), None, Some("/Users/lin/Source/app"));
@@ -9637,7 +9640,7 @@ fn the_team_timer_counts_from_the_earliest_running_member_run() {
     let mut scene = vf_gpui::scene::SceneBuilder::new(760.0, 40.0, 1.0);
     let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
     crate::pulse::render_pulse_bar(&mut scene, &pal, &Widths, &pulse(&team, 86_000),
-        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, false, crate::ui::Keycaps::default());
+        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, crate::ui::Keycaps::default());
     let texts: Vec<String> = scene.finish().all_commands().filter_map(|c| match c {
         vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
         _ => None,
@@ -9769,7 +9772,7 @@ fn the_team_timer_follows_the_wave_through_wait_reload_and_idle() {
     let mut scene = vf_gpui::scene::SceneBuilder::new(760.0, 40.0, 1.0);
     let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
     render_pulse_bar(&mut scene, &pal, &Widths, &pulse(team, 66_000),
-        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, false, crate::ui::Keycaps::default());
+        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, crate::ui::Keycaps::default());
     assert!(scene.finish().all_commands().any(|c| matches!(c,
         vf_gpui::scene::DrawCommand::Text { text, .. } if text == "1m 05s")));
 
@@ -10556,7 +10559,6 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
-        false,
         crate::ui::Keycaps::default(),
     );
     let hidden_frame = hidden_scene.finish();
@@ -10603,7 +10605,6 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
-        false,
         crate::ui::Keycaps::default(),
     );
     let other_frame = other_scene.finish();
@@ -10637,7 +10638,6 @@ fn keyboard_approval_blocked_when_allow_once_is_hidden_in_last_frame() {
         },
         vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H),
         0,
-        false,
         crate::ui::Keycaps::default(),
     );
     let visible_frame = visible_scene.finish();
@@ -10844,7 +10844,7 @@ fn pulse_bar_texts(app: &VfWebApp, pulse: &crate::pulse::PulseState) -> Vec<Stri
     let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
     let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
     crate::pulse::render_pulse_bar(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), pulse,
-        vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H), 0, false, crate::ui::Keycaps::default());
+        vf_gpui::layout::Rect::new(0.0, 0.0, wide_w, crate::tokens::PULSE_BAR_H), 0, crate::ui::Keycaps::default());
     scene.finish().all_commands().filter_map(|c| match c {
         vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
         _ => None,

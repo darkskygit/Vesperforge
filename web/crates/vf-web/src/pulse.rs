@@ -244,7 +244,6 @@ pub fn render_pulse_bar(
     pulse: &PulseState,
     rect: Rect,
     now_ms: u64,
-    narrow: bool,
     keys: Keycaps,
 ) {
     if matches!(pulse, PulseState::Idle) || rect.h <= 0.0 {
@@ -267,6 +266,8 @@ pub fn render_pulse_bar(
     let cy = row.cy;
     // Every part takes the full bar height, so text and icons share the bar's center line.
     let line = |x: f32, w: f32| Rect::new(x, rect.y, w, rect.h);
+    // A bar as narrow as a compact deck packs its readouts closer.
+    let compact = rect.w <= crate::deck::COMPACT_DECK_W;
 
     match pulse {
         PulseState::Idle => {}
@@ -297,11 +298,11 @@ pub fn render_pulse_bar(
             row.left_text(scene, measurer, "Prefilling", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
             let elapsed = format!("{elapsed_s:.1}s");
             let rate = progress.and(tok_s.map(format_prefill_rate));
-            let count = progress.filter(|_| !narrow).map(|(completed, total)| {
+            let count = progress.map(|(completed, total)| {
                 format!("{} of {}", crate::composer::format_tokens(completed), crate::composer::format_tokens(total))
             });
-            let cached = if narrow { None } else { positive_percent(*cached_percent) };
-            draw_telemetry_tail(scene, pal, measurer, &mut row, narrow, rate.as_deref(),
+            let cached = positive_percent(*cached_percent);
+            draw_telemetry_tail(scene, pal, measurer, &mut row, compact, rate.as_deref(),
                 progress.map(|_| sparkline.as_slice()),
                 count.as_deref().map(|count| (None, count)), cached.as_deref(), &elapsed);
             if progress.is_some() {
@@ -320,11 +321,9 @@ pub fn render_pulse_bar(
             row.left_text(scene, measurer, "Decoding", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
             let rate = tok_s.map(|rate| format!("{rate:.1}"));
             let elapsed = format!("{elapsed_s:.1}s");
-            let prefill = if narrow { None } else {
-                prefill_tok_s.map(|rate| format!("{} tok/s", format_prefill_rate(rate)))
-            };
-            let cached = if narrow { None } else { positive_percent(*cached_percent) };
-            draw_telemetry_tail(scene, pal, measurer, &mut row, narrow, rate.as_deref(), Some(sparkline),
+            let prefill = prefill_tok_s.map(|rate| format!("{} tok/s", format_prefill_rate(rate)));
+            let cached = positive_percent(*cached_percent);
+            draw_telemetry_tail(scene, pal, measurer, &mut row, compact, rate.as_deref(), Some(sparkline),
                 prefill.as_deref().map(|prefill| (Some("prefill"), prefill)), cached.as_deref(), &elapsed);
         }
         PulseState::RunningTool { command, elapsed_s } => {
@@ -384,7 +383,7 @@ pub fn render_pulse_bar(
             let jump_id = format!("pulse:jump:{approval_id}");
             jump.render(scene, pal, measurer, Rect::new(jx0, cy - 11.0, jump_w, 22.0),
                 Some(ButtonHit { id: Some(&jump_id), ..ButtonHit::new("pulse:jump_approval", approval_id) }));
-            // A narrow bar drops a truncated preview rather than run it under the buttons,
+            // A short bar drops a truncated preview rather than run it under the buttons,
             // while an untruncated command that enabled `Allow once` is always drawn in full.
             let cmd_max = (row.remaining_w() - PULSE_GAP - 10.0).max(0.0);
             if !command.trim().is_empty() && (show_allow || cmd_max >= MIN_COMMAND_W) {
@@ -523,7 +522,7 @@ fn draw_telemetry_tail(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     row: &mut HRow,
-    narrow: bool,
+    compact: bool,
     rate: Option<&str>,
     sparkline: Option<&[f32]>,
     detail: Option<(Option<&str>, &str)>,
@@ -533,7 +532,7 @@ fn draw_telemetry_tail(
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let label_tm = TypeRole::Meta.metrics();
-    let gap = if narrow { Some(9.0) } else { None };
+    let gap = if compact { Some(9.0) } else { None };
     let band = row.rect;
     let line = |x: f32, w: f32| Rect::new(x, band.y, w, band.h);
     let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true);
@@ -604,13 +603,13 @@ mod tests {
     }
 
     fn draw(pulse: &PulseState, narrow: bool) -> vf_gpui::scene::SceneFrame {
-        draw_at_width(pulse, if narrow { 390.0 } else { 760.0 }, narrow)
+        draw_at_width(pulse, if narrow { 390.0 } else { 760.0 })
     }
 
-    fn draw_at_width(pulse: &PulseState, width: f32, narrow: bool) -> vf_gpui::scene::SceneFrame {
+    fn draw_at_width(pulse: &PulseState, width: f32) -> vf_gpui::scene::SceneFrame {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let mut scene = SceneBuilder::new(900.0, 200.0, 1.0);
-        render_pulse_bar(&mut scene, &pal, &Fixed, pulse, Rect::new(0.0, 0.0, width, PULSE_BAR_H), 0, narrow, Keycaps::default());
+        render_pulse_bar(&mut scene, &pal, &Fixed, pulse, Rect::new(0.0, 0.0, width, PULSE_BAR_H), 0, Keycaps::default());
         scene.finish()
     }
 
@@ -729,7 +728,7 @@ mod tests {
             (760.0, true, true, 1), (460.0, false, true, 1),
             (385.0, false, false, 1), (320.0, false, false, 0),
         ] {
-            let frame = draw_at_width(&pulse, width, false);
+            let frame = draw_at_width(&pulse, width);
             let labels = texts(&frame);
             for label in ["Decoding", "47.3", "tok/s", "12.4s"] {
                 assert!(labels.iter().any(|text| text == label), "{width}: {labels:?}");
@@ -749,7 +748,7 @@ mod tests {
         };
 
         let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
-        let narrow = draw_at_width(&pulse, narrow_w, true);
+        let narrow = draw_at_width(&pulse, narrow_w);
         let narrow_labels = texts(&narrow);
         assert!(narrow_labels.iter().any(|t| t == "Awaiting approval"), "{narrow_labels:?}");
         assert!(narrow_labels.iter().any(|t| t == "Jump"), "{narrow_labels:?}");
@@ -763,12 +762,12 @@ mod tests {
             allow_inline: true,
         };
         let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
-        let wide_empty = draw_at_width(&empty, wide_w, false);
+        let wide_empty = draw_at_width(&empty, wide_w);
         assert!(texts(&wide_empty).iter().any(|t| t == "Jump"));
         assert!(!texts(&wide_empty).iter().any(|t| t == "Allow once"));
         assert!(!wide_empty.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
 
-        let wide = draw_at_width(&pulse, wide_w, false);
+        let wide = draw_at_width(&pulse, wide_w);
         let wide_labels = texts(&wide);
         assert!(wide_labels.iter().any(|t| t == "rm -rf /tmp/demo"), "{wide_labels:?}");
         assert!(wide_labels.iter().any(|t| t == "Jump"), "{wide_labels:?}");
@@ -796,7 +795,7 @@ mod tests {
             allow_inline: true,
         };
         let (_, wide_w) = crate::tokens::single_axis_bounds(0.0, 1440.0, false);
-        let wide = draw_at_width(&pulse, wide_w, false);
+        let wide = draw_at_width(&pulse, wide_w);
         let wide_labels = texts(&wide);
         assert!(wide_labels.iter().any(|t| t == "Jump"), "{wide_labels:?}");
         assert!(!wide_labels.iter().any(|t| t == "Allow once"), "{wide_labels:?}");
@@ -814,30 +813,30 @@ mod tests {
         let (_, narrow_w) = crate::tokens::single_axis_bounds(0.0, 390.0, true);
         let mut threshold_w = None;
         for w in 300..=500 {
-            let frame = draw_at_width(&pulse, w as f32, w < 520);
+            let frame = draw_at_width(&pulse, w as f32);
             if frame.hit_regions.iter().any(|h| h.action == "approval:allow_once") {
                 threshold_w = Some(w as f32);
                 break;
             }
         }
         let threshold_w = threshold_w.expect("short command must fit at a finite bar width");
-        let below = draw_at_width(&pulse, threshold_w - 1.0, true);
+        let below = draw_at_width(&pulse, threshold_w - 1.0);
         assert!(texts(&below).iter().any(|t| t == "Jump"));
         assert!(!texts(&below).iter().any(|t| t == "Allow once"));
         assert!(!below.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
 
-        let at_threshold = draw_at_width(&pulse, threshold_w, true);
+        let at_threshold = draw_at_width(&pulse, threshold_w);
         assert!(texts(&at_threshold).iter().any(|t| t == "ls"));
         assert!(texts(&at_threshold).iter().any(|t| t == "Jump"));
         assert!(texts(&at_threshold).iter().any(|t| t == "Allow once"));
         assert!(at_threshold.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
         let PulseState::ApprovalOutOfView { command, approval_id, .. } = &pulse else { unreachable!() };
         let barred = PulseState::ApprovalOutOfView { command: command.clone(), approval_id: approval_id.clone(), allow_inline: false };
-        let barred = draw_at_width(&barred, 1200.0, false);
+        let barred = draw_at_width(&barred, 1200.0);
         assert!(texts(&barred).iter().any(|t| t == "ls"), "a barred call still previews its command");
         assert!(!barred.hit_regions.iter().any(|h| h.action == "approval:allow_once"), "a barred call is never allowed from the bar");
 
-        let narrow = draw_at_width(&pulse, narrow_w, true);
+        let narrow = draw_at_width(&pulse, narrow_w);
         let expect_narrow_allow = narrow_w >= threshold_w;
         assert_eq!(texts(&narrow).iter().any(|t| t == "Allow once"), expect_narrow_allow, "narrow_w={narrow_w} threshold_w={threshold_w}");
         assert_eq!(narrow.hit_regions.iter().any(|h| h.action == "approval:allow_once"), expect_narrow_allow);
@@ -852,7 +851,7 @@ mod tests {
                 approval_id: "appr-nl".to_owned(),
                 allow_inline: true,
             };
-            let wide = draw_at_width(&pulse, wide_w, false);
+            let wide = draw_at_width(&pulse, wide_w);
             let wide_labels = texts(&wide);
             assert!(wide_labels.iter().any(|t| t == "Jump"), "{cmd:?}: {wide_labels:?}");
             assert!(!wide_labels.iter().any(|t| t == "Allow once"), "{cmd:?}: {wide_labels:?}");

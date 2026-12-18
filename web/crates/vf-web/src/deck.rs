@@ -165,11 +165,15 @@ pub fn render_command_deck(
     vm: &DeckViewModel,
     draw_fade_scrim: bool,
     now_ms: u64,
-    narrow: bool,
 ) -> DeckRender {
     render_command_deck_with_pointer(scene, pal, measurer, stage, deck_rect, tray_h, vm,
-        draw_fade_scrim, now_ms, narrow, false)
+        draw_fade_scrim, now_ms, false)
 }
+
+/// A deck this wide or narrower shows its short forms: the workspace button without its label, a
+/// shorter recipient and the permission label only when the model name keeps its room. A wider
+/// deck always shows the permission label, because it is the one safety fact on the row.
+pub(crate) const COMPACT_DECK_W: f32 = 480.0;
 
 pub(crate) fn control_height(coarse: bool) -> f32 {
     crate::tokens::pointer_size(40.0, coarse)
@@ -191,9 +195,9 @@ pub(crate) fn render_command_deck_with_pointer(
     vm: &DeckViewModel,
     draw_fade_scrim: bool,
     now_ms: u64,
-    narrow: bool,
     coarse: bool,
 ) -> DeckRender {
+    let compact = deck_rect.w <= COMPACT_DECK_W;
     let mut overlays = DeckOverlays::default();
     if draw_fade_scrim {
         let fade_r = Rect::new(stage.x, stage.bottom() - DECK_FADE_H, stage.w, DECK_FADE_H);
@@ -223,7 +227,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let pulse_clip = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, pulse_h);
         let pulse_rect = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, pulse_target_h);
         scene.push_clip(pulse_clip);
-        render_pulse_bar(scene, pal, measurer, &vm.pulse, pulse_rect, now_ms, narrow, vm.keys);
+        render_pulse_bar(scene, pal, measurer, &vm.pulse, pulse_rect, now_ms, vm.keys);
         scene.pop_clip();
     }
 
@@ -279,8 +283,53 @@ pub(crate) fn render_command_deck_with_pointer(
     }
 
     let ghost = ButtonKind::Ghost.style();
+    let mut show_keycap = !vm.keys.hide_shortcuts;
+    let perm_chevron = !vm.is_team && !(vm.team_launchpad && compact);
+    use crate::state::PermissionMode;
+    let shield_icon = match vm.permission_mode {
+        Some(PermissionMode::Plan) => IconId::Eye,
+        Some(PermissionMode::SandboxAuto) => IconId::Box,
+        Some(PermissionMode::FullAccess) => IconId::Shield,
+        _ if vm.has_session_rules => IconId::ShieldCheck,
+        _ => IconId::Shield,
+    };
+    let shield_ink = if matches!(vm.permission_mode, Some(PermissionMode::Plan)) { pal.active } else { pal.fg2 };
+    let perm_base = ButtonSpec::new(ghost, "").ink(pal.fg1)
+        .leading(ButtonLeading::Icon { id: shield_icon, color: Some(shield_ink), size: 16.0 });
+    let perm_base = if perm_chevron { perm_base.trailing(ButtonTrailing::Chevron) } else { perm_base };
+    let mut perm_spec = ButtonSpec { text: vm.permission_label.as_str(), ..perm_base };
+    // Give the model name room before showing effort or the context ruler.
+    let mut show_context_ruler =
+        if vm.is_team {
+            vm.context_popover.window.is_some()
+        } else {
+            !vm.team_launchpad && vm.show_model_controls && !(compact && vm.is_launchpad && vm.workspace_git)
+        };
+    let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
+    let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
+    let uploading = vm.send == SendState::Uploading;
+    let armed = vm.send == SendState::Ready;
+    let primary_spec = |running: bool, show_keycap: bool| if running {
+        let spec = ButtonSpec::new(ButtonKind::Reversed.style(), stop_lbl).leading(ButtonLeading::StopSquare);
+        if show_keycap && !vm.is_team { spec.trailing(ButtonTrailing::Keycap("esc")) } else { spec }
+    } else {
+        let spec = ButtonSpec::new(ButtonKind::Primary.style().disabled(!armed), send_lbl);
+        let spec = if vm.team_launchpad {
+            spec.leading(ButtonLeading::Icon { id: IconId::Team, color: None, size: 14.0 })
+        } else {
+            spec
+        };
+        if uploading && (show_keycap || !compact) {
+            spec.trailing(ButtonTrailing::Spinner { phase_deg: (now_ms % 900) as f32 * 0.4, radius: 5.5 })
+        } else if show_keycap && !uploading {
+            spec.trailing(ButtonTrailing::Keycap("↵"))
+        } else {
+            spec
+        }
+    };
+    let stopping = vm.running && (!vm.is_team || vm.input_text.trim().is_empty());
+    let team_stop = if vm.is_team && vm.running && !stopping { button_h + 6.0 } else { 0.0 };
     if let Some(rcpt) = &vm.recipient_label {
-        let max_w = if narrow { 146.0 } else { 248.0 };
         let non_lead = !vm.reply_bound && rcpt != "@Lead";
         let label_ink = if non_lead { pal.accent_ink } else { pal.fg1 };
         let flash = vm.recipient_flash;
@@ -299,6 +348,11 @@ pub(crate) fn render_command_deck_with_pointer(
             base.trailing(ButtonTrailing::Chevron)
         };
         let overhead = base.width(measurer) + LABEL_GAP;
+        // The recipient leaves room for the permission selector and the primary button.
+        let keep_perm_w = if compact { perm_base.width(measurer) } else { perm_spec.width(measurer) };
+        let min_right = 6.0 + primary_spec(stopping, false).width(measurer) + team_stop + 8.0;
+        let max_w = (ctl.right() - min_right - lx - 4.0 - keep_perm_w)
+            .min(if compact { 146.0 } else { 248.0 }).max(overhead);
         let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - overhead);
         let rw = overhead + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
         let rr = Rect::new(lx, button_y, rw, button_h);
@@ -312,52 +366,8 @@ pub(crate) fn render_command_deck_with_pointer(
         lx = rr.right() + 4.0;
     }
 
-    let mut show_keycap = !vm.keys.hide_shortcuts && !narrow;
-    let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
-    use crate::state::PermissionMode;
-    let shield_icon = match vm.permission_mode {
-        Some(PermissionMode::Plan) => IconId::Eye,
-        Some(PermissionMode::SandboxAuto) => IconId::Box,
-        Some(PermissionMode::FullAccess) => IconId::Shield,
-        _ if vm.has_session_rules => IconId::ShieldCheck,
-        _ => IconId::Shield,
-    };
-    let shield_ink = if matches!(vm.permission_mode, Some(PermissionMode::Plan)) { pal.active } else { pal.fg2 };
-    let perm_base = ButtonSpec::new(ghost, "").ink(pal.fg1)
-        .leading(ButtonLeading::Icon { id: shield_icon, color: Some(shield_ink), size: 16.0 });
-    let perm_base = if perm_chevron { perm_base.trailing(ButtonTrailing::Chevron) } else { perm_base };
-    let mut perm_spec = ButtonSpec { text: if narrow { "" } else { vm.permission_label.as_str() }, ..perm_base };
-    // Give the model name room before showing effort or the context ruler.
-    let mut show_context_ruler =
-        if vm.is_team {
-            vm.context_popover.window.is_some()
-        } else {
-            !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git)
-        };
-    let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
-    let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
-    let uploading = vm.send == SendState::Uploading;
-    let armed = vm.send == SendState::Ready;
-    let primary_spec = |running: bool, show_keycap: bool| if running {
-        let spec = ButtonSpec::new(ButtonKind::Reversed.style(), stop_lbl).leading(ButtonLeading::StopSquare);
-        if show_keycap && !vm.is_team { spec.trailing(ButtonTrailing::Keycap("esc")) } else { spec }
-    } else {
-        let spec = ButtonSpec::new(ButtonKind::Primary.style().disabled(!armed), send_lbl);
-        let spec = if vm.team_launchpad {
-            spec.leading(ButtonLeading::Icon { id: IconId::Team, color: None, size: 14.0 })
-        } else {
-            spec
-        };
-        if uploading && (show_keycap || !narrow) {
-            spec.trailing(ButtonTrailing::Spinner { phase_deg: (now_ms % 900) as f32 * 0.4, radius: 5.5 })
-        } else if show_keycap && !uploading {
-            spec.trailing(ButtonTrailing::Keycap("↵"))
-        } else {
-            spec
-        }
-    };
     let ws_label = if vm.workspace_worktree { "Worktree" } else { "In place" };
-    let ws_spec = ButtonSpec::new(ghost, if narrow { "" } else { ws_label }).ink(pal.fg1)
+    let ws_spec = ButtonSpec::new(ghost, if compact { "" } else { ws_label }).ink(pal.fg1)
         .leading(ButtonLeading::Icon { id: IconId::Branch, color: Some(if vm.workspace_worktree { pal.active } else { pal.fg2 }), size: 16.0 })
         .trailing(ButtonTrailing::Chevron);
     let show_workspace = vm.is_launchpad && !vm.team_launchpad && vm.workspace_git;
@@ -365,7 +375,7 @@ pub(crate) fn render_command_deck_with_pointer(
     if !vm.is_team && vm.show_model_controls {
         let primary_width = |show_keycap| primary_spec(vm.running, show_keycap).width(measurer);
         let ws_w_est = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
-        let eff_text = if narrow { "" } else { vm.model_effort.as_deref().unwrap_or("") };
+        let eff_text = vm.model_effort.as_deref().unwrap_or("");
         let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
         let model_leading = match vm.model_residency {
             Some(ModelResidency::Hot { .. }) => Some(ButtonLeading::Dot(pal.green)),
@@ -391,18 +401,26 @@ pub(crate) fn render_command_deck_with_pointer(
                 let left_limit = ctl.right() - 6.0 - primary_width(show_keycap) - 8.0;
                 (left_limit - lx - perm_w - space - ws_w_est - space).max(0.0)
             };
-            let mut avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
             let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
+            if compact {
+                // A compact deck starts from its short row and adds the permission label, then the
+                // keycap, only while the model name and the context ruler, which opens hand off,
+                // keep their room.
+                let need = model_base.width(measurer) + LABEL_GAP + full_nm_w + ruler_need;
+                let labeled = perm_spec;
+                let keyboard = show_keycap;
+                perm_spec = if need <= model_space(labeled.width(measurer), false) { labeled } else { perm_base };
+                show_keycap = keyboard && need <= model_space(perm_spec.width(measurer), true);
+            }
+            let mut avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
             let with_effort = if eff_text.is_empty() { model_base } else { model_base.detail(eff_text, pal.fg3) };
             let show_effort = ButtonSpec { text: &vm.model_name, ..with_effort }.width(measurer) + ruler_need <= avail_model_and_ruler;
             let model_base = if show_effort { with_effort } else { model_base };
             // Width of the model button around its name: everything but the name and the gap before it.
             let model_overhead = model_base.width(measurer) + LABEL_GAP;
             let model_need = model_overhead + full_nm_w.min(120.0);
-            if !narrow && !perm_spec.text.is_empty() && model_need > avail_model_and_ruler {
+            if !compact && model_need > avail_model_and_ruler {
                 show_context_ruler = false;
-                perm_spec = perm_base;
-                avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
                 if show_keycap && model_need > avail_model_and_ruler {
                     show_keycap = false;
                     avail_model_and_ruler = model_space(perm_spec.width(measurer), show_keycap);
@@ -411,7 +429,7 @@ pub(crate) fn render_command_deck_with_pointer(
             let ruler_need = if show_context_ruler { RULER_W } else { 0.0 };
             let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
                 (vm.model_name.clone(), full_nm_w)
-            } else if !narrow && model_overhead + full_nm_w <= avail_model_and_ruler {
+            } else if model_overhead + full_nm_w <= avail_model_and_ruler {
                 show_context_ruler = false;
                 (vm.model_name.clone(), full_nm_w)
             } else if show_context_ruler && (avail_model_and_ruler - model_overhead - RULER_W) >= 48.0 {
@@ -421,7 +439,7 @@ pub(crate) fn render_command_deck_with_pointer(
                 (clipped, w)
             } else {
                 show_context_ruler = false;
-                let min_nm = if narrow { 48.0 } else { 0.0 };
+                let min_nm = if compact { 48.0 } else { 0.0 };
                 let max_nm = (avail_model_and_ruler - model_overhead).max(min_nm);
                 let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
                 let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
@@ -429,9 +447,15 @@ pub(crate) fn render_command_deck_with_pointer(
             };
             (model_base, model_overhead, perm_spec, show_context_ruler, show_keycap, shown_model_name, nm_w, tight)
         };
+        // Tight padding wins when it keeps the full name, or keeps the ruler beside it.
         let regular = fit(false);
         let (model_base, model_overhead, fitted_perm, fitted_ruler, fitted_keycap, shown_model_name, nm_w, tight) =
-            if regular.5 == vm.model_name { regular } else { fit(true) };
+            if regular.5 == vm.model_name && regular.3 {
+                regular
+            } else {
+                let tight = fit(true);
+                if regular.5 == vm.model_name && !(tight.5 == vm.model_name && tight.3) { regular } else { tight }
+            };
         perm_spec = fitted_perm;
         show_context_ruler = fitted_ruler;
         show_keycap = fitted_keycap;
@@ -445,12 +469,34 @@ pub(crate) fn render_command_deck_with_pointer(
         lx = mr.right() + control_space(tight_row);
     }
 
+    // A row without model controls gives way in order until it clears the primary button. A wide
+    // row keeps the permission label and drops the ruler, then the keycap. A compact row drops the
+    // permission label and the keycap, then the ruler.
+    if vm.is_team || !vm.show_model_controls {
+        let ws_w = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
+        let fits = |perm: &ButtonSpec<'_>, keycap: bool, ruler: bool| {
+            let ruler_w = if ruler { RULER_W + control_space(tight_row) } else { 0.0 };
+            lx + perm.width(measurer) + control_space(tight_row) + ws_w + ruler_w
+                <= ctl.right() - 6.0 - primary_spec(stopping, keycap).width(measurer) - team_stop - 8.0
+        };
+        if compact {
+            if !fits(&perm_spec, show_keycap, show_context_ruler) {
+                perm_spec = perm_base;
+            }
+            show_keycap = show_keycap && fits(&perm_spec, true, show_context_ruler);
+            show_context_ruler = show_context_ruler && fits(&perm_spec, show_keycap, true);
+        } else {
+            show_context_ruler = show_context_ruler && fits(&perm_spec, show_keycap, true);
+            show_keycap = show_keycap && fits(&perm_spec, true, show_context_ruler);
+        }
+    }
+
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
     let pr = Rect::new(lx, button_y, perm_spec.width(measurer), button_h);
     let mut perm_hit = row_hit("composer:perm_menu", pr, tight_row);
     if vm.wider_project_guards {
         perm_hit = perm_hit.tip("Project guards allow wider access than this preset.", None);
-    } else if !narrow && perm_spec.text.is_empty() && !vm.permission_label.is_empty() {
+    } else if perm_spec.text.is_empty() && !vm.permission_label.is_empty() {
         perm_hit = perm_hit.tip(&vm.permission_label, None);
     }
     perm_spec.render(scene, pal, measurer, pr, Some(perm_hit));
@@ -458,6 +504,8 @@ pub(crate) fn render_command_deck_with_pointer(
         menu_anchor = Some((DeckMenuKind::Permission, pr));
     }
     lx = pr.right() + control_space(tight_row);
+    // Right edge of the last control on the left, which the key hints must clear.
+    let mut left_end = pr.right();
 
     // Launchpad-only Workspace capsule (`In place` / `Worktree`, git workspaces only)
     if show_workspace {
@@ -467,11 +515,13 @@ pub(crate) fn render_command_deck_with_pointer(
             menu_anchor = Some((DeckMenuKind::Workspace, wr));
         }
         lx = wr.right() + 4.0;
+        left_end = wr.right();
     }
 
     if show_context_ruler {
-        // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
+        // `34×4` Context Ruler (hidden when a compact Launchpad shows the workspace chip or a long model name overflows)
         let ruler_btn = Rect::new(lx, button_y, RULER_W, button_h);
+        left_end = ruler_btn.right();
         button_face(scene, pal, ruler_btn, ghost, Some(control_hit("composer:usage_menu", ruler_btn)));
         let r_rect = ruler_btn.centered(34.0, 4.0);
         context_ruler(scene, pal, r_rect, vm.context_fraction, vm.handoff_fraction, vm.handing_off);
@@ -483,7 +533,6 @@ pub(crate) fn render_command_deck_with_pointer(
 
     // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
-    let stopping = vm.running && (!vm.is_team || vm.input_text.trim().is_empty());
     let primary = primary_spec(stopping, show_keycap);
     let sr_w = primary.width(measurer);
     let sr = Rect::new(rx - sr_w, button_y, sr_w, button_h);
@@ -493,14 +542,22 @@ pub(crate) fn render_command_deck_with_pointer(
 
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
         // item is open, `↵` saves it back and `esc` drops the edit.
-        let hints = if vm.queue_editing {
+        let mut hints = if vm.queue_editing {
             vec![("esc".to_owned(), "cancel"), ("↵".to_owned(), "save")]
         } else if vm.queue_only {
             vec![("↵".to_owned(), "queue")]
         } else {
             vec![(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
-        if show_keycap && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
+        let hints_w = |hints: &[(String, &str)]| hints.iter()
+            .map(|(keys, word)| keycap_width(measurer, keys) + 6.0 + measurer.measure_width(word, ui_tm.size, false))
+            .sum::<f32>() + 12.0 * hints.len().saturating_sub(1) as f32;
+        let clears = |hints: &[(String, &str)]| sr.x - 10.0 - hints_w(hints) >= left_end + 8.0;
+        // A short row keeps `↵ steer` alone before it drops the hints.
+        if !clears(&hints) && !vm.queue_editing && !vm.queue_only {
+            hints.remove(0);
+        }
+        if show_keycap && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) && clears(&hints) {
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
                 let kbd_w = keycap_width(measurer, keys);
@@ -689,7 +746,6 @@ mod tests {
             &vm,
             false,
             1_000,
-            false,
         );
         let frame = scene.finish();
         let Some(anchor) = frame.dom_anchors.iter().find(|a| a.id == "vf-composer") else {
@@ -716,11 +772,11 @@ mod tests {
     }
 
     fn render_test_deck_in(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str) -> (vf_gpui::scene::SceneFrame, DeckRender) {
-        render_test_deck_at(input, running, queue_editing, queue_only, coarse, narrow, stage, model_name, 1.0)
+        render_test_deck_at(input, running, queue_editing, queue_only, coarse, narrow, stage, model_name, 1.0, "Ask", &|_| {})
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_test_deck_at(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str, dpr: f32) -> (vf_gpui::scene::SceneFrame, DeckRender) {
+    fn render_test_deck_at(input: &str, running: bool, queue_editing: bool, queue_only: bool, coarse: bool, narrow: bool, stage: Rect, model_name: &str, dpr: f32, permission: &str, tweak: &dyn Fn(&mut DeckViewModel)) -> (vf_gpui::scene::SceneFrame, DeckRender) {
         let pal = Palette2026::for_mode(ThemeMode::Light);
         let pulse = if running {
             PulseState::Decoding {
@@ -739,7 +795,7 @@ mod tests {
             deck_rect.y -= extra;
             deck_rect.h += extra;
         }
-        let vm = DeckViewModel {
+        let mut vm = DeckViewModel {
             pulse,
             keys: Keycaps::default().with_hover(!coarse),
             input_text: input.to_owned(),
@@ -755,7 +811,7 @@ mod tests {
             model_effort: Some("High".to_owned()),
             model_residency: Some(ModelResidency::Cold),
             show_model_controls: true,
-            permission_label: "Ask".to_owned(),
+            permission_label: permission.to_owned(),
             permission_mode: Some(crate::state::PermissionMode::Ask),
             context_fraction: 0.2,
             handoff_fraction: 0.6,
@@ -777,8 +833,9 @@ mod tests {
             queue_only,
             input_extra_h: 0.0,
         };
+        tweak(&mut vm);
         let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), dpr);
-        let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, narrow, coarse);
+        let drawn = render_command_deck_with_pointer(&mut scene, &pal, &FixedMeasurer, stage, deck_rect, 0.0, &vm, false, 1_000, coarse);
         (scene.finish(), drawn)
     }
 
@@ -787,7 +844,7 @@ mod tests {
         let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
         let measure = FixedMeasurer;
         for running in [false, true] {
-            let (frame, _) = render_test_deck_at("keep the timeout", running, false, false, false, false, stage, "Qwen3.8-27B", 2.0);
+            let (frame, _) = render_test_deck_at("keep the timeout", running, false, false, false, false, stage, "Qwen3.8-27B", 2.0, "Ask", &|_| {});
             let primary = if running { "composer:stop" } else { "composer:send" };
             for action in [primary, "composer:model_menu", "composer:perm_menu"] {
                 let hit = frame.hit_regions.iter().find(|h| h.action == action).unwrap_or_else(|| panic!("{action}"));
@@ -859,7 +916,8 @@ mod tests {
             (408.0, false, false, model, true, false, false, false),
             (320.0, false, true, model, true, false, false, false),
             (408.0, true, true, model, true, false, false, false),
-            (438.0, true, true, model, true, false, false, true),
+            // A compact deck keeps the context ruler, which opens hand off, before the permission label.
+            (438.0, true, true, model, true, false, true, false),
             (478.0, true, true, model, true, false, true, true),
             (1048.0, false, true, model, true, true, true, true),
             (788.0, false, true, long_model.as_str(), false, false, true, true),
@@ -885,6 +943,91 @@ mod tests {
             }
             if coarse {
                 assert!(perm.w >= 44.0 && perm.h >= 44.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mouse_deck_shows_the_same_controls_at_800_and_960() {
+        // An 800 px window lays the deck out full bleed. A 960 px window with the rail centers it.
+        for (stage, narrow) in [(Rect::new(0.0, 40.0, 800.0, 860.0), true), (Rect::new(232.0, 40.0, 728.0, 860.0), false)] {
+            for running in [false, true] {
+                let (frame, _) = render_test_deck_in("keep the timeout", running, false, false, false, narrow, stage, "Qwen3.8-27B");
+                let text = texts(&frame);
+                let shown = |label: &str| text.iter().any(|(_, s)| s == label);
+                let keycap = if running { "esc" } else { "↵" };
+                for label in ["Qwen3.8-27B", "High", "Ask", keycap] {
+                    assert!(shown(label), "stage {} running={running}: {label} missing", stage.w);
+                }
+                assert!(frame.hit_regions.iter().any(|h| h.action == "composer:usage_menu"), "stage {}: context ruler", stage.w);
+            }
+        }
+    }
+
+    #[test]
+    fn a_deck_wider_than_compact_keeps_the_permission_label_and_never_overlaps() {
+        let long_model = "long-model-name-".repeat(8);
+        let (mut steer_only, mut both) = (0, 0);
+        for permission in ["Ask", "Full access", "Sandbox auto", "Workspace write"] {
+            for deck_w in (260..=800).step_by(9) {
+                let stage = Rect::new(0.0, 40.0, deck_w as f32 + 20.0, 860.0);
+                for (running, coarse, input, model) in [(false, false, "", long_model.as_str()), (true, false, "", long_model.as_str()),
+                    (true, true, "", long_model.as_str()), (true, false, "keep the timeout", "Qwen3.8-27B")] {
+                    let (frame, _) = render_test_deck_at(input, running, false, false, coarse, true, stage,
+                        model, 1.0, permission, &|_| {});
+                    let deck = Rect::new(10.0, 0.0, deck_w as f32, 900.0);
+                    let label = texts(&frame).iter().any(|(_, s)| s == permission);
+                    if deck.w > COMPACT_DECK_W {
+                        assert!(label, "{permission} at deck {deck_w} running={running} coarse={coarse}");
+                    }
+                    let hit = |action: &str| frame.hit_regions.iter().find(|h| h.action == action).map(|h| h.rect);
+                    let primary = hit(if running { "composer:stop" } else { "composer:send" }).expect("primary");
+                    let row = [hit("composer:attach"), hit("composer:model_menu"), hit("composer:perm_menu"),
+                        hit("composer:usage_menu"), Some(primary)];
+                    let row: Vec<Rect> = row.into_iter().flatten().collect();
+                    for pair in row.windows(2) {
+                        assert!(pair[0].right() <= pair[1].x + 0.01, "{permission} deck {deck_w} coarse={coarse}: {pair:?}");
+                    }
+                    assert!(primary.right() <= deck.right() + 0.01, "deck {deck_w}: {row:?}");
+                    // Key hints start right of the last control on the left, and `⌥↵ queue` never shows alone.
+                    let words = texts(&frame);
+                    let word_x = |word: &str| words.iter().find(|(_, s)| s == word).map(|(x, _)| *x);
+                    if let Some(steer_x) = word_x("steer") {
+                        let left_end = row[..row.len() - 1].iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+                        let hint_left = steer_x - 6.0 - keycap_width(&FixedMeasurer, "↵");
+                        assert!(hint_left >= left_end + 7.99, "deck {deck_w}: hints at {hint_left} over {left_end}");
+                        if word_x("queue").is_some() { both += 1 } else { steer_only += 1 }
+                    } else {
+                        assert!(word_x("queue").is_none(), "deck {deck_w}: queue without steer");
+                    }
+                }
+            }
+        }
+        assert!(steer_only > 0 && both > 0, "the sweep shows both hints and `↵ steer` alone: {steer_only} {both}");
+    }
+
+    #[test]
+    fn a_team_row_gives_way_without_overlap_and_keeps_a_wide_permission_label() {
+        let team = |vm: &mut DeckViewModel| {
+            vm.is_team = true;
+            vm.recipient_label = Some("@implementation-specialist".to_owned());
+            vm.context_popover.window = Some(131_072);
+        };
+        for permission in ["Ask", "Full access", "Workspace write"] {
+            for deck_w in (260..=800).step_by(9) {
+                let stage = Rect::new(0.0, 40.0, deck_w as f32 + 20.0, 860.0);
+                for coarse in [false, true] {
+                    let (frame, _) = render_test_deck_at("steer", true, false, false, coarse, true, stage,
+                        "Qwen3.8-27B", 1.0, permission, &team);
+                    if deck_w as f32 > COMPACT_DECK_W {
+                        assert!(texts(&frame).iter().any(|(_, s)| s == permission), "{permission} at deck {deck_w}");
+                    }
+                    let row: Vec<Rect> = ["team:recipient_menu", "composer:perm_menu", "composer:usage_menu", "team:stop_all", "composer:send"]
+                        .iter().filter_map(|a| frame.hit_regions.iter().find(|h| h.action == *a)).map(|h| h.rect).collect();
+                    for pair in row.windows(2) {
+                        assert!(pair[0].right() <= pair[1].x + 0.01, "{permission} deck {deck_w} coarse={coarse}: {pair:?}");
+                    }
+                }
             }
         }
     }

@@ -431,7 +431,8 @@ pub struct DeferredSplitMenu {
     pub rect: Rect,
     pub approval_id: String,
     pub rule: vf_harness_proto::events::SessionRuleView,
-    pub narrow: bool,
+    /// The menu row shows its keycap, as the approval card's button does.
+    pub keycap: bool,
     pub touch: bool,
 }
 
@@ -3137,14 +3138,13 @@ fn render_stream_card(
             let coarse = fold.coarse_pointer;
             let btn_top_gap = if coarse { 16.0 } else { 12.0 };
             let allow_key = keys.chord("Mod+Enter");
-            let show_keycap = !keys.hide_shortcuts && !narrow;
             let style = ButtonKind::Primary.style().disabled(!armed);
-            let mut allow = ButtonSpec::new(style, "Allow once");
-            if show_keycap {
-                allow = allow.trailing(ButtonTrailing::Keycap(&allow_key));
-            }
-            let allow_w = allow.width(measurer);
             let split_w = if session_rule.is_some() { crate::ui::split_button_tail_width(coarse) } else { 0.0 };
+            let keyed = ButtonSpec::new(style, "Allow once").trailing(ButtonTrailing::Keycap(&allow_key));
+            // The keycap shows wherever a keyboard is, unless the button would not fit the card.
+            let show_keycap = !keys.hide_shortcuts && keyed.width(measurer) + split_w <= box_w;
+            let allow = if show_keycap { keyed } else { ButtonSpec::new(style, "Allow once") };
+            let allow_w = allow.width(measurer);
             let full_allow_w = allow_w + split_w;
             let deny = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny");
             let deny_w = crate::tokens::pointer_size(deny.width(measurer), coarse);
@@ -3243,7 +3243,7 @@ fn render_stream_card(
                         rect: Rect::new(menu_x, menu_y, menu_w, menu_h),
                         approval_id: approval_id.clone(),
                         rule: rule.clone(),
-                        narrow,
+                        keycap: show_keycap,
                         touch,
                     });
                 }
@@ -3274,7 +3274,7 @@ fn render_stream_card(
                 card_data.implement_tooltip = fold.plan_implement_tooltip.clone();
             }
             card_data.armed = card_data.armed && fold.plan_armed;
-            crate::pause_card::render_plan_card(scene, pal, measurer, &card_data, x, y, w, keys, narrow)
+            crate::pause_card::render_plan_card(scene, pal, measurer, &card_data, x, y, w, keys)
         }
         StreamCard::PlanRow(data) => {
             let collapse_key = format!("plan:{}", data.node_id);
@@ -3303,7 +3303,6 @@ fn render_stream_card(
                     y,
                     w,
                     keys,
-                    narrow,
                 )
             } else {
                 let opened = fold.plan_open.contains(&data.node_id);
@@ -3348,7 +3347,7 @@ fn render_stream_card(
             card_data.has_draft = card_data.has_draft || fold.has_draft;
             card_data.armed = card_data.armed && fold.ask_armed;
             crate::pause_card::render_ask_card(
-                scene, pal, measurer, &card_data, x, y, w, narrow, fold.coarse_pointer, !keys.hide_shortcuts,
+                scene, pal, measurer, &card_data, x, y, w, fold.coarse_pointer, !keys.hide_shortcuts,
             )
         }
         StreamCard::AskRow(data) => {
@@ -3541,7 +3540,7 @@ pub(crate) fn render_deferred_split_menu(
     let mono_tm = TypeRole::Mono.metrics();
     let hdr_lbl = "Allow in this session";
     let session_key = keys.chord("Mod+Shift+Enter");
-    let show_keycap = !keys.hide_shortcuts && !menu.narrow;
+    let show_keycap = menu.keycap;
     let kbd2_w = if !show_keycap { 0.0 } else { keycap_width(measurer, &session_key) };
     let row_h = crate::menu::menu_row_height(menu.touch);
 
@@ -4242,7 +4241,7 @@ mod tests {
     fn approval_split_targets_follow_pointer_modality() {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let amber_bg = pal.amber_bg.to_css();
-        for (vw, vh) in [(390.0_f32, 844.0_f32), (640.0, 844.0), (1024.0, 768.0)] {
+        for (vw, vh) in [(390.0_f32, 844.0_f32), (640.0, 844.0), (800.0, 900.0), (1024.0, 768.0)] {
             let narrow = vw < crate::tokens::NARROW_BREAKPOINT;
             for coarse in [true, false] {
                 let mut approval_turn = turn(&[], false);
@@ -4262,14 +4261,19 @@ mod tests {
                 })];
                 let mut fold = StreamFold::default();
                 fold.coarse_pointer = coarse;
+                let keys = Keycaps::default().with_hover(!coarse);
                 let stage = Rect::new(0.0, 44.0, vw, vh - 44.0);
                 let mut scene = SceneBuilder::new(vw, vh, 2.0);
                 render_work_stream(
                     &mut scene, &pal, &Fixed, stage, 0.0, &[approval_turn], None, None,
                     &mut fold, &mut Vec::new(), 0,
-                    narrow, 100.0, false, false, Keycaps::default(), false, None,
+                    narrow, 100.0, false, false, keys, false, None,
                 );
                 let frame = scene.finish();
+                // The keycap follows the keyboard at every width.
+                let chord = keys.chord("Mod+Enter");
+                let keycap = frame.all_commands().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, .. } if *text == chord));
+                assert_eq!(keycap, !coarse, "Allow once keycap at {vw}x{vh} coarse={coarse}");
                 let card = frame.all_commands().find_map(|c| match c {
                     vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *color == amber_bg => Some(*rect),
                     _ => None,

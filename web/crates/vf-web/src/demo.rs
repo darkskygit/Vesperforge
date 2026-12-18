@@ -4146,7 +4146,7 @@ fn render_deck_states_showcase(
             queue_only: false,
             input_extra_h: 0.0,
         };
-        let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
+        let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms);
         y += deck_h + 9.0;
     }
 }

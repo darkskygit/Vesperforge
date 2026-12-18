@@ -730,7 +730,6 @@ pub fn render_workbench_frame(
             &vm,
             false,
             app.now_ms,
-            narrow,
             coarse,
         );
         let slots =
@@ -1079,7 +1078,6 @@ pub fn render_workbench_frame(
             &vm,
             true,
             app.now_ms,
-            narrow,
             coarse,
         );
         let slots = crate::deck_tray::DeckTrayState::slot_rects(
@@ -1194,7 +1192,7 @@ pub fn render_workbench_frame(
         && let Some(confirm) = &app.plugin_views.confirmation
     {
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        crate::dialogs::render_plugin_confirmation(&mut scene, &pal, &measurer, keys, narrow, confirm, &mut plates);
+        crate::dialogs::render_plugin_confirmation(&mut scene, &pal, &measurer, keys, confirm, &mut plates);
     }
 
     // Ring 0: the host menu and, over a security dialog's scrim, its button are drawn after

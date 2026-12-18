@@ -1818,11 +1818,11 @@ fn pointer_modality_no_narrow_touch_size() {
         })
         .filter(|(_, count)| *count > 0)
         .collect();
-    // These two lines fold a control on narrow layouts and keep the pointer size otherwise.
+    // This line folds a control on narrow layouts and keeps the pointer size otherwise.
     assert_exact_counts(
         "touch sizes chosen by narrow layout",
         actual,
-        BTreeMap::from([("stream.rs", 1), ("topbar.rs", 1)]),
+        BTreeMap::from([("stream.rs", 1)]),
     );
 }
 

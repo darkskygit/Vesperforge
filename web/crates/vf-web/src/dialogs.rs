@@ -1756,7 +1756,7 @@ fn format_keeps_summary(policy: &SandboxPolicy) -> String {
 }
 
 pub(crate) fn render_plugin_confirmation(
-    scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps, narrow: bool,
+    scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps,
     confirmation: &crate::app::plugin_pages::Confirmation, plates: &mut crate::ui::surface::Plates,
 ) {
     use crate::{tokens::RectExt, ui};
@@ -1782,12 +1782,15 @@ pub(crate) fn render_plugin_confirmation(
     let cancel = Rect::new(x, y, cancel_w, btn_h);
     ui::button(scene, pal, cancel, ButtonKind::Secondary.style().focused(!confirmation.confirm_focused),
         "Cancel", ButtonHit::new("view:cancel", ""));
-    let chord = (!keys.hide_shortcuts && !narrow).then(|| keys.chord("Mod+Enter"));
-    let mut confirm = ButtonSpec::new(ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
+    let chord = keys.chord("Mod+Enter");
+    let confirm = ButtonSpec::new(ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
         &confirmation.call.label);
-    if let Some(chord) = &chord {
-        confirm = confirm.trailing(ButtonTrailing::Keycap(chord));
-    }
+    let keyed = confirm.trailing(ButtonTrailing::Keycap(&chord));
+    let confirm = if !keys.hide_shortcuts && footer_keeps_keycap(w, 8.0, cancel_w, keyed.width(measure)) {
+        keyed
+    } else {
+        confirm
+    };
     let confirm_w = confirm.width(measure).min(w - cancel_w - 8.0);
     confirm.render(scene, pal, measure, Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, btn_h),
         Some(ButtonHit::new("view:confirm", "")));

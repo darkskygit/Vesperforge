@@ -144,7 +144,6 @@ pub fn render_plan_card(
     y: f32,
     w: f32,
     keys: Keycaps,
-    narrow: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
     let inner_x = x + CARD_PAD_X;
@@ -258,10 +257,15 @@ pub fn render_plan_card(
         let by = card.y + full_h - btn_h - CARD_PAD_Y;
         let mut bx = inner_x;
         let impl_key = keys.chord("Mod+Enter");
-        let mut implement = ButtonSpec::new(ButtonKind::Primary.style().disabled(!data.armed), "Implement");
-        if !keys.hide_shortcuts && !narrow {
-            implement = implement.trailing(ButtonTrailing::Keycap(&impl_key));
-        }
+        let implement = ButtonSpec::new(ButtonKind::Primary.style().disabled(!data.armed), "Implement");
+        let revise = ButtonSpec::new(ButtonKind::Secondary.style(), "Revise");
+        let keyed = implement.trailing(ButtonTrailing::Keycap(&impl_key));
+        // The keycap shows wherever a keyboard is, unless the two buttons would not fit the card.
+        let implement = if !keys.hide_shortcuts && keyed.width(measurer) + 8.0 + revise.width(measurer) <= inner_w {
+            keyed
+        } else {
+            implement
+        };
         let impl_r = Rect::new(bx, by, implement.width(measurer), 28.0);
         let mut action = ButtonHit::new("plan:implement", data.node_id.to_string());
         if let Some(tip) = &data.implement_tooltip {
@@ -270,7 +274,6 @@ pub fn render_plan_card(
         implement.render(scene, pal, measurer, impl_r, Some(action));
         bx = impl_r.right() + 8.0;
 
-        let revise = ButtonSpec::new(ButtonKind::Secondary.style(), "Revise");
         let rev_r = Rect::new(bx, by, revise.width(measurer), 28.0);
         revise.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("plan:revise", data.node_id.to_string())));
 
@@ -327,7 +330,6 @@ pub fn render_ask_card(
     x: f32,
     y: f32,
     w: f32,
-    narrow: bool,
     coarse: bool,
     can_hover: bool,
 ) -> f32 {
@@ -335,7 +337,7 @@ pub fn render_ask_card(
     let touch = coarse;
     let base_row_h = if touch { 44.0 } else { 32.0 };
     let two_line_row_h = if touch { 56.0 } else { 50.0 };
-    let show_keycap = can_hover && !narrow;
+    let show_keycap = can_hover;
 
     let title_tm = TypeRole::Title.metrics();
     let inner_x = x + CARD_PAD_X;
@@ -748,7 +750,7 @@ mod tests {
                     has_draft: false,
                 };
                 let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
-                let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, false, can_hover);
+                let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, can_hover);
                 let frame = scene.finish();
                 let (label_x, label_y, _) = text_at(&frame, "Label").expect("label");
                 let (detail_x, detail_y, detail) = text_at(&frame, "Deta").expect("detail");
@@ -798,7 +800,7 @@ mod tests {
             has_draft: false,
         };
         let mut scene = SceneBuilder::new(600.0, 400.0, 1.0);
-        render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, false, true);
+        render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, true);
         let frame = scene.finish();
         let (_, label_y, _) = text_at(&frame, "Target").expect("label");
         let (detail_x, detail_y, detail) = text_at(&frame, "v2").expect("short detail should render");

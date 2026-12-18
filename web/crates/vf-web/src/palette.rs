@@ -11,7 +11,7 @@ use vf_harness_proto::search::{SearchHitKind, SearchHitView, SearchIndexStatus, 
 use vf_harness_proto::tree::NodeKind;
 
 use crate::tokens::{
-    HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
+    HAIRLINE, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
     format_relative_time, truncate_end,
 };
 use crate::ui::{KEYCAP_H, Keycaps, MetaOverflow, block_hits, hit, match_label, match_spans, meta_row};
@@ -784,7 +784,7 @@ pub(crate) fn render_omni_palette(
 
             match prow {
                 PaletteRow::Local(m) => draw_local_row(scene, pal, measurer, m, row, is_sel, query, (!keys.hide_shortcuts).then_some(warm_key.as_str())),
-                PaletteRow::Message(hit) => draw_message_row(scene, pal, measurer, hit, row, vw < NARROW_BREAKPOINT, list.wall_ms),
+                PaletteRow::Message(hit) => draw_message_row(scene, pal, measurer, hit, row, pal_w <= crate::deck::COMPACT_DECK_W, list.wall_ms),
             }
 
             scene.push_hit(HitRegion {
