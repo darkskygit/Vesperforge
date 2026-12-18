@@ -1243,10 +1243,10 @@ allowlisted files. Builds that enable `embed-web`, including harness
 at compile time.
 
 ```sh
-cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --profile wasm-release-size --locked
+cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
 assets=$(mktemp -d)
 wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir "$assets/bindgen" \
-  web/target/wasm32-unknown-unknown/wasm-release-size/vf_web.wasm
+  web/target/wasm32-unknown-unknown/release/vf_web.wasm
 tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
 MACOSX_DEPLOYMENT_TARGET=26.2 \
 VF_HARNESS_EMBED_WEB_DIR="$assets/stage" \
