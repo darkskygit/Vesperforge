@@ -259,11 +259,11 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
     const auto decode = run(0, m, true);
     mx::eval({simd, prefill, verify, one, decode});
     equal_bits(one.data<Bf>(), singles[0].data<Bf>(), row_size, "single row always decodes");
-    equal_bits(verify.data<Bf>(), prefill.data<Bf>(), prefill.size(), "verify uses the prefill route");
+    equal_bits(verify.data<Bf>(), decode.data<Bf>(), decode.size(), "verify_nax stays on exact decode route");
     const auto simd_error = rel_l2(simd, decode), prefill_error = rel_l2(prefill, decode);
     require(simd_error < 0.01 && prefill_error < 0.01, "prefill relative L2 error");
-    const auto expected_nax = mx::metal::is_nax_available() ? 4u : 0u;
-    require(gpu::nax_launches - before == expected_nax, "prefill and verify NAX launch counts");
+    const auto expected_nax = mx::metal::is_nax_available() ? 2u : 0u;
+    require(gpu::nax_launches - before == expected_nax, "only non-exact prefill launches NAX");
     std::cout << "PASS code=" << static_cast<int>(gu) << '/' << static_cast<int>(dn)
               << " K=" << hidden << " inter=" << inter << " shared_gu_isign=" << shared
               << " exact=" << (full_widths ? "1..32,33,64,128" : "1,2,5,13")
@@ -448,6 +448,79 @@ void check_prefill_model() {
     std::cout << "PASS five-row auto and exact bit parity, explicit Trellis GEMM prefill\n";
 }
 
+void check_decode_union() {
+    constexpr int hidden = 256, inter = 256, k_topk = 6, k_experts = 128;
+    constexpr int widths[] = {2, 4, 5, 6, 8, 12, 16, 20};
+    constexpr TrellisCode all_codes[] = {
+        TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3,
+        TrellisCode::T3p5, TrellisCode::T4, TrellisCode::T5, TrellisCode::T6,
+    };
+    std::mt19937 rng(9001);
+    for (int ci = 0; ci < 7; ++ci) {
+        const TrellisCode gu_code = all_codes[ci];
+        const TrellisCode dn_code = all_codes[(ci + 3) % 7];
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "ubank.gate_up_proj", gu_code, 2 * inter, hidden, 256, k_experts, shared, rng);
+            add_projection(weights, "ubank.down_proj", dn_code, hidden, inter, 256, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("ubank");
+
+            const int max_m = 20;
+            std::vector<Bf> xs(size_t(max_m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+            std::vector<float> ws(size_t(max_m) * k_topk);
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+            const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
+            const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
+
+            const auto test_pattern = [&](int m, const char* name, const std::vector<uint32_t>& ids_vec) {
+                const Array x = mx::slice(x_all, {0, 0}, {m, hidden});
+                const Array rw = mx::slice(w_all, {0, 0}, {m, k_topk});
+                const Array ix(ids_vec.data(), {m, k_topk}, mx::uint32);
+                const auto before_nax = gpu::nax_launches;
+                const auto ref_out = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
+                                                 {m, k_topk, hidden});
+                const auto uni_out = mx::reshape(gpu::trellis_moe_decode_union(bank, x, ix, rw, limit),
+                                                 {m, k_topk, hidden});
+                const auto ver_out = gpu::forward_routed(bank, x, ix, rw, limit, true, true);
+                mx::eval({ref_out, uni_out, ver_out});
+                require(gpu::nax_launches == before_nax,
+                        std::string("union/verify_nax must not launch NAX prefill: ") + name);
+                const std::string tag = "union code=" + std::to_string(static_cast<int>(gu_code)) + "/" +
+                                        std::to_string(static_cast<int>(dn_code)) +
+                                        " shared=" + std::to_string(shared) +
+                                        " m=" + std::to_string(m) + " " + name;
+                equal_bits(uni_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), tag);
+                equal_bits(ver_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), tag + " verify_nax");
+            };
+
+            for (const int m : widths) {
+                // Zero overlap: every route hits a distinct expert.
+                std::vector<uint32_t> zero_ov(size_t(m) * k_topk);
+                for (int i = 0; i < m * k_topk; ++i) zero_ov[i] = uint32_t(i % k_experts);
+                test_pattern(m, "zero-overlap", zero_ov);
+
+                // High overlap: realistic clustered routing across 10 hot experts.
+                std::vector<uint32_t> high_ov(size_t(m) * k_topk);
+                for (int r = 0; r < m; ++r) {
+                    for (int s = 0; s < k_topk; ++s) {
+                        high_ov[r * k_topk + s] = uint32_t((r + s * 3) % 10);
+                    }
+                }
+                test_pattern(m, "high-overlap", high_ov);
+
+                // Full overlap: every route (including duplicate slots in one row) hits one expert.
+                if (m == 4 || m == 6 || m == 16) {
+                    std::vector<uint32_t> full_ov(size_t(m) * k_topk, 7u);
+                    test_pattern(m, "full-overlap", full_ov);
+                }
+            }
+        }
+    }
+    std::cout << "PASS decode_union 0-ULP across all 7 codes, M={2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
+}
+
 } // namespace
 
 int main() {
@@ -456,6 +529,7 @@ int main() {
         check_bank(TrellisCode::T2, TrellisCode::T2p5, 256, 256, 256, 256, true, true);
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
+        check_decode_union();
         check_poisoned_padding();
         check_prefill_model();
         mx::synchronize();
