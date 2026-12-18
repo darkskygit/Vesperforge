@@ -25,13 +25,23 @@ const NODE_ICON_GAP: f32 = 6.0;
 const TITLE_READOUT_GAP: f32 = 8.0;
 /// Clear space between a line of text and the full width button under it in the stacked footer.
 const STACKED_BUTTON_GAP: f32 = 8.0;
-/// A panel narrower than this stacks its header and footer. A stage narrower than this gets a sheet that fills it.
+/// A stage narrower than this gets a sheet that fills it and stacks its header and footer.
 const STACK_BELOW: f32 = 560.0;
+/// Inset of the footer content from each panel edge.
+const FOOTER_PAD: f32 = 12.0;
+/// Clear space between the turns line and the switches on a one row footer.
+const FOOTER_TEXT_GAP: f32 = 8.0;
+/// Slots of the switches on a one row footer. A switch draws 4 narrower than its slot.
+const RESTORE_SLOT_W: f32 = 144.0;
+const CONFLICT_SLOT_W: f32 = 184.0;
+const SUMMARY_SLOT_W: f32 = 144.0;
+const SLOT_GAP: f32 = 4.0;
+const SUMMARY_LABEL: &str = "Carry a summary";
 /// The floating panel keeps 24 clear of each stage edge.
 const FLOAT_INSET: f32 = 24.0;
 const FLOAT_MAX_W: f32 = 720.0;
 
-/// The navigator fills the stage as a sheet when a floating panel would have to stack anyway.
+/// The navigator fills the stage as a sheet on a stage too narrow for a floating panel.
 pub(crate) fn fills_stage(stage: Rect) -> bool {
     stage.w < STACK_BELOW
 }
@@ -106,12 +116,11 @@ pub(crate) fn render(
     let (vw, vh, _) = app.last_viewport;
     let sheet = fills_stage(stage);
     let (x, width) = panel_span(stage);
-    let stacked = width < STACK_BELOW;
     let touch = app.modality.coarse_pointer;
     let row_h = pointer_size(30.0, touch);
     let stacked_switch_h = pointer_size(32.0, touch);
     let stacked_btn_h = pointer_size(crate::ui::button::ButtonSize::Regular.height(), touch);
-    let header_h = if stacked { 88.0 } else { HEADER_ROW_H };
+    let header_h = if sheet { 88.0 } else { HEADER_ROW_H };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
     let stale = panel.previewing || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
@@ -119,6 +128,12 @@ pub(crate) fn render(
     let files = preview.is_some_and(|p| p.restore_files > 0);
     let summary = preview.is_some_and(|p| p.leaves_has_reply);
     let other_files = preview.is_some_and(|p| p.other_line_modified_files);
+    let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+    let parts = preview.filter(|_| footer).map(|p| footer_parts(app, p, keys));
+    let commit_style = ButtonKind::Primary.style().disabled(running || saving);
+    let stacked = sheet || parts.as_ref().is_some_and(|parts| {
+        !footer_row_fits(&measurer, width, parts, ButtonSpec::new(commit_style, &parts.action).width(&measurer))
+    });
     let footer_h = if !footer { 0.0 } else if stacked {
         // The turns line, the switch rows from 28 down, the note on other line files 5 below them,
         // then the commit button and 6 under it; switch and button heights follow pointer modality.
@@ -166,15 +181,14 @@ pub(crate) fn render(
         scene.icon(IconId::X, close.centered(16.0, 16.0), pal.fg2, ICON_STROKE);
     }
     hit(scene, close, "nav:close", "button");
-    let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
     let tabs_w = segmented_width_for_pointer(&measurer, &tabs.map(|(label, _)| label), touch);
-    let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
+    let tabs_right = if sheet { x + 12.0 + tabs_w } else { close.x - 10.0 };
     let surface = if sheet { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
-    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { HEADER_ROW_H * 0.5 },
+    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if sheet { 66.0 } else { HEADER_ROW_H * 0.5 },
         &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
-        let end = if stacked { close.x } else { tabs_right - tabs_w };
+        let end = if sheet { close.x } else { tabs_right - tabs_w };
         let input_h = pointer_size(32.0, touch);
         let input_x = search_x + search_icon + 12.0;
         let mut anchor = DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
@@ -306,7 +320,7 @@ pub(crate) fn render(
                 crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - chip_h * 0.5, w, chip_h), &value, emphasized, tm);
                 right -= 5.0;
             }
-            if selected && !stacked && row.time > 0 {
+            if selected && !sheet && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
                 right -= 45.0;
                 meta_text(scene, right, cy - ui_lh * 0.5, &time, pal.fg3, 42.0);
@@ -351,62 +365,39 @@ pub(crate) fn render(
             hit(scene, r, action, panel.selected.unwrap_or_default().to_string());
         }
     }
-    if let Some(p) = preview.filter(|_| footer) {
+    if let Some(parts) = parts {
         let top = rect.bottom() - footer_h;
         let alpha = if stale { 0.45 } else { 1.0 };
         scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, HAIRLINE);
-        let turns = match (p.leaves_turns, p.joins_other_line) {
-            (0, false) => {
-                let mut abandoned = app.state.active_branch_path().into_iter()
-                    .skip_while(|node| p.effective_head_node_id.is_some_and(|id| node.id != id))
-                    .skip(usize::from(p.effective_head_node_id.is_some()))
-                    .filter(|node| !matches!(node.kind, NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch)).peekable();
-                let only_summary = abandoned.peek().is_some()
-                    && abandoned.all(|node| matches!(node.kind, NodeKind::Summary | NodeKind::Compaction));
-                if only_summary { "Leaves the summary" } else { "Leaves the rest of this turn" }.to_owned()
-            }
-            (0, true) => "Switches line".to_owned(),
-            (n, joins) => format!("Leaves {n} {}{}", if n == 1 { "turn" } else { "turns" },
-                if joins { ", joins another line" } else { "" }),
-        };
-        let label = if p.joins_other_line { "Switch" } else { "Rewind" };
-        let action = if stacked { label.to_owned() } else { format!("{label} ↵") };
-        let style = ButtonKind::Primary.style().disabled(running || saving);
-        let commit_btn = ButtonSpec::new(style, &action);
-        let footer_pad = 12.0;
+        let commit_btn = ButtonSpec::new(commit_style, &parts.action);
         let footer_row_h = 40.0;
         let ui_lh = TypeRole::Ui.metrics().line_height;
         let button = if stacked {
-            Rect::new(x + footer_pad, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * footer_pad, stacked_btn_h)
+            Rect::new(x + FOOTER_PAD, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * FOOTER_PAD, stacked_btn_h)
         } else {
             let btn_h = crate::ui::button::ButtonSize::Regular.height();
             let btn_w = commit_btn.width(&measurer);
-            Rect::new(rect.right() - footer_pad - btn_w, top + (footer_row_h - btn_h) * 0.5, btn_w, btn_h)
+            Rect::new(rect.right() - FOOTER_PAD - btn_w, top + (footer_row_h - btn_h) * 0.5, btn_w, btn_h)
         };
         let mut control_y = top + if stacked { 28.0 } else { 0.0 };
-        let restore_w = if p.conflicted_files > 0 { 184.0 } else { 144.0 };
-        let need = if files { restore_w } else { 0.0 } + if summary { 144.0 } else { 0.0 };
-        let left_w = if stacked { width - 2.0 * footer_pad } else { (button.x - x - footer_pad - 8.0 - need).max(24.0) };
-        let turns = truncate_end(&measurer, &turns, TypeRole::Ui.metrics().size, false, left_w);
-        text(scene, x + footer_pad, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
-        let mut control_x = if stacked { x + footer_pad } else { button.x - need };
-        if files {
-            let text = if p.conflicted_files > 0 {
-                format!("{} {} changed since", p.conflicted_files, if p.conflicted_files == 1 { "file" } else { "files" })
-            }
-                else { format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }) };
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * footer_pad } else { restore_w - 4.0 },
-                if stacked { stacked_switch_h } else { footer_row_h }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
-            if stacked { control_y += stacked_switch_h; } else { control_x += restore_w; }
+        let need = parts.switches_w();
+        let left_w = if stacked { width - 2.0 * FOOTER_PAD } else { (button.x - x - FOOTER_PAD - FOOTER_TEXT_GAP - need).max(24.0) };
+        let turns = truncate_end(&measurer, &parts.turns, TypeRole::Ui.metrics().size, false, left_w);
+        text(scene, x + FOOTER_PAD, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
+        let mut control_x = if stacked { x + FOOTER_PAD } else { button.x - need };
+        if let Some((label, slot)) = parts.restore.as_ref() {
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * FOOTER_PAD } else { slot - SLOT_GAP },
+                if stacked { stacked_switch_h } else { footer_row_h }), "nav:restore", label, panel.restore_files, parts.conflict, alpha);
+            if stacked { control_y += stacked_switch_h; } else { control_x += slot; }
         }
-        if summary {
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { stacked_switch_h } else { footer_row_h }),
-                "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
+        if parts.summary {
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, SUMMARY_SLOT_W - SLOT_GAP, if stacked { stacked_switch_h } else { footer_row_h }),
+                "nav:summary", SUMMARY_LABEL, panel.carry_summary, false, alpha);
         }
         if other_files {
             let note_y = button.y - STACKED_BUTTON_GAP - ui_lh;
-            text(scene, x + footer_pad, if stacked { note_y } else { top + 38.0 },
-                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * footer_pad);
+            text(scene, x + FOOTER_PAD, if stacked { note_y } else { top + 38.0 },
+                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * FOOTER_PAD);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
@@ -423,14 +414,76 @@ pub(crate) fn render(
 fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, r: Rect, action: &str, label: &str, on: bool, conflict: bool, alpha: f32) {
     let cy = r.y + r.h * 0.5;
     switch(scene, pal, surface, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 }, alpha);
-    let mut offset = SWITCH_W + 5.0;
     if conflict {
-        let warn = 12.0;
-        scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - warn * 0.5, warn, warn), pal.amber.faded(alpha), ICON_STROKE);
-        offset += warn + 4.0;
+        let x = r.x + SWITCH_W + SWITCH_LABEL_GAP;
+        scene.icon(IconId::Warning, Rect::new(x, cy - WARN_ICON * 0.5, WARN_ICON, WARN_ICON), pal.amber.faded(alpha), ICON_STROKE);
     }
+    let offset = toggle_label_x(conflict);
     text(scene, r.x + offset, cy - TypeRole::Ui.metrics().line_height * 0.5, label, pal.fg2.faded(alpha), r.w - offset);
     hit(scene, r, action, "");
+}
+
+const SWITCH_LABEL_GAP: f32 = 5.0;
+const WARN_ICON: f32 = 12.0;
+
+/// Where a switch label starts, measured from the switch's left edge.
+fn toggle_label_x(conflict: bool) -> f32 {
+    SWITCH_W + SWITCH_LABEL_GAP + if conflict { WARN_ICON + 4.0 } else { 0.0 }
+}
+
+/// The footer's words, decided before its layout so the layout can measure them.
+struct FooterParts {
+    turns: String,
+    /// The file restore switch label and its one row slot.
+    restore: Option<(String, f32)>,
+    conflict: bool,
+    summary: bool,
+    action: String,
+}
+
+impl FooterParts {
+    /// Width the switches take on a one row footer.
+    fn switches_w(&self) -> f32 {
+        self.restore.as_ref().map_or(0.0, |(_, slot)| *slot) + if self.summary { SUMMARY_SLOT_W } else { 0.0 }
+    }
+}
+
+fn footer_parts(app: &VfWebApp, p: &vf_harness_proto::tree::TreeNavigatePreview, keys: Keycaps) -> FooterParts {
+    let turns = match (p.leaves_turns, p.joins_other_line) {
+        (0, false) => {
+            let mut abandoned = app.state.active_branch_path().into_iter()
+                .skip_while(|node| p.effective_head_node_id.is_some_and(|id| node.id != id))
+                .skip(usize::from(p.effective_head_node_id.is_some()))
+                .filter(|node| !matches!(node.kind, NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch)).peekable();
+            let only_summary = abandoned.peek().is_some()
+                && abandoned.all(|node| matches!(node.kind, NodeKind::Summary | NodeKind::Compaction));
+            if only_summary { "Leaves the summary" } else { "Leaves the rest of this turn" }.to_owned()
+        }
+        (0, true) => "Switches line".to_owned(),
+        (n, joins) => format!("Leaves {n} {}{}", if n == 1 { "turn" } else { "turns" },
+            if joins { ", joins another line" } else { "" }),
+    };
+    let conflict = p.conflicted_files > 0;
+    let restore = (p.restore_files > 0).then(|| if conflict {
+        (format!("{} {} changed since", p.conflicted_files, if p.conflicted_files == 1 { "file" } else { "files" }), CONFLICT_SLOT_W)
+    } else {
+        (format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }), RESTORE_SLOT_W)
+    });
+    let label = if p.joins_other_line { "Switch" } else { "Rewind" };
+    // The return key shows wherever the pointer can hover, on one row or stacked.
+    let action = if keys.hide_shortcuts { label.to_owned() } else { format!("{label} ↵") };
+    FooterParts { turns, restore, conflict, summary: p.leaves_has_reply, action }
+}
+
+/// A floating footer keeps one row when the turns line and every switch label show in full beside the commit button.
+fn footer_row_fits(measurer: &dyn TextMeasurer, width: f32, parts: &FooterParts, button_w: f32) -> bool {
+    let tm = TypeRole::Ui.metrics();
+    let measure = |value: &str| measurer.measure_width(value, tm.size, tm.mono);
+    let label_fits = |label: &str, slot: f32, conflict: bool| toggle_label_x(conflict) + measure(label) <= slot - SLOT_GAP;
+    let turns_w = width - 2.0 * FOOTER_PAD - button_w - FOOTER_TEXT_GAP - parts.switches_w();
+    measure(&parts.turns) <= turns_w
+        && parts.restore.as_ref().is_none_or(|(label, slot)| label_fits(label, *slot, parts.conflict))
+        && (!parts.summary || label_fits(SUMMARY_LABEL, SUMMARY_SLOT_W, false))
 }
 
 fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32, tm: TypeMetrics) -> (String, f32) {
@@ -461,26 +514,24 @@ mod tests {
     }
 
     #[test]
-    fn panel_stays_inside_its_stage_and_stacks_only_when_narrower_than_560() {
-        // Stage widths of a phone, an 800 window beside a docked rail, the first float that keeps one row,
+    fn panel_stays_inside_its_stage_and_fills_it_only_when_narrower_than_560() {
+        // Stage widths of a phone, an 800 window beside a docked rail, a wider float,
         // an 800 window with the rail closed and a 1440 window beside the rail.
-        for (stage_x, stage_w, sheet, width, stacked) in [
-            (0.0, 390.0, true, 390.0, true),
-            (232.0, 568.0, false, 520.0, true),
-            (232.0, 616.0, false, 568.0, false),
-            (0.0, 800.0, false, 720.0, false),
-            (232.0, 1208.0, false, 720.0, false),
+        for (stage_x, stage_w, sheet, width) in [
+            (0.0, 390.0, true, 390.0),
+            (232.0, 568.0, false, 520.0),
+            (232.0, 616.0, false, 568.0),
+            (0.0, 800.0, false, 720.0),
+            (232.0, 1208.0, false, 720.0),
         ] {
             let stage = Rect::new(stage_x, 44.0, stage_w, 800.0);
             let (x, w) = panel_span(stage);
             assert_eq!(fills_stage(stage), sheet, "stage {stage_w}");
             assert_eq!(w, width, "stage {stage_w}");
-            assert_eq!(w < STACK_BELOW, stacked, "stage {stage_w}");
             assert!(x >= stage.x && x + w <= stage.right(), "stage {stage_w}: panel {x}+{w}");
         }
-        // The sheet and the float meet without a jump in stacking.
         let edge = Rect::new(0.0, 44.0, STACK_BELOW, 800.0);
-        assert!(!fills_stage(edge) && panel_span(edge).1 < STACK_BELOW);
+        assert!(!fills_stage(edge));
         assert!(fills_stage(Rect { w: STACK_BELOW - 1.0, ..edge }));
     }
 }
@@ -557,13 +608,10 @@ mod geometry_tests {
 
         let (_, docked) = tree_frame("tree-rewind-other-line", 800.0, 900.0);
         let rail = hit(&docked, "rail:bg");
-        let panel = hit(&docked, "nav:panel");
         assert!(rail.w > 0.0 && rail.x == 0.0, "the rail docks at 800");
         for region in docked.hit_regions.iter().filter(|h| h.id.starts_with("nav:") && h.id != "nav:scrim") {
             assert!(region.rect.x >= rail.right() && region.rect.right() <= 800.0, "{} at {:?} enters the rail", region.id, region.rect);
         }
-        let commit = hit(&docked, "nav:commit");
-        assert_eq!(commit.w, panel.w - 24.0, "a {} panel stacks its footer", panel.w);
 
         let mut app = VfWebApp::new(ThemeMode::Light, false);
         app.set_reduced_motion(true);
@@ -575,6 +623,72 @@ mod geometry_tests {
         assert_eq!((panel.x, panel.w), (40.0, 720.0));
         let commit = hit(&closed, "nav:commit");
         assert!(commit.right() == panel.right() - 12.0 && commit.w < panel.w * 0.5, "a 720 panel keeps one footer row");
+    }
+
+    fn has_text(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> bool {
+        texts(frame).iter().any(|(_, _, t)| t == needle)
+    }
+
+    fn docked_frame(app: &mut VfWebApp) -> vf_gpui::scene::SceneFrame {
+        let _ = app.render_frame(800.0, 900.0, 2.0);
+        app.render_frame(800.0, 900.0, 2.0).scene
+    }
+
+    #[test]
+    fn docked_footer_keeps_one_row_until_its_switches_crowd_the_turns_line() {
+        let (mut app, frame) = tree_frame("tree-rewind-other-line", 800.0, 900.0);
+        let panel = hit(&frame, "nav:panel");
+        assert_eq!(panel.w, 520.0, "the rail docks at 800");
+        let commit = hit(&frame, "nav:commit");
+        assert!(commit.w < panel.w * 0.5 && commit.right() == panel.right() - FOOTER_PAD, "one footer row: {commit:?}");
+        assert!(has_text(&frame, "Rewind ↵") && has_text(&frame, "Leaves 1 turn"));
+        // The note on other line files sits under the one row, as on a 720 panel.
+        let note = text_y(&frame, "Files from the other line are not reapplied.");
+        assert!(note > commit.bottom() && note < panel.bottom(), "note {note} under the footer row");
+
+        // Two switches and a conflict leave the turns line no room, so the footer stacks.
+        let preview = app.tree_nav.open.as_mut().and_then(|p| p.preview.as_mut()).expect("preview");
+        preview.leaves_has_reply = true;
+        preview.conflicted_files = 1;
+        let crowded = docked_frame(&mut app);
+        let panel = hit(&crowded, "nav:panel");
+        assert_eq!(hit(&crowded, "nav:commit").w, panel.w - 2.0 * FOOTER_PAD, "a crowded footer stacks");
+        assert!(has_text(&crowded, "Rewind ↵"), "a pointer that hovers keeps the return key on a stacked footer");
+
+        app.set_input_modality(crate::state::InputModality { can_hover: false, ..app.modality });
+        let no_hover = docked_frame(&mut app);
+        assert!(has_text(&no_hover, "Rewind") && !has_text(&no_hover, "Rewind ↵"), "no return key without hover");
+    }
+
+    #[test]
+    fn floating_header_keeps_one_row_with_search_filter_and_close_apart() {
+        // From the narrowest float (a 560 stage) up, with the rail closed so the stage is the window.
+        for vw in [560.0, 600.0, 640.0, 720.0, 768.0, 1440.0] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state("tree-rewind-other-line");
+            app.rail_open_override = Some(false);
+            let _ = app.render_frame(vw, 900.0, 2.0);
+            let frame = app.render_frame(vw, 900.0, 2.0).scene;
+            let panel = hit(&frame, "nav:panel");
+            if vw == STACK_BELOW { assert_eq!(panel.w, STACK_BELOW - 2.0 * FLOAT_INSET, "the narrowest float"); }
+            let close = frame.hit_regions.iter().find(|h| h.action == "nav:close" && h.id != "nav:scrim").map(|h| h.rect).expect("close");
+            let search = frame.dom_anchors.iter().find(|a| a.id == "vf-tree-search").map(|a| a.rect).expect("search");
+            let filters: Vec<Rect> = frame.hit_regions.iter().filter(|h| h.action == "nav:filter").map(|h| h.rect).collect();
+            assert_eq!(filters.len(), 3, "{vw}");
+            let header = Rect::new(panel.x, panel.y, panel.w, HEADER_ROW_H);
+            let overlaps = |a: Rect, b: Rect| a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
+            for (name, r) in filters.iter().map(|r| ("filter", *r)).chain([("close", close), ("search", search)]) {
+                assert!(r.x >= header.x && r.right() <= header.right() && r.y >= header.y && r.bottom() <= header.bottom(),
+                    "{vw}: {name} {r:?} leaves the header row {header:?}");
+            }
+            for filter in &filters {
+                assert!(!overlaps(*filter, close) && !overlaps(*filter, search), "{vw}: filter {filter:?} meets search {search:?} or close {close:?}");
+            }
+            assert!(!overlaps(search, close), "{vw}");
+            // The search input starts after its icon.
+            assert!(search.x >= panel.x + 28.0 && search.w > 0.0, "{vw}: search {search:?}");
+        }
     }
 
     #[test]
