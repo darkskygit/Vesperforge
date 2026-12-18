@@ -351,7 +351,9 @@ oMLX Lightning).
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 230.6 | 15.9 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
 | M6 (16 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 13.5 | 4.7 |
+| M6 (16 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 157.4 | 7.7 |
 | M6 (16 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 75.7 | 4.7 |
+| M6 (16 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 263.0 | 7.8 |
 <!-- /benchmarks:images -->
 
 All rows run the release binaries with default flags (`--precision auto`) and

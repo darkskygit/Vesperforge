@@ -340,7 +340,7 @@ export function compareDottedVersions(one, other) {
   return left[3] === right[3] ? 0 : left[3] < right[3] ? -1 : 1;
 }
 
-function compareBuildVersions(one, other) {
+export function compareBuildVersions(one, other) {
   const left = BigInt(one.slice(1));
   const right = BigInt(other.slice(1));
   return left === right ? 0 : left < right ? -1 : 1;

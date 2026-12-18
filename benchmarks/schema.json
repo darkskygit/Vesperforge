@@ -1101,6 +1101,9 @@
         },
         {
           "$ref": "#/$defs/externalCell"
+        },
+        {
+          "$ref": "#/$defs/externalImageCell"
         }
       ]
     },
@@ -1342,6 +1345,244 @@
           "allOf": [
             {
               "$ref": "#/$defs/externalEvidence"
+            },
+            {
+              "type": "object",
+              "required": [
+                "source",
+                "cellDigest"
+              ]
+            }
+          ]
+        },
+        "abortReason": {
+          "enum": [
+            "memory_guard",
+            "swap_guard"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "engineVersion",
+        "checkpoint",
+        "provenance"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "ok"
+            },
+            "abortReason": false,
+            "memory": false,
+            "provenance": {
+              "type": "object",
+              "properties": {
+                "benchGuardOk": {
+                  "const": true
+                }
+              }
+            }
+          },
+          "required": [
+            "metrics"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "aborted"
+            },
+            "metrics": false,
+            "provenance": {
+              "type": "object",
+              "properties": {
+                "benchGuardOk": {
+                  "const": false
+                }
+              }
+            }
+          },
+          "required": [
+            "abortReason",
+            "memory"
+          ]
+        }
+      ]
+    },
+    "externalImageVersion": {
+      "type": "string",
+      "pattern": "^(?:(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:rc(?:0|[1-9][0-9]*))?|b(?:0|[1-9][0-9]*)|master-[1-9][0-9]*-[0-9a-f]{7,40})$"
+    },
+    "externalImageEvidence": {
+      "type": "object",
+      "properties": {
+        "artifactSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "modelSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "configSha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "measuredAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$"
+        },
+        "wallNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "peakBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "benchGuardOk": {
+          "type": "boolean"
+        },
+        "swapDeltaMib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "generationNs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "const": "external"
+        },
+        "cellDigest": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "required": [
+        "artifactSha256",
+        "modelSha256",
+        "configSha256",
+        "measuredAt",
+        "wallNs",
+        "peakBytes",
+        "benchGuardOk",
+        "swapDeltaMib"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "benchGuardOk": {
+              "const": true
+            },
+            "swapDeltaMib": {
+              "const": 0
+            }
+          },
+          "required": [
+            "generationNs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "benchGuardOk": {
+              "const": false
+            },
+            "generationNs": false
+          }
+        }
+      ]
+    },
+    "externalImageReceipt": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "externalImage"
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "series": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
+        },
+        "engineVersion": {
+          "$ref": "#/$defs/externalImageVersion"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/publicCheckpoint"
+        },
+        "streams": {
+          "const": 1
+        },
+        "stop": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*×[1-9][0-9]*$"
+        },
+        "evidence": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/externalImageEvidence"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "source": false,
+                "cellDigest": false
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "machine",
+        "model",
+        "series",
+        "engineVersion",
+        "checkpoint",
+        "streams",
+        "stop",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "externalImageCell": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "aborted"
+          ]
+        },
+        "engineVersion": {
+          "$ref": "#/$defs/externalImageVersion"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/publicCheckpoint"
+        },
+        "metrics": {
+          "$ref": "#/$defs/imageMetrics"
+        },
+        "memory": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "provenance": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/externalImageEvidence"
             },
             {
               "type": "object",

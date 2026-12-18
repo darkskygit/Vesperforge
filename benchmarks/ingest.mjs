@@ -1,6 +1,7 @@
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { join } from "node:path";
 import { defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, readJson, resultFile, seriesStops } from "./project.mjs";
+import { externalImageCell } from "./external-image.mjs";
 import { externalTextCell } from "./external-text.mjs";
 import { planDocs } from "./sync-docs.mjs";
 import { replaceFiles, withRepositoryLock } from "./storage.mjs";
@@ -52,8 +53,10 @@ function orderStops(panel, points) {
 
 export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedPrev, force = false, syncDocs = false } = {}) {
   checkPublicData(receipt, "receipt");
-  const external = receipt?.kind === "externalText";
-  validateShape(receipt, external ? "externalReceipt" : "receipt", "receipt");
+  const externalText = receipt?.kind === "externalText";
+  const externalImage = receipt?.kind === "externalImage";
+  const external = externalText || externalImage;
+  validateShape(receipt, externalText ? "externalReceipt" : externalImage ? "externalImageReceipt" : "receipt", "receipt");
   const inputs = external ? [receipt] : receipt.cells;
   if (expectedPrev !== undefined) {
     validateShape(expectedPrev, "hash", "expected previous digest");
@@ -66,9 +69,13 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
     const panel = machine?.panels.find((entry) => entry.id === receipt.model);
     const engine = panel && engineFor(panel, catalog.engines, receipt.series);
     const targets = receipt.series === "vf" ? panel?.streamTargets : panel?.seriesTargets?.[receipt.series];
-    if (external) {
+    if (externalText) {
       if (!engine || engine.self || panel.modality !== "text") {
         throw new Error("External receipt must name a text rival series supported by the panel");
+      }
+    } else if (externalImage) {
+      if (!engine || engine.self || panel.modality !== "image") {
+        throw new Error("External image receipt must name an image rival series supported by the panel");
       }
     } else if (!engine?.self || !targets) {
       throw new Error("Receipt must name a Vesperforge series supported by the panel");
@@ -88,10 +95,11 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
       if (routes.has(route)) throw new Error(route + " occurs more than once in the receipt");
       routes.add(route);
       const current = series.streams[width]?.[input.stop];
-      if (external ? !current : !seriesStops(panel, receipt.series, width).includes(input.stop)) {
-        throw new Error(route + (external ? " must match an existing result cell" : " falls outside the series targets"));
+      if (externalText ? !current : externalImage ? !panel.stops.includes(input.stop) : !seriesStops(panel, receipt.series, width).includes(input.stop)) {
+        throw new Error(route + (externalText ? " must match an existing result cell" : externalImage ? " has an unknown stop" : " falls outside the series targets"));
       }
-      const next = external ? externalTextCell(receipt, catalog.promptTokenRanges[input.stop], machine.abortGiB, route)
+      const next = externalText ? externalTextCell(receipt, catalog.promptTokenRanges[input.stop], machine.abortGiB, route)
+        : externalImage ? externalImageCell(receipt, machine.abortGiB, route)
         : receiptCell(receipt, input);
       validateCell(next, machine, panel, engine, route);
       if (checkReplacement(current, next, expectedPrev, force, route)) {
@@ -104,10 +112,11 @@ export async function ingestReceipt(receipt, { root = defaultRepoRoot, expectedP
 
     if (updated) {
       if (!Object.hasOwn(snapshot.series, receipt.series)) {
-        const rivals = Object.entries(snapshot.series).filter(([id]) => !engineFor(panel, catalog.engines, id).self);
-        const own = { ...Object.fromEntries(Object.entries(snapshot.series).filter(([id]) => engineFor(panel, catalog.engines, id).self)),
-          [receipt.series]: series };
-        snapshot.series = { ...own, ...Object.fromEntries(rivals) };
+        const own = Object.fromEntries(Object.entries(snapshot.series).filter(([id]) => engineFor(panel, catalog.engines, id).self));
+        const rivals = Object.fromEntries(Object.entries(snapshot.series).filter(([id]) => !engineFor(panel, catalog.engines, id).self));
+        snapshot.series = engine.self
+          ? { ...own, [receipt.series]: series, ...rivals }
+          : { ...own, ...rivals, [receipt.series]: series };
       }
       validateSnapshot(snapshot, machine, panel, catalog);
     }
@@ -137,7 +146,7 @@ if (isMain(import.meta.url)) {
       expectedPrev: values["expected-prev"], force: values.force, syncDocs: values["sync-docs"],
     });
     console.log("Updated " + updated + " benchmark cells");
-    if (updated && receipt.kind !== "externalText" && receipt.checkpoint === undefined) {
+    if (updated && !["externalText", "externalImage"].includes(receipt.kind) && receipt.checkpoint === undefined) {
       const route = [receipt.machine, receipt.model, receipt.series].join("/");
       console.error(`${route} wrote successful points with no recorded public checkpoint repository. Pass --checkpoint to tools/bench run after verifying the source.`);
     }

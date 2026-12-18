@@ -7,9 +7,10 @@ import { crc32 } from "node:zlib";
 import {
   defaultRepoRoot, engineFor, isMain, loadBenchmarkStore, projectBenchmarkView, readJson, selectHeadline, seriesStops, summaryLimit,
 } from "./project.mjs";
+import { externalImageCell } from "./external-image.mjs";
 import { externalTextCell } from "./external-text.mjs";
 import { checkDocs } from "./sync-docs.mjs";
-import { compareDottedVersions } from "./view.mjs";
+import { compareBuildVersions, compareDottedVersions } from "./view.mjs";
 import { MARK, OG_THEME } from "../site/src/brand.js";
 
 const schema = readJson(join(defaultRepoRoot, "benchmarks", "schema.json"));
@@ -146,11 +147,21 @@ export function compareVersions(one, other) {
 }
 
 const externalVersion = new RegExp(schema.$defs.externalVersion.pattern);
+const buildVersion = /^b(?:0|[1-9][0-9]*)$/;
+const masterBuildVersion = /^master-([1-9][0-9]*)-[0-9a-f]{7,40}$/;
 
 export function compareExternalVersions(one, other, path) {
   if (other === null) return 1;
-  if (!externalVersion.test(other)) reject(path, "has an incomparable previous engine version. Use --force to replace it");
-  return compareDottedVersions(one, other);
+  if (externalVersion.test(one) && externalVersion.test(other)) return compareDottedVersions(one, other);
+  if (buildVersion.test(one) && buildVersion.test(other)) return compareBuildVersions(one, other);
+  const leftMaster = one.match(masterBuildVersion);
+  const rightMaster = other.match(masterBuildVersion);
+  if (leftMaster && rightMaster) {
+    const left = BigInt(leftMaster[1]);
+    const right = BigInt(rightMaster[1]);
+    return left === right ? 0 : left < right ? -1 : 1;
+  }
+  reject(path, "has an incomparable previous engine version. Use --force to replace it");
 }
 
 export function validateCell(cell, machine, panel, engine, path) {
@@ -161,7 +172,11 @@ export function validateCell(cell, machine, panel, engine, path) {
     if (!engine.self) reject(path, "measured provenance requires a Vesperforge series");
     if ("v" + cell.engineVersion !== releaseTag) reject(path, "has conflicting engine and release versions");
   }
-  if (source === "external" && panel.modality !== "text") reject(path, "external provenance requires a text series");
+  if (source === "external") {
+    if (panel.modality === "text") validateShape(cell, "externalCell", path);
+    else if (panel.modality === "image") validateShape(cell, "externalImageCell", path);
+    else reject(path, "external provenance requires a text or image series");
+  }
   const metrics = cell.metrics;
   if (source === "external" && cell.status === "aborted") {
     if (cell.memory !== cell.provenance.peakBytes / 2 ** 30) reject(path, "has memory that differs from external evidence");
@@ -203,8 +218,8 @@ export function validateCatalog(catalog) {
       for (const [id, checkpoints] of Object.entries(panel.publicCheckpoints ?? {})) {
         const path = machine.id + "/" + panel.id + ".publicCheckpoints." + id;
         const engine = engineFor(panel, catalog.engines, id);
-        if (!engine || (engine.self ? id !== "vf" && !Object.hasOwn(panel.seriesTargets ?? {}, id) : panel.modality !== "text")) {
-          reject(path, "must name a supported Vesperforge release series or a text rival");
+        if (!engine || (engine.self && id !== "vf" && !Object.hasOwn(panel.seriesTargets ?? {}, id))) {
+          reject(path, "must name a supported Vesperforge release series or a rival");
         }
         for (const checkpoint of checkpoints) {
           const repositories = checkpoint.split(" + ");
@@ -252,7 +267,7 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
   const ids = Object.keys(snapshot.series);
   if (ids[0] !== "vf") reject(path, "must list vf first");
   for (const id of Object.keys(panel.publicCheckpoints ?? {})) {
-    if (!engineFor(panel, engines, id)?.self && !Object.hasOwn(snapshot.series, id)) {
+    if (panel.modality === "text" && !engineFor(panel, engines, id)?.self && !Object.hasOwn(snapshot.series, id)) {
       reject(path + "/" + id, "public checkpoints require an existing text rival series");
     }
   }
@@ -281,9 +296,17 @@ export function validateSnapshot(snapshot, machine, panel, { engines, promptToke
         if (cell.provenance.source === "external") {
           const { cellDigest, source, ...evidence } = cell.provenance;
           const { engineVersion, checkpoint } = cell;
-          const receipt = { kind: "externalText", machine: machine.id, model: panel.id, series: id,
-            engineVersion, checkpoint, streams: Number(width), stop, evidence };
-          const expected = externalTextCell(receipt, promptTokenRanges[stop], machine.abortGiB, cellPath);
+          const expected = panel.modality === "text"
+            ? externalTextCell(
+                { kind: "externalText", machine: machine.id, model: panel.id, series: id,
+                  engineVersion, checkpoint, streams: Number(width), stop, evidence },
+                promptTokenRanges[stop], machine.abortGiB, cellPath,
+              )
+            : externalImageCell(
+                { kind: "externalImage", machine: machine.id, model: panel.id, series: id,
+                  engineVersion, checkpoint, streams: Number(width), stop, evidence },
+                machine.abortGiB, cellPath,
+              );
           if (cell.status !== expected.status || cell.abortReason !== expected.abortReason) {
             reject(cellPath, "has a status or abort reason that differs from external evidence");
           }

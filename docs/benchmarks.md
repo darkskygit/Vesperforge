@@ -732,6 +732,13 @@ For a guard stop, keep the same receipt kind, identity and run evidence. Set `be
 or swap growth must be positive. Omit `lanes` and `activeDecodeNs`. If both limits are exceeded,
 ingest records `swap_guard`. Guard stops show peak footprint and leave timing and throughput blank.
 
+To add or refresh a competitor image cell, use `tools/bench ingest <receipt.json> --sync-docs`
+with an `externalImage` receipt. Record the engine version, the panel and series' approved checkpoint,
+`streams: 1`, the resolution stop, measurement time, `wallNs`, `peakBytes`, `artifactSha256`,
+`modelSha256` and `configSha256`. For a successful run, set `benchGuardOk` to `true`, `swapDeltaMib`
+to `0` and record `generationNs` no greater than `wallNs`. For a guard stop, set `benchGuardOk` to
+`false`, omit `generationNs` and record the peak footprint or positive swap growth.
+
 Ingest skips identical evidence and rejects older releases or conflicting measurements for the same release.
 Review the stored cell before replacing it. For an intentional single-cell replacement use
 `ingest --expected-prev <cellDigest>`. Use `--force` only for an intentional downgrade or conflict override.

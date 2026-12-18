@@ -353,11 +353,13 @@ test("the catalog approves public checkpoints for specific release series", () =
     [{ vf: ["Owner/Weights", "Owner/Weights"] }, /must have unique items/],
     [{ vf: ["Owner/Weights + Owner/Weights"] }, /repeats a checkpoint repository/],
     [{ vf_bf16: ["Owner/Weights"] }, /must name a supported Vesperforge release series/],
-    [{ comfy: ["Owner/Weights"] }, /must name a supported Vesperforge release series/],
+    [{ unknown_rival: ["Owner/Weights"] }, /must name a supported Vesperforge release series/],
   ]) {
     panel.publicCheckpoints = allowed;
     assert.throws(() => validateCatalog(sample), error);
   }
+  panel.publicCheckpoints = { comfy: ["Owner/Weights"] };
+  validateCatalog(sample);
 });
 
 test("M5 Ultra checkpoint candidates are scoped to their series and preserve recorded labels", () => {
@@ -1437,9 +1439,167 @@ test("external engine version comparison preserves numeric release ordering and 
     ["0.8.6rc2", "0.8.6rc10", -1],
     ["0.8.6rc2", "0.8.6rc2", 0],
     ["0.10.0rc1", "0.9.10", 1],
+    ["b600", "b580", 1],
+    ["b580", "b600", -1],
+    ["b580", "b580", 0],
+    ["master-590-deadbee", "master-580-3f2a1b4", 1],
+    ["master-580-3f2a1b4", "master-590-deadbee", -1],
+    ["master-580-deadbee", "master-580-3f2a1b4", 0],
   ]) assert.equal(compareExternalVersions(one, other, path), expected);
   assert.throws(() => compareExternalVersions("0.8.6", "b13132", path),
     /example\/text\/engine\/4\/8K has an incomparable previous engine version\. Use --force to replace it/);
+  assert.throws(() => compareExternalVersions("master-580-3f2a1b4", "0.24.0", path),
+    /example\/text\/engine\/4\/8K has an incomparable previous engine version\. Use --force to replace it/);
+});
+
+function externalImageReceipt(overrides = {}) {
+  const { evidence: evidenceOverrides, ...identityOverrides } = overrides;
+  const identity = {
+    kind: "externalImage",
+    machine: "m6",
+    model: "anima-turbo",
+    series: "sdcpp",
+    engineVersion: "master-580-3f2a1b4",
+    checkpoint: "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers",
+    streams: 1,
+    stop: "512×512",
+    ...identityOverrides,
+  };
+  return {
+    ...identity,
+    evidence: {
+      artifactSha256: hash("sdcpp binary"),
+      modelSha256: hash("anima weights"),
+      configSha256: hash("sdcpp flash vae-on-cpu 512"),
+      measuredAt: "2026-12-18T12:00:00.123456Z",
+      wallNs: 18500000000,
+      generationNs: 17250000000,
+      peakBytes: Math.round(4.8 * 2 ** 30),
+      benchGuardOk: true,
+      swapDeltaMib: 0,
+      ...evidenceOverrides,
+    },
+  };
+}
+
+function guardedExternalImageReceipt(evidenceOverrides, identityOverrides = {}) {
+  const input = externalImageReceipt(identityOverrides);
+  const { generationNs, ...evidence } = input.evidence;
+  return {
+    ...input,
+    evidence: {
+      ...evidence,
+      benchGuardOk: false,
+      ...evidenceOverrides,
+    },
+  };
+}
+
+test("external image receipts add a new image rival series with ok and aborted cells", async (t) => {
+  const root = fixture(t);
+  const snapshotPath = join(root, "benchmarks", "results", "m6", "anima-turbo.json");
+  const initialSnapshot = readJson(snapshotPath);
+  delete initialSnapshot.series.sdcpp;
+  writeJson(snapshotPath, initialSnapshot);
+  const okInput = externalImageReceipt();
+  const file = join(root, "external-image.json");
+  writeJson(file, okInput);
+  const { stdout, stderr } = await exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), file, "--sync-docs"]);
+  assert.match(stdout, /Updated 1 benchmark cells/);
+  assert.equal(stderr, "");
+  assert.equal(await ingestReceipt(okInput, { root }), 0);
+
+  const swapAbort = guardedExternalImageReceipt(
+    { peakBytes: Math.round(11.9 * 2 ** 30), swapDeltaMib: 12.5 },
+    { stop: "1536×1536" },
+  );
+  const memAbort = guardedExternalImageReceipt(
+    { peakBytes: Math.round(13.5 * 2 ** 30), swapDeltaMib: 0 },
+    { stop: "2048×2048" },
+  );
+  assert.equal(await ingestReceipt(swapAbort, { root, syncDocs: true }), 1);
+  assert.equal(await ingestReceipt(memAbort, { root, syncDocs: true }), 1);
+  assert.equal(await ingestReceipt(memAbort, { root }), 0);
+
+  const verified = verifyBenchmarks(root);
+  const snapshot = verified.results.get("m6/anima-turbo");
+  assert.deepStrictEqual(Object.keys(snapshot.series), ["vf", "sdcpp"]);
+
+  const okCell = snapshot.series.sdcpp.streams[1]["512×512"];
+  assert.equal(okCell.status, "ok");
+  assert.equal(okCell.engineVersion, okInput.engineVersion);
+  assert.equal(okCell.checkpoint, okInput.checkpoint);
+  assert.deepStrictEqual(okCell.metrics, {
+    seconds: 17.25,
+    memory: okInput.evidence.peakBytes / 2 ** 30,
+  });
+  assert.deepStrictEqual(okCell.provenance, {
+    source: "external",
+    cellDigest: okCell.provenance.cellDigest,
+    ...okInput.evidence,
+  });
+  assert.match(okCell.provenance.cellDigest, /^[a-f0-9]{64}$/);
+
+  const swapCell = snapshot.series.sdcpp.streams[1]["1536×1536"];
+  assert.equal(swapCell.status, "aborted");
+  assert.equal(swapCell.abortReason, "swap_guard");
+  assert.equal(swapCell.memory, swapAbort.evidence.peakBytes / 2 ** 30);
+
+  const memCell = snapshot.series.sdcpp.streams[1]["2048×2048"];
+  assert.equal(memCell.status, "aborted");
+  assert.equal(memCell.abortReason, "memory_guard");
+  assert.equal(memCell.memory, memAbort.evidence.peakBytes / 2 ** 30);
+
+  const { catalog } = verified;
+  const machine = catalog.machines.find(({ id }) => id === "m6");
+  const panel = machine.panels.find(({ id }) => id === "anima-turbo");
+  for (const [mutate, error] of [
+    [(snap) => { snap.series.sdcpp.streams[1]["512×512"].metrics.seconds += 1; }, /metrics that differ/],
+    [(snap) => { snap.series.sdcpp.streams[1]["512×512"].provenance.configSha256 = hash("tampered"); }, /digest that differs/],
+    [(snap) => { snap.series.sdcpp.streams[1]["1536×1536"].abortReason = "memory_guard"; }, /abort reason that differs/],
+    [(snap) => { snap.series.sdcpp.streams[1]["2048×2048"].memory += 0.1; }, /memory that differs/],
+    [(snap) => { snap.series.sdcpp.streams[1]["768×768"] = snap.series.sdcpp.streams[1]["512×512"]; }, /digest that differs/],
+  ]) {
+    const invalid = structuredClone(snapshot);
+    mutate(invalid);
+    assert.throws(() => validateSnapshot(invalid, machine, panel, catalog), error);
+  }
+});
+
+test("external image receipts reject invalid scopes, missing hashes, bad timing and guard violations", async (t) => {
+  const root = fixture(t);
+  const file = resultFile(root, "m6", "anima-turbo");
+  const before = readFileSync(file);
+  const cases = [
+    [{ series: "vf" }, /must name an image rival series/],
+    [{ machine: "m5-max", model: "qwen4", series: "omlx", stop: "512×512" }, /must name an image rival series/],
+    [{ stop: "4096×4096" }, /has an unknown stop/],
+    [{ streams: 4 }, /streams must equal 1/],
+    [{ checkpoint: "Example/Other" }, /not an approved public checkpoint/],
+    [{ engineVersion: "0.8.6-beta1" }, /engineVersion has an invalid format/],
+    [(x) => { delete x.evidence.artifactSha256; }, /artifactSha256 is required/],
+    [(x) => { delete x.evidence.modelSha256; }, /modelSha256 is required/],
+    [(x) => { delete x.evidence.configSha256; }, /configSha256 is required/],
+    [(x) => { delete x.evidence.generationNs; }, /generationNs is required/],
+    [(x) => { x.evidence.generationNs = x.evidence.wallNs + 1; }, /generation time above wall time/],
+    [(x) => { x.evidence.peakBytes = 14 * 2 ** 30; }, /exceeds the host memory guard/],
+    [(x) => { x.evidence.swapDeltaMib = 0.5; }, /swapDeltaMib must equal 0/],
+    [(x) => { x.evidence.cellDigest = hash("fake"); }, /cellDigest is not allowed/],
+    [(x) => { x.evidence.source = "external"; }, /source is not allowed/],
+  ];
+  for (const [change, error] of cases) {
+    const input = externalImageReceipt(typeof change === "function" ? {} : change);
+    if (typeof change === "function") change(input);
+    await assert.rejects(ingestReceipt(input, { root }), error);
+  }
+  for (const [evidence, error] of [
+    [{}, /no memory or swap guard violation/],
+    [{ swapDeltaMib: 1, generationNs: 1000 }, /generationNs is not allowed/],
+    [{ swapDeltaMib: -1 }, /swapDeltaMib is below its minimum/],
+  ]) {
+    await assert.rejects(ingestReceipt(guardedExternalImageReceipt(evidence), { root }), error);
+  }
+  assert.deepStrictEqual(readFileSync(file), before);
 });
 
 test("OG fourNote describes each oMLX abort reason", async () => {

@@ -109,6 +109,123 @@
           }
         }
       }
+    },
+    "sdcpp": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "status": "ok",
+            "engineVersion": "master-1257-9496c7b",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "metrics": {
+              "seconds": 61.4,
+              "memory": 4.638309754431248
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "39e16388caae9bd5eb72a49c548dde27b85f2625965b7bc0ca0bd7225ad76b47",
+              "artifactSha256": "d0b32ba046fd87cd478809af639858cc55341e459ae5f7a8681c2e773827a611",
+              "modelSha256": "bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e",
+              "configSha256": "d8315b3447a4e465b23c575ae7d66abd37f0b0bca75b38ad85266ff5ad464bc8",
+              "measuredAt": "2026-12-18T16:02:57Z",
+              "wallNs": 61698626916,
+              "peakBytes": 4980347176,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "generationNs": 61400000000
+            }
+          },
+          "768×768": {
+            "status": "ok",
+            "engineVersion": "master-1257-9496c7b",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "metrics": {
+              "seconds": 142.23,
+              "memory": 4.642856873571873
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "181d298b6ab5e0b37cc22c46d5aef4ed52b5046e0bb16f169552e9a6ff89f4ec",
+              "artifactSha256": "d0b32ba046fd87cd478809af639858cc55341e459ae5f7a8681c2e773827a611",
+              "modelSha256": "bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e",
+              "configSha256": "0b6036e307b0cf31a9d0a72beffdcdb56a78e409910607860cdfd526126af2ac",
+              "measuredAt": "2026-12-18T16:03:59Z",
+              "wallNs": 142407951250,
+              "peakBytes": 4985229608,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "generationNs": 142230000000
+            }
+          },
+          "1024×1024": {
+            "status": "ok",
+            "engineVersion": "master-1257-9496c7b",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "metrics": {
+              "seconds": 262.98,
+              "memory": 7.751730591058731
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "5eb51f9c1a16b4ed4f7a3483314ff68b900f30d5da79682ebcdc691b3e964d61",
+              "artifactSha256": "d0b32ba046fd87cd478809af639858cc55341e459ae5f7a8681c2e773827a611",
+              "modelSha256": "bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e",
+              "configSha256": "ce3b585339161b0e59b67f6ac817a10856370322d3826659faa3dc03f38271a2",
+              "measuredAt": "2026-12-18T16:06:21Z",
+              "wallNs": 263242500000,
+              "peakBytes": 8323357344,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "generationNs": 262980000000
+            }
+          },
+          "1536×1536": {
+            "status": "ok",
+            "engineVersion": "master-1257-9496c7b",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "metrics": {
+              "seconds": 1322.2,
+              "memory": 4.640812195837498
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "4bcab1f2a384fa79bbc04719a115300c62764202421d075803961be4ef77b367",
+              "artifactSha256": "d0b32ba046fd87cd478809af639858cc55341e459ae5f7a8681c2e773827a611",
+              "modelSha256": "bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e",
+              "configSha256": "cdb71aadce28ccf2e13bd24f717991893c5c19991315cda98e36445ae62503ef",
+              "measuredAt": "2026-12-18T16:10:45Z",
+              "wallNs": 1322531363667,
+              "peakBytes": 4983034152,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "generationNs": 1322200000000
+            }
+          },
+          "2048×2048": {
+            "status": "ok",
+            "engineVersion": "master-1257-9496c7b",
+            "checkpoint": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+            "metrics": {
+              "seconds": 3018.48,
+              "memory": 4.664326034486294
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "8dfcd74dff5c0791ed8b559c85f9158830ef5837416aa43e9d3230314ff0dc52",
+              "artifactSha256": "d0b32ba046fd87cd478809af639858cc55341e459ae5f7a8681c2e773827a611",
+              "modelSha256": "bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e",
+              "configSha256": "1c16f21673b6aba1632d9337c8ba8140fe907aa2abdcd066f82fa00ea2da48d6",
+              "measuredAt": "2026-12-18T16:32:47Z",
+              "wallNs": 3019011454375,
+              "peakBytes": 5008281944,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "generationNs": 3018480000000
+            }
+          }
+        }
+      }
     }
   }
 }

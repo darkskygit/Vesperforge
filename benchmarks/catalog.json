@@ -1395,6 +1395,9 @@
           "publicCheckpoints": {
             "vf": [
               "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers"
+            ],
+            "sdcpp": [
+              "circlestone-labs/Anima + circlestone-labs/Anima-Base-v1.0-Diffusers"
             ]
           },
           "seriesCheckpoint": {},
@@ -1430,6 +1433,9 @@
           "checkpoint": "Anima Base SafeTensors",
           "publicCheckpoints": {
             "vf": [
+              "circlestone-labs/Anima-Base-v1.0-Diffusers"
+            ],
+            "sdcpp": [
               "circlestone-labs/Anima-Base-v1.0-Diffusers"
             ]
           },
