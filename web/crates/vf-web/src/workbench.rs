@@ -1766,6 +1766,7 @@ fn paint_dialog_contents(
             vh,
             app.now_ms,
             app.reduced_motion,
+            app.modality.coarse_pointer,
             &app.theme,
             app.mode,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),

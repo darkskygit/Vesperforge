@@ -132,6 +132,7 @@ pub(crate) fn render(
     let row_h = pointer_size(30.0, touch);
     let stacked_switch_h = pointer_size(32.0, touch);
     let stacked_btn_h = pointer_size(crate::ui::button::ButtonSize::Regular.height(), touch);
+    let footer_row_h = pointer_size(40.0, touch);
     // A sheet gives its filter a band under the search row, tall enough for the filter's target.
     let header_h = if sheet { HEADER_ROW_H + pointer_size(SHEET_FILTER_BAND, touch) } else { HEADER_ROW_H };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
@@ -160,7 +161,7 @@ pub(crate) fn render(
             11.0 + ui_lh + STACKED_BUTTON_GAP
         };
         over_button + stacked_btn_h + 6.0
-    } else { 40.0 + if other_files { 20.0 } else { 0.0 } };
+    } else { footer_row_h + if other_files { 20.0 } else { 0.0 } };
     let error_h = if panel.error.is_some() { row_h } else { 0.0 };
     let menu_h = if panel.touch_menu { 44.0 } else { 0.0 };
     let top = if sheet { stage.y } else { PALETTE_TOP.min((vh * 0.14).max(24.0)) };
@@ -396,7 +397,6 @@ pub(crate) fn render(
         let alpha = if stale { 0.45 } else { 1.0 };
         scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, HAIRLINE);
         let commit_btn = ButtonSpec::new(commit_style, &parts.action);
-        let footer_row_h = 40.0;
         let ui_lh = TypeRole::Ui.metrics().line_height;
         let button = if stacked {
             Rect::new(x + PANEL_INSET, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * PANEL_INSET, stacked_btn_h)
@@ -409,7 +409,8 @@ pub(crate) fn render(
         let need = parts.switches_w();
         let left_w = if stacked { width - 2.0 * PANEL_INSET } else { (button.x - x - PANEL_INSET - FOOTER_TEXT_GAP - need).max(24.0) };
         let turns = truncate_end(&measurer, &parts.turns, TypeRole::Ui.metrics().size, false, left_w);
-        text(scene, x + PANEL_INSET, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
+        let turns_row_h = if stacked { 40.0 } else { footer_row_h };
+        text(scene, x + PANEL_INSET, top + (turns_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
         let mut control_x = if stacked { x + PANEL_INSET } else { button.x - need };
         if let Some((label, slot)) = parts.restore.as_ref() {
             toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * PANEL_INSET } else { slot - SLOT_GAP },
@@ -422,14 +423,20 @@ pub(crate) fn render(
         }
         if other_files {
             let note_y = button.y - STACKED_BUTTON_GAP - ui_lh;
-            text(scene, x + PANEL_INSET, if stacked { note_y } else { top + 38.0 },
+            text(scene, x + PANEL_INSET, if stacked { note_y } else { top + footer_row_h - 2.0 },
                 "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * PANEL_INSET);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
+        let commit_target = if !stacked && touch {
+            let w = button.w.max(TOUCH_TARGET);
+            Rect::new(button.x - (w - button.w) * 0.5, top, w, footer_row_h)
+        } else {
+            button
+        };
         if stale { scene.push_layer(alpha, 1.0, (button.x, button.y), (0.0, 0.0)); }
         commit_btn.render(scene, pal, &measurer, button,
-            Some(ButtonHit { target: Some(button), ..ButtonHit::new("nav:commit", "").tip(tip, None) }));
+            Some(ButtonHit { target: Some(commit_target), ..ButtonHit::new("nav:commit", "").tip(tip, None) }));
         if stale { scene.pop_layer(); }
     }
     scene.pop_clip();
@@ -956,6 +963,40 @@ mod geometry_tests {
             // The hairline sits on device pixels, so allow a quarter pixel.
             assert!((f.center_y() - (panel.y + (HEADER_ROW_H + header_line - panel.y) * 0.5)).abs() <= 0.25, "{f:?} line {header_line}");
         }
+    }
+
+    #[test]
+    fn floating_coarse_footer_uses_44px_targets_and_derives_note_position() {
+        let mut fine_app = tree_app("tree-rewind-other-line", false);
+        let fine = frame_of(&mut fine_app, 1024.0, 768.0);
+        assert_eq!(hit(&fine, "nav:restore").h, 40.0);
+        assert_eq!(hit(&fine, "nav:commit").h, crate::ui::button::ButtonSize::Regular.height());
+
+        let mut app = tree_app("tree-rewind-other-line", true);
+        let frame = frame_of(&mut app, 1024.0, 768.0);
+        let panel = hit(&frame, "nav:panel");
+        let footer_top = panel.bottom() - (TOUCH_TARGET + 20.0);
+        let restore = hit(&frame, "nav:restore");
+        let commit = hit(&frame, "nav:commit");
+        assert_eq!((restore.y, restore.h), (footer_top, TOUCH_TARGET));
+        assert_eq!((commit.y, commit.h), (footer_top, TOUCH_TARGET));
+        assert!(commit.w >= TOUCH_TARGET);
+        let commit_label = crate::ui::centering_tests::labels(&frame, "Rewind")[0];
+        let commit_face = crate::ui::centering_tests::face_of(&frame, commit_label).expect("commit face");
+        assert_eq!(commit_face.h, crate::ui::button::ButtonSize::Regular.height());
+        assert!((commit_face.center_y() - commit.center_y()).abs() < 0.01);
+        let (_, note_y, _) = text_at(&frame, "Files from the other line are not reapplied.");
+        assert!((note_y - (footer_top + TOUCH_TARGET - 2.0)).abs() < 0.01);
+
+        let mut summary_app = tree_app("tree-rewind-plain", true);
+        if let Some(preview) = summary_app.tree_nav.open.as_mut().and_then(|p| p.preview.as_mut()) {
+            preview.leaves_has_reply = true;
+        }
+        let summary_frame = frame_of(&mut summary_app, 1024.0, 768.0);
+        let summary = hit(&summary_frame, "nav:summary");
+        let summary_commit = hit(&summary_frame, "nav:commit");
+        assert_eq!(summary.h, TOUCH_TARGET);
+        assert_eq!(summary_commit.h, TOUCH_TARGET);
     }
 }
 

@@ -72,6 +72,8 @@ pub struct DemoOverride {
     pub trust_dialog: bool,
     /// The trust dialog shows a failed reload.
     pub trust_error: bool,
+    /// The trust dialog shows a long failed reload message that wraps on narrow viewports.
+    pub trust_error_long: bool,
     /// A toast with an action: its text and action label.
     pub undo_toast: Option<(String, String)>,
     /// Work rows that start open.
@@ -846,6 +848,14 @@ pub(crate) fn trust_error_state() -> crate::dialogs::TrustApplyState {
     }
 }
 
+/// The long failed reload a trust dialog shows in `dialog-trust-error-long`.
+pub(crate) fn trust_error_long_state() -> crate::dialogs::TrustApplyState {
+    crate::dialogs::TrustApplyState::Error {
+        stage: "restart".to_owned(),
+        message: "could not load /workspace/demo/plugins/local-tools/manifest.toml after trust update: permission denied".to_owned(),
+    }
+}
+
 fn rewind_plan(untracked: bool) -> serde_json::Value {
     serde_json::json!({
         "kind": "file_rollback_plan",
@@ -1136,7 +1146,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
     "ctx-popover-zero", "danger",
     "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
-    "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "dialog-trust-error", "drawer-narrow-apply-row",
+    "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "dialog-trust-error", "dialog-trust-error-long", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "error-recovery",
     "global-draft-replaced", "global-page-direct", "global-page-return", "global-rail-eight",
@@ -1978,10 +1988,11 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 .to_vec(),
             ..base(mode)
         },
-        "dialog-host-menu" | "dialog-keycap" | "dialog-trust-error" => DemoOverride {
+        "dialog-host-menu" | "dialog-keycap" | "dialog-trust-error" | "dialog-trust-error-long" => DemoOverride {
             pulse: None,
             trust_dialog: true,
             trust_error: name == "dialog-trust-error",
+            trust_error_long: name == "dialog-trust-error-long",
             host_menu_open: name == "dialog-host-menu",
             ..base(mode)
         },

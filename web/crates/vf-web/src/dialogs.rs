@@ -1,7 +1,7 @@
 use crate::tokens::Palette2026;
 use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, focus_ring};
 use crate::ui::{BadgeStyle, badge, badge_width};
-use crate::ui::dialog::DialogTier;
+use crate::ui::dialog::{ConfirmFooter, DialogTier};
 use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -554,6 +554,7 @@ pub(crate) fn render_security_dialog(
     viewport_h: f32,
     now_ms: u64,
     reduced_motion: bool,
+    coarse: bool,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
     measurer: &dyn TextMeasurer,
@@ -590,20 +591,28 @@ pub(crate) fn render_security_dialog(
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
     let title_h = title_tm.line_height + m.title_gap;
-    let footer_error_h = match &active.payload {
-        QueuedSecurityDialog::Trust(t)
-            if matches!(t.apply_state, TrustApplyState::Error { .. }) =>
-        {
-            sm.line_height + 2.0 * u
-        }
-        _ => 0.0,
+    let error_lines: Vec<String> = match &active.payload {
+        QueuedSecurityDialog::Trust(t) => match &t.apply_state {
+            TrustApplyState::Error { stage, message } => {
+                let text = format!("Reload failed at {stage}: {message}");
+                let lines = measurer.wrap_lines(&text, inner_w, sm.size, false);
+                if lines.is_empty() { vec![text] } else { lines }
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let footer_error_h = if error_lines.is_empty() {
+        0.0
+    } else {
+        error_lines.len() as f32 * sm.line_height + 2.0 * u
     };
     let hint_extra_h = if shows_key_hint(active, now_ms, reduced_motion, keys, measurer, inner_w, u) {
         xs.line_height + u
     } else {
         0.0
     };
-    let footer_rows_h = footer_rows_height(active, now_ms, reduced_motion, keys, measurer, inner_w, u);
+    let footer_rows_h = footer_rows_height(active, now_ms, reduced_motion, coarse, keys, measurer, inner_w, u);
     let footer_h = m.footer_gap + footer_rows_h + footer_error_h + hint_extra_h;
     let content_h = measure_dialog_body_height(&active.payload, inner_w, u, theme, measurer);
 
@@ -716,13 +725,12 @@ pub(crate) fn render_security_dialog(
 
     // The reload error is the first footer row, so the buttons sit below it.
     let footer_top = dlg_rect.y + dlg_rect.h - m.pad_bottom - footer_h + m.footer_gap + footer_error_h;
-    if let QueuedSecurityDialog::Trust(t) = &active.payload
-        && let TrustApplyState::Error { stage, message } = &t.apply_state
-    {
+    let mut err_y = footer_top - footer_error_h;
+    for line in &error_lines {
         scene.text(
             dlg_rect.x + pad,
-            footer_top - footer_error_h,
-            format!("Reload failed at {stage}: {message}"),
+            err_y,
+            line.clone(),
             theme.color(mode, "err"),
             sm.size,
             sm.line_height,
@@ -731,6 +739,7 @@ pub(crate) fn render_security_dialog(
             false,
             Some(inner_w),
         );
+        err_y += sm.line_height;
     }
 
     render_dialog_footer(
@@ -738,6 +747,7 @@ pub(crate) fn render_security_dialog(
         Rect::new(dlg_rect.x + pad, footer_top, inner_w, footer_rows_h),
         now_ms,
         reduced_motion,
+        coarse,
         theme,
         mode,
         measurer,
@@ -1587,18 +1597,30 @@ fn shows_key_hint(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion: bo
     !keycap
 }
 
+const REVIEW_FOOTER_BUTTON_H: f32 = 32.0;
+
+fn review_footer(safe_w: f32, approve_w: f32, avail: f32, coarse: bool, u: f32) -> ConfirmFooter {
+    let m = DialogTier::Review.metrics(u);
+    let wraps = safe_w + m.button_gap + approve_w > avail;
+    let safe_w = if wraps { safe_w.min(avail) } else { safe_w };
+    ConfirmFooter::with_metrics(vec![safe_w, approve_w], avail, coarse, REVIEW_FOOTER_BUTTON_H, m)
+}
+
 /// Height of a security dialog's footer row or rows.
-fn footer_rows_height(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion: bool, keys: crate::ui::Keycaps,
-    measurer: &dyn TextMeasurer, avail: f32, u: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn footer_rows_height(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion: bool, coarse: bool,
+    keys: crate::ui::Keycaps, measurer: &dyn TextMeasurer, avail: f32, u: f32) -> f32 {
     let labels = footer_labels(active, now_ms, reduced_motion);
     let hint = keys.chord("Mod+Enter");
     let (safe, approve, _) = footer_specs(active, &labels, &hint, keys, now_ms, reduced_motion, measurer, avail, u);
-    let m = DialogTier::Review.metrics(u);
-    if footer_width(&safe, measurer, 104.0) + m.button_gap + footer_width(&approve, measurer, 120.0) > avail {
-        2.0 * 32.0 + m.row_gap
-    } else {
-        32.0
-    }
+    review_footer(
+        footer_width(&safe, measurer, 104.0),
+        footer_width(&approve, measurer, 120.0),
+        avail,
+        coarse,
+        u,
+    )
+    .rows_height()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1607,6 +1629,7 @@ fn render_dialog_footer(
     rect: Rect,
     now_ms: u64,
     reduced_motion: bool,
+    coarse: bool,
     theme: &ThemeTokenStore,
     mode: ThemeMode,
     measurer: &dyn TextMeasurer,
@@ -1624,27 +1647,20 @@ fn render_dialog_footer(
     let hint_text = hint_text.as_str();
     let (safe, approve, _) = footer_specs(active, &labels, hint_text, keys, now_ms, reduced_motion, measurer, rect.w, u);
     let (safe_w, approve_w) = (footer_width(&safe, measurer, 104.0), footer_width(&approve, measurer, 120.0));
-    let m = DialogTier::Review.metrics(u);
-    let wrap = safe_w + m.button_gap + approve_w > rect.w;
-
-    // When the row does not fit, the primary button moves below and keeps the right edge.
-    let approve_y = if wrap { rect.y + 32.0 + m.row_gap } else { rect.y };
-    let approve_rect = Rect::new(rect.x + rect.w - approve_w, approve_y, approve_w, 32.0);
-    let safe_rect = if wrap {
-        Rect::new(rect.x + rect.w - safe_w.min(rect.w), rect.y, safe_w.min(rect.w), 32.0)
-    } else {
-        Rect::new(approve_rect.x - m.button_gap - safe_w, rect.y, safe_w, 32.0)
-    };
+    let footer = review_footer(safe_w, approve_w, rect.w, coarse, u);
+    let faces = footer.faces(rect.x + rect.w, rect.y + rect.h - REVIEW_FOOTER_BUTTON_H);
+    let (safe_rect, approve_rect) = (faces[0], faces[1]);
+    let (safe_target, approve_target) = (footer.target(safe_rect), footer.target(approve_rect));
 
     let pal = Palette2026::for_mode(mode);
     safe.render(scene, &pal, measurer, safe_rect,
         (!is_applying).then(|| ButtonHit {
-            target: Some(safe_rect),
+            target: Some(safe_target),
             ..ButtonHit::new("dialog:safe", "")
         }));
     let approve_rect = approve.render(scene, &pal, measurer, approve_rect,
         gate_met.then(|| ButtonHit {
-            target: Some(approve_rect),
+            target: Some(approve_target),
             ..ButtonHit::new("dialog:approve", "")
         }));
 
@@ -2329,5 +2345,81 @@ mod geometry_tests {
         let show_more_w = ButtonSpec::new(ButtonKind::Ghost.style().compact(), "Show 2 more").width(&measurer);
         assert!((copy.w - copy_w).abs() < 0.01, "copy width {} != {copy_w}", copy.w);
         assert!((show_more.w - show_more_w).abs() < 0.01, "show_more width {} != {show_more_w}", show_more.w);
+    }
+
+    #[test]
+    fn security_dialog_coarse_footer_expands_targets_and_keeps_8px_gaps() {
+        let fine_wide = modal_frame("dialog-keycap", 1024.0, 768.0, false);
+        let fine_safe_face = crate::ui::centering_tests::face_of(
+            &fine_wide,
+            crate::ui::centering_tests::labels(&fine_wide, "Keep read-only preview")[0],
+        )
+        .expect("fine safe face");
+        let fine_approve_face = crate::ui::centering_tests::face_of(
+            &fine_wide,
+            crate::ui::centering_tests::labels(&fine_wide, "Trust this hash")[0],
+        )
+        .expect("fine approve face");
+
+        // Narrow viewport wraps the trust footer into two rows with at least 8px between targets.
+        let wrapped = modal_frame("dialog-keycap", 320.0, 844.0, true);
+        let safe = hit_rect(&wrapped, "dialog:safe");
+        let approve = hit_rect(&wrapped, "dialog:approve");
+        assert!(safe.h >= crate::tokens::TOUCH_TARGET && safe.w >= crate::tokens::TOUCH_TARGET);
+        assert!(approve.h >= crate::tokens::TOUCH_TARGET && approve.w >= crate::tokens::TOUCH_TARGET);
+        let safe_face = crate::ui::centering_tests::face_of(
+            &wrapped,
+            crate::ui::centering_tests::labels(&wrapped, "Keep read-only preview")[0],
+        )
+        .expect("safe face");
+        let approve_face = crate::ui::centering_tests::face_of(
+            &wrapped,
+            crate::ui::centering_tests::labels(&wrapped, "Trust this hash")[0],
+        )
+        .expect("approve face");
+        assert_eq!(safe_face.h, fine_safe_face.h, "safe button face height stays unchanged");
+        assert_eq!(approve_face.h, fine_approve_face.h, "approve button face height stays unchanged");
+        assert!((safe.center_y() - safe_face.center_y()).abs() < 0.01);
+        assert!((approve.center_y() - approve_face.center_y()).abs() < 0.01);
+        assert!(
+            approve.y - safe.bottom() >= 8.0 - 0.01,
+            "wrapped targets must keep 8px gap: safe={safe:?} approve={approve:?}"
+        );
+
+        // Wide viewport keeps both buttons on one row with at least 8px between targets.
+        let single = modal_frame("dialog-keycap", 1024.0, 768.0, true);
+        let safe = hit_rect(&single, "dialog:safe");
+        let approve = hit_rect(&single, "dialog:approve");
+        assert_eq!(safe.y, approve.y);
+        assert!(safe.h >= crate::tokens::TOUCH_TARGET && approve.h >= crate::tokens::TOUCH_TARGET);
+        assert!(
+            approve.x - safe.right() >= 8.0 - 0.01,
+            "single row targets must keep 8px gap: safe={safe:?} approve={approve:?}"
+        );
+    }
+
+    #[test]
+    fn trust_reload_error_wraps_in_narrow_dialog_and_shifts_footer_down() {
+        let narrow = modal_frame("dialog-trust-error", 390.0, 844.0, false);
+        let surface = region(&narrow, "dialog:surface");
+        let scroll = region(&narrow, "dialog:scroll");
+        let approve = hit_rect(&narrow, "dialog:approve");
+        let mut lines: Vec<(f32, String)> = narrow
+            .all_commands()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text { x, y, text, .. }
+                    if *x >= surface.x && *y >= scroll.bottom() && *y < approve.y =>
+                {
+                    Some((*y, text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(lines.len() >= 2, "narrow error must wrap onto multiple lines: {lines:?}");
+        let joined = lines.iter().map(|(_, t)| t.trim()).collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, "Reload failed at restart: the worker exited with code 1");
+        let last_y = lines.last().unwrap().0;
+        assert!((approve.y - (last_y + 16.0) - 8.0).abs() < 0.01, "8px gap below last wrapped error line");
     }
 }

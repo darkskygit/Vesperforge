@@ -101,6 +101,9 @@ pub(crate) struct ConfirmFooter {
     widths: Vec<f32>,
     rows: Vec<usize>,
     coarse: bool,
+    button_h: f32,
+    button_gap: f32,
+    row_gap: f32,
     /// Extra height under the buttons, such as a key hint line and its gap.
     below: f32,
 }
@@ -108,7 +111,18 @@ pub(crate) struct ConfirmFooter {
 impl ConfirmFooter {
     /// `widths` lists the buttons from left to right. `avail` is the text column width.
     pub(crate) fn new(widths: Vec<f32>, avail: f32, coarse: bool) -> Self {
-        let gap = CONFIRM.button_gap;
+        Self::with_metrics(widths, avail, coarse, ButtonSize::Regular.height(), CONFIRM)
+    }
+
+    /// Lays out footer buttons using `button_h` and the gaps from `metrics`.
+    pub(crate) fn with_metrics(
+        widths: Vec<f32>,
+        avail: f32,
+        coarse: bool,
+        button_h: f32,
+        metrics: DialogMetrics,
+    ) -> Self {
+        let gap = metrics.button_gap;
         let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
         let mut rows = vec![0; widths.len()];
         if total > avail && widths.len() > 1 {
@@ -125,7 +139,15 @@ impl ConfirmFooter {
                 rows[i] = row;
             }
         }
-        Self { widths, rows, coarse, below: 0.0 }
+        Self {
+            widths,
+            rows,
+            coarse,
+            button_h,
+            button_gap: metrics.button_gap,
+            row_gap: metrics.row_gap,
+            below: 0.0,
+        }
     }
 
     /// Whether buttons of `widths` share one row in `avail`. A primary button shows its keycap
@@ -149,14 +171,14 @@ impl ConfirmFooter {
 
     /// Distance from the top of one row of buttons to the top of the next.
     fn row_step(&self) -> f32 {
-        let row_h = if self.coarse { TOUCH_TARGET } else { ButtonSize::Regular.height() };
-        row_h + CONFIRM.row_gap
+        let row_h = if self.coarse { TOUCH_TARGET.max(self.button_h) } else { self.button_h };
+        row_h + self.row_gap
     }
 
     /// Height of the button rows, without the line under them.
     pub(crate) fn rows_height(&self) -> f32 {
         let above = self.row_count().saturating_sub(1) as f32;
-        ButtonSize::Regular.height() + above * self.row_step()
+        self.button_h + above * self.row_step()
     }
 
     pub(crate) fn height(&self) -> f32 {
@@ -166,13 +188,13 @@ impl ConfirmFooter {
     /// Faces of the buttons, left to right, with the bottom row's top at `bottom_row_y` and every
     /// row ending at `right`.
     pub(crate) fn faces(&self, right: f32, bottom_row_y: f32) -> Vec<Rect> {
-        let h = ButtonSize::Regular.height();
+        let h = self.button_h;
         let mut faces = vec![Rect::new(0.0, 0.0, 0.0, 0.0); self.widths.len()];
         let mut edge: Vec<f32> = vec![right; self.row_count()];
         for i in (0..self.widths.len()).rev() {
             let row = self.rows[i];
             let x = edge[row] - self.widths[i];
-            edge[row] = x - CONFIRM.button_gap;
+            edge[row] = x - self.button_gap;
             faces[i] = Rect::new(x, bottom_row_y - row as f32 * self.row_step(), self.widths[i], h);
         }
         faces
@@ -316,5 +338,22 @@ mod tests {
         assert_eq!(targets[1].x - targets[0].right(), CONFIRM.button_gap, "targets in a row");
         assert_eq!(coarse.rows_height() - fine.rows_height(), TOUCH_TARGET - ButtonSize::Regular.height());
         assert_eq!(fine.target(faces[0]), faces[0]);
+    }
+
+    #[test]
+    fn review_footer_shares_coarse_row_step_and_target_expansion() {
+        let m = DialogTier::Review.metrics(4.0);
+        let fine = ConfirmFooter::with_metrics(vec![180.0, 140.0], 300.0, false, 32.0, m);
+        let coarse = ConfirmFooter::with_metrics(vec![180.0, 140.0], 300.0, true, 32.0, m);
+        assert!(fine.wraps() && coarse.wraps());
+        assert_eq!(fine.rows_height(), 72.0);
+        assert_eq!(coarse.rows_height(), 84.0);
+        let faces = coarse.faces(300.0, 100.0 + coarse.rows_height() - 32.0);
+        let targets: Vec<_> = faces.iter().map(|face| coarse.target(*face)).collect();
+        assert_eq!(faces[0].h, 32.0);
+        assert_eq!(faces[1].h, 32.0);
+        assert_eq!(targets[0].h, TOUCH_TARGET);
+        assert_eq!(targets[1].h, TOUCH_TARGET);
+        assert_eq!(targets[1].y - targets[0].bottom(), m.row_gap);
     }
 }

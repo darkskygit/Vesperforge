@@ -38,6 +38,13 @@ pub fn hit_test_touch(regions: &[HitRegion], x: f32, y: f32) -> Option<&HitRegio
     let barrier = regions.iter().rposition(|r| !actionable(r) && r.rect.contains(x, y));
     let (above, surface) = match barrier {
         Some(i) if regions[i].id.ends_with(":scrim") || regions[i].action.is_empty() => {
+            if let Some(hit) = regions[i + 1..]
+                .iter()
+                .rev()
+                .find(|r| actionable(r) && r.rect.contains(x, y))
+            {
+                return Some(hit);
+            }
             return Some(&regions[i]);
         }
         Some(i) => (&regions[i + 1..], Some(&regions[i])),
@@ -700,5 +707,57 @@ mod tests {
                 KeyRouteResult::Host(HostAction::TogglePanelBottom)
             );
         }
+    }
+
+    #[test]
+    fn touch_hits_actionable_button_painted_above_scrim_and_blocks_outside() {
+        let scrim = HitRegion {
+            id: "dialog:scrim".to_owned(),
+            rect: Rect::new(0.0, 0.0, 390.0, 844.0),
+            cursor: CursorKind::Default,
+            action: "dialog:scrim".to_owned(),
+            payload: String::new(),
+        };
+        let host_menu = HitRegion {
+            id: "ring0:menu".to_owned(),
+            rect: Rect::new(338.0, 0.0, 44.0, 44.0),
+            cursor: CursorKind::Pointer,
+            action: "ring0:toggle_host_menu".to_owned(),
+            payload: String::new(),
+        };
+        let regions = [scrim.clone(), host_menu];
+        assert_eq!(
+            hit_test_touch(&regions, 360.0, 22.0).map(|h| h.id.as_str()),
+            Some("ring0:menu")
+        );
+        assert_eq!(
+            hit_test_touch(&regions, 330.0, 22.0).map(|h| h.id.as_str()),
+            Some("dialog:scrim")
+        );
+
+        let small_key = HitRegion {
+            id: "overlay:small".to_owned(),
+            rect: Rect::new(100.0, 100.0, 24.0, 24.0),
+            cursor: CursorKind::Pointer,
+            action: "overlay:small".to_owned(),
+            payload: String::new(),
+        };
+        let small_regions = [scrim, small_key];
+        assert_eq!(
+            hit_test_touch(&small_regions, 112.0, 112.0).map(|h| h.id.as_str()),
+            Some("overlay:small")
+        );
+        assert_eq!(
+            hit_test_touch(&small_regions, 112.0, 112.0),
+            hit_test(&small_regions, 112.0, 112.0)
+        );
+        assert_eq!(
+            hit_test_touch(&small_regions, 95.0, 112.0).map(|h| h.id.as_str()),
+            Some("dialog:scrim")
+        );
+        assert_eq!(
+            hit_test_touch(&small_regions, 95.0, 112.0),
+            hit_test(&small_regions, 95.0, 112.0)
+        );
     }
 }

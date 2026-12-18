@@ -146,6 +146,7 @@ pub struct RollbackDialog {
     pub row_tops: Vec<(String, f32)>,
     pub view_h: f32,
     file_row_h: f32,
+    coarse: bool,
     pub stopping_jobs: bool,
 }
 
@@ -276,6 +277,7 @@ impl RollbackDialog {
             row_tops: Vec::new(),
             view_h: 0.0,
             file_row_h: ROW_H,
+            coarse: false,
             stopping_jobs: false,
             plan,
             request,
@@ -501,6 +503,7 @@ impl RollbackDialog {
     }
 
     pub(crate) fn set_coarse_pointer(&mut self, coarse: bool) {
+        self.coarse = coarse;
         self.file_row_h = crate::tokens::pointer_size(ROW_H, coarse);
     }
 
@@ -1807,7 +1810,10 @@ fn render_drawer(
     } else {
         0.0
     };
-    let footer_h = 2.0 * u + ctx.sm.line_height + u + 32.0 + pad + details_h + err_h + hint_h;
+    let coarse = dialog.coarse;
+    let summary_row_h = if coarse { crate::tokens::TOUCH_TARGET } else { ctx.sm.line_height };
+    let footer_btn_h = if coarse { crate::tokens::TOUCH_TARGET } else { 32.0 };
+    let footer_h = 2.0 * u + summary_row_h + u + footer_btn_h + pad + details_h + err_h + hint_h;
     let body = Rect::new(
         rect.x,
         rect.y + header_h,
@@ -1863,10 +1869,11 @@ fn render_drawer(
     let summary = summary_sentence(dialog);
     let wh = "What happens";
     let wh_w = ctx.measurer.measure_width(wh, ctx.sm.size, false);
+    let summary_text_y = fy + (summary_row_h - ctx.sm.line_height) * 0.5;
     label(
         scene,
         rect.x + pad,
-        fy,
+        summary_text_y,
         wh,
         ctx.c("ink"),
         ctx.sm,
@@ -1877,19 +1884,27 @@ fn render_drawer(
     label(
         scene,
         rect.x + pad + wh_w + 2.0 * u,
-        fy,
+        summary_text_y,
         summary,
         ctx.c("ink"),
         ctx.sm,
         FontWeight::Regular,
         (inner - wh_w - 80.0).max(40.0),
     );
-    let det = Rect::new(
-        (rect.x + pad + wh_w + 4.0 * u + sum_w).min(rect.x + rect.w - pad - 64.0),
-        fy - 3.0,
-        64.0,
-        24.0,
-    );
+    let det_x = (rect.x + pad + wh_w + 4.0 * u + sum_w).min(rect.x + rect.w - pad - 64.0);
+    let det = if coarse {
+        Rect::new(det_x, fy + (summary_row_h - 24.0) * 0.5, 64.0, 24.0)
+    } else {
+        Rect::new(det_x, fy - 3.0, 64.0, 24.0)
+    };
+    let det_hit = if coarse {
+        ButtonHit {
+            target: Some(Rect::new(det_x, fy, 64.0, summary_row_h)),
+            ..ButtonHit::new("rollback:toggle_details", "")
+        }
+    } else {
+        ButtonHit::new("rollback:toggle_details", "")
+    };
     rollback_button(
         scene,
         ctx.measurer,
@@ -1897,9 +1912,9 @@ fn render_drawer(
         det,
         "Details",
         ButtonKind::Ghost.style().compact().focused(dialog.focus == RollbackFocus::Details),
-        ButtonHit::new("rollback:toggle_details", ""),
+        det_hit,
     );
-    fy += ctx.sm.line_height + u;
+    fy += summary_row_h + u;
     if let Some(line) = refused {
         label(
             scene,
@@ -1913,10 +1928,11 @@ fn render_drawer(
         );
         fy += err_h;
     }
+    let btn_y = if coarse { fy + (footer_btn_h - 32.0) * 0.5 } else { fy };
     footer_buttons(
         dialog,
         (rect.x + pad, rect.x + rect.w - pad),
-        fy,
+        btn_y,
         now_ms,
         reduced_motion,
         ctx,
@@ -2057,8 +2073,27 @@ fn render_compare_pane(
     let inner = rect.inset(3.0 * u, 3.0 * u);
     let mut y = inner.y;
     let mut x = inner.x;
+    let head_h = if narrow && dialog.coarse {
+        crate::tokens::TOUCH_TARGET
+    } else {
+        ctx.base.line_height
+    };
+    let text_y = y + (head_h - ctx.base.line_height) * 0.5;
     if narrow {
-        let back = Rect::new(x, y, 56.0, 24.0);
+        let back_y = if dialog.coarse {
+            y + (head_h - 24.0) * 0.5
+        } else {
+            y
+        };
+        let back = Rect::new(x, back_y, 56.0, 24.0);
+        let back_hit = if dialog.coarse {
+            ButtonHit {
+                target: Some(Rect::new(x, y, 56.0, head_h)),
+                ..ButtonHit::new("rollback:back", "")
+            }
+        } else {
+            ButtonHit::new("rollback:back", "")
+        };
         rollback_button(
             scene,
             ctx.measurer,
@@ -2066,7 +2101,7 @@ fn render_compare_pane(
             back,
             "Back",
             ButtonKind::Ghost.style().compact(),
-            ButtonHit::new("rollback:back", ""),
+            back_hit,
         );
         x += 64.0;
     }
@@ -2075,7 +2110,7 @@ fn render_compare_pane(
     mono_label(
         scene,
         x,
-        y,
+        text_y,
         truncate_middle(&file.path, 64),
         ctx.c("ink"),
         ctx.base,
@@ -2085,14 +2120,14 @@ fn render_compare_pane(
     label(
         scene,
         inner.x + inner.w - kind_w,
-        y + 1.0,
+        text_y + 1.0,
         kind,
         ctx.c("warn"),
         ctx.sm,
         FontWeight::Regular,
         kind_w + 2.0,
     );
-    y += ctx.base.line_height + 2.0 * u;
+    y += head_h + 2.0 * u;
 
     let steps = dialog
         .file_steps
@@ -2116,14 +2151,16 @@ fn render_compare_pane(
             file.current.as_ref().map(|i| i.hash.clone()),
         ),
     ];
+    let coarse = dialog.coarse;
+    let chip_row_h = if coarse { crate::tokens::TOUCH_TARGET } else { 24.0 };
     let mut cx = inner.x;
     for (text, hash) in chips {
         let cw = ctx.measurer.measure_width(&text, ctx.xs.size, true) + 4.0 * u;
         if cx + cw > inner.x + inner.w && cx > inner.x {
             cx = inner.x;
-            y += 24.0 + u;
+            y += chip_row_h + u;
         }
-        let chip = Rect::new(cx, y, cw, 24.0);
+        let chip = Rect::new(cx, y + (chip_row_h - 24.0) * 0.5, cw, 24.0);
         scene.fill_rect(chip, Palette2026::for_mode(ctx.mode).well, geom.capsule(chip.h));
         mono_label(
             scene,
@@ -2136,22 +2173,29 @@ fn render_compare_pane(
             cw,
         );
         if let Some(h) = hash {
-            hit_styled(scene, chip, "rollback:copy_hash", h, HitHoverStyle::Neutral { radius: geom.capsule(chip.h) });
+            let hit_rect = if coarse {
+                let w = cw.max(crate::tokens::TOUCH_TARGET);
+                Rect::new(cx - (w - cw) * 0.5, y, w, chip_row_h)
+            } else {
+                chip
+            };
+            hit_styled(scene, hit_rect, "rollback:copy_hash", h, HitHoverStyle::Neutral { radius: geom.capsule(chip.h) });
         }
         cx += cw + 2.0 * u;
     }
-    y += 24.0 + 3.0 * u;
+    y += chip_row_h + 3.0 * u;
 
+    let tab_h = if coarse { crate::tokens::TOUCH_TARGET } else { 32.0 };
     let mut tx = inner.x;
     for tab in DiffTab::ALL {
         let title = tab.title();
         let tw = ctx.measurer.measure_width(title, ctx.sm.size, false) + 6.0 * u;
-        let tr = Rect::new(tx, y, tw, 32.0);
+        let tr = Rect::new(tx, y, tw, tab_h);
         let active = dialog.tab == tab;
         label(
             scene,
             tr.x + 3.0 * u,
-            tr.y + (32.0 - ctx.sm.line_height) * 0.5,
+            tr.y + (tab_h - ctx.sm.line_height) * 0.5,
             title,
             ctx.c(if active { "ink" } else { "ink-3" }),
             ctx.sm,
@@ -2161,7 +2205,7 @@ fn render_compare_pane(
         if active {
             let pal = crate::tokens::Palette2026::for_mode(ctx.mode);
             scene.fill_rect(
-                Rect::new(tr.x, tr.y + 30.0, tr.w, 2.0),
+                Rect::new(tr.x, tr.y + tab_h - 2.0, tr.w, 2.0),
                 pal.active,
                 0.0,
             );
@@ -2177,7 +2221,7 @@ fn render_compare_pane(
         hit(scene, tr, "rollback:tab", payload);
         tx += tw + u;
     }
-    y += 32.0;
+    y += tab_h;
     scene.line(inner.x, y, inner.x + inner.w, y, ctx.c("sep"), HAIRLINE);
     y += u;
 
@@ -2185,7 +2229,12 @@ fn render_compare_pane(
         file.status,
         FileRollbackStatus::Conflict | FileRollbackStatus::Clean
     );
-    let choice_h = if choosable { 3.0 * ROW_H + u } else { 0.0 };
+    let choice_row_h = dialog.file_row_h;
+    let choice_h = if choosable {
+        if coarse { 2.0 * choice_row_h + ROW_H * 0.6 + u } else { 3.0 * ROW_H + u }
+    } else {
+        0.0
+    };
     let diff_rect = Rect::new(
         inner.x,
         y,
@@ -2215,7 +2264,7 @@ fn render_compare_pane(
             ),
         ];
         for (choice, name, what, extra) in options {
-            let row = Rect::new(inner.x, ry, inner.w, ROW_H);
+            let row = Rect::new(inner.x, ry, inner.w, choice_row_h);
             crate::ui::radio(
                 scene,
                 &Palette2026::for_mode(ctx.mode),
@@ -2274,7 +2323,7 @@ fn render_compare_pane(
                 "rollback:choose",
                 format!("{payload}|{}", file.path),
             );
-            ry += ROW_H + if extra.is_some() { ROW_H * 0.6 } else { 0.0 };
+            ry += choice_row_h + if extra.is_some() { ROW_H * 0.6 } else { 0.0 };
         }
     }
 }
@@ -2403,7 +2452,7 @@ fn render_diff_area(
                 );
             }
             scene.pop_clip();
-            hit_styled(scene, rect, "rollback:diff_area", "", HitHoverStyle::None);
+            block_hits(scene, rect, "rollback:diff_area");
         }
     }
 }

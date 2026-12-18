@@ -1451,7 +1451,9 @@ impl VfWebApp {
             self.dialogs.enqueue_trust(crate::demo::trust_request(), 0, None);
             if let Some(active) = self.dialogs.active.as_mut() {
                 active.key_hint_until_ms = Some(u64::MAX);
-                if self.demo.trust_error && let QueuedSecurityDialog::Trust(t) = &mut active.payload {
+                if self.demo.trust_error_long && let QueuedSecurityDialog::Trust(t) = &mut active.payload {
+                    t.apply_state = crate::demo::trust_error_long_state();
+                } else if self.demo.trust_error && let QueuedSecurityDialog::Trust(t) = &mut active.payload {
                     t.apply_state = crate::demo::trust_error_state();
                 }
             }

@@ -294,6 +294,13 @@ fn pg8_coarse_pointer_targets() {
         "plugin-view-studio-parameters",
         "plugin-view-studio-slot-menu",
         "plugin-view-studio-untitled",
+        "dialog-keycap",
+        "dialog-trust-error",
+        "dialog-trust-error-long",
+        "rollback-button-focused",
+        "rollback-conflict-drawer",
+        "tree-rewind-plain",
+        "tree-rewind-other-line",
     ];
     let mut regressions = Vec::new();
     for &scene in SCENES {
@@ -331,6 +338,10 @@ fn pg8_coarse_pointer_targets() {
             "global-workbench-menu" | "global-workbench-search" | "global-workbench-search-empty" => &["view:menu_search", "view:button"],
             "global-workbench-multiselect" | "global-workbench-single-select" => &["view:menu", "view:button"],
             "global-workbench-running" => &["view:stop"],
+            "dialog-keycap" | "dialog-trust-error" | "dialog-trust-error-long" => &["dialog:safe", "dialog:approve", "dialog:copy_hash"],
+            "rollback-button-focused" | "rollback-conflict-drawer" => &["rollback:cancel", "rollback:apply", "rollback:open_file"],
+            "tree-rewind-plain" => &["nav:row", "nav:commit"],
+            "tree-rewind-other-line" => &["nav:row", "nav:restore", "nav:commit"],
             _ => &[],
         };
         for (w, h) in VIEWPORTS {
@@ -902,5 +913,169 @@ fn tablet_ask_card_options_and_skip_meet_44_pixel_touch_targets() {
     assert_eq!((skip.rect.w, skip.rect.h), (44.0, 44.0));
     for hit in hits.iter().filter(|hit| matches!(hit.action.as_str(), "ask:pick" | "ask:other")) {
         assert!(hit.rect.h >= 44.0, "{} height {}", hit.id, hit.rect.h);
+    }
+}
+
+#[test]
+fn security_dialog_body_controls_meet_touch_target() {
+    use vf_harness_proto::ext::SandboxPolicy;
+    use vf_web::dialogs::{ElevationRequest, SecurityDialogQueue};
+    use vf_web::state::{PermissionRisk, PluginPermission, SandboxGrant, SandboxGrantAdd};
+
+    const VIEWPORTS: [(f32, f32); 3] = [(390.0, 844.0), (640.0, 844.0), (1024.0, 768.0)];
+    let mut failures = Vec::new();
+
+    for (w, h) in VIEWPORTS {
+        let mut app = touch_app("dialog-keycap");
+        let mut req = vf_web::demo::trust_request();
+        req.permissions = (0..10)
+            .map(|i| PluginPermission {
+                verb: "Read".to_owned(),
+                detail: format!("src/mod_{i}.rs"),
+                risk: PermissionRisk::Plain,
+            })
+            .collect();
+        app.dialogs = SecurityDialogQueue::new();
+        app.dialogs.enqueue_trust(req, 0, None);
+        let frame = app.render_frame(w, h, 2.0);
+        let regions = &frame.scene.hit_regions;
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        for action in ["dialog:copy_hash", "dialog:toggle_perms"] {
+            let hit = regions
+                .iter()
+                .find(|hit| hit.action == action && hit.cursor == CursorKind::Pointer)
+                .unwrap_or_else(|| panic!("trust {w}×{h} missing {action}"));
+            let visible = hit.rect.intersect(viewport);
+            let (ew, eh) = effective_cross(regions, hit, visible, viewport);
+            if ew < 44.0 || eh < 44.0 {
+                failures.push(format!(
+                    "trust {w}×{h} {action} rect={:.1}×{:.1} effective={ew:.1}×{eh:.1}",
+                    hit.rect.w, hit.rect.h
+                ));
+            }
+        }
+
+        let mut app = touch_app("active");
+        app.dialogs = SecurityDialogQueue::new();
+        let mut policy = SandboxPolicy::workspace_write("/workspace/demo");
+        policy.denied_read_paths = vec!["/Users/demo/.ssh".to_owned()];
+        app.dialogs.enqueue_elevation(
+            ElevationRequest {
+                call_node_id: 7,
+                tool_name: "read_file".to_owned(),
+                command_or_arg: "cat ~/.ssh/id_ed25519".to_owned(),
+                policy,
+                denials: Vec::new(),
+                grant: SandboxGrant {
+                    fingerprint: "a".repeat(64),
+                    adds: vec![SandboxGrantAdd {
+                        kind: "protected_read".to_owned(),
+                        path: Some("/Users/demo/.ssh/id_ed25519".to_owned()),
+                    }],
+                },
+            },
+            0,
+            None,
+        );
+        let frame = app.render_frame(w, h, 2.0);
+        let regions = &frame.scene.hit_regions;
+        let hit = regions
+            .iter()
+            .find(|hit| hit.action == "dialog:toggle_checkbox" && hit.cursor == CursorKind::Pointer)
+            .unwrap_or_else(|| panic!("protected_read {w}×{h} missing dialog:toggle_checkbox"));
+        let visible = hit.rect.intersect(viewport);
+        let (ew, eh) = effective_cross(regions, hit, visible, viewport);
+        if ew < 44.0 || eh < 44.0 {
+            failures.push(format!(
+                "protected_read {w}×{h} dialog:toggle_checkbox rect={:.1}×{:.1} effective={ew:.1}×{eh:.1}",
+                hit.rect.w, hit.rect.h
+            ));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn rollback_conflict_drawer_compare_controls_meet_touch_target() {
+    use vf_harness_proto::rollback::{FileRollbackDiff, FileRollbackDiffLine};
+    use vf_web::rollback::{DiffLoad, DiffTab};
+
+    let sample_diff = FileRollbackDiff::Lines {
+        lines: vec![
+            FileRollbackDiffLine::Context {
+                old_ln: 1,
+                new_ln: 1,
+                text: "fn retry() {}".to_owned(),
+            },
+            FileRollbackDiffLine::Add {
+                new_ln: 2,
+                text: "// updated".to_owned(),
+            },
+        ],
+    };
+
+    for (w, h, narrow) in [(390.0, 844.0, true), (640.0, 844.0, true), (1024.0, 768.0, false)] {
+        let mut app = touch_app("rollback-conflict-drawer");
+        if let Some(dialog) = app.rollback.as_mut() {
+            for tab in DiffTab::ALL {
+                dialog
+                    .diffs
+                    .insert(("src/net.rs".to_owned(), tab), DiffLoad::Ready(sample_diff.clone()));
+            }
+        }
+        if narrow {
+            let initial = app.render_frame(w, h, 2.0);
+            let open_file = initial
+                .scene
+                .hit_regions
+                .iter()
+                .find(|hit| hit.action == "rollback:open_file" && hit.payload == "src/net.rs")
+                .expect("narrow drawer must show rollback:open_file");
+            let (x, y) = center(open_file.rect);
+            tap(&mut app, x, y);
+        }
+
+        let frame = app.render_frame(w, h, 2.0);
+        let regions = &frame.scene.hit_regions;
+        let viewport = Rect::new(0.0, 0.0, w, h);
+
+        let diff_area = regions
+            .iter()
+            .find(|hit| hit.id == "rollback:diff_area")
+            .unwrap_or_else(|| panic!("{w}×{h} missing rollback:diff_area"));
+        assert_eq!(diff_area.cursor, CursorKind::Default, "{w}×{h} diff_area cursor");
+
+        let mut required: Vec<&str> = vec!["rollback:tab", "rollback:copy_hash", "rollback:choose"];
+        if narrow {
+            required.push("rollback:back");
+        }
+        for action in required {
+            let matches: Vec<&HitRegion> = regions
+                .iter()
+                .filter(|hit| hit.action == action && hit.cursor == CursorKind::Pointer)
+                .collect();
+            let min_count = match action {
+                "rollback:tab" => 3,
+                "rollback:choose" => 2,
+                _ => 1,
+            };
+            assert!(
+                matches.len() >= min_count,
+                "{w}×{h} expected at least {min_count} {action}, got {}",
+                matches.len()
+            );
+            for hit in matches {
+                let visible = hit.rect.intersect(viewport);
+                let (ew, eh) = effective_cross(regions, hit, visible, viewport);
+                assert!(
+                    ew >= 44.0 && eh >= 44.0,
+                    "{w}×{h} {action} ({}) rect={:.1}×{:.1} effective={ew:.1}×{eh:.1}",
+                    hit.id,
+                    hit.rect.w,
+                    hit.rect.h
+                );
+            }
+        }
     }
 }
