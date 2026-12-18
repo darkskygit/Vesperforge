@@ -13,6 +13,12 @@ use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, Bu
 
 pub(crate) const HEADER_PAD_X: f32 = 8.0;
 pub(crate) const CONTENT_PAD_X: f32 = 16.0;
+/// Gap beside a ghost icon key, which carries its own padding.
+pub(crate) const GHOST_KEY_GAP: f32 = 4.0;
+/// Gap between two keys that both have a fill or an outline.
+pub(crate) const SOLID_KEY_GAP: f32 = 8.0;
+/// Room between the header tabs and the leftmost header key.
+const TABS_END_GAP: f32 = 8.0;
 
 /// Content column inset from the right drawer's edges, with the 1px left divider inside it.
 pub(crate) fn content_rect(body: Rect) -> Rect {
@@ -305,50 +311,28 @@ pub(crate) fn render_right_stage(
         }
 
         if changes_tab && diff_state.worktree_active && !changes_subbar {
-            rx = draw_apply_header_actions(
-                scene,
-                pal,
-                measurer,
-                rx,
-                cy,
-                "worktree:apply",
-                "worktree:copy_patch",
-                "",
-                touch_drawer,
-            );
+            rx = draw_apply_header_actions(scene, pal, measurer, rx, cy, WORKTREE_PATCH, touch_drawer) - TABS_END_GAP;
         }
     } else {
         let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
         icon_button(scene, pal, close_rect, ButtonKind::Ghost.style(), IconId::X,
             ButtonHit::new("inspector:close", ""), ("Close inspector", None));
-        rx = close_rect.x - 8.0;
-
         // Maximize button (desktop only)
-        let max_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+        let max_rect = Rect::new(close_rect.x - GHOST_KEY_GAP - 28.0, cy - 14.0, 28.0, 28.0);
         let (icon, tip) = if maximized { (IconId::ChevRight, "Restore inspector") } else { (IconId::Maximize, "Maximize inspector") };
         icon_button(scene, pal, max_rect, ButtonKind::Ghost.style(), icon,
             ButtonHit::new("inspector:maximize", ""), (tip, None));
-        rx = max_rect.x - 8.0;
-
+        let mut left = max_rect.x;
         if let Some(key) = review_key {
-            rx = draw_key(scene, rx, cy, key) - 8.0;
+            left = draw_key(scene, left - GHOST_KEY_GAP, cy, key);
         }
 
-        // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (a drawer
-        // under 480 px puts them in the 40px sub-bar)
+        // Worktree header actions: Copy patch icon and compact Apply (a drawer under 480 px puts
+        // them in the 40px sub-bar)
         if changes_tab && diff_state.worktree_active && !changes_subbar {
-            rx = draw_apply_header_actions(
-                scene,
-                pal,
-                measurer,
-                rx,
-                cy,
-                "worktree:apply",
-                "worktree:copy_patch",
-                "",
-                touch_drawer,
-            );
+            left = draw_apply_header_actions(scene, pal, measurer, left - GHOST_KEY_GAP, cy, WORKTREE_PATCH, touch_drawer);
         }
+        rx = left - TABS_END_GAP;
     }
 
     use crate::ui::tabs::{self, PageTab};
@@ -560,18 +544,10 @@ pub(crate) fn render_right_stage(
                     None,
                 );
                 let actions_x = draw_apply_header_actions(
-                    scene,
-                    pal,
-                    measurer,
-                    sub.right() - 10.0,
-                    sy,
-                    "worktree:apply",
-                    "worktree:copy_patch",
-                    "",
-                    touch_drawer,
+                    scene, pal, measurer, sub.right() - HEADER_PAD_X, sy, WORKTREE_PATCH, touch_drawer,
                 );
                 if let Some(key) = review_key.filter(|_| diff_state.narrow) {
-                    draw_key(scene, actions_x + 2.0, sy, key);
+                    draw_key(scene, actions_x - GHOST_KEY_GAP, sy, key);
                 }
                 scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, HAIRLINE);
                 Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0))
@@ -652,30 +628,74 @@ pub(crate) fn render_right_stage(
     RightStageMetrics::default()
 }
 
-fn draw_apply_header_actions(
+/// The key right of `Copy patch`: `Apply`, or a warning key while the patch overlaps another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyKey {
+    Apply,
+    Conflict,
+}
+
+/// The keys of a patch header and the hits they send.
+#[derive(Clone, Copy)]
+pub(crate) struct PatchActions<'a> {
+    pub apply: Option<ApplyKey>,
+    pub copy: bool,
+    pub apply_action: &'a str,
+    pub copy_action: &'a str,
+    pub payload: &'a str,
+}
+
+const WORKTREE_PATCH: PatchActions<'static> = PatchActions {
+    apply: Some(ApplyKey::Apply),
+    copy: true,
+    apply_action: "worktree:apply",
+    copy_action: "worktree:copy_patch",
+    payload: "",
+};
+
+/// Draws `Copy patch` and the apply key right-aligned to `rx` and returns the left edge of the
+/// leftmost target, or `rx` when neither key shows.
+pub(crate) fn draw_apply_header_actions(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     rx: f32,
     cy: f32,
-    apply_action: &str,
-    copy_action: &str,
-    payload: &str,
+    keys: PatchActions<'_>,
     touch: bool,
 ) -> f32 {
-    let apply = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Apply");
-    let apply_w = apply.width(measurer);
-    let apply_target_w = pointer_size(apply_w, touch);
-    let apply_r = Rect::new(rx - (apply_target_w + apply_w) * 0.5, cy - 11.0, apply_w, 22.0);
-    let apply_target = touch.then(|| Rect::new(rx - apply_target_w, cy - TOUCH_TARGET * 0.5, apply_target_w, TOUCH_TARGET));
-    apply.render(scene, pal, measurer, apply_r,
-        Some(ButtonHit { target: apply_target, ..ButtonHit::new(apply_action, payload) }));
-    let copy_size = pointer_size(28.0, touch);
-    let copy = Rect::new(rx - apply_target_w - 6.0 - copy_size, cy - copy_size * 0.5, copy_size, copy_size);
-    let cp_r = copy.inset((copy_size - 28.0) * 0.5, (copy_size - 28.0) * 0.5);
-    icon_button(scene, pal, cp_r, ButtonKind::Ghost.style(), IconId::Copy,
-        ButtonHit { target: touch.then_some(copy), ..ButtonHit::new(copy_action, payload) }, ("Copy patch", None));
-    copy.x - 8.0
+    let icon_size = pointer_size(28.0, touch);
+    let icon_target = |right: f32| Rect::new(right - icon_size, cy - icon_size * 0.5, icon_size, icon_size);
+    let icon_face = |target: Rect| target.inset((icon_size - 28.0) * 0.5, (icon_size - 28.0) * 0.5);
+    let mut left = rx;
+    match keys.apply {
+        Some(ApplyKey::Apply) => {
+            let apply = ButtonSpec::new(ButtonKind::Primary.style().compact(), "Apply");
+            let apply_w = apply.width(measurer);
+            let apply_target_w = pointer_size(apply_w, touch);
+            let apply_r = Rect::new(rx - (apply_target_w + apply_w) * 0.5, cy - 11.0, apply_w, 22.0);
+            let apply_target = touch.then(|| Rect::new(rx - apply_target_w, cy - TOUCH_TARGET * 0.5, apply_target_w, TOUCH_TARGET));
+            apply.render(scene, pal, measurer, apply_r,
+                Some(ButtonHit { target: apply_target, ..ButtonHit::new(keys.apply_action, keys.payload) }));
+            left = rx - apply_target_w;
+        }
+        Some(ApplyKey::Conflict) => {
+            let target = icon_target(rx);
+            icon_button(scene, pal, icon_face(target), ButtonKind::Ghost.style(), crate::ui::ButtonIcon::Warning(IconId::Warning),
+                ButtonHit { target: touch.then_some(target), ..ButtonHit::new(keys.apply_action, keys.payload) },
+                (crate::team_strip::CONFLICT, None));
+            left = target.x;
+        }
+        None => {}
+    }
+    if keys.copy {
+        let right = if keys.apply.is_some() { left - GHOST_KEY_GAP } else { rx };
+        let copy = icon_target(right);
+        icon_button(scene, pal, icon_face(copy), ButtonKind::Ghost.style(), IconId::Copy,
+            ButtonHit { target: touch.then_some(copy), ..ButtonHit::new(keys.copy_action, keys.payload) }, ("Copy patch", None));
+        left = copy.x;
+    }
+    left
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,7 +1909,7 @@ pub(crate) fn render_irreversible_revert_dialog(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use vf_gpui::scene::DrawCommand;
     use vf_gpui::text::CachedTextMeasurer;
@@ -2023,5 +2043,64 @@ mod tests {
         }).expect("member peek diff card");
         assert_eq!(card_rect.x, rect.x + 16.0);
         assert_eq!(card_rect.right(), rect.right() - 16.0);
+    }
+
+    /// Visible gaps right to left: from `right` to the first hit, then between neighbouring hits.
+    pub(crate) fn key_gaps(hits: &[HitRegion], actions: &[&str], right: f32, band: (f32, f32)) -> Vec<f32> {
+        let mut edge = right;
+        actions.iter().map(|action| {
+            let rect = hits.iter()
+                .find(|h| h.action == *action && h.rect.y >= band.0 && h.rect.bottom() <= band.1)
+                .unwrap_or_else(|| panic!("{action} hit in {band:?}: {:?}",
+                    hits.iter().filter(|h| h.action == *action).map(|h| h.rect).collect::<Vec<_>>()))
+                .rect;
+            let gap = edge - rect.right();
+            edge = rect.x;
+            gap
+        }).collect()
+    }
+
+    #[test]
+    fn right_stage_key_cluster_gaps() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::default();
+        let changes = [ChangedFileSummary {
+            path: "notes.txt".to_owned(),
+            status_char: 'M',
+            added: 2,
+            removed: 1,
+            binary: false,
+            truncated: false,
+            has_revert: true,
+            preview_lines: Vec::new(),
+        }];
+        let header = (0.0, TOPBAR_H);
+        let subbar = (TOPBAR_H, TOPBAR_H + 40.0);
+        let cases: [(&str, f32, bool, (f32, f32), &[&str], &[f32]); 4] = [
+            ("desktop header", 520.0, false, header,
+                &["inspector:close", "inspector:maximize", "review:start", "worktree:apply", "worktree:copy_patch"],
+                &[8.0, 4.0, 4.0, 4.0, 4.0]),
+            ("drawer header", 440.0, false, header,
+                &["inspector:close", "inspector:maximize", "review:start"], &[8.0, 4.0, 4.0]),
+            ("drawer sub-bar", 440.0, false, subbar, &["worktree:apply", "worktree:copy_patch"], &[8.0, 4.0]),
+            ("narrow sub-bar", 390.0, true, (crate::tokens::TOPBAR_H_NARROW, crate::tokens::TOPBAR_H_NARROW + 40.0),
+                &["worktree:apply", "worktree:copy_patch", "review:start"], &[8.0, 4.0, 4.0]),
+        ];
+        for (name, width, narrow, band, actions, gaps) in cases {
+            let rect = Rect::new(1440.0 - width, 0.0, width, 900.0);
+            let diff_state = InspectorDiffViewState {
+                worktree_active: true,
+                narrow,
+                review_key: Some(crate::review_card::ReviewKey::Ready),
+                ..Default::default()
+            };
+            let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+            render_right_stage(
+                &mut scene, &pal, &measurer, &RightStageMode::Changes, rect, &changes, None, &[], &[], 0, false,
+                &diff_state, &mut crate::ui::surface::Plates::default(), &mut crate::view_renderer::PageFrame::default(),
+            );
+            let frame = scene.finish();
+            assert_eq!(key_gaps(&frame.hit_regions, actions, rect.right(), band), gaps, "{name}");
+        }
     }
 }

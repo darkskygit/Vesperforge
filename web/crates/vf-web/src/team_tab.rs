@@ -5,9 +5,9 @@ use vf_harness_proto::team::TeamPatchState;
 
 use crate::app::team::TeamState;
 use crate::bridge::team::{BentoAgentCard, MemberShape, build_agent};
-use crate::inspector::RightStageMetrics;
+use crate::inspector::{ApplyKey, GHOST_KEY_GAP, PatchActions, RightStageMetrics, SOLID_KEY_GAP, draw_apply_header_actions};
 use crate::team_feed::label;
-use crate::team_strip::{CONFLICT, activity, gauge, shape, stats};
+use crate::team_strip::{activity, gauge, shape, stats};
 use crate::tokens::{Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
 use crate::ui::{block_hits, format_clock, hit, inert_with_tooltip};
 
@@ -99,7 +99,6 @@ pub(crate) fn render(
                 "team:message",
                 &card.session_uid,
                 &format!("Message {}", card.name),
-                ActionTone::Neutral,
             );
             if card.running {
                 action_icon(
@@ -110,7 +109,6 @@ pub(crate) fn render(
                     "team:stop_member",
                     &card.session_uid,
                     "Stop",
-                    ActionTone::Neutral,
                 );
             }
         } else {
@@ -381,12 +379,6 @@ fn group(
     hit(scene, row, "team:group", id);
 }
 
-#[derive(Clone, Copy)]
-enum ActionTone {
-    Neutral,
-    Warning,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn action_icon(
     scene: &mut SceneBuilder,
@@ -396,9 +388,7 @@ fn action_icon(
     action: &str,
     uid: &str,
     text: &str,
-    tone: ActionTone,
 ) {
-    let icon = if matches!(tone, ActionTone::Warning) { crate::ui::ButtonIcon::Warning(icon) } else { icon.into() };
     crate::ui::icon_button(scene, pal, rect, crate::ui::ButtonKind::Ghost.style(), icon,
         crate::ui::ButtonHit { target: Some(rect), ..crate::ui::ButtonHit::new(action, uid) }, (text, None));
 }
@@ -431,7 +421,6 @@ pub(crate) fn preview_header(
         "inspector:tab",
         "team",
         "Team",
-        ActionTone::Neutral,
     );
     let mut rx = title.right() - pad_x;
     let can_message = !retired && !team.snapshot.archived;
@@ -443,95 +432,62 @@ pub(crate) fn preview_header(
         let face = Rect::new(rx, center - 14.0, width, 28.0);
         message_btn.render(scene, pal, measure, face,
             Some(crate::ui::ButtonHit { target: Some(target), ..crate::ui::ButtonHit::new("team:message", uid) }));
-        rx -= 4.0;
     }
     let has_patch = card.has_copy && card.diff_stats.files > 0;
-    let subbar = narrow && has_patch;
-    let mut patch_right = if subbar { title.right() - 8.0 } else { rx };
-    let patch_y = if subbar {
-        title.bottom() + 20.0
-    } else {
-        center
+    let apply = match card.patch_state {
+        _ if !can_message => None,
+        TeamPatchState::Pending => Some(ApplyKey::Apply),
+        TeamPatchState::Conflict => Some(ApplyKey::Conflict),
+        _ => None,
     };
-    if !retired && !team.snapshot.archived {
-        if card.patch_state == TeamPatchState::Conflict {
-            patch_right -= 31.0;
+    let keys = PatchActions { apply, copy: has_patch, apply_action: "team:apply_patch", copy_action: "team:copy_patch", payload: uid };
+    // A narrow header moves the patch keys to a sub-bar as tall as the inspector's.
+    let subbar = narrow && has_patch;
+    let subbar_h = subbar.then(|| pointer_size(40.0, touch));
+    if let Some(h) = subbar_h {
+        draw_apply_header_actions(scene, pal, measure, title.right() - pad_x, title.bottom() + h * 0.5, keys, touch);
+    } else if apply.is_some() || has_patch {
+        // Message sits a solid gap from the solid Apply key and a ghost gap from a ghost key.
+        let gap = match (can_message, apply) {
+            (false, _) => 0.0,
+            (true, Some(ApplyKey::Apply)) => SOLID_KEY_GAP,
+            (true, _) => GHOST_KEY_GAP,
+        };
+        rx = draw_apply_header_actions(scene, pal, measure, rx - gap, center, keys, touch);
+    }
+    if can_message && !card.is_lead {
+        let size = pointer_size(28.0, touch);
+        rx -= GHOST_KEY_GAP + size;
+        let retire = Rect::new(rx, center - size * 0.5, size, size);
+        if team
+            .snapshot
+            .members
+            .iter()
+            .any(|m| m.session == uid && m.run.is_some())
+        {
+            scene.icon(
+                IconId::Logout,
+                Rect::new(retire.x + (size - 16.0) * 0.5, center - 8.0, 16.0, 16.0),
+                pal.fg2.faded(0.4),
+                ICON_STROKE,
+            );
+            inert_with_tooltip(
+                scene,
+                retire,
+                "team:retire_running",
+                "team:delivery",
+                "Running",
+            );
+        } else {
             action_icon(
                 scene,
                 pal,
-                Rect::new(patch_right, patch_y - 14.0, 28.0, 28.0),
-                IconId::Warning,
-                "team:apply_patch",
+                retire,
+                IconId::Logout,
+                "team:retire",
                 uid,
-                CONFLICT,
-                ActionTone::Warning,
+                "Retire",
             );
-        } else if card.patch_state == TeamPatchState::Pending {
-            patch_right -= 57.0;
-            button(
-                scene,
-                pal,
-                measure,
-                Rect::new(patch_right, patch_y - 12.0, 54.0, 24.0),
-                "Apply",
-                "team:apply_patch",
-                uid,
-                true,
-                true,
-            );
-        }
-    }
-    if has_patch {
-        patch_right -= 28.0;
-        action_icon(
-            scene,
-            pal,
-            Rect::new(patch_right, patch_y - 14.0, 28.0, 28.0),
-            IconId::Copy,
-            "team:copy_patch",
-            uid,
-            "Copy patch",
-            ActionTone::Neutral,
-        );
-    }
-    if !subbar {
-        rx = patch_right;
-    }
-    if can_message {
-        if !card.is_lead {
-            rx -= 31.0;
-            let retire = Rect::new(rx, center - 14.0, 28.0, 28.0);
-            if team
-                .snapshot
-                .members
-                .iter()
-                .any(|m| m.session == uid && m.run.is_some())
-            {
-                scene.icon(
-                    IconId::Logout,
-                    Rect::new(rx + 6.0, center - 8.0, 16.0, 16.0),
-                    pal.fg2.faded(0.4),
-                    ICON_STROKE,
-                );
-                inert_with_tooltip(
-                    scene,
-                    retire,
-                    "team:retire_running",
-                    "team:delivery",
-                    "Running",
-                );
-            } else {
-                action_icon(
-                    scene,
-                    pal,
-                    retire,
-                    IconId::Logout,
-                    "team:retire",
-                    uid,
-                    "Retire",
-                    ActionTone::Neutral,
-                );
-            }
         }
     }
     const PREVIEW_BACK_GAP: f32 = 8.0;
@@ -560,11 +516,11 @@ pub(crate) fn preview_header(
     );
     let edge = title.bottom() - crate::tokens::HAIRLINE;
     scene.line(title.x, edge, title.right(), edge, pal.line, crate::tokens::HAIRLINE);
-    if subbar {
-        let edge = title.bottom() + 40.0 - crate::tokens::HAIRLINE;
+    if let Some(h) = subbar_h {
+        let edge = title.bottom() + h - crate::tokens::HAIRLINE;
         scene.line(title.x, edge, title.right(), edge, pal.line, crate::tokens::HAIRLINE);
     }
-    let top = title.bottom() + if subbar { 40.0 } else { 0.0 };
+    let top = title.bottom() + subbar_h.unwrap_or(0.0);
     let speed = team.snapshot.members.iter().find(|m| m.session == uid).and_then(|m| m.speed);
     speed.map_or(top, |speed| member_speed(scene, pal, speed, Rect::new(body.x, top, body.w, MEMBER_SPEED_H)))
 }
@@ -901,6 +857,70 @@ mod tests {
             "stat_x={stat_x} stat_w={stat_w} expected_right={}",
             body.right() - 16.0
         );
+    }
+
+    #[test]
+    fn preview_header_key_gaps_and_targets() {
+        use crate::inspector::tests::key_gaps;
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        let title = (40.0, 40.0 + 34.0);
+        let sub = (title.1, title.1 + 40.0);
+        let touch_title = (40.0, 40.0 + 44.0);
+        let header: &[&str] = &["team:message", "team:apply_patch", "team:copy_patch", "team:retire"];
+        let cases: [(&str, TeamPatchState, f32, bool, &[(&[&str], (f32, f32), &[f32])]); 7] = [
+            ("pending", TeamPatchState::Pending, 520.0, false, &[(header, title, &[8.0, 8.0, 4.0, 4.0])]),
+            ("conflict", TeamPatchState::Conflict, 520.0, false, &[(header, title, &[8.0, 4.0, 4.0, 4.0])]),
+            ("touch pending", TeamPatchState::Pending, 520.0, true, &[(header, touch_title, &[8.0, 8.0, 4.0, 4.0])]),
+            ("touch conflict", TeamPatchState::Conflict, 520.0, true, &[(header, touch_title, &[8.0, 4.0, 4.0, 4.0])]),
+            ("clean", TeamPatchState::Clean, 520.0, false,
+                &[(&["team:message", "team:copy_patch", "team:retire"], title, &[8.0, 4.0, 4.0])]),
+            ("drawer pending", TeamPatchState::Pending, 440.0, false, &[
+                (&["team:message", "team:retire"], title, &[8.0, 4.0]),
+                (&["team:apply_patch", "team:copy_patch"], sub, &[8.0, 4.0]),
+            ]),
+            ("drawer conflict", TeamPatchState::Conflict, 440.0, false, &[
+                (&["team:message", "team:retire"], title, &[8.0, 4.0]),
+                (&["team:apply_patch", "team:copy_patch"], sub, &[8.0, 4.0]),
+            ]),
+        ];
+        for (name, state, width, touch, rows) in cases {
+            let mut team = sample_team();
+            team.snapshot.members.iter_mut().find(|m| m.session == "s-writer").unwrap().patch_state = state;
+            let body = Rect::new(1440.0 - width, 40.0, width, 860.0);
+            let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+            preview_header(&mut scene, &pal, &measure, &team, "s-writer", body, touch, 0);
+            let frame = scene.finish();
+            for (actions, band, gaps) in rows {
+                assert_eq!(key_gaps(&frame.hit_regions, actions, body.right(), *band), *gaps, "{name}");
+            }
+            let retire_x = frame.hit_regions.iter().find(|h| h.action == "team:retire").unwrap().rect.x;
+            let name_right = frame.commands.iter().find_map(|c| match c {
+                DrawCommand::Text { x, text, .. } if text == "writer" => {
+                    Some(*x + measure.measure_weighted(text, TypeRole::Ui.metrics().size, false, FontWeight::Medium))
+                }
+                _ => None,
+            }).expect("member name");
+            assert!(name_right < retire_x, "{name}: name ends at {name_right}, retire starts at {retire_x}");
+        }
+    }
+
+    #[test]
+    fn preview_header_keys_take_touch_targets() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        for (state, width) in [(TeamPatchState::Pending, 520.0), (TeamPatchState::Conflict, 520.0), (TeamPatchState::Pending, 390.0)] {
+            let mut team = sample_team();
+            team.snapshot.members.iter_mut().find(|m| m.session == "s-writer").unwrap().patch_state = state;
+            let body = Rect::new(0.0, 44.0, width, 800.0);
+            let mut scene = SceneBuilder::new(width, 844.0, 2.0);
+            preview_header(&mut scene, &pal, &measure, &team, "s-writer", body, true, 0);
+            let frame = scene.finish();
+            for action in ["team:message", "team:apply_patch", "team:copy_patch", "team:retire"] {
+                let hit = frame.hit_regions.iter().find(|h| h.action == action).unwrap_or_else(|| panic!("{action}"));
+                assert!(hit.rect.w >= 44.0 && hit.rect.h >= 44.0, "{state:?} {width}: {action} target {:?}", hit.rect);
+            }
+        }
     }
 
     #[test]
