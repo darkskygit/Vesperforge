@@ -558,15 +558,21 @@ export function launchChrome(chromeBin, profile, windowSize) {
 }
 
 export async function chromePort(chrome) {
-  return until("Chromium debugging port", async () => {
-    alive(chrome, "Chromium");
-    try {
-      return (await readFile(join(chrome.profile, "DevToolsActivePort"), "utf8")).split("\n")[0];
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    }
-  });
+  try {
+    return await until("Chromium debugging port", async () => {
+      alive(chrome, "Chromium");
+      try {
+        return (await readFile(join(chrome.profile, "DevToolsActivePort"), "utf8")).split("\n")[0];
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      }
+    });
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error;
+    error.message += ` (Chromium exit: ${chrome.exit ?? "still running"})\nChromium stderr:\n${chrome.output}`;
+    throw error;
+  }
 }
 
 const listProcesses = promisify(execFile);
