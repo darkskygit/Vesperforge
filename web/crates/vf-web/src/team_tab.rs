@@ -35,12 +35,20 @@ pub(crate) fn render(
     const MEMBER_PAD_L: f32 = 8.0;
     const SHAPE_SIZE: f32 = 12.0;
     const SHAPE_GAP: f32 = 6.0;
-    const TITLE_TOP: f32 = 7.0;
-    const STATS_PAD_R: f32 = 11.0;
+    const SECONDARY_GAP: f32 = 2.0;
+    const STATS_PAD_R: f32 = 8.0;
+    const HOVER_BTN_PAD_R: f32 = 4.0;
     const GAUGE_W: f32 = 34.0;
+    const GAUGE_H: f32 = 4.0;
     let ui_lh = TypeRole::Ui.metrics().line_height;
+    let meta_lh = TypeRole::Meta.metrics().line_height;
     let title_offset = MEMBER_PAD_L + SHAPE_SIZE + SHAPE_GAP;
     let row_h = if large_actions { 56.0 } else { 48.0 };
+    let title_top = if large_actions {
+        7.0
+    } else {
+        (row_h - (ui_lh + SECONDARY_GAP + meta_lh)) * 0.5
+    };
     for card in cards {
         let row = Rect::new(x, y, width, row_h);
         let id = format!("team:peek:{}", card.session_uid);
@@ -60,13 +68,13 @@ pub(crate) fn render(
         }
         scene.mark_hit_styled(&id);
         hit(scene, row, "team:peek", &card.session_uid);
-        shape(scene, pal, card.shape, x + MEMBER_PAD_L, y + TITLE_TOP + (ui_lh - SHAPE_SIZE) * 0.5, now_ms);
+        shape(scene, pal, card.shape, x + MEMBER_PAD_L, y + title_top + (ui_lh - SHAPE_SIZE) * 0.5, now_ms);
         let title_x = x + title_offset;
         let title_width = (width - title_offset - 108.0).max(35.0);
         let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, title_width);
         label(
             scene,
-            Rect::new(title_x, y + TITLE_TOP, title_width, ui_lh),
+            Rect::new(title_x, y + title_top, title_width, ui_lh),
             &name,
             pal.fg1,
             TypeRole::Ui.metrics().size,
@@ -78,12 +86,12 @@ pub(crate) fn render(
                 title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
             let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::Meta.metrics()).fill(pal.sel);
             let tag_w = crate::ui::badge_width(measure, "lead", style);
-            crate::ui::badge(scene, measure, Rect::new(tag_x, y + TITLE_TOP, tag_w, ui_lh), "lead", style);
+            crate::ui::badge(scene, measure, Rect::new(tag_x, y + title_top, tag_w, ui_lh), "lead", style);
         }
         if show_buttons && !team.snapshot.archived {
-            let right = row.right() - 5.0;
+            let right = row.right() - HOVER_BTN_PAD_R;
             let size = pointer_size(22.0, large_actions);
-            let top = y + if large_actions { 4.0 } else { 5.0 };
+            let top = y + if large_actions { 4.0 } else { title_top - (size - ui_lh) * 0.5 };
             action_icon(
                 scene,
                 pal,
@@ -107,20 +115,26 @@ pub(crate) fn render(
                 );
             }
         } else {
-            stats(scene, pal, measure, card, row.right() - STATS_PAD_R, y + 8.0);
+            stats(scene, pal, measure, card, row.right() - STATS_PAD_R, y + title_top + (ui_lh - meta_lh) * 0.5);
         }
+        let secondary_y = y + title_top + ui_lh + SECONDARY_GAP;
+        let gauge_y = if large_actions {
+            y + 47.0
+        } else {
+            secondary_y + (meta_lh - GAUGE_H) * 0.5
+        };
         gauge(
             scene,
             pal,
             card,
-            Rect::new(row.right() - STATS_PAD_R - GAUGE_W, y + if large_actions { 47.0 } else { 33.0 }, GAUGE_W, 4.0),
+            Rect::new(row.right() - STATS_PAD_R - GAUGE_W, gauge_y, GAUGE_W, GAUGE_H),
         );
         activity(
             scene,
             pal,
             measure,
             card,
-            Rect::new(title_x, y + TITLE_TOP + ui_lh + 2.0, width - 108.0, 16.0),
+            Rect::new(title_x, secondary_y, width - 108.0, meta_lh),
             wall_ms,
         );
         y += row_h;
@@ -201,7 +215,12 @@ pub(crate) fn render(
                     .join(", ");
                 let from = truncate_end(measure, &from, TypeRole::Ui.metrics().size, false, width * 0.23);
                 let to = truncate_end(measure, &to, TypeRole::Ui.metrics().size, false, width * 0.23);
-                let prefix_x = x + 10.0;
+                const ACTIVITY_PAD_X: f32 = 8.0;
+                const ACTIVITY_ICON_W: f32 = 12.0;
+                const ACTIVITY_ICON_GAP: f32 = 4.0;
+                const ACTIVITY_TIME_W: f32 = 37.0;
+                const ACTIVITY_TIME_GAP: f32 = 8.0;
+                let prefix_x = x + ACTIVITY_PAD_X;
                 let title_y = cy - 9.0;
                 label(
                     scene,
@@ -222,11 +241,11 @@ pub(crate) fn render(
                 };
                 scene.icon(
                     icon,
-                    Rect::new(icon_x, cy - 6.0, 12.0, 12.0),
+                    Rect::new(icon_x, cy - ACTIVITY_ICON_W * 0.5, ACTIVITY_ICON_W, ACTIVITY_ICON_W),
                     pal.fg3,
                     ICON_STROKE,
                 );
-                let to_x = icon_x + 15.0;
+                let to_x = icon_x + ACTIVITY_ICON_W + ACTIVITY_ICON_GAP;
                 label(
                     scene,
                     Rect::new(to_x, title_y, width * 0.25, 18.0),
@@ -237,8 +256,9 @@ pub(crate) fn render(
                     false,
                 );
                 let text_x = to_x + measure.measure_width(&to, TypeRole::Ui.metrics().size, false) + 8.0;
-                let time_x = row.right() - 44.0;
-                let text_w = (time_x - text_x - 6.0).max(0.0);
+                let time_str = format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64);
+                let time_x = row.right() - ACTIVITY_PAD_X - ACTIVITY_TIME_W;
+                let text_w = (time_x - text_x - ACTIVITY_TIME_GAP).max(0.0);
                 let preview = truncate_end(
                     measure,
                     post.body.lines().next().unwrap_or(""),
@@ -255,23 +275,24 @@ pub(crate) fn render(
                     false,
                     false,
                 );
-                label(
-                    scene,
-                    Rect::new(time_x, title_y, 37.0, 18.0),
-                    &format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64),
+                scene.label(
+                    Rect::new(time_x, title_y, ACTIVITY_TIME_W, 18.0),
+                    &time_str,
                     pal.fg3,
                     TypeRole::Meta.metrics().size,
                     true,
-                    false,
+                    FontWeight::Regular,
+                    TextAlign::Right,
                 );
                 hit(scene, row, "team:activity", post.message.to_string());
                 y += row.h;
                 if team.activity_expanded.contains(&post.message) {
-                    let lines = measure.wrap_lines(&post.body, width - 20.0, TypeRole::Ui.metrics().size, false);
+                    let body_w = width - ACTIVITY_PAD_X * 2.0;
+                    let lines = measure.wrap_lines(&post.body, body_w, TypeRole::Ui.metrics().size, false);
                     for line in lines.iter().take(8) {
                         label(
                             scene,
-                            Rect::new(prefix_x, y, width - 20.0, 18.0),
+                            Rect::new(prefix_x, y, body_w, 18.0),
                             line,
                             pal.fg2,
                             TypeRole::Ui.metrics().size,
@@ -283,7 +304,7 @@ pub(crate) fn render(
                     if lines.len() > 8 {
                         label(
                             scene,
-                            Rect::new(prefix_x, y, width - 20.0, 18.0),
+                            Rect::new(prefix_x, y, body_w, 18.0),
                             &format!("+{}", crate::tokens::counted(lines.len() - 8, "line")),
                             pal.fg3,
                             TypeRole::Meta.metrics().size,
@@ -402,17 +423,18 @@ pub(crate) fn preview_header(
     let title = Rect::new(body.x, body.y, body.w, pointer_size(34.0, touch));
     let center = title.y + title.h * 0.5;
     let back_size = pointer_size(28.0, touch);
+    let pad_x = crate::inspector::HEADER_PAD_X;
     action_icon(
         scene,
         pal,
-        Rect::new(title.x + 7.0, center - back_size * 0.5, back_size, back_size),
+        Rect::new(title.x + pad_x, center - back_size * 0.5, back_size, back_size),
         IconId::ChevLeft,
         "inspector:tab",
         "team",
         "Team",
         ActionTone::Neutral,
     );
-    let mut rx = title.right() - 8.0;
+    let mut rx = title.right() - pad_x;
     let can_message = !retired && !team.snapshot.archived;
     if can_message {
         let message_btn = crate::ui::ButtonSpec::new(crate::ui::ButtonKind::Secondary.style(), "Message");
@@ -513,10 +535,11 @@ pub(crate) fn preview_header(
             }
         }
     }
+    const PREVIEW_BACK_GAP: f32 = 8.0;
     const PREVIEW_SHAPE_GAP: f32 = 6.0;
     const PREVIEW_SHAPE_SIZE: f32 = 12.0;
     const PREVIEW_SHAPE_MIN_PAD: f32 = 2.0;
-    let name_x = title.x + back_size + 14.0;
+    let name_x = title.x + pad_x + back_size + PREVIEW_BACK_GAP;
     let name_w = (rx - name_x - (PREVIEW_SHAPE_GAP + PREVIEW_SHAPE_SIZE + PREVIEW_SHAPE_MIN_PAD)).max(20.0);
     let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
     label(
@@ -561,9 +584,10 @@ fn member_speed(
     let label_tm = TypeRole::Meta.metrics();
     let meta_tm = TypeRole::mono_meta();
     let cells = crate::deck_popovers::speed_cells(Some(speed));
+    let content = crate::inspector::content_rect(r);
     for (row, (label, value)) in ["Prefill", "Decode"].iter().zip(&cells).enumerate() {
         let y = r.y + 9.0 + 18.0 * row as f32;
-        let line = Rect::new(r.x + 16.0, y, r.w - 32.0, label_tm.line_height);
+        let line = Rect::new(content.x, y, content.w, label_tm.line_height);
         crate::ui::label_in(scene, line, *label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
         let fg = if value == crate::deck_popovers::NO_SPEED { pal.fg3 } else { pal.fg1 };
         crate::ui::label_in(scene, line, value.as_str(), fg, meta_tm, FontWeight::Regular, TextAlign::Right);
@@ -580,6 +604,7 @@ pub(crate) fn changes(
     body: Rect,
     scroll: f32,
 ) -> RightStageMetrics {
+    let content = crate::inspector::content_rect(body);
     let start = body.y + 8.0 - scroll;
     let mut y = start;
     for member in &team.snapshot.members {
@@ -600,14 +625,14 @@ pub(crate) fn changes(
         let head_y = y + (MEMBER_HEAD_H - MEMBER_HEAD_TEXT_H) * 0.5;
         label(
             scene,
-            Rect::new(body.x + 16.0, head_y, body.w - 116.0, MEMBER_HEAD_TEXT_H),
+            Rect::new(content.x, head_y, body.w - 116.0, MEMBER_HEAD_TEXT_H),
             &card.name,
             pal.fg1,
             TypeRole::Ui.metrics().size,
             false,
             true,
         );
-        stats(scene, pal, measure, &card, body.right() - 14.0, head_y);
+        stats(scene, pal, measure, &card, content.right(), head_y);
         y += MEMBER_HEAD_H;
         const FILE_ICON_X: f32 = 6.0;
         const FILE_ICON_W: f32 = 14.0;
@@ -822,4 +847,122 @@ pub(crate) fn confirmation(
         true,
     );
     scene.set_layer(previous);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_gpui::theme::ThemeMode;
+
+    fn sample_team() -> TeamState {
+        let raw = include_str!("../../../fixtures/team/retired-and-answered.json");
+        let snapshot: crate::app::team::TeamSnapshot = serde_json::from_str(raw).expect("team fixture");
+        TeamState::new(snapshot)
+    }
+
+    #[test]
+    fn preview_header_and_team_changes_align_to_insets() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        let team = sample_team();
+        let body = Rect::new(1000.0, 40.0, 440.0, 860.0);
+
+        let mut head_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        preview_header(&mut head_scene, &pal, &measure, &team, "s-writer", body, false, 0);
+        let head_frame = head_scene.finish();
+        let back_x = head_frame.hit_regions.iter()
+            .find(|h| h.action == "inspector:tab" && h.payload == "team")
+            .expect("back hit")
+            .rect
+            .x;
+        assert_eq!(back_x, body.x + 8.0);
+        let name_x = head_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, .. } if text == "writer" => Some(*x),
+            _ => None,
+        });
+        assert_eq!(name_x, Some(body.x + 8.0 + 28.0 + 8.0));
+
+        let mut changes_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        changes(&mut changes_scene, &pal, &measure, &team, body, 0.0);
+        let changes_frame = changes_scene.finish();
+        let member_x = changes_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, .. } if text == "writer" => Some(*x),
+            _ => None,
+        });
+        assert_eq!(member_x, Some(body.x + 16.0));
+        let stat_x = changes_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, .. } if text == "+2" => Some(*x),
+            _ => None,
+        }).expect("+2 stat");
+        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true);
+        assert!(
+            ((stat_x + stat_w) - (body.right() - 16.0)).abs() <= 0.5,
+            "stat_x={stat_x} stat_w={stat_w} expected_right={}",
+            body.right() - 16.0
+        );
+    }
+
+    #[test]
+    fn member_row_centers_desktop_lines_and_keeps_touch_row_unchanged() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        let mut team = sample_team();
+        team.activity_open = true;
+        let cards: Vec<_> = team.snapshot.members.iter()
+            .filter(|m| m.status != "exited")
+            .filter_map(|m| build_agent(&team, &m.session, None))
+            .collect();
+        let body = Rect::new(1000.0, 40.0, 440.0, 860.0);
+
+        let mut desktop = SceneBuilder::new(1440.0, 900.0, 2.0);
+        render(&mut desktop, &pal, &measure, &team, &cards, body, 0.0, false, false, true, 0, 0, 0);
+        let desktop_frame = desktop.finish();
+        let writer_y = desktop_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { y, text, .. } if text == "writer" => Some(*y),
+            _ => None,
+        }).expect("writer desktop title");
+        let writer_row_y = desktop_frame.hit_regions.iter()
+            .find(|h| h.action == "team:peek" && h.payload == "s-writer")
+            .expect("writer hit")
+            .rect
+            .y;
+        assert_eq!(writer_y, writer_row_y + 6.0);
+        let stat_x = desktop_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, .. } if text == "+2" => Some(*x),
+            _ => None,
+        }).expect("+2 desktop stat");
+        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true);
+        assert!(
+            ((stat_x + stat_w) - (body.right() - 16.0)).abs() <= 0.5,
+            "stat_x={stat_x} stat_w={stat_w} expected_right={}",
+            body.right() - 16.0
+        );
+        let expected_time = format_clock(team.snapshot.activity[0].created_ms.max(0) as u64);
+        let time_right = desktop_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, align: TextAlign::Right, .. } if *text == expected_time => Some(*x),
+            _ => None,
+        }).expect("right-aligned activity timestamp");
+        assert!(
+            (time_right - (stat_x + stat_w)).abs() <= 0.5,
+            "activity time right {time_right} must match member stats right {}",
+            stat_x + stat_w
+        );
+
+        let mut touch_scene = SceneBuilder::new(390.0, 844.0, 2.0);
+        let narrow_body = Rect::new(0.0, 44.0, 390.0, 800.0);
+        render(&mut touch_scene, &pal, &measure, &team, &cards, narrow_body, 0.0, true, true, false, 0, 0, 0);
+        let touch_frame = touch_scene.finish();
+        let touch_writer_y = touch_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { y, text, .. } if text == "writer" => Some(*y),
+            _ => None,
+        }).expect("writer touch title");
+        let touch_row_y = touch_frame.hit_regions.iter()
+            .find(|h| h.action == "team:peek" && h.payload == "s-writer")
+            .expect("writer touch hit")
+            .rect
+            .y;
+        assert_eq!(touch_writer_y, touch_row_y + 7.0);
+    }
 }

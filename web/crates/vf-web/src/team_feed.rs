@@ -17,6 +17,12 @@ use crate::ui::{format_clock, hit, hit_with_tooltip};
 use vf_harness_proto::events::{RunPhase, RunProgressStage};
 use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamPostView};
 
+const CARD_PAD_X: f32 = 12.0;
+const CARD_PAD_Y: f32 = 12.0;
+const PILL_TOP_DELTA: f32 = 1.0;
+const PILL_H: f32 = 20.0;
+const DELIVERY_ICON_SIZE: f32 = 12.0;
+
 pub(crate) fn label(
     scene: &mut SceneBuilder,
     rect: Rect,
@@ -780,10 +786,11 @@ fn render_post(
             hit(
                 scene,
                 Rect::new(
-                    x + 14.0,
-                    y + 11.0,
-                    (measure.measure_width(&reply_name, TypeRole::Ui.metrics().size, false) + 28.0).min(width - 34.0),
-                    20.0,
+                    x + CARD_PAD_X,
+                    y + CARD_PAD_Y + PILL_TOP_DELTA,
+                    (measure.measure_width(&reply_name, TypeRole::Ui.metrics().size, false) + 28.0)
+                        .min(width - CARD_PAD_X * 2.0 - 6.0),
+                    PILL_H,
                 ),
                 "team:post_locate",
                 reply.message.to_string(),
@@ -797,7 +804,13 @@ fn render_post(
                 IconId::Clock
             };
             let color = if refused { pal.amber } else { pal.fg3 };
-            let rect = Rect::new(x + width - 21.0, y + 14.0, 12.0, 12.0);
+            let first_line_center = y + CARD_PAD_Y + TypeRole::Prompt.metrics().line_height * 0.5;
+            let rect = Rect::new(
+                x + width - CARD_PAD_X - DELIVERY_ICON_SIZE,
+                first_line_center - DELIVERY_ICON_SIZE * 0.5,
+                DELIVERY_ICON_SIZE,
+                DELIVERY_ICON_SIZE,
+            );
             scene.icon(icon, rect, color, ICON_STROKE);
             crate::ui::inert_with_tooltip(
                 scene,
@@ -887,7 +900,7 @@ fn human_post(
         })
         .collect();
     let metrics = TypeRole::Prompt.metrics();
-    let max_width = (width - 28.0).max(40.0);
+    let max_width = (width - CARD_PAD_X * 2.0).max(40.0);
     let top_width = (max_width - if narrow { 64.0 } else { 40.0 }).max(40.0);
     let tags_width: f32 = tags.iter().map(|(_, _, w)| w + 4.0).sum();
     let single_line = (top_width - tags_width) >= 75.0;
@@ -908,15 +921,13 @@ fn human_post(
             ));
         }
     }
-    const PILL_TOP_DELTA: f32 = 1.0;
-    const PILL_H: f32 = 20.0;
     const PILL_TEXT_GAP: f32 = 4.0;
     let text_offset = if single_line { 0.0 } else { PILL_TOP_DELTA + PILL_H + PILL_TEXT_GAP };
-    let h = 22.0 + text_offset + metrics.line_height * lines.len().max(1) as f32;
+    let h = CARD_PAD_Y * 2.0 + text_offset + metrics.line_height * lines.len().max(1) as f32;
     scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, crate::tokens::R_CARD);
-    let mut tx = x + 14.0;
+    let mut tx = x + CARD_PAD_X;
     for (tag, icon, w) in tags {
-        let pill = Rect::new(tx, y + 12.0, w, PILL_H);
+        let pill = Rect::new(tx, y + CARD_PAD_Y + PILL_TOP_DELTA, w, PILL_H);
         crate::ui::badge(scene, measure, pill, &tag, pill_style(icon));
         if tag.starts_with('+') && targets.len() > show {
             let names = targets
@@ -939,13 +950,13 @@ fn human_post(
         let start = scene.selectable_len();
         scene.selectable_text(
             Rect::new(
-                x + 14.0
+                x + CARD_PAD_X
                     + if single_line && index == 0 {
                         tags_width
                     } else {
                         0.0
                     },
-                y + 11.0 + text_offset + index as f32 * metrics.line_height,
+                y + CARD_PAD_Y + text_offset + index as f32 * metrics.line_height,
                 0.0,
                 metrics.line_height,
             ),
@@ -978,7 +989,6 @@ fn question(
     now_ms: u64,
     collapse: Option<f32>,
 ) -> f32 {
-    const CARD_PAD_X: f32 = 12.0;
     const HEAD_ICON_W: f32 = 16.0;
     const HEAD_ICON_GAP: f32 = 8.0;
     const SUBMIT_GAP: f32 = 6.0;
@@ -1391,5 +1401,50 @@ mod tests {
         assert!(matches!(reply.blocks.as_slice(), [TurnBlock::Prose(_)]));
         assert!(reply.hide_prompt && reply.receipt.is_some());
         assert!(matches!(wake.blocks.as_slice(), [TurnBlock::Prose(text)] if text == "Reviewed."));
+    }
+
+    #[test]
+    fn human_post_padding_and_delivery_icon_align_to_12px_insets() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let measure = vf_gpui::text::CachedTextMeasurer::default();
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let raw = include_str!("../../../fixtures/team/recipients-and-applied-retirement.json");
+        let snapshot: crate::app::team::TeamSnapshot = serde_json::from_str(raw).expect("team fixture");
+        let team = TeamState::new(snapshot);
+        let entry_post = team
+            .snapshot
+            .main
+            .iter()
+            .find_map(|entry| match entry {
+                TeamMainEntry::Post(p)
+                    if p.from.is_none()
+                        && p.deliveries
+                            .iter()
+                            .any(|d| !matches!(d.status.as_str(), "picked_up" | "answered")) =>
+                {
+                    Some(p)
+                }
+                _ => None,
+            })
+            .expect("user post with pending or refused delivery receipt");
+        let (x, y, width) = (40.0, 100.0, 560.0);
+        render_post(
+            &mut scene, &pal, &measure, &team, entry_post, x, y, width,
+            false, false, 0, false, 0,
+        );
+        let frame = scene.finish();
+        let icon_rect = frame.commands.iter().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Icon { id: IconId::Clock | IconId::Warning, rect, .. } => Some(*rect),
+            _ => None,
+        }).expect("delivery icon");
+        assert_eq!(icon_rect.right(), x + width - 12.0);
+        let expected_center = y + 12.0 + TypeRole::Prompt.metrics().line_height * 0.5;
+        assert!((icon_rect.y + icon_rect.h * 0.5 - expected_center).abs() < 0.01);
+        let first_text = frame.commands.iter().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x: tx, y: ty, text, .. }
+                if entry_post.body.starts_with(text.as_str()) => Some((*tx, *ty)),
+            _ => None,
+        }).expect("user post text");
+        assert_eq!(first_text.1, y + 12.0);
     }
 }

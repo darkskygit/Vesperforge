@@ -1187,7 +1187,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
-    "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
+    "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict", "team-drafting", "team-eight",
     "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
     "team-launchpad-permissions",
     "team-member-pending", "team-member-retired", "team-multiple", "team-permissions",
@@ -2261,50 +2261,53 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             ],
             ..Default::default()
         },
-        "command-running" => DemoOverride {
-            active: true,
-            state_name: "command-running".to_owned(),
-            workspace_name: "vesperforge".to_owned(),
-            workspace_path: "~/Source/Vesperforge".to_owned(),
-            session_title: "Run web unit tests".to_owned(),
-            branch_name: "main".to_owned(),
-            branch_count: 1,
-            pulse: Some(PulseState::RunningTool {
-                command: "cargo test -p vf-web --lib".to_owned(),
-                elapsed_s: 4.0,
-            }),
-            turns: demo_turns(vec![DemoTurn {
-                node_id: 1,
-                is_fork: false,
-                is_live: true,
-                is_error: false,
-                is_approval: false,
-                prompt: "Run the web crate unit tests and check layout assertions.".to_owned(),
-                attachments: Vec::new(),
-                sibling_idx: 1,
-                sibling_total: 1,
-                steps: Vec::new(),
-                prose: String::new(),
-                trailing_prose: String::new(),
-                show_caret: false,
-                caret_alpha: 0.0,
-                receipt: None,
-                cards: vec![StreamCard::Command {
-                    call_node_id: 201,
-                    job: None,
-                    cmd: "cargo test --manifest-path web/Cargo.toml -p vf-web --lib".to_owned(),
-                    passed_label: None,
-                    elapsed: "4s".to_owned(),
-                    running: true,
-                    tail: vec![
-                        "   Compiling vf-web v0.20.0".to_owned(),
-                        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s".to_owned(),
-                        "     Running unittests src/lib.rs (target/debug/deps/vf_web)".to_owned(),
-                        "running 142 tests".to_owned(),
-                    ],
-                }],
-            }]),
-            ..Default::default()
+        "command-running" => {
+            let cmd = "cargo test --manifest-path web/Cargo.toml -p vf-web --lib";
+            DemoOverride {
+                active: true,
+                state_name: "command-running".to_owned(),
+                workspace_name: "vesperforge".to_owned(),
+                workspace_path: "~/Source/Vesperforge".to_owned(),
+                session_title: "Run web unit tests".to_owned(),
+                branch_name: "main".to_owned(),
+                branch_count: 1,
+                pulse: Some(PulseState::RunningTool {
+                    command: cmd.to_owned(),
+                    elapsed_s: 4.0,
+                }),
+                turns: demo_turns(vec![DemoTurn {
+                    node_id: 1,
+                    is_fork: false,
+                    is_live: true,
+                    is_error: false,
+                    is_approval: false,
+                    prompt: "Run the web crate unit tests and check layout assertions.".to_owned(),
+                    attachments: Vec::new(),
+                    sibling_idx: 1,
+                    sibling_total: 1,
+                    steps: Vec::new(),
+                    prose: String::new(),
+                    trailing_prose: String::new(),
+                    show_caret: false,
+                    caret_alpha: 0.0,
+                    receipt: None,
+                    cards: vec![StreamCard::Command {
+                        call_node_id: 201,
+                        job: None,
+                        cmd: cmd.to_owned(),
+                        passed_label: None,
+                        elapsed: "4s".to_owned(),
+                        running: true,
+                        tail: vec![
+                            "   Compiling vf-web v0.20.0".to_owned(),
+                            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s".to_owned(),
+                            "     Running unittests src/lib.rs (target/debug/deps/vf_web)".to_owned(),
+                            "running 142 tests".to_owned(),
+                        ],
+                    }],
+                }]),
+                ..Default::default()
+            }
         },
         "job-running" => DemoOverride {
             active: true,
@@ -2520,7 +2523,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         "team" | "team-question" | "team-retired" | "team-archived" | "at-team-members" | "team-reply" | "team-drafting" | "team-recipients" | "team-permissions"
         | "team-member-pending" | "team-member-retired" | "team-retire-confirm" | "team-archive-confirm"
         | "team-five" | "team-eight" | "team-twelve" | "team-sticky" | "team-multiple" | "team-conflict"
-        | "team-activity" | "team-recipients-delivery" | "team-run-outcomes"
+        | "team-activity" | "team-changes" | "team-recipients-delivery" | "team-run-outcomes"
         | "drawer-narrow-team" | "drawer-narrow-peek" | "peek-running" => {
             let raw = match name {
                 "team-question" => include_str!("../../../fixtures/team/member-question.json"),
@@ -2529,7 +2532,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 "team-five" => include_str!("../../../fixtures/team/five-members.json"),
                 "team-eight" | "team-reply" | "team-conflict" => include_str!("../../../fixtures/team/eight-members.json"),
                 "team-twelve" | "team-sticky" | "team-multiple" => include_str!("../../../fixtures/team/twelve-members.json"),
-                "team-retired" | "team-activity" | "drawer-narrow-team" | "drawer-narrow-peek" | "team-member-pending" | "team-member-retired" | "team-retire-confirm" =>
+                "team-retired" | "team-activity" | "team-changes" | "drawer-narrow-team" | "drawer-narrow-peek" | "team-member-pending" | "team-member-retired" | "team-retire-confirm" =>
                     include_str!("../../../fixtures/team/retired-and-answered.json"),
                 "team-archived" => include_str!("../../../fixtures/team/archived.json"),
                 _ => include_str!("../../../fixtures/team/running-pulse.json"),
@@ -2538,6 +2541,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 serde_json::from_str(raw).expect("kernel team fixture");
             let right_stage = match name {
                 "team-retired" | "team-activity" | "drawer-narrow-team" => RightStageMode::Team,
+                "team-changes" => RightStageMode::Changes,
                 "drawer-narrow-peek" | "peek-running" | "team-member-pending" | "team-member-retired" | "team-conflict" => snapshot.members.iter().find(|m| {
                     match name {
                         "drawer-narrow-peek" | "team-member-pending" =>
@@ -4217,6 +4221,46 @@ mod workbench_tests {
                 "fixture {name} missing expected text {expected:?}; got {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn team_changes_fixture_opens_changes_tab_and_command_running_matches_pulse() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state("team-changes");
+        assert_eq!(app.right_stage, crate::inspector::RightStageMode::Changes);
+        let frame = app.render_frame(1440.0, 900.0, 2.0);
+        let texts: Vec<&str> = frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["tester", "writer", "check.txt", "notes.txt", "+2"] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "team-changes missing {expected:?}; got {texts:?}"
+            );
+        }
+
+        let demo = crate::demo::load_demo("command-running", ThemeMode::Light);
+        let pulse_cmd = match demo.pulse {
+            Some(crate::pulse::PulseState::RunningTool { command, .. }) => command,
+            other => panic!("expected RunningTool pulse, got {other:?}"),
+        };
+        let card_cmd = demo.turns[0]
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                crate::stream::TurnBlock::Card(crate::stream::StreamCard::Command { cmd, .. }) => {
+                    Some(cmd.as_str())
+                }
+                _ => None,
+            })
+            .expect("command card");
+        assert_eq!(pulse_cmd, card_cmd);
     }
 
     #[test]

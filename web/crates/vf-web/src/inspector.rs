@@ -11,6 +11,19 @@ use crate::tokens::{
 };
 use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, Keycaps, icon_button, block_hits, hit, hit_with_tooltip};
 
+pub(crate) const HEADER_PAD_X: f32 = 8.0;
+pub(crate) const CONTENT_PAD_X: f32 = 16.0;
+
+/// Content column inset from the right drawer's edges, with the 1px left divider inside it.
+pub(crate) fn content_rect(body: Rect) -> Rect {
+    Rect::new(
+        body.x + CONTENT_PAD_X,
+        body.y,
+        (body.w - CONTENT_PAD_X * 2.0).max(0.0),
+        body.h,
+    )
+}
+
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum RightStageMode {
@@ -233,8 +246,8 @@ pub(crate) fn render_right_stage(
 
     let ui_tm = TypeRole::Ui.metrics();
     let cy = head.y + head.h * 0.5 - 0.5;
-    let lx = head.x + 17.0;
-    let mut rx = head.right() - 6.0;
+    let lx = head.x + CONTENT_PAD_X;
+    let mut rx = head.right() - HEADER_PAD_X;
     let changes_tab = matches!(mode, RightStageMode::Changes);
     let review_key = diff_state
         .review_key
@@ -358,7 +371,7 @@ pub(crate) fn render_right_stage(
         [("details", "Details", 0), ("changes", "Changes", changes.len())]
     };
     let first_tab = scene.hit_count();
-    let remaining = tabs::builtins(scene, pal, measurer, head, lx - 8.0,
+    let remaining = tabs::builtins(scene, pal, measurer, head, lx - HEADER_PAD_X,
         rx - if pages.is_empty() { 0.0 } else { 30.0 }, &builtins, mode.tab());
     if touch_drawer {
         enlarge_drawer_tabs(scene, first_tab);
@@ -491,7 +504,7 @@ pub(crate) fn render_right_stage(
                 let seg_w = crate::ui::segmented_width_for_pointer(measurer, &labels, touch);
                 let selected = usize::from(ui.changes);
                 crate::ui::segmented_for_pointer(scene, pal, crate::ui::ControlSurface::Paper, measurer,
-                    body.x + 16.0 + seg_w, top + row_h * 0.5, &[("Activity", "activity"), (&changes, "changes")],
+                    content_rect(body).x + seg_w, top + row_h * 0.5, &[("Activity", "activity"), (&changes, "changes")],
                     selected, selected as f32, "team:peek_tab", touch);
                 let rest = Rect::new(body.x, top + row_h, body.w, (body.bottom() - top - row_h).max(0.0));
                 scene.push_clip(rest);
@@ -518,7 +531,7 @@ pub(crate) fn render_right_stage(
                 let total_add: usize = changes.iter().map(|f| f.added).sum();
                 let total_del: usize = changes.iter().map(|f| f.removed).sum();
                 let mono_tm = TypeRole::Mono.metrics();
-                let mut sx = sub.x + 16.0;
+                let mut sx = sub.x + CONTENT_PAD_X;
                 let add_s = format!("+{total_add}");
                 let del_s = format!("−{total_del}");
                 scene.text(
@@ -567,12 +580,13 @@ pub(crate) fn render_right_stage(
             };
             let start_y = changes_body.y + 16.0 - diff_state.scroll_y;
             let mut y = start_y;
-            let card_w = (changes_body.w - 32.0).max(160.0);
+            let content = content_rect(changes_body);
+            let card_w = content.w.max(160.0);
             let default_open = changes.len() <= 3;
             let mut diff_max_scroll_x = BTreeMap::new();
             let mut review_tops = Vec::new();
             if let Some(overlay) = diff_state.review.filter(|_| !changes.is_empty()) {
-                y = render_general_findings(scene, pal, measurer, overlay, changes_body.x + 16.0, y, card_w, start_y, diff_state, &mut review_tops);
+                y = render_general_findings(scene, pal, measurer, overlay, content.x, y, card_w, start_y, diff_state, &mut review_tops);
             }
             for file in changes {
                 // A file with findings opens in full, so no finding sits on a hidden line.
@@ -608,12 +622,12 @@ pub(crate) fn render_right_stage(
                     review: diff_state.review,
                     review_origin_y: start_y,
                 };
-                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, changes_body.x + 16.0, y, card_w, &opts, &mut review_tops);
+                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, content.x, y, card_w, &opts, &mut review_tops);
                 diff_max_scroll_x.insert(file.path.clone(), max_x);
                 y = next_y + 10.0;
             }
             if changes.is_empty() {
-                scene.text(changes_body.x + 16.0, changes_body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                scene.text(content.x, changes_body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             }
             let max_scroll_y = if changes.is_empty() {
                 0.0
@@ -678,8 +692,9 @@ fn render_member_activity(
     ui: &mut PeekActivity,
 ) -> RightStageMetrics {
     if turns.is_empty() {
+        let content = content_rect(body);
         let text = if running { "Starting" } else { "No activity yet" };
-        crate::team_feed::label(scene, Rect::new(body.x + 16.0, body.y + 10.0, body.w - 32.0, 20.0),
+        crate::team_feed::label(scene, Rect::new(content.x, body.y + 10.0, content.w, 20.0),
             text, pal.fg3, TypeRole::Ui.metrics().size, false, false);
         return RightStageMetrics::default();
     }
@@ -721,8 +736,9 @@ fn render_member_peek_body(
     now_ms: u64,
     diff_state: &InspectorDiffViewState<'_>,
 ) -> RightStageMetrics {
-    let px = body.x + 17.0;
-    let pw = (body.w - 33.0).max(180.0);
+    let content = content_rect(body);
+    let px = content.x;
+    let pw = content.w.max(180.0);
     let start_y = body.y + 10.0 - diff_state.scroll_y;
     let mut y = start_y;
     if data.files.is_empty() {
@@ -944,10 +960,11 @@ pub(crate) fn render_diff_file_card_measured(
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
 
-    // Left: 11px chevron, 12px mono status letter, 12px mono path (dir fg3 + name fg1)
-    const HEAD_PAD_L: f32 = 10.0;
+    // Left: 11px chevron in a 12px box, 12px mono status letter, 12px mono path (dir fg3 + name fg1)
+    const HEAD_PAD_L: f32 = 12.0;
     const CHEV_W: f32 = 11.0;
-    const CHEV_GAP: f32 = 5.0;
+    const CHEV_BOX_W: f32 = 12.0;
+    const CHEV_GAP: f32 = 4.0;
     const STATUS_SLOT_W: f32 = 16.0;
     let chev = if body_h > 0.0 {
         IconId::ChevDown
@@ -960,7 +977,7 @@ pub(crate) fn render_diff_file_card_measured(
         'D' => pal.red,
         _ => pal.fg2,
     };
-    let status_x = card.x + HEAD_PAD_L + CHEV_W + CHEV_GAP;
+    let status_x = card.x + HEAD_PAD_L + CHEV_BOX_W + CHEV_GAP;
     scene.text(
         status_x,
         cy - mono_tm.line_height * 0.5,
@@ -1579,14 +1596,15 @@ fn render_details_body(
 ) -> RightStageMetrics {
     let meta_tm = TypeRole::Meta.metrics();
     let ui_tm = TypeRole::Ui.metrics();
-    let x = body.x + 17.0;
+    let content = content_rect(body);
+    let x = content.x;
     let mut y = body.y + 14.0 - scroll_y;
     for section in sections {
         // A section's key column fits its widest key up to half the drawer. A longer key wraps.
         let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false)).fold(0.0, f32::max);
-        let label_w = (widest + 12.0).clamp(96.0, ((body.w - 33.0) * 0.5).max(96.0));
+        let label_w = (widest + 12.0).clamp(96.0, (content.w * 0.5).max(96.0));
         let value_x = x + label_w;
-        let value_w = (body.right() - 16.0 - value_x).max(80.0);
+        let value_w = (content.right() - value_x).max(80.0);
         scene.text(x, y, &section.title, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Medium, false, None);
         y += meta_tm.line_height + 4.0;
         for (label, value) in &section.rows {
@@ -1872,4 +1890,142 @@ pub(crate) fn render_irreversible_revert_dialog(
     }
 
     scene.set_layer(prev);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_gpui::theme::ThemeMode;
+
+    #[test]
+    fn diff_card_path_aligns_with_sign_column_and_expand_chevron() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::default();
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let preview_lines: Vec<DiffPreviewLine> = (1..=16)
+            .map(|n| DiffPreviewLine {
+                line_no: Some(n),
+                sign: '+',
+                text: format!("line {n}"),
+                is_hunk_sep: false,
+            })
+            .collect();
+        let file = ChangedFileSummary {
+            path: "src/net.rs".to_owned(),
+            status_char: 'M',
+            added: 16,
+            removed: 0,
+            binary: false,
+            truncated: false,
+            has_revert: true,
+            preview_lines,
+        };
+        let card_x = 100.0;
+        let opts = DiffCardRenderOpts {
+            is_stream: false,
+            historical: false,
+            mention_read_only: false,
+            expanded: true,
+            full_expanded: false,
+            narrow: false,
+            coarse_pointer: false,
+            scroll_x: 0.0,
+            hovered_hit_id: None,
+            focused_line: None,
+            flash_line: None,
+            allow_revert: true,
+            workspace_busy: false,
+            hunk_revertable: None,
+            pending_revert: None,
+            file_action_menu_open: false,
+            now_ms: 0,
+            review: None,
+            review_origin_y: 0.0,
+        };
+        render_diff_file_card_measured(&mut scene, &pal, &measurer, &file, card_x, 20.0, 400.0, &opts, &mut Vec::new());
+        let frame = scene.finish();
+
+        let mut chevrons = Vec::new();
+        let mut status_x = None;
+        let mut path_x = None;
+        let mut sign_x = None;
+        for cmd in &frame.commands {
+            match cmd {
+                DrawCommand::Icon { id: IconId::ChevDown, rect, .. } => chevrons.push(rect.x),
+                DrawCommand::Text { x, text, .. } if text == "M" => status_x = Some(*x),
+                DrawCommand::Text { x, text, .. } if text == "src/" => path_x = Some(*x),
+                DrawCommand::Text { x, text, .. } if text == "+" && sign_x.is_none() => sign_x = Some(*x),
+                _ => {}
+            }
+        }
+        assert_eq!(chevrons.len(), 2, "expected header and expand bar chevrons");
+        assert_eq!(chevrons[0], card_x + 12.0);
+        assert_eq!(status_x, Some(card_x + 28.0));
+        assert_eq!(path_x, Some(card_x + 44.0));
+        assert_eq!(sign_x, Some(card_x + 44.0));
+        assert_eq!(chevrons[1], card_x + 44.0);
+    }
+
+    #[test]
+    fn right_stage_header_and_content_insets_align_to_grid() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::default();
+        let rect = Rect::new(1000.0, 0.0, 440.0, 900.0);
+
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let details = vec![DetailSection {
+            title: "Session".to_owned(),
+            rows: vec![("Model".to_owned(), "Qwen3.8-27B".to_owned())],
+        }];
+        let diff_state = InspectorDiffViewState::default();
+        let mut plates = crate::ui::surface::Plates::default();
+        let mut page_frame = crate::view_renderer::PageFrame::default();
+        render_right_stage(
+            &mut scene, &pal, &measurer, &RightStageMode::Details, rect, &[], None, &[],
+            &details, 0, false, &diff_state, &mut plates, &mut page_frame,
+        );
+        let frame = scene.finish();
+        let close_right = frame.hit_regions.iter()
+            .find(|h| h.action == "inspector:close")
+            .expect("close hit")
+            .rect
+            .right();
+        assert_eq!(close_right, rect.right() - 8.0);
+        let first_tab_x = frame.hit_regions.iter()
+            .find(|h| h.action == "inspector:tab" && h.payload == "details")
+            .expect("details tab hit")
+            .rect
+            .x;
+        assert_eq!(first_tab_x, rect.x + 8.0);
+        let section_x = frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { x, text, .. } if text == "Session" => Some(*x),
+            _ => None,
+        });
+        assert_eq!(section_x, Some(rect.x + 16.0));
+
+        let mut peek_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let data = MemberPeekData {
+            running: false,
+            files: vec![ChangedFileSummary {
+                path: "notes.txt".to_owned(),
+                status_char: 'A',
+                added: 2,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                has_revert: false,
+                preview_lines: Vec::new(),
+            }],
+        };
+        render_member_peek_body(&mut peek_scene, &pal, &measurer, &data, rect, 0, &diff_state);
+        let peek_frame = peek_scene.finish();
+        let card_rect = peek_frame.commands.iter().find_map(|c| match c {
+            DrawCommand::FillRect { rect: r, .. } if (r.w - (rect.w - 32.0)).abs() < 0.01 => Some(*r),
+            _ => None,
+        }).expect("member peek diff card");
+        assert_eq!(card_rect.x, rect.x + 16.0);
+        assert_eq!(card_rect.right(), rect.right() - 16.0);
+    }
 }
