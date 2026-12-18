@@ -1,0 +1,21 @@
+[package]
+name = "vf-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native macOS desktop client for the Vesperforge harness"
+
+[features]
+default = []
+visual-fixture = ["vf-web/visual-fixture"]
+
+[dependencies]
+vf-gpui = { path = "../vf-gpui" }
+vf-web = { path = "../vf-web" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFAttributedString", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CTFont", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTRun", "CTStringAttributes"] }

@@ -1253,6 +1253,13 @@ const TOOL_DEMO_IMAGES: [(&str, [u32; 2]); 6] = [
     ("bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc", [1024, 512]),
 ];
 
+pub fn all_demo_images() -> impl Iterator<Item = (&'static str, [u32; 2])> {
+    DEMO_IMAGES
+        .into_iter()
+        .chain(STUDIO_DEMO_IMAGES)
+        .chain(TOOL_DEMO_IMAGES)
+}
+
 const DEMO_NAMES: [&str; 5] = [
     "m5u-session-light.png",
     "phone-table-selection.png",

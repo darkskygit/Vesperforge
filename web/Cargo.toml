@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vf-gpui", "crates/vf-web"]
+members = ["crates/vf-gpui", "crates/vf-web", "crates/vf-desktop"]
 resolver = "2"
 
 [workspace.package]

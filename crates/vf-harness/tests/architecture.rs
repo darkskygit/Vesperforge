@@ -416,6 +416,7 @@ fn tests_never_wait_on_the_wall_clock() {
         root().join("../vf-harness-proto"),
         repo.join("web/crates/vf-web"),
         repo.join("web/crates/vf-gpui"),
+        repo.join("web/crates/vf-desktop"),
     ];
     for krate in crates {
         let mut sources = rust_files(&krate.join("src"));

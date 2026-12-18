@@ -156,11 +156,22 @@ impl FaceTable {
 
 /// Measures text using cached string widths, per-character face advances, then a deterministic
 /// estimate.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CachedTextMeasurer {
     exact_widths: BTreeMap<(String, u32, bool, u16), f32>,
     faces: BTreeMap<(bool, u16, u32), FaceTable>,
     measurement_revision: u64,
+    backend: Option<std::rc::Rc<dyn TextMeasurer>>,
+}
+
+impl std::fmt::Debug for CachedTextMeasurer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedTextMeasurer")
+            .field("exact_widths", &self.exact_widths)
+            .field("faces", &self.faces)
+            .field("measurement_revision", &self.measurement_revision)
+            .finish()
+    }
 }
 
 /// Cache key of a font size, in hundredths of a CSS pixel.
@@ -171,6 +182,12 @@ fn size_key(size_px: f32) -> u32 {
 impl CachedTextMeasurer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_backend(&mut self, backend: std::rc::Rc<dyn TextMeasurer>) {
+        self.backend = Some(backend);
+        self.exact_widths.clear();
+        self.measurement_revision = self.measurement_revision.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {
@@ -333,16 +350,29 @@ fn estimate_width(text: &str, size_px: f32, mono: bool, face: Option<&FaceTable>
 
 impl TextMeasurer for CachedTextMeasurer {
     fn measurement_revision(&self) -> u64 {
-        self.measurement_revision
+        let backend_rev = self
+            .backend
+            .as_ref()
+            .map_or(0, |backend| backend.measurement_revision());
+        self.measurement_revision.wrapping_add(backend_rev)
     }
 
     fn measure_weighted(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
-        self.exact_widths
-            .get(&(text.to_owned(), size_key(size_px), mono, weight as u16))
-            .copied()
-            .unwrap_or_else(|| {
-                estimate_width(text, size_px, mono, self.face_for(mono, weight, size_px))
-            })
+        if !self.exact_widths.is_empty()
+            && let Some(width) = self
+                .exact_widths
+                .get(&(text.to_owned(), size_key(size_px), mono, weight as u16))
+                .copied()
+        {
+            return width;
+        }
+        if let Some(backend) = &self.backend {
+            let width = backend.measure_weighted(text, size_px, mono, weight);
+            if width.is_finite() && width >= 0.0 {
+                return width;
+            }
+        }
+        estimate_width(text, size_px, mono, self.face_for(mono, weight, size_px))
     }
 }
 

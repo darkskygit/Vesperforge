@@ -59,6 +59,8 @@ jobs:
     outputs:
       harness: ${{ steps.changes.outputs.harness }}
       macos: ${{ steps.changes.outputs.macos }}
+      desktop: ${{ steps.changes.outputs.desktop }}
+      web_browser: ${{ steps.changes.outputs.web_browser }}
       repeat: ${{ steps.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
@@ -85,6 +87,8 @@ jobs:
           if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
             echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            echo "web_browser=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git -c core.quotepath=false diff --name-only "$base" HEAD)
@@ -100,6 +104,16 @@ jobs:
             echo "macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+          if matches '^(web/crates/vf-desktop/|web/crates/vf-gpui/|web/crates/vf-web/|crates/vf-harness-proto/|web/Cargo\.(toml|lock)$|web/assets/theme-tokens\.json$|\.github/workflows/harness-ci\.yml$)'; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desktop=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qvE '^web/crates/vf-desktop/'; then
+            echo "web_browser=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "web_browser=false" >> "$GITHUB_OUTPUT"
           fi
 
   harness:
@@ -152,7 +166,7 @@ jobs:
           ); done
 
       - name: Test the browser event transport
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'sse'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'sse')
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfs.XXXXXX)"
@@ -162,11 +176,11 @@ jobs:
           ); done
 
       - name: Build the harness binary
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         run: cargo build -p vf-harness --bin vesperforge-harness --locked
 
       - name: Install wasm-bindgen from the Web lockfile version
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         run: |
           version=$(python3 - <<'PY'
           import tomllib
@@ -188,13 +202,13 @@ jobs:
           echo "$RUNNER_TEMP/${archive%.tar.gz}" >> "$GITHUB_PATH"
 
       - name: Build the browser Wasm package
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         run: |
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
 
       - name: Cache the CJK font package
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         id: cjk-fonts
         uses: actions/cache@v4
         with:
@@ -202,7 +216,7 @@ jobs:
           key: cjk-font-package-v1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install CJK fonts for Chromium
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         timeout-minutes: 3
         env:
           CACHE_HIT: ${{ steps.cjk-fonts.outputs.cache-hit }}
@@ -228,7 +242,7 @@ jobs:
           fc-cache -f
 
       - name: Run the browser checks
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         env:
           CHROME_BIN: /usr/bin/google-chrome
           VF_HARNESS_BIN: target/debug/vesperforge-harness
@@ -244,7 +258,7 @@ jobs:
           ); done
 
       - name: Check mixed-script canvas measurements and fixtures
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser'
+        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
         env:
           CHROME_BIN: /usr/bin/google-chrome
         run: |
@@ -255,7 +269,7 @@ jobs:
   harness-macos:
     needs: changes
     if: >-
-      needs.changes.outputs.macos == 'true' &&
+      (needs.changes.outputs.macos == 'true' || needs.changes.outputs.desktop == 'true') &&
       (github.event_name != 'workflow_dispatch' || (inputs.macos && (inputs.suite == 'all' || inputs.suite == 'rust')))
     runs-on: macos-26
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
@@ -274,13 +288,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          workspaces: |
+            . -> target
+            web -> web/target
           shared-key: harness-macos
 
       - name: Test the harness
+        if: needs.changes.outputs.macos == 'true'
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfm.XXXXXX)"
             export TMPDIR
             trap 'rm -rf -- "$TMPDIR"' EXIT
             cargo test -p vf-harness-proto -p vf-harness --locked
+          ); done
+
+      - name: Test the desktop crate
+        if: needs.changes.outputs.desktop == 'true'
+        run: |
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfd.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            cargo test --manifest-path web/Cargo.toml -p vf-desktop --locked
+            cargo test --manifest-path web/Cargo.toml -p vf-desktop --features visual-fixture --locked
           ); done

@@ -136,8 +136,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 ## Build and test
 
 Harness and Web changes run Linux tests and browser checks in `.github/workflows/harness-ci.yml`. Every run keeps
-`crates/vf-harness/tests/architecture.rs`, and harness crate changes outside `tests/architecture.rs` also run the
-harness tests on macOS.
+`crates/vf-harness/tests/architecture.rs`, harness crate changes outside `tests/architecture.rs` run the harness
+tests on macOS, and desktop or shared Web crate changes run `vf-desktop` tests on macOS. Changes scoped to
+`web/crates/vf-desktop/` skip the Linux browser steps while keeping the architecture and workspace Rust checks.
 Run the checks for the paths you changed before you push.
 
 ```sh
@@ -158,7 +159,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
   a flaky result. Find the uncontrolled input and remove it.
 - A test waits on an event, a channel, a pipe or the paused tokio clock, never on the wall clock.
   `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers, shell `sleep` and behavioral
-  `delay`/`setTimeout` waits across Rust tests (`vf-harness`, `vf-harness-proto`, `vf-web`, `vf-gpui`) and browser E2E
+  `delay`/`setTimeout` waits across Rust tests (`vf-harness`, `vf-harness-proto`, `vf-web`, `vf-gpui`, `vf-desktop`) and browser E2E
   and transport test scripts discovered under `tools/` and `web/`. Run each discovered script in
   `.github/workflows/harness-ci.yml`. The offline visual fixture capture is the exception.
 - Give each test a name that matches what it asserts. Put similar cases in one table-driven test.

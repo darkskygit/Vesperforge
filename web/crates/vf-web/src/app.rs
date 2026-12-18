@@ -1881,6 +1881,10 @@ impl VfWebApp {
         self.native_text_input
     }
 
+    pub fn set_native_text_input(&mut self, enabled: bool) {
+        self.native_text_input = enabled;
+    }
+
     pub(crate) fn current_title_string(&self) -> String {
         self.current_title().0
     }
