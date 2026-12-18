@@ -1781,10 +1781,41 @@ async function main() {
     check(approvalBox && approvalBox.rect.y + approvalBox.rect.h <= 900, "the approval card stays on screen outside any fold");
     check(await hasText("TEXT_ONE"), "the remark before the held call stays readable above the approval card");
     await shot("permission-ask-approval");
+    // A short stage puts the held card below the view once the stream scrolls to its top. The bar
+    // then points at the card, keeps `Send` and jumps back to it.
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 480, deviceScaleFactor: 2, mobile: false });
+    await until("short stage", () => evaluate("innerHeight === 480"), 3000);
+    await waitFrames(2);
+    await move(700, 160);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 700, y: 160, deltaX: 0, deltaY: -10000 });
+    const jumpBar = await until("approval pulse bar", () => hit("pulse:jump_approval"), 5000).catch(() => null);
+    check(Boolean(jumpBar), "a held approval card scrolled out of view turns the Pulse Bar into a jump bar");
+    const onStage = rect => rect.y >= 0 && rect.y + rect.h <= 480;
+    const inBand = (r, band) => Math.abs(r.rect.y + r.rect.h / 2 - (band.rect.y + band.rect.h / 2)) < band.rect.h;
+    const hidden = await hits();
+    check(!hidden.some(h => h.action === "approval:allow_once" && !inBand(h, jumpBar ?? { rect: { y: -1e9, h: 1 } }) && onStage(h.rect)),
+      "the held approval card itself is out of view");
+    const barTexts = jumpBar ? (await textBoxes()).filter(b => Math.abs(b.y + 10 - (jumpBar.rect.y + jumpBar.rect.h / 2)) < jumpBar.rect.h).map(b => b.text) : [];
+    check(barTexts.includes("Awaiting approval") && barTexts.includes("ls"),
+      `the bar names the wait and previews the held command (${JSON.stringify(barTexts)})`);
+    check(hidden.some(h => h.action === "approval:allow_once" && jumpBar && inBand(h, jumpBar)),
+      "a short bash command that fits shows Allow once in the bar");
+    check(!hidden.some(h => h.action === "composer:stop") && hidden.some(h => h.action === "composer:send" || h.action === "composer:send_empty"),
+      "an approval out of view keeps Send in the deck");
+    await shot("permission-ask-approval-out-of-view");
+    await click("pulse:jump_approval");
+    const back = await until("approval card back in view", async () => {
+      const now = await hits();
+      return !now.some(h => h.action === "pulse:jump_approval") &&
+        now.find(h => h.action === "approval:allow_once" && onStage(h.rect)) || null;
+    }, 5000).catch(() => null);
+    check(Boolean(back), "Jump scrolls the stream back to the held approval card and the bar closes");
+    await shot("permission-ask-approval-jumped");
     await click("approval:allow_once");
     log(`  allowed at ${performance.now().toFixed(0)} ms`);
     await waitIdle(toolSession, "approved turn done");
     log(`  approved turn done at ${performance.now().toFixed(0)} ms`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await click("composer:perm_menu");
     await click("composer:set_permission", "full-access");
     await until("full access saved", async () => (await api(`/v1/sessions/${toolSession.session}/branches/${toolSession.branch}`)).permissions?.mode === "full-access", 5000);
