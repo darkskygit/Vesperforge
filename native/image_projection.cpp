@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "image_projection.hpp"
+#include "metal41_nax.hpp"
 #include "metal_kernel.hpp"
 
 #include <cmath>
@@ -23,6 +24,15 @@ namespace {
 bool w8a8_ref_enabled() {
     const char* v = std::getenv("VESPERFORGE_W8A8_REF");
     return v && v[0] == '1' && v[1] == '\0';
+}
+
+// Set VESPERFORGE_APPLE11_NAX=0 to disable the Apple11 Metal 4.1 TG-SRAM path
+// for A/B runs against the Metal 4.0 tensor_inline path.
+bool apple11_w8a8_enabled() noexcept {
+    if (const char* v = std::getenv("VESPERFORGE_APPLE11_NAX"); v && std::string_view(v) == "0") {
+        return false;
+    }
+    return vf::apple11_nax_available();
 }
 
 inline constexpr auto metal3_header = R"metal(
@@ -150,12 +160,30 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
         const int g = int(wing) + it * wings;
         const bool valid = (g < groups);
         const int col = g * 256 + int(ltid);
+#if defined(VF_SWIGLU)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T g = gate[row_base + col];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+            const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T silu_g = g * sig;
+            const IN_T prod = silu_g * up[row_base + col];
+            v = float(OUT_T(prod));
+        }
+#elif defined(VF_MUL_GATE)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T prod = IN_T(float(attn[row_base + col]) * float(sig_gate[row_base + col]));
+            v = float(OUT_T(prod));
+        }
+#else
         float v = valid ? float(x[row_base + col]) : 0.0f;
 #ifdef VF_ADALN
         if (valid) {
             const float normed = (v * inverse_rms) * weight[col];
             v = float(OUT_T(float(gain[col]) * normed + float(shift[col])));
         }
+#endif
 #endif
         if (valid && !isfinite(v)) {
             local_nonfinite = true;
@@ -267,7 +295,26 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     for (int it = 0; it < iters; ++it) {
         const int g = int(wing) + (it << 1);
         const bool valid = (g < groups);
-        float v = valid ? float(x[row_base + int64_t(g) * 256 + ltid]) : 0.0f;
+        const int64_t idx = row_base + int64_t(g) * 256 + ltid;
+#if defined(VF_SWIGLU)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T g = gate[idx];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+            const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T silu_g = g * sig;
+            const IN_T prod = silu_g * up[idx];
+            v = float(OUT_T(prod));
+        }
+#elif defined(VF_MUL_GATE)
+        float v = 0.0f;
+        if (valid) {
+            const IN_T prod = IN_T(float(attn[idx]) * float(sig_gate[idx]));
+            v = float(OUT_T(prod));
+        }
+#else
+        float v = valid ? float(x[idx]) : 0.0f;
+#endif
         if (valid && !isfinite(v)) {
             local_nonfinite = true;
         }
@@ -329,7 +376,26 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
     for (int it = 0; it < iters; ++it) {
         const int g = int(wing) + (it << 1);
         const bool valid = (g < groups);
-        float v = (valid && !row_nonfinite) ? float(x[row_base + int64_t(g) * 256 + ltid]) : 0.0f;
+        const int64_t idx = row_base + int64_t(g) * 256 + ltid;
+#if defined(VF_SWIGLU)
+        float v = 0.0f;
+        if (valid && !row_nonfinite) {
+            const IN_T g = gate[idx];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+            const IN_T sig = (g < IN_T(0)) ? sy : (IN_T(1) - sy);
+            const IN_T silu_g = g * sig;
+            const IN_T prod = silu_g * up[idx];
+            v = float(OUT_T(prod));
+        }
+#elif defined(VF_MUL_GATE)
+        float v = 0.0f;
+        if (valid && !row_nonfinite) {
+            const IN_T prod = IN_T(float(attn[idx]) * float(sig_gate[idx]));
+            v = float(OUT_T(prod));
+        }
+#else
+        float v = (valid && !row_nonfinite) ? float(x[idx]) : 0.0f;
+#endif
         {
             const float s01 = v + simd_shuffle_xor(v, ushort(1u));
             const float sum4 = s01 + simd_shuffle_xor(s01, ushort(2u));
@@ -378,6 +444,7 @@ inline constexpr auto rotate_quantize_h256_twopass_source = R"metal(
 // K = 130,816 even for arbitrary signed int8 inputs) and scales once by
 // x_scale[m] * w_scale[n] in the epilogue.
 inline constexpr auto w8a8_simd_source = R"metal(
+    #pragma clang fp contract(off)
     const int M = params[0];
     const int N = params[1];
     const int G = params[2];
@@ -391,8 +458,15 @@ inline constexpr auto w8a8_simd_source = R"metal(
         return;
     }
 
-    const device vec<int8_t, 4>* a4 = reinterpret_cast<const device vec<int8_t, 4>*>(a);
-    const device vec<int8_t, 4>* b4 = reinterpret_cast<const device vec<int8_t, 4>*>(b);
+    const bool a_aligned4 = (uintptr_t(a) & 3u) == 0u;
+    const bool b_aligned4 = (uintptr_t(b) & 3u) == 0u;
+    auto load_i8x4 = [](const device int8_t* ptr, int64_t off4, bool aligned4) -> vec<int8_t, 4> {
+        if (aligned4) {
+            return reinterpret_cast<const device vec<int8_t, 4>*>(ptr)[off4];
+        }
+        const int64_t base = off4 * 4;
+        return vec<int8_t, 4>(ptr[base], ptr[base + 1], ptr[base + 2], ptr[base + 3]);
+    };
 
     int32_t acc[BM_SG][BN_SG];
     #pragma clang loop unroll(full)
@@ -412,8 +486,8 @@ inline constexpr auto w8a8_simd_source = R"metal(
             const int gm = m0 + rm;
             if (gm < M) {
                 const int64_t a_off = int64_t(gm) * K4 + col4;
-                xv0[rm] = a4[a_off];
-                xv1[rm] = a4[a_off + 1];
+                xv0[rm] = load_i8x4(a, a_off, a_aligned4);
+                xv1[rm] = load_i8x4(a, a_off + 1, a_aligned4);
             } else {
                 xv0[rm] = vec<int8_t, 4>(0);
                 xv1[rm] = vec<int8_t, 4>(0);
@@ -427,8 +501,8 @@ inline constexpr auto w8a8_simd_source = R"metal(
                 continue;
             }
             const int64_t b_off = int64_t(gn) * K4 + col4;
-            const vec<int8_t, 4> wv0 = b4[b_off];
-            const vec<int8_t, 4> wv1 = b4[b_off + 1];
+            const vec<int8_t, 4> wv0 = load_i8x4(b, b_off, b_aligned4);
+            const vec<int8_t, 4> wv1 = load_i8x4(b, b_off + 1, b_aligned4);
 
             #pragma clang loop unroll(full)
             for (int rm = 0; rm < BM_SG; ++rm) {
@@ -473,6 +547,7 @@ inline constexpr auto w8a8_simd_source = R"metal(
 // signed int8 inputs), zero intra-loop drain/barriers, overlap-clamped edge
 // tiles, and cooperative store on interior tiles.
 inline constexpr auto w8a8_nax_sg4_source = R"metal(
+    #pragma clang fp contract(off)
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     using i8_tensor_t = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
@@ -580,6 +655,7 @@ inline constexpr auto w8a8_nax_sg4_source = R"metal(
 // N < 64, e.g. prompt text encoders with M = 39..63). 1x4 simdgroups compute
 // a 32x128 tile (32x32 per simdgroup) with overlap-clamped in-bounds slices.
 inline constexpr auto w8a8_nax_sg1_source = R"metal(
+    #pragma clang fp contract(off)
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     using i8_tensor_t = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
@@ -746,12 +822,268 @@ Array apply_conference_h256_stock(const Array& x_f32) {
     return mx::reshape(y, x_f32.shape());
 }
 
+struct W8A8M41Params {
+    int M;
+    int N;
+    int K;
+    int tiles_m;
+    int tiles_n;
+    int swizzle_log;
+};
+
+const char* m41_out_dtype_tag(mx::Dtype dt) {
+    if (dt == mx::float32) return "f32";
+    if (dt == mx::bfloat16) return "bf16";
+    if (dt == mx::float16) return "f16";
+    throw std::invalid_argument("Unsupported output dtype for Metal 4.1 W8A8 kernel");
+}
+
+const char* m41_out_dtype_msl(mx::Dtype dt) {
+    if (dt == mx::float32) return "float";
+    if (dt == mx::bfloat16) return "bfloat";
+    if (dt == mx::float16) return "half";
+    throw std::invalid_argument("Unsupported output dtype for Metal 4.1 W8A8 kernel");
+}
+
+std::string w8a8_m41_kernel_name(mx::Dtype out_dtype, bool has_bias) {
+    return std::string("vf_w8a8_m41_tgsram_sg4_") + m41_out_dtype_tag(out_dtype) +
+           (has_bias ? "_bias" : "_nobias");
+}
+
+std::string w8a8_m41_kernel_source(mx::Dtype out_dtype, bool has_bias) {
+    const std::string name = w8a8_m41_kernel_name(out_dtype, has_bias);
+    const std::string out_t = m41_out_dtype_msl(out_dtype);
+
+    std::string src;
+    src += "#include <metal_stdlib>\n";
+    src += "#include <metal_tensor>\n";
+    src += "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
+    src += "using namespace metal;\n";
+    src += "struct W8A8M41Params { int M; int N; int K; int tiles_m; int tiles_n; int swizzle_log; };\n";
+    src += "kernel void " + name + "(\n";
+    src += "    const device int8_t* a [[buffer(0)]],\n";
+    src += "    const device float* x_scale [[buffer(1)]],\n";
+    src += "    const device int8_t* b [[buffer(2)]],\n";
+    src += "    const device float* w_scale [[buffer(3)]],\n";
+    src += "    const device float* bias [[buffer(4)]],\n";
+    src += "    device " + out_t + "* out [[buffer(5)]],\n";
+    src += "    constant W8A8M41Params& p [[buffer(6)]],\n";
+    src += "    uint2 tgid [[threadgroup_position_in_grid]],\n";
+    src += "    uint tid [[thread_index_in_threadgroup]]) {\n";
+    src += "    #pragma clang fp contract(off)\n";
+    src += "    constexpr int BM = 64;\n";
+    src += "    constexpr int BN = 64;\n";
+    src += "    constexpr int BK = 64;\n";
+    src += "    constexpr int THREADS = 128;\n";
+    src += "    constexpr int ROW_VECS = BK / 4;\n";
+    src += "    const int gx = int(tgid.x);\n";
+    src += "    const int gy = int(tgid.y);\n";
+    src += "    const int tile_m = (gy << p.swizzle_log) + (gx & ((1 << p.swizzle_log) - 1));\n";
+    src += "    const int tile_n = gx >> p.swizzle_log;\n";
+    src += "    if (tile_m >= p.tiles_m || tile_n >= p.tiles_n) return;\n";
+    src += "    const int m0 = tile_m * BM;\n";
+    src += "    const int n0 = tile_n * BN;\n";
+    src += "    alignas(16) threadgroup int8_t smem_a[2][BM * BK];\n";
+    src += "    alignas(16) threadgroup int8_t smem_b[2][BN * BK];\n";
+    src += "    auto load_tile = [&](threadgroup int8_t* dst, const device int8_t* src_ptr,\n";
+    src += "                         int row0, int max_rows, int rows, int k0) {\n";
+    src += "        const bool aligned4 = ((uintptr_t(src_ptr) & 3u) == 0u) && ((p.K & 3) == 0);\n";
+    src += "        const int total_vecs = rows * ROW_VECS;\n";
+    src += "        for (int idx = int(tid); idx < total_vecs; idx += THREADS) {\n";
+    src += "            const int r = idx / ROW_VECS;\n";
+    src += "            const int c = (idx % ROW_VECS) * 4;\n";
+    src += "            const int gr = row0 + r;\n";
+    src += "            const int gc = k0 + c;\n";
+    src += "            uint32_t v = 0;\n";
+    src += "            if (gr < max_rows) {\n";
+    src += "                if (aligned4 && gc + 4 <= p.K) {\n";
+    src += "                    v = *(const device uint32_t*)(src_ptr + int64_t(gr) * p.K + gc);\n";
+    src += "                } else {\n";
+    src += "                    for (int byte_i = 0; byte_i < 4; ++byte_i) {\n";
+    src += "                        if (gc + byte_i < p.K) {\n";
+    src += "                            v |= uint32_t(uint8_t(src_ptr[int64_t(gr) * p.K + gc + byte_i])) << (byte_i * 8);\n";
+    src += "                        }\n";
+    src += "                    }\n";
+    src += "                }\n";
+    src += "            }\n";
+    src += "            *(threadgroup uint32_t*)(dst + r * BK + c) = v;\n";
+    src += "        }\n";
+    src += "    };\n";
+    src += "    using extents_t = metal::dextents<int32_t, 2>;\n";
+    src += "    using strides_t = metal::array<int32_t, 2>;\n";
+    src += "    using tg_tensor_t = metal::tensor<threadgroup int8_t, extents_t, metal::tensor_inline>;\n";
+    src += "    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(\n";
+    src += "        BM, BN, BK, false, true, false,\n";
+    src += "        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);\n";
+    src += "    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;\n";
+    src += "    auto cT = op.template get_destination_cooperative_tensor<tg_tensor_t, tg_tensor_t, int32_t>();\n";
+    src += "    #pragma clang loop unroll(full)\n";
+    src += "    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n";
+    src += "        cT[i] = 0;\n";
+    src += "    }\n";
+    src += "    load_tile(smem_a[0], a, m0, p.M, BM, 0);\n";
+    src += "    load_tile(smem_b[0], b, n0, p.N, BN, 0);\n";
+    src += "    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    src += "    int cur = 0;\n";
+    src += "    for (int k0 = 0; k0 < p.K; k0 += BK) {\n";
+    src += "        const int nxt = cur ^ 1;\n";
+    src += "        if (k0 + BK < p.K) {\n";
+    src += "            load_tile(smem_a[nxt], a, m0, p.M, BM, k0 + BK);\n";
+    src += "            load_tile(smem_b[nxt], b, n0, p.N, BN, k0 + BK);\n";
+    src += "        }\n";
+    src += "        tg_tensor_t tA(smem_a[cur], extents_t(BK, BM), strides_t{1, BK});\n";
+    src += "        tg_tensor_t tB(smem_b[cur], extents_t(BK, BN), strides_t{1, BK});\n";
+    src += "        op.run(tA, tB, cT);\n";
+    src += "        if (k0 + BK < p.K) {\n";
+    src += "            threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    src += "        }\n";
+    src += "        cur = nxt;\n";
+    src += "    }\n";
+    src += "    const bool interior = (m0 + BM <= p.M) && (n0 + BN <= p.N);\n";
+    src += "    if (interior) {\n";
+    src += "        auto dT = op.template get_destination_cooperative_tensor<tg_tensor_t, tg_tensor_t, " + out_t + ">();\n";
+    src += "        #pragma clang loop unroll(full)\n";
+    src += "        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n";
+    src += "            if (cT.is_valid_element(i)) {\n";
+    src += "                const auto idx = cT.get_multidimensional_index(i);\n";
+    src += "                const int gm = m0 + int(idx[1]);\n";
+    src += "                const int gn = n0 + int(idx[0]);\n";
+    src += "                float v = (float(cT[i]) * x_scale[gm]) * w_scale[gn];\n";
+    if (has_bias) {
+        src += "                v += bias[gn];\n";
+    }
+    src += "                dT[i] = " + out_t + "(v);\n";
+    src += "            }\n";
+    src += "        }\n";
+    src += "        using out_tensor_t = metal::tensor<device " + out_t + ", extents_t, metal::tensor_inline>;\n";
+    src += "        out_tensor_t tD(out, extents_t(p.N, p.M), strides_t{1, p.N});\n";
+    src += "        auto d_tile = tD.template slice<BN, BM>(n0, m0);\n";
+    src += "        dT.store(d_tile);\n";
+    src += "    } else {\n";
+    src += "        #pragma clang loop unroll(full)\n";
+    src += "        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {\n";
+    src += "            if (cT.is_valid_element(i)) {\n";
+    src += "                const auto idx = cT.get_multidimensional_index(i);\n";
+    src += "                const int gm = m0 + int(idx[1]);\n";
+    src += "                const int gn = n0 + int(idx[0]);\n";
+    src += "                if (gm < p.M && gn < p.N) {\n";
+    src += "                    float v = (float(cT[i]) * x_scale[gm]) * w_scale[gn];\n";
+    if (has_bias) {
+        src += "                    v += bias[gn];\n";
+    }
+    src += "                    out[int64_t(gm) * p.N + gn] = " + out_t + "(v);\n";
+    src += "                }\n";
+    src += "            }\n";
+    src += "        }\n";
+    src += "    }\n";
+    src += "}\n";
+    return src;
+}
+
+class Metal41W8A8Primitive : public mx::Primitive {
+public:
+    Metal41W8A8Primitive(mx::Stream stream, int m, int n, int k, bool has_bias, mx::Dtype out_dtype)
+        : mx::Primitive(stream), m_(m), n_(n), k_(k), has_bias_(has_bias), out_dtype_(out_dtype) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("Metal41W8A8Primitive has no CPU path.");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& s = stream();
+        auto& d = mx::metal::device(s.device);
+        const auto& a = inputs[0];
+        const auto& x_scale = inputs[1];
+        const auto& b = inputs[2];
+        const auto& w_scale = inputs[3];
+        const auto& bias = inputs[4];
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+
+        constexpr int bm = 64;
+        constexpr int bn = 64;
+        constexpr size_t threads = 128;
+        const int tiles_m = (m_ + bm - 1) / bm;
+        const int tiles_n = (n_ + bn - 1) / bn;
+        const int swizzle_log = tiles_m >= 4 ? 2 : 0;
+        const int grid_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
+        const int grid_x = tiles_n << swizzle_log;
+        const W8A8M41Params params{m_, n_, k_, tiles_m, tiles_n, swizzle_log};
+
+        const std::string kname = w8a8_m41_kernel_name(out_dtype_, has_bias_);
+        auto* kernel = vf::metal41::get_metal41_kernel(
+            d, "vf_metal41_" + kname, kname,
+            [&] { return w8a8_m41_kernel_source(out_dtype_, has_bias_); });
+        if (kernel->maxTotalThreadsPerThreadgroup() < threads) {
+            throw std::runtime_error("Metal 4.1 W8A8 kernel threadgroup limit is below launch size.");
+        }
+
+        auto& encoder = mx::metal::get_command_encoder(s);
+        encoder.set_compute_pipeline_state(kernel);
+        encoder.set_input_array(a, 0);
+        encoder.set_input_array(x_scale, 1);
+        encoder.set_input_array(b, 2);
+        encoder.set_input_array(w_scale, 3);
+        encoder.set_input_array(bias, 4);
+        encoder.set_output_array(out, 5);
+        encoder.set_bytes(params, 6);
+        encoder.dispatch_threadgroups(MTL::Size(grid_x, grid_y, 1), MTL::Size(threads, 1, 1));
+    }
+
+    DEFINE_NAME(Metal41W8A8)
+
+    std::vector<mx::Shape> output_shapes(const std::vector<mx::array>&) override {
+        return {{m_, n_}};
+    }
+
+    bool is_equivalent(const mx::Primitive& other) const override {
+        const auto& rhs = static_cast<const Metal41W8A8Primitive&>(other);
+        return m_ == rhs.m_ && n_ == rhs.n_ && k_ == rhs.k_ &&
+               has_bias_ == rhs.has_bias_ && out_dtype_ == rhs.out_dtype_;
+    }
+
+private:
+    int m_;
+    int n_;
+    int k_;
+    bool has_bias_;
+    mx::Dtype out_dtype_;
+};
+
+Array run_w8a8_nax_m41(const Array& a_i8, const Array& x_scale_1d, const Array& b_i8,
+                       const Array& w_scale_1d, const std::optional<Array>& bias,
+                       mx::Dtype out_dtype, mx::StreamOrDevice s = {}) {
+    auto stream = mx::to_stream(s);
+    const int M = a_i8.shape(0);
+    const int K = a_i8.shape(1);
+    const int N = b_i8.shape(0);
+    const bool has_bias = bias.has_value();
+
+    const Array ac = mx::contiguous(a_i8, false, stream);
+    const Array xsc = mx::contiguous(x_scale_1d, false, stream);
+    const Array bc = mx::contiguous(b_i8, false, stream);
+    const Array wsc = mx::contiguous(w_scale_1d, false, stream);
+    const Array bias_f32 = has_bias
+        ? (bias->dtype() == mx::float32 ? *bias : mx::astype(*bias, mx::float32, stream))
+        : Array({0.0f}, {1}, mx::float32);
+    const Array biasc = mx::contiguous(bias_f32, false, stream);
+
+    return Array(
+        {M, N}, out_dtype,
+        std::make_shared<Metal41W8A8Primitive>(stream, M, N, K, has_bias, out_dtype),
+        {ac, xsc, bc, wsc, biasc});
+}
+
 Array run_w8a8_nax(const Array& a_i8, const Array& x_scale_1d, const Array& b_i8,
                    const Array& w_scale_1d, const std::optional<Array>& bias,
                    mx::Dtype out_dtype, mx::StreamOrDevice stream = {}) {
     const int M = a_i8.shape(0);
     const int K = a_i8.shape(1);
     const int N = b_i8.shape(0);
+    if (apple11_w8a8_enabled() && K > 0 && (K % 256) == 0 &&
+        (out_dtype == mx::float32 || out_dtype == mx::bfloat16 || out_dtype == mx::float16)) {
+        return run_w8a8_nax_m41(a_i8, x_scale_1d, b_i8, w_scale_1d, bias, out_dtype, stream);
+    }
     const bool has_bias = bias.has_value();
     const Array dummy_bias({0.0f}, {1}, mx::float32);
     const Array& bias_arg = has_bias ? *bias : dummy_bias;
@@ -823,6 +1155,15 @@ Array run_w8a8_simd(const Array& a_i8, const Array& x_scale_1d, const Array& b_i
     const int N = b_i8.shape(0);
     const int G = K / 256;
 
+    Array a_aligned = mx::contiguous(a_i8, false, stream);
+    if ((a_aligned.offset() % 4) != 0) {
+        a_aligned = mx::copy(a_aligned, stream);
+    }
+    Array b_aligned = mx::contiguous(b_i8, false, stream);
+    if ((b_aligned.offset() % 4) != 0) {
+        b_aligned = mx::copy(b_aligned, stream);
+    }
+
     const int bm_sg = M < 4 ? 1 : 4;
     const int bn_sg = M < 4 ? 4 : 2;
     const int tile_n = 4 * bn_sg;
@@ -843,7 +1184,7 @@ Array run_w8a8_simd(const Array& a_i8, const Array& x_scale_1d, const Array& b_i
     const Array params({M, N, G}, mx::int32);
 
     return k_simd(
-        {a_i8, x_scale_1d, b_i8, w_scale_1d, bias_arg, params},
+        {a_aligned, x_scale_1d, b_aligned, w_scale_1d, bias_arg, params},
         {{M, N}},
         {out_dtype},
         {grid_x, grid_y, 1},
@@ -866,7 +1207,7 @@ bool probe_w8a8_nax(mx::Device device) {
                 }
             }
         } drain_guard{stream};
-        // Probe sg1 (M=35, N=33), sg4 boundary (M=129, N=65), sg4 16-bit BF16
+        // Probe sg1 (M=35, N=33), sg4 boundary (M=129, N=65), sg4 16-bit BF16/FP16
         // interior cooperative store (M=128, N=64), and K=16384 full-scale int32
         // non-overflow (+127 x +127 x 16384 = 264,241,152).
         struct ProbeCase { int M; int N; int K; mx::Dtype dt; };
@@ -874,6 +1215,7 @@ bool probe_w8a8_nax(mx::Device device) {
                  {35, 33, 512, mx::float32},
                  {129, 65, 512, mx::float32},
                  {128, 64, 512, mx::bfloat16},
+                 {128, 64, 512, mx::float16},
                  {128, 64, 16384, mx::float32}}) {
             const int8_t av = (tc.K == 16384) ? int8_t(127) : int8_t(2);
             const int8_t bv = (tc.K == 16384) ? int8_t(127) : int8_t(3);
@@ -892,7 +1234,7 @@ bool probe_w8a8_nax(mx::Device device) {
             const Array out_f32 = tc.dt == mx::float32 ? out : mx::astype(out, mx::float32, stream);
             const Array err = mx::max(mx::abs(out_f32 - Array(expected, mx::float32)), stream);
             mx::eval(err);
-            const float tol = tc.dt == mx::bfloat16
+            const float tol = (tc.dt == mx::bfloat16 || tc.dt == mx::float16)
                 ? std::max(1.0f, std::fabs(expected) * 1e-2f)
                 : std::max(1e-3f, std::fabs(expected) * 1e-6f);
             if (!(err.item<float>() <= tol)) {
@@ -905,20 +1247,6 @@ bool probe_w8a8_nax(mx::Device device) {
                      error.what());
         return false;
     }
-}
-
-bool w8a8_nax_available(mx::Device device) {
-    if (device != mx::Device::gpu || !mx::metal::is_nax_available()) {
-        return false;
-    }
-    static std::mutex mutex;
-    static std::map<mx::Device, bool> cache;
-    std::lock_guard lock(mutex);
-    auto [it, inserted] = cache.try_emplace(device, false);
-    if (inserted) {
-        it->second = probe_w8a8_nax(device);
-    }
-    return it->second;
 }
 
 Array apply_lora_bypasses(const Array& base_out, const Array& x_orig,
@@ -938,6 +1266,20 @@ Array apply_lora_bypasses(const Array& base_out, const Array& x_orig,
 }
 
 } // namespace
+
+bool w8a8_nax_available(mx::Device device) {
+    if (device != mx::Device::gpu || !mx::metal::is_nax_available()) {
+        return false;
+    }
+    static std::mutex mutex;
+    static std::map<mx::Device, bool> cache;
+    std::lock_guard lock(mutex);
+    auto [it, inserted] = cache.try_emplace(device, false);
+    if (inserted) {
+        it->second = probe_w8a8_nax(device);
+    }
+    return it->second;
+}
 
 ConvRotSpec parse_comfy_quant(const Array& comfy_quant_u8, const std::string& key_ctx) {
     if (comfy_quant_u8.dtype() != mx::uint8 || comfy_quant_u8.ndim() != 1 ||
@@ -1292,6 +1634,172 @@ RotatedQuantActivation rms_modulate_rotate_quantize_h256(
     return result;
 }
 
+RotatedQuantActivation swiglu_rotate_quantize_h256(
+    const Array& gate, const Array& up, mx::Dtype out_dtype) {
+    if (gate.ndim() < 1 || gate.shape() != up.shape()) {
+        throw std::runtime_error("swiglu_rotate_quantize_h256 requires matching rank >= 1 shapes");
+    }
+    const int k = gate.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        throw std::runtime_error("swiglu_rotate_quantize_h256 requires last dim divisible by 256");
+    }
+    const int groups = k / 256;
+    const int rows = static_cast<int>(gate.size() / static_cast<size_t>(k));
+    mx::Shape sshape = gate.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        RotatedQuantActivation out;
+        out.x_q = mx::zeros(gate.shape(), mx::int8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        return out;
+    }
+
+    const bool supported_dtype =
+        gate.dtype() == up.dtype() &&
+        (gate.dtype() == mx::float32 || gate.dtype() == mx::bfloat16 || gate.dtype() == mx::float16) &&
+        (out_dtype == mx::float32 || out_dtype == mx::bfloat16 || out_dtype == mx::float16);
+    if (mx::default_device() != mx::Device::gpu || !supported_dtype) {
+        Array act = (gate * mx::sigmoid(gate)) * up;
+        if (act.dtype() != out_dtype) {
+            act = mx::astype(act, out_dtype);
+        }
+        return rotate_quantize_h256(act);
+    }
+
+    const Array gate_2d = mx::reshape(gate, {rows, k});
+    const Array up_2d = mx::reshape(up, {rows, k});
+    const Array params({groups}, mx::int32);
+    std::vector<Array> outs;
+
+    if (groups <= 32) {
+        static const auto k_swiglu_reg = vf::metal_kernel(
+            "vf_swiglu_rotate_quantize_h256_row_reg",
+            {"gate", "up", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_reg_source,
+            std::string(metal3_header) + "\n#define VF_SWIGLU 1\n",
+            true);
+        const int iters = (groups + 1) >> 1;
+        outs = k_swiglu_reg(
+            {gate_2d, up_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"ITERS", iters}, {"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    } else {
+        static const auto k_swiglu_twopass = vf::metal_kernel(
+            "vf_swiglu_rotate_quantize_h256_row_2p",
+            {"gate", "up", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_twopass_source,
+            std::string(metal3_header) + "\n#define VF_SWIGLU 1\n",
+            true);
+        outs = k_swiglu_twopass(
+            {gate_2d, up_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"IN_T", gate.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    }
+
+    RotatedQuantActivation out;
+    out.x_q = mx::reshape(outs[0], gate.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
+RotatedQuantActivation mul_gate_rotate_quantize_h256(
+    const Array& attn, const Array& sig_gate, mx::Dtype out_dtype) {
+    if (attn.ndim() < 1 || attn.shape() != sig_gate.shape()) {
+        throw std::runtime_error("mul_gate_rotate_quantize_h256 requires matching rank >= 1 shapes");
+    }
+    const int k = attn.shape(-1);
+    if (k <= 0 || (k % 256) != 0) {
+        throw std::runtime_error("mul_gate_rotate_quantize_h256 requires last dim divisible by 256");
+    }
+    const int groups = k / 256;
+    const int rows = static_cast<int>(attn.size() / static_cast<size_t>(k));
+    mx::Shape sshape = attn.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        RotatedQuantActivation out;
+        out.x_q = mx::zeros(attn.shape(), mx::int8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        return out;
+    }
+
+    const bool supported_dtype =
+        attn.dtype() == sig_gate.dtype() &&
+        (attn.dtype() == mx::float32 || attn.dtype() == mx::bfloat16 || attn.dtype() == mx::float16) &&
+        (out_dtype == mx::float32 || out_dtype == mx::bfloat16 || out_dtype == mx::float16);
+    if (mx::default_device() != mx::Device::gpu || !supported_dtype) {
+        Array act = attn * sig_gate;
+        if (act.dtype() != out_dtype) {
+            act = mx::astype(act, out_dtype);
+        }
+        return rotate_quantize_h256(act);
+    }
+
+    const Array attn_2d = mx::reshape(attn, {rows, k});
+    const Array sig_2d = mx::reshape(sig_gate, {rows, k});
+    const Array params({groups}, mx::int32);
+    std::vector<Array> outs;
+
+    if (groups <= 32) {
+        static const auto k_mul_reg = vf::metal_kernel(
+            "vf_mul_gate_rotate_quantize_h256_row_reg",
+            {"attn", "sig_gate", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_reg_source,
+            std::string(metal3_header) + "\n#define VF_MUL_GATE 1\n",
+            true);
+        const int iters = (groups + 1) >> 1;
+        outs = k_mul_reg(
+            {attn_2d, sig_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"ITERS", iters}, {"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    } else {
+        static const auto k_mul_twopass = vf::metal_kernel(
+            "vf_mul_gate_rotate_quantize_h256_row_2p",
+            {"attn", "sig_gate", "params"},
+            {"out_q", "out_scale"},
+            rotate_quantize_h256_twopass_source,
+            std::string(metal3_header) + "\n#define VF_MUL_GATE 1\n",
+            true);
+        outs = k_mul_twopass(
+            {attn_2d, sig_2d, params},
+            {{rows, k}, {rows}},
+            {mx::int8, mx::float32},
+            {rows * 512, 1, 1},
+            {512, 1, 1},
+            {{"IN_T", attn.dtype()}, {"OUT_T", out_dtype}},
+            std::nullopt,
+            false,
+            {});
+    }
+
+    RotatedQuantActivation out;
+    out.x_q = mx::reshape(outs[0], attn.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    return out;
+}
+
 Array take_dequant_embed_h256(const Weights& w, const std::string& prefix,
                               const Array& token_ids, mx::Dtype out_dtype) {
     const auto& wt = w.get(prefix + ".weight");
@@ -1345,6 +1853,11 @@ Array linear_w8a8(const RotatedQuantActivation& qx, const Weights& w,
         qx.x_scale.size() != static_cast<size_t>(rows) ||
         (qx.x_scale.ndim() == qx.x_q.ndim() && qx.x_scale.shape(-1) != 1)) {
         throw std::runtime_error("linear_w8a8 x_scale dtype/shape mismatch for " + prefix);
+    }
+    if (!loras.empty() && qx.x_orig.shape() != qx.x_q.shape()) {
+        throw std::runtime_error(
+            "linear_w8a8 requires populated x_orig matching x_q shape when LoRA bypasses are present for " +
+            prefix);
     }
 
     const auto& raw_w_scale = w.get(prefix + ".weight_scale");

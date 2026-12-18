@@ -1625,6 +1625,121 @@ void test_vf_krea2_run_stepped_parity_and_cancel() {
     std::filesystem::remove_all(dir);
 }
 
+struct ScopedEnvVar {
+    const char* name;
+    bool had_old = false;
+    std::string old_val;
+
+    ScopedEnvVar(const char* n, const char* v) : name(n) {
+        if (const char* cur = std::getenv(name)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (v != nullptr) {
+            setenv(name, v, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (had_old) {
+            setenv(name, old_val.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+void test_krea2_fused_quant_vs_unfused_0_ulp() {
+    auto run_case = [](int ffn_size, bool with_lora, const char* label) {
+        DitConfig cfg = make_synth_dit_cfg();
+        cfg.num_layers = 2;
+        cfg.ffn_size = ffn_size;
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, true,
+                                           static_cast<uint32_t>(7100 + ffn_size));
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+
+        uint32_t seed = static_cast<uint32_t>(7500 + ffn_size);
+        LoraBypassMap bypass;
+        if (with_lora) {
+            std::unordered_map<std::string, Array> lmap;
+            lmap.emplace("diffusion_model.blocks.0.attn.wo.lora_down.weight",
+                         synth_typed({4, cfg.hidden_size}, seed, mx::bfloat16));
+            lmap.emplace("diffusion_model.blocks.0.attn.wo.lora_up.weight",
+                         synth_typed({cfg.hidden_size, 4}, seed, mx::bfloat16));
+            lmap.emplace("diffusion_model.blocks.1.mlp.down.lora_down.weight",
+                         synth_typed({4, cfg.ffn_size}, seed, mx::bfloat16));
+            lmap.emplace("diffusion_model.blocks.1.mlp.down.lora_up.weight",
+                         synth_typed({cfg.hidden_size, 4}, seed, mx::bfloat16));
+            apply_lora_tensors(w, lmap, 0.5f, &bypass);
+        }
+
+        const Array txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+        const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+        const LoraBypassMap* lptr = with_lora ? &bypass : nullptr;
+
+        Array v_fused(0.0f);
+        {
+            ScopedEnvVar enable_fused("VESPERFORGE_KREA2_FUSED_QUANT", nullptr);
+            v_fused = dit_forward_step(w, lat, txt, rope, 0.7f, cfg, lptr);
+        }
+        Array v_unfused(0.0f);
+        {
+            ScopedEnvVar disable_fused("VESPERFORGE_KREA2_FUSED_QUANT", "0");
+            v_unfused = dit_forward_step(w, lat, txt, rope, 0.7f, cfg, lptr);
+        }
+
+        check(bit_equal_f32(v_fused, v_unfused), label);
+    };
+
+    // No-LoRA fused vs VESPERFORGE_KREA2_FUSED_QUANT=0 on both reg (K=512) and twopass (K=9728) FFN.
+    run_case(512, false, "krea2_fused_quant_reg_no_lora_vs_unfused_0_ulp");
+    run_case(9728, false, "krea2_fused_quant_twopass_no_lora_vs_unfused_0_ulp");
+    // With LoRA on attn.wo / mlp.down (bypasses fused quant) vs VESPERFORGE_KREA2_FUSED_QUANT=0.
+    run_case(512, true, "krea2_fused_quant_with_lora_vs_unfused_0_ulp");
+
+    // Quantized txtfusion.* blocks in run_text_fusion_and_txt_in: fused vs VESPERFORGE_KREA2_FUSED_QUANT=0.
+    {
+        DitConfig cfg = make_synth_dit_cfg();
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 7800);
+        uint32_t seed = 7900;
+        const int td = cfg.text_hidden_size;
+        const int tf_qd = cfg.text_fusion_num_heads * cfg.text_fusion_head_dim;
+        const int tf_ff = cfg.text_fusion_ffn_size;
+        auto quantize_tf_linear = [&](const std::string& p, int n, int k) {
+            raw.erase(p + ".weight");
+            add_int8_convrot(raw, p, n, k, seed);
+        };
+        for (const char* group : {"txtfusion.layerwise_blocks", "txtfusion.refiner_blocks"}) {
+            const int count = std::string(group) == "txtfusion.layerwise_blocks"
+                ? cfg.num_layerwise_blocks
+                : cfg.num_refiner_blocks;
+            for (int i = 0; i < count; ++i) {
+                const std::string p = std::string(group) + "." + std::to_string(i);
+                quantize_tf_linear(p + ".attn.wo", td, tf_qd);
+                quantize_tf_linear(p + ".mlp.down", td, tf_ff);
+            }
+        }
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        const Array taps = synth_typed({5, cfg.num_taps, td}, seed, mx::bfloat16, 0.2f);
+        Array txt_fused(0.0f);
+        {
+            ScopedEnvVar enable_fused("VESPERFORGE_KREA2_FUSED_QUANT", nullptr);
+            txt_fused = run_text_fusion_and_txt_in(w, taps, cfg);
+        }
+        Array txt_unfused(0.0f);
+        {
+            ScopedEnvVar disable_fused("VESPERFORGE_KREA2_FUSED_QUANT", "0");
+            txt_unfused = run_text_fusion_and_txt_in(w, taps, cfg);
+        }
+        check(bit_equal_f32(txt_fused, txt_unfused), "krea2_txtfusion_quantized_fused_quant_vs_unfused_0_ulp");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1638,6 +1753,7 @@ int main() {
     test_hoisted_vs_inloop_textfusion_0_ulp();
     test_cfg_offset_and_paired_0_ulp();
     test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp();
+    test_krea2_fused_quant_vs_unfused_0_ulp();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

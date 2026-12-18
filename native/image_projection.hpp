@@ -72,6 +72,21 @@ RotatedQuantActivation rms_modulate_rotate_quantize_h256(
     const Array& x, const Array& weight, const Array& gain, const Array& shift, float eps,
     const Array& modulated);
 
+// Applies fused SwiGLU (silu(gate) * up, truncated to out_dtype) followed by
+// Conference-4 H_256 rotation and per-row symmetric int8 quantization.
+// Leaves x_orig unpopulated, so callers with LoRA bypasses must use the unfused path.
+RotatedQuantActivation swiglu_rotate_quantize_h256(
+    const Array& gate, const Array& up, mx::Dtype out_dtype);
+
+// Applies fused gated multiplication (attn * sig_gate, truncated to out_dtype)
+// followed by Conference-4 H_256 rotation and per-row symmetric int8 quantization.
+// Leaves x_orig unpopulated, so callers with LoRA bypasses must use the unfused path.
+RotatedQuantActivation mul_gate_rotate_quantize_h256(
+    const Array& attn, const Array& sig_gate, mx::Dtype out_dtype);
+
+// Returns true when the active GPU passed the W8A8 Metal 4 NAX qualification probe.
+bool w8a8_nax_available(mx::Device device = mx::Device::gpu);
+
 // Dequantizes selected token rows [L] from an int8_convrot embedding table
 // (`prefix + ".weight"`, `prefix + ".weight_scale"`, `prefix + ".comfy_quant"`)
 // via row-wise scale and inverse Conference-4 H_256, returning out_dtype [L, D]

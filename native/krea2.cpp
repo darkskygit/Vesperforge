@@ -536,6 +536,13 @@ Array silu(const Array& x) {
     return x * mx::sigmoid(x);
 }
 
+// Set VESPERFORGE_KREA2_FUSED_QUANT=0 to disable fused SwiGLU and gated-attention
+// H_256 quantization for A/B runs against the unfused path.
+bool krea2_fused_quant_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_FUSED_QUANT");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 std::span<const vf::image_proj::LoraBypass> find_loras(const LoraBypassMap* map, const std::string& prefix) {
     if (!map) {
         return {};
@@ -628,7 +635,15 @@ Array run_fusion_block(const Weights& w,
             pack(q), pack(k), pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
         const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}),
                                            {batch, seq, num_heads * head_dim});
-        x = x + linear_typed(attn_flat * gate, w, blk + ".attn.wo", loras);
+        const std::string wok = blk + ".attn.wo";
+        if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
+            vf::image_proj::is_int8_convrot_layer(w, wok)) {
+            const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
+                attn_flat, gate, attn_flat.dtype());
+            x = x + vf::image_proj::linear_w8a8(qwo, w, wok, attn_flat.dtype());
+        } else {
+            x = x + linear_typed(attn_flat * gate, w, wok, loras);
+        }
     }
 
     // 2. SwiGLU FFN
@@ -642,9 +657,17 @@ Array run_fusion_block(const Weights& w,
             qh.emplace(vf::image_proj::rotate_quantize_h256(u));
         }
         const auto* shared = qh ? &*qh : nullptr;
-        const auto g = silu(linear_typed_shared(u, shared, w, fg, loras));
+        const auto gate_raw = linear_typed_shared(u, shared, w, fg, loras);
         const auto up = linear_typed_shared(u, shared, w, fu, loras);
-        x = x + linear_typed(g * up, w, blk + ".mlp.down", loras);
+        const std::string fdk = blk + ".mlp.down";
+        if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
+            vf::image_proj::is_int8_convrot_layer(w, fdk)) {
+            const auto qff = vf::image_proj::swiglu_rotate_quantize_h256(
+                gate_raw, up, gate_raw.dtype());
+            x = x + vf::image_proj::linear_w8a8(qff, w, fdk, gate_raw.dtype());
+        } else {
+            x = x + linear_typed(silu(gate_raw) * up, w, fdk, loras);
+        }
     }
     return x;
 }
@@ -870,7 +893,16 @@ Array dit_forward_with_mod(const Weights& w,
             const auto attn = mx::fast::scaled_dot_product_attention(
                 pack(q), pack(k), pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-            const auto wo_out = linear_typed(attn_flat * sig_gate, bw, blk + ".attn.wo", loras);
+            const std::string wok = blk + ".attn.wo";
+            Array wo_out(0.0f);
+            if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
+                vf::image_proj::is_int8_convrot_layer(bw, wok)) {
+                const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
+                    attn_flat, sig_gate, trunk_dtype);
+                wo_out = vf::image_proj::linear_w8a8(qwo, bw, wok, trunk_dtype);
+            } else {
+                wo_out = linear_typed(attn_flat * sig_gate, bw, wok, loras);
+            }
             const auto wo_f32 = wo_out.dtype() == mx::float32 ? wo_out : mx::astype(wo_out, mx::float32);
             const auto gated_f32 = gate1 * wo_f32;
             x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
@@ -909,9 +941,18 @@ Array dit_forward_with_mod(const Weights& w,
                     x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
             }
             const auto* shared = qh ? &*qh : nullptr;
-            const auto g = silu(linear_typed_shared(h2, shared, bw, fgk, loras));
+            const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
             const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
-            const auto ff_out = linear_typed(g * up, bw, blk + ".mlp.down", loras);
+            const std::string fdk = blk + ".mlp.down";
+            Array ff_out(0.0f);
+            if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
+                vf::image_proj::is_int8_convrot_layer(bw, fdk)) {
+                const auto qff = vf::image_proj::swiglu_rotate_quantize_h256(
+                    gate_raw, up, trunk_dtype);
+                ff_out = vf::image_proj::linear_w8a8(qff, bw, fdk, trunk_dtype);
+            } else {
+                ff_out = linear_typed(silu(gate_raw) * up, bw, fdk, loras);
+            }
             const auto ff_f32 = ff_out.dtype() == mx::float32 ? ff_out : mx::astype(ff_out, mx::float32);
             const auto gated_f32 = gate2 * ff_f32;
             x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));

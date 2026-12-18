@@ -7,7 +7,7 @@
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_image_projection.cpp \
 //     native/image_projection.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
-//     -lmlx -lobjc -o target/native_image_projection
+//     -lmlx -lobjc -framework Foundation -framework Metal -o target/native_image_projection
 //   target/native_image_projection
 
 #include "image_projection.hpp"
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -299,6 +300,257 @@ void test_rms_modulate_rotate_quantize_matches_unfused() {
         }
     }
     check(exact, "rms_adaln_rotation_quantization_matches_unfused_at_0_ulp");
+}
+
+void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
+    bool swiglu_ok = true;
+    bool mul_gate_ok = true;
+    uint32_t seed = 620;
+
+    // Cover reg single-pass (K <= 8192) and wide two-pass (K > 8192), 2D and 3D,
+    // across float32, bfloat16, and float16.
+    const std::vector<std::pair<mx::Shape, mx::Dtype>> cases = {
+        {{7, 256}, mx::float32},
+        {{7, 768}, mx::bfloat16},
+        {{5, 6144}, mx::bfloat16},
+        {{3, 9728}, mx::bfloat16},
+        {{2, 16384}, mx::bfloat16},
+        {{2, 3, 512}, mx::float16},
+        {{2, 2, 9728}, mx::float32},
+    };
+    for (const auto& [shape, dt] : cases) {
+        const Array g_raw = mx::random::normal(shape, mx::float32, 0.0f, 1.5f, mx::random::key(seed++));
+        const Array u_raw = mx::random::normal(shape, mx::float32, 0.0f, 1.2f, mx::random::key(seed++));
+        const Array gate = dt == mx::float32 ? g_raw : mx::astype(g_raw, dt);
+        const Array up = dt == mx::float32 ? u_raw : mx::astype(u_raw, dt);
+
+        const Array swiglu_unfused = (gate * mx::sigmoid(gate)) * up;
+        const auto swiglu_ref = rotate_quantize_h256(swiglu_unfused);
+        const auto swiglu_fused = swiglu_rotate_quantize_h256(gate, up, dt);
+        swiglu_ok &= mx::array_equal(swiglu_ref.x_q, swiglu_fused.x_q).item<bool>();
+        swiglu_ok &= mx::array_equal(mx::view(swiglu_ref.x_scale, mx::uint32),
+                                     mx::view(swiglu_fused.x_scale, mx::uint32)).item<bool>();
+
+        const Array sig_gate = mx::sigmoid(gate);
+        const Array mul_unfused = up * sig_gate;
+        const auto mul_ref = rotate_quantize_h256(mul_unfused);
+        const auto mul_fused = mul_gate_rotate_quantize_h256(up, sig_gate, dt);
+        mul_gate_ok &= mx::array_equal(mul_ref.x_q, mul_fused.x_q).item<bool>();
+        mul_gate_ok &= mx::array_equal(mx::view(mul_ref.x_scale, mx::uint32),
+                                       mx::view(mul_fused.x_scale, mx::uint32)).item<bool>();
+    }
+    check(swiglu_ok, "swiglu_rotate_quantize_h256_matches_unfused_0_ulp");
+    check(mul_gate_ok, "mul_gate_rotate_quantize_h256_matches_unfused_0_ulp");
+
+    // Non-finite propagation on both reg (K=512) and twopass (K=9728) fused paths.
+    bool nonfinite_ok = true;
+    for (int k : {512, 9728}) {
+        std::vector<float> gv(static_cast<size_t>(3 * k), 0.5f);
+        std::vector<float> uv(static_cast<size_t>(3 * k), 0.25f);
+        gv[17] = std::numeric_limits<float>::quiet_NaN();
+        uv[static_cast<size_t>(k + 33)] = std::numeric_limits<float>::infinity();
+        const Array g(gv.data(), {3, k}, mx::float32);
+        const Array u(uv.data(), {3, k}, mx::float32);
+        for (const auto& q : {swiglu_rotate_quantize_h256(g, u, mx::float32),
+                              mul_gate_rotate_quantize_h256(g, u, mx::float32)}) {
+            const Array sc = mx::contiguous(q.x_scale);
+            mx::eval(sc);
+            const float* sp = sc.data<float>();
+            if (!std::isnan(sp[0]) || !std::isnan(sp[1]) || !std::isfinite(sp[2])) {
+                nonfinite_ok = false;
+            }
+        }
+    }
+    check(nonfinite_ok, "fused_swiglu_and_mul_gate_propagate_nonfinite");
+
+    // Passing unpopulated x_orig from fused quantization into linear_w8a8 with LoRA must fail closed.
+    bool lora_guard_ok = false;
+    {
+        const Array g = mx::ones({4, 256}, mx::bfloat16);
+        const Array u = mx::ones({4, 256}, mx::bfloat16);
+        const auto qx = swiglu_rotate_quantize_h256(g, u, mx::bfloat16);
+        Weights w;
+        w.tensors.emplace("lg.weight", mx::ones({32, 256}, mx::int8));
+        w.tensors.emplace("lg.weight_scale", mx::ones({32}, mx::float32));
+        w.tensors.emplace("lg.comfy_quant", default_comfy_quant());
+        const std::vector<LoraBypass> loras{
+            LoraBypass(mx::ones({4, 256}, mx::float32), mx::ones({32, 4}, mx::float32), 1.0f),
+        };
+        try {
+            (void)linear_w8a8(qx, w, "lg", mx::bfloat16, loras);
+        } catch (const std::runtime_error&) {
+            lora_guard_ok = true;
+        }
+    }
+    check(lora_guard_ok, "linear_w8a8_rejects_fused_quant_with_lora_bypass");
+}
+
+void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
+    if (mx::metal::is_nax_available()) {
+        check(w8a8_nax_available(mx::Device::gpu), "w8a8_nax_probe_passed_on_nax_gpu");
+    }
+
+    auto verify_both_routes_0ulp = [](const RotatedQuantActivation& qx,
+                                      const Weights& w,
+                                      const std::string& prefix,
+                                      mx::Dtype out_dt) -> bool {
+        const Array y_default = linear_w8a8(qx, w, prefix, out_dt);
+        Array y_m5(0.0f);
+        {
+            ScopedEnvVar disable_m41("VESPERFORGE_APPLE11_NAX", "0");
+            y_m5 = linear_w8a8(qx, w, prefix, out_dt);
+        }
+        Array y_ref(0.0f);
+        {
+            ScopedEnvVar force_ref("VESPERFORGE_W8A8_REF", "1");
+            y_ref = linear_w8a8(qx, w, prefix, out_dt);
+        }
+        const Array dc = mx::contiguous(mx::astype(y_default, mx::float32));
+        const Array mc = mx::contiguous(mx::astype(y_m5, mx::float32));
+        const Array rc = mx::contiguous(mx::astype(y_ref, mx::float32));
+        mx::eval(dc, mc, rc);
+        const size_t nbytes = rc.size() * sizeof(float);
+        const float* dp = dc.data<float>();
+        for (size_t i = 0; i < dc.size(); ++i) {
+            if (!std::isfinite(dp[i])) {
+                return false;
+            }
+        }
+        return std::memcmp(dc.data<float>(), rc.data<float>(), nbytes) == 0 &&
+               std::memcmp(mc.data<float>(), rc.data<float>(), nbytes) == 0;
+    };
+
+    // 1. M = 35, 64, 129, 256 x K = 256, 512, 768 across float32, bfloat16, and float16,
+    // with and without bias (decoupled), verifying default and VESPERFORGE_APPLE11_NAX=0
+    // against VESPERFORGE_W8A8_REF=1 at 0 ULP.
+    bool grid_ok = true;
+    uint32_t seed = 910;
+    const int ms[] = {35, 64, 129, 256};
+    const int ks[] = {256, 512, 768};
+    const mx::Dtype dts[] = {mx::float32, mx::bfloat16, mx::float16};
+    for (int mi = 0; mi < 4 && grid_ok; ++mi) {
+        const int M = ms[mi];
+        const int N = (M == 35) ? 37 : ((M == 129) ? 65 : 64);
+        for (int ki = 0; ki < 3 && grid_ok; ++ki) {
+            const int K = ks[ki];
+            const Array a = mx::astype(
+                mx::clip(mx::round(mx::random::normal({M, K}, mx::float32, 0.0f, 35.0f, mx::random::key(seed++))),
+                         Array(-127.0f), Array(127.0f)),
+                mx::int8);
+            const Array b = mx::astype(
+                mx::clip(mx::round(mx::random::normal({N, K}, mx::float32, 0.0f, 35.0f, mx::random::key(seed++))),
+                         Array(-127.0f), Array(127.0f)),
+                mx::int8);
+            RotatedQuantActivation qx;
+            qx.x_q = a;
+            qx.x_scale = mx::abs(mx::random::normal({M, 1}, mx::float32, 0.0f, 0.02f, mx::random::key(seed++))) + 0.005f;
+            qx.x_orig = mx::zeros({M, K}, mx::float32);
+
+            const Array ws = mx::abs(mx::random::normal({N}, mx::float32, 0.0f, 0.02f, mx::random::key(seed++))) + 0.005f;
+            const Array bias_f32 = mx::random::normal({N}, mx::float32, 0.0f, 0.1f, mx::random::key(seed++));
+            for (const mx::Dtype dt : dts) {
+                for (const bool with_bias : {false, true}) {
+                    Weights w;
+                    w.tensors.emplace("p.weight", b);
+                    w.tensors.emplace("p.weight_scale", ws);
+                    w.tensors.emplace("p.comfy_quant", default_comfy_quant());
+                    if (with_bias) {
+                        w.tensors.emplace("p.bias", dt == mx::float32 ? bias_f32 : mx::astype(bias_f32, dt));
+                    }
+                    if (!verify_both_routes_0ulp(qx, w, "p", dt)) {
+                        std::printf("  [m41/m5 grid fail] M=%d N=%d K=%d bias=%d\n", M, N, K, with_bias ? 1 : 0);
+                        grid_ok = false;
+                        break;
+                    }
+                }
+                if (!grid_ok) {
+                    break;
+                }
+            }
+        }
+    }
+    check(grid_ok, "w8a8_apple11_and_m5_m35_64_129_256_k256_512_768_0_ulp");
+
+    // 2. Non-zero offset() slices, including 1-byte/3-byte unaligned int8 buffer offsets
+    // across SIMD (M=17) and NAX (M=35, 64, 129) paths.
+    bool offset_ok = true;
+    for (const auto [M, N, K] : std::vector<std::tuple<int, int, int>>{
+             {17, 37, 256}, {35, 37, 256}, {64, 65, 512}, {129, 67, 768}}) {
+        const Array a_flat = mx::astype(
+            mx::clip(mx::round(mx::random::normal({M * K + 5}, mx::float32, 0.0f, 32.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        const Array b_flat = mx::astype(
+            mx::clip(mx::round(mx::random::normal({N * K + 7}, mx::float32, 0.0f, 32.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        // Slice at byte offsets 1 and 3 to exercise non-4B-aligned device pointers.
+        const Array a_slice = mx::reshape(mx::slice(a_flat, {1}, {1 + M * K}), {M, K});
+        const Array b_slice = mx::reshape(mx::slice(b_flat, {3}, {3 + N * K}), {N, K});
+        const Array xs_big = mx::abs(mx::random::normal({M + 3, 1}, mx::float32, 0.0f, 0.02f, mx::random::key(seed++))) + 0.005f;
+        const Array ws_big = mx::abs(mx::random::normal({N + 3}, mx::float32, 0.0f, 0.02f, mx::random::key(seed++))) + 0.005f;
+        const Array bias_big = mx::random::normal({N + 3}, mx::bfloat16, 0.0f, 0.1f, mx::random::key(seed++));
+        mx::eval(a_flat, b_flat, xs_big, ws_big, bias_big);
+
+        RotatedQuantActivation qx;
+        qx.x_q = a_slice;
+        qx.x_scale = mx::slice(xs_big, {2, 0}, {2 + M, 1});
+        qx.x_orig = mx::zeros({M, K}, mx::float32);
+
+        Weights w;
+        w.tensors.emplace("off.weight", b_slice);
+        w.tensors.emplace("off.weight_scale", mx::slice(ws_big, {1}, {1 + N}));
+        w.tensors.emplace("off.bias", mx::slice(bias_big, {2}, {2 + N}));
+        w.tensors.emplace("off.comfy_quant", default_comfy_quant());
+
+        if (!verify_both_routes_0ulp(qx, w, "off", mx::bfloat16) ||
+            !verify_both_routes_0ulp(qx, w, "off", mx::float16) ||
+            !verify_both_routes_0ulp(qx, w, "off", mx::float32)) {
+            std::printf("  [offset fail] M=%d N=%d K=%d\n", M, N, K);
+            offset_ok = false;
+            break;
+        }
+    }
+    check(offset_ok, "w8a8_nonzero_unaligned_offset_slices_0_ulp");
+
+    // 3. NaN-poisoned Metal allocator pool: populate and release NaN buffers so recycled
+    // allocations sit adjacent to NaN bytes, then verify edge-padded tiles stay finite and 0-ULP.
+    {
+        std::vector<Array> poison;
+        for (int i = 0; i < 6; ++i) {
+            poison.push_back(mx::full({256, 768}, std::numeric_limits<float>::quiet_NaN(), mx::float32));
+        }
+        mx::eval(poison);
+        mx::synchronize();
+        poison.clear();
+    }
+    bool poison_ok = true;
+    for (const auto [M, N, K] : std::vector<std::tuple<int, int, int>>{
+             {35, 33, 256}, {64, 65, 512}, {129, 65, 768}, {256, 67, 512}}) {
+        const Array a = mx::astype(
+            mx::clip(mx::round(mx::random::normal({M, K}, mx::float32, 0.0f, 30.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        const Array b = mx::astype(
+            mx::clip(mx::round(mx::random::normal({N, K}, mx::float32, 0.0f, 30.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        RotatedQuantActivation qx;
+        qx.x_q = a;
+        qx.x_scale = mx::full({M, 1}, 0.0625f, mx::float32);
+        qx.x_orig = mx::zeros({M, K}, mx::float32);
+        Weights w;
+        w.tensors.emplace("nan.weight", b);
+        w.tensors.emplace("nan.weight_scale", mx::full({N}, 0.125f, mx::float32));
+        w.tensors.emplace("nan.comfy_quant", default_comfy_quant());
+        if (!verify_both_routes_0ulp(qx, w, "nan", mx::float32) ||
+            !verify_both_routes_0ulp(qx, w, "nan", mx::bfloat16)) {
+            std::printf("  [nan poison fail] M=%d N=%d K=%d\n", M, N, K);
+            poison_ok = false;
+            break;
+        }
+    }
+    check(poison_ok, "w8a8_nan_poisoned_pool_0_ulp");
 }
 
 void test_saturated_k_sweep_zero_overflow() {
@@ -756,6 +1008,8 @@ int main() {
     test_conference_h256_math_and_involutory();
     test_rotate_quantize_h256_parity_and_zero_row();
     test_rms_modulate_rotate_quantize_matches_unfused();
+    test_swiglu_and_mul_gate_rotate_quantize_0_ulp();
+    test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp();
     test_saturated_k_sweep_zero_overflow();
     test_shape_matrix_scale_variants_bias_and_ref_parity();
     test_shared_activation_lora_bypass_and_embed_take();
