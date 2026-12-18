@@ -12,6 +12,7 @@
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -277,6 +279,36 @@ inline uint64_t next_weights_generation() {
     return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The numeric values are the number of U32 words in a 16 x 16 tile.
+enum class TrellisCode : uint32_t {
+    T2 = 16, T2p5 = 20, T3 = 24, T3p5 = 28, T4 = 32, T5 = 40, T6 = 48,
+};
+
+struct TrellisLinearEntry {
+    TrellisCode code;
+    int n;
+    int k;
+    int rot_in;
+    Array words;
+    Array rscale;
+    Array rs_decode;
+    Array rs_prefill;
+    Array isign;
+    Array osign;
+    Array signs_concat;
+};
+
+struct TrellisExpertBank {
+    int num_experts;
+    int hidden;
+    int inter;
+    int rot_gu;
+    int rot_dn;
+    bool shared_gu_isign;
+    TrellisLinearEntry gu;
+    TrellisLinearEntry dn;
+};
+
 struct Weights {
     uint64_t generation = next_weights_generation();
     std::unordered_map<std::string, Array> tensors;
@@ -356,6 +388,92 @@ struct Weights {
         return oqh ? oqh->find(bank) : nullptr;
     }
 
+    void register_trellis_codes(std::span<const char* const> prefixes, std::span<const uint32_t> widths) {
+        if (prefixes.size() != widths.size()) {
+            throw std::runtime_error("mismatched trellis code table");
+        }
+        for (size_t i = 0; i < prefixes.size(); ++i) {
+            const auto code = static_cast<TrellisCode>(widths[i]);
+            switch (code) {
+                case TrellisCode::T2:
+                case TrellisCode::T2p5:
+                case TrellisCode::T3:
+                case TrellisCode::T3p5:
+                case TrellisCode::T4:
+                case TrellisCode::T5:
+                case TrellisCode::T6:
+                    break;
+                default:
+                    throw std::runtime_error("unknown trellis code");
+            }
+            if (!trellis_codes_.emplace(prefixes[i], code).second) {
+                throw std::runtime_error(std::string("duplicate trellis projection ") + prefixes[i]);
+            }
+        }
+    }
+
+    void finalize_trellis() {
+        constexpr std::string_view gate_up = ".gate_up_proj";
+        constexpr std::string_view down = ".down_proj";
+        for (const auto& [prefix, code] : trellis_codes_) {
+            const auto rank = get(prefix + ".tq_words").ndim();
+            if (rank == 2) {
+                trellis_linears_.emplace(prefix, validate_trellis(prefix, code, false));
+                continue;
+            }
+            if (rank != 3 || (!prefix.ends_with(gate_up) && !prefix.ends_with(down))) {
+                throw std::runtime_error("invalid trellis projection " + prefix);
+            }
+            if (prefix.ends_with(down)) {
+                const auto bank = prefix.substr(0, prefix.size() - down.size());
+                if (!trellis_codes_.contains(bank + std::string(gate_up)) ||
+                    get(bank + std::string(gate_up) + ".tq_words").ndim() != 3) {
+                    throw std::runtime_error("missing trellis gate and up for " + bank);
+                }
+                continue;
+            }
+            const auto bank = prefix.substr(0, prefix.size() - gate_up.size());
+            const auto down_prefix = bank + std::string(down);
+            const auto found = trellis_codes_.find(down_prefix);
+            if (found == trellis_codes_.end()) {
+                throw std::runtime_error("missing trellis down projection for " + bank);
+            }
+            auto gu = validate_trellis(prefix, code, true);
+            auto dn = validate_trellis(down_prefix, found->second, true);
+            const int experts = gu.words.shape(0);
+            if (experts != dn.words.shape(0) || gu.n % 2 != 0 || gu.n / 2 != dn.k ||
+                gu.k != dn.n || dn.isign.ndim() != 3) {
+                throw std::runtime_error("invalid trellis expert geometry for " + bank);
+            }
+            trellis_banks_.emplace(bank, TrellisExpertBank{
+                experts, gu.k, dn.k, gu.rot_in, dn.rot_in, gu.isign.ndim() == 2,
+                std::move(gu), std::move(dn)});
+        }
+        trellis_codes_.clear();
+    }
+
+    const TrellisLinearEntry* trellis_linear(const std::string& prefix) const {
+        const auto it = trellis_linears_.find(prefix);
+        return it == trellis_linears_.end() ? nullptr : &it->second;
+    }
+
+    const TrellisExpertBank* trellis_experts(const std::string& prefix) const {
+        const auto it = trellis_banks_.find(prefix);
+        return it == trellis_banks_.end() ? nullptr : &it->second;
+    }
+
+    bool has_trellis_projection(const std::string& prefix) const {
+        return trellis_linears_.contains(prefix);
+    }
+
+    bool has_trellis_experts(const std::string& prefix) const {
+        return trellis_banks_.contains(prefix);
+    }
+
+    size_t trellis_expert_bank_count() const {
+        return trellis_banks_.size();
+    }
+
     bool has_fast(const std::string& prefix) const {
         return decode_hot_weights == this && has(prefix + ".fast.weight");
     }
@@ -409,6 +527,53 @@ struct Weights {
     }
 
 private:
+    std::unordered_map<std::string, TrellisCode> trellis_codes_;
+    std::unordered_map<std::string, TrellisLinearEntry> trellis_linears_;
+    std::unordered_map<std::string, TrellisExpertBank> trellis_banks_;
+
+    TrellisLinearEntry validate_trellis(const std::string& prefix, TrellisCode code, bool bank) const {
+        const auto& words = get(prefix + ".tq_words");
+        const auto& scale = get(prefix + ".tq_rscale");
+        const auto& isign = get(prefix + ".tq_isign");
+        const auto& osign = get(prefix + ".tq_osign");
+        const auto invalid = [&] {
+            return std::runtime_error("invalid trellis tensor layout for " + prefix);
+        };
+        if (words.dtype() != mx::uint32 || words.ndim() != (bank ? 3u : 2u) ||
+            scale.dtype() != mx::float32 || isign.dtype() != mx::uint32 || osign.dtype() != mx::uint32 ||
+            (isign.ndim() != 2 && (!bank || isign.ndim() != 3)) ||
+            !words.flags().row_contiguous || !scale.flags().row_contiguous ||
+            !isign.flags().row_contiguous || !osign.flags().row_contiguous ||
+            has(prefix + ".weight") || has(prefix + ".scales") || has(prefix + ".biases")) {
+            throw invalid();
+        }
+        const int experts = bank ? words.shape(0) : 1;
+        const int n = words.shape(-2);
+        const int64_t rot = int64_t(isign.shape(-1)) * 32;
+        if (rot < 128 || rot > 8192 || (rot & (rot - 1)) != 0) {
+            throw invalid();
+        }
+        const int64_t k = int64_t(isign.shape(-2)) * rot;
+        if (experts <= 0 || n <= 0 || n % 128 != 0 || k <= 0 || k > std::numeric_limits<int>::max() ||
+            k % 16 != 0 ||
+            k * static_cast<uint32_t>(code) != int64_t(words.shape(-1)) * 256 ||
+            (isign.ndim() == 3 && isign.shape(0) != experts) ||
+            scale.shape() != (bank ? mx::Shape{experts, n} : mx::Shape{n}) ||
+            osign.shape() != (bank ? mx::Shape{experts, n / 128, 4} : mx::Shape{n / 128, 4})) {
+            throw invalid();
+        }
+        const int cols = static_cast<int>(k);
+        const auto is = mx::reshape(isign, isign.ndim() == 2 ? mx::Shape{cols / 32} : mx::Shape{experts, cols / 32}, mx::Device::cpu);
+        const auto os = mx::reshape(osign, bank ? mx::Shape{experts, n / 32} : mx::Shape{n / 32}, mx::Device::cpu);
+        const auto inputs = bank && isign.ndim() == 2 ? mx::broadcast_to(is, {experts, cols / 32}, mx::Device::cpu) : is;
+        // Decode rotates unnormalized half inputs. Prefill normalizes before casting to half.
+        // Keep both derived scales and the joined masks lazy until a projection uses them.
+        const auto decode = mx::multiply(scale, Array(static_cast<float>(1 / std::sqrt(double(rot) * 128))), mx::Device::cpu);
+        const auto prefill = mx::multiply(scale, Array(static_cast<float>(1 / std::sqrt(128.0))), mx::Device::cpu);
+        return {code, n, cols, static_cast<int>(rot), words, scale, decode, prefill, isign, osign,
+                mx::concatenate({inputs, os}, -1, mx::Device::cpu)};
+    }
+
     std::set<std::pair<int, int>> prevalidate_nax_verify_qmv(bool group32) const {
         std::vector<std::pair<std::uintptr_t, Quant>> candidates;
         std::vector<Array> flags;

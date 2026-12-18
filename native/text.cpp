@@ -5168,6 +5168,15 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
 
 void check_projection(const Weights& weights, const std::string& name, int input, int output,
                       int count = 0, bool allow_iq4_nl = false) {
+    if (const auto* entry = weights.trellis_linear(name)) {
+        if (name == "embed" || name.ends_with(".embed")) {
+            throw std::runtime_error("trellis projections cannot serve token lookup for " + name);
+        }
+        if (count != 0 || entry->k != input || entry->n != output) {
+            throw std::runtime_error("invalid trellis projection dimensions for " + name);
+        }
+        return;
+    }
     const auto& w = weights.get(name + ".weight");
     auto shape = count == 0 ? mx::Shape{output, input} : mx::Shape{count, output, input};
     if (weights.is_iq4_nl(name)) {
@@ -5414,6 +5423,18 @@ void check_deepseek_oqh(const dsv41::Model& deepseek) {
     }
     check_oqh_banks(deepseek.weights, banks);
 }
+
+void check_deepseek_indexer(const dsv41::Model& deepseek, int layer, const std::string& attn) {
+    const auto& cfg = deepseek.config;
+    if (cfg.is_index_source(layer)) {
+        check_projection(deepseek.weights, attn + ".indexer.wq_b",
+                         cfg.q_lora_rank, cfg.index_n_heads * cfg.index_head_dim);
+    }
+    if (cfg.is_kv_source(layer)) {
+        check_projection(deepseek.weights, attn + ".indexer.wk", cfg.head_dim, cfg.index_head_dim);
+    }
+}
+
 
 void check_flash_mtp(Model& model) {
     const auto& w = model.weights;
@@ -6864,6 +6885,19 @@ int vf_text_oqh_mask(void* model, const char* prefix, int block, int cols, const
     });
 }
 
+int vf_text_trellis_codes(void* model, const char* const* prefixes, const uint32_t* widths,
+                          size_t count, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& state = *static_cast<vf::Model*>(model);
+        if (!state.deepseek) {
+            throw std::runtime_error("trellis projections need a DeepSeek checkpoint");
+        }
+        auto& weights = state.deepseek->weights;
+        weights.register_trellis_codes({prefixes, count}, {widths, count});
+        weights.finalize_trellis();
+    });
+}
+
 struct TextShardLoad {
     std::string path;
     std::unordered_map<std::string, vf::Array> source;
@@ -7168,6 +7202,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             vf::check_projection(weights, deepseek.key("embed"), cfg.hidden_size, cfg.vocab_size);
             vf::check_projection(weights, deepseek.key("head"), cfg.hidden_size, cfg.vocab_size);
             vf::check_shape(weights, deepseek.key("norm.weight"), {cfg.hidden_size});
+            size_t trellis_banks = 0;
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
                 const auto base = deepseek.layer_key(layer);
                 vf::check_projection(weights, base + ".attn.wq_a", cfg.hidden_size, cfg.q_lora_rank);
@@ -7176,11 +7211,32 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_projection(weights, base + ".attn.wo_a",
                     cfg.num_heads / cfg.o_groups * cfg.head_dim, cfg.o_groups * cfg.o_lora_rank);
                 vf::check_projection(weights, base + ".attn.wo_b", cfg.o_groups * cfg.o_lora_rank, cfg.hidden_size);
+                vf::check_deepseek_indexer(deepseek, layer, base + ".attn");
                 const auto experts = base + ".ffn.experts";
-                vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
-                vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
-                vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size, cfg.moe_experts);
+                if (const auto* bank = weights.trellis_experts(experts)) {
+                    ++trellis_banks;
+                    if (weights.rotation(experts)) {
+                        throw std::runtime_error("conflicting trellis expert weights for " + experts);
+                    }
+                    for (const auto* suffix : {".w1", ".w2", ".w3"}) {
+                        const auto projection = experts + suffix;
+                        if (weights.has(projection + ".weight") || weights.has_trellis_projection(projection)) {
+                            throw std::runtime_error("conflicting trellis expert weights for " + projection);
+                        }
+                    }
+                    if (bank->num_experts != cfg.moe_experts || bank->hidden != cfg.hidden_size ||
+                        bank->inter != cfg.moe_inter_dim) {
+                        throw std::runtime_error("invalid trellis expert dimensions for " + experts);
+                    }
+                } else {
+                    vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
+                    vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
+                    vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size, cfg.moe_experts);
+                }
                 check_shared_experts(base);
+            }
+            if (trellis_banks != weights.trellis_expert_bank_count()) {
+                throw std::runtime_error("trellis expert banks must belong to DeepSeek trunk layers");
             }
             if (cfg.has_dspark()) {
                 const auto p0 = deepseek.key("mtp.0");

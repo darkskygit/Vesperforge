@@ -1,4 +1,4 @@
-//! Load-time checks and sign masks of rotated routed expert banks (`"omlx_oqh"`).
+//! Load-time checks for oQh projections and affine expert rotation masks.
 //!
 //! A rotated projection `<p>` stores `<p>.weight`, its affine groups as `<p>.oqh_scales` and
 //! `<p>.oqh_biases`, and the signs of its input rotation as `<p>.oqh_signs` (`[K / B, B]`
@@ -15,6 +15,8 @@ const SCALES: &str = ".oqh_scales";
 const BIASES: &str = ".oqh_biases";
 const SIGNS: &str = ".oqh_signs";
 const ROW_SCALE: &str = ".rscale";
+pub(crate) const TRELLIS_WORDS: &str = ".tq_words";
+const TRELLIS_SUFFIXES: [&str; 4] = [TRELLIS_WORDS, ".tq_rscale", ".tq_isign", ".tq_osign"];
 
 /// The signs of one rotated projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,8 +52,23 @@ pub(crate) fn check_names<'a>(
     heads: &[&str],
 ) -> Result<(), String> {
     let names: BTreeSet<&str> = names.into_iter().collect();
-    let rotated = |prefix: &str| config.is_some_and(|config| config.tensors.contains_key(prefix));
+    let v1 = match config {
+        Some(OqhConfig::V1 { tensors }) => Some(tensors),
+        _ => None,
+    };
+    let v2 = match config {
+        Some(OqhConfig::V2 { tensors }) => Some(tensors),
+        _ => None,
+    };
+    let rotated = |prefix: &str| v1.is_some_and(|tensors| tensors.contains_key(prefix));
     for name in &names {
+        if let Some((prefix, suffix)) = name.rsplit_once(".")
+            && suffix.starts_with("tq_")
+            && (!v2.is_some_and(|tensors| tensors.contains_key(prefix))
+                || !TRELLIS_SUFFIXES.iter().any(|known| &known[1..] == suffix))
+        {
+            return Err(format!("{name} is not a registered trellis tensor"));
+        }
         if name.ends_with(ROW_SCALE) {
             return Err(format!("{name} holds per-row scales, which are not supported"));
         }
@@ -62,11 +79,25 @@ pub(crate) fn check_names<'a>(
             return Err(format!("{name} belongs to a projection that \"omlx_oqh\" does not list"));
         }
     }
-    let Some(config) = config else {
-        return Ok(());
-    };
-    for prefix in config.tensors.keys() {
-        if !loads(prefix, accepts, heads)? {
+    if let Some(tensors) = v2 {
+        for prefix in tensors.keys() {
+            if !loads(prefix, TRELLIS_WORDS, accepts, heads)? {
+                continue;
+            }
+            for suffix in TRELLIS_SUFFIXES {
+                if !names.contains(format!("{prefix}{suffix}").as_str()) {
+                    return Err(format!("trellis projection {prefix} has no {prefix}{suffix}"));
+                }
+            }
+            for suffix in [".weight", ".scales", ".biases"] {
+                if names.contains(format!("{prefix}{suffix}").as_str()) {
+                    return Err(format!("trellis projection {prefix} also stores {prefix}{suffix}"));
+                }
+            }
+        }
+    }
+    for prefix in v1.into_iter().flat_map(|tensors| tensors.keys()) {
+        if !loads(prefix, ".weight", accepts, heads)? {
             continue;
         }
         for suffix in [".weight", SCALES, BIASES, SIGNS] {
@@ -87,8 +118,8 @@ pub(crate) fn check_names<'a>(
 /// MTP head (`mtp.`, `language_model.mtp.` or one of `heads`, the model's own speculative
 /// layer) may stay unloaded. Any other prefix that the model does not load (a misspelled or
 /// unprefixed name) is an error, so that no listed rotation is silently dropped.
-pub(crate) fn loads(prefix: &str, accepts: &dyn Fn(&str) -> bool, heads: &[&str]) -> Result<bool, String> {
-    if accepts(&format!("{prefix}.weight")) {
+pub(crate) fn loads(prefix: &str, suffix: &str, accepts: &dyn Fn(&str) -> bool, heads: &[&str]) -> Result<bool, String> {
+    if accepts(&format!("{prefix}{suffix}")) {
         Ok(true)
     } else if prefix.starts_with("mtp.")
         || prefix.starts_with("language_model.mtp.")
@@ -151,10 +182,24 @@ pub(crate) fn pack_signs(
 /// fingerprint `base`, so session snapshots of a rotated checkpoint never match another.
 pub(crate) fn fingerprint(base: [u8; 32], config: &OqhConfig, masks: &[Mask]) -> [u8; 32] {
     let mut hasher = Sha256::new();
+    let tensors = match config {
+        OqhConfig::V1 { tensors } => tensors,
+        OqhConfig::V2 { tensors } => {
+            hasher.update(b"vesperforge/effective-weights-oqh/v2\0");
+            hasher.update(&base);
+            hasher.update(&(tensors.len() as u64).to_le_bytes());
+            for (prefix, code) in tensors {
+                hasher.update(&(prefix.len() as u64).to_le_bytes());
+                hasher.update(prefix.as_bytes());
+                hasher.update(&code.words_per_tile().to_le_bytes());
+            }
+            return hasher.finalize();
+        }
+    };
     hasher.update(b"vesperforge/effective-weights-oqh/v1\0");
     hasher.update(&base);
-    hasher.update(&(config.tensors.len() as u64).to_le_bytes());
-    for (prefix, tensor) in &config.tensors {
+    hasher.update(&(tensors.len() as u64).to_le_bytes());
+    for (prefix, tensor) in tensors {
         hasher.update(&(prefix.len() as u64).to_le_bytes());
         hasher.update(prefix.as_bytes());
         for value in [tensor.bits, tensor.block, tensor.group_size] {
@@ -184,7 +229,7 @@ mod tests {
     const SPEC: OqhTensor = OqhTensor { bits: 4, block: 256, group_size: 128 };
 
     fn config() -> OqhConfig {
-        OqhConfig {
+        OqhConfig::V1 {
             tensors: [GATE, DOWN].into_iter().map(|prefix| (prefix.to_owned(), SPEC)).collect(),
         }
     }
@@ -212,6 +257,32 @@ mod tests {
     }
 
     #[test]
+    fn trellis_names_require_each_component_and_reject_conflicts() {
+        let prefix = "layers.0.attn.wq_a";
+        let mut config = OqhConfig::V2 {
+            tensors: [(prefix.to_owned(), crate::quant_config::TrellisCode::T6)].into(),
+        };
+        let names: Vec<_> = TRELLIS_SUFFIXES.map(|suffix| format!("{prefix}{suffix}")).into();
+        let accepts = |name: &str| name == format!("{prefix}{TRELLIS_WORDS}");
+        check_names(Some(&config), names.iter().map(String::as_str), &accepts, &[]).unwrap();
+        for i in 0..names.len() {
+            let incomplete = names.iter().enumerate().filter_map(|(j, name)| (j != i).then_some(name.as_str()));
+            assert!(check_names(Some(&config), incomplete, &accepts, &[]).is_err());
+        }
+        for extra in [".weight", ".scales", ".biases", ".tq_extra"] {
+            let extra = format!("{prefix}{extra}");
+            let mixed = names.iter().map(String::as_str).chain([extra.as_str()]);
+            assert!(check_names(Some(&config), mixed, &accepts, &[]).is_err());
+        }
+        let orphan = names.iter().map(String::as_str).chain(["layers.0.attn.wkv.tq_isign"]);
+        assert!(check_names(Some(&config), orphan, &accepts, &[]).is_err());
+        let digest = fingerprint([0; 32], &config, &[]);
+        let OqhConfig::V2 { tensors } = &mut config else { unreachable!() };
+        tensors.insert(prefix.to_owned(), crate::quant_config::TrellisCode::T5);
+        assert_ne!(fingerprint([0; 32], &config, &[]), digest);
+    }
+
+    #[test]
     fn oqh_names_map_rotated_groups_to_model_names() {
         assert_eq!(model_name(&format!("{GATE}.oqh_scales")).unwrap(), format!("{GATE}.scales"));
         assert_eq!(model_name(&format!("{GATE}.oqh_biases")).unwrap(), format!("{GATE}.biases"));
@@ -228,13 +299,14 @@ mod tests {
         // A rotated projection of the MTP head needs no tensors when the head does not load.
         let mtp = "mtp.layers.0.mlp.switch_mlp.down_proj";
         let mut with_mtp = config.clone();
-        with_mtp.tensors.insert(mtp.to_owned(), SPEC);
+        let OqhConfig::V1 { tensors } = &mut with_mtp else { unreachable!() };
+        tensors.insert(mtp.to_owned(), SPEC);
         let no_mtp = |name: &str| !name.starts_with("mtp.") && !name.starts_with("language_model.mtp.");
         let trunk: Vec<_> = rotated_names().into_iter().filter(|name| no_mtp(name)).collect();
         check_names(Some(&with_mtp), trunk.iter().map(String::as_str), &no_mtp, &[]).unwrap();
-        assert_eq!(loads(mtp, &no_mtp, &[]), Ok(false));
-        assert_eq!(loads("language_model.mtp.layers.0.mlp.switch_mlp.up_proj", &no_mtp, &[]), Ok(false));
-        assert_eq!(loads(GATE, &no_mtp, &[]), Ok(true));
+        assert_eq!(loads(mtp, ".weight", &no_mtp, &[]), Ok(false));
+        assert_eq!(loads("language_model.mtp.layers.0.mlp.switch_mlp.up_proj", ".weight", &no_mtp, &[]), Ok(false));
+        assert_eq!(loads(GATE, ".weight", &no_mtp, &[]), Ok(true));
         // Plain checkpoints without rotation tensors pass without a config.
         let plain: Vec<_> = rotated_names().into_iter().filter(|name| !name.contains("switch_mlp.") || name.starts_with("mtp.")).collect();
         check(None, &plain).unwrap();
@@ -249,25 +321,25 @@ mod tests {
             // The mlx-vlm roots store the NextN layer under `block.`.
             let block = if head.contains("mtp.") { "block." } else { "" };
             let nextn = format!("{head}{block}mlp.switch_mlp.down_proj");
-            let config = OqhConfig {
+            let config = OqhConfig::V1 {
                 tensors: [trunk, nextn.as_str()].into_iter().map(|prefix| (prefix.to_owned(), SPEC)).collect(),
             };
             // Without the head, its rotations neither load nor need tensors.
-            assert_eq!(loads(&nextn, &no_nextn, &heads), Ok(false), "{head}");
+            assert_eq!(loads(&nextn, ".weight", &no_nextn, &heads), Ok(false), "{head}");
             let names: Vec<String> =
                 [".weight", SCALES, BIASES, SIGNS].iter().map(|suffix| format!("{trunk}{suffix}")).collect();
             check_names(Some(&config), names.iter().map(String::as_str), &no_nextn, &heads).unwrap();
             // Other models keep treating a layer prefix as a trunk layer that must load.
             if block.is_empty() {
-                assert!(loads(&nextn, &no_nextn, &[]).is_err(), "{head}");
+                assert!(loads(&nextn, ".weight", &no_nextn, &[]).is_err(), "{head}");
             }
             // With the head, its rotations load and need every tensor.
             let with_nextn = |name: &str| crate::glm53::text_tensor_with_mtp(name, true);
-            assert_eq!(loads(&nextn, &with_nextn, &heads), Ok(true), "{head}");
+            assert_eq!(loads(&nextn, ".weight", &with_nextn, &heads), Ok(true), "{head}");
             assert!(check_names(Some(&config), names.iter().map(String::as_str), &with_nextn, &heads).is_err());
         }
-        assert_eq!(loads(trunk, &no_nextn, &heads), Ok(true));
-        assert!(loads("model.language_model.layers.44.mlp.switch_mlp.up_proj", &|_: &str| false, &heads).is_err());
+        assert_eq!(loads(trunk, ".weight", &no_nextn, &heads), Ok(true));
+        assert!(loads("model.language_model.layers.44.mlp.switch_mlp.up_proj", ".weight", &|_: &str| false, &heads).is_err());
     }
 
     #[test]
@@ -296,9 +368,10 @@ mod tests {
         // prefix) stops the load instead of running unrotated.
         let unprefixed = "model.layers.0.mlp.switch_mlp.gate_proj";
         let mut misnamed = config.clone();
-        misnamed.tensors.insert(unprefixed.to_owned(), SPEC);
+        let OqhConfig::V1 { tensors } = &mut misnamed else { unreachable!() };
+        tensors.insert(unprefixed.to_owned(), SPEC);
         let text = |name: &str| name.starts_with("language_model.");
-        assert!(loads(unprefixed, &text, &[]).is_err());
+        assert!(loads(unprefixed, ".weight", &text, &[]).is_err());
         let names: Vec<_> = rotated_names().into_iter().filter(|name| text(name)).collect();
         assert!(check_names(Some(&misnamed), names.iter().map(String::as_str), &text, &[]).is_err());
     }
@@ -389,7 +462,8 @@ mod tests {
             assert_ne!(fingerprint(base, &config, &[flipped]), reference, "bit {bit}");
         }
         let mut wider = config.clone();
-        wider.tensors.get_mut(DOWN).unwrap().bits = 5;
+        let OqhConfig::V1 { tensors } = &mut wider else { unreachable!() };
+        tensors.get_mut(DOWN).unwrap().bits = 5;
         assert_ne!(fingerprint(base, &wider, std::slice::from_ref(&mask)), reference);
         assert_ne!(fingerprint([8u8; 32], &config, std::slice::from_ref(&mask)), reference);
         assert_ne!(fingerprint(base, &config, &[]), reference);

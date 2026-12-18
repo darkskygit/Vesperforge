@@ -1236,6 +1236,145 @@ void r9_deepseek() {
     CHECK(!check("layers.0.ffn", 0, "w2") && !check("layers.0.ffn", 0, "w1"), "a rotated mxfp4 projection was accepted");
 }
 
+void check_trellis_load_layout() {
+    vf::Model model(false, false);
+    auto& ds = model.deepseek.emplace();
+    ds.config = vf::dsv41::Config::mini_4();
+    auto& cfg = ds.config;
+    cfg.hidden_size = 128;
+    cfg.head_dim = 128;
+    cfg.q_lora_rank = 128;
+    cfg.moe_inter_dim = 128;
+    auto& weights = ds.weights;
+    const auto put = [&](const std::string& key, const mx::Shape& shape) {
+        weights.tensors.insert_or_assign(key, mx::zeros(shape, mx::bfloat16));
+    };
+    const auto projection = [&](const std::string& key, int n, int k) {
+        put(key + ".weight", {n, k});
+    };
+    const auto trellis = [&](const std::string& key, int n, int k, int experts, bool shared) {
+        std::vector<uint32_t> words(size_t(std::max(1, experts)) * n * (k / 16));
+        std::vector<float> scale(size_t(std::max(1, experts)) * n, 1.0f);
+        std::vector<uint32_t> isign(size_t(shared ? 1 : std::max(1, experts)) * k / 32);
+        std::vector<uint32_t> osign(size_t(std::max(1, experts)) * n / 32);
+        const auto add = [&](const char* suffix, vf::Array array) {
+            weights.tensors.emplace(key + suffix, std::move(array));
+        };
+        add(".tq_words", vf::Array(words.data(), experts ? mx::Shape{experts, n, k / 16}
+                                                         : mx::Shape{n, k / 16}, mx::uint32));
+        add(".tq_rscale", vf::Array(scale.data(), experts ? mx::Shape{experts, n} : mx::Shape{n}, mx::float32));
+        add(".tq_isign", vf::Array(isign.data(), experts && !shared ? mx::Shape{experts, k / 128, 4}
+                                                                 : mx::Shape{k / 128, 4}, mx::uint32));
+        add(".tq_osign", vf::Array(osign.data(), experts ? mx::Shape{experts, n / 128, 4}
+                                                      : mx::Shape{n / 128, 4}, mx::uint32));
+    };
+    const auto register_codes = [&](std::span<const char* const> keys, std::span<const uint32_t> widths) {
+        char error[256]{};
+        const auto result = vf_text_trellis_codes(&model, keys.data(), widths.data(), keys.size(), error, sizeof(error));
+        CHECK(result == 0, "register trellis codes: %s", error);
+    };
+    const auto verify = [&](std::string_view expected) {
+        char error[256]{};
+        const int result = vf_text_model_check(&model, error, sizeof(error));
+        CHECK(expected.empty() ? result == 0 : result != 0 && std::string_view(error).find(expected) != std::string_view::npos,
+              "model check expected '%.*s', got %s", int(expected.size()), expected.data(), error);
+    };
+
+    projection(ds.key("embed"), cfg.vocab_size, cfg.hidden_size);
+    projection(ds.key("head"), cfg.vocab_size, cfg.hidden_size);
+    put(ds.key("norm.weight"), {cfg.hidden_size});
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        const auto base = ds.layer_key(layer);
+        const auto attn = base + ".attn";
+        projection(attn + ".wq_a", cfg.q_lora_rank, cfg.hidden_size);
+        projection(attn + ".wq_b", cfg.num_heads * cfg.head_dim, cfg.q_lora_rank);
+        projection(attn + ".wkv", cfg.head_dim, cfg.hidden_size);
+        projection(attn + ".wo_a", cfg.o_groups * cfg.o_lora_rank, cfg.num_heads / cfg.o_groups * cfg.head_dim);
+        projection(attn + ".wo_b", cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank);
+        if (cfg.is_index_source(layer)) {
+            projection(attn + ".indexer.wq_b", cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
+        }
+        if (cfg.is_kv_source(layer)) {
+            projection(attn + ".indexer.wk", cfg.index_head_dim, cfg.head_dim);
+        }
+        const auto shared = base + ".ffn.shared_experts";
+        projection(shared + ".w1", cfg.moe_inter_dim, cfg.hidden_size);
+        projection(shared + ".w3", cfg.moe_inter_dim, cfg.hidden_size);
+        projection(shared + ".w2", cfg.hidden_size, cfg.moe_inter_dim);
+        if (layer != 0) {
+            const auto experts = base + ".ffn.experts";
+            put(experts + ".w1.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size});
+            put(experts + ".w3.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size});
+            put(experts + ".w2.weight", {cfg.moe_experts, cfg.hidden_size, cfg.moe_inter_dim});
+        }
+    }
+    const auto add_bank = [&](const std::string& bank) {
+        const auto gu = bank + ".gate_up_proj";
+        const auto dn = bank + ".down_proj";
+        trellis(gu, cfg.moe_inter_dim * 2, cfg.hidden_size, cfg.moe_experts, true);
+        trellis(dn, cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts, false);
+        const char* names[] = {gu.c_str(), dn.c_str()};
+        const uint32_t widths[] = {16, 16};
+        register_codes(names, widths);
+    };
+    const auto bank = ds.layer_key(0) + ".ffn.experts";
+    add_bank(bank);
+    verify("");
+
+    const auto query = ds.layer_key(3) + ".attn.indexer.wq_b";
+    weights.tensors.erase(query + ".weight");
+    verify("missing text tensor " + query);
+    projection(query, 128, cfg.q_lora_rank);
+    verify("invalid checkpoint projection shape for " + query);
+    projection(query, cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
+    const auto key = ds.layer_key(2) + ".attn.indexer.wk";
+    weights.tensors.erase(key + ".weight");
+    verify("missing text tensor " + key);
+    projection(key, cfg.index_head_dim, 64);
+    verify("invalid checkpoint projection shape for " + key);
+    projection(key, cfg.index_head_dim, cfg.head_dim);
+
+    for (const auto* kind : {".w1.weight", ".w2.weight", ".w3.weight"}) {
+        put(bank + kind, {cfg.moe_experts, cfg.hidden_size, cfg.hidden_size});
+        verify("conflicting trellis expert weights");
+        weights.tensors.erase(bank + kind);
+    }
+    weights.oqh = std::make_unique<oqh::Topology>();
+    const auto signs = mask(cfg.hidden_size, 128, 10);
+    weights.oqh->add(bank + ".w1", 128, cfg.hidden_size, signs->words.data(), signs->words.size());
+    verify("conflicting trellis expert weights");
+    weights.oqh.reset();
+    verify("");
+
+    add_bank(ds.key("mtp.0.ffn.experts"));
+    verify("trellis expert banks must belong to DeepSeek trunk layers");
+
+    const auto separate = bank + ".w1";
+    trellis(separate, cfg.moe_inter_dim, cfg.hidden_size, 0, true);
+    const char* names[] = {separate.c_str()};
+    const uint32_t widths[] = {16};
+    register_codes(names, widths);
+    verify("conflicting trellis expert weights for " + separate);
+
+    const auto check_lookup = [&](const std::string& name) {
+        weights.tensors.erase(name + ".weight");
+        trellis(name, cfg.vocab_size, cfg.hidden_size, 0, true);
+        const char* names[] = {name.c_str()};
+        const uint32_t widths[] = {16};
+        register_codes(names, widths);
+        try {
+            vf::check_projection(weights, name, cfg.hidden_size, cfg.vocab_size);
+        } catch (const std::runtime_error& error) {
+            CHECK(std::string_view(error.what()).find("cannot serve token lookup") != std::string_view::npos,
+                  "wrong token lookup error: %s", error.what());
+            return;
+        }
+        CHECK(false, "accepted trellis token lookup for %s", name.c_str());
+    };
+    check_lookup(ds.key("embed"));
+    check_lookup(ds.key("mtp.2.markov_head.embed"));
+}
+
 }  // namespace
 
 int main() {
@@ -1250,6 +1389,8 @@ int main() {
         r7_glm();
         r8_glm_bank_table();
         r9_deepseek();
+        mx::set_default_device(mx::Device::cpu);
+        check_trellis_load_layout();
     } catch (const std::exception& e) {
         CHECK(false, "exception: %s", e.what());
     }

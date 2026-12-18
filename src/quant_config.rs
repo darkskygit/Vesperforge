@@ -6,9 +6,9 @@
 //! load directly. Formats that it cannot run (`fp8`, `awq`, `gptq`) name a [`Source`] that
 //! `quant_convert` turns into MLX tensors while the model loads.
 //!
-//! A top-level `"omlx_oqh"` object lists routed expert banks whose input columns are rotated
-//! by a signed block Walsh-Hadamard transform ([`OqhConfig`]). Their affine layouts become
-//! overrides, and the loader reads their signs.
+//! Version 1 of `"omlx_oqh"` lists affine expert banks with signed input rotations.
+//! Their affine layouts become overrides, and the loader reads their signs.
+//! Version 2 names FITQ codes, which use their own tensor layout.
 
 use std::collections::BTreeMap;
 
@@ -129,30 +129,90 @@ pub struct OqhTensor {
     pub group_size: i32,
 }
 
-/// The rotated projections of a checkpoint, by tensor prefix.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OqhConfig {
-    pub tensors: BTreeMap<String, OqhTensor>,
+/// A FITQ code as stored by an oQh v2 checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrellisCode {
+    T2,
+    T2p5,
+    T3,
+    T3p5,
+    T4,
+    T5,
+    T6,
+}
+
+impl TrellisCode {
+    pub const fn words_per_tile(self) -> u32 {
+        match self {
+            Self::T2 => 16,
+            Self::T2p5 => 20,
+            Self::T3 => 24,
+            Self::T3p5 => 28,
+            Self::T4 => 32,
+            Self::T5 => 40,
+            Self::T6 => 48,
+        }
+    }
+}
+
+impl std::str::FromStr for TrellisCode {
+    type Err = String;
+
+    fn from_str(code: &str) -> Result<Self, Self::Err> {
+        match code {
+            "t2" => Ok(Self::T2),
+            "t2p5" => Ok(Self::T2p5),
+            "t3" => Ok(Self::T3),
+            "t3p5" => Ok(Self::T3p5),
+            "t4" => Ok(Self::T4),
+            "t5" => Ok(Self::T5),
+            "t6" => Ok(Self::T6),
+            _ => Err(format!("unknown trellis code {code:?}")),
+        }
+    }
+}
+
+/// The compressed projections of a checkpoint, keyed by tensor prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OqhConfig {
+    V1 { tensors: BTreeMap<String, OqhTensor> },
+    V2 { tensors: BTreeMap<String, TrellisCode> },
 }
 
 impl OqhConfig {
-    /// Parse `"omlx_oqh"` version 1. Only routed expert banks
-    /// (`<mlp>.switch_mlp.{gate,up,down}_proj` or DeepSeek `<ffn>.experts.{w1,w3,w2}`) with
-    /// affine groups load. Any other key, version, tensor kind or layout is an error.
+    /// Parse the affine rotations in version 1 or the FITQ codes in version 2.
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let object = value.as_object().ok_or("\"omlx_oqh\" must be an object")?;
         if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "version" | "tensors")) {
             return Err(format!("unknown \"omlx_oqh\" field {key:?}"));
         }
-        match object.get("version") {
-            Some(version) if version.as_i64() == Some(1) => {}
-            Some(version) => return Err(format!("unsupported \"omlx_oqh\" version {version}")),
-            None => return Err("\"omlx_oqh\" needs a version".into()),
-        }
+        let version = object.get("version").ok_or("\"omlx_oqh\" needs a version")?;
+        let v2 = match version.as_i64() {
+            Some(1) => false,
+            Some(2) => true,
+            _ => return Err(format!("unsupported \"omlx_oqh\" version {version}")),
+        };
         let entries = object
             .get("tensors")
             .and_then(Value::as_object)
             .ok_or("\"omlx_oqh\" needs a tensors object")?;
+        if v2 {
+            let tensors = entries
+                .iter()
+                .map(|(prefix, entry)| {
+                    let fields = entry.as_object()
+                        .ok_or_else(|| format!("invalid trellis tensor entry {prefix}"))?;
+                    if let Some(key) = fields.keys().find(|key| key.as_str() != "code") {
+                        return Err(format!("unknown field {key:?} in trellis tensor {prefix}"));
+                    }
+                    let code = fields.get("code").and_then(Value::as_str)
+                        .ok_or_else(|| format!("trellis tensor {prefix} needs a code"))?;
+                    code.parse().map(|code| (prefix.clone(), code))
+                        .map_err(|error| format!("{prefix}: {error}"))
+                })
+                .collect::<Result<_, _>>()?;
+            return Ok(Self::V2 { tensors });
+        }
         let mut tensors = BTreeMap::new();
         for (prefix, entry) in entries {
             let fields = entry
@@ -188,7 +248,7 @@ impl OqhConfig {
             }
             tensors.insert(prefix.clone(), OqhTensor { bits, block, group_size });
         }
-        Ok(Self { tensors })
+        Ok(Self::V1 { tensors })
     }
 }
 
@@ -216,7 +276,7 @@ pub struct Quantization {
     pub source: Source,
     /// Hugging Face modules that the quantizer left in floating point.
     pub keep_float: Vec<String>,
-    /// Rotated routed expert banks (`"omlx_oqh"`).
+    /// Affine rotations or FITQ projections (`"omlx_oqh"`).
     pub oqh: Option<OqhConfig>,
 }
 
@@ -236,7 +296,7 @@ impl Quantization {
     /// Read `"quantization"` (MLX) or else `"quantization_config"` (Hugging Face or MLX),
     /// and the rotated banks of `"omlx_oqh"`.
     pub fn from_config(raw: &Value) -> Result<Self, String> {
-        let mut quantization = if let Some(mlx) = raw.get("quantization") {
+        let mut quantization = if let Some(mlx) = raw.get("quantization").filter(|value| !value.is_null()) {
             Self::mlx(mlx)?
         } else {
             match raw.get("quantization_config") {
@@ -257,7 +317,11 @@ impl Quantization {
         if self.source != Source::Mlx {
             return Err("rotated expert banks need MLX tensors".into());
         }
-        for (prefix, tensor) in &oqh.tensors {
+        let OqhConfig::V1 { tensors } = &oqh else {
+            self.oqh = Some(oqh);
+            return Ok(());
+        };
+        for (prefix, tensor) in tensors {
             let spec = QuantSpec::affine(tensor.group_size, tensor.bits);
             match self.overrides.get(prefix) {
                 Some(existing) if *existing != Some(spec) => {
@@ -716,10 +780,10 @@ mod tests {
             format!("{L0}.down_proj"): {"bits": 5, "block": 256, "group_size": 128},
             "model.layers.3.mlp.switch_mlp.down_proj": {"bits": 6, "block": 128, "group_size": 64},
         })));
-        let oqh = q.oqh.as_ref().unwrap();
-        assert_eq!(oqh.tensors.len(), 4);
+        let Some(OqhConfig::V1 { tensors }) = &q.oqh else { panic!("expected v1") };
+        assert_eq!(tensors.len(), 4);
         assert_eq!(
-            oqh.tensors[&format!("{L0}.down_proj")],
+            tensors[&format!("{L0}.down_proj")],
             OqhTensor { bits: 5, block: 256, group_size: 128 }
         );
         assert_eq!(q.resolve(&format!("{L0}.gate_proj")), Some(QuantSpec::affine(128, 4)));
@@ -743,7 +807,7 @@ mod tests {
         let good = json!({"bits": 4, "block": 256, "group_size": 128});
         let mut cases = vec![
             ("version 2", json!({"quantization": {"group_size": 64, "bits": 4},
-                "omlx_oqh": {"version": 2, "tensors": {}}})),
+                "omlx_oqh": {"version": 3, "tensors": {}}})),
             ("no version", json!({"quantization": {"group_size": 64, "bits": 4},
                 "omlx_oqh": {"tensors": {}}})),
             ("string version", json!({"quantization": {"group_size": 64, "bits": 4},
@@ -782,12 +846,38 @@ mod tests {
     }
 
     #[test]
+    fn trellis_codes_do_not_create_affine_overrides() {
+        let codes = [("t2", 16), ("t2p5", 20), ("t3", 24), ("t3p5", 28), ("t4", 32), ("t5", 40), ("t6", 48)];
+        for (code, words) in codes {
+            let q = parse(json!({
+                "quantization": null,
+                "quantization_config": null,
+                "omlx_oqh": {"version": 2, "tensors": {"layers.0.attn.wq_a": {"code": code}}}
+            }));
+            let Some(OqhConfig::V2 { tensors }) = q.oqh else { panic!("expected v2") };
+            assert_eq!(tensors["layers.0.attn.wq_a"].words_per_tile(), words);
+            assert!(q.overrides.is_empty());
+            assert!(q.defaults.is_none());
+        }
+        let fallback = parse(json!({"quantization": null, "quantization_config": {"bits": 4, "group_size": 64}}));
+        assert_eq!(fallback.defaults, Some(QuantSpec::affine(64, 4)));
+        assert!(Quantization::from_config(&json!({
+            "quantization_config": {"quant_method": "fp8"},
+            "omlx_oqh": {"version": 2, "tensors": {"layers.0.attn.wq_a": {"code": "t6"}}}
+        })).unwrap_err().contains("need MLX tensors"));
+        for entry in [json!({"code": "t7"}), json!({"code": "t3", "bits": 3}), json!({})] {
+            assert!(OqhConfig::parse(&json!({"version": 2, "tensors": {"layers.0.attn.wq_a": entry}})).is_err());
+        }
+    }
+
+    #[test]
     fn oqh_accepts_deepseek_expert_banks_only() {
         let spec = json!({"bits": 3, "block": 256, "group_size": 64});
         for prefix in ["language_model.layers.0.ffn.experts.w1", "layers.7.ffn.experts.w3", "mtp.0.ffn.experts.w2",
                        "language_model.mtp.1.ffn.experts.w1"] {
             let parsed = OqhConfig::parse(&json!({"version": 1, "tensors": {prefix: spec.clone()}})).unwrap();
-            assert_eq!(parsed.tensors[prefix], OqhTensor { bits: 3, block: 256, group_size: 64 }, "{prefix}");
+            let OqhConfig::V1 { tensors } = parsed else { panic!("expected v1") };
+            assert_eq!(tensors[prefix], OqhTensor { bits: 3, block: 256, group_size: 64 }, "{prefix}");
         }
         for prefix in ["layers.0.ffn.shared_experts.w1", "layers.0.ffn.experts.w4", "layers.0.attn.wq_a",
                        ".ffn.experts.w1", "layers.0.ffn.experts.0.w1", "layers.0.ffn.engram.w1"] {

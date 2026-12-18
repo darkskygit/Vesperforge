@@ -2486,6 +2486,9 @@ impl TextModel {
             .map_err(|err| file_error(path, err))?;
         let root = pinned.root;
         let mut manifest = pinned.manifest;
+        if manifest.tensors().keys().any(|name| name.ends_with(oqh::TRELLIS_WORDS)) {
+            return Err(TextError::other("Trellis runtime dispatch not yet wired".into()));
+        }
         let config_bytes = pinned.config_bytes;
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;
@@ -2752,6 +2755,22 @@ impl TextModel {
                 record_loaded_bytes(manifest.tensors()[key].bytes());
             }
             yield_load_step().await;
+        }
+        if let Some(crate::quant_config::OqhConfig::V2 { tensors }) = manifest.oqh() {
+            let mut names = Vec::with_capacity(tensors.len());
+            let mut widths = Vec::with_capacity(tensors.len());
+            for (prefix, code) in tensors {
+                if manifest.tensors().contains_key(&format!("{prefix}{}", oqh::TRELLIS_WORDS)) {
+                    names.push(cstring(prefix.as_bytes())?);
+                    widths.push(code.words_per_tile());
+                }
+            }
+            let prefixes: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+            if !prefixes.is_empty() {
+                native_call(|err, cap| unsafe {
+                    vf_text_trellis_codes(native, prefixes.as_ptr(), widths.as_ptr(), widths.len(), err, cap)
+                })?;
+            }
         }
         adopted.sort_unstable();
         adopted_mtp.sort_unstable();
@@ -7631,6 +7650,9 @@ fn take_oqh_masks(
     heads: &[&str],
     pinned: impl Fn(&Path) -> std::io::Result<PinnedShard>,
 ) -> Result<Vec<oqh::Mask>, TextError> {
+    if matches!(&quant.oqh, Some(crate::quant_config::OqhConfig::V2 { .. })) {
+        return Err(TextError::other("trellis projections need a DeepSeek checkpoint".into()));
+    }
     oqh::check_names(
         quant.oqh.as_ref(),
         shards.iter().flat_map(|(_, names)| names).map(String::as_str),
@@ -7638,7 +7660,7 @@ fn take_oqh_masks(
         heads,
     )
     .map_err(TextError::other)?;
-    let Some(config) = &quant.oqh else {
+    let Some(crate::quant_config::OqhConfig::V1 { tensors }) = &quant.oqh else {
         return Ok(Vec::new());
     };
     let mut headers = BTreeMap::new();
@@ -7659,8 +7681,8 @@ fn take_oqh_masks(
         Ok((file, meta))
     };
     let mut masks = Vec::new();
-    for (prefix, spec) in &config.tensors {
-        if !oqh::loads(prefix, accepts, heads).map_err(TextError::other)? {
+    for (prefix, spec) in tensors {
+        if !oqh::loads(prefix, ".weight", accepts, heads).map_err(TextError::other)? {
             continue;
         }
         let (_, weight) = tensor(&format!("{prefix}.weight"))?;
@@ -8841,6 +8863,14 @@ unsafe extern "C" {
     fn vf_text_adopt_tensors(
         model: *mut c_void,
         batch: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_trellis_codes(
+        model: *mut c_void,
+        prefixes: *const *const c_char,
+        widths: *const u32,
+        count: usize,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;

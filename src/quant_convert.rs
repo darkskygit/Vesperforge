@@ -827,6 +827,8 @@ pub fn estimated_resident_bytes(
 ) -> Result<Option<u64>, String> {
     if crate::inkling2_loader::Inkling2Config::recognizes(raw_config)
         || crate::ernie55_loader::Ernie55Config::recognizes(raw_config)
+        || crate::deepseek41_loader::DeepSeek41Config::recognizes(raw_config)
+        || crate::bailing_loader::BailingConfig::recognizes(raw_config)
     {
         return Ok(None);
     }

@@ -719,9 +719,9 @@ impl DeepSeek41Manifest {
         let accepts = |name: &str| include_mtp || !name.starts_with("mtp.");
         oqh::check_names(oqh.as_ref(), loaded.iter().map(String::as_str), &accepts, &[])?;
         let mut oqh_masks = Vec::new();
-        if let Some(config) = &oqh {
-            for (prefix, spec) in &config.tensors {
-                if !oqh::loads(prefix, &accepts, &[])? {
+        if let Some(OqhConfig::V1 { tensors: layouts }) = &oqh {
+            for (prefix, spec) in layouts {
+                if !oqh::loads(prefix, ".weight", &accepts, &[])? {
                     continue;
                 }
                 let weight = &tensors[&format!("{prefix}.weight")];
@@ -1282,16 +1282,32 @@ fn require_tensor<'a>(
 /// rotated projection (its own name or the nearest module above it, with or without
 /// `language_model.`) with another layout is an error.
 fn rotated_banks(value: &serde_json::Value, raw: &serde_json::Value) -> Result<OqhConfig, String> {
-    let parsed = OqhConfig::parse(value)?;
+    let strip = |prefix: String| {
+        let Some(key) = prefix.strip_prefix("language_model.") else { return prefix };
+        key.to_owned()
+    };
+    let tables = || ["quantization", "quantization_config"].into_iter().filter_map(|key| raw.get(key));
+    let layouts = match OqhConfig::parse(value)? {
+        OqhConfig::V1 { tensors } => tensors,
+        OqhConfig::V2 { tensors } => {
+            let mut keyed = BTreeMap::new();
+            for (prefix, code) in tensors {
+                let key = strip(prefix);
+                if tables().any(|table| quantization_override(table, &key, false).is_some()) {
+                    return Err(format!("{key} has two quantization entries"));
+                }
+                if keyed.insert(key.clone(), code).is_some() {
+                    return Err(format!("duplicate trellis tensor {key}"));
+                }
+            }
+            return Ok(OqhConfig::V2 { tensors: keyed });
+        }
+    };
     let mut tensors = BTreeMap::new();
-    for (prefix, spec) in parsed.tensors {
+    for (prefix, spec) in layouts {
         let stripped = prefix.strip_prefix("language_model.").unwrap_or(&prefix);
-        for table in ["quantization", "quantization_config"].iter().filter_map(|key| raw.get(*key)) {
-            let entry = std::iter::successors(Some(stripped), |name| name.rsplit_once('.').map(|(head, _)| head))
-                .find_map(|name| {
-                    table.get(name).or_else(|| table.get(format!("language_model.{name}")))
-                        .filter(|entry| entry.is_object())
-                });
+        for table in tables() {
+            let entry = quantization_override(table, stripped, true);
             if let Some(entry) = entry
                 && (entry.get("bits").and_then(serde_json::Value::as_i64) != Some(i64::from(spec.bits))
                     || entry.get("group_size").and_then(serde_json::Value::as_i64)
@@ -1300,12 +1316,22 @@ fn rotated_banks(value: &serde_json::Value, raw: &serde_json::Value) -> Result<O
                 return Err(format!("{prefix} has two quantization entries"));
             }
         }
-        let key = prefix.strip_prefix("language_model.").unwrap_or(&prefix).to_owned();
+        let key = strip(prefix);
         if tensors.insert(key.clone(), spec).is_some() {
             return Err(format!("duplicate rotated tensor {key}"));
         }
     }
-    Ok(OqhConfig { tensors })
+    Ok(OqhConfig::V1 { tensors })
+}
+
+fn quantization_override<'a>(
+    table: &'a serde_json::Value, prefix: &str, object_only: bool,
+) -> Option<&'a serde_json::Value> {
+    std::iter::successors(Some(prefix), |name| name.rsplit_once('.').map(|(head, _)| head))
+        .find_map(|name| {
+            table.get(name).or_else(|| table.get(format!("language_model.{name}")))
+                .filter(|entry| !object_only || entry.is_object())
+        })
 }
 
 /// MX scales (`U8`) give `mxfp4` or `mxfp8` in groups of 32. Affine projections use 2, 3, 4,
@@ -1330,7 +1356,10 @@ fn packed_projections(
             return Err(invalid());
         }
         let packed_bits = words.checked_mul(32).ok_or_else(invalid)?;
-        let rotated = oqh.and_then(|config| config.tensors.get(projection));
+        let rotated = match oqh {
+            Some(OqhConfig::V1 { tensors }) => tensors.get(projection),
+            _ => None,
+        };
         let group_size = match (scale.dtype.as_str(), rotated) {
             ("U8", None) => MX_GROUP,
             ("BF16" | "F16", Some(spec)) => spec.group_size as usize,
@@ -1724,6 +1753,75 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_trellis_manifest_counts_original_tensors_with_mixed_weights() {
+        let projection = "language_model.layers.2.attn.wq_b";
+        let plain = "language_model.layers.2.attn.compressor.wkv";
+        let mut extra: Vec<(String, &str, Vec<usize>, Option<Vec<u8>>)> = [
+            (".tq_words", "U32", vec![128, 240]),
+            (".tq_rscale", "F32", vec![128]),
+            (".tq_isign", "U32", vec![5, 8]),
+            (".tq_osign", "U32", vec![1, 4]),
+        ].into_iter().map(|(suffix, dtype, shape)| (format!("{projection}{suffix}"), dtype, shape, None)).collect();
+        extra.extend([
+            (format!("{plain}.weight"), "U32", vec![128, 1280], None),
+            (format!("{plain}.scales"), "BF16", vec![128, 80], None),
+            (format!("{plain}.biases"), "BF16", vec![128, 80], None),
+        ]);
+        let raw = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "quantization": null,
+            "quantization_config": null,
+            "omlx_oqh": {"version": 2, "tensors": {projection: {"code": "t6"}}},
+        });
+        let fixture = oqh_fixture(extra, raw.clone());
+        assert!(crate::load_policy::Checkpoint::probe(&fixture.0).deepseek41);
+        let budget = 256 << 30;
+        assert_eq!(crate::quant_convert::estimated_resident_bytes(
+            &fixture.0, &raw, &|_| true, crate::quant_convert::Target::Auto, budget,
+        ).unwrap(), None);
+        let error = crate::text::TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false))
+            .err().expect("trellis model must stop before runtime construction");
+        assert!(error.to_string().contains("Trellis runtime dispatch not yet wired"));
+        let manifest = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
+        let baseline = DeepSeek41Manifest::inspect(&oqh_fixture(Vec::new(), serde_json::json!({})).0, false).unwrap();
+        let trellis = "layers.2.attn.wq_b";
+        assert!(matches!(manifest.oqh(), Some(OqhConfig::V2 { tensors })
+            if tensors.get(trellis) == Some(&crate::quant_config::TrellisCode::T6)));
+        assert_eq!(manifest.tensors()[&format!("{trellis}.tq_words")].name, format!("{projection}.tq_words"));
+        assert!(manifest.quantization(trellis).is_none());
+        assert_eq!(manifest.quantization("layers.2.attn.compressor.wkv"), Some(QuantSpec::affine(64, 8)));
+        let trellis_bytes = 4 * (128 * 240 + 128 + 5 * 8 + 4);
+        let affine_bytes = 128 * 1280 * 4 + 2 * 128 * 80 * 2;
+        assert_eq!(manifest.resident_bytes(false) - baseline.resident_bytes(false), trellis_bytes + affine_bytes);
+        assert_eq!(manifest.engram_format(), baseline.engram_format());
+        assert!(crate::load_policy::plan_deepseek41_wired(&manifest, [budget, budget, 1, budget], 1, true).is_ok());
+        let lane = |manifest| crate::load_policy::deepseek41_lane_memory_for_manifest(manifest, false, 1);
+        let actual = lane(&manifest);
+        let baseline = lane(&baseline);
+        assert_eq!((actual.base, actual.per_token), (baseline.base, baseline.per_token));
+    }
+
+    #[test]
+    fn deepseek41_trellis_rejects_conflicting_projection_overrides() {
+        let p = "language_model.layers.2.attn.indexer.wq_b";
+        let layout = serde_json::json!({"version": 2, "tensors": {p: {"code": "t6"}}});
+        for (table, prefix) in [
+            ("quantization", p),
+            ("quantization", "layers.2.attn.indexer.wq_b"),
+            ("quantization_config", "language_model.layers.2.attn.indexer"),
+            ("quantization_config", "layers.2.attn"),
+        ] {
+            for entry in [serde_json::json!({"bits": 6, "group_size": 64}), serde_json::json!(false)] {
+                let raw = serde_json::json!({table: {prefix: entry}});
+                assert!(rotated_banks(&layout, &raw).unwrap_err().contains("two quantization entries"));
+            }
+        }
+        let other = serde_json::json!({"quantization": {"bits": 8, "group_size": 64,
+            "layers.2.attn.compressor.wkv": {"bits": 8, "group_size": 64}}});
+        assert!(rotated_banks(&layout, &other).is_ok());
+    }
+
+    #[test]
     fn oqh_rotated_experts_load_with_masks_and_layouts() {
         let l2 = "language_model.layers.2.ffn.experts";
         let mtp = "language_model.mtp.0.ffn.experts";
@@ -1739,7 +1837,8 @@ mod tests {
         let trunk = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
         let prefixes = |m: &DeepSeek41Manifest| m.oqh_masks().iter().map(|mask| mask.prefix.clone()).collect::<Vec<_>>();
         assert_eq!(prefixes(&trunk), ["layers.2.ffn.experts.w1", "layers.2.ffn.experts.w2", "layers.2.ffn.experts.w3"]);
-        assert!(trunk.oqh().unwrap().tensors.contains_key("mtp.0.ffn.experts.w1"));
+        assert!(matches!(trunk.oqh(), Some(OqhConfig::V1 { tensors })
+            if tensors.contains_key("mtp.0.ffn.experts.w1")));
         assert_eq!(trunk.quantization("layers.2.ffn.experts.w1"), Some(QuantSpec::affine(64, 4)));
         assert_eq!(trunk.quantization("layers.2.ffn.experts.w2"), Some(QuantSpec::affine(128, 5)));
         let scales = &trunk.tensors()["layers.2.ffn.experts.w1.scales"];
