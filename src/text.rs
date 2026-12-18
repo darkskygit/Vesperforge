@@ -893,15 +893,15 @@ impl DeepSeekEngramLane {
 }
 
 type DeepSeekEngramRead = unsafe extern "C" fn(
-    *const c_void, u32, *const DeepSeekEngramLane, usize, *mut u8, *mut u8, *mut u8,
+    *const c_void, u32, *const DeepSeekEngramLane, usize, bool, *mut u8, *mut u8, *mut u8,
     *mut u8, *mut c_char, usize,
 ) -> bool;
 
 type DeepSeekEngramPrefetch =
-    unsafe extern "C" fn(*const c_void, *const DeepSeekEngramLane, usize);
+    unsafe extern "C" fn(*const c_void, *const DeepSeekEngramLane, usize, bool);
 
 unsafe extern "C" fn deepseek_engram_prefetch(
-    reader: *const c_void, lanes: *const DeepSeekEngramLane, count: usize,
+    reader: *const c_void, lanes: *const DeepSeekEngramLane, count: usize, prefill: bool,
 ) {
     if reader.is_null() || lanes.is_null() || count == 0
         || count > isize::MAX as usize / std::mem::size_of::<DeepSeekEngramLane>()
@@ -909,7 +909,7 @@ unsafe extern "C" fn deepseek_engram_prefetch(
         return;
     }
     let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
-    if !engram.decode_prefetch.load(Ordering::Relaxed) {
+    if !prefill && !engram.decode_prefetch.load(Ordering::Relaxed) {
         return;
     }
     // The first read advances the generation and consumes the slot in caller lane order.
@@ -918,7 +918,7 @@ unsafe extern "C" fn deepseek_engram_prefetch(
         let lanes = unsafe { std::slice::from_raw_parts(lanes, count) };
         let mut total_rows = 0;
         for lane in lanes {
-            if lane.next_rows != 0 || lane.rows == 0 || lane.rows > i32::MAX as usize - total_rows
+            if (!prefill && lane.next_rows != 0) || lane.rows == 0 || lane.rows > i32::MAX as usize - total_rows
                 || lane.tokens.is_null() || lane.history.is_null() || lane.history_image.is_null()
             {
                 return;
@@ -926,18 +926,20 @@ unsafe extern "C" fn deepseek_engram_prefetch(
             total_rows += lane.rows;
         }
         let generation = engram.generation.load(Ordering::Relaxed) + 1;
-        let rows = lanes.iter().flat_map(|lane| {
-            let (tokens, history) = unsafe { lane.hash_input() };
-            engram.hash(0, tokens, history)
-        }).collect();
-        if engram.rows.prefetch_if_idle(0, generation, rows) {
+        let queued = engram.rows.prefetch_if_idle(0, generation, || {
+            lanes.iter().flat_map(|lane| {
+                let (tokens, history) = unsafe { lane.hash_input() };
+                engram.hash(0, tokens, history)
+            }).collect()
+        });
+        if queued && !prefill {
             engram.decode_prefetched_first.store(true, Ordering::Relaxed);
         }
     });
 }
 
 unsafe extern "C" fn deepseek_engram_read(
-    reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize,
+    reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize, prefill: bool,
     weights: *mut u8, scales: *mut u8, biases: *mut u8, mask: *mut u8,
     error: *mut c_char, capacity: usize,
 ) -> bool {
@@ -952,16 +954,9 @@ unsafe extern "C" fn deepseek_engram_read(
     let result = std::panic::catch_unwind(|| -> std::io::Result<()> {
         let mut rows = Vec::new();
         let mut next_rows = Vec::new();
-        let mut later_rows = Vec::new();
-        let prefetch_later = table == 0 && engram.decode_prefetch.load(Ordering::Relaxed)
-            && engram.rows.has_table(1) && lanes.iter().all(|lane| lane.next_rows == 0);
         for lane in lanes {
             let (tokens, mut history) = unsafe { lane.hash_input() };
             rows.extend(engram.hash(table as usize, tokens, history));
-            if prefetch_later {
-                // Both layers see the same decode inputs, with a separate hash for each table.
-                later_rows.extend(engram.hash(1, tokens, history));
-            }
             if lane.next_rows > 0 {
                 let image_id = engram.hasher.image_token_id();
                 for &token in &tokens[tokens.len().saturating_sub(3)..] {
@@ -973,16 +968,31 @@ unsafe extern "C" fn deepseek_engram_read(
             }
         }
         let fetched = engram.rows.fetch_rows_ordered(table, generation, &rows)?;
-        if prefetch_later {
-            engram.rows.prefetch_if_idle(1, generation, later_rows);
+        if table == 0 && (prefill || (engram.decode_prefetch.load(Ordering::Relaxed)
+            && lanes.iter().all(|lane| lane.next_rows == 0))) {
+            // Give the current chunk's second table priority over the next chunk's first.
+            engram.rows.prefetch_if_idle(1, generation, || {
+                lanes.iter().flat_map(|lane| {
+                    let (tokens, history) = unsafe { lane.hash_input() };
+                    engram.hash(1, tokens, history)
+                }).collect()
+            });
         }
+        if !next_rows.is_empty() {
+            // Fetch has transferred the current bytes to this callback. Only this table
+            // may advance now since the other layer may still need the current generation.
+            engram.rows.prefetch(table, generation + 1, &next_rows)?;
+        }
+        // SAFETY: The caller provides separate writable buffers for each extent of every
+        // row. The source belongs to fetched and does not overlap the destination buffers.
+        // Use raw writes because the MLX allocator leaves those buffers uninitialized.
         match engram.format {
             EngramFormat::Fp8 => {
-                let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * 256) };
-                let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * 8) };
                 for (row, payload) in fetched.chunks_exact(264).enumerate() {
-                    weights[row * 256..][..256].copy_from_slice(&payload[..256]);
-                    scales[row * 8..][..8].copy_from_slice(&payload[256..]);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(payload.as_ptr(), weights.add(row * 256), 256);
+                        std::ptr::copy_nonoverlapping(payload.as_ptr().add(256), scales.add(row * 8), 8);
+                    }
                 }
             }
             EngramFormat::Affine { bits, group_size } => {
@@ -991,13 +1001,12 @@ unsafe extern "C" fn deepseek_engram_read(
                 }
                 let w_bytes = 256 * bits as usize / 8;
                 let s_bytes = 256 / group_size as usize * 2;
-                let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * w_bytes) };
-                let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * s_bytes) };
-                let biases = unsafe { std::slice::from_raw_parts_mut(biases, rows.len() * s_bytes) };
                 for (row, payload) in fetched.chunks_exact(engram.format.row_bytes()).enumerate() {
-                    weights[row * w_bytes..][..w_bytes].copy_from_slice(&payload[..w_bytes]);
-                    scales[row * s_bytes..][..s_bytes].copy_from_slice(&payload[w_bytes..w_bytes + s_bytes]);
-                    biases[row * s_bytes..][..s_bytes].copy_from_slice(&payload[w_bytes + s_bytes..]);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(payload.as_ptr(), weights.add(row * w_bytes), w_bytes);
+                        std::ptr::copy_nonoverlapping(payload.as_ptr().add(w_bytes), scales.add(row * s_bytes), s_bytes);
+                        std::ptr::copy_nonoverlapping(payload.as_ptr().add(w_bytes + s_bytes), biases.add(row * s_bytes), s_bytes);
+                    }
                 }
             }
         }
@@ -1007,10 +1016,6 @@ unsafe extern "C" fn deepseek_engram_read(
             std::slice::from_raw_parts(lane.tokens, lane.rows)
         })) {
             *slot = u8::from(*token != image_id);
-        }
-        if !next_rows.is_empty() {
-            let next = generation + 1;
-            engram.rows.prefetch_deferred(table, next, &next_rows)?;
         }
         Ok(())
     });
@@ -1030,21 +1035,6 @@ unsafe extern "C" fn deepseek_engram_read(
                     *error.add(len) = 0;
                 }
             }
-            false
-        }
-    }
-}
-
-unsafe extern "C" fn deepseek_engram_start_deferred(reader: *const c_void) -> bool {
-    let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
-    let generation = engram.generation.load(Ordering::Relaxed) + 1;
-    match std::panic::catch_unwind(|| {
-        engram.rows.start_deferred(0, generation)?;
-        engram.rows.start_deferred(1, generation)
-    }) {
-        Ok(Ok(())) => true,
-        _ => {
-            engram.cancel();
             false
         }
     }
@@ -1117,7 +1107,7 @@ impl DeepSeekLayerHost {
         let (bits, group_size) = host._engram.affine_params();
         unsafe {
             vf_dsv41_finish(host.native.as_ptr(), (&*host._engram as *const DeepSeekEngram).cast(),
-                            deepseek_engram_read, deepseek_engram_start_deferred, None, 0, 0,
+                            deepseek_engram_read, None, 0, 0,
                             bits, group_size);
         }
         Ok(host)
@@ -2603,6 +2593,15 @@ impl TextModel {
 
         after_fingerprint().map_err(|err| file_error(path, err))?;
 
+        let engram = if admitted.is_none() && crate::load_policy::deepseek41_resident_engram_scales(&manifest, streams) {
+            load_io(cooperative_load(), move |cancel| {
+                engram.rows.load_fp8_scales(cancel)?;
+                Ok(engram)
+            }).await.map_err(|err| file_error(path, err))?
+        } else {
+            engram
+        };
+
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
@@ -2783,7 +2782,7 @@ impl TextModel {
         let (bits, group_size) = engram.affine_params();
         unsafe {
             vf_dsv41_finish(native, (engram as *const DeepSeekEngram).cast(), deepseek_engram_read,
-                deepseek_engram_start_deferred, Some(deepseek_engram_prefetch), digest(&source),
+                Some(deepseek_engram_prefetch), digest(&source),
                 digest(&model.effective_weight_fingerprint), bits, group_size);
         }
         native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) })?;
@@ -6040,7 +6039,10 @@ impl TextSession<'_> {
     }
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
-        if self.model.kind == ModelKind::DeepSeek41 && margin.is_none() && !self.has_media_prefill() {
+        let needs_margin = margin.is_some() && self.pending_prefill.as_ref().is_some_and(|p| {
+            p.deepseek_chunk(p.cursor).end == p.tokens.len()
+        });
+        if self.model.kind == ModelKind::DeepSeek41 && !needs_margin && !self.has_media_prefill() {
             if self.pending_prefill.is_none() {
                 return Err(TextError::other("no text prefill is in progress".into()));
             }
@@ -6167,18 +6169,13 @@ impl TextSession<'_> {
             let mut output = self.output();
             self.probe_kv_growth(start, token_ids.len())?;
             let mode = self.prefill_schedule().forward_mode(token_ids.len(), false);
-            if let Err(err) = self.forward(
+            self.forward(
                 &token_ids[start..],
                 &positions[start..],
                 &[],
                 mode,
                 Readout::Logits(&mut output),
-            ) {
-                if let Some(engram) = &self.model.deepseek_engram {
-                    engram.cancel();
-                }
-                return Err(err);
-            }
+            )?;
             progress(token_ids.len());
             self.complete_prefill(token_ids.len(), next_position);
             return Ok(output);
@@ -6938,9 +6935,9 @@ impl TextSession<'_> {
             (token_ids.as_ptr(), token_ids.len(), spans.as_ptr(), spans.len());
         let positions = positions.as_ptr().cast();
         let session = self.native.as_ptr();
-        let _engram = self.model.deepseek_engram.as_deref().filter(|_| decoding)
-            .map(DeepSeekEngram::begin_decode);
-        native_call(|err, cap| unsafe {
+        let engram = self.model.deepseek_engram.as_deref();
+        let _decode = engram.filter(|_| decoding).map(DeepSeekEngram::begin_decode);
+        let result = native_call(|err, cap| unsafe {
             match mode {
                 ForwardMode::GroupedPrefill => vf_flash_text_prefill_grouped_p(
                     session, ids, positions, rows, span_ptr, span_count, logits, count, token,
@@ -6960,7 +6957,11 @@ impl TextSession<'_> {
                     plan, u32::from(decoding), health, err, cap,
                 ),
             }
-        })
+        });
+        if !decoding && result.is_err() && let Some(engram) = engram {
+            engram.cancel();
+        }
+        result
     }
 }
 
@@ -8796,7 +8797,6 @@ unsafe extern "C" {
     fn vf_dsv41_calib_unload(model: *mut c_void, prefix: *const c_char, error: *mut c_char, capacity: usize) -> i32;
     fn vf_dsv41_finish(
         model: *mut c_void, reader: *const c_void, read: DeepSeekEngramRead,
-        start_deferred: unsafe extern "C" fn(*const c_void) -> bool,
         prefetch_decode: Option<DeepSeekEngramPrefetch>, weight_digest: u64, config_digest: u64,
         engram_bits: u32, engram_group_size: u32,
     );
@@ -9124,6 +9124,129 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_engram_prefill_lookahead_and_resident_scales_match_synchronous_logits() {
+        unsafe extern "C" fn sync_engram(
+            reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize,
+            _: bool, weights: *mut u8, scales: *mut u8, biases: *mut u8, mask: *mut u8,
+            error: *mut c_char, capacity: usize,
+        ) -> bool {
+            let mut lanes = unsafe { std::slice::from_raw_parts(lanes, count) }.to_vec();
+            for lane in &mut lanes {
+                lane.next_rows = 0;
+            }
+            unsafe {
+                deepseek_engram_read(
+                    reader, table, lanes.as_ptr(), count, false, weights, scales, biases,
+                    mask, error, capacity,
+                )
+            }
+        }
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        fixture.write_equivalent_engram(None);
+        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let engram = model.deepseek_engram.as_deref().unwrap();
+        let rows = &engram.rows;
+        rows.evict_to(0);
+        let digest = |hash: &[u8; 32]| u64::from_le_bytes(hash[..8].try_into().unwrap());
+        let bind = |read, prefetch| unsafe {
+            vf_dsv41_finish(
+                model.native.as_ptr(), (engram as *const DeepSeekEngram).cast(), read, prefetch,
+                digest(&model.source_weight_fingerprint.unwrap()),
+                digest(&model.effective_weight_fingerprint), 0, 0,
+            );
+        };
+        let tokens: Vec<_> = (0..(engram.prefill_rows * 2 + 7) as u32).map(|i| 9 + i % 101).collect();
+        let trace = || {
+            let mut session = model.session(tokens.len() + 32).unwrap();
+            session.set_plan(Plan::EXACT).unwrap();
+            let prefill = session.prefill(&tokens).unwrap();
+            let decode = session.decode(prefill.token_id).unwrap();
+            [prefill, decode].map(|output| {
+                assert!(output.logits.iter().all(|value| value.is_finite()));
+                (output.token_id, output.logits.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+            })
+        };
+        bind(sync_engram, None);
+        let expected = trace();
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(rows.load_fp8_scales(Some(&cancelled)).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(rows.cache_memory(), (0, 0));
+        rows.load_fp8_scales(None).unwrap();
+        let scale_bytes = engram.row_counts.into_iter().sum::<u64>() * 8;
+        assert_eq!(rows.cache_memory(), (scale_bytes, scale_bytes));
+        bind(deepseek_engram_read, Some(deepseek_engram_prefetch));
+        let before = rows.stats();
+        assert_eq!(trace(), expected);
+        assert!(rows.stats().prefetches_hit >= before.prefetches_hit + 6);
+        assert_eq!(rows.evict_to(0), scale_bytes);
+        assert_eq!(trace(), expected);
+    }
+
+    #[test]
+    fn deepseek_engram_margin_prefill_holds_the_snapshot_point_after_restore() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        fixture.write_equivalent_engram(None);
+        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let rows = &model.deepseek_engram.as_ref().unwrap().rows;
+        let tokens: Vec<u32> = (0..519).map(|i| 9 + i % 101).collect();
+        let open = || {
+            let mut session = model.session(1024).unwrap();
+            session.set_plan(Plan::EXACT).unwrap();
+            session
+        };
+        let snapshot = |session: &mut TextSession<'_>, end| {
+            let ends: Vec<_> = (256..=end as u64).step_by(256).collect();
+            let mut blocks = Vec::new();
+            let mut anchor = Vec::new();
+            session.export_snapshot(end, &ends, true, |record| {
+                match record {
+                    SnapshotRecord::Block { bytes, .. } => blocks.push(bytes.to_vec()),
+                    SnapshotRecord::Anchor { bytes, .. } => anchor.extend_from_slice(bytes),
+                }
+                true
+            }).unwrap();
+            (blocks, anchor)
+        };
+
+        let mut prefix = open();
+        prefix.start_text_prefill(tokens.clone()).unwrap();
+        assert_eq!(prefix.prefill_step_greedy().unwrap(), None);
+        let (blocks, anchor) = snapshot(&mut prefix, 256);
+        drop(prefix);
+
+        let mut resumed = open();
+        let block_refs: Vec<_> = blocks.iter().map(Vec::as_slice).collect();
+        resumed.start_text_prefill_restored(tokens.clone(), 256, &block_refs, &anchor).unwrap();
+        // A short cohort dispatch leaves this lane off its canonical chunk grid.
+        resumed.pending_prefill.as_mut().unwrap().stop = Some(504);
+        assert_eq!(resumed.prefill_step_greedy().unwrap(), None);
+        resumed.hold_snapshot_point();
+        let pending = resumed.pending_prefill.as_ref().unwrap();
+        assert_eq!((pending.cursor, pending.stop), (504, Some(512)));
+        assert_eq!(pending.schedule.end(pending.cursor, tokens.len()), tokens.len());
+
+        assert_eq!(resumed.prefill_step_greedy_with_margin().unwrap(), None);
+        assert_eq!(resumed.snapshot_point(), Some(512));
+        let (blocks, anchor) = snapshot(&mut resumed, 512);
+        let before = rows.stats().prefetches_hit;
+        let (seed, margin) = resumed.prefill_step_greedy_with_margin().unwrap().unwrap();
+        assert_eq!(rows.stats().prefetches_hit, before + 2);
+
+        let mut reference = open();
+        let block_refs: Vec<_> = blocks.iter().map(Vec::as_slice).collect();
+        reference.start_text_prefill_restored(tokens, 512, &block_refs, &anchor).unwrap();
+        let pending = reference.pending_prefill.take().unwrap();
+        let mut expected = reference.output();
+        reference.forward(
+            &pending.tokens[512..], &pending.positions[512..], &[], ForwardMode::Prefill,
+            Readout::Logits(&mut expected),
+        ).unwrap();
+        assert_eq!(seed, expected.token_id);
+        assert_eq!(margin.to_bits(), top_two_margin(&expected.logits).to_bits());
+    }
+
+    #[test]
     fn deepseek_affine8_dense_prefills_and_decodes() {
         let fixture = deepseek41_fixture::Fixture::with_affine_dense(64);
         let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
@@ -9181,7 +9304,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_decode_prefetches_both_tables_in_order_with_exact_payloads() {
+    fn deepseek_engram_prefetch_tracks_both_tables_across_decode_and_ragged_prefill() {
         for affine_bits in [None, Some(4)] {
             let (fixture, _) = deepseek41_fixture::Fixture::new();
             fixture.write_equivalent_engram(affine_bits);
@@ -9199,7 +9322,7 @@ mod tests {
             let history = [3i32, 4, 5];
             let history_image = [0u8, 1, 0];
             let single = [7u32];
-            let draft = [8u32, 11, image, 12, 13, 8];
+            let draft = [8u32, 11, 12, image, 13, 8];
             let lanes = [&single[..], &draft[..]].map(|tokens| DeepSeekEngramLane {
                 tokens: tokens.as_ptr().cast(),
                 rows: tokens.len(),
@@ -9208,7 +9331,7 @@ mod tests {
                 next_tokens: std::ptr::null(),
                 next_rows: 0,
             });
-            let read = |engram: &DeepSeekEngram, table, lanes: &[DeepSeekEngramLane]| {
+            let read = |engram: &DeepSeekEngram, table, lanes: &[DeepSeekEngramLane], prefill| {
                 let tokens: usize = lanes.iter().map(|lane| lane.rows).sum();
                 let (weight, scale, bias) = match engram.format {
                     EngramFormat::Fp8 => (256, 8, 0),
@@ -9224,7 +9347,7 @@ mod tests {
                 let mut error = [0; 512];
                 assert!(unsafe {
                     deepseek_engram_read(
-                        (engram as *const DeepSeekEngram).cast(), table, lanes.as_ptr(), lanes.len(),
+                        (engram as *const DeepSeekEngram).cast(), table, lanes.as_ptr(), lanes.len(), prefill,
                         weights.as_mut_ptr(), scales.as_mut_ptr(), biases.as_mut_ptr(), mask.as_mut_ptr(),
                         error.as_mut_ptr(), error.len(),
                     )
@@ -9233,7 +9356,7 @@ mod tests {
             };
             let prefetch = |engram: &DeepSeekEngram, lanes: &[DeepSeekEngramLane]| unsafe {
                 deepseek_engram_prefetch(
-                    (engram as *const DeepSeekEngram).cast(), lanes.as_ptr(), lanes.len(),
+                    (engram as *const DeepSeekEngram).cast(), lanes.as_ptr(), lanes.len(), false,
                 );
             };
 
@@ -9246,12 +9369,12 @@ mod tests {
             prefetch(&engram, &prefill_lanes);
             let reader = (&engram as *const DeepSeekEngram).cast();
             unsafe {
-                deepseek_engram_prefetch(std::ptr::null(), lanes.as_ptr(), lanes.len());
-                deepseek_engram_prefetch(reader, std::ptr::null(), lanes.len());
-                deepseek_engram_prefetch(reader, lanes.as_ptr(), 0);
+                deepseek_engram_prefetch(std::ptr::null(), lanes.as_ptr(), lanes.len(), false);
+                deepseek_engram_prefetch(reader, std::ptr::null(), lanes.len(), false);
+                deepseek_engram_prefetch(reader, lanes.as_ptr(), 0, false);
                 deepseek_engram_prefetch(
                     reader, lanes.as_ptr(),
-                    isize::MAX as usize / std::mem::size_of::<DeepSeekEngramLane>() + 1,
+                    isize::MAX as usize / std::mem::size_of::<DeepSeekEngramLane>() + 1, false,
                 );
             }
             let lane = lanes[0];
@@ -9274,8 +9397,8 @@ mod tests {
                         .flat_map(|tokens| engram.hash(table, tokens, [Some(3), None, Some(5)]))
                         .collect::<Vec<_>>()
                 });
-                let sync_first = read(&engram, 0, lanes);
-                let sync_second = read(&engram, 1, lanes);
+                let sync_first = read(&engram, 0, lanes, false);
+                let sync_second = read(&engram, 1, lanes, false);
                 let next_generation = engram.generation.load(Ordering::Relaxed) + 1;
 
                 // An aborted decode must preserve lookahead owned by prefill.
@@ -9286,7 +9409,7 @@ mod tests {
                 prefetch(&engram, lanes);
                 assert_eq!(engram.rows.stats().prefetches_launched, before.prefetches_launched);
                 drop(aborted);
-                assert_eq!(read(&engram, 0, lanes), sync_first);
+                assert_eq!(read(&engram, 0, lanes, false), sync_first);
                 assert_eq!(engram.rows.stats().prefetches_hit, before.prefetches_hit + 1);
                 let next_generation = next_generation + 1;
 
@@ -9298,7 +9421,7 @@ mod tests {
                 assert_eq!(engram.generation.load(Ordering::Relaxed) + 1, next_generation);
                 assert!(!engram.rows.wait_for_row_prefetch(0, next_generation, &first_key));
                 let before = engram.rows.stats();
-                assert_eq!(read(&engram, 0, lanes), sync_first);
+                assert_eq!(read(&engram, 0, lanes, false), sync_first);
                 assert_eq!(engram.rows.stats().prefetches_hit, before.prefetches_hit);
 
                 let tick = engram.begin_decode();
@@ -9307,20 +9430,20 @@ mod tests {
                 let generation = next_generation + 1;
                 assert!(engram.rows.wait_for_row_prefetch(0, generation, &first_key));
                 assert_eq!(engram.rows.stats().prefetches_launched, before.prefetches_launched + 1);
-                assert_eq!(read(&engram, 0, lanes), sync_first);
+                assert_eq!(read(&engram, 0, lanes, false), sync_first);
                 assert_eq!(engram.generation.load(Ordering::Relaxed), generation);
                 assert_eq!(engram.rows.stats().prefetches_hit, before.prefetches_hit + 1);
                 // The worker must complete while the graph is still between table callbacks.
                 assert!(engram.rows.wait_for_row_prefetch(1, generation, &key));
                 let preads = engram.rows.pread_calls();
-                assert_eq!(read(&engram, 1, lanes), sync_second);
+                assert_eq!(read(&engram, 1, lanes, false), sync_second);
                 assert_eq!(engram.rows.pread_calls(), preads);
                 assert_eq!(engram.rows.stats().prefetches_hit, before.prefetches_hit + 2);
                 drop(tick);
 
                 // A decode can exit after the first callback. Its second-table slot is discarded.
                 let aborted = engram.begin_decode();
-                read(&engram, 0, lanes);
+                read(&engram, 0, lanes, false);
                 let generation = engram.generation.load(Ordering::Relaxed);
                 assert!(engram.rows.wait_for_row_prefetch(1, generation, &key));
                 drop(aborted);
@@ -9331,25 +9454,85 @@ mod tests {
                 let other_key = [key[0]];
                 engram.rows.prefetch(1, lookahead, &other_key).unwrap();
                 let tick = engram.begin_decode();
-                read(&engram, 0, lanes);
+                read(&engram, 0, lanes, false);
                 assert!(engram.rows.wait_for_row_prefetch(1, lookahead, &other_key));
-                assert_eq!(read(&engram, 1, lanes), sync_second);
+                assert_eq!(read(&engram, 1, lanes, false), sync_second);
                 drop(tick);
             }
 
+            // The second lane continues across a chunk boundary, including image history.
+            // The first lane drops out, then rejoins in a different position.
+            let next = [17u32, image, 18];
+            let next_history = [image as i32, 13, 8];
+            let next_images = [1, 0, 0];
+            let next_lane = DeepSeekEngramLane {
+                tokens: next.as_ptr().cast(),
+                rows: next.len(),
+                history: next_history.as_ptr(),
+                history_image: next_images.as_ptr(),
+                ..lanes[1]
+            };
+            let sync = [0, 1].map(|table| read(&engram, table, &[next_lane], false));
+            let next_keys = [0, 1].map(|table| {
+                engram.hash(table, &next, [None, Some(13), Some(8)]).collect::<Vec<_>>()
+            });
+            let [key0, key1] = [0, 1].map(|table| {
+                [&single[..], &draft[..]].iter()
+                    .flat_map(|tokens| engram.hash(table, tokens, [Some(3), None, Some(5)]))
+                    .collect::<Vec<_>>()
+            });
+
+            let mut chunk = lanes;
+            chunk[1].next_tokens = next.as_ptr();
+            chunk[1].next_rows = next.len();
+            let g = engram.generation.load(Ordering::Relaxed) + 1;
+            unsafe { deepseek_engram_prefetch(reader, chunk.as_ptr(), chunk.len(), true) };
+            assert!(engram.rows.wait_for_row_prefetch(0, g, &key0));
+            read(&engram, 0, &chunk, true);
+            assert!(engram.rows.wait_for_row_prefetch(1, g, &key1));
+            assert!(engram.rows.wait_for_row_prefetch(0, g + 1, &next_keys[0]));
+            read(&engram, 1, &chunk, true);
+            assert!(engram.rows.wait_for_row_prefetch(1, g + 1, &next_keys[1]));
+
+            let before = engram.rows.stats();
+            assert_eq!(read(&engram, 0, &[next_lane], true), sync[0]);
+            assert_eq!(engram.rows.stats().prefetches_launched, before.prefetches_launched);
+            assert_eq!(read(&engram, 1, &[next_lane], true), sync[1]);
+            assert_eq!(engram.rows.stats().prefetches_hit, before.prefetches_hit + 2);
+
+            let changed = [lanes[1], lanes[0]];
+            let reference = [0, 1].map(|table| read(&engram, table, &changed, false));
+            read(&engram, 0, &chunk, true);
+            read(&engram, 1, &chunk, true);
+            let mismatched = engram.rows.stats();
+            assert_eq!(read(&engram, 0, &changed, true), reference[0]);
+            assert_eq!(read(&engram, 1, &changed, true), reference[1]);
+            assert_eq!(engram.rows.stats().prefetches_hit, mismatched.prefetches_hit);
+
+            read(&engram, 0, &chunk, true);
+            read(&engram, 1, &chunk, true);
+            let abandoned = engram.generation.load(Ordering::Relaxed) + 1;
+            engram.cancel();
+            for (table, key) in next_keys.iter().enumerate() {
+                assert!(!engram.rows.wait_for_row_prefetch(table as u32, abandoned, key));
+                assert!(engram.rows.fetch_rows_ordered(table as u32, abandoned, key).is_err());
+            }
+            assert_eq!(read(&engram, 0, &[next_lane], true), sync[0]);
+            assert_eq!(read(&engram, 1, &[next_lane], true), sync[1]);
+
             let specs = pinned.manifest.engram_table_specs();
             engram.rows = RowTableReader::with_cache_budget(&specs[..1], 0).unwrap();
-            let sync_first = read(&engram, 0, &lanes);
+            let sync_first = read(&engram, 0, &lanes, false);
             engram.row_counts[1] = 0;
             let _tick = engram.begin_decode();
-            assert_eq!(read(&engram, 0, &lanes), sync_first);
+            assert_eq!(read(&engram, 0, &lanes, false), sync_first);
         }
     }
 
     #[test]
     fn deepseek_zero_draft_error_keeps_wide_sessions_ready_for_retry() {
         unsafe extern "C" fn fail_engram(
-            _: *const c_void, _: u32, _: *const DeepSeekEngramLane, _: usize, _: *mut u8,
+            _: *const c_void, _: u32, _: *const DeepSeekEngramLane, _: usize, _: bool, _: *mut u8,
             _: *mut u8, _: *mut u8, _: *mut u8, error: *mut c_char, capacity: usize,
         ) -> bool {
             let message = b"test Engram read failure\0";
@@ -9383,7 +9566,7 @@ mod tests {
         let bind_reader = |read| unsafe {
             vf_dsv41_finish(
                 model.native.as_ptr(), (engram as *const DeepSeekEngram).cast(), read,
-                deepseek_engram_start_deferred, Some(deepseek_engram_prefetch),
+                Some(deepseek_engram_prefetch),
                 digest(&model.source_weight_fingerprint.unwrap()),
                 digest(&model.effective_weight_fingerprint), bits, group_size,
             );

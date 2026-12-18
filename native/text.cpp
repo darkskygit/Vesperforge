@@ -123,8 +123,8 @@ struct DeepSeekEngramLane {
 };
 
 using DeepSeekEngramRead = bool (*)(const void*, uint32_t, const DeepSeekEngramLane*,
-                                  size_t, uint8_t*, uint8_t*, uint8_t*, uint8_t*, char*, size_t);
-using DeepSeekEngramPrefetch = void (*)(const void*, const DeepSeekEngramLane*, size_t);
+                                  size_t, bool, uint8_t*, uint8_t*, uint8_t*, uint8_t*, char*, size_t);
+using DeepSeekEngramPrefetch = void (*)(const void*, const DeepSeekEngramLane*, size_t, bool);
 
 struct Model {
     mutable Weights weights;
@@ -141,8 +141,7 @@ struct Model {
     bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
     DeepSeekEngramRead deepseek_read = nullptr;
-    bool (*deepseek_start_deferred)(const void*) = nullptr;
-    DeepSeekEngramPrefetch deepseek_prefetch_decode = nullptr;
+    DeepSeekEngramPrefetch deepseek_prefetch_first = nullptr;
     uint32_t deepseek_engram_bits = 0;
     uint32_t deepseek_engram_group_size = 0;
     bool deepseek_cone = false;
@@ -1261,15 +1260,18 @@ inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
 }
 
 dsv41::EngramBatchInput deepseek_engram(
-    const Model& model, std::span<const DeepSeekEngramLane> lanes) {
-    const bool deferred = std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return lane.next_rows != 0; });
+    const Model& model, std::span<const DeepSeekEngramLane> lanes, bool prefill = false) {
     std::function<void()> prefetch_decode;
-    if (!deferred && model.deepseek_prefetch_decode != nullptr) {
-        prefetch_decode = [&model, lanes] {
-            model.deepseek_prefetch_decode(model.deepseek_reader, lanes.data(), lanes.size());
-        };
+    if (model.deepseek_prefetch_first != nullptr) {
+        if (prefill) {
+            model.deepseek_prefetch_first(model.deepseek_reader, lanes.data(), lanes.size(), true);
+        } else {
+            prefetch_decode = [&model, lanes] {
+                model.deepseek_prefetch_first(model.deepseek_reader, lanes.data(), lanes.size(), false);
+            };
+        }
     }
-    return {{}, [&model, caller_lanes = lanes](int, int table, std::span<const size_t> caller_by_lane)
+    return {{}, [&model, caller_lanes = lanes, prefill](int, int table, std::span<const size_t> caller_by_lane)
             -> std::optional<dsv41::EngramLayerInput> {
         auto lanes = caller_lanes;
         if (lanes.empty()) {
@@ -1307,7 +1309,7 @@ dsv41::EngramBatchInput deepseek_engram(
                           {rows, packed_cols}, mx::uint32);
             Array scales(mx::allocator::malloc(scale_bytes), {rows, groups}, mx::bfloat16);
             Array biases(mx::allocator::malloc(scale_bytes), {rows, groups}, mx::bfloat16);
-            if (!model.deepseek_read(model.deepseek_reader, table, lanes.data(), lanes.size(),
+            if (!model.deepseek_read(model.deepseek_reader, table, lanes.data(), lanes.size(), prefill,
                                      weights.data<uint8_t>(), scales.data<uint8_t>(), biases.data<uint8_t>(),
                                      mask.data(), error.data(), error.size())) {
                 throw std::runtime_error(error.data());
@@ -1321,22 +1323,20 @@ dsv41::EngramBatchInput deepseek_engram(
                 .affine_group_size = group_size,
             };
         }
-        std::vector<uint8_t> weights(static_cast<size_t>(rows) * width);
-        std::vector<uint8_t> scales(weights.size() / 32);
-        if (!model.deepseek_read(model.deepseek_reader, table, lanes.data(), lanes.size(),
-                                 weights.data(), scales.data(), nullptr, mask.data(), error.data(), error.size())) {
+        const size_t weight_bytes = static_cast<size_t>(rows) * width;
+        Array weights(mx::allocator::malloc(weight_bytes), {rows, width}, mx::uint8);
+        Array scales(mx::allocator::malloc(weight_bytes / 32), {rows, width / 32}, mx::uint8);
+        if (!model.deepseek_read(model.deepseek_reader, table, lanes.data(), lanes.size(), prefill,
+                                 weights.data<uint8_t>(), scales.data<uint8_t>(), nullptr,
+                                 mask.data(), error.data(), error.size())) {
             throw std::runtime_error(error.data());
         }
         return dsv41::EngramLayerInput{
-            .fp8_weights = Array(weights.data(), {rows, width}, mx::uint8),
-            .ue8m0_scales = Array(scales.data(), {rows, width / 32}, mx::uint8),
+            .fp8_weights = std::move(weights),
+            .ue8m0_scales = std::move(scales),
             .token_mask = Array(mask.data(), {rows}, mx::bool_),
         };
-    }, [&model, deferred](int table) {
-        if (deferred && table == 1 && !model.deepseek_start_deferred(model.deepseek_reader)) {
-            throw std::runtime_error("could not start deferred DeepSeek Engram reads");
-        }
-    }, std::move(prefetch_decode)};
+    }, {}, std::move(prefetch_decode)};
 }
 
 void deepseek_validate(const Session& state, std::span<const uint32_t> tokens,
@@ -1386,7 +1386,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     auto& session = *state.deepseek;
     std::vector<int32_t> tokens(ids.begin(), ids.end());
     const auto lane = deepseek_lane(session, tokens);
-    const auto engram = deepseek_engram(state.model, {&lane, 1});
+    const auto engram = deepseek_engram(state.model, {&lane, 1}, !decoding);
     auto image_mask = deepseek_image_mask(state.model, tokens);
     if (!decoding && (!vision.empty() || session.is_multimodal())) {
         if (plan != precision::exact) {
@@ -2685,7 +2685,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             }
             lanes.push_back(lane);
         }
-        const auto engram = deepseek_engram(model, lanes);
+        const auto engram = deepseek_engram(model, lanes, true);
         std::vector<Array> scores;
         dsv41::forward_prefill_cohort(*model.deepseek, sessions, inputs, &engram,
                                      plan, model.deepseek_cone, scores);
@@ -6578,14 +6578,13 @@ int vf_dsv41_try_dspark_woa8(void* handle, int stage, const uint8_t* codes,
 }
 
 void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead read,
-                     bool (*start_deferred)(const void*), vf::DeepSeekEngramPrefetch prefetch_decode,
+                     vf::DeepSeekEngramPrefetch prefetch_decode,
                      uint64_t weight_digest, uint64_t config_digest,
                      uint32_t engram_bits, uint32_t engram_group_size) noexcept {
     auto& model = *static_cast<vf::Model*>(handle);
     model.deepseek_reader = reader;
     model.deepseek_read = read;
-    model.deepseek_start_deferred = start_deferred;
-    model.deepseek_prefetch_decode = prefetch_decode;
+    model.deepseek_prefetch_first = prefetch_decode;
     model.deepseek_engram_bits = engram_bits;
     model.deepseek_engram_group_size = engram_group_size;
     model.deepseek_identity.weight_digest = weight_digest;

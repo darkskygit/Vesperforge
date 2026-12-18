@@ -257,9 +257,11 @@ asynchronous route to measure end-to-end throughput.
 
 The checkpoint manifest selects one copy of each Engram projection.
 Engram tables stream directly from two SafeTensors extents per FP8 sidecar table
-or three extents per affine main-shard table. Both layouts use
-deferred async lookahead across both tables (`0` and `1`) on both cohort and
-single-session prefill paths and share an evictable cache.
+or three extents per affine main-shard table. Cohort and single-session
+prefill start each table's next chunk independently after consuming its current
+rows. Reads coalesce byte ranges and share an evictable Clock cache. Local
+CLI and batch loads can also keep the FP8 scale extents in an evictable host
+cache when memory permits.
 `VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` sets its budget, which defaults to
 1024 MiB (scaling down to 256 MiB only when less than 16 GiB of the Metal
 recommended working set remains above resident weights). `VESPERFORGE_DSV41_WOA8=0` keeps the BF16 output

@@ -818,6 +818,39 @@ pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSe
         .min(manifest.streamable_table_bytes().disk.saturating_mul(2))
 }
 
+/// VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=0 disables the host scale cache.
+/// VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=1 also considers smaller hosts.
+pub(crate) fn deepseek41_resident_engram_scales(manifest: &DeepSeek41Manifest, streams: usize) -> bool {
+    let format = manifest.engram_format();
+    if !matches!(format, EngramFormat::Fp8)
+        || manifest.config.engram_num_embeddings != crate::deepseek41_engram::TABLE_ROWS
+    {
+        return false;
+    }
+    let mode = std::env::var_os("VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES");
+    let host = crate::text::host_memory_bytes().unwrap_or(0);
+    let Some([recommended, reclaimable, pressure, _]) = crate::bench_memory::wired_limits() else {
+        return false;
+    };
+    let scales = manifest.config.engram_num_embeddings.into_iter().sum::<u64>() * 8;
+    let reserve = scaled_host_reserve(recommended).max(crate::engram_stream::low_watermark_bytes(recommended));
+    let needed = deepseek41_wired_floor(manifest, streams)
+        .saturating_add(deepseek41_engram_cache_bytes(manifest))
+        .saturating_add(scales)
+        .saturating_add(reserve);
+    deepseek41_engram_scales_fit(format, mode.as_deref(), host, reclaimable, pressure, needed)
+}
+
+fn deepseek41_engram_scales_fit(
+    format: EngramFormat, mode: Option<&OsStr>, host: u64, reclaimable: u64, pressure: u64, needed: u64,
+) -> bool {
+    matches!(format, EngramFormat::Fp8)
+        && mode != Some(OsStr::new("0"))
+        && (host >= 128 * GIB || mode == Some(OsStr::new("1")))
+        && pressure == 1
+        && needed <= reclaimable.min(host)
+}
+
 fn deepseek41_wired_floor(manifest: &crate::deepseek41_loader::DeepSeek41Manifest, streams: usize) -> u64 {
     deepseek41_wired_floor_with_vision(manifest, 0, streams)
 }
@@ -2155,6 +2188,30 @@ mod tests {
         assert_eq!(select_wired_bytes(GLM_WIRED_GIB, [raised, 230 * GIB, 2, raised], 150 * GIB), None);
         assert_eq!(select_wired_bytes(GLM_WIRED_GIB, roomy, 190 * GIB), None);
         assert!(wired_admits(192 * GIB, [raised, 192 * GIB + HOST_RESERVE_BYTES, 1, raised]));
+    }
+
+    #[test]
+    fn deepseek41_resident_engram_scales_require_permission_and_host_headroom() {
+        let fp8 = EngramFormat::Fp8;
+        let affine = EngramFormat::Affine { bits: 4, group_size: 32 };
+        let needed = 48 * GIB;
+        for (format, mode, host, reclaimable, pressure, expected) in [
+            (fp8, None, 64, 52 * GIB, 1, false),
+            (fp8, Some("1"), 64, 52 * GIB, 1, true),
+            (fp8, Some("0"), 256, 128 * GIB, 1, false),
+            (fp8, Some("1"), 256, 128 * GIB, 2, false),
+            (fp8, Some("1"), 32, 52 * GIB, 1, false),
+            (fp8, None, 256, needed - 1, 1, false),
+            (fp8, None, 256, needed, 1, true),
+            (fp8, None, 256, needed + GIB, 1, true),
+            (affine, Some("1"), 256, 128 * GIB, 1, false),
+        ] {
+            assert_eq!(
+                deepseek41_engram_scales_fit(format, mode.map(OsStr::new), host * GIB, reclaimable, pressure, needed),
+                expected,
+                "{format:?} with mode {mode:?}, host {host} GiB, reclaimable {reclaimable} and pressure {pressure}",
+            );
+        }
     }
 
     #[test]

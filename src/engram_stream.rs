@@ -543,14 +543,16 @@ fn execute_coalesced_reads(
     pieces: &mut [ReadPiece<'_>],
     staging: &mut [u8],
     counters: &StreamCounters,
+    alignment: usize,
 ) -> io::Result<()> {
-    execute_coalesced_reads_with_gap(pieces, staging, counters, coalesce_gap_bytes())
+    execute_coalesced_reads_with_gap(pieces, staging, counters, alignment, coalesce_gap_bytes())
 }
 
 fn execute_coalesced_reads_with_gap(
     pieces: &mut [ReadPiece<'_>],
     staging: &mut [u8],
     counters: &StreamCounters,
+    alignment: usize,
     max_gap: usize,
 ) -> io::Result<()> {
     if pieces.is_empty() {
@@ -564,14 +566,14 @@ fn execute_coalesced_reads_with_gap(
     while i < pieces.len() {
         let file = pieces[i].file;
         let file_id = pieces[i].file_id;
-        let aligned_start = align_down(pieces[i].byte_start, PAGE_SIZE);
-        let mut aligned_end = align_up(pieces[i].byte_start + pieces[i].byte_len, PAGE_SIZE).min(file.len());
+        let aligned_start = align_down(pieces[i].byte_start, alignment);
+        let mut aligned_end = align_up(pieces[i].byte_start + pieces[i].byte_len, alignment).min(file.len());
         let start_idx = i;
         i += 1;
         while i < pieces.len() && pieces[i].file_id == file_id {
-            let p_start = align_down(pieces[i].byte_start, PAGE_SIZE);
+            let p_start = align_down(pieces[i].byte_start, alignment);
             let p_end =
-                align_up(pieces[i].byte_start + pieces[i].byte_len, PAGE_SIZE).min(file.len());
+                align_up(pieces[i].byte_start + pieces[i].byte_len, alignment).min(file.len());
             let merged_end = aligned_end.max(p_end);
             if p_start.saturating_sub(aligned_end) <= max_gap
                 && merged_end - aligned_start <= MAX_COALESCED_READ
@@ -1286,7 +1288,18 @@ struct RowCache {
 struct RowCacheState {
     limit: usize,
     cache: Option<HotRowCache>,
+    fp8_scales: HashMap<u32, Vec<u8>>,
     initialized: bool,
+}
+
+impl RowCacheState {
+    fn scale_bytes(&self) -> usize {
+        self.fp8_scales.values().map(Vec::capacity).sum()
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |cache| cache.allocated_bytes)
+    }
 }
 
 impl RowCache {
@@ -1306,6 +1319,7 @@ impl HotRows for RowCache {
         let mut state = self.state.write().unwrap();
         state.limit = 0;
         state.cache = None;
+        state.fp8_scales.clear();
     }
 }
 
@@ -1391,6 +1405,7 @@ impl RowTableReader {
             state: RwLock::new(RowCacheState {
                 limit: usize::try_from(bytes).map_err(|_| invalid_rows())?,
                 cache: None,
+                fp8_scales: HashMap::new(),
                 initialized: false,
             }),
         });
@@ -1407,48 +1422,82 @@ impl RowTableReader {
     }
 
     pub fn cache_bytes(&self) -> u64 {
-        self.cache
-            .state
-            .read()
-            .unwrap()
-            .cache
-            .as_ref()
-            .map_or(0, |cache| cache.allocated_bytes as u64)
+        self.cache_memory().1
     }
 
     /// Cache limit and allocated host bytes, read from the same cache state.
     pub(crate) fn cache_memory(&self) -> (u64, u64) {
         let state = self.cache.state.read().unwrap();
-        let allocated = state.cache.as_ref().map_or(0, |cache| cache.allocated_bytes as u64);
-        (state.limit as u64, allocated)
+        let scales = state.scale_bytes() as u64;
+        ((state.limit as u64).saturating_add(scales), state.row_bytes() as u64 + scales)
     }
 
     /// Release allocated cache storage and cap future allocations at the target.
     /// Returns the bytes released by this call.
     pub fn evict_to(&self, target_bytes: u64) -> u64 {
         let mut state = self.cache.state.write().unwrap();
-        state.limit = state
-            .limit
-            .min(usize::try_from(target_bytes).unwrap_or(usize::MAX));
-        let allocated = state
-            .cache
-            .as_ref()
-            .map_or(0, |cache| cache.allocated_bytes);
-        if allocated > state.limit {
+        let target = usize::try_from(target_bytes).unwrap_or(usize::MAX);
+        let scales = state.scale_bytes();
+        let rows = state.row_bytes();
+        if scales + rows > target {
+            state.fp8_scales.clear();
+        }
+        state.limit = state.limit.min(target - state.scale_bytes());
+        if rows > state.limit {
             state.cache = None;
             state.initialized = false;
-            return allocated as u64;
         }
-        0
+        (scales + rows - state.scale_bytes() - state.row_bytes()) as u64
+    }
+
+    /// Load contiguous FP8 scales into the evictable host cache on a weight I/O worker.
+    pub(crate) fn load_fp8_scales(&self, cancel: Option<&AtomicBool>) -> io::Result<()> {
+        let check_cancel = || {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "Engram scale load cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut resident = HashMap::with_capacity(self.tables.len());
+        for (&id, table) in &self.tables {
+            if table.spec.extents.len() != 2 {
+                return Err(invalid_rows());
+            }
+            let extent = table.spec.extents.get(1)
+                .filter(|extent| extent.bytes == 8 && extent.stride == 8)
+                .ok_or_else(invalid_rows)?;
+            let file = &table.files[1];
+            let len = usize::try_from(table.spec.rows.checked_mul(extent.stride)
+                .ok_or_else(invalid_rows)?).map_err(|_| invalid_rows())?;
+            let start = usize::try_from(extent.base).map_err(|_| invalid_rows())?;
+            self.guard.verify(&table.distinct)?;
+            check_cancel()?;
+            let mut scales = Vec::new();
+            if scales.try_reserve_exact(len).is_err() {
+                return Ok(());
+            }
+            check_cancel()?;
+            scales.resize(len, 0);
+            const READ_BYTES: usize = 16 << 20;
+            for (i, chunk) in scales.chunks_mut(READ_BYTES).enumerate() {
+                check_cancel()?;
+                if file.pread_exact(start + i * READ_BYTES, chunk)? != chunk.len() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short Engram scale extent"));
+                }
+            }
+            self.guard.verify(&table.distinct)?;
+            resident.insert(id, scales);
+        }
+        let mut state = self.cache.state.write().unwrap();
+        check_cancel()?;
+        state.fp8_scales = resident;
+        Ok(())
     }
 
     /// Number of underlying nocache reads, including coalesced reads.
     pub fn pread_calls(&self) -> u64 {
         self.counters.nocache_pread_calls.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn has_table(&self, table_id: u32) -> bool {
-        self.tables.contains_key(&table_id)
     }
 
     #[cfg(test)]
@@ -1489,7 +1538,7 @@ impl RowTableReader {
         Ok(())
     }
 
-    /// Launch a deferred prefetch when the current chunk has consumed its second table.
+    /// Launch the recorded prefetch for this table and generation.
     pub fn start_deferred(&self, table_id: u32, generation: u64) -> io::Result<()> {
         let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
         let pool = PrefetchPool::global();
@@ -1527,27 +1576,36 @@ impl RowTableReader {
     }
 
     /// Return whether this call queued a prefetch for the table and generation.
-    pub(crate) fn prefetch_if_idle(&self, table_id: u32, generation: u64, rows: Vec<u64>) -> bool {
+    pub(crate) fn prefetch_if_idle(
+        &self, table_id: u32, generation: u64, rows: impl FnOnce() -> Vec<u64>,
+    ) -> bool {
         self.prefetch_if_idle_with(PrefetchPool::global(), table_id, generation, rows)
     }
 
     fn prefetch_if_idle_with(
-        &self, pool: Option<&PrefetchPool>, table_id: u32, generation: u64, rows: Vec<u64>,
+        &self, pool: Option<&PrefetchPool>, table_id: u32, generation: u64,
+        rows: impl FnOnce() -> Vec<u64>,
     ) -> bool {
         let Some(pool) = pool else { return false };
-        let Ok(table) = self.table_for_rows(table_id, &rows) else {
+        let Some(table) = self.tables.get(&table_id) else { return false };
+        let unavailable = |request: &RowRequest| request.generation.is_some_and(|current| {
+            current > generation || (current == generation
+                && (request.pending.is_some() || request.cancelled.load(Ordering::Acquire)))
+        });
+        if unavailable(&table.request.lock().unwrap()) {
             return false;
-        };
-        let mut request = table.request.lock().unwrap();
-        if let Ok(cancelled) = request.select(generation)
-            && request.pending.is_none()
-        {
-            let mut pending = RowPrefetch { rows, slot: None };
-            self.launch_prefetch(pool, table, &mut pending, cancelled);
-            request.pending = Some(pending);
-            return true;
         }
-        false
+        let rows = rows();
+        let Ok(_) = self.table_for_rows(table_id, &rows) else { return false };
+        let mut request = table.request.lock().unwrap();
+        if unavailable(&request) {
+            return false;
+        }
+        let Ok(cancelled) = request.select(generation) else { return false };
+        let mut pending = RowPrefetch { rows, slot: None };
+        self.launch_prefetch(pool, table, &mut pending, cancelled);
+        request.pending = Some(pending);
+        true
     }
 
     /// Cancel an unused prefetch without waiting for its worker.
@@ -1685,6 +1743,7 @@ fn read_table_rows(
     };
     {
         let state = cache.state.read().unwrap();
+        let scales = state.fp8_scales.get(&table.spec.table_id);
         for (index, &row) in unique.iter().enumerate() {
             let start = index * table.width;
             if state
@@ -1697,7 +1756,14 @@ fn read_table_rows(
             }
             misses.push((index, row));
             let mut dst_offset = start;
-            for (extent, file) in table.spec.extents.iter().zip(&table.files) {
+            for (part, (extent, file)) in table.spec.extents.iter().zip(&table.files).enumerate() {
+                if let Some(scales) = scales.filter(|_| part == 1) {
+                    let scale_start = row as usize * extent.bytes;
+                    staging[dst_offset..dst_offset + extent.bytes]
+                        .copy_from_slice(&scales[scale_start..scale_start + extent.bytes]);
+                    dst_offset += extent.bytes;
+                    continue;
+                }
                 let byte_start = extent
                     .offset(row)
                     .and_then(|offset| usize::try_from(offset).ok())
@@ -1717,7 +1783,8 @@ fn read_table_rows(
         return Err(stale_rows());
     }
     if !misses.is_empty() {
-        execute_coalesced_reads_with_gap(&mut pieces, &mut staging, counters, MAX_COALESCE_GAP)?;
+        // Avoid expanding sparse Engram rows to page boundaries.
+        execute_coalesced_reads(&mut pieces, &mut staging, counters, 1)?;
         guard.verify(&table.distinct)?;
     }
     if cancelled.load(Ordering::Acquire) {
@@ -2187,6 +2254,7 @@ impl EngramStreamEngine {
                 &mut layer.read_pieces(&unique_rows),
                 &mut staging,
                 &self.counters,
+                PAGE_SIZE,
             )?;
             self.guard.verify(&layer.files)?;
 
@@ -2260,7 +2328,7 @@ impl EngramStreamEngine {
             if !unique_rows.is_empty() {
                 fetched_staging.resize(unique_rows.len() * total_row_bytes, 0);
                 let mut pieces = layer.read_pieces(&unique_rows);
-                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut fetched_staging, &counters) {
+                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut fetched_staging, &counters, PAGE_SIZE) {
                     guard.verify(&layer.files)?;
                     return Err(err);
                 }
@@ -2888,7 +2956,7 @@ impl GlmStreamEmbed {
                     dst_offset: base + GLM_W_BYTES + GLM_G_BYTES,
                 });
             }
-            execute_coalesced_reads(&mut pieces, &mut staging, &self.counters)?;
+            execute_coalesced_reads(&mut pieces, &mut staging, &self.counters, PAGE_SIZE)?;
             self.guard.verify_all()?;
 
             if let Some(c) = cache {
@@ -3277,7 +3345,7 @@ mod tests {
                 })
                 .collect();
             let counters = StreamCounters::default();
-            execute_coalesced_reads_with_gap(&mut pieces, &mut staging, &counters, max_gap).unwrap();
+            execute_coalesced_reads_with_gap(&mut pieces, &mut staging, &counters, PAGE_SIZE, max_gap).unwrap();
             let snap = counters.snapshot();
             assert_eq!(snap.coalesced_batches, expected_calls, "max_gap={max_gap}");
             assert_eq!(snap.nocache_pread_calls, expected_calls, "max_gap={max_gap}");
@@ -3369,6 +3437,22 @@ mod tests {
     }
 
     #[test]
+    fn engram_row_prefetch_hash_panic_leaves_the_request_usable() {
+        let files = RowFiles::new("row-hash-panic");
+        let reader = files.reader();
+        let rows = &[4, 11, 4];
+        let expected = reader.fetch_rows_ordered(0, 0, rows).unwrap();
+        let pool = PrefetchPool::try_new(1, PrefetchPool::start_worker).unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            reader.prefetch_if_idle_with(Some(&pool), 0, 1, || panic!("injected row hash panic"))
+        }));
+        assert!(panic.is_err());
+        assert!(reader.prefetch_if_idle_with(Some(&pool), 0, 1, || rows.to_vec()));
+        assert!(!reader.prefetch_if_idle_with(Some(&pool), 0, 1, || panic!("already queued")));
+        assert_eq!(reader.fetch_rows_ordered(0, 1, rows).unwrap(), expected);
+    }
+
+    #[test]
     fn row_prefetch_worker_panic_completes_slot_and_worker_continues() {
         let files = RowFiles::new("prefetch-panic");
         let reader = files.reader();
@@ -3388,7 +3472,7 @@ mod tests {
         pool.spawn(slot, || panic!("injected Engram read panic"));
         let err = reader.fetch_rows_ordered(0, 1, rows).unwrap_err();
         assert_eq!(err.to_string(), "engram prefetch worker panicked");
-        reader.prefetch_if_idle_with(Some(&pool), 0, 2, rows.to_vec());
+        reader.prefetch_if_idle_with(Some(&pool), 0, 2, || rows.to_vec());
         assert!(reader.wait_for_row_prefetch(0, 2, rows));
         assert_eq!(reader.fetch_rows_ordered(0, 2, rows).unwrap(), expected);
     }
@@ -3411,7 +3495,7 @@ mod tests {
         let table = reader.tables[&0].clone();
         let rows = &[4, 11, 4];
         let expected = reader.fetch_rows_ordered(0, 1, rows).unwrap();
-        reader.prefetch_if_idle_with(pool.as_ref().ok(), 0, 2, rows.to_vec());
+        reader.prefetch_if_idle_with(pool.as_ref().ok(), 0, 2, || rows.to_vec());
         assert!(table.request.lock().unwrap().pending.is_none());
         assert_eq!(reader.fetch_rows_ordered(0, 2, rows).unwrap(), expected);
         reader.cancel(0, 2);

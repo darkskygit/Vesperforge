@@ -276,6 +276,17 @@ lane. The model shares one host Clock cache across lanes. Its budget comes from
 above resident weights), capped at twice the Engram table size on disk.
 Evicting the Clock cache releases the host reservation.
 
+Local CLI and batch loads can also keep the two FP8 Engram scale extents
+in evictable, non-wired host memory. Automatic admission requires at least
+128 GiB of physical memory, normal memory pressure, and reclaimable headroom
+for the checkpoint, execution buffers, Clock cache, scales, and host reserve.
+The production FP8 tables need about 5.72 GiB for scales. Set
+`VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=0` to disable the scale cache or
+`VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=1` to consider smaller hosts under
+the same pressure and headroom checks. The scale bytes count toward the
+host cache budget and the engine can release them under memory pressure.
+Admitted server loads stream the scales from disk.
+
 ## Image generation
 
 `vesperforge image` and `vesperforge serve` support MOSS-Image, Anima, Krea 2
