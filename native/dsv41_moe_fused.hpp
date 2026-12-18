@@ -2,8 +2,11 @@
 
 // Bit-exact fused routed MoE decode projection for DeepSeek-V4.1.
 //
-// Fuses w1, w3 and clamped weighted SwiGLU. Multirow batches share the
+// Fuses w1, w3 and clamped weighted SwiGLU for affine (gs=64, 2/3-bit) and
+// MXFP4 (gs=32, 4-bit, U8 E8M0) expert banks. Multirow batches share the
 // expert weights for both projections while keeping each route's MLX reduction.
+// MXFP4 E2M1/E8M0 decoding and qdot reduction order adapt Apple MLX 0.32.5
+// (fp4.h, fp8.h, fp_quantized.h, MIT license, listed in THIRD_PARTY.md).
 // Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to one row.
 
 #include "metal_kernel.hpp"
@@ -111,6 +114,19 @@ inline float dsv41_qdot_b3_reg(const thread uint8_t* w, const thread float* xt, 
         accum += (q67.y * 4.0f) * xv[7];
     }
     return s * accum + sum * b;
+}
+
+inline float dsv41_decode_fp4_e2m1(uint8_t bits) {
+    half converted = as_type<half>(ushort((bits & 7u) << 9));
+    converted *= 16384.0h;
+    return float((bits & 8u) ? -converted : converted);
+}
+
+inline float dsv41_decode_e8m0(uint8_t bits) {
+    const uint32_t out = (bits == 0u)
+        ? 0x400000u
+        : (bits == 0xFFu ? 0x7FC00000u : (uint32_t(bits) << 23));
+    return as_type<float>(out);
 }
 
 inline bfloat dsv41_swiglu_clamped_weighted_bf16(float g_sum, float u_sum, float rw, float lim) {
@@ -265,6 +281,130 @@ inline Array project_w13_swiglu_single(const Array& x,
         {})[0];
 }
 
+
+inline Array project_w13_swiglu_mxfp4_single(const Array& x,
+                                             const Array& w1_w,
+                                             const Array& w1_s,
+                                             const Array& w3_w,
+                                             const Array& w3_s,
+                                             const Array& sorted_idx,
+                                             const Array& sorted_w,
+                                             float swiglu_limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w13_swiglu_mxfp4",
+        {"x", "w1_w", "w1_s", "w3_w", "w3_s", "sidx", "sw", "limit_arr"},
+        {"out"},
+        R"metal(
+const int route = int(threadgroup_position_in_grid.z);
+const int lane = route / TOPK;
+const int sg = int(simdgroup_index_in_threadgroup);
+const int lid = int(thread_index_in_simdgroup);
+const int out_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
+if (out_row >= N_OUT) return;
+
+const uint exp_id = sidx[route];
+const float rw = sw[route];
+const float lim = limit_arr;
+
+constexpr int ROW_WBYTES = K_IN / 2;
+constexpr int ROW_GROUPS = K_IN / 32;
+const size_t exp_w_off = (size_t(exp_id) * size_t(N_OUT) + size_t(out_row)) * size_t(ROW_WBYTES);
+const size_t exp_g_off = (size_t(exp_id) * size_t(N_OUT) + size_t(out_row)) * size_t(ROW_GROUPS);
+
+const device uint8_t* w1p = (const device uint8_t*)w1_w + exp_w_off + size_t(lid * 8);
+const device uint8_t* s1p = (const device uint8_t*)w1_s + exp_g_off + size_t(lid >> 1);
+const device uint8_t* w3p = (const device uint8_t*)w3_w + exp_w_off + size_t(lid * 8);
+const device uint8_t* s3p = (const device uint8_t*)w3_s + exp_g_off + size_t(lid >> 1);
+const device bfloat* xp = (const device bfloat*)x + size_t(lane) * size_t(K_IN) + size_t(lid * 16);
+
+float acc1[RPS];
+float acc3[RPS];
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    acc1[r] = 0.0f;
+    acc3[r] = 0.0f;
+}
+
+const int valid = min(RPS, N_OUT - out_row);
+for (int k = 0; k < K_IN; k += 512) {
+    const device packed_bfloat4* x4 = (const device packed_bfloat4*)xp;
+    const float4 xv0 = float4(x4[0]);
+    const float4 xv1 = float4(x4[1]);
+    const float4 xv2 = float4(x4[2]);
+    const float4 xv3 = float4(x4[3]);
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        if (r < valid) {
+            const size_t rw_off = size_t(r) * size_t(ROW_WBYTES);
+            const size_t rg_off = size_t(r) * size_t(ROW_GROUPS);
+            const ushort4 gw = as_type<ushort4>(*(const device packed_uint2*)(w1p + rw_off));
+            const ushort4 uw = as_type<ushort4>(*(const device packed_uint2*)(w3p + rw_off));
+            const float gs = dsv41_decode_e8m0(s1p[rg_off]);
+            const float us = dsv41_decode_e8m0(s3p[rg_off]);
+            float g_dot = 0.0f;
+            float u_dot = 0.0f;
+            const float4 xarr[4] = {xv0, xv1, xv2, xv3};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const ushort gq = gw[i];
+                const ushort uq = uw[i];
+                const float4 xf = xarr[i];
+                g_dot += (xf.x * dsv41_decode_fp4_e2m1(uint8_t(gq)) +
+                          xf.y * dsv41_decode_fp4_e2m1(uint8_t(gq >> 4)) +
+                          xf.z * dsv41_decode_fp4_e2m1(uint8_t(gq >> 8)) +
+                          xf.w * dsv41_decode_fp4_e2m1(uint8_t(gq >> 12)));
+                u_dot += (xf.x * dsv41_decode_fp4_e2m1(uint8_t(uq)) +
+                          xf.y * dsv41_decode_fp4_e2m1(uint8_t(uq >> 4)) +
+                          xf.z * dsv41_decode_fp4_e2m1(uint8_t(uq >> 8)) +
+                          xf.w * dsv41_decode_fp4_e2m1(uint8_t(uq >> 12)));
+            }
+            acc1[r] += gs * g_dot;
+            acc3[r] += us * u_dot;
+        }
+    }
+    w1p += 256;
+    s1p += 16;
+    w3p += 256;
+    s3p += 16;
+    xp += 512;
+}
+
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    if (r < valid) {
+        const float g_sum = simd_sum(acc1[r]);
+        const float u_sum = simd_sum(acc3[r]);
+        if (lid == 0) {
+            out[size_t(route) * size_t(N_OUT) + size_t(out_row + r)] =
+                dsv41_swiglu_clamped_weighted_bf16(g_sum, u_sum, rw, lim);
+        }
+    }
+}
+)metal",
+        kMoeQuantHeader,
+        true);
+    const int w = x.shape(0);
+    const int k = x.shape(1);
+    const int topk = sorted_idx.shape(1);
+    const int n = w1_w.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const int tg_x = (n + sg * rps - 1) / (sg * rps);
+    const Array x_c = x.flags().row_contiguous ? x : mx::contiguous(x);
+    return kernel(
+        {x_c, w1_w, w1_s, w3_w, w3_s,
+         mx::contiguous(mx::reshape(sorted_idx, {w * topk})),
+         mx::contiguous(mx::reshape(sorted_w, {w * topk})),
+         Array(swiglu_limit, mx::float32)},
+        {{w, topk, 1, n}},
+        {mx::bfloat16},
+        {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(w * topk)},
+        {static_cast<uint32_t>(32 * sg), 1u, 1u},
+        {{"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
 
 inline constexpr int kSmallMaxRows = 16;
 inline constexpr int kMaxRows = 128;
@@ -642,6 +782,185 @@ if (h < count) {
                   std::nullopt, false, {})[0];
 }
 
+inline constexpr const char* kW13Mxfp4UnionHeader = R"metal(
+template <int K, int N, int TOPK, int RPS, int H>
+inline void dsv41_w13_mxfp4_tile(const device bfloat* x,
+                                 const device uint32_t* w1, const device uint8_t* s1,
+                                 const device uint32_t* w3, const device uint8_t* s3,
+                                 float4 route_weights, const device uint* hits,
+                                 uint expert, uint col, uint lane, float limit,
+                                 device bfloat* out) {
+    constexpr uint V = 16;
+    constexpr uint STEP = 32 * V;
+    constexpr uint W_STRIDE = K / 2;
+    constexpr uint G_STRIDE = K / 32;
+    const size_t row = size_t(expert) * N + col;
+    const size_t word = row * W_STRIDE + lane * 8u;
+    const size_t group = row * G_STRIDE + (lane >> 1);
+    uint routes[H];
+    uint inputs[H];
+    float gate[H][RPS] = {};
+    float up[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = (routes[h] / TOPK) * K + lane * V;
+    }
+
+    for (uint k = 0; k < K; k += STEP) {
+        bfloat4 xv[H][4];
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            const device packed_bfloat4* x4 = (const device packed_bfloat4*)(x + inputs[h] + k);
+            xv[h][0] = bfloat4(x4[0]);
+            xv[h][1] = bfloat4(x4[1]);
+            xv[h][2] = bfloat4(x4[2]);
+            xv[h][3] = bfloat4(x4[3]);
+        }
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const size_t offset = word + (k >> 1) + r * W_STRIDE;
+            const size_t g_off = group + (k >> 5) + r * G_STRIDE;
+            const float gs = dsv41_decode_e8m0(s1[g_off]);
+            const float us = dsv41_decode_e8m0(s3[g_off]);
+            const ushort4 gw = as_type<ushort4>(*(const device packed_uint2*)((const device uint8_t*)w1 + offset));
+            const ushort4 uw = as_type<ushort4>(*(const device packed_uint2*)((const device uint8_t*)w3 + offset));
+            float g_dot[H] = {};
+            float u_dot[H] = {};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const ushort gq = gw[i];
+                const float gd0 = dsv41_decode_fp4_e2m1(uint8_t(gq));
+                const float gd1 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 4));
+                const float gd2 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 8));
+                const float gd3 = dsv41_decode_fp4_e2m1(uint8_t(gq >> 12));
+                const ushort uq = uw[i];
+                const float ud0 = dsv41_decode_fp4_e2m1(uint8_t(uq));
+                const float ud1 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 4));
+                const float ud2 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 8));
+                const float ud3 = dsv41_decode_fp4_e2m1(uint8_t(uq >> 12));
+                #pragma unroll
+                for (uint h = 0; h < H; ++h) {
+                    const float4 xf = float4(xv[h][i]);
+                    g_dot[h] += (xf.x * gd0 + xf.y * gd1 + xf.z * gd2 + xf.w * gd3);
+                    u_dot[h] += (xf.x * ud0 + xf.y * ud1 + xf.z * ud2 + xf.w * ud3);
+                }
+            }
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                gate[h][r] += gs * g_dot[h];
+                up[h][r] += us * u_dot[h];
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float g = simd_sum(gate[h][r]);
+            const float u = simd_sum(up[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * N + col + r] =
+                dsv41_swiglu_clamped_weighted_bf16(g, u, route_weights[h], limit);
+        }
+    }
+}
+)metal";
+
+inline Array project_w13_swiglu_mxfp4_union(const Array& x,
+                                            const Array& w1, const Array& s1,
+                                            const Array& w3, const Array& s3,
+                                            const Array& sorted_w, const Array& table,
+                                            float limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w13_mxfp4_union",
+        {"x", "w1", "s1", "w3", "s3", "sw", "table", "limit_arr"},
+        {"out"}, R"metal(
+const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    const float4 route_weights(sw[hits[h]], sw[hits[h + 1]], sw[hits[h + 2]], sw[hits[h + 3]]);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 4>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+for (; h + 1 < count; h += 2) {
+    const float4 route_weights(sw[hits[h]], sw[hits[h + 1]], 0.0f, 0.0f);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 2>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+if (h < count) {
+    const float4 route_weights(sw[hits[h]], 0.0f, 0.0f, 0.0f);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 1>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+)metal", std::string(kMoeQuantHeader) + kW13Mxfp4UnionHeader);
+    const int rows = sorted_w.shape(0);
+    const int topk = sorted_w.shape(1);
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    return kernel({x, w1, s1, w3, s3, sorted_w, table, Array(limit, mx::float32)},
+                  {{rows, topk, 1, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w1.shape(0))},
+                  {sg * 32, 1, 1},
+                  {{"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"TABLE_STRIDE", kMaxTableStride},
+                   {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array project_w13_swiglu_mxfp4_union_compact(const Array& x,
+                                                    const Array& w1, const Array& s1,
+                                                    const Array& w3, const Array& s3,
+                                                    const Array& sorted_w, const CompactRouteTable& table,
+                                                    float limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w13_mxfp4_union_compact",
+        {"x", "w1", "s1", "w3", "s3", "sw", "meta", "route_hits", "limit_arr"},
+        {"out"}, R"metal(
+const uint base = threadgroup_position_in_grid.z * 3u;
+const uint count = meta[base];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = meta[base + 1u];
+const device uint* hits = route_hits + meta[base + 2u];
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    const float4 route_weights(sw[hits[h]], sw[hits[h + 1]], sw[hits[h + 2]], sw[hits[h + 3]]);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 4>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+for (; h + 1 < count; h += 2) {
+    const float4 route_weights(sw[hits[h]], sw[hits[h + 1]], 0.0f, 0.0f);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 2>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+if (h < count) {
+    const float4 route_weights(sw[hits[h]], 0.0f, 0.0f, 0.0f);
+    dsv41_w13_mxfp4_tile<K_IN, N_OUT, TOPK, RPS, 1>(
+        x, w1, s1, w3, s3, route_weights, hits + h, expert, col, lane, limit_arr, out);
+}
+)metal", std::string(kMoeQuantHeader) + kW13Mxfp4UnionHeader);
+    const int rows = sorted_w.shape(0);
+    const int topk = sorted_w.shape(1);
+    const int k = x.shape(1);
+    const int n = w1.shape(1);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    return kernel({x, w1, s1, w3, s3, sorted_w, table.meta, table.hits, Array(limit, mx::float32)},
+                  {{rows, topk, 1, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, table.meta.shape(0)},
+                  {sg * 32, 1, 1},
+                  {{"K_IN", k}, {"N_OUT", n}, {"TOPK", topk}, {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
 inline constexpr const char* kW2UnionHeader = R"metal(
 template <int BITS, int V, int K, int RPS, int H, bool USE_LUT>
 inline void dsv41_w2_block(const device bfloat* x, const device uint8_t* w,
@@ -802,9 +1121,174 @@ if (h < count) {
                   std::nullopt, false, {})[0];
 }
 
+inline constexpr const char* kW2Mxfp4UnionHeader = R"metal(
+template <int V, int K, int RPS, int H>
+inline void dsv41_w2_mxfp4_block(const device bfloat* x, const device uint8_t* w,
+                                 const device uint8_t* s,
+                                 const thread uint (&inputs)[H], uint k,
+                                 thread float (&acc)[H][RPS]) {
+    constexpr uint W_STRIDE = K / 2;
+    constexpr uint G_STRIDE = K / 32;
+    constexpr int Q_COUNT = V / 4;
+    bfloat4 xv[H][Q_COUNT];
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        const device packed_bfloat4* x4 = (const device packed_bfloat4*)(x + inputs[h] + k);
+        #pragma unroll
+        for (int i = 0; i < Q_COUNT; ++i) {
+            xv[h][i] = bfloat4(x4[i]);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < RPS; ++r) {
+        const float scale = dsv41_decode_e8m0(s[r * G_STRIDE]);
+        ushort q[Q_COUNT];
+        if constexpr (V == 16) {
+            const ushort4 qw = as_type<ushort4>(*(const device packed_uint2*)(w + r * W_STRIDE));
+            q[0] = qw[0]; q[1] = qw[1]; q[2] = qw[2]; q[3] = qw[3];
+        } else {
+            const ushort2 qw = as_type<ushort2>(*(const device uint32_t*)(w + r * W_STRIDE));
+            q[0] = qw[0]; q[1] = qw[1];
+        }
+        float dot[H] = {};
+        #pragma unroll
+        for (int i = 0; i < Q_COUNT; ++i) {
+            const ushort qi = q[i];
+            const float d0 = dsv41_decode_fp4_e2m1(uint8_t(qi));
+            const float d1 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 4));
+            const float d2 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 8));
+            const float d3 = dsv41_decode_fp4_e2m1(uint8_t(qi >> 12));
+            #pragma unroll
+            for (uint h = 0; h < H; ++h) {
+                const float4 xf = float4(xv[h][i]);
+                dot[h] += (xf.x * d0 + xf.y * d1 + xf.z * d2 + xf.w * d3);
+            }
+        }
+        #pragma unroll
+        for (uint h = 0; h < H; ++h) {
+            acc[h][r] += scale * dot[h];
+        }
+    }
+}
+
+template <int V, int K, int N, int RPS, int H>
+inline void dsv41_w2_mxfp4_tile(const device bfloat* x, const device uint32_t* w,
+                                const device uint8_t* s, const device uint* hits,
+                                uint expert, uint col, uint lane, device bfloat* out) {
+    constexpr uint STEP = 32 * V;
+    constexpr uint K_ALIGNED = K / STEP * STEP;
+    const size_t row = size_t(expert) * N + col;
+    const auto* wl = (const device uint8_t*)w + row * (K / 2) + lane * (V / 2);
+    const size_t group = row * (K / 32) + lane / (32 / V);
+    uint routes[H];
+    uint inputs[H];
+    float acc[H][RPS] = {};
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        routes[h] = hits[h];
+        inputs[h] = routes[h] * K + lane * V;
+    }
+    for (uint k = 0; k < K_ALIGNED; k += STEP) {
+        dsv41_w2_mxfp4_block<V, K, RPS, H>(x, wl + (k >> 1), s + group + (k >> 5), inputs, k, acc);
+    }
+    if constexpr (K_ALIGNED < K) {
+        if (lane * V < K - K_ALIGNED) {
+            dsv41_w2_mxfp4_block<V, K, RPS, H>(
+                x, wl + (K_ALIGNED >> 1), s + group + (K_ALIGNED >> 5), inputs, K_ALIGNED, acc);
+        }
+    }
+    #pragma unroll
+    for (uint h = 0; h < H; ++h) {
+        #pragma unroll
+        for (uint r = 0; r < RPS; ++r) {
+            const float value = simd_sum(acc[h][r]);
+            if (lane == 0) out[size_t(routes[h]) * N + col + r] = bfloat(value);
+        }
+    }
+}
+)metal";
+
+inline Array project_w2_mxfp4_union(const Array& wact, const Array& w, const Array& s,
+                                    const Array& table) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w2_mxfp4_union", {"x", "w", "s", "table"}, {"out"}, R"metal(
+const device uint* entry = table + threadgroup_position_in_grid.z * TABLE_STRIDE;
+const uint count = entry[0];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = entry[1];
+const device uint* hits = entry + 2;
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 4>(x, w, s, hits + h, expert, col, lane, out);
+}
+for (; h + 1 < count; h += 2) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 2>(x, w, s, hits + h, expert, col, lane, out);
+}
+if (h < count) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 1>(x, w, s, hits + h, expert, col, lane, out);
+}
+)metal", std::string(kMoeQuantHeader) + kW2Mxfp4UnionHeader);
+    const int rows = wact.shape(0);
+    const int topk = wact.shape(1);
+    const int k = wact.shape(-1);
+    const int n = w.shape(1);
+    const int v = (k % 512 == 0) ? 16 : 8;
+    constexpr int rps = 4;
+    const int sg = (n % (8 * rps) == 0) ? 8 : 4;
+    return kernel({wact, w, s, table}, {{rows, topk, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, std::min(rows * topk, w.shape(0))},
+                  {sg * 32, 1, 1},
+                  {{"V", v}, {"K_IN", k}, {"N_OUT", n},
+                   {"TABLE_STRIDE", kMaxTableStride}, {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array project_w2_mxfp4_union_compact(const Array& wact, const Array& w, const Array& s,
+                                            const CompactRouteTable& table) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_moe_w2_mxfp4_union_compact", {"x", "w", "s", "meta", "route_hits"}, {"out"}, R"metal(
+const uint base = threadgroup_position_in_grid.z * 3u;
+const uint count = meta[base];
+if (count == 0) return;
+const uint col = (threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup) * RPS;
+const uint lane = thread_index_in_simdgroup;
+const uint expert = meta[base + 1u];
+const device uint* hits = route_hits + meta[base + 2u];
+uint h = 0;
+for (; h + 3 < count; h += 4) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 4>(x, w, s, hits + h, expert, col, lane, out);
+}
+for (; h + 1 < count; h += 2) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 2>(x, w, s, hits + h, expert, col, lane, out);
+}
+if (h < count) {
+    dsv41_w2_mxfp4_tile<V, K_IN, N_OUT, RPS, 1>(x, w, s, hits + h, expert, col, lane, out);
+}
+)metal", std::string(kMoeQuantHeader) + kW2Mxfp4UnionHeader);
+    const int rows = wact.shape(0);
+    const int topk = wact.shape(1);
+    const int k = wact.shape(-1);
+    const int n = w.shape(1);
+    const int v = (k % 512 == 0) ? 16 : 8;
+    constexpr int rps = 4;
+    const int sg = (n % (8 * rps) == 0) ? 8 : 4;
+    return kernel({wact, w, s, table.meta, table.hits}, {{rows, topk, n}}, {mx::bfloat16},
+                  {n / (sg * rps) * sg * 32, 1, table.meta.shape(0)},
+                  {sg * 32, 1, 1},
+                  {{"V", v}, {"K_IN", k}, {"N_OUT", n}, {"SG", sg}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
 inline bool has_packed_affine(const Weights& weights, const std::string& key) {
     return !weights.is_iq4_nl(key) && weights.affine(key) && !weights.global_scale(key) &&
            weights.has(key + ".weight") && weights.has(key + ".scales") && weights.has(key + ".biases");
+}
+
+inline bool has_packed_mxfp4(const Weights& weights, const std::string& key) {
+    return !weights.is_iq4_nl(key) && weights.mode(key) == QuantMode::mxfp4 && !weights.global_scale(key) &&
+           !weights.has(key + ".biases") && weights.has(key + ".weight") && weights.has(key + ".scales");
 }
 
 inline bool packed_affine_layout(const Weights& weights, const std::string& key,
@@ -819,11 +1303,31 @@ inline bool packed_affine_layout(const Weights& weights, const std::string& key,
            valid(weights.get(key + ".biases"), mx::bfloat16, affine_shape);
 }
 
-inline std::optional<int> check_layout(const Array& x,
-                                       const Array& sorted_idx,
-                                       const Array& sorted_w,
-                                       const Weights& weights,
-                                       const std::string& ep) {
+inline bool packed_mxfp4_layout(const Weights& weights, const std::string& key,
+                                int experts, int n, int k) {
+    if (k <= 0 || (k % 32) != 0) {
+        return false;
+    }
+    const mx::Shape packed_shape{experts, n, k / 8};
+    const mx::Shape scale_shape{experts, n, k / 32};
+    const auto valid = [](const Array& a, mx::Dtype dtype, const mx::Shape& shape) {
+        return a.dtype() == dtype && a.shape() == shape && a.flags().row_contiguous;
+    };
+    return valid(weights.get(key + ".weight"), mx::uint32, packed_shape) &&
+           valid(weights.get(key + ".scales"), mx::uint8, scale_shape);
+}
+
+struct W13Layout {
+    QuantMode mode;
+    int bits;
+    int group_size;
+};
+
+inline std::optional<W13Layout> check_layout(const Array& x,
+                                             const Array& sorted_idx,
+                                             const Array& sorted_w,
+                                             const Weights& weights,
+                                             const std::string& ep) {
     if (!enabled() || mx::default_device() != mx::Device::gpu) {
         return std::nullopt;
     }
@@ -846,17 +1350,23 @@ inline std::optional<int> check_layout(const Array& x,
 
     const std::string k1 = ep + ".w1";
     const std::string k3 = ep + ".w3";
-    if (!has_packed_affine(weights, k1) || !has_packed_affine(weights, k3)) {
+    const bool is_affine = has_packed_affine(weights, k1) && has_packed_affine(weights, k3);
+    const bool is_mxfp4 = !is_affine && has_packed_mxfp4(weights, k1) && has_packed_mxfp4(weights, k3);
+    if (!is_affine && !is_mxfp4) {
         return std::nullopt;
     }
 
     const auto q1 = weights.quant(k1);
     const auto q3 = weights.quant(k3);
-    if (q1.group_size != 64 || q3.group_size != 64) {
-        return std::nullopt;
-    }
-    if (q1.bits != q3.bits || (q1.bits != 2 && q1.bits != 3)) {
-        return std::nullopt;
+    if (is_affine) {
+        if (q1.group_size != 64 || q3.group_size != 64 ||
+            q1.bits != q3.bits || (q1.bits != 2 && q1.bits != 3)) {
+            return std::nullopt;
+        }
+    } else {
+        if (q1.group_size != 32 || q3.group_size != 32 || q1.bits != 4 || q3.bits != 4) {
+            return std::nullopt;
+        }
     }
 
     const auto& w1_w = weights.get(k1 + ".weight");
@@ -866,12 +1376,21 @@ inline std::optional<int> check_layout(const Array& x,
     const int experts = w1_w.shape(0);
     const int inter = w1_w.shape(1);
     if (experts <= 0 || (w > kSmallMaxRows && experts > kCompactMaxExperts) ||
-        inter < 256 || inter % 256 != 0 ||
-        !packed_affine_layout(weights, k1, experts, inter, k_in, q1.bits) ||
-        !packed_affine_layout(weights, k3, experts, inter, k_in, q3.bits)) {
+        inter < 256 || inter % 256 != 0) {
         return std::nullopt;
     }
-    return q1.bits;
+    if (is_affine) {
+        if (!packed_affine_layout(weights, k1, experts, inter, k_in, q1.bits) ||
+            !packed_affine_layout(weights, k3, experts, inter, k_in, q3.bits)) {
+            return std::nullopt;
+        }
+        return W13Layout{QuantMode::affine, q1.bits, 64};
+    }
+    if (!packed_mxfp4_layout(weights, k1, experts, inter, k_in) ||
+        !packed_mxfp4_layout(weights, k3, experts, inter, k_in)) {
+        return std::nullopt;
+    }
+    return W13Layout{QuantMode::mxfp4, 4, 32};
 }
 
 inline bool moe_lut_enabled() {
@@ -890,8 +1409,8 @@ inline std::optional<Array> project_routed(const Array& x,
                                            const std::string& ep,
                                            float swiglu_limit,
                                            const oqh::Mask* down = nullptr) {
-    const auto w13_bits = check_layout(x, sorted_idx, sorted_w, weights, ep);
-    if (!w13_bits) {
+    const auto w13 = check_layout(x, sorted_idx, sorted_w, weights, ep);
+    if (!w13) {
         return std::nullopt;
     }
     const std::string k1 = ep + ".w1";
@@ -899,48 +1418,78 @@ inline std::optional<Array> project_routed(const Array& x,
     const std::string k2 = ep + ".w2";
     const auto& w1_w = weights.get(k1 + ".weight");
     const auto& w1_s = weights.get(k1 + ".scales");
-    const auto& w1_b = weights.get(k1 + ".biases");
     const auto& w3_w = weights.get(k3 + ".weight");
     const auto& w3_s = weights.get(k3 + ".scales");
-    const auto& w3_b = weights.get(k3 + ".biases");
 
     ++calls;
     const bool use_lut = moe_lut_enabled();
     std::optional<Array> table;
     std::optional<CompactRouteTable> compact_table;
     auto wact = [&] {
+        if (w13->mode == QuantMode::mxfp4) {
+            if (x.shape(0) == 1) {
+                profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w);
+                return project_w13_swiglu_mxfp4_single(
+                    x, w1_w, w1_s, w3_w, w3_s, sorted_idx, sorted_w, swiglu_limit);
+            }
+            if (x.shape(0) <= kSmallMaxRows) {
+                table = expert_union(sorted_idx);
+                profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w, *table);
+                return project_w13_swiglu_mxfp4_union(
+                    x, w1_w, w1_s, w3_w, w3_s, sorted_w, *table, swiglu_limit);
+            }
+            compact_table = expert_union_compact(sorted_idx, w1_w.shape(0));
+            profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w, compact_table->meta, compact_table->hits);
+            return project_w13_swiglu_mxfp4_union_compact(
+                x, w1_w, w1_s, w3_w, w3_s, sorted_w, *compact_table, swiglu_limit);
+        }
+        const auto& w1_b = weights.get(k1 + ".biases");
+        const auto& w3_b = weights.get(k3 + ".biases");
         if (x.shape(0) == 1) {
             profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w);
             return project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
-                                             sorted_idx, sorted_w, *w13_bits, swiglu_limit, use_lut);
+                                             sorted_idx, sorted_w, w13->bits, swiglu_limit, use_lut);
         }
         if (x.shape(0) <= kSmallMaxRows) {
             table = expert_union(sorted_idx);
             profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w, *table);
             return project_w13_swiglu_union(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w, *table,
-                                            *w13_bits, swiglu_limit, use_lut);
+                                            w13->bits, swiglu_limit, use_lut);
         }
         compact_table = expert_union_compact(sorted_idx, w1_w.shape(0));
         profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w, compact_table->meta, compact_table->hits);
         return project_w13_swiglu_union_compact(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_w, *compact_table,
-                                                *w13_bits, swiglu_limit, use_lut);
+                                                w13->bits, swiglu_limit, use_lut);
     }();
     if (down) {
         wact = oqh::fwht(wact, *down);
     }
     profile_eval(ProfilePhase::moe_w13, wact);
     auto output = [&] {
-        if ((table || compact_table) && has_packed_affine(weights, k2)) {
-            const auto q = weights.quant(k2);
-            if (q.group_size == 64 && (q.bits == 2 || q.bits == 3) &&
-                packed_affine_layout(weights, k2, w1_w.shape(0), x.shape(1), wact.shape(-1), q.bits)) {
-                const auto& w2_w = weights.get(k2 + ".weight");
-                const auto& w2_s = weights.get(k2 + ".scales");
-                const auto& w2_b = weights.get(k2 + ".biases");
-                if (table) {
-                    return project_w2_union(wact, w2_w, w2_s, w2_b, *table, q.bits, use_lut);
+        if (table || compact_table) {
+            if (has_packed_affine(weights, k2)) {
+                const auto q = weights.quant(k2);
+                if (q.group_size == 64 && (q.bits == 2 || q.bits == 3) &&
+                    packed_affine_layout(weights, k2, w1_w.shape(0), x.shape(1), wact.shape(-1), q.bits)) {
+                    const auto& w2_w = weights.get(k2 + ".weight");
+                    const auto& w2_s = weights.get(k2 + ".scales");
+                    const auto& w2_b = weights.get(k2 + ".biases");
+                    if (table) {
+                        return project_w2_union(wact, w2_w, w2_s, w2_b, *table, q.bits, use_lut);
+                    }
+                    return project_w2_union_compact(wact, w2_w, w2_s, w2_b, *compact_table, q.bits, use_lut);
                 }
-                return project_w2_union_compact(wact, w2_w, w2_s, w2_b, *compact_table, q.bits, use_lut);
+            } else if (has_packed_mxfp4(weights, k2)) {
+                const auto q = weights.quant(k2);
+                if (q.group_size == 32 && q.bits == 4 &&
+                    packed_mxfp4_layout(weights, k2, w1_w.shape(0), x.shape(1), wact.shape(-1))) {
+                    const auto& w2_w = weights.get(k2 + ".weight");
+                    const auto& w2_s = weights.get(k2 + ".scales");
+                    if (table) {
+                        return project_w2_mxfp4_union(wact, w2_w, w2_s, *table);
+                    }
+                    return project_w2_mxfp4_union_compact(wact, w2_w, w2_s, *compact_table);
+                }
             }
         }
         return mx::squeeze(weights.expert(wact, sorted_idx, k2), 2);

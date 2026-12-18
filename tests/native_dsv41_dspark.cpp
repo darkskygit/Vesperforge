@@ -11,6 +11,7 @@
 #include "sampling_readout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -1604,6 +1605,137 @@ void test_dspark_markov_fused_zero_ulp_parity() {
             "fused markov NaN on tail row must clear ok flag and emit next_tok=0");
 }
 
+void test_dspark_mxfp4_moe_zero_ulp_parity() {
+    std::printf("[13/13] DSpark MXFP4 routed experts fused union (W=1..4, prewarm) 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config();
+    cfg.hidden_size = 512;
+    cfg.moe_inter_dim = 256;
+    cfg.dspark_n_routed_experts = 16;
+    cfg.dspark_num_experts_per_tok = 3;
+    cfg.validate();
+
+    Model model = build_mini_dspark_model(cfg, 913u);
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string ep = model.dspark_stage_key(s) + ".ffn.experts";
+        for (const char* proj : {".w1", ".w3", ".w2"}) {
+            const std::string key = ep + proj;
+            const auto& bf = model.weights.get(key + ".weight");
+            auto q = mx::quantize(bf, 32, 4, "mxfp4");
+            mx::eval(q);
+            model.weights.tensors.insert_or_assign(key + ".weight", mx::contiguous(q[0]));
+            model.weights.tensors.insert_or_assign(key + ".scales", mx::contiguous(q[1]));
+            model.weights.overrides.insert_or_assign(key, Quant{32, 4});
+            model.weights.modes.insert_or_assign(key, QuantMode::mxfp4);
+        }
+    }
+
+    // Verify prewarm_decode compiles MXFP4 fused MoE roots without leaking GPU memory or mutating counters.
+    mx::synchronize();
+    mx::clear_cache();
+    setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+    const auto off_stats = prewarm_decode(model);
+    unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t active_before = mx::get_active_memory();
+    const uint64_t saved_calls = moe_fused::calls;
+    moe_fused::calls = 41u;
+    const auto stats = prewarm_decode(model);
+    const size_t active_after = mx::get_active_memory();
+    require(stats.dispatches > off_stats.dispatches,
+            "DSpark MXFP4 prewarm_decode must add fused MXFP4 MoE dispatches over baseline");
+    require(moe_fused::calls == 41u, "DSpark MXFP4 prewarm_decode must restore moe_fused::calls");
+    require(active_after <= active_before, "DSpark MXFP4 prewarm_decode must not leak GPU memory");
+    moe_fused::calls = saved_calls;
+
+    std::vector<Session> sessions;
+    for (int i = 0; i < 4; ++i) {
+        sessions.emplace_back(cfg);
+        std::vector<int32_t> prompt(6 + i);
+        for (size_t j = 0; j < prompt.size(); ++j) {
+            prompt[j] = static_cast<int32_t>((i * 23 + static_cast<int>(j) * 11 + 3) % cfg.vocab_size);
+        }
+        PrefillSegment seg{prompt, {}, true, false, false};
+        std::vector<Session*> sess_ptrs{&sessions.back()};
+        std::vector<Array> out_logits;
+        forward_prefill_cohort(model, sess_ptrs, {seg}, nullptr, vf::precision::exact, false, out_logits);
+    }
+
+    auto assert_proposal_eq = [](const DsparkProposal& got, const DsparkProposal& ref, const std::string& label) {
+        require(got.draft_tokens == ref.draft_tokens, label + " draft_tokens mismatch");
+        require(!ref.confidence_logits.empty(), label + " confidence_logits empty");
+        require(got.confidence_logits.size() == ref.confidence_logits.size(), label + " conf size mismatch");
+        for (size_t j = 0; j < ref.confidence_logits.size(); ++j) {
+            require(std::bit_cast<uint32_t>(got.confidence_logits[j]) ==
+                    std::bit_cast<uint32_t>(ref.confidence_logits[j]),
+                    label + " confidence_logits bit mismatch");
+        }
+    };
+
+    // W=1 single-session propose (R=5: [anchor, 4x noise]).
+    unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+    const uint64_t w1_before = moe_fused::calls;
+    const auto w1_fused = forward_dspark_propose(model, sessions[0], 19u, 5, 0.0f, true, false, true);
+    require(w1_fused.raw_block_size == 5, "DSpark MXFP4 W=1 propose must run a 5-row block");
+    require(moe_fused::calls == w1_before + static_cast<uint64_t>(cfg.dspark_num_stages),
+            "DSpark MXFP4 W=1 propose must invoke fused MoE on all 3 stages");
+    setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+    const uint64_t w1_off = moe_fused::calls;
+    const auto w1_stock = forward_dspark_propose(model, sessions[0], 19u, 5, 0.0f, true, false, true);
+    unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+    require(moe_fused::calls == w1_off, "VESPERFORGE_DSV41_MOE_FUSED=0 must bypass fused MoE");
+    assert_proposal_eq(w1_fused, w1_stock, "DSpark MXFP4 W=1");
+
+    auto check_batch_group = [&](const std::vector<DsparkProposeLane>& all_lanes,
+                                 const std::array<int, 4>& expected_total_rows,
+                                 const std::string& group_name) {
+        for (int width = 1; width <= 4; ++width) {
+            std::vector<DsparkProposeLane> lanes(all_lanes.begin(), all_lanes.begin() + width);
+            unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+            const uint64_t before = moe_fused::calls;
+            const auto got_batch = forward_dspark_propose_batch(model, lanes, 0.0f, true, false, true);
+            require(moe_fused::calls == before + static_cast<uint64_t>(cfg.dspark_num_stages),
+                    group_name + " W=" + std::to_string(width) + " batch must invoke fused MoE on all 3 stages");
+            setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+            const auto ref_batch = forward_dspark_propose_batch(model, lanes, 0.0f, true, false, true);
+            unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+            require(got_batch.size() == ref_batch.size(), group_name + " batch size mismatch");
+            int total_rows = 0;
+            for (size_t i = 0; i < ref_batch.size(); ++i) {
+                require(got_batch[i].raw_block_size == std::min(cfg.dspark_block_size, lanes[i].max_drafts),
+                        group_name + " W=" + std::to_string(width) + " lane " + std::to_string(i) + " raw_block_size mismatch");
+                total_rows += got_batch[i].raw_block_size;
+                assert_proposal_eq(got_batch[i], ref_batch[i],
+                                   group_name + " W=" + std::to_string(width) + " lane " + std::to_string(i));
+            }
+            require(total_rows == expected_total_rows[static_cast<size_t>(width - 1)],
+                    group_name + " W=" + std::to_string(width) + " total_rows mismatch");
+        }
+    };
+
+    // Ragged W=1..4 cohort propose_batch exercising R=4, 6, 9, 13 on the small union path.
+    check_batch_group(
+        {
+            {&sessions[0], 11u, 4},
+            {&sessions[1], 29u, 2},
+            {&sessions[2], 43u, 3},
+            {&sessions[3], 61u, 4},
+        },
+        {4, 6, 9, 13},
+        "DSpark MXFP4 ragged");
+
+    // Full-block W=1..4 cohort propose_batch exercising R=5, 10, 15, 20 including W=4 compact union.
+    check_batch_group(
+        {
+            {&sessions[0], 11u, 5},
+            {&sessions[1], 29u, 5},
+            {&sessions[2], 43u, 5},
+            {&sessions[3], 61u, 5},
+        },
+        {5, 10, 15, 20},
+        "DSpark MXFP4 full");
+}
+
 }  // namespace
 
 int main() {
@@ -1622,6 +1754,7 @@ int main() {
         test_batched_dspark_cohort_verify_and_rollback();
         test_dspark_woa8_zero_ulp_parity();
         test_dspark_markov_fused_zero_ulp_parity();
+        test_dspark_mxfp4_moe_zero_ulp_parity();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
