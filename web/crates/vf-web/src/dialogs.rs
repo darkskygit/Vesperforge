@@ -595,7 +595,8 @@ pub(crate) fn render_security_dialog(
         QueuedSecurityDialog::Trust(t) => match &t.apply_state {
             TrustApplyState::Error { stage, message } => {
                 let text = format!("Reload failed at {stage}: {message}");
-                let lines = measurer.wrap_lines(&text, inner_w, sm.size, false);
+                let lines =
+                    measurer.wrap_lines_weighted(&text, inner_w, sm.size, false, FontWeight::Medium);
                 if lines.is_empty() { vec![text] } else { lines }
             }
             _ => Vec::new(),
@@ -2421,5 +2422,104 @@ mod geometry_tests {
         assert_eq!(joined, "Reload failed at restart: the worker exited with code 1");
         let last_y = lines.last().unwrap().0;
         assert!((approve.y - (last_y + 16.0) - 8.0).abs() < 0.01, "8px gap below last wrapped error line");
+    }
+}
+
+#[cfg(test)]
+mod wrap_weight_tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+
+    #[test]
+    fn trust_reload_error_wraps_using_medium_font_weight_metrics() {
+        struct WiderMediumMeasurer;
+        impl TextMeasurer for WiderMediumMeasurer {
+            fn measure_weighted(
+                &self,
+                text: &str,
+                size_px: f32,
+                _mono: bool,
+                weight: FontWeight,
+            ) -> f32 {
+                let factor = match weight {
+                    FontWeight::Medium => 0.9,
+                    _ => 0.5,
+                };
+                text.chars().count() as f32 * size_px * factor
+            }
+        }
+
+        let theme = ThemeTokenStore::default();
+        let mut queue = SecurityDialogQueue::default();
+        queue.enqueue_trust(
+            TrustRequest {
+                plugin_id: "demo-plugin".to_owned(),
+                content_hash: "abc123".to_owned(),
+                manifest_path: ".vf/plugins/demo-plugin/manifest.toml".to_owned(),
+                tier: PluginTier::B,
+                capabilities: Vec::new(),
+                permissions: Vec::new(),
+                sandbox_summary: "Runs in a worker.".to_owned(),
+                previous_trust: None,
+            },
+            1000,
+            None,
+        );
+        if let Some(active) = queue.active.as_mut()
+            && let QueuedSecurityDialog::Trust(trust) = &mut active.payload
+        {
+            trust.apply_state = TrustApplyState::Error {
+                stage: "manifest".to_owned(),
+                message: "could not parse .vf/plugins/demo-plugin/manifest.toml".to_owned(),
+            };
+        }
+
+        let measurer = WiderMediumMeasurer;
+        let mut scene = SceneBuilder::new(560.0, 640.0, 2.0);
+        let mut plates = crate::ui::surface::Plates::default();
+        render_security_dialog(
+            &mut queue,
+            560.0,
+            640.0,
+            2000,
+            true,
+            false,
+            &theme,
+            ThemeMode::Light,
+            &measurer,
+            crate::ui::Keycaps::default(),
+            &mut scene,
+            &mut plates,
+        );
+        let frame = scene.finish();
+        let err_lines: Vec<(&str, f32)> = frame
+            .commands
+            .iter()
+            .chain(frame.overlay.iter())
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text {
+                    text,
+                    weight,
+                    max_width,
+                    ..
+                } if *weight == FontWeight::Medium as u16
+                    && (text.contains("Reload failed") || text.contains("manifest.toml")) =>
+                {
+                    Some((text.as_str(), max_width.unwrap_or(f32::INFINITY)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            err_lines.len() >= 2,
+            "medium-weight metrics should wrap long error line: {err_lines:?}"
+        );
+        for (line, max_w) in err_lines {
+            let measured = measurer.measure_weighted(line, 12.0, false, FontWeight::Medium);
+            assert!(
+                measured <= max_w + 0.01,
+                "wrapped line {line:?} width {measured} exceeds max_width {max_w}"
+            );
+        }
     }
 }

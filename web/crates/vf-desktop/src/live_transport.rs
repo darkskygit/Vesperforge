@@ -75,6 +75,51 @@ struct HttpOutcome {
 }
 type HttpSettle = Box<dyn FnOnce(&mut LiveTransport, &mut VfWebApp, HttpOutcome) -> bool + Send>;
 
+/// Routing decision for `ClientIntent::NavigateUrl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigateAction {
+    SetSafeMode(bool),
+    PromptSignIn,
+    OpenRecoveryInBrowser,
+    OpenExternalUrl(String),
+    Ignore,
+}
+
+/// Classifies a `ClientIntent::NavigateUrl` target for the native desktop shell.
+pub fn classify_navigate_url(url: &str, auth_required: bool) -> NavigateAction {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return NavigateAction::Ignore;
+    }
+    let clean = trimmed.split('#').next().unwrap_or("");
+    let (path, query) = match clean.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (clean, None),
+    };
+    let has_safe_param = query.is_some_and(|q| q.split('&').any(|pair| pair == "safe=1"));
+    if path == "/" {
+        return NavigateAction::SetSafeMode(has_safe_param);
+    }
+    if path == "/recovery" {
+        return if auth_required {
+            NavigateAction::PromptSignIn
+        } else {
+            NavigateAction::OpenRecoveryInBrowser
+        };
+    }
+    if has_safe_param && path.starts_with('/') {
+        return NavigateAction::SetSafeMode(true);
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return NavigateAction::OpenExternalUrl(trimmed.to_owned());
+    }
+    NavigateAction::Ignore
+}
+
 /// Native desktop side effect produced by `LiveTransport` for the window shell to execute.
 #[derive(Debug)]
 pub enum HostEffect {
@@ -101,6 +146,12 @@ pub enum HostEffect {
     OpenTarget {
         target_kind: String,
         target: String,
+    },
+    PromptSignIn {
+        base_url: String,
+    },
+    ClearBearerToken {
+        base_url: String,
     },
     SetNotifyAway {
         enabled: bool,
@@ -261,6 +312,7 @@ struct SeqCounters {
 pub struct LiveTransport {
     base_url: String,
     bearer_token: Option<String>,
+    default_cwd: Option<String>,
     ui_state_path: Option<PathBuf>,
     ui_state: DesktopUiState,
     notify: Arc<dyn Fn(TransportEvent) + Send + Sync>,
@@ -445,6 +497,7 @@ impl LiveTransport {
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
             bearer_token,
+            default_cwd: None,
             ui_state_path,
             ui_state,
             notify,
@@ -697,7 +750,41 @@ impl LiveTransport {
             let _ = w.join();
         }
     }
+    /// Updates the bearer token, clears cached image fetch failures, and reconnects.
+    pub fn set_bearer_token(&mut self, app: &mut VfWebApp, token: Option<String>) {
+        self.bearer_token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        self.failed_images.clear();
+        self.reload_current_or_boot(app);
+    }
+
+    fn reload_current_or_boot(&mut self, app: &mut VfWebApp) {
+        match self.connection_target.clone() {
+            Some(ConnectionTarget::Branch { session, branch }) => {
+                self.load_branch_snapshot(app, &session, &branch, None, false);
+                let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+            }
+            Some(ConnectionTarget::Team { team }) => {
+                self.open_team(app, team);
+                let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+            }
+            None => {
+                self.flush_drafts(app, true);
+                let cwd = self.default_cwd.clone();
+                self.boot(app, cwd.as_deref());
+            }
+        }
+    }
+
     pub fn boot(&mut self, app: &mut VfWebApp, default_cwd: Option<&str>) {
+        if let Some(cwd) = default_cwd {
+            self.default_cwd = Some(cwd.to_owned());
+        }
         if self
             .ui_state
             .apply_draft_writes(&app.load_drafts(self.ui_state.draft_entries()))
@@ -2955,7 +3042,6 @@ impl LiveTransport {
             ),
             ClientIntent::SignOut => {
                 self.flush_drafts(app, true);
-                self.require_sign_in(app, g);
                 self.request_http(
                     self.address_generation,
                     FenceScope::Generation,
@@ -2968,6 +3054,11 @@ impl LiveTransport {
                     None,
                     Box::new(|_, _, _| false),
                 );
+                self.bearer_token = None;
+                self.pending_effects.push(HostEffect::ClearBearerToken {
+                    base_url: self.base_url.clone(),
+                });
+                self.require_sign_in(app, g);
             }
             ClientIntent::SaveCollapsedGroups { groups } => {
                 self.ui_state.collapsed_groups = groups;
@@ -3080,6 +3171,44 @@ impl LiveTransport {
                     target_kind,
                     target,
                 });
+            }
+            ClientIntent::NavigateUrl { url } => {
+                let auth_required = matches!(app.state.connection, ConnectionStatus::AuthRequired);
+                match classify_navigate_url(&url, auth_required) {
+                    NavigateAction::SetSafeMode(enabled) => {
+                        app.state.safe_mode = enabled;
+                        app.host_menu_open = false;
+                        app.command_palette_open = false;
+                        app.close_tree();
+                        if enabled
+                            && matches!(
+                                app.right_stage,
+                                vf_web::inspector::RightStageMode::PluginPanel { .. }
+                            )
+                        {
+                            app.right_stage = vf_web::inspector::RightStageMode::Closed;
+                        }
+                        self.reload_current_or_boot(app);
+                    }
+                    NavigateAction::PromptSignIn => {
+                        self.pending_effects.push(HostEffect::PromptSignIn {
+                            base_url: self.base_url.clone(),
+                        });
+                    }
+                    NavigateAction::OpenRecoveryInBrowser => {
+                        self.pending_effects.push(HostEffect::OpenTarget {
+                            target_kind: "url".to_owned(),
+                            target: format!("{}/recovery", self.base_url),
+                        });
+                    }
+                    NavigateAction::OpenExternalUrl(ext) => {
+                        self.pending_effects.push(HostEffect::OpenTarget {
+                            target_kind: "url".to_owned(),
+                            target: ext,
+                        });
+                    }
+                    NavigateAction::Ignore => {}
+                }
             }
             _ => {}
         }
@@ -4004,6 +4133,9 @@ mod tests {
         fail_next_blob_posts: usize,
         empty_hash_next_blob_posts: usize,
         blob_gets: usize,
+        required_token: Option<String>,
+        logout_auth_headers: Vec<Option<String>>,
+        request_auth_headers: Vec<(String, Option<String>)>,
     }
 
     fn sse_chunk(payload: &str) -> String {
@@ -4036,6 +4168,9 @@ mod tests {
                 fail_next_blob_posts: 0,
                 empty_hash_next_blob_posts: 0,
                 blob_gets: 0,
+                required_token: None,
+                logout_auth_headers: Vec::new(),
+                request_auth_headers: Vec::new(),
             }
         }
 
@@ -4107,10 +4242,11 @@ mod tests {
         }
         let mut parts = req_line.split_whitespace();
         let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        let (mut content_len, mut last_event_id, mut content_type) = (
+        let (mut content_len, mut last_event_id, mut content_type, mut auth_header) = (
             0usize,
             None::<String>,
             "application/octet-stream".to_owned(),
+            None::<String>,
         );
         loop {
             let mut line = String::new();
@@ -4131,6 +4267,9 @@ mod tests {
                 if k.eq_ignore_ascii_case("content-type") {
                     content_type = v.trim().to_owned();
                 }
+                if k.eq_ignore_ascii_case("authorization") {
+                    auth_header = Some(v.trim().to_owned());
+                }
             }
         }
         let mut body = vec![0u8; content_len];
@@ -4138,6 +4277,26 @@ mod tests {
             return;
         }
         let mut sock = reader.into_inner();
+        if method == "POST" && path == "/auth/logout?app=true" {
+            if let Ok(mut g) = state.lock() {
+                g.logout_auth_headers.push(auth_header);
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        if let Ok(mut g) = state.lock() {
+            g.request_auth_headers
+                .push((path.to_owned(), auth_header.clone()));
+        }
+        let unauthorized = state.lock().ok().is_some_and(|s| {
+            s.required_token
+                .as_deref()
+                .is_some_and(|tok| auth_header.as_deref() != Some(format!("Bearer {tok}").as_str()))
+        });
+        if unauthorized {
+            let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
         let send_json = |s: &mut TcpStream, j: &str| {
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{j}",
@@ -5105,5 +5264,406 @@ mod tests {
         assert!(!client.has_loaded_image(&sample_hash, true));
 
         client.shutdown();
+    }
+
+    #[test]
+    fn classify_navigate_url_routes_safe_mode_recovery_and_external() {
+        assert_eq!(
+            super::classify_navigate_url("/?safe=1", false),
+            super::NavigateAction::SetSafeMode(true)
+        );
+        assert_eq!(
+            super::classify_navigate_url("/?foo=1&safe=1", false),
+            super::NavigateAction::SetSafeMode(true)
+        );
+        assert_eq!(
+            super::classify_navigate_url("/", false),
+            super::NavigateAction::SetSafeMode(false)
+        );
+        assert_eq!(
+            super::classify_navigate_url("/?foo=bar", false),
+            super::NavigateAction::SetSafeMode(false)
+        );
+        assert_eq!(
+            super::classify_navigate_url("/recovery", true),
+            super::NavigateAction::PromptSignIn
+        );
+        assert_eq!(
+            super::classify_navigate_url("/recovery", false),
+            super::NavigateAction::OpenRecoveryInBrowser
+        );
+        assert_eq!(
+            super::classify_navigate_url("https://example.com/docs", false),
+            super::NavigateAction::OpenExternalUrl("https://example.com/docs".to_owned())
+        );
+        assert_eq!(
+            super::classify_navigate_url("javascript:alert(1)", false),
+            super::NavigateAction::Ignore
+        );
+        assert_eq!(
+            super::classify_navigate_url("/?safe=1#top", false),
+            super::NavigateAction::SetSafeMode(true)
+        );
+        assert_eq!(
+            super::classify_navigate_url("/recovery#login", true),
+            super::NavigateAction::PromptSignIn
+        );
+        assert_eq!(
+            super::classify_navigate_url("/recovery#login", false),
+            super::NavigateAction::OpenRecoveryInBrowser
+        );
+        assert_eq!(
+            super::classify_navigate_url("   ", false),
+            super::NavigateAction::Ignore
+        );
+    }
+
+    #[test]
+    fn sign_out_sends_bearer_logout_clears_keychain_and_drops_token() {
+        let (base_url, harness) = spawn_loopback_harness(false);
+        if let Ok(mut g) = harness.lock() {
+            g.required_token = Some("secret-token".to_owned());
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut client = LiveTransport::new(
+            base_url.clone(),
+            Some("secret-token".to_owned()),
+            None,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+
+        client.open_branch(&mut app, "sess-1", "main");
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        client.execute_intents(&mut app, vec![ClientIntent::SignOut]);
+        assert!(matches!(
+            app.state.connection,
+            ConnectionStatus::AuthRequired
+        ));
+        let effects = client.take_host_effects();
+        assert!(effects.iter().any(|eff| matches!(
+            eff,
+            HostEffect::ClearBearerToken { base_url: url } if url == &base_url
+        )));
+
+        // Wait until the logout POST reaches the harness with the prior Bearer header.
+        pump_until(&rx, &mut client, &mut app, |_, _| {
+            harness
+                .lock()
+                .ok()
+                .is_some_and(|g| !g.logout_auth_headers.is_empty())
+        });
+        let logout_headers = harness
+            .lock()
+            .map(|g| g.logout_auth_headers.clone())
+            .unwrap_or_default();
+        assert_eq!(logout_headers, vec![Some("Bearer secret-token".to_owned())]);
+
+        // Subsequent requests after SignOut on a distinct session must not carry the old token.
+        client.open_branch(&mut app, "sess-2", "main");
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::AuthRequired)
+                && harness.lock().ok().is_some_and(|g| {
+                    g.request_auth_headers
+                        .iter()
+                        .any(|(p, _)| p.starts_with("/v1/sessions/sess-2/"))
+                })
+        });
+        let follow_headers: Vec<Option<String>> = harness
+            .lock()
+            .map(|g| {
+                g.request_auth_headers
+                    .iter()
+                    .filter(|(p, _)| p.starts_with("/v1/sessions/sess-2/"))
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(!follow_headers.is_empty());
+        assert!(follow_headers.iter().all(Option::is_none));
+
+        client.shutdown();
+    }
+
+    #[test]
+    fn auth_401_then_set_bearer_token_recovers_to_200_and_clears_failed_images() {
+        let (base_url, harness) = spawn_loopback_harness(false);
+        if let Ok(mut g) = harness.lock() {
+            g.required_token = Some("secret-token".to_owned());
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut client = LiveTransport::new(
+            base_url.clone(),
+            None,
+            None,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        client.failed_images.insert("deadbeef".repeat(8));
+
+        client.open_branch(&mut app, "sess-1", "main");
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::AuthRequired)
+        });
+
+        client.execute_intents(
+            &mut app,
+            vec![ClientIntent::NavigateUrl {
+                url: "/recovery".to_owned(),
+            }],
+        );
+        let effects = client.take_host_effects();
+        assert!(effects.iter().any(|eff| matches!(
+            eff,
+            HostEffect::PromptSignIn { base_url: url } if url == &base_url
+        )));
+
+        client.set_bearer_token(&mut app, Some("secret-token".to_owned()));
+        assert!(client.failed_images.is_empty());
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        // Safe mode toggle updates app.state.safe_mode and reconnects cleanly.
+        client.execute_intents(
+            &mut app,
+            vec![ClientIntent::NavigateUrl {
+                url: "/?safe=1".to_owned(),
+            }],
+        );
+        assert!(app.state.safe_mode);
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        client.execute_intents(
+            &mut app,
+            vec![ClientIntent::NavigateUrl {
+                url: "/".to_owned(),
+            }],
+        );
+        assert!(!app.state.safe_mode);
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        client.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_harness_daemon_auth_401_token_recovery_coexistence_and_persistence() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use crate::http_sse::HttpRequest;
+
+        let Some(bin) = std::env::var_os("VESPERFORGE_HARNESS_BIN")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+        else {
+            return;
+        };
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let root_dir = std::env::temp_dir().join(format!(
+            "vf-real-auth-daemon-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let data_dir = root_dir.join("data");
+        let ws_dir = root_dir.join("ws");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&ws_dir);
+        let ws_str = ws_dir.to_string_lossy().into_owned();
+        let secret = "vf-test-bearer-token-m2";
+        let info = match crate::endpoint::spawn_and_wait_service_daemon(
+            &bin,
+            &data_dir,
+            Some("127.0.0.1:0"),
+            &[("VF_HARNESS_TOKEN", secret)],
+            Some(secret),
+        ) {
+            Ok(info) => info,
+            Err(err) => panic!("failed to spawn authenticated real harness daemon: {err}"),
+        };
+        assert!(info.auth_required);
+        assert_eq!(
+            info.write_lock_protocol,
+            crate::endpoint::WRITE_LOCK_PROTOCOL
+        );
+        if let Ok(meta) = std::fs::metadata(data_dir.join("locks").join("serve.json")) {
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        }
+
+        struct DaemonGuard {
+            pid: u32,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for DaemonGuard {
+            fn drop(&mut self) {
+                if self.pid > 1 {
+                    unsafe {
+                        libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _guard = DaemonGuard {
+            pid: info.pid,
+            dir: root_dir,
+        };
+
+        let base_url = info.listen_url.clone();
+        let (tx, rx) = mpsc::channel();
+        let mut desktop = LiveTransport::new(
+            base_url.clone(),
+            None,
+            None,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+
+        // Unauthenticated desktop boot receives 401 and transitions to AuthRequired.
+        desktop.boot(&mut app, Some(&ws_str));
+        pump_until(&rx, &mut desktop, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::AuthRequired)
+        });
+        desktop.execute_intents(
+            &mut app,
+            vec![ClientIntent::NavigateUrl {
+                url: "/recovery".to_owned(),
+            }],
+        );
+        assert!(
+            desktop
+                .take_host_effects()
+                .iter()
+                .any(|eff| matches!(eff, HostEffect::PromptSignIn { .. }))
+        );
+
+        // Injecting the bearer token recovers to 200 Connected and preserves default_cwd.
+        desktop.set_bearer_token(&mut app, Some(secret.to_owned()));
+        assert_eq!(desktop.default_cwd.as_deref(), Some(ws_str.as_str()));
+        pump_until(&rx, &mut desktop, &mut app, |a, _| {
+            a.state.session.is_some() && matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        let sid = app
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .unwrap_or_default();
+        assert!(!sid.is_empty());
+
+        // Simulated Web HTTP client coexists on the same authenticated serve.json endpoint.
+        let auth_hdr = ("Authorization".to_owned(), format!("Bearer {secret}"));
+        let unauth_resp = crate::http_sse::http_request(&HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{base_url}/v1/sessions/{sid}/branches/main"),
+            headers: Vec::new(),
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        });
+        assert!(unauth_resp.as_ref().is_ok_and(|r| r.status == 401));
+
+        let web_branch = crate::http_sse::http_request(&HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{base_url}/v1/sessions/{sid}/branches/main"),
+            headers: vec![auth_hdr.clone()],
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        });
+        assert!(web_branch.as_ref().is_ok_and(|r| r.status == 200));
+
+        // Blob upload from Web client is readable by Desktop over the same authenticated server.
+        let blob_bytes = b"desktop-web-coexistence-blob".to_vec();
+        let blob_post = crate::http_sse::http_request(&HttpRequest {
+            method: "POST".to_owned(),
+            url: format!("{base_url}/blob"),
+            headers: vec![
+                auth_hdr.clone(),
+                (
+                    "Content-Type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                ),
+            ],
+            body: Some(blob_bytes.clone()),
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        });
+        let Ok(blob_resp) = blob_post else {
+            panic!("POST /blob failed");
+        };
+        assert_eq!(blob_resp.status, 200);
+        let blob_json: Value = serde_json::from_slice(&blob_resp.body).unwrap_or(Value::Null);
+        let blob_hash = blob_json
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!blob_hash.is_empty());
+
+        let blob_get = crate::http_sse::http_request(&HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{base_url}/blob/{blob_hash}"),
+            headers: vec![auth_hdr.clone()],
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        });
+        assert!(
+            blob_get
+                .as_ref()
+                .is_ok_and(|r| r.status == 200 && r.body == blob_bytes)
+        );
+
+        // Command submitted by Desktop updates state visible to the Web HTTP client.
+        let seq_before = app.state.last_seq;
+        desktop.execute_intents(
+            &mut app,
+            vec![ClientIntent::SetContextConfig {
+                session_uid: sid.clone(),
+                branch_id: "main".to_owned(),
+                limits: vf_web::state::PathContextLimits::default(),
+                op_id: "op-coexist-1".to_owned(),
+            }],
+        );
+        pump_until(&rx, &mut desktop, &mut app, |a, _| {
+            a.state.last_seq > seq_before
+        });
+        let web_after = crate::http_sse::http_request(&HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("{base_url}/v1/sessions/{sid}/branches/main"),
+            headers: vec![auth_hdr],
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        });
+        let Ok(web_after_resp) = web_after else {
+            panic!("GET branch after command failed");
+        };
+        assert_eq!(web_after_resp.status, 200);
+        let web_snap: Value = serde_json::from_slice(&web_after_resp.body).unwrap_or(Value::Null);
+        let web_seq = web_snap
+            .get("last_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert!(web_seq >= app.state.last_seq);
+
+        // Shutting down the Desktop client leaves the background serve daemon alive.
+        desktop.shutdown();
+        let alive = unsafe { libc::kill(info.pid as libc::pid_t, 0) };
+        assert_eq!(alive, 0);
     }
 }

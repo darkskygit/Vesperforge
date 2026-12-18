@@ -10,6 +10,7 @@ pub mod file_drop;
 pub mod http_sse;
 pub mod image_io;
 pub mod ime;
+pub mod keychain;
 pub mod live_transport;
 pub mod macos_menu;
 pub mod notifications;

@@ -30,6 +30,7 @@ use crate::file_drop::{self, DropAction};
 use crate::headless::HeadlessSurface;
 use crate::image_io;
 use crate::ime::{AnchorOverlay, ImeHostOp, KeyMods, TextInputHost};
+use crate::keychain;
 use crate::live_transport::{
     HostEffect, LiveTransport, MAX_BLOB_BYTES, PendingUploadFile, TransportEvent,
 };
@@ -117,6 +118,12 @@ impl ActiveTransport {
         }
     }
 
+    fn set_bearer_token(&mut self, app: &mut VfWebApp, token: Option<String>) {
+        if let Self::Live(live) = self {
+            live.set_bearer_token(app, token);
+        }
+    }
+
     fn take_host_effects(&mut self) -> Vec<HostEffect> {
         match self {
             Self::Offline(_) => Vec::new(),
@@ -191,6 +198,29 @@ impl FrameSchedule {
             },
         }
     }
+
+    /// Plans the event-loop wait policy while forcing idle `Wait` whenever the window is hidden.
+    pub fn plan_for_visibility(window_visible: bool, next_timer_ms: Option<u64>) -> Self {
+        if !window_visible {
+            Self {
+                action: ScheduleAction::Wait,
+                redraw_requested: false,
+            }
+        } else {
+            Self::plan(next_timer_ms)
+        }
+    }
+}
+
+/// Returns `Some(hidden)` only when the effective hidden state changes so `UiEvent::Visibility`
+/// is emitted idempotently without clobbering away marks or issuing duplicate refreshes.
+pub fn next_app_visibility_event(
+    window_visible: bool,
+    window_focused: bool,
+    prev_hidden: bool,
+) -> Option<bool> {
+    let hidden = !window_visible || !window_focused;
+    (hidden != prev_hidden).then_some(hidden)
 }
 
 /// Maps all five `CursorKind` variants to native `winit` cursor icons.
@@ -376,7 +406,9 @@ struct DesktopApp {
     transport: ActiveTransport,
     dark: bool,
     font_scale: f32,
+    window_visible: bool,
     window_focused: bool,
+    app_hidden: bool,
     notify_when_away: bool,
     last_dock_badge: Option<String>,
     shortcut_dedup: ShortcutDedup,
@@ -475,7 +507,9 @@ impl DesktopApp {
             transport,
             dark,
             font_scale,
+            window_visible: true,
             window_focused: true,
+            app_hidden: false,
             notify_when_away: saved_notify_away,
             last_dock_badge: None,
             shortcut_dedup: ShortcutDedup::default(),
@@ -609,6 +643,20 @@ impl DesktopApp {
                         if let Err(err) = file_drop::open_target_native(&target_kind, &target) {
                             self.push_toast(&err, ToastTone::Danger);
                         }
+                    }
+                    HostEffect::PromptSignIn { base_url } => {
+                        let entered = keychain::prompt_bearer_token(&base_url);
+                        self.modifiers = ModifiersState::default();
+                        if let Some(token) = entered {
+                            if let Err(err) = keychain::save_bearer_token(&base_url, &token) {
+                                self.push_toast(&err, ToastTone::Default);
+                            }
+                            self.transport.set_bearer_token(&mut self.app, Some(token));
+                            self.dirty = true;
+                        }
+                    }
+                    HostEffect::ClearBearerToken { base_url } => {
+                        keychain::delete_bearer_token(&base_url);
                     }
                     HostEffect::SetNotifyAway { enabled } => {
                         self.notify_when_away = enabled;
@@ -961,6 +1009,9 @@ impl DesktopApp {
     }
 
     fn render_now(&mut self, sync_transaction: bool) {
+        if !self.window_visible {
+            return;
+        }
         let (Some(window), Some(layer)) = (self.window.clone(), self.layer.clone()) else {
             return;
         };
@@ -1008,10 +1059,11 @@ impl DesktopApp {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.next_deadline = match FrameSchedule::plan(combined_ms).action {
-            ScheduleAction::Wait => None,
-            ScheduleAction::WaitUntilMs(ms) => Some(Instant::now() + Duration::from_millis(ms)),
-        };
+        self.next_deadline =
+            match FrameSchedule::plan_for_visibility(self.window_visible, combined_ms).action {
+                ScheduleAction::Wait => None,
+                ScheduleAction::WaitUntilMs(ms) => Some(Instant::now() + Duration::from_millis(ms)),
+            };
         let anchor_dirty = self.native_input && self.input_host.take_visual_dirty();
         if !sync_transaction
             && self.has_presented
@@ -1087,6 +1139,60 @@ impl DesktopApp {
         }
     }
 
+    fn sync_app_visibility(&mut self) {
+        if let Some(hidden) =
+            next_app_visibility_event(self.window_visible, self.window_focused, self.app_hidden)
+        {
+            self.app_hidden = hidden;
+            let vis_intents = self.app.dispatch_ui_event(UiEvent::Visibility { hidden });
+            self.execute_intents(vis_intents);
+        }
+    }
+
+    fn hide_window(&mut self) {
+        if !self.window_visible {
+            return;
+        }
+        self.window_visible = false;
+        self.window_focused = false;
+        self.dirty = false;
+        self.next_deadline = None;
+        self.sync_app_visibility();
+        if self.native_input {
+            let evs = self.input_host.set_window_focused(false, self.now_ms());
+            self.dispatch_ui_events(evs);
+            self.apply_ime_ops();
+        }
+        self.transport.flush_drafts(&mut self.app, true);
+        self.renderer.invalidate_content_cache();
+        self.has_presented = false;
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        self.sync_dock_badge();
+    }
+
+    fn show_window(&mut self, unminimize: bool) {
+        self.window_visible = true;
+        self.window_focused = true;
+        if let Some(window) = &self.window {
+            if unminimize {
+                window.set_minimized(false);
+            }
+            window.set_visible(true);
+            window.focus_window();
+        }
+        self.sync_app_visibility();
+        if self.native_input {
+            let evs = self.input_host.set_window_focused(true, self.now_ms());
+            self.dispatch_ui_events(evs);
+            self.apply_ime_ops();
+        }
+        self.has_presented = false;
+        self.sync_dock_badge();
+        self.dirty = true;
+    }
+
     fn apply_font_scale(&mut self, applied: f32) {
         if (self.font_scale - applied).abs() > f32::EPSILON {
             self.font_scale = applied;
@@ -1114,6 +1220,20 @@ impl DesktopApp {
         }
         self.shortcut_dedup.record(action, now_inst);
 
+        if !self.window_visible
+            && matches!(
+                action,
+                DesktopAction::NewSession
+                    | DesktopAction::NewWorktreeSession
+                    | DesktopAction::NewTeam
+                    | DesktopAction::OpenSettings
+                    | DesktopAction::CommandPalette
+                    | DesktopAction::FocusComposer
+            )
+        {
+            self.show_window(true);
+        }
+
         let (sid, bid) = self.active_session_branch();
         let in_tree_search =
             self.native_input && self.input_host.active_ephemeral_purpose() == Some("tree-search");
@@ -1125,11 +1245,25 @@ impl DesktopApp {
             &sid,
             &bid,
         );
-        if out.quit_app || out.close_window {
+        if out.quit_app {
             self.transport.flush_and_shutdown(&mut self.app);
             notifications::set_dock_badge(None);
             self.last_dock_badge = None;
             event_loop.exit();
+            return;
+        }
+        if out.close_window {
+            self.hide_window();
+            return;
+        }
+        if out.show_window {
+            self.show_window(true);
+            return;
+        }
+        if out.app_did_become_active {
+            if !self.window_visible {
+                self.show_window(false);
+            }
             return;
         }
         if !out.intents.is_empty() {
@@ -1277,6 +1411,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            if !self.window_visible {
+                self.show_window(true);
+            }
             return;
         }
         let mut attrs = Window::default_attributes()
@@ -1364,10 +1501,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             .map_or(1.0, |w| w.scale_factor().max(1.0) as f32);
         match event {
             WindowEvent::CloseRequested => {
-                self.transport.flush_and_shutdown(&mut self.app);
-                notifications::set_dock_badge(None);
-                self.last_dock_badge = None;
-                event_loop.exit();
+                self.hide_window();
             }
             WindowEvent::Resized(new_size) => {
                 self.configure_layer_size(new_size, f64::from(dpr));
@@ -1394,18 +1528,21 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if focused && !self.window_visible {
+                    self.window_visible = true;
+                    self.has_presented = false;
+                }
                 self.window_focused = focused;
-                let vis_intents = self
-                    .app
-                    .dispatch_ui_event(UiEvent::Visibility { hidden: !focused });
-                self.execute_intents(vis_intents);
+                self.sync_app_visibility();
                 if self.native_input {
                     let evs = self.input_host.set_window_focused(focused, self.now_ms());
                     self.dispatch_ui_events(evs);
                     self.apply_ime_ops();
                 }
                 self.sync_dock_badge();
-                self.dirty = true;
+                if self.window_visible {
+                    self.dirty = true;
+                }
             }
             WindowEvent::Ime(ime) if self.native_input => {
                 let now = self.now_ms();
@@ -1660,6 +1797,12 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.window_visible {
+            self.dirty = false;
+            self.next_deadline = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         if !self.pending_dropped_files.is_empty() {
             self.process_dropped_files();
         }
@@ -1797,7 +1940,30 @@ mod tests {
     use vf_gpui::input::CursorKind;
     use winit::window::CursorIcon;
 
-    use super::{FrameSchedule, ScheduleAction, cursor_icon, parse_window_config};
+    use super::{
+        FrameSchedule, ScheduleAction, cursor_icon, next_app_visibility_event, parse_window_config,
+    };
+
+    #[test]
+    fn visibility_latch_prevents_duplicate_hidden_or_visible_events() {
+        let mut app_hidden = false;
+
+        // Losing focus transitions to hidden once.
+        let ev1 = next_app_visibility_event(true, false, app_hidden);
+        assert_eq!(ev1, Some(true));
+        app_hidden = ev1.unwrap_or(app_hidden);
+
+        // Hiding an already unfocused window does not re-emit hidden.
+        assert_eq!(next_app_visibility_event(false, false, app_hidden), None);
+
+        // Showing and focusing transitions back to visible once.
+        let ev2 = next_app_visibility_event(true, true, app_hidden);
+        assert_eq!(ev2, Some(false));
+        app_hidden = ev2.unwrap_or(app_hidden);
+
+        // A follow-up Focused(true) event does not re-emit visible.
+        assert_eq!(next_app_visibility_event(true, true, app_hidden), None);
+    }
 
     #[test]
     fn parse_window_config_supports_connect_data_dir_and_rejects_plaintext_token() {
@@ -1851,6 +2017,20 @@ mod tests {
             FrameSchedule::plan(Some(0)),
             FrameSchedule {
                 action: ScheduleAction::WaitUntilMs(1),
+                redraw_requested: false,
+            }
+        );
+        assert_eq!(
+            FrameSchedule::plan_for_visibility(false, Some(16)),
+            FrameSchedule {
+                action: ScheduleAction::Wait,
+                redraw_requested: false,
+            }
+        );
+        assert_eq!(
+            FrameSchedule::plan_for_visibility(true, Some(16)),
+            FrameSchedule {
+                action: ScheduleAction::WaitUntilMs(16),
                 redraw_requested: false,
             }
         );

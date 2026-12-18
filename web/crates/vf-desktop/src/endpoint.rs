@@ -61,8 +61,13 @@ pub fn validate_connect_url(raw: &str) -> Result<String, String> {
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .ok_or_else(|| format!("connect URL must use http:// or https://: {trimmed}"))?;
-    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-        return Err(format!("connect URL contains invalid whitespace: {trimmed}"));
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "connect URL contains invalid whitespace: {trimmed}"
+        ));
     }
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.starts_with(':') {
@@ -185,7 +190,10 @@ pub fn locate_harness_binary() -> Result<PathBuf, String> {
         }
     }
     if let Some(home) = user_home() {
-        let local = home.join(".vesperforge").join("bin").join("vesperforge-harness");
+        let local = home
+            .join(".vesperforge")
+            .join("bin")
+            .join("vesperforge-harness");
         if local.is_file() {
             return Ok(local);
         }
@@ -230,14 +238,18 @@ pub fn resolve_or_spawn_endpoint(cfg: &EndpointConfig) -> Result<ResolvedEndpoin
     } else {
         cfg.token_env.as_str()
     };
-    let bearer_token = std::env::var(token_env).ok().filter(|v| !v.is_empty());
+    let env_token = std::env::var(token_env).ok().filter(|v| !v.is_empty());
 
-    let explicit_url = cfg
-        .connect
-        .clone()
-        .or_else(|| std::env::var(HARNESS_URL_ENV).ok().filter(|v| !v.is_empty()));
+    let explicit_url = cfg.connect.clone().or_else(|| {
+        std::env::var(HARNESS_URL_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
     if let Some(raw_url) = explicit_url {
         let base_url = validate_connect_url(&raw_url)?;
+        let bearer_token = crate::keychain::resolve_bearer_token(env_token, || {
+            crate::keychain::load_bearer_token(&base_url)
+        });
         return Ok(ResolvedEndpoint {
             base_url,
             bearer_token,
@@ -247,11 +259,13 @@ pub fn resolve_or_spawn_endpoint(cfg: &EndpointConfig) -> Result<ResolvedEndpoin
     }
 
     let data_dir = resolve_data_dir(cfg.data_dir.as_deref())?;
-    if probe_daemon_lock(&data_dir)
-        .map_err(|err| format!("probe daemon lock: {err}"))?
+    if probe_daemon_lock(&data_dir).map_err(|err| format!("probe daemon lock: {err}"))?
         == DaemonLockState::Active
     {
         let info = wait_for_serve_info(&data_dir, Duration::from_millis(500))?;
+        let bearer_token = crate::keychain::resolve_bearer_token(env_token, || {
+            crate::keychain::load_bearer_token(&info.listen_url)
+        });
         if !probe_http_ready(&info.listen_url, bearer_token.as_deref())? {
             return Err(format!(
                 "harness daemon at {} did not answer /v1/models",
@@ -267,13 +281,16 @@ pub fn resolve_or_spawn_endpoint(cfg: &EndpointConfig) -> Result<ResolvedEndpoin
     }
 
     let bin = locate_harness_binary()?;
-    let mut child = spawn_detached_serve(&bin, &data_dir)?;
+    let mut child = spawn_detached_serve(&bin, &data_dir, &[])?;
     let info = wait_for_spawned_serve(
         &mut child,
         &data_dir,
-        bearer_token.as_deref(),
+        env_token.as_deref(),
         Duration::from_secs(5),
     )?;
+    let bearer_token = crate::keychain::resolve_bearer_token(env_token, || {
+        crate::keychain::load_bearer_token(&info.listen_url)
+    });
     Ok(ResolvedEndpoint {
         base_url: info.listen_url,
         bearer_token,
@@ -357,7 +374,33 @@ fn read_serve_log_tail(data_dir: &Path) -> String {
     trimmed.get(safe_start..).unwrap_or(trimmed).to_owned()
 }
 
-fn spawn_detached_serve(bin: &Path, data_dir: &Path) -> Result<Child, String> {
+/// Spawns a detached `vesperforge-harness serve --service` daemon with explicit listen address
+/// and environment overrides, then waits until its `serve.json` and HTTP endpoint are ready.
+pub fn spawn_and_wait_service_daemon(
+    bin: &Path,
+    data_dir: &Path,
+    listen_addr: Option<&str>,
+    extra_env: &[(&str, &str)],
+    probe_token: Option<&str>,
+) -> Result<ServeInfo, String> {
+    let mut child = spawn_detached_serve_with_options(bin, data_dir, listen_addr, extra_env)?;
+    wait_for_spawned_serve(&mut child, data_dir, probe_token, Duration::from_secs(5))
+}
+
+fn spawn_detached_serve(
+    bin: &Path,
+    data_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> Result<Child, String> {
+    spawn_detached_serve_with_options(bin, data_dir, None, extra_env)
+}
+
+fn spawn_detached_serve_with_options(
+    bin: &Path,
+    data_dir: &Path,
+    listen_addr: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Result<Child, String> {
     let logs_dir = data_dir.join("logs");
     fs::create_dir_all(&logs_dir)
         .map_err(|err| format!("create logs dir {}: {err}", logs_dir.display()))?;
@@ -371,11 +414,16 @@ fn spawn_detached_serve(bin: &Path, data_dir: &Path) -> Result<Child, String> {
         .map_err(|err| format!("open {}: {err}", log_path.display()))?;
 
     let mut cmd = Command::new(bin);
-    cmd.args(["serve", "--service", "--data-dir"])
-        .arg(data_dir)
-        .stdin(Stdio::null())
+    cmd.args(["serve", "--service", "--data-dir"]).arg(data_dir);
+    if let Some(addr) = listen_addr {
+        cmd.args(["--listen", addr]);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -417,8 +465,8 @@ mod tests {
 
     fn temp_data_dir() -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("vf-desktop-endpoint-{}-{seq}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("vf-desktop-endpoint-{}-{seq}", std::process::id()));
         let _ = fs::create_dir_all(dir.join("locks"));
         dir
     }

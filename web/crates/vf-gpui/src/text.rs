@@ -77,8 +77,19 @@ pub trait TextMeasurer {
         self.measure_weighted(text, size_px, mono, FontWeight::Regular)
     }
 
+    fn wrap_lines_weighted(
+        &self,
+        text: &str,
+        max_width: f32,
+        size_px: f32,
+        mono: bool,
+        weight: FontWeight,
+    ) -> Vec<String> {
+        wrap_text_lines_weighted(self, text, max_width, size_px, mono, weight)
+    }
+
     fn wrap_lines(&self, text: &str, max_width: f32, size_px: f32, mono: bool) -> Vec<String> {
-        wrap_text_lines(self, text, max_width, size_px, mono)
+        self.wrap_lines_weighted(text, max_width, size_px, mono, FontWeight::Regular)
     }
 }
 
@@ -469,7 +480,7 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
         .collect()
 }
 
-/// Wraps `text` into lines fitting `max_width` using `measurer`.
+/// Wraps `text` into lines fitting `max_width` using `measurer` at the regular font weight.
 pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
     measurer: &M,
     text: &str,
@@ -477,7 +488,19 @@ pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
     size_px: f32,
     mono: bool,
 ) -> Vec<String> {
-    wrap_text_lines_with_breaks(measurer, text, max_width, size_px, mono)
+    wrap_text_lines_weighted(measurer, text, max_width, size_px, mono, FontWeight::Regular)
+}
+
+/// Wraps `text` into lines fitting `max_width` using `measurer` at `weight`.
+pub fn wrap_text_lines_weighted<M: TextMeasurer + ?Sized>(
+    measurer: &M,
+    text: &str,
+    max_width: f32,
+    size_px: f32,
+    mono: bool,
+    weight: FontWeight,
+) -> Vec<String> {
+    wrap_text_lines_with_breaks_weighted(measurer, text, max_width, size_px, mono, weight)
         .map(|(line, _)| line.to_owned())
         .collect()
 }
@@ -490,9 +513,29 @@ pub fn wrap_text_lines_with_breaks<'a, M: TextMeasurer + ?Sized>(
     size_px: f32,
     mono: bool,
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
+    wrap_text_lines_with_breaks_weighted(
+        measurer,
+        text,
+        max_width,
+        size_px,
+        mono,
+        FontWeight::Regular,
+    )
+}
+
+fn wrap_text_lines_with_breaks_weighted<'a, M: TextMeasurer + ?Sized>(
+    measurer: &M,
+    text: &'a str,
+    max_width: f32,
+    size_px: f32,
+    mono: bool,
+    weight: FontWeight,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
     let mut ranges = wrap_ranges(text, max_width.max(size_px.max(12.0)), |range| {
-        measurer.measure_width(slice_text(text, range), size_px, mono)
-    }).into_iter().peekable();
+        measurer.measure_weighted(slice_text(text, range), size_px, mono, weight)
+    })
+    .into_iter()
+    .peekable();
     std::iter::from_fn(move || {
         let range = ranges.next()?;
         let end = range.end;

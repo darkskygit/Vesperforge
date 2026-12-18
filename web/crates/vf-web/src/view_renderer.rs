@@ -256,7 +256,9 @@ pub(crate) struct PagePaint {
     paint: Option<CachedPageScene>,
 }
 
-fn is_view_hit(id: &str) -> bool { id.starts_with("view:") || id.starts_with("plugin:") }
+fn is_view_hit(id: &str) -> bool {
+    id.starts_with("view:") || id.starts_with("plugin:") || id.starts_with("ring0:retry_plugin")
+}
 
 fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
     k.0 == i.menu && k.1 == i.menu_scroll.to_bits() && k.2 == i.menu_query && k.3 == i.menu_search_focused
@@ -3491,5 +3493,14 @@ mod tests {
         let (spin_b, _) = render_one(&app, Some(ServiceHealthView::Starting), 400, 0.0, true);
         assert_ne!(spin_a.commands, spin_b.commands);
         assert!(app.page_paint.borrow().as_ref().unwrap().paint.is_none());
+    }
+
+    #[test]
+    fn is_view_hit_matches_quarantined_plugin_retry_action() {
+        assert!(is_view_hit("view:action:0"));
+        assert!(is_view_hit("plugin:row:1"));
+        assert!(is_view_hit("ring0:retry_plugin"));
+        assert!(is_view_hit("ring0:retry_plugin:studio"));
+        assert!(!is_view_hit("ring0:menu"));
     }
 }

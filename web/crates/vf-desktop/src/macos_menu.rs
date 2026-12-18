@@ -35,6 +35,8 @@ pub enum DesktopAction {
     Paste = 17,
     SelectAll = 18,
     Quit = 19,
+    ShowWindow = 20,
+    AppDidBecomeActive = 21,
 }
 
 impl DesktopAction {
@@ -60,6 +62,8 @@ impl DesktopAction {
             17 => Some(Self::Paste),
             18 => Some(Self::SelectAll),
             19 => Some(Self::Quit),
+            20 => Some(Self::ShowWindow),
+            21 => Some(Self::AppDidBecomeActive),
             _ => None,
         }
     }
@@ -114,6 +118,8 @@ pub struct ActionOutcome {
     pub intents: Vec<ClientIntent>,
     pub ui_events: Vec<UiEvent>,
     pub close_window: bool,
+    pub show_window: bool,
+    pub app_did_become_active: bool,
     pub quit_app: bool,
     pub focus_composer: bool,
     pub font_scale_changed: Option<f32>,
@@ -306,6 +312,8 @@ pub fn route_desktop_action(
         DesktopAction::Paste => out.edit_action = Some(EditAction::Paste),
         DesktopAction::SelectAll => out.edit_action = Some(EditAction::SelectAll),
         DesktopAction::Quit => out.quit_app = true,
+        DesktopAction::ShowWindow => out.show_window = true,
+        DesktopAction::AppDidBecomeActive => out.app_did_become_active = true,
     }
     out
 }
@@ -327,6 +335,8 @@ mod macos {
     const MOD_SHIFT: usize = 1 << 17;
     const MOD_OPTION: usize = 1 << 19;
     const MOD_COMMAND: usize = 1 << 20;
+    const K_CORE_EVENT_CLASS: u32 = 0x6165_7674;
+    const K_AE_REOPEN_APPLICATION: u32 = 0x7261_7070;
 
     struct MenuTargetIvars {
         callback: Arc<dyn Fn(DesktopAction) + Send + Sync>,
@@ -351,6 +361,16 @@ mod macos {
                     (self.ivars().callback)(action);
                 }
             }
+
+            #[unsafe(method(handleAppDidBecomeActive:))]
+            fn handle_app_did_become_active(&self, _notification: *mut AnyObject) {
+                (self.ivars().callback)(DesktopAction::AppDidBecomeActive);
+            }
+
+            #[unsafe(method(handleReopenAppleEvent:withReplyEvent:))]
+            fn handle_reopen_apple_event(&self, _event: *mut AnyObject, _reply: *mut AnyObject) {
+                (self.ivars().callback)(DesktopAction::ShowWindow);
+            }
         }
     );
 
@@ -363,8 +383,28 @@ mod macos {
 
     /// Retains the native Objective-C menu target for the lifetime of the desktop application.
     pub struct MenuHandle {
-        _target: Retained<VfDesktopMenuTarget>,
+        target: Retained<VfDesktopMenuTarget>,
         _main_menu: Option<Retained<AnyObject>>,
+    }
+
+    impl Drop for MenuHandle {
+        fn drop(&mut self) {
+            autoreleasepool(|_| unsafe {
+                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+                if !center.is_null() {
+                    let _: () = msg_send![center, removeObserver: &*self.target];
+                }
+                let ae_mgr: *mut AnyObject =
+                    msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                if !ae_mgr.is_null() {
+                    let _: () = msg_send![
+                        ae_mgr,
+                        removeEventHandlerForEventClass: K_CORE_EVENT_CLASS,
+                        andEventID: K_AE_REOPEN_APPLICATION
+                    ];
+                }
+            });
+        }
     }
 
     fn new_menu(title: &str) -> Option<Retained<AnyObject>> {
@@ -458,7 +498,7 @@ mod macos {
             let target = VfDesktopMenuTarget::new(callback);
             let Some(main_menu) = new_menu("MainMenu") else {
                 return MenuHandle {
-                    _target: target,
+                    target,
                     _main_menu: None,
                 };
             };
@@ -638,6 +678,15 @@ mod macos {
 
             let window_menu = new_menu("Window");
             if let Some(window_menu) = &window_menu {
+                add_action_item(
+                    window_menu,
+                    &target,
+                    "Show Main Window",
+                    "",
+                    0,
+                    DesktopAction::ShowWindow,
+                );
+                add_separator(window_menu);
                 add_responder_item(
                     window_menu,
                     "Minimize",
@@ -657,10 +706,34 @@ mod macos {
                         let _: () = msg_send![ns_app, setWindowsMenu: &**window_menu];
                     }
                 }
+                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+                if !center.is_null() {
+                    let active_name =
+                        NSString::from_str("NSApplicationDidBecomeActiveNotification");
+                    let nil_obj: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![
+                        center,
+                        addObserver: &*target,
+                        selector: sel!(handleAppDidBecomeActive:),
+                        name: &*active_name,
+                        object: nil_obj
+                    ];
+                }
+                let ae_mgr: *mut AnyObject =
+                    msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                if !ae_mgr.is_null() {
+                    let _: () = msg_send![
+                        ae_mgr,
+                        setEventHandler: &*target,
+                        andSelector: sel!(handleReopenAppleEvent:withReplyEvent:),
+                        forEventClass: K_CORE_EVENT_CLASS,
+                        andEventID: K_AE_REOPEN_APPLICATION
+                    ];
+                }
             }
 
             MenuHandle {
-                _target: target,
+                target,
                 _main_menu: Some(main_menu),
             }
         })
@@ -920,7 +993,25 @@ mod tests {
                 .any(|i| matches!(i, ClientIntent::SetGlobalRoute { route: Some(_) }))
         );
 
-        for tag in 1..=19 {
+        let show =
+            route_desktop_action(&mut app, DesktopAction::ShowWindow, false, 1.0, "", "main");
+        assert!(show.show_window);
+        assert!(!show.app_did_become_active);
+        assert!(!show.quit_app);
+        assert!(!show.close_window);
+
+        let become_active = route_desktop_action(
+            &mut app,
+            DesktopAction::AppDidBecomeActive,
+            false,
+            1.0,
+            "",
+            "main",
+        );
+        assert!(become_active.app_did_become_active);
+        assert!(!become_active.show_window);
+
+        for tag in 1..=21 {
             assert!(DesktopAction::from_tag(tag).is_some());
         }
         assert!(DesktopAction::from_tag(0).is_none());
