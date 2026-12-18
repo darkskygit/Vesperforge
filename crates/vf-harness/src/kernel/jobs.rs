@@ -1614,7 +1614,13 @@ mod tests {
             selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
         let ctx = ToolCtx { caller_env: None, workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
-        let command = format!("cat '{}' > /dev/null; printf ready", gate.display());
+        // The job holds the gate open for reading and writing, so the test's writer open always
+        // finds a reader and the line it writes stays buffered until the job reads it. A writer
+        // that only opens and closes the gate can miss a reader that is still inside `open`.
+        let command = format!(
+            "exec 3<>'{}'; read -r _ <&3; exec 3<&-; printf ready",
+            gate.display(),
+        );
         let started = kernel
             .tool_job_start(&addr, &start, call_node, &json!({"command": command}), &ctx, None)
             .await
@@ -1653,7 +1659,10 @@ mod tests {
             })
         };
         locked_rx.recv().unwrap();
-        drop(std::fs::OpenOptions::new().write(true).open(&gate).unwrap());
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new().write(true).open(&gate).unwrap(),
+            b"go\n",
+        ).unwrap();
         persisted.await;
         holder.join().unwrap();
         assert!(!lock(&kernel.inner.jobs.entries).contains_key(&job_id));
