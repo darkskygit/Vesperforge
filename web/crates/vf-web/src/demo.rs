@@ -1156,7 +1156,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
     "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
     "plugin-view-empty", "plugin-view-full-form", "plugin-view-full-stage",
-    "plugin-view-home-confirm", "plugin-view-home-devices", "plugin-view-home-events",
+    "plugin-view-home-confirm", "plugin-view-home-confirm-long", "plugin-view-home-devices", "plugin-view-home-events",
     "plugin-view-home-isolated", "plugin-view-home-starting", "plugin-view-offline",
     "plugin-view-rows", "plugin-view-split", "plugin-view-studio-adapters-open",
     "plugin-view-studio-blocked", "plugin-view-studio-build",
@@ -3962,7 +3962,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         .find(|entry| entry["plugin_id"] == plugin).expect("reference plugin");
     app.state.register_plugin_entry(serde_json::from_value(registration.clone()).expect("reference plugin registration"));
     let (view, param, overlay) = match scene {
-        "plugin-view-home-confirm" => ("device", Some("lock.front_door"), None),
+        "plugin-view-home-confirm" | "plugin-view-home-confirm-long" => ("device", Some("lock.front_door"), None),
         "plugin-view-home-events" => ("events", None, None),
         "plugin-view-home-starting" => ("devices", None, Some("offline")),
         "plugin-view-home-isolated" => ("devices", None, Some("isolated")),
@@ -3992,6 +3992,8 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
     app.diff_scroll_y = if scene == "plugin-view-home-events" { 2800.0 } else { 0.0 };
     let (action, status, payload) = match scene {
         "plugin-view-home-confirm" => ("s0/a0", 409, json!({"code":"confirm_required", "reason":"lock always asks"})),
+        "plugin-view-home-confirm-long" => ("s0/a0", 409, json!({"code":"confirm_required",
+            "reason":"The front door lock always asks while the house is in away mode, because a remote unlock leaves the door open until someone locks it again by hand."})),
         _ => return,
     };
     let (_, view) = app.state.plugin_pages()

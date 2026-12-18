@@ -1285,7 +1285,7 @@ pub fn render_workbench_frame(
         && let Some(confirm) = &app.plugin_views.confirmation
     {
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        crate::dialogs::render_plugin_confirmation(&mut scene, &pal, &measurer, keys, confirm, &mut plates);
+        crate::dialogs::render_plugin_confirmation(&mut scene, &pal, &measurer, keys, coarse, confirm, &mut plates);
     }
 
     // Ring 0: the host menu and, over a security dialog's scrim, its button are drawn after
@@ -1710,6 +1710,7 @@ fn paint_dialog_contents(
             vw,
             vh,
             keys,
+            app.modality.coarse_pointer,
             plates,
         );
     } else if let Some(dlg) = app.apply_dialog.as_ref() {
@@ -1722,12 +1723,14 @@ fn paint_dialog_contents(
             vw,
             vh,
             keys,
+            app.modality.coarse_pointer,
             plates,
         );
     } else if app.retire_member.is_some() || app.archive_team.is_some() {
         crate::team_tab::confirmation(scene, pal,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            Rect::new(0.0, 0.0, vw, vh), app.retire_member.as_ref(), app.archive_team.as_ref(), keys, plates);
+            Rect::new(0.0, 0.0, vw, vh), app.retire_member.as_ref(), app.archive_team.as_ref(), keys,
+            app.modality.coarse_pointer, plates);
     } else if let Some(dlg) = app.archive_worktree_dialog.as_ref() {
         crate::inspector::render_archive_worktree_dialog(
             scene,
@@ -1736,6 +1739,7 @@ fn paint_dialog_contents(
             dlg,
             vw,
             vh,
+            app.modality.coarse_pointer,
             plates,
         );
     } else if let Some(dialog) = app.rollback.as_mut() {

@@ -9,7 +9,7 @@ use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, Keycaps, icon_button, block_hits, hit, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonTrailing, Keycaps, icon_button, block_hits, hit, hit_with_tooltip};
 
 pub(crate) const HEADER_PAD_X: f32 = 8.0;
 pub(crate) const CONTENT_PAD_X: f32 = 16.0;
@@ -1676,59 +1676,38 @@ pub(crate) fn render_apply_preflight_dialog(
     vw: f32,
     vh: f32,
     keys: Keycaps,
+    coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout};
+    let viewport = Rect::new(0.0, 0.0, vw, vh);
+    block_hits(scene, viewport, "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let w = 560.0_f32.min((vw - 32.0).max(280.0));
-    let shown_files = dlg.result.files.len().min(8);
+    let column = ConfirmLayout::column(w);
     let extra_files = dlg.result.files.len().saturating_sub(8);
     let has_err = !dlg.result.conflicts.is_empty() || !dlg.result.message.is_empty();
-    let h = 112.0
-        + (shown_files as f32) * 24.0
-        + if extra_files > 0 { 22.0 } else { 0.0 }
-        + if has_err { 28.0 } else { 0.0 };
-    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    crate::ui::surface::dialog_shell(scene, pal, r, plates);
-
-    let mut y = r.y + 18.0;
-    let title = if dlg.target_label.is_empty() {
-        "Apply changes".to_owned()
-    } else {
-        format!("Apply to {}", dlg.target_label)
-    };
-    let title_tm = TypeRole::Title.metrics();
-    scene.text(r.x + 20.0, y, &title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, Some(w - 40.0));
-    y += title_tm.line_height + 6.0;
-
-    for f in dlg.result.files.iter().take(8) {
-        let is_conflict = dlg.result.conflicts.contains(f);
-        let col = if is_conflict { pal.red } else { pal.fg1 };
-        let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 48.0);
-        scene.text(r.x + 20.0, y, clipped, col, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        y += mono_tm.line_height + 4.0;
-    }
+    let mut rows: Vec<(String, vf_gpui::theme::Color, vf_gpui::text::TypeMetrics)> = dlg.result.files.iter().take(8).map(|f| {
+        let col = if dlg.result.conflicts.contains(f) { pal.red } else { pal.fg1 };
+        (truncate_end(measurer, f, mono_tm.size, true, column), col, mono_tm)
+    }).collect();
     if extra_files > 0 {
-        let more = format!("+{extra_files} more");
-        scene.text(r.x + 20.0, y, &more, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-        y += meta_tm.line_height + 6.0;
+        rows.push((format!("+{extra_files} more"), pal.fg3, meta_tm));
     }
-
     if has_err {
         let msg = if !dlg.result.message.is_empty() {
             dlg.result.message.clone()
         } else {
             format!("Conflicts in {}", crate::tokens::counted(dlg.result.conflicts.len(), "file"))
         };
-        let clipped = truncate_end(measurer, &msg, ui_tm.size, false, w - 40.0);
-        scene.text(r.x + 20.0, y, clipped, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        rows.push((truncate_end(measurer, &msg, ui_tm.size, false, column), pal.red, ui_tm));
     }
+    let body_h = rows.iter().map(|row| row.2.line_height).sum::<f32>()
+        + rows.len().saturating_sub(1) as f32 * CONFIRM_LINE_GAP;
 
-    let btn_h = ButtonSize::Regular.height();
-    let by = r.bottom() - (16.0 + btn_h);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
@@ -1736,17 +1715,30 @@ pub(crate) fn render_apply_preflight_dialog(
     let cancel_w = cancel.width(measurer);
     let plain = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_apply), "Apply");
     let keyed = plain.trailing(ButtonTrailing::Keycap(&apply_key));
-    let keep = !keys.hide_shortcuts
-        && crate::dialogs::footer_keeps_keycap(w - 40.0, 8.0, cancel_w, keyed.width(measurer));
+    let keep = !keys.hide_shortcuts && ConfirmFooter::fits(&[cancel_w, keyed.width(measurer)], column);
     let apply = if keep { keyed } else { plain };
-    let apply_w = apply.width(measurer);
-    let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, btn_h);
-    apply.render(scene, pal, measurer, apply_r, Some(ButtonHit::new("worktree:apply_confirm", "")));
+    let footer = ConfirmFooter::new(vec![cancel_w, apply.width(measurer)], column, coarse);
+    let layout = ConfirmLayout::new(viewport, w, body_h, &footer);
+    crate::ui::surface::dialog_shell(scene, pal, layout.card, plates);
 
-    let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, btn_h);
-    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("worktree:apply_cancel", "")));
+    let title = if dlg.target_label.is_empty() {
+        "Apply changes".to_owned()
+    } else {
+        format!("Apply to {}", dlg.target_label)
+    };
+    layout.title(scene, &title, pal.fg1);
+    let mut y = layout.body_y;
+    for (text, color, tm) in rows {
+        crate::ui::label(scene, layout.x, y, text, color, tm, FontWeight::Regular, layout.w);
+        y += tm.line_height + CONFIRM_LINE_GAP;
+    }
+    crate::ui::dialog::render_footer(scene, pal, measurer, &layout, &footer, vec![
+        (cancel, ButtonHit::new("worktree:apply_cancel", "")),
+        (apply, ButtonHit::new("worktree:apply_confirm", "")),
+    ]);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_archive_worktree_dialog(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -1754,49 +1746,51 @@ pub(crate) fn render_archive_worktree_dialog(
     dlg: &ArchiveWorktreeDialog,
     vw: f32,
     vh: f32,
+    coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, draw_lines, wrapped};
+    let viewport = Rect::new(0.0, 0.0, vw, vh);
+    block_hits(scene, viewport, "dialog:surface");
 
-    let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let w = 480.0_f32.min((vw - 32.0).max(280.0));
+    let column = ConfirmLayout::column(w);
     let shown = dlg.files.len().min(6);
-    let h = 108.0 + (shown as f32) * 22.0 + if dlg.running_jobs > 0 { 24.0 } else { 0.0 };
-    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    crate::ui::surface::dialog_shell(scene, pal, r, plates);
-
-    let mut y = r.y + 18.0;
-    let title = if shown > 0 { "Unapplied worktree changes" }
-        else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
-    let title_tm = TypeRole::Title.metrics();
-    scene.text(r.x + 20.0, y, title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
-    y += title_tm.line_height + 6.0;
-    for f in dlg.files.iter().take(6) {
-        let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
-        scene.text(r.x + 20.0, y, clipped, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-        y += mono_tm.line_height + 2.0;
-    }
-
-    if dlg.running_jobs > 0 {
+    let message = (dlg.running_jobs > 0).then(|| {
         let action = if dlg.remove_worktree { "Removing the worktree" } else { "Archiving" };
         let message = format!("{action} stops {}.", crate::proc_popover::process_count(dlg.running_jobs));
-        scene.text(r.x + 20.0, y, message, pal.fg2, ui_tm.size, ui_tm.line_height,
-            false, FontWeight::Regular, false, Some(w - 40.0));
-    }
+        wrapped(measurer, &message, TypeRole::Ui, column)
+    });
+    let files_h = shown as f32 * mono_tm.line_height + shown.saturating_sub(1) as f32 * CONFIRM_LINE_GAP;
+    let message_h = message.as_ref().map_or(0.0, |lines| {
+        lines.len() as f32 * TypeRole::Ui.metrics().line_height + if shown > 0 { CONFIRM_LINE_GAP } else { 0.0 }
+    });
 
-    let btn_h = ButtonSize::Regular.height();
-    let by = r.bottom() - (16.0 + btn_h);
     let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
-    let cancel_w = cancel.width(measurer);
-    let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, btn_h);
-    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("worktree:archive_cancel", "")));
-
     let disc_lbl = if shown > 0 { "Discard and archive" } else { "Archive" };
     let disc = ButtonSpec::new(ButtonKind::Reversed.style(), disc_lbl);
-    let disc_w = disc.width(measurer);
-    let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, btn_h);
-    disc.render(scene, pal, measurer, disc_r, Some(ButtonHit::new("worktree:archive_discard", "")));
+    let footer = ConfirmFooter::new(vec![cancel.width(measurer), disc.width(measurer)], column, coarse);
+    let layout = ConfirmLayout::new(viewport, w, files_h + message_h, &footer);
+    crate::ui::surface::dialog_shell(scene, pal, layout.card, plates);
+
+    let title = if shown > 0 { "Unapplied worktree changes" }
+        else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
+    layout.title(scene, title, pal.fg1);
+    let mut y = layout.body_y;
+    for f in dlg.files.iter().take(6) {
+        let clipped = truncate_end(measurer, f, mono_tm.size, true, column);
+        crate::ui::label(scene, layout.x, y, clipped, pal.fg3, mono_tm, FontWeight::Regular, layout.w);
+        y += mono_tm.line_height + CONFIRM_LINE_GAP;
+    }
+    if let Some(lines) = &message {
+        let y = if shown > 0 { y } else { layout.body_y };
+        draw_lines(scene, layout.x, y, layout.w, lines, pal.fg2, TypeRole::Ui);
+    }
+    crate::ui::dialog::render_footer(scene, pal, measurer, &layout, &footer, vec![
+        (cancel, ButtonHit::new("worktree:archive_cancel", "")),
+        (disc, ButtonHit::new("worktree:archive_discard", "")),
+    ]);
 }
 
 /// Ring 0 confirmation shown only when the kernel cannot record an undo snapshot for a revert.
@@ -1819,19 +1813,33 @@ pub(crate) fn render_irreversible_revert_dialog(
     vw: f32,
     vh: f32,
     keys: Keycaps,
+    coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout};
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+    let viewport = Rect::new(0.0, 0.0, vw, vh);
+    block_hits(scene, viewport, "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let w = 420.0_f32.min((vw - 32.0).max(280.0));
+    let column = ConfirmLayout::column(w);
     let show_hint = dlg.hint_until_ms.is_some_and(|u| now_ms < u);
-    let h = if show_hint { 150.0 } else { 130.0 };
-    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    crate::ui::surface::dialog_shell(scene, pal, r, plates);
+
+    let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
+    let confirm_key = keys.chord("Mod+Enter");
+    let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
+    let cancel_w = cancel.width(measurer);
+    let plain = ButtonSpec::new(ButtonKind::Reversed.style().disabled(!armed), "Revert");
+    let keyed = plain.trailing(ButtonTrailing::Keycap(&confirm_key));
+    let keep = !keys.hide_shortcuts && ConfirmFooter::fits(&[cancel_w, keyed.width(measurer)], column);
+    let revert = if keep { keyed } else { plain };
+    let footer = ConfirmFooter::new(vec![cancel_w, revert.width(measurer)], column, coarse)
+        .with_below(if show_hint { CONFIRM_LINE_GAP + meta_tm.line_height } else { 0.0 });
+    let layout = ConfirmLayout::new(viewport, w, ui_tm.line_height, &footer);
+    crate::ui::surface::dialog_shell(scene, pal, layout.card, plates);
 
     let raw_path = match &dlg.request {
         vf_harness_proto::workspace::RevertDiffRequest::File { path, .. }
@@ -1839,70 +1847,22 @@ pub(crate) fn render_irreversible_revert_dialog(
     };
     let title_tm = TypeRole::Title.metrics();
     let prefix_w = measurer.measure_weighted("Revert ?", title_tm.size, false, FontWeight::Medium);
-    let path_max_w = (w - 40.0 - prefix_w).max(60.0);
+    let path_max_w = (column - prefix_w).max(60.0);
     let (dir, name) = truncate_diff_path(measurer, raw_path, title_tm.size, path_max_w);
-    let title = format!("Revert {dir}{name}?");
-    const TOP_PAD: f32 = 18.0;
-    const TITLE_BODY_GAP: f32 = 4.0;
-    const HINT_GAP: f32 = 6.0;
-    scene.text(
-        r.x + 20.0,
-        r.y + TOP_PAD,
-        &title,
-        pal.fg1,
-        title_tm.size,
-        title_tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(w - 40.0),
-    );
-    scene.text(
-        r.x + 20.0,
-        r.y + TOP_PAD + title_tm.line_height + TITLE_BODY_GAP,
-        "This cannot be undone.",
-        pal.fg2,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        None,
-    );
+    layout.title(scene, &format!("Revert {dir}{name}?"), pal.fg1);
+    crate::ui::label(scene, layout.x, layout.body_y, "This cannot be undone.", pal.fg2, ui_tm,
+        FontWeight::Regular, layout.w);
 
-    let btn_h = ButtonSize::Regular.height();
-    let by = r.bottom() - (if show_hint { 12.0 + meta_tm.line_height + HINT_GAP } else { 16.0 } + btn_h);
-    let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
-    let confirm_key = keys.chord("Mod+Enter");
-    let cancel = ButtonSpec::new(ButtonKind::Secondary.style(), "Cancel");
-    let cancel_w = cancel.width(measurer);
-    let plain = ButtonSpec::new(ButtonKind::Reversed.style().disabled(!armed), "Revert");
-    let keyed = plain.trailing(ButtonTrailing::Keycap(&confirm_key));
-    let keep = !keys.hide_shortcuts
-        && crate::dialogs::footer_keeps_keycap(r.w - 40.0, 8.0, cancel_w, keyed.width(measurer));
-    let revert = if keep { keyed } else { plain };
-    let rev_w = revert.width(measurer);
-    let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, btn_h);
-    revert.render(scene, pal, measurer, rev_r, Some(ButtonHit::new("diff:revert_confirm_apply", "")));
-
-    let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, btn_h);
-    cancel.render(scene, pal, measurer, cancel_r, Some(ButtonHit::new("diff:revert_confirm_cancel", "")));
+    let faces = crate::ui::dialog::render_footer(scene, pal, measurer, &layout, &footer, vec![
+        (cancel, ButtonHit::new("diff:revert_confirm_cancel", "")),
+        (revert, ButtonHit::new("diff:revert_confirm_apply", "")),
+    ]);
 
     if show_hint {
         let hint = format!("Press {confirm_key} to confirm");
         let hw = measurer.measure_width(&hint, meta_tm.size, false);
-        scene.text(
-            r.right() - 20.0 - hw,
-            by + btn_h + HINT_GAP,
-            &hint,
-            pal.fg2,
-            meta_tm.size,
-            meta_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        crate::ui::label(scene, layout.right() - hw, faces[1].bottom() + CONFIRM_LINE_GAP, hint, pal.fg2, meta_tm,
+            FontWeight::Regular, hw);
     }
 
     scene.set_layer(prev);

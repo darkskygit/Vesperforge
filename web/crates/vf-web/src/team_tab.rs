@@ -624,31 +624,7 @@ pub(crate) fn changes(
     }
 }
 
-/// Natural width of a confirmation button, measured at the medium weight it draws with.
-fn confirm_width(measure: &dyn TextMeasurer, text: &str) -> f32 {
-    crate::ui::ButtonSpec::new(crate::ui::ButtonKind::Secondary.style(), text).weight(FontWeight::Medium).width(measure)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn button(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measure: &dyn TextMeasurer,
-    rect: Rect,
-    text: &str,
-    action: &str,
-    payload: &str,
-    primary: bool,
-    enabled: bool,
-) {
-    use crate::ui::{ButtonHit, ButtonKind, ButtonSpec};
-    let kind = if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
-    let mut style = kind.style().disabled(!enabled);
-    if rect.h < 28.0 { style = style.compact(); }
-    ButtonSpec::new(style, text).weight(FontWeight::Medium).render(scene, pal, measure, rect,
-        Some(ButtonHit { target: Some(rect), ..ButtonHit::new(action, payload) }));
-}
-
 pub(crate) fn confirmation(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -657,12 +633,11 @@ pub(crate) fn confirmation(
     retire: Option<&crate::app::RetireMember>,
     archive: Option<&crate::app::ArchiveTeam>,
     keys: crate::ui::Keycaps,
+    coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    let previous = scene.layer();
-    scene.set_layer(LayerId::Overlay);
-    block_hits(scene, viewport, "dialog:surface");
-    let width = viewport.w.min(592.0) - 32.0;
+    use crate::ui::dialog::{ConfirmFooter, ConfirmLayout, draw_lines, wrapped};
+    use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
     let (title, message) = if let Some(retire) = retire {
         let count = retire.files;
         let noun = if count == 1 { "file" } else { "files" };
@@ -690,117 +665,40 @@ pub(crate) fn confirmation(
         }
         ("Archive team?".to_owned(), clauses.join(" "))
     } else {
-        scene.set_layer(previous);
         return;
     };
-    use crate::ui::{ButtonHit, ButtonKind, ButtonSize, ButtonSpec, ButtonTrailing};
-    const TOP_PAD: f32 = 16.0;
-    const BOTTOM_PAD: f32 = 14.0;
-    const TITLE_BODY_GAP: f32 = 4.0;
-    const WRAP_GAP: f32 = 6.0;
-    let btn_h = ButtonSize::Regular.height();
-    let wrap_step = btn_h + WRAP_GAP;
+    let previous = scene.layer();
+    scene.set_layer(LayerId::Overlay);
+    block_hits(scene, viewport, "dialog:surface");
+    let width = viewport.w.min(592.0) - 32.0;
+    let column = ConfirmLayout::column(width);
+    // Labels draw at the medium weight in every button of this dialog.
+    let spec = |kind: ButtonKind, enabled: bool, text| {
+        ButtonSpec::new(kind.style().disabled(!enabled), text).weight(FontWeight::Medium)
+    };
     let cap = keys.chord("Mod+Enter");
-    // The buttons sit 14px inside the card. The primary keeps its keycap only for a fine pointer
-    // and only when the row still fits with it. A row that does not fit moves the primary below.
-    let discard_w = confirm_width(measure, "Discard and retire");
-    let others_w = discard_w + 6.0 + confirm_width(measure, "Cancel");
-    let retire_apply = retire.map(|retire| {
-        let enabled = !retire.conflict && !retire.pending;
-        let apply = ButtonSpec::new(ButtonKind::Primary.style().disabled(!enabled), "Apply and retire")
-            .weight(FontWeight::Medium);
+    let cancel = spec(ButtonKind::Secondary, true, "Cancel");
+    let mut buttons = vec![(cancel, ButtonHit::new("team:confirm_cancel", ""))];
+    if let Some(retire) = retire {
+        let discard = spec(ButtonKind::Secondary, !retire.pending, "Discard and retire");
+        let apply = spec(ButtonKind::Primary, !retire.conflict && !retire.pending, "Apply and retire");
         let keyed = apply.trailing(ButtonTrailing::Keycap(&cap));
-        let keycap = !keys.hide_shortcuts
-            && crate::dialogs::footer_keeps_keycap(width - 28.0, 6.0, others_w, keyed.width(measure));
-        if keycap { keyed } else { apply }
-    });
-    let wrap = retire_apply.is_some_and(|apply| others_w + 6.0 + apply.width(measure) > width - 28.0);
-    let title_tm = TypeRole::Title.metrics();
-    let lines = measure.wrap_lines(&message, width - 40.0, TypeRole::Ui.metrics().size, false);
-    let h = 97.0 + lines.len() as f32 * 18.0 + if wrap { wrap_step } else { 0.0 };
-    let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
-    crate::ui::surface::dialog_shell(scene, pal, card, plates);
-    label(
-        scene,
-        Rect::new(card.x + 20.0, card.y + TOP_PAD, width - 40.0, title_tm.line_height),
-        &title,
-        pal.fg1,
-        title_tm.size,
-        false,
-        true,
-    );
-    let body_y = card.y + TOP_PAD + title_tm.line_height + TITLE_BODY_GAP;
-    for (i, line) in lines.iter().enumerate() {
-        label(
-            scene,
-            Rect::new(
-                card.x + 20.0,
-                body_y + i as f32 * 18.0,
-                width - 40.0,
-                18.0,
-            ),
-            line,
-            pal.fg2,
-            TypeRole::Ui.metrics().size,
-            false,
-            false,
-        );
-    }
-    let y = card.bottom() - (BOTTOM_PAD + btn_h);
-    let mut right = card.right() - 14.0;
-    if let (Some(retire), Some(apply)) = (retire, retire_apply) {
-        let wide = apply.width(measure);
-        let apply_rect = Rect::new(right - wide, y, wide, btn_h);
-        apply.render(scene, pal, measure, apply_rect,
-            Some(ButtonHit { target: Some(apply_rect), ..ButtonHit::new("team:retire_apply", "") }));
-        if !wrap {
-            right -= wide + 6.0;
-        }
-        right -= discard_w;
-        button(
-            scene,
-            pal,
-            measure,
-            Rect::new(right, if wrap { y - wrap_step } else { y }, discard_w, btn_h),
-            "Discard and retire",
-            "team:retire_discard",
-            "",
-            false,
-            !retire.pending,
-        );
+        let widths = [cancel.width(measure), discard.width(measure), keyed.width(measure)];
+        let apply = if !keys.hide_shortcuts && ConfirmFooter::fits(&widths, column) { keyed } else { apply };
+        buttons.push((discard, ButtonHit::new("team:retire_discard", "")));
+        buttons.push((apply, ButtonHit::new("team:retire_apply", "")));
     } else if let Some(archive) = archive {
-        let text = if archive.files > 0 {
-            "Discard and archive"
-        } else {
-            "Archive"
-        };
-        let w = confirm_width(measure, text);
-        right -= w;
-        button(
-            scene,
-            pal,
-            measure,
-            Rect::new(right, y, w, btn_h),
-            text,
-            "team:archive_confirm",
-            "",
-            true,
-            true,
-        );
+        let text = if archive.files > 0 { "Discard and archive" } else { "Archive" };
+        buttons.push((spec(ButtonKind::Primary, true, text), ButtonHit::new("team:archive_confirm", "")));
     }
-    right -= confirm_width(measure, "Cancel") + 6.0;
-    let cancel = Rect::new(right, if wrap { y - wrap_step } else { y }, confirm_width(measure, "Cancel"), btn_h);
-    button(
-        scene,
-        pal,
-        measure,
-        cancel,
-        "Cancel",
-        "team:confirm_cancel",
-        "",
-        false,
-        true,
-    );
+    let footer = ConfirmFooter::new(buttons.iter().map(|(spec, _)| spec.width(measure)).collect(), column, coarse);
+    let lines = wrapped(measure, &message, TypeRole::Ui, column);
+    let body_h = lines.len() as f32 * TypeRole::Ui.metrics().line_height;
+    let layout = ConfirmLayout::new(viewport, width, body_h, &footer);
+    crate::ui::surface::dialog_shell(scene, pal, layout.card, plates);
+    layout.title(scene, &title, pal.fg1);
+    draw_lines(scene, layout.x, layout.body_y, layout.w, &lines, pal.fg2, TypeRole::Ui);
+    crate::ui::dialog::render_footer(scene, pal, measure, &layout, &footer, buttons);
     scene.set_layer(previous);
 }
 

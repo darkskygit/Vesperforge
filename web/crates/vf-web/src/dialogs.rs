@@ -1,6 +1,7 @@
 use crate::tokens::Palette2026;
 use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, focus_ring};
 use crate::ui::{BadgeStyle, badge, badge_width};
+use crate::ui::dialog::DialogTier;
 use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -568,7 +569,8 @@ pub(crate) fn render_security_dialog(
     let geom = theme.geometry().clone();
     let u = geom.space_unit;
     let safe_top = HOST_SAFE_BOTTOM;
-    let pad = 6.0 * u;
+    let m = DialogTier::Review.metrics(u);
+    let pad = m.pad_x;
 
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
     scene.push_hit(HitRegion {
@@ -587,7 +589,7 @@ pub(crate) fn render_security_dialog(
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
-    let title_h = title_tm.line_height + 3.0 * u;
+    let title_h = title_tm.line_height + m.title_gap;
     let footer_error_h = match &active.payload {
         QueuedSecurityDialog::Trust(t)
             if matches!(t.apply_state, TrustApplyState::Error { .. }) =>
@@ -602,12 +604,12 @@ pub(crate) fn render_security_dialog(
         0.0
     };
     let footer_rows_h = footer_rows_height(active, now_ms, reduced_motion, keys, measurer, inner_w, u);
-    let footer_h = 6.0 * u + footer_rows_h + footer_error_h + hint_extra_h;
+    let footer_h = m.footer_gap + footer_rows_h + footer_error_h + hint_extra_h;
     let content_h = measure_dialog_body_height(&active.payload, inner_w, u, theme, measurer);
 
-    let ideal_h = 2.0 * pad + title_h + content_h + footer_h;
+    let ideal_h = m.pad_top + m.pad_bottom + title_h + content_h + footer_h;
     let dlg_h = ideal_h.min(max_dlg_h);
-    let body_viewport_h = (dlg_h - 2.0 * pad - title_h - footer_h).max(40.0);
+    let body_viewport_h = (dlg_h - m.pad_top - m.pad_bottom - title_h - footer_h).max(40.0);
     active.max_scroll_y = (content_h - body_viewport_h).max(0.0);
     active.scroll_y = active.scroll_y.clamp(0.0, active.max_scroll_y);
 
@@ -631,7 +633,7 @@ pub(crate) fn render_security_dialog(
     let title_text = dialog_title(&active.payload);
     scene.text(
         dlg_rect.x + pad,
-        dlg_rect.y + pad,
+        dlg_rect.y + m.pad_top,
         title_text,
         theme.color(mode, "ink"),
         title_tm.size,
@@ -646,7 +648,7 @@ pub(crate) fn render_security_dialog(
         let qw = measurer.measure_width(&q_label, xs.size, false);
         scene.text(
             dlg_rect.x + dlg_rect.w - pad - qw,
-            center_in_row(dlg_rect.y + pad, title_tm.line_height, xs.line_height),
+            center_in_row(dlg_rect.y + m.pad_top, title_tm.line_height, xs.line_height),
             q_label,
             theme.color(mode, "ink-3"),
             xs.size,
@@ -660,7 +662,7 @@ pub(crate) fn render_security_dialog(
 
     let body_rect = Rect::new(
         dlg_rect.x + pad,
-        dlg_rect.y + pad + title_h,
+        dlg_rect.y + m.pad_top + title_h,
         inner_w,
         body_viewport_h,
     );
@@ -713,7 +715,7 @@ pub(crate) fn render_security_dialog(
     }
 
     // The reload error is the first footer row, so the buttons sit below it.
-    let footer_top = dlg_rect.y + dlg_rect.h - pad - footer_h + 6.0 * u + footer_error_h;
+    let footer_top = dlg_rect.y + dlg_rect.h - m.pad_bottom - footer_h + m.footer_gap + footer_error_h;
     if let QueuedSecurityDialog::Trust(t) = &active.payload
         && let TrustApplyState::Error { stage, message } = &t.apply_state
     {
@@ -1567,7 +1569,7 @@ fn footer_specs<'a>(active: &ActiveSecurityDialog, labels: &'a FooterLabels, hin
         .focused(active.focus == DialogFocusTarget::SafeButton);
     let safe = ButtonSpec::new(safe_style, labels.safe);
     let with_keycap = approve.trailing(ButtonTrailing::Keycap(hint));
-    let keycap = !keys.hide_shortcuts && armed && !is_applying && footer_keeps_keycap(avail, 2.0 * u,
+    let keycap = !keys.hide_shortcuts && armed && !is_applying && footer_keeps_keycap(avail, DialogTier::Review.metrics(u).button_gap,
         footer_width(&safe, measurer, 104.0), footer_width(&with_keycap, measurer, 120.0));
     (safe, if keycap { with_keycap } else { approve }, keycap)
 }
@@ -1591,8 +1593,9 @@ fn footer_rows_height(active: &ActiveSecurityDialog, now_ms: u64, reduced_motion
     let labels = footer_labels(active, now_ms, reduced_motion);
     let hint = keys.chord("Mod+Enter");
     let (safe, approve, _) = footer_specs(active, &labels, &hint, keys, now_ms, reduced_motion, measurer, avail, u);
-    if footer_width(&safe, measurer, 104.0) + 2.0 * u + footer_width(&approve, measurer, 120.0) > avail {
-        2.0 * 32.0 + 2.0 * u
+    let m = DialogTier::Review.metrics(u);
+    if footer_width(&safe, measurer, 104.0) + m.button_gap + footer_width(&approve, measurer, 120.0) > avail {
+        2.0 * 32.0 + m.row_gap
     } else {
         32.0
     }
@@ -1621,15 +1624,16 @@ fn render_dialog_footer(
     let hint_text = hint_text.as_str();
     let (safe, approve, _) = footer_specs(active, &labels, hint_text, keys, now_ms, reduced_motion, measurer, rect.w, u);
     let (safe_w, approve_w) = (footer_width(&safe, measurer, 104.0), footer_width(&approve, measurer, 120.0));
-    let wrap = safe_w + 2.0 * u + approve_w > rect.w;
+    let m = DialogTier::Review.metrics(u);
+    let wrap = safe_w + m.button_gap + approve_w > rect.w;
 
     // When the row does not fit, the primary button moves below and keeps the right edge.
-    let approve_y = if wrap { rect.y + 32.0 + 2.0 * u } else { rect.y };
+    let approve_y = if wrap { rect.y + 32.0 + m.row_gap } else { rect.y };
     let approve_rect = Rect::new(rect.x + rect.w - approve_w, approve_y, approve_w, 32.0);
     let safe_rect = if wrap {
         Rect::new(rect.x + rect.w - safe_w.min(rect.w), rect.y, safe_w.min(rect.w), 32.0)
     } else {
-        Rect::new(approve_rect.x - 2.0 * u - safe_w, rect.y, safe_w, 32.0)
+        Rect::new(approve_rect.x - m.button_gap - safe_w, rect.y, safe_w, 32.0)
     };
 
     let pal = Palette2026::for_mode(mode);
@@ -1756,44 +1760,58 @@ fn format_keeps_summary(policy: &SandboxPolicy) -> String {
 }
 
 pub(crate) fn render_plugin_confirmation(
-    scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps,
+    scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps, coarse: bool,
     confirmation: &crate::app::plugin_pages::Confirmation, plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::{tokens::RectExt, ui};
+    use crate::ui::{self, dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, draw_lines, wrapped}};
+    // The card keeps this margin to the viewport on every side.
+    const MARGIN: f32 = 16.0;
     let viewport = Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height());
-    let width = 392.0_f32.min(viewport.w - 32.0);
-    let rect = Rect::new((viewport.w - width) * 0.5, (viewport.h - 158.0) * 0.5, width, 158.0);
-    let layer = scene.layer();
-    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    ui::surface::scrim(scene, plates, ui::surface::Scrim::Workbench(pal), 1.0);
-    ui::block_hits(scene, viewport, "view:cancel");
-    ui::surface::dialog_shell(scene, pal, rect, plates);
-    ui::block_hits(scene, rect, "view:confirm_body");
-    let x = rect.x + 18.0;
-    let w = rect.w - 36.0;
-    ui::label(scene, x, rect.y + 16.0, &confirmation.call.title, pal.fg1,
-        TypeRole::Title.metrics(), FontWeight::Medium, w);
-    let body = format!("{} will do this right away.", confirmation.call.plugin_title);
-    ui::label(scene, x, rect.y + 48.0, &body, pal.fg1, TypeRole::Ui.metrics(), FontWeight::Regular, w);
-    ui::label(scene, x, rect.y + 70.0, &confirmation.reason, pal.fg3, TypeRole::Meta.metrics(), FontWeight::Regular, w);
-    let btn_h = 36.0;
-    let y = rect.bottom() - 16.0 - btn_h;
-    let cancel_w = 76.0;
-    let cancel = Rect::new(x, y, cancel_w, btn_h);
-    ui::button(scene, pal, cancel, ButtonKind::Secondary.style().focused(!confirmation.confirm_focused),
-        "Cancel", ButtonHit::new("view:cancel", ""));
+    let width = 392.0_f32.min(viewport.w - 2.0 * MARGIN);
+    let column = ConfirmLayout::column(width);
+    let (ui_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
+    let body = wrapped(measure, &format!("{} will do this right away.", confirmation.call.plugin_title),
+        TypeRole::Ui, column);
+
+    let cancel = ButtonSpec::new(ButtonKind::Secondary.style().focused(!confirmation.confirm_focused), "Cancel");
     let chord = keys.chord("Mod+Enter");
     let confirm = ButtonSpec::new(ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
         &confirmation.call.label);
     let keyed = confirm.trailing(ButtonTrailing::Keycap(&chord));
-    let confirm = if !keys.hide_shortcuts && footer_keeps_keycap(w, 8.0, cancel_w, keyed.width(measure)) {
+    let cancel_w = cancel.width(measure);
+    let confirm = if !keys.hide_shortcuts && ConfirmFooter::fits(&[cancel_w, keyed.width(measure)], column) {
         keyed
     } else {
         confirm
     };
-    let confirm_w = confirm.width(measure).min(w - cancel_w - 8.0);
-    confirm.render(scene, pal, measure, Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, btn_h),
-        Some(ButtonHit::new("view:confirm", "")));
+    let footer = ConfirmFooter::new(vec![cancel_w, confirm.width(measure).min(column)], column, coarse);
+
+    // The reason wraps in full while the card fits the viewport. Past that its last line ends in
+    // an ellipsis, so the buttons stay on screen.
+    let lead_h = body.len() as f32 * ui_tm.line_height + CONFIRM_LINE_GAP;
+    let frame_h = ConfirmLayout::new(viewport, width, lead_h, &footer).card.h;
+    let max_lines = ((viewport.h - 2.0 * MARGIN - frame_h) / meta_tm.line_height).floor().max(2.0) as usize;
+    let mut reason = wrapped(measure, &confirmation.reason, TypeRole::Meta, column);
+    if reason.len() > max_lines {
+        let rest = reason.split_off(max_lines - 1).join(" ");
+        reason.push(crate::tokens::truncate_end(measure, &rest, meta_tm.size, false, column));
+    }
+    let body_h = lead_h + reason.len() as f32 * meta_tm.line_height;
+    let layout = ConfirmLayout::new(viewport, width, body_h, &footer);
+
+    let layer = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    ui::surface::scrim(scene, plates, ui::surface::Scrim::Workbench(pal), 1.0);
+    ui::block_hits(scene, viewport, "view:cancel");
+    ui::surface::dialog_shell(scene, pal, layout.card, plates);
+    ui::block_hits(scene, layout.card, "view:confirm_body");
+    layout.title(scene, &confirmation.call.title, pal.fg1);
+    let y = draw_lines(scene, layout.x, layout.body_y, layout.w, &body, pal.fg1, TypeRole::Ui);
+    draw_lines(scene, layout.x, y + CONFIRM_LINE_GAP, layout.w, &reason, pal.fg3, TypeRole::Meta);
+    ui::dialog::render_footer(scene, pal, measure, &layout, &footer, vec![
+        (cancel, ButtonHit::new("view:cancel", "")),
+        (confirm, ButtonHit::new("view:confirm", "")),
+    ]);
     scene.set_layer(layer);
 }
 
@@ -1914,6 +1932,178 @@ mod geometry_tests {
                 }
             }
         }
+    }
+
+    /// The confirm dialog card: the last wide fill drawn under the buttons.
+    fn confirm_card(frame: &crate::app::RenderedAppFrame, faces: &[vf_gpui::layout::Rect]) -> vf_gpui::layout::Rect {
+        frame.scene.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+            .filter(|card| card.w >= 200.0 && faces.iter().all(|f| card.contains(f.x + 1.0, f.y + 1.0)
+                && card.contains(f.right() - 1.0, f.bottom() - 1.0)))
+            .last()
+            .expect("dialog card")
+    }
+
+    /// Text commands drawn over the card, after its fill, as `(x, y, text, size, mono)`.
+    fn card_texts(frame: &crate::app::RenderedAppFrame, card: vf_gpui::layout::Rect)
+        -> Vec<(f32, f32, String, f32, bool)> {
+        frame.scene.all_commands()
+            .skip_while(|cmd| !matches!(cmd, DrawCommand::FillRect { rect, .. } if *rect == card))
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text { x, y, text, size, mono, .. } if card.contains(*x + 1.0, *y + 1.0) =>
+                    Some((*x, *y, text.clone(), *size, *mono)),
+                _ => None,
+            }).collect()
+    }
+
+    fn confirm_render(scene: &str, vw: f32, vh: f32, touch: bool) -> (VfWebApp, crate::app::RenderedAppFrame) {
+        confirm_render_with(scene, vw, vh, crate::state::InputModality { coarse_pointer: touch, can_hover: !touch })
+    }
+
+    fn confirm_render_with(scene: &str, vw: f32, vh: f32, modality: crate::state::InputModality)
+        -> (VfWebApp, crate::app::RenderedAppFrame) {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.set_input_modality(modality);
+        app.load_demo_state(scene);
+        let _ = app.render_frame(vw, vh, 2.0);
+        let frame = app.render_frame(vw, vh, 2.0);
+        (app, frame)
+    }
+
+    const CONFIRM_DIALOGS: [(&str, &[&str]); 7] = [
+        ("apply-preflight", &["worktree:apply_cancel", "worktree:apply_confirm"]),
+        ("archive-dirty-worktree", &["worktree:archive_discard", "worktree:archive_cancel"]),
+        ("revert-irreversible-dialog", &["diff:revert_confirm_cancel", "diff:revert_confirm_apply"]),
+        ("team-retire-confirm", &["team:confirm_cancel", "team:retire_discard", "team:retire_apply"]),
+        ("team-archive-confirm", &["team:confirm_cancel", "team:archive_confirm"]),
+        ("plugin-view-home-confirm", &["view:cancel", "view:confirm"]),
+        ("plugin-view-home-confirm-long", &["view:cancel", "view:confirm"]),
+    ];
+
+    #[test]
+    fn confirm_dialogs_share_one_frame_and_right_aligned_footer() {
+        use crate::ui::dialog::DialogTier;
+        let m = DialogTier::Confirm.metrics(4.0);
+        let title_h = crate::tokens::TypeRole::Title.metrics().line_height;
+        for (scene, actions) in CONFIRM_DIALOGS {
+            for (vw, vh) in [(1440.0_f32, 900.0), (390.0, 844.0)] {
+                let (_, fine) = confirm_render(scene, vw, vh, false);
+                let faces: Vec<_> = actions.iter().map(|action| {
+                    fine.scene.hit_regions.iter().rev().find(|hit| hit.action == *action)
+                        .map(|hit| hit.rect).unwrap_or_else(|| panic!("{scene}: no {action}"))
+                }).collect();
+                let card = confirm_card(&fine, &faces);
+                let mut texts: Vec<(f32, f32)> = card_texts(&fine, card).into_iter()
+                    .filter(|t| !faces.iter().any(|f| f.contains(t.0 + 1.0, t.1 + 1.0)))
+                    .map(|t| (t.0, t.1)).collect();
+                texts.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let at = format!("{scene} @{vw}");
+                assert_eq!(texts[0], (card.x + m.pad_x, card.y + m.pad_top), "{at}: title");
+                assert_eq!(texts[1].1, card.y + m.pad_top + title_h + m.title_gap, "{at}: title to body");
+                let right = faces.iter().map(|f| f.right()).fold(f32::MIN, f32::max);
+                assert!((right - (card.right() - m.pad_x)).abs() < 0.01, "{at}: buttons end at {right}");
+                let hint = fine.scene.all_commands().any(|cmd| matches!(cmd,
+                    DrawCommand::Text { text, .. } if text.starts_with("Press ")));
+                let bottom = faces.iter().map(|f| f.bottom()).fold(f32::MIN, f32::max);
+                if !hint {
+                    assert!((card.bottom() - bottom - m.pad_bottom).abs() < 0.01, "{at}: bottom inset");
+                }
+                for (i, a) in faces.iter().enumerate() {
+                    assert_eq!(a.h, crate::ui::ButtonSize::Regular.height(), "{at}: button height");
+                    for b in &faces[i + 1..] {
+                        let apart = a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+                        assert!(apart, "{at}: {a:?} overlaps {b:?}");
+                        if a.y == b.y && (b.x - a.right()).abs() < 40.0 {
+                            assert!((b.x - a.right() - m.button_gap).abs() < 0.01, "{at}: button gap {}", b.x - a.right());
+                        }
+                        if a.y != b.y {
+                            assert!(((a.y - b.y).abs() - a.h - m.row_gap).abs() < 0.01, "{at}: row gap");
+                        }
+                    }
+                }
+
+                // A coarse pointer gets touch sized targets with the button gap between them in a
+                // row and the row gap between rows. It follows the pointer, not hover.
+                for can_hover in [false, true] {
+                    let modality = crate::state::InputModality { coarse_pointer: true, can_hover };
+                    let (_, coarse) = confirm_render_with(scene, vw, vh, modality);
+                    let targets: Vec<_> = actions.iter().map(|action| {
+                        coarse.scene.hit_regions.iter().rev().find(|hit| hit.action == *action).map(|hit| hit.rect).unwrap()
+                    }).collect();
+                    let card = confirm_card(&coarse, &targets);
+                    let at = format!("{at} coarse hover={can_hover}");
+                    for (i, t) in targets.iter().enumerate() {
+                        assert!(t.h >= crate::tokens::TOUCH_TARGET, "{at}: {t:?} is short");
+                        assert!(t.x >= card.x && t.right() <= card.right() && t.y >= card.y && t.bottom() <= card.bottom(),
+                            "{at}: {t:?} leaves {card:?}");
+                        for u in &targets[i + 1..] {
+                            let same_row = (t.center_y() - u.center_y()).abs() < 0.01;
+                            if same_row {
+                                let apart = (u.x - t.right()).max(t.x - u.right());
+                                assert!(apart >= m.button_gap - 0.01, "{at}: {t:?} and {u:?} are {apart} apart");
+                            } else {
+                                let apart = (u.y - t.bottom()).max(t.y - u.bottom());
+                                assert!(apart >= m.row_gap - 0.01, "{at}: rows {t:?} and {u:?} are {apart} apart");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_confirmation_wraps_the_host_reason_and_grows() {
+        use crate::ui::dialog::DialogTier;
+        let column_right = |card: vf_gpui::layout::Rect| card.right() - DialogTier::Confirm.metrics(4.0).pad_x;
+        for (vw, vh) in [(1440.0_f32, 900.0), (390.0, 844.0)] {
+            let (_, short) = confirm_render("plugin-view-home-confirm", vw, vh, false);
+            let (app, long) = confirm_render("plugin-view-home-confirm-long", vw, vh, false);
+            let faces = |f: &crate::app::RenderedAppFrame| vec![hit_rect(&f.scene, "view:confirm")];
+            let (short_card, card) = (confirm_card(&short, &faces(&short)), confirm_card(&long, &faces(&long)));
+            let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            let confirm = hit_rect(&long.scene, "view:confirm");
+            let mut lines: Vec<(f32, String)> = card_texts(&long, card).into_iter()
+                .filter(|t| t.3 == crate::tokens::TypeRole::Meta.metrics().size && !confirm.contains(t.0 + 1.0, t.1 + 1.0))
+                .map(|(x, y, text, size, mono)| {
+                    use vf_gpui::text::TextMeasurer;
+                    assert!(x + measure.measure_width(&text, size, mono) <= column_right(card) + 0.5,
+                        "@{vw}: {text:?} runs past the column");
+                    (y, text)
+                }).collect();
+            lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(lines.len() >= 2, "@{vw}: the long reason wraps");
+            let joined = lines.iter().map(|(_, t)| t.trim()).collect::<Vec<_>>().join(" ");
+            assert!(joined.ends_with("until someone locks it again by hand."), "@{vw}: reason cut: {joined}");
+            let line_h = crate::tokens::TypeRole::Meta.metrics().line_height;
+            assert!((card.h - short_card.h - (lines.len() - 1) as f32 * line_h).abs() < 0.01, "@{vw}: the card grows per line");
+        }
+    }
+
+    #[test]
+    fn plugin_confirmation_caps_a_reason_taller_than_the_viewport() {
+        let (vw, vh) = (390.0_f32, 480.0);
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        app.load_demo_state("plugin-view-home-confirm");
+        let confirmation = app.plugin_views.confirmation.as_mut().expect("confirmation");
+        confirmation.reason = "The lock asks again for every remote change. ".repeat(40);
+        let _ = app.render_frame(vw, vh, 2.0);
+        let frame = app.render_frame(vw, vh, 2.0);
+        let confirm = hit_rect(&frame.scene, "view:confirm");
+        let card = confirm_card(&frame, &[confirm]);
+        assert!(card.y >= 16.0 && card.bottom() <= vh - 16.0, "{card:?} leaves the viewport");
+        let cancel = frame.scene.hit_regions.iter().rev().find(|hit| hit.action == "view:cancel").unwrap().rect;
+        assert!(confirm.bottom() <= card.bottom() && cancel.y >= card.y, "the buttons stay on the card");
+        let last = card_texts(&frame, card).into_iter()
+            .filter(|t| t.3 == crate::tokens::TypeRole::Meta.metrics().size && !confirm.contains(t.0 + 1.0, t.1 + 1.0))
+            .max_by(|a, b| a.1.total_cmp(&b.1)).expect("reason lines");
+        assert!(last.2.ends_with('…'), "the last reason line ends in an ellipsis: {:?}", last.2);
     }
 
     #[test]

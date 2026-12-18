@@ -7,6 +7,7 @@ pub(crate) mod hit;
 pub(crate) mod keycap;
 pub mod menu;
 pub(crate) mod chip;
+pub(crate) mod dialog;
 pub(crate) mod input;
 pub(crate) mod media;
 pub(crate) mod row;
