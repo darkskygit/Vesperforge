@@ -37,6 +37,8 @@ namespace mx = mlx::core;
 using mx::array;
 
 inline constexpr int prefill_rows = 16;
+// Fit a full verification batch in one weight pass and bound the per-thread accumulators.
+inline constexpr int decode_tile_rows = 24;
 inline constexpr int threads = 128;
 
 inline int rotation_group(int rot) {
@@ -454,7 +456,7 @@ inline array dense_decode(const TrellisLinearEntry& tr, const array& x) {
         "trellis_dense_decode", {"w", "xh", "xsum", "rows", "centre"}, {"partial"},
         decode_source, codes_header);
     const int rows = x.shape(0);
-    const int passes = (rows + 3) / 4;
+    const int passes = (rows + decode_tile_rows - 1) / decode_tile_rows;
     const int mt = (rows + passes - 1) / passes;
     const int xg = rotation_group(tr.rot_in);
     const int splits = tr.k / xg;
@@ -513,7 +515,7 @@ inline array project_linear(const TrellisLinearEntry& tr, const array& x,
         if (rows >= 5 && (!exact_lanes || verify_nax)) {
             return dense_prefill(tr, flat, mx::metal::is_nax_available());
         }
-        constexpr int chunk = 16;
+        constexpr int chunk = decode_tile_rows;
         if (rows <= chunk) return dense_decode(tr, flat);
         std::vector<array> chunks;
         chunks.reserve((rows + chunk - 1) / chunk);

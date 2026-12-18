@@ -146,11 +146,12 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
     }
     mx::eval(singles);
     const auto label = "code=" + std::to_string(static_cast<int>(code)) + " N=" + std::to_string(n) +
-                       " K=" + std::to_string(k);
+                       " K=" + std::to_string(k) + " rot=" + std::to_string(rot);
     double decode_error = 0;
+    std::vector<std::vector<Bf>> expected_rows;
     for (int row = 0; row < (check_all_rows ? m : 1); ++row) {
         const auto input = std::span(fx).subspan(size_t(row) * k, k);
-        const auto expected = split_reference(tr, bytes, input, false);
+        const auto& expected = expected_rows.emplace_back(split_reference(tr, bytes, input, false));
         const auto actual = std::span(singles[row].data<Bf>(), n);
         equal_bits(actual, expected, label + " split CPU reference");
         // Unpack and check against the original serial CPU implementation.
@@ -163,8 +164,12 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
         const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true, false);
         mx::eval(result);
         for (int row = 0; row < rows; ++row) {
-            equal_bits({result.data<Bf>() + size_t(row) * n, size_t(n)}, {singles[row].data<Bf>(), size_t(n)},
-                       label + " width=" + std::to_string(rows) + " row=" + std::to_string(row));
+            const auto actual = std::span(result.data<Bf>() + size_t(row) * n, n);
+            const auto row_label = label + " width=" + std::to_string(rows) + " row=" + std::to_string(row);
+            equal_bits(actual, {singles[row].data<Bf>(), size_t(n)}, row_label + " single row");
+            if (row < static_cast<int>(expected_rows.size())) {
+                equal_bits(actual, expected_rows[row], row_label + " split CPU reference");
+            }
         }
     }
 
@@ -254,6 +259,10 @@ int main() {
         for (auto code : codes) test_projection(code, {128, 1280, 256}, exact_widths, prefill_widths, true);
         for (const Shape shape : {Shape{128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 8192}}) {
             test_projection(TrellisCode::T2p5, shape, exact_widths, prefill_widths, true);
+        }
+        const auto trellis6_widths = std::span(exact_widths).first(24);
+        for (const Shape shape : {Shape{128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 4096}}) {
+            test_projection(TrellisCode::T6, shape, trellis6_widths, {}, true);
         }
         for (const Shape shape : {Shape{1280, 5120, 1024}, {2304, 5120, 1024}, {4096, 1280, 256},
                                   {5120, 8192, 2048}, {32768, 1280, 256}}) {
