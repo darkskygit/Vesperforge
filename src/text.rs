@@ -1223,6 +1223,8 @@ pub struct TextModel {
     deepseek_engram: Option<Box<DeepSeekEngram>>,
     stream_mode: StreamMode,
     low_watermark_bytes: u64,
+    #[cfg(test)]
+    ignore_live_host_pressure: bool,
     has_standby_tables: bool,
     /// Set while the streamed tables serve reads. It is shared with [`StreamingWeights`].
     resident_tables_evicted: Arc<AtomicBool>,
@@ -2279,6 +2281,8 @@ impl TextModel {
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(),
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
+            #[cfg(test)]
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -2642,6 +2646,8 @@ impl TextModel {
             deepseek_engram: Some(engram),
             stream_mode: StreamMode::Always,
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
+            #[cfg(test)]
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -2936,6 +2942,8 @@ impl TextModel {
             deepseek_engram: None,
             stream_mode: StreamMode::from_env(),
             low_watermark_bytes: engram_stream::low_watermark_bytes(recommended_working_set()),
+            #[cfg(test)]
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -3655,11 +3663,18 @@ impl TextModel {
         projected_tokens: usize,
         projected_kv_growth: u64,
     ) -> Result<(), TextError> {
+        let memory_pressure = crate::bench_memory::live_memory_pressure;
+        #[cfg(test)]
+        let memory_pressure: fn() -> Option<(u64, u64)> = if self.ignore_live_host_pressure {
+            || None
+        } else {
+            memory_pressure
+        };
         self.probe_resident_tables_with_reclaim(
             force_probe,
             projected_tokens,
             projected_kv_growth,
-            crate::bench_memory::live_memory_pressure,
+            memory_pressure,
             crate::bench_memory::live_metal_headroom,
             // In-memory snapshots are the cheapest memory, so they go before the tables.
             || {
@@ -9174,7 +9189,8 @@ mod tests {
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         fixture.write_equivalent_engram(None);
-        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let mut model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        model.ignore_live_host_pressure = true;
         let engram = model.deepseek_engram.as_deref().unwrap();
         let rows = &engram.rows;
         rows.evict_to(0);
@@ -9208,6 +9224,7 @@ mod tests {
         bind(deepseek_engram_read, Some(deepseek_engram_prefetch));
         let before = rows.stats();
         assert_eq!(trace(), expected);
+        assert_eq!(rows.cache_memory(), (scale_bytes, scale_bytes));
         assert!(rows.stats().prefetches_hit >= before.prefetches_hit + 6);
         assert_eq!(rows.evict_to(0), scale_bytes);
         assert_eq!(trace(), expected);
@@ -11331,6 +11348,7 @@ mod tests {
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            ignore_live_host_pressure: false,
             has_standby_tables: !at_load,
             resident_tables_evicted: Arc::new(AtomicBool::new(at_load)),
             loaded_weight_bytes: expected_bytes,
@@ -11839,6 +11857,7 @@ mod tests {
                 deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: false,
                 has_standby_tables: false,
                 resident_tables_evicted: Arc::new(AtomicBool::new(true)),
                 loaded_weight_bytes: 0,
@@ -12396,6 +12415,7 @@ mod tests {
             deepseek_engram: None,
             stream_mode: StreamMode::Auto,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -13460,6 +13480,7 @@ mod tests {
                 deepseek_engram: None,
                 stream_mode,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: false,
                 has_standby_tables: false,
                 resident_tables_evicted: Arc::new(AtomicBool::new(true)),
                 loaded_weight_bytes: 0,
@@ -13724,6 +13745,7 @@ mod tests {
             deepseek_engram: None,
             stream_mode: StreamMode::Never,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
@@ -13922,6 +13944,7 @@ mod tests {
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: false,
                 has_standby_tables: false,
                 resident_tables_evicted: Arc::new(AtomicBool::new(true)),
                 loaded_weight_bytes: 0,
@@ -14080,6 +14103,7 @@ mod tests {
                 deepseek_engram: None,
                 stream_mode: StreamMode::Never,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                ignore_live_host_pressure: false,
                 has_standby_tables: false,
                 resident_tables_evicted: Arc::new(AtomicBool::new(true)),
                 loaded_weight_bytes: 0,
@@ -14711,6 +14735,7 @@ mod tests {
             deepseek_engram: None,
             stream_mode: StreamMode::Never,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: loaded_bytes,

@@ -561,6 +561,8 @@ impl TextModel {
             deepseek_engram: None,
             stream_mode: StreamMode::Always,
             low_watermark_bytes: 0,
+            #[cfg(test)]
+            ignore_live_host_pressure: false,
             has_standby_tables: false,
             resident_tables_evicted: Arc::new(AtomicBool::new(true)),
             loaded_weight_bytes: 0,
