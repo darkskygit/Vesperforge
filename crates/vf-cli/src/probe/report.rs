@@ -245,8 +245,8 @@ const HEADLINES: [(&str, &str); 12] = [
     ("hw.read.f32.1024mib.v1", "read 1 GiB"),
     ("hw.copy.f32.1024mib.v1", "read and write 1 GiB"),
     ("hw.gemm.bf16.n4096.v1", "BF16 GEMM 4096"),
-    ("hw.nax41.int8.tgsram.sg4.bk64.n4096.v1", "NAX41 INT8 TG-SRAM 4096"),
-    ("hw.nax41.fp8.tgsram.sg4.bk64.n4096.v1", "NAX41 FP8 TG-SRAM 4096"),
+    ("hw.nax41.int8.inline.sg4.bk64.n4096.v1", "NAX41 INT8 inline 4096"),
+    ("hw.nax41.fp8.inline.sg4.bk64.n4096.v1", "NAX41 FP8 inline 4096"),
     ("hw.qmm.bf16.n8192.k2048.g64b4.m1.v1", "4-bit QMV 8192x2048"),
     ("hw.sched.fence.v1", "tiny kernel with fence"),
     (

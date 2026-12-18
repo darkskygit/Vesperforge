@@ -11,6 +11,8 @@
 // Environment override:
 //   VESPERFORGE_APPLE11_NAX=0  disables Apple11 Metal 4.1 detection for A/B runs.
 
+#include "metal_kernel.hpp"
+
 #include <mlx/backend/metal/device.h>
 #include <mlx/backend/metal/utils.h>
 #include <mlx/mlx.h>
@@ -169,6 +171,9 @@ struct MatmulConfig {
     MatmulLayout layout = MatmulLayout::TgSram;
     int bk = 64;
     int num_sg = 4;
+    int bm = 0;
+    int bn = 0;
+    int swizzle_log = 0;
 };
 
 struct MatmulParams {
@@ -177,7 +182,16 @@ struct MatmulParams {
     int K;
     int tiles_m;
     int tiles_n;
+    int swizzle_log;
 };
+
+inline int effective_bm(const MatmulConfig& cfg) noexcept {
+    return cfg.bm > 0 ? cfg.bm : (cfg.num_sg == 4 ? 64 : 32);
+}
+
+inline int effective_bn(const MatmulConfig& cfg) noexcept {
+    return cfg.bn > 0 ? cfg.bn : (cfg.num_sg == 4 ? 64 : 32);
+}
 
 inline const char* matmul_dtype_tag(MatmulDtype dtype) {
     switch (dtype) {
@@ -198,8 +212,19 @@ inline const char* matmul_layout_tag(MatmulLayout layout) {
 }
 
 inline std::string matmul_kernel_name(const MatmulConfig& cfg) {
-    return std::string("vf_m41_mm_") + matmul_dtype_tag(cfg.dtype) + "_" + matmul_layout_tag(cfg.layout) + "_sg" +
-           std::to_string(cfg.num_sg) + "_bk" + std::to_string(cfg.bk);
+    std::string name = std::string("vf_m41_mm_") + matmul_dtype_tag(cfg.dtype) + "_" +
+                       matmul_layout_tag(cfg.layout) + "_sg" + std::to_string(cfg.num_sg) + "_bk" +
+                       std::to_string(cfg.bk);
+    const int def_tile = cfg.num_sg == 4 ? 64 : 32;
+    const int bm = effective_bm(cfg);
+    const int bn = effective_bn(cfg);
+    if (bm != def_tile || bn != def_tile) {
+        name += "_bm" + std::to_string(bm) + "_bn" + std::to_string(bn);
+    }
+    if (cfg.swizzle_log > 0) {
+        name += "_swz" + std::to_string(cfg.swizzle_log);
+    }
+    return name;
 }
 
 inline std::string matmul_kernel_source(const MatmulConfig& cfg) {
@@ -244,8 +269,8 @@ inline std::string matmul_kernel_source(const MatmulConfig& cfg) {
         throw std::invalid_argument("unknown metal41 MatmulLayout");
     }
 
-    const int bm = cfg.num_sg == 4 ? 64 : 32;
-    const int bn = cfg.num_sg == 4 ? 64 : 32;
+    const int bm = effective_bm(cfg);
+    const int bn = effective_bn(cfg);
     const int bk = cfg.bk;
     const int threads = cfg.num_sg * 32;
     const std::string name = matmul_kernel_name(cfg);
@@ -256,7 +281,7 @@ inline std::string matmul_kernel_source(const MatmulConfig& cfg) {
     src += "#include <metal_tensor>\n";
     src += "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
     src += "using namespace metal;\n";
-    src += "struct MatmulParams { int M; int N; int K; int tiles_m; int tiles_n; };\n";
+    src += "struct MatmulParams { int M; int N; int K; int tiles_m; int tiles_n; int swizzle_log; };\n";
     src += "kernel void " + name + "(\n";
     src += "    const device " + std::string(raw_type) + "* a [[buffer(0)]],\n";
     src += "    const device " + std::string(raw_type) + "* b [[buffer(1)]],\n";
@@ -268,8 +293,15 @@ inline std::string matmul_kernel_source(const MatmulConfig& cfg) {
     src += "    constexpr int BN = " + std::to_string(bn) + ";\n";
     src += "    constexpr int BK = " + std::to_string(bk) + ";\n";
     src += "    constexpr int THREADS = " + std::to_string(threads) + ";\n";
-    src += "    const int tile_m = int(tgid.y);\n";
-    src += "    const int tile_n = int(tgid.x);\n";
+    if (cfg.swizzle_log > 0) {
+        src += "    const int gx = int(tgid.x);\n";
+        src += "    const int gy = int(tgid.y);\n";
+        src += "    const int tile_m = (gy << p.swizzle_log) + (gx & ((1 << p.swizzle_log) - 1));\n";
+        src += "    const int tile_n = gx >> p.swizzle_log;\n";
+    } else {
+        src += "    const int tile_m = int(tgid.y);\n";
+        src += "    const int tile_n = int(tgid.x);\n";
+    }
     src += "    if (tile_m >= p.tiles_m || tile_n >= p.tiles_n) return;\n";
     src += "    const int m0 = tile_m * BM;\n";
     src += "    const int n0 = tile_n * BN;\n";
@@ -440,11 +472,14 @@ public:
         auto& out = outputs[0];
         out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
-        const int bm = cfg_.num_sg == 4 ? 64 : 32;
-        const int bn = cfg_.num_sg == 4 ? 64 : 32;
+        const int bm = effective_bm(cfg_);
+        const int bn = effective_bn(cfg_);
         const int tiles_m = (m_ + bm - 1) / bm;
         const int tiles_n = (n_ + bn - 1) / bn;
-        const MatmulParams params{m_, n_, k_, tiles_m, tiles_n};
+        const int swizzle_log = cfg_.swizzle_log;
+        const int grid_y = swizzle_log > 0 ? ((tiles_m + (1 << swizzle_log) - 1) >> swizzle_log) : tiles_m;
+        const int grid_x = swizzle_log > 0 ? (tiles_n << swizzle_log) : tiles_n;
+        const MatmulParams params{m_, n_, k_, tiles_m, tiles_n, swizzle_log};
 
         const std::string kname = matmul_kernel_name(cfg_);
         auto* kernel = get_metal41_kernel(
@@ -460,7 +495,7 @@ public:
         encoder.set_output_array(out, 2);
         encoder.set_bytes(params, 3);
         encoder.dispatch_threadgroups(
-            MTL::Size(tiles_n, tiles_m, 1), MTL::Size(req_threads, 1, 1));
+            MTL::Size(grid_x, grid_y, 1), MTL::Size(req_threads, 1, 1));
     }
 
     DEFINE_NAME(Metal41NAXMatmul)
@@ -473,6 +508,9 @@ public:
         const auto& rhs = static_cast<const Metal41MatmulPrimitive&>(other);
         return cfg_.dtype == rhs.cfg_.dtype && cfg_.layout == rhs.cfg_.layout &&
                cfg_.bk == rhs.cfg_.bk && cfg_.num_sg == rhs.cfg_.num_sg &&
+               effective_bm(cfg_) == effective_bm(rhs.cfg_) &&
+               effective_bn(cfg_) == effective_bn(rhs.cfg_) &&
+               cfg_.swizzle_log == rhs.cfg_.swizzle_log &&
                m_ == rhs.m_ && n_ == rhs.n_ && k_ == rhs.k_;
     }
 
@@ -516,11 +554,30 @@ inline mlx::core::array matmul(
     mlx::core::StreamOrDevice s = {}) {
     (void)matmul_dtype_tag(cfg.dtype);
     (void)matmul_layout_tag(cfg.layout);
-    if (cfg.bk != 32 && cfg.bk != 64) {
-        throw std::invalid_argument("metal41::matmul supports BK=32 or BK=64 only.");
-    }
     if (cfg.num_sg != 1 && cfg.num_sg != 4) {
         throw std::invalid_argument("metal41::matmul supports 1 or 4 simdgroups only.");
+    }
+    if (cfg.swizzle_log < 0 || cfg.swizzle_log > 4) {
+        throw std::invalid_argument("metal41::matmul swizzle_log must be in [0, 4].");
+    }
+    if (cfg.bm < 0 || cfg.bn < 0) {
+        throw std::invalid_argument("metal41::matmul BM and BN must be non-negative.");
+    }
+    const int bm = effective_bm(cfg);
+    const int bn = effective_bn(cfg);
+    if ((bm != 32 && bm != 64 && bm != 128) || (bn != 32 && bn != 64 && bn != 128)) {
+        throw std::invalid_argument("metal41::matmul supports BM/BN of 32, 64, or 128 only.");
+    }
+    if (cfg.layout == MatmulLayout::TgSram) {
+        const int def_tile = cfg.num_sg == 4 ? 64 : 32;
+        if (cfg.bk != 32 && cfg.bk != 64) {
+            throw std::invalid_argument("metal41::matmul TgSram supports BK=32 or BK=64 only.");
+        }
+        if (bm != def_tile || bn != def_tile) {
+            throw std::invalid_argument("metal41::matmul TgSram requires default BM/BN tile size.");
+        }
+    } else if (cfg.bk != 32 && cfg.bk != 64 && cfg.bk != 128) {
+        throw std::invalid_argument("metal41::matmul tensor_inline supports BK=32, 64, or 128 only.");
     }
     auto stream = mlx::core::to_stream(s);
     if (stream.device != mlx::core::Device::gpu) {
@@ -541,8 +598,6 @@ inline mlx::core::array matmul(
     if (k != k_b || m <= 0 || n <= 0 || k <= 0) {
         throw std::invalid_argument("metal41::matmul shape mismatch.");
     }
-    const int bm = cfg.num_sg == 4 ? 64 : 32;
-    const int bn = cfg.num_sg == 4 ? 64 : 32;
     const bool is_fp_packed = cfg.dtype == MatmulDtype::Fp8 || cfg.dtype == MatmulDtype::Fp4;
     if (cfg.layout == MatmulLayout::TensorInline) {
         if (k % cfg.bk != 0 || m % bm != 0 || n % bn != 0) {
@@ -573,6 +628,118 @@ inline mlx::core::array matmul(
     return mlx::core::array(
         {m, n}, out_dtype,
         std::make_shared<Metal41MatmulPrimitive>(stream, cfg, m, n, k), {ac, bc});
+}
+
+// Metal 4.0 tensor_inline INT8 matmul2d hardware ruler via vf::metal_kernel,
+// matching metal41::matmul (TensorInline) for side-by-side MSL 4.0 vs 4.1 comparison.
+inline mlx::core::array matmul_m40_int8_inline(
+    const mlx::core::array& a, const mlx::core::array& b, int bm, int bn, int bk, int swizzle_log,
+    mlx::core::StreamOrDevice s = {}) {
+    if ((bm != 32 && bm != 64 && bm != 128) || (bn != 32 && bn != 64 && bn != 128)) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline supports BM/BN of 32, 64, or 128 only.");
+    }
+    if (bk != 32 && bk != 64 && bk != 128) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline supports BK of 32, 64, or 128 only.");
+    }
+    if (swizzle_log < 0 || swizzle_log > 4) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline swizzle_log must be in [0, 4].");
+    }
+    auto stream = mlx::core::to_stream(s);
+    if (stream.device != mlx::core::Device::gpu) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline requires a GPU stream.");
+    }
+    if (a.ndim() != 2 || b.ndim() != 2) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline requires 2D inputs A[M, K] and B[N, K].");
+    }
+    if (a.dtype() != mlx::core::int8 || b.dtype() != mlx::core::int8) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline requires int8 inputs.");
+    }
+    const int m = a.shape(0);
+    const int n = b.shape(0);
+    const int k = a.shape(1);
+    if (k != b.shape(1) || m <= 0 || n <= 0 || k <= 0) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline shape mismatch.");
+    }
+    if (m % bm != 0 || n % bn != 0 || k % bk != 0) {
+        throw std::invalid_argument("metal41::matmul_m40_int8_inline requires aligned M, N, K.");
+    }
+    if (!mlx::core::metal::is_nax_available()) {
+        throw std::runtime_error("Metal 4 NAX is not available on this device.");
+    }
+
+    static constexpr auto m40_header = R"metal(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+)metal";
+    static constexpr auto m40_source = R"metal(
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    using i8_tensor_t = metal::tensor<device int8_t, extents_t, metal::tensor_inline>;
+    using out_tensor_t = metal::tensor<device int32_t, extents_t, metal::tensor_inline>;
+
+    const int M = params[0];
+    const int N = params[1];
+    const int K = params[2];
+    const int tiles_m = params[3];
+    const int tiles_n = params[4];
+    const int swz = params[5];
+
+    const int gx = int(threadgroup_position_in_grid.x);
+    const int gy = int(threadgroup_position_in_grid.y);
+    const int tile_m = swz > 0 ? ((gy << swz) + (gx & ((1 << swz) - 1))) : gy;
+    const int tile_n = swz > 0 ? (gx >> swz) : gx;
+    if (tile_m >= tiles_m || tile_n >= tiles_n) {
+        return;
+    }
+
+    const int m0 = tile_m * BM;
+    const int n0 = tile_n * BN;
+
+    i8_tensor_t tA((device int8_t*)a, extents_t(K, M), strides_t{1, K});
+    i8_tensor_t tB((device int8_t*)b, extents_t(K, N), strides_t{1, K});
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+
+    auto a_slice = [&](int k0) { return tA.template slice<BK, BM>(k0, m0); };
+    auto b_slice = [&](int k0) { return tB.template slice<BK, BN>(k0, n0); };
+    using a_t = decltype(a_slice(0));
+    using b_t = decltype(b_slice(0));
+
+    auto cT = op.template get_destination_cooperative_tensor<a_t, b_t, int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0;
+    }
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        auto a_tile = a_slice(k0);
+        auto b_tile = b_slice(k0);
+        op.run(a_tile, b_tile, cT);
+    }
+
+    out_tensor_t tD((device int32_t*)out, extents_t(N, M), strides_t{1, N});
+    auto d_tile = tD.template slice<BN, BM>(n0, m0);
+    cT.store(d_tile);
+)metal";
+    static const auto k_m40 = vf::metal_kernel(
+        "vf_m40_mm_i8_inline", {"a", "b", "params"}, {"out"}, m40_source, m40_header, true);
+
+    auto ac = mlx::core::contiguous(a, false, stream);
+    auto bc = mlx::core::contiguous(b, false, stream);
+    constexpr int threads = 128;
+    const int tiles_m = m / bm;
+    const int tiles_n = n / bn;
+    const int grid_y = swizzle_log > 0 ? ((tiles_m + (1 << swizzle_log) - 1) >> swizzle_log) : tiles_m;
+    const int grid_x = (swizzle_log > 0 ? (tiles_n << swizzle_log) : tiles_n) * threads;
+    const mlx::core::array params({m, n, k, tiles_m, tiles_n, swizzle_log}, mlx::core::int32);
+    return k_m40(
+        {ac, bc, params}, {{m, n}}, {mlx::core::int32}, {grid_x, grid_y, 1}, {threads, 1, 1},
+        {{"BM", bm}, {"BN", bn}, {"BK", bk}}, std::nullopt, false, stream)[0];
 }
 
 } // namespace metal41

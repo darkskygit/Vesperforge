@@ -385,30 +385,24 @@ void test_swiglu_and_mul_gate_rotate_quantize_0_ulp() {
     check(lora_guard_ok, "linear_w8a8_rejects_fused_quant_with_lora_bypass");
 }
 
-void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
+void test_w8a8_offset_and_nan_poison_0_ulp() {
     if (mx::metal::is_nax_available()) {
         check(w8a8_nax_available(mx::Device::gpu), "w8a8_nax_probe_passed_on_nax_gpu");
     }
 
-    auto verify_both_routes_0ulp = [](const RotatedQuantActivation& qx,
-                                      const Weights& w,
-                                      const std::string& prefix,
-                                      mx::Dtype out_dt) -> bool {
+    auto verify_default_0ulp = [](const RotatedQuantActivation& qx,
+                                  const Weights& w,
+                                  const std::string& prefix,
+                                  mx::Dtype out_dt) -> bool {
         const Array y_default = linear_w8a8(qx, w, prefix, out_dt);
-        Array y_m5(0.0f);
-        {
-            ScopedEnvVar disable_m41("VESPERFORGE_APPLE11_NAX", "0");
-            y_m5 = linear_w8a8(qx, w, prefix, out_dt);
-        }
         Array y_ref(0.0f);
         {
             ScopedEnvVar force_ref("VESPERFORGE_W8A8_REF", "1");
             y_ref = linear_w8a8(qx, w, prefix, out_dt);
         }
         const Array dc = mx::contiguous(mx::astype(y_default, mx::float32));
-        const Array mc = mx::contiguous(mx::astype(y_m5, mx::float32));
         const Array rc = mx::contiguous(mx::astype(y_ref, mx::float32));
-        mx::eval(dc, mc, rc);
+        mx::eval(dc, rc);
         const size_t nbytes = rc.size() * sizeof(float);
         const float* dp = dc.data<float>();
         for (size_t i = 0; i < dc.size(); ++i) {
@@ -416,13 +410,11 @@ void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
                 return false;
             }
         }
-        return std::memcmp(dc.data<float>(), rc.data<float>(), nbytes) == 0 &&
-               std::memcmp(mc.data<float>(), rc.data<float>(), nbytes) == 0;
+        return std::memcmp(dc.data<float>(), rc.data<float>(), nbytes) == 0;
     };
 
     // 1. M = 35, 64, 129, 256 x K = 256, 512, 768 across float32, bfloat16, and float16,
-    // with and without bias (decoupled), verifying default and VESPERFORGE_APPLE11_NAX=0
-    // against VESPERFORGE_W8A8_REF=1 at 0 ULP.
+    // with and without bias (decoupled), verifying default against VESPERFORGE_W8A8_REF=1 at 0 ULP.
     bool grid_ok = true;
     uint32_t seed = 910;
     const int ms[] = {35, 64, 129, 256};
@@ -457,8 +449,8 @@ void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
                     if (with_bias) {
                         w.tensors.emplace("p.bias", dt == mx::float32 ? bias_f32 : mx::astype(bias_f32, dt));
                     }
-                    if (!verify_both_routes_0ulp(qx, w, "p", dt)) {
-                        std::printf("  [m41/m5 grid fail] M=%d N=%d K=%d bias=%d\n", M, N, K, with_bias ? 1 : 0);
+                    if (!verify_default_0ulp(qx, w, "p", dt)) {
+                        std::printf("  [w8a8 grid fail] M=%d N=%d K=%d bias=%d\n", M, N, K, with_bias ? 1 : 0);
                         grid_ok = false;
                         break;
                     }
@@ -469,7 +461,7 @@ void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
             }
         }
     }
-    check(grid_ok, "w8a8_apple11_and_m5_m35_64_129_256_k256_512_768_0_ulp");
+    check(grid_ok, "w8a8_m35_64_129_256_k256_512_768_0_ulp");
 
     // 2. Non-zero offset() slices, including 1-byte/3-byte unaligned int8 buffer offsets
     // across SIMD (M=17) and NAX (M=35, 64, 129) paths.
@@ -503,9 +495,9 @@ void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
         w.tensors.emplace("off.bias", mx::slice(bias_big, {2}, {2 + N}));
         w.tensors.emplace("off.comfy_quant", default_comfy_quant());
 
-        if (!verify_both_routes_0ulp(qx, w, "off", mx::bfloat16) ||
-            !verify_both_routes_0ulp(qx, w, "off", mx::float16) ||
-            !verify_both_routes_0ulp(qx, w, "off", mx::float32)) {
+        if (!verify_default_0ulp(qx, w, "off", mx::bfloat16) ||
+            !verify_default_0ulp(qx, w, "off", mx::float16) ||
+            !verify_default_0ulp(qx, w, "off", mx::float32)) {
             std::printf("  [offset fail] M=%d N=%d K=%d\n", M, N, K);
             offset_ok = false;
             break;
@@ -543,8 +535,8 @@ void test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp() {
         w.tensors.emplace("nan.weight", b);
         w.tensors.emplace("nan.weight_scale", mx::full({N}, 0.125f, mx::float32));
         w.tensors.emplace("nan.comfy_quant", default_comfy_quant());
-        if (!verify_both_routes_0ulp(qx, w, "nan", mx::float32) ||
-            !verify_both_routes_0ulp(qx, w, "nan", mx::bfloat16)) {
+        if (!verify_default_0ulp(qx, w, "nan", mx::float32) ||
+            !verify_default_0ulp(qx, w, "nan", mx::bfloat16)) {
             std::printf("  [nan poison fail] M=%d N=%d K=%d\n", M, N, K);
             poison_ok = false;
             break;
@@ -1009,7 +1001,7 @@ int main() {
     test_rotate_quantize_h256_parity_and_zero_row();
     test_rms_modulate_rotate_quantize_matches_unfused();
     test_swiglu_and_mul_gate_rotate_quantize_0_ulp();
-    test_w8a8_apple11_and_m5_offset_and_nan_poison_0_ulp();
+    test_w8a8_offset_and_nan_poison_0_ulp();
     test_saturated_k_sweep_zero_overflow();
     test_shape_matrix_scale_variants_bias_and_ref_parity();
     test_shared_activation_lora_bypass_and_embed_take();

@@ -339,6 +339,44 @@ int main() {
                                                 64, 4});
               }),
               "M2 rejects FP4 tensor_inline with row stride not multiple of 128B");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul(
+                      i8_sq, i8_sq,
+                      vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Int8, vf::metal41::MatmulLayout::TgSram,
+                                                128, 4, 128, 64, 3});
+              }),
+              "M2 rejects TgSram with BK=128 and non-default BM/BN");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul(
+                      i8_sq, i8_sq,
+                      vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Int8, vf::metal41::MatmulLayout::TensorInline,
+                                                64, 4, 64, 64, 5});
+              }),
+              "M2 rejects out-of-range swizzle_log");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul(
+                      i8_sq, i8_sq,
+                      vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Int8, vf::metal41::MatmulLayout::TensorInline,
+                                                64, 4, -64, 64, 0});
+              }),
+              "M2 rejects negative BM/BN");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_m40_int8_inline(i8_sq, i8_sq, 128, 64, 128, 3);
+              }),
+              "M2 rejects unaligned shape for matmul_m40_int8_inline");
+        {
+            const vf::metal41::MatmulConfig swz_cfg{
+                vf::metal41::MatmulDtype::Int8, vf::metal41::MatmulLayout::TensorInline, 128, 4, 128, 64, 3};
+            const std::string kname = vf::metal41::matmul_kernel_name(swz_cfg);
+            const std::string ksrc = vf::metal41::matmul_kernel_source(swz_cfg);
+            check(kname == "vf_m41_mm_i8_inline_sg4_bk128_bm128_bn64_swz3",
+                  "M2 encodes non-default BM/BN and swizzle_log in kernel name");
+            check(ksrc.find("constexpr int BM = 128;") != std::string::npos &&
+                      ksrc.find("constexpr int BN = 64;") != std::string::npos &&
+                      ksrc.find("constexpr int BK = 128;") != std::string::npos &&
+                      ksrc.find("p.swizzle_log") != std::string::npos,
+                  "M2 emits BM/BN/BK and swizzle mapping in kernel source");
+        }
     }
 
     // M3: int8/uint8/fp8/fp4/tensor_inline accuracy on Apple11, or clean fallback refusal on older GPUs.
@@ -438,6 +476,50 @@ int main() {
                 threw = std::string_view(err.what()).find("Apple11") != std::string_view::npos;
             }
             check(threw, "M3 non-Apple11 rejects metal41::matmul cleanly without crashing");
+        }
+    }
+
+    // M3b: Full-matrix 0-ULP GPU check for swizzled INT8 tensor_inline tiles with
+    // tiles_m < (1 << swizzle_log) to exercise the swizzle out-of-bounds guard.
+    {
+        constexpr int sm = 384, sn = 256, sk = 256;
+        std::mt19937 rng(4109);
+        std::vector<int8_t> ah(size_t(sm) * sk), bh(size_t(sn) * sk);
+        for (auto& v : ah) v = int8_t(int(rng() % 31) - 15);
+        for (auto& v : bh) v = int8_t(int(rng() % 31) - 15);
+        std::vector<int32_t> ref(size_t(sm) * sn, 0);
+        for (int r = 0; r < sm; ++r) {
+            for (int c = 0; c < sn; ++c) {
+                int32_t acc = 0;
+                for (int kk = 0; kk < sk; ++kk) {
+                    acc += int32_t(ah[size_t(r) * sk + kk]) * int32_t(bh[size_t(c) * sk + kk]);
+                }
+                ref[size_t(r) * sn + c] = acc;
+            }
+        }
+        Array a_arr(ah.data(), {sm, sk}, mx::int8);
+        Array b_arr(bh.data(), {sn, sk}, mx::int8);
+        Array ref_arr(ref.data(), {sm, sn}, mx::int32);
+        mx::eval(a_arr, b_arr, ref_arr);
+
+        if (a11_avail) {
+            for (const vf::metal41::MatmulConfig cfg : {
+                     vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Int8,
+                                               vf::metal41::MatmulLayout::TensorInline, 128, 4, 128, 64, 3},
+                     vf::metal41::MatmulConfig{vf::metal41::MatmulDtype::Int8,
+                                               vf::metal41::MatmulLayout::TensorInline, 128, 4, 64, 128, 3},
+                 }) {
+                Array got = vf::metal41::matmul(a_arr, b_arr, cfg);
+                mx::eval(got);
+                check(bit_equal(got, ref_arr),
+                      "M3b Apple11 swz3 full-matrix 0-ULP " + vf::metal41::matmul_kernel_name(cfg));
+            }
+        }
+        if (nax) {
+            Array got = vf::metal41::matmul_m40_int8_inline(a_arr, b_arr, 128, 64, 128, 3);
+            mx::eval(got);
+            check(bit_equal(got, ref_arr),
+                  "M3b Metal 4.0 swz3 128x64x128 full-matrix 0-ULP matmul_m40_int8_inline");
         }
     }
 

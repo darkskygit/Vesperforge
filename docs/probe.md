@@ -32,7 +32,7 @@ is reported as `skipped` with a reason, so every result holds every id of the ru
 | --- | --- |
 | `hw.read`, `hw.copy`, `hw.take` | FP32 read, read and write, and random 4 KiB row gathers of 16 MiB to 4 GiB |
 | `hw.gemm` | BF16, FP16 and FP32 square GEMM of 2048 and 4096 |
-| `hw.nax41` | Metal 4.1 Apple11 NAX `matmul2d` for INT8, UINT8, FP8 E4M3FN and FP4 E2M1FN at 4096, comparing double-buffered threadgroup SRAM and `tensor_inline`, `BK=64` and `BK=32`, and 4-SG and 1-SG launches |
+| `hw.nax41` | Metal 4.1 Apple11 NAX `matmul2d` for INT8, UINT8, FP8 E4M3FN and FP4 E2M1FN at 4096, comparing double-buffered threadgroup SRAM and `tensor_inline`, `BK=64` and `BK=32`, 4-SG and 1-SG launches, swizzled INT8 `tensor_inline` tile shapes (`64x64x64`, `128x64x128`, `64x128x128`) and a Metal 4.0 `tensor_inline` control |
 | `hw.qmm` | `quantized_matmul` at two projection shapes, six group and bit pairs, 1 to 4096 rows |
 | `hw.gather_qmm` | MoE `gather_qmm` for the Flash-Next and Qwen4-35B expert banks, sorted and unsorted, balanced and skewed routes |
 | `hw.sdpa` | MLX attention with 256-wide heads and two K/V heads, decode and causal prefill |
@@ -57,7 +57,7 @@ in the time. `qmv.row` cases with four rows take the paired path the engine uses
 non-NAX sparse attention kernel. Compare them across releases with
 `vesperforge probe compare`.
 
-The probe calls the kernel entry points the engine uses. It builds no kernels of
+The probe calls the kernel entry points the engine uses, and `hw.nax41` calls the hardware ruler primitives in `native/metal41_nax.hpp`. It builds no kernels of
 its own and changes no process setting other than the MLX memory limit of its
 workers. Some entry points build their Metal pipelines directly, as they do in the
 engine. The parent starts each worker without `VESPERFORGE_*` and `MLX_*`

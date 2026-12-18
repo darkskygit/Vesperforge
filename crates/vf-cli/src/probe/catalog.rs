@@ -827,8 +827,49 @@ fn nax41(groups: &mut Vec<Group>) {
     groups.push(Group {
         kind: "nax41",
         args: vec![N as i64],
-        memory_bytes: 384 * MIB,
+        memory_bytes: 512 * MIB,
         cases,
+    });
+
+    // Separate worker group for swizzled INT8 tensor_inline ceiling probes so timing stays
+    // isolated from the multi-dtype group above.
+    const SWZ_SPECS: [(&str, i64, i64, i64, i64, i64); 4] = [
+        ("inline", 1, 64, 64, 64, 3),
+        ("inline", 1, 128, 64, 128, 3),
+        ("inline", 1, 64, 128, 128, 3),
+        ("m40_inline", 2, 128, 64, 128, 3),
+    ];
+    let swz_cases = SWZ_SPECS
+        .iter()
+        .map(|&(layout_name, lay, bm, bn, bk, swz)| {
+            let packed = 4 | (swz << 8) | (bm << 16) | (bn << 24);
+            Case {
+                id: format!("hw.nax41.int8.{layout_name}.swz{swz}.{bm}x{bn}x{bk}.n{N}.v1"),
+                route: if lay == 2 { "nax" } else { "nax41" },
+                variant: [0, lay, bk, packed],
+                shape: shape(&[
+                    ("m", json!(N)),
+                    ("n", json!(N)),
+                    ("k", json!(N)),
+                    ("dtype", json!("int8")),
+                    ("layout", json!(layout_name)),
+                    ("bm", json!(bm)),
+                    ("bn", json!(bn)),
+                    ("bk", json!(bk)),
+                    ("swizzle_log", json!(swz)),
+                    ("simdgroups", json!(4)),
+                ]),
+                bytes: 2 * N * N + N * N * 4,
+                flops: 2 * N * N * N,
+                metric: Metric::Compute,
+            }
+        })
+        .collect();
+    groups.push(Group {
+        kind: "nax41",
+        args: vec![N as i64],
+        memory_bytes: 512 * MIB,
+        cases: swz_cases,
     });
 }
 
@@ -876,7 +917,7 @@ mod tests {
             }
         }
         // A new case is a deliberate change: update the count with it.
-        assert_eq!(seen.len(), 771);
+        assert_eq!(seen.len(), 775);
     }
 
     #[test]
@@ -892,7 +933,12 @@ mod tests {
             "qsa.attn.nax.h24.m2048.kv8192.v1",
             "hw.read.f32.1024mib.v1",
             "hw.gemm.bf16.n4096.v1",
-            "hw.nax41.int8.tgsram.sg4.bk64.n4096.v1",
+            "hw.nax41.int8.inline.sg4.bk64.n4096.v1",
+            "hw.nax41.fp8.inline.sg4.bk64.n4096.v1",
+            "hw.nax41.int8.inline.swz3.64x64x64.n4096.v1",
+            "hw.nax41.int8.inline.swz3.128x64x128.n4096.v1",
+            "hw.nax41.int8.inline.swz3.64x128x128.n4096.v1",
+            "hw.nax41.int8.m40_inline.swz3.128x64x128.n4096.v1",
         ] {
             assert!(ids.contains(id), "{id}");
         }
