@@ -232,23 +232,20 @@ pub(crate) fn resolve_desktop_panes(
             stage_w: (vw - left_w).max(240.0),
         };
     }
-    if changes_maximized {
-        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
-        let drawer_w = (vw - left_w - STAGE_AXIS_MIN_W).max(INSPECTOR_DEFAULT_W);
-        return DesktopPaneLayout {
-            rail_open: want_rail_open,
-            rail_auto_collapsed: false,
-            left_w,
-            drawer_w,
-            stage_w: (vw - left_w - drawer_w).max(240.0),
-        };
-    }
-    let requested_right_w = inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
+    let requested_right_w = if changes_maximized {
+        INSPECTOR_DEFAULT_W
+    } else {
+        inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
+    };
     let rail_auto_collapsed = want_rail_open && (vw - RAIL_WIDTH - requested_right_w) < STAGE_MIN_W;
     let rail_open = want_rail_open && !rail_auto_collapsed;
     let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
     let max_right_w = (vw - left_w - STAGE_MIN_W).max(0.0);
-    let drawer_w = requested_right_w.min(max_right_w);
+    let drawer_w = if changes_maximized {
+        max_right_w
+    } else {
+        requested_right_w.min(max_right_w)
+    };
     let stage_w = (vw - left_w - drawer_w).max(240.0);
     DesktopPaneLayout {
         rail_open,
@@ -2092,26 +2089,32 @@ mod selection_tests {
         use super::{STAGE_MIN_W, resolve_desktop_panes};
         use crate::tokens::RAIL_WIDTH;
         let cases = [
-            // (vw, want_rail, right_open, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage)
-            (960.0, true, true, 420.0, false, true, 420.0, 540.0),
-            (1000.0, true, true, 420.0, false, true, 420.0, 580.0),
-            (1004.0, true, true, 420.0, true, false, 420.0, 352.0),
-            (1140.0, true, true, 560.0, false, true, 560.0, 580.0),
-            (1144.0, true, true, 560.0, true, false, 560.0, 352.0),
-            (1440.0, true, true, 420.0, true, false, 420.0, 788.0),
-            (1440.0, true, true, 560.0, true, false, 560.0, 648.0),
-            (900.0, true, true, 560.0, false, true, 548.0, 352.0),
-            (700.0, false, true, 420.0, false, false, 348.0, 352.0),
-            (960.0, true, false, 420.0, true, false, 420.0, 728.0),
+            // (vw, want_rail, right_open, changes_max, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage)
+            (960.0, true, true, false, 420.0, false, true, 420.0, 540.0),
+            (1000.0, true, true, false, 420.0, false, true, 420.0, 580.0),
+            (1004.0, true, true, false, 420.0, true, false, 420.0, 352.0),
+            (1140.0, true, true, false, 560.0, false, true, 560.0, 580.0),
+            (1144.0, true, true, false, 560.0, true, false, 560.0, 352.0),
+            (1440.0, true, true, false, 420.0, true, false, 420.0, 788.0),
+            (1440.0, true, true, false, 560.0, true, false, 560.0, 648.0),
+            (900.0, true, true, false, 560.0, false, true, 548.0, 352.0),
+            (700.0, false, true, false, 420.0, false, false, 348.0, 352.0),
+            (960.0, true, false, false, 420.0, true, false, 420.0, 728.0),
+            (1440.0, true, true, true, 420.0, true, false, 856.0, 352.0),
+            (1004.0, true, true, true, 420.0, true, false, 420.0, 352.0),
+            (1000.0, true, true, true, 420.0, false, true, 648.0, 352.0),
+            (960.0, true, true, true, 420.0, false, true, 608.0, 352.0),
+            (900.0, true, true, true, 420.0, false, true, 548.0, 352.0),
+            (700.0, false, true, true, 420.0, false, false, 348.0, 352.0),
         ];
-        for (vw, want_rail, right_open, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage) in cases {
-            let layout = resolve_desktop_panes(vw, want_rail, right_open, false, false, inspector_w);
-            assert_eq!(layout.rail_open, exp_rail, "vw={vw} inspector_w={inspector_w}");
-            assert_eq!(layout.rail_auto_collapsed, exp_auto, "vw={vw} inspector_w={inspector_w}");
-            assert_eq!(layout.left_w, if exp_rail { RAIL_WIDTH } else { 0.0 }, "vw={vw}");
-            assert_eq!(layout.drawer_w, exp_drawer, "vw={vw} inspector_w={inspector_w}");
-            assert_eq!(layout.stage_w, exp_stage, "vw={vw} inspector_w={inspector_w}");
-            assert!(layout.stage_w >= STAGE_MIN_W, "stage dropped below minimum at vw={vw}");
+        for (vw, want_rail, right_open, changes_max, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage) in cases {
+            let layout = resolve_desktop_panes(vw, want_rail, right_open, false, changes_max, inspector_w);
+            assert_eq!(layout.rail_open, exp_rail, "vw={vw} max={changes_max} inspector_w={inspector_w}");
+            assert_eq!(layout.rail_auto_collapsed, exp_auto, "vw={vw} max={changes_max} inspector_w={inspector_w}");
+            assert_eq!(layout.left_w, if exp_rail { RAIL_WIDTH } else { 0.0 }, "vw={vw} max={changes_max}");
+            assert_eq!(layout.drawer_w, exp_drawer, "vw={vw} max={changes_max} inspector_w={inspector_w}");
+            assert_eq!(layout.stage_w, exp_stage, "vw={vw} max={changes_max} inspector_w={inspector_w}");
+            assert!(layout.stage_w >= STAGE_MIN_W, "stage dropped below minimum at vw={vw} max={changes_max}");
         }
     }
 
@@ -2152,5 +2155,15 @@ mod selection_tests {
         assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
         let deck = app.last_deck_rect.expect("deck rect at 1004");
         assert!(deck.right() <= 1004.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
+
+        // Maximized changes keeps the same auto-collapse threshold and sidebar mutual exclusion.
+        app.inspector_maximized = true;
+        let frame = app.render_frame(960.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        let deck = app.last_deck_rect.expect("deck rect maximized at 960");
+        assert!(deck.right() <= super::STAGE_MIN_W - STAGE_AXIS_EDGE_PAD);
+        app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+        assert_eq!(app.right_stage, RightStageMode::Closed);
+        assert_eq!(app.rail_open_override, Some(true));
     }
 }
