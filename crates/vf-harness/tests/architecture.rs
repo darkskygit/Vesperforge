@@ -14,7 +14,7 @@ fn root() -> PathBuf {
 
 #[test]
 fn craft_ratchet_boot_js_lines() {
-    const MAX_BOOT_JS_LINES: usize = 3_783;
+    const MAX_BOOT_JS_LINES: usize = 3_779;
     let lines = include_str!("../../../web/boot.js").lines().count();
     assert!(lines <= MAX_BOOT_JS_LINES, "web/boot.js has {lines} lines, limit is {MAX_BOOT_JS_LINES}");
 }

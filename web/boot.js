@@ -87,9 +87,7 @@ function fontCapHeight(c, size) {
   let cap = fontMetricsCache.get(key);
   if (cap === undefined) {
     const m = c.measureText("H");
-    cap = (typeof m.actualBoundingBoxAscent === "number" && m.actualBoundingBoxAscent > 0)
-      ? m.actualBoundingBoxAscent
-      : size * 0.72;
+    cap = m.actualBoundingBoxAscent > 0 ? m.actualBoundingBoxAscent : size * 0.72;
     if (fontMetricsCache.size >= 256) fontMetricsCache.clear();
     fontMetricsCache.set(key, cap);
   }
@@ -122,7 +120,7 @@ globalThis.__vfMeasureText = function vfMeasureText(text, sizePx, mono, weight) 
     measureCtx.font = font;
     lastMeasureFont = font;
   }
-  if ("letterSpacing" in measureCtx && spacing !== lastMeasureSpacing) {
+  if (spacing !== lastMeasureSpacing) {
     measureCtx.letterSpacing = spacing;
     lastMeasureSpacing = spacing;
   }
@@ -301,7 +299,6 @@ if (bootRecovery) bootRecovery.href = recoveryUrl(params.get("session"), params.
 
 function syncUrlLocation(sessionUid, branchId, teamId = null) {
   if (bootRecovery) bootRecovery.href = recoveryUrl(sessionUid, branchId);
-  if (!window.history || typeof window.history.replaceState !== "function") return;
   const url = new URL(window.location.href);
   if (teamId != null) url.searchParams.set("team", String(teamId));
   else url.searchParams.delete("team");
@@ -934,7 +931,7 @@ function drawIcon(c, { id, rect, color, stroke }) {
 
 function drawText(c, cmd) {
   c.font = canvasFont(cmd.size, cmd.mono, cmd.weight, cmd.italic);
-  if ("letterSpacing" in c) c.letterSpacing = textSpacing(cmd.size, cmd.mono, cmd.weight);
+  c.letterSpacing = textSpacing(cmd.size, cmd.mono, cmd.weight);
   c.fillStyle = cmd.color;
   let y;
   if (cmd.baseline != null) {
@@ -1225,7 +1222,6 @@ function syncDomAnchors(frame) {
         iframe.style.width = `${anchor.rect.w}px`;
         iframe.style.height = `${height}px`;
         const isInert = Boolean(anchor.inert) || securityDialogOpen;
-        iframe.style.pointerEvents = isInert ? "none" : "auto";
         iframe.inert = isInert;
         flushSurfaceQueue(entry);
       }
