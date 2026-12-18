@@ -3,7 +3,9 @@
 
 use serde_json::{Value, json};
 use vf_harness_proto::{
-    events::{ApprovalId, ApprovalSource, RunProgressStage}, models::Effort,
+    events::{ApprovalId, ApprovalSource, RunProgressStage},
+    jobs::{JobStatus, JobView},
+    models::Effort,
     plan::{AskUserQuestion, AskUserRequest, PlanItem, PlanSnapshot},
     session::{ApprovalView, ModelSelection, RunFailure, RunView, SpeedTotals},
     tree::{BlobRef, Branch, Node, NodeKind, SiblingTurnRef, TurnSummary},
@@ -23,7 +25,7 @@ use crate::pulse::PulseState;
 use crate::state::{SessionStatus, SessionSummary};
 use crate::composer::{BranchDraft, DraftAttachment, QueuedMessage, SentSteerItem, AttachmentUploadState};
 use crate::stream::{
-    ChangedFile, StreamAttachment, StreamCard, StreamTurn,
+    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn,
     ToolStatus, ToolStep, TurnBlock, TurnReceipt,
 };
 
@@ -229,6 +231,25 @@ impl DemoOverride {
 
     pub(crate) fn restore_run(&self, state: &mut crate::state::ClientState, telemetry: &mut TelemetryTracker) {
         *telemetry = TelemetryTracker::default();
+        for turn in &self.turns {
+            for block in &turn.blocks {
+                if let TurnBlock::Card(StreamCard::Command {
+                    call_node_id,
+                    job: None,
+                    running: true,
+                    tail,
+                    ..
+                }) = block
+                    && *call_node_id > 0
+                    && !tail.is_empty()
+                {
+                    state.live_output.insert(
+                        *call_node_id,
+                        crate::proc_popover::OutputTail::from_lines(tail, 5),
+                    );
+                }
+            }
+        }
         let Some(branch) = state.active_branch_id().map(str::to_owned) else { return };
         let Some(run) = state.active_runs.get_mut(&branch) else { return };
         if let Some(turn) = self.turns.last().filter(|turn| turn.show_caret)
@@ -424,11 +445,32 @@ impl FixturePath {
                 self.tool(None, tool, file_args(&file.path, file.added, file.removed),
                     Some(("", json!({"tool": tool}))), ms);
             }
-            StreamCard::Command { cmd, elapsed, tail, .. } => {
-                let duration = elapsed.strip_suffix('s').and_then(|s| s.parse::<f64>().ok())
+            StreamCard::Command { call_node_id, job, cmd, elapsed, running, tail, .. } => {
+                let elapsed_ms = elapsed
+                    .strip_suffix('s')
+                    .and_then(|s| s.parse::<f64>().ok())
                     .map(|s| (s * 1000.0).round() as u64);
-                self.tool(None, "bash", json!({"command":cmd}),
-                    Some((&tail.join("\n"), json!({"tool":"bash", "duration_ms":duration}))), ms);
+                let explicit_id = (*call_node_id > 0).then_some(*call_node_id);
+                if let Some(job) = job {
+                    let id = self.tool(explicit_id, "bash", json!({"command": cmd}), None, ms);
+                    let started_ms = SEARCH_WALL_MS.saturating_sub(elapsed_ms.unwrap_or(18_000)) as i64;
+                    self.snap.jobs.push(JobView {
+                        job_id: job.id.clone(),
+                        branch_id: self.snap.addr.branch.clone(),
+                        call_node_id: id,
+                        command: cmd.clone(),
+                        status: job.status,
+                        started_ms,
+                        ended_ms: None,
+                        tail_lines: tail.clone(),
+                    });
+                } else if *running {
+                    let started_ms = SEARCH_WALL_MS.saturating_sub(elapsed_ms.unwrap_or(4_000)) as i64;
+                    self.tool(explicit_id, "bash", json!({"command": cmd}), None, started_ms);
+                } else {
+                    self.tool(None, "bash", json!({"command":cmd}),
+                        Some((&tail.join("\n"), json!({"tool":"bash", "duration_ms":elapsed_ms}))), ms);
+                }
             }
             StreamCard::ErrorRecovery { reason, code, .. } => {
                 self.snap.failure = Some(RunFailure { run: 1, message: format!("{code}: {reason}") });
@@ -1090,13 +1132,13 @@ pub const DEMO_SCENES: &[&str] = &[
     "changes-long-path", "changes-maximized", "changes-revert-conflict", "changes-revert-running",
     "changes-revert-toast", "cjk-mixed-prose", "cmdk-error", "cmdk-messages", "cmdk-messages-indexing",
     "cmdk-messages-only", "cmdk-messages-pinyin", "cmdk-messages-preview", "cmdk-prefix-at",
-    "cmdk-prefix-slash", "cmdk-search-unavailable", "context", "ctx-popover-full",
+    "cmdk-prefix-slash", "cmdk-search-unavailable", "command-running", "context", "ctx-popover-full",
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
     "ctx-popover-zero", "danger",
     "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "dialog-trust-error", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
-    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "error-recovery",
     "global-draft-replaced", "global-page-direct", "global-page-return", "global-rail-eight",
     "global-rail-more", "global-rail-one", "global-rail-safe", "global-rail-three",
     "global-settings-empty", "global-settings-general", "global-settings-menu",
@@ -1106,7 +1148,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "global-workbench-single-select", "handoff-done", "handoff-failed", "handoff-writing",
     "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
     "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
-    "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
+    "image-generating", "image-queued", "job-running", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
     "lightbox-compare-2up", "lightbox-compare-4up", "lightbox-compare-zoom", "locate-wash", "map", "markdown-heading-code",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
@@ -2217,6 +2259,128 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     payload: "@Lead".to_owned(),
                 },
             ],
+            ..Default::default()
+        },
+        "command-running" => DemoOverride {
+            active: true,
+            state_name: "command-running".to_owned(),
+            workspace_name: "vesperforge".to_owned(),
+            workspace_path: "~/Source/Vesperforge".to_owned(),
+            session_title: "Run web unit tests".to_owned(),
+            branch_name: "main".to_owned(),
+            branch_count: 1,
+            pulse: Some(PulseState::RunningTool {
+                command: "cargo test -p vf-web --lib".to_owned(),
+                elapsed_s: 4.0,
+            }),
+            turns: demo_turns(vec![DemoTurn {
+                node_id: 1,
+                is_fork: false,
+                is_live: true,
+                is_error: false,
+                is_approval: false,
+                prompt: "Run the web crate unit tests and check layout assertions.".to_owned(),
+                attachments: Vec::new(),
+                sibling_idx: 1,
+                sibling_total: 1,
+                steps: Vec::new(),
+                prose: String::new(),
+                trailing_prose: String::new(),
+                show_caret: false,
+                caret_alpha: 0.0,
+                receipt: None,
+                cards: vec![StreamCard::Command {
+                    call_node_id: 201,
+                    job: None,
+                    cmd: "cargo test --manifest-path web/Cargo.toml -p vf-web --lib".to_owned(),
+                    passed_label: None,
+                    elapsed: "4s".to_owned(),
+                    running: true,
+                    tail: vec![
+                        "   Compiling vf-web v0.20.0".to_owned(),
+                        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s".to_owned(),
+                        "     Running unittests src/lib.rs (target/debug/deps/vf_web)".to_owned(),
+                        "running 142 tests".to_owned(),
+                    ],
+                }],
+            }]),
+            ..Default::default()
+        },
+        "job-running" => DemoOverride {
+            active: true,
+            state_name: "job-running".to_owned(),
+            workspace_name: "vesperforge".to_owned(),
+            workspace_path: "~/Source/Vesperforge".to_owned(),
+            session_title: "Background test watcher".to_owned(),
+            branch_name: "main".to_owned(),
+            branch_count: 1,
+            turns: demo_turns(vec![DemoTurn {
+                node_id: 1,
+                is_fork: false,
+                is_live: false,
+                is_error: false,
+                is_approval: false,
+                prompt: "Keep the web unit tests watching in the background while I edit.".to_owned(),
+                attachments: Vec::new(),
+                sibling_idx: 1,
+                sibling_total: 1,
+                steps: Vec::new(),
+                prose: String::new(),
+                trailing_prose: String::new(),
+                show_caret: false,
+                caret_alpha: 0.0,
+                receipt: None,
+                cards: vec![StreamCard::Command {
+                    call_node_id: 202,
+                    job: Some(CommandJob {
+                        id: "job-watch-1".to_owned(),
+                        status: JobStatus::Running,
+                        tail_base: 0,
+                    }),
+                    cmd: "cargo watch -x 'test --manifest-path web/Cargo.toml -p vf-web --lib'".to_owned(),
+                    passed_label: None,
+                    elapsed: "18s".to_owned(),
+                    running: true,
+                    tail: vec![
+                        "[Running 'cargo test --manifest-path web/Cargo.toml -p vf-web --lib']".to_owned(),
+                        "test stream::tests::stream_card_padding_and_command_header_geometry ... ok".to_owned(),
+                        "test result: ok. 142 passed; 0 failed; 0 ignored".to_owned(),
+                        "[Finished running. Watching for file changes...]".to_owned(),
+                    ],
+                }],
+            }]),
+            ..Default::default()
+        },
+        "error-recovery" => DemoOverride {
+            active: true,
+            state_name: "error-recovery".to_owned(),
+            workspace_name: "vesperforge".to_owned(),
+            workspace_path: "~/Source/Vesperforge".to_owned(),
+            session_title: "Vision input recovery".to_owned(),
+            branch_name: "main".to_owned(),
+            branch_count: 1,
+            turns: demo_turns(vec![DemoTurn {
+                node_id: 1,
+                is_fork: false,
+                is_live: false,
+                is_error: true,
+                is_approval: false,
+                prompt: "Compare against this screenshot and list what is still off.".to_owned(),
+                attachments: vec![stream_attachment(0)],
+                sibling_idx: 1,
+                sibling_total: 1,
+                steps: Vec::new(),
+                prose: String::new(),
+                trailing_prose: String::new(),
+                show_caret: false,
+                caret_alpha: 0.0,
+                receipt: None,
+                cards: vec![StreamCard::ErrorRecovery {
+                    reason: "Qwen3.8-27B cannot inspect attached images in this turn. Switch to a vision model or remove the image and retry the request.".to_owned(),
+                    code: "HTTP 501".to_owned(),
+                    has_image: true,
+                }],
+            }]),
             ..Default::default()
         },
         "cmdk-error" => DemoOverride {
@@ -4026,6 +4190,32 @@ mod workbench_tests {
                 "deck-states" => assert!(texts.contains(&"Loading weights")),
                 _ => {}
             }
+        }
+    }
+
+    #[test]
+    fn command_job_and_error_recovery_fixtures_render_through_production_stream() {
+        for (name, expected) in [
+            ("command-running", "running 142 tests"),
+            ("job-running", "[Finished running. Watching for file changes...]"),
+            ("error-recovery", "HTTP 501"),
+        ] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.load_demo_state(name);
+            let frame = app.render_frame(1440.0, 900.0, 2.0);
+            let texts: Vec<&str> = frame
+                .scene
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "fixture {name} missing expected text {expected:?}; got {texts:?}"
+            );
         }
     }
 

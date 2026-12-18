@@ -141,6 +141,33 @@ fn partial_occlusion_cover(
     None
 }
 
+fn floating_deck_bottom_gap_cover(
+    regions: &[HitRegion],
+    index: usize,
+    visible: Rect,
+    viewport: Rect,
+    width: f32,
+    height: f32,
+) -> Option<usize> {
+    if width < 44.0 || height >= 44.0 {
+        return None;
+    }
+    let vp_bottom = viewport.y + viewport.h;
+    if visible.y + visible.h < vp_bottom - 0.5 {
+        return None;
+    }
+    regions.iter().enumerate().skip(index + 1).rev().find_map(|(cover, hit)| {
+        let cover_bottom = hit.rect.y + hit.rect.h;
+        let horiz_overlap = visible.x < hit.rect.x + hit.rect.w && hit.rect.x < visible.x + visible.w;
+        (hit.id == "deck:bg"
+            && horiz_overlap
+            && cover_bottom < vp_bottom
+            && vp_bottom - cover_bottom <= 16.0
+            && visible.y >= cover_bottom - 0.5)
+            .then_some(cover)
+    })
+}
+
 fn is_named_touch_exception(target: &HitRegion, width: f32, height: f32) -> bool {
     match (target.action.as_str(), target.payload.as_str()) {
         ("sessions:toggle_group", _) | ("team:group", "retired" | "activity") => {
@@ -405,6 +432,16 @@ fn pg8_coarse_pointer_targets() {
                         visible.intersect(regions[cover].rect),
                         target,
                     );
+                    eprintln!(
+                        "pg8-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
+                        target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
+                    );
+                    partially_occluded += 1;
+                    continue;
+                }
+                if let Some(cover) =
+                    floating_deck_bottom_gap_cover(regions, index, visible, viewport, width, height)
+                {
                     eprintln!(
                         "pg8-partial\t{scene}\t{w}×{h}\t{}\t{}\t{:.2},{:.2}\t{:.2}×{:.2}\t{}",
                         target.id, target.action, r.x, r.y, r.w, r.h, regions[cover].id,
@@ -823,11 +860,27 @@ fn partial_occlusion_still_flags_genuinely_small_targets() {
         action: "turn:toggle_step".to_owned(),
         payload: "121".to_owned(),
     };
-    let regions = [pinched.clone(), cover];
+    let regions = [pinched.clone(), cover.clone()];
     assert_eq!(
         partial_occlusion_cover(&regions, 0, &pinched, pinched.rect, viewport, 720.0, 16.0),
         Some(1)
     );
+
+    // 5. Scroll row clipped into the floating gap below deck:bg is exempt, while open small targets still fail.
+    let deck_gap_row = HitRegion {
+        id: "row:deck_gap".to_owned(),
+        rect: Rect::new(268.0, 756.0, 720.0, 12.0),
+        cursor: CursorKind::Pointer,
+        action: "turn:toggle_step".to_owned(),
+        payload: "121".to_owned(),
+    };
+    let regions = [deck_gap_row.clone(), cover.clone()];
+    assert_eq!(
+        floating_deck_bottom_gap_cover(&regions, 0, deck_gap_row.rect, viewport, 720.0, 16.0),
+        Some(1)
+    );
+    let open_small = [small_open.clone(), cover];
+    assert!(floating_deck_bottom_gap_cover(&open_small, 0, small_open.rect, viewport, 28.0, 28.0).is_none());
 }
 
 #[test]

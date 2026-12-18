@@ -14,7 +14,7 @@ use crate::tokens::{
     HAIRLINE, PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_AXIS_GAP, SPINE_OFFSET_X,
     SPINE_W, STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, KeycapStyle, Keycaps, MetaOverflow, hit, hit_styled, hit_with_tooltip, icon_button, keycap, keycap_width, label_in, meta_row, split_button};
+use crate::ui::{BadgeStyle, ButtonHit, ButtonIcon, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, KEYCAP_H, KeycapStyle, Keycaps, MetaOverflow, badge, badge_width, hit, hit_styled, hit_with_tooltip, icon_button, keycap, keycap_width, label_in, meta_row, split_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -138,6 +138,105 @@ const STEP_CHEVRON_GAP: f32 = 6.0;
 const STEP_CHEVRON_SLOT: f32 = STEP_CHEVRON_BOX + STEP_CHEVRON_GAP;
 /// Horizontal padding inside embedded output and preview wells.
 const WELL_PAD_X: f32 = 12.0;
+/// Standard horizontal and vertical padding inside stream cards.
+const CARD_PAD_X: f32 = 12.0;
+const CARD_PAD_Y: f32 = 12.0;
+/// Leading icon size and icon-to-title gap in stream card headers.
+const CARD_HEAD_ICON: f32 = 16.0;
+const CARD_HEAD_ICON_GAP: f32 = 8.0;
+/// Height of Command and Job card header bars.
+const COMMAND_HEAD_H: f32 = 36.0;
+
+#[derive(Clone, Copy)]
+struct CardInsets {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl CardInsets {
+    const STANDARD: Self = Self {
+        left: CARD_PAD_X,
+        right: CARD_PAD_X,
+        top: CARD_PAD_Y,
+        bottom: CARD_PAD_Y,
+    };
+
+    const fn prompt(narrow: bool) -> Self {
+        Self {
+            right: if narrow { 16.0 } else { CARD_PAD_X },
+            ..Self::STANDARD
+        }
+    }
+
+    const fn approval(narrow: bool) -> Self {
+        Self {
+            bottom: if narrow { 16.0 } else { CARD_PAD_Y },
+            ..Self::STANDARD
+        }
+    }
+
+    const fn error_recovery() -> Self {
+        Self {
+            top: 10.0,
+            ..Self::STANDARD
+        }
+    }
+
+    fn title_x(self, card_x: f32) -> f32 {
+        card_x + self.left + CARD_HEAD_ICON + CARD_HEAD_ICON_GAP
+    }
+
+    fn content_w(self, card_w: f32) -> f32 {
+        card_w - self.left - self.right
+    }
+}
+
+/// Shared 36 px header geometry for Command and Job cards.
+struct CommandCardHead {
+    head: Rect,
+    row: InlineRow,
+    cy: f32,
+}
+
+impl CommandCardHead {
+    fn new(head: Rect) -> Self {
+        let mut row = InlineRow::new(head, CARD_PAD_X, CARD_PAD_X, CARD_HEAD_ICON_GAP);
+        let _ = row.take_left(CARD_HEAD_ICON);
+        Self { head, row, cy: head.center_y() }
+    }
+
+    fn take_chevron(&mut self, scene: &mut SceneBuilder, pal: &Palette2026, arrow: IconId) {
+        // Reserve 16 px so the 12 px chevron sits at `head.right() - 12` with a 12 px gap to its left neighbor.
+        let slot = self.row.take_right(16.0);
+        scene.icon(arrow, Rect::new(slot.right() - 12.0, self.cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+    }
+
+    fn take_right(&mut self, w: f32) -> Rect {
+        self.row.take_right(w)
+    }
+
+    fn take_elapsed(&mut self, scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, elapsed: &str) {
+        let elapsed_tm = TypeRole::mono_meta();
+        let ew = measurer.measure_width(elapsed, elapsed_tm.size, elapsed_tm.mono);
+        let slot = self.row.take_right(ew);
+        label_in(scene, slot, elapsed, pal.fg3, elapsed_tm, FontWeight::Regular, TextAlign::Right);
+    }
+
+    fn finish(self, scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, cmd: &str) {
+        let mono_tm = TypeRole::Mono.metrics();
+        scene.icon(
+            IconId::Terminal,
+            Rect::new(self.head.x + CARD_PAD_X, self.cy - CARD_HEAD_ICON * 0.5, CARD_HEAD_ICON, CARD_HEAD_ICON),
+            pal.fg2,
+            ICON_STROKE,
+        );
+        let cmd_slot = self.row.rest();
+        let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, cmd_slot.w);
+        label_in(scene, cmd_slot, cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
+    }
+}
 
 /// One piece of a reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -1314,15 +1413,15 @@ fn render_prompt_block(
     inspected: bool,
 ) -> f32 {
     let prompt_tm = TypeRole::Prompt.metrics();
-    let pad_l = 14.0;
-    let pad_r = if narrow { 16.0 } else { 10.0 };
-    let pad_v = 11.0;
+    let insets = CardInsets::prompt(narrow);
+    let pad_l = insets.left;
+    let pad_r = insets.right;
+    let pad_v = insets.top;
 
     // Right aux cluster width
     let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
-    let label_w = measurer.measure_width(&label, TypeRole::mono_meta().size, true);
     let sib_size = crate::tokens::pointer_size(22.0, narrow || coarse);
-    let count_w = (label_w + 10.0).max(sib_size);
+    let count_w = badge_width(measurer, &label, BadgeStyle::new(pal.fg3, TypeRole::mono_meta())).max(sib_size);
     let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
     let more_w = if prompt_menu { if narrow && sib_w == 0.0 { 26.0 } else { 44.0 } } else { 0.0 };
     let branch_footer = sib_w > 0.0 && (scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT
@@ -1413,10 +1512,9 @@ fn render_prompt_block(
         let icon = (size - 12.0) / 2.0;
         scene.icon(IconId::ChevRight, Rect::new(next_r.x + icon, next_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
         hit(scene, next_r, "branch:next_sibling", turn.node_id.to_string());
-        let lw = label_w;
         let count = Rect::new(next_r.x - count_w, next_r.y, count_w, size);
         let fg = if scene.motion(&format!("nav:fork:{}", turn.node_id)).hover > 0.0 { pal.fg2 } else { pal.fg3 };
-        scene.text(count.x + (count.w - lw) / 2.0, if branch_footer { count.y + (count.h - meta_tm.line_height) * 0.5 } else { ty + 3.0 }, &label, fg, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        badge(scene, measurer, count, &label, BadgeStyle::new(fg, meta_tm));
         hit_with_tooltip(scene, count, "nav:fork", turn.node_id.to_string(), "Show fork in tree", None);
         let prev_r = Rect::new(count.x - size, next_r.y, size, size);
         scene.icon(IconId::ChevLeft, Rect::new(prev_r.x + icon, prev_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
@@ -1598,28 +1696,10 @@ fn render_sticky_prompt_bar(
         && let Some((plan_node_id, _, done, total)) = plan_prog
     {
         let ratio = format!("{done}/{total}");
-        let rw = measurer.measure_width(&ratio, meta_tm.size, true);
-        let rx = axis_x + axis_w;
-        let btn_w = 12.0 + 5.0 + rw + 10.0;
-        let btn_r = Rect::new(rx - btn_w, cy - 11.0, btn_w, 22.0);
-        scene.icon(
-            IconId::Checklist,
-            Rect::new(btn_r.x + 5.0, cy - 6.0, 12.0, 12.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        scene.text(
-            btn_r.x + 22.0,
-            cy - meta_tm.line_height * 0.5,
-            &ratio,
-            pal.fg2,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        let style = BadgeStyle::new(pal.fg2, meta_tm).icon(IconId::Checklist);
+        let btn_w = badge_width(measurer, &ratio, style);
+        let btn_r = Rect::new(axis_x + axis_w - btn_w, cy - 11.0, btn_w, 22.0);
+        badge(scene, measurer, btn_r, &ratio, style);
         hit_styled(
             scene,
             btn_r,
@@ -2726,7 +2806,7 @@ fn render_job_card(
     state.scroll_max = tail.len().saturating_sub(max_lines) as f32 * 20.0;
     state.offset_from_bottom = state.offset_from_bottom.min(state.scroll_max);
 
-    let head = Rect::new(x, y, w, 36.0);
+    let head = Rect::new(x, y, w, COMMAND_HEAD_H);
     let tail_h = state.height_at(now_ms, reduced);
     let card = Rect::new(x, y, w, head.h + tail_h);
     scene.fill_rect(card, pal.bg1, R_CARD);
@@ -2781,32 +2861,25 @@ fn render_job_card(
     }
     scene.stroke_rect(card, pal.line, HAIRLINE, R_CARD, false);
 
-    let cy = y + 18.0;
-    let mut right = head.right() - 11.0;
+    let mut hdr = CommandCardHead::new(head);
     if !tail.is_empty() {
         hit(scene, head, "proc:toggle_output", call_node_id.to_string());
         let arrow = if state.expanded { IconId::ChevDown } else { IconId::ChevRight };
-        scene.icon(arrow, Rect::new(right - 12.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-        right -= 24.0;
+        hdr.take_chevron(scene, pal, arrow);
     }
     if running && !read_only {
-        let (sw, sh) = if narrow { (44.0, 36.0) } else { (24.0, 24.0) };
-        let stop = Rect::new(right - sw, cy - sh * 0.5, sw, sh);
+        let (sw, sh) = if narrow { (44.0, COMMAND_HEAD_H) } else { (24.0, 24.0) };
+        let slot = hdr.take_right(sw);
+        let stop = slot.centered(sw, sh);
         crate::proc_popover::stop_button(scene, pal, stop, "proc:stop", &job.id);
-        right = stop.x - 8.0;
     }
 
     let meta_tm = TypeRole::Meta.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
-    let elapsed_tm = TypeRole::mono_meta();
-    let elapsed_w = measurer.measure_width(elapsed, elapsed_tm.size, elapsed_tm.mono);
-    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, elapsed_tm.size, elapsed_tm.line_height, elapsed_tm.mono,
-        FontWeight::Regular, false, None);
-    right -= elapsed_w + 8.0;
+    hdr.take_elapsed(scene, pal, measurer, elapsed);
     let (status_icon, status_text, status_color) = match job.status {
         JobStatus::Running => {
-            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.activity, crate::tokens::capsule_radius(6.0));
-            right -= 6.0;
+            let slot = hdr.take_right(6.0);
+            scene.fill_rect(slot.centered(6.0, 6.0), pal.activity, crate::tokens::capsule_radius(6.0));
             (None, String::new(), pal.activity)
         }
         JobStatus::Exited { exit_code: Some(0) } => (Some(IconId::Check), String::new(), pal.green),
@@ -2815,24 +2888,23 @@ fn render_job_card(
         JobStatus::Stopped => (None, "stopped".to_owned(), pal.fg3),
         JobStatus::Lost => (None, "ended".to_owned(), pal.fg3),
     };
-    if !status_text.is_empty() {
-        let status_w = measurer.measure_width(&status_text, meta_tm.size, false);
-        right -= status_w;
-        scene.text(right, cy - 8.0, status_text, status_color, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-        if job.status == JobStatus::Lost {
-            let rect = Rect::new(right - 3.0, y + 6.0, status_w + 6.0, 24.0);
-            crate::ui::inert_with_tooltip(scene, rect, &format!("proc:lost:{call_node_id}"), "proc:lost", "The harness restarted");
+    let status_w = if status_text.is_empty() { 0.0 } else { measurer.measure_width(&status_text, meta_tm.size, false) };
+    let icon_w = if status_icon.is_some() { if status_text.is_empty() { 12.0 } else { 16.0 } } else { 0.0 };
+    if status_w + icon_w > 0.0 {
+        let slot = hdr.take_right(icon_w + status_w);
+        if let Some(icon) = status_icon {
+            scene.icon(icon, Rect::new(slot.x, hdr.cy - 6.0, 12.0, 12.0), status_color, ICON_STROKE);
+        }
+        if !status_text.is_empty() {
+            let text_r = Rect::new(slot.x + icon_w, slot.y, status_w, slot.h);
+            label_in(scene, text_r, status_text, status_color, meta_tm, FontWeight::Regular, TextAlign::Left);
+            if job.status == JobStatus::Lost {
+                let rect = Rect::new(text_r.x - 3.0, y + 6.0, status_w + 6.0, 24.0);
+                crate::ui::inert_with_tooltip(scene, rect, &format!("proc:lost:{call_node_id}"), "proc:lost", "The harness restarted");
+            }
         }
     }
-    if let Some(icon) = status_icon {
-        right -= 16.0;
-        scene.icon(icon, Rect::new(right, cy - 6.0, 12.0, 12.0), status_color, ICON_STROKE);
-    }
-    scene.icon(IconId::Terminal, Rect::new(x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    let cmd_x = x + 11.0 + 16.0 + 8.0;
-    let cmd_w = (right - cmd_x - 8.0).max(0.0);
-    let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, cmd_w);
-    scene.text(cmd_x, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
+    hdr.finish(scene, pal, measurer, cmd);
     card.bottom()
 }
 
@@ -2885,31 +2957,28 @@ fn render_stream_card(
                 return render_job_card(scene, pal, measurer, *call_node_id, job, cmd, elapsed,
                     tail, x, y, w, fold, now_ms, narrow);
             }
-            let head_h = 36.0;
+            let head_h = COMMAND_HEAD_H;
             let tail_h = if tail.is_empty() { 0.0 } else { 12.0 + (tail.len() as f32) * 20.0 };
+            let head = Rect::new(x, y, w, head_h);
             let card = Rect::new(x, y, w, head_h + tail_h);
             scene.fill_rect(card, pal.bg1, R_CARD);
             scene.stroke_rect(card, pal.line, HAIRLINE, R_CARD, false);
 
-            let cy = card.y + 18.0;
-            scene.icon(IconId::Terminal, Rect::new(card.x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            scene.text(card.x + 11.0 + 16.0 + 8.0, cy - mono_tm.line_height * 0.5, cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some((w - 180.0).max(60.0)));
-
-            let mut rx = card.right() - 11.0;
-            scene.icon(IconId::ChevRight, Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-            rx -= 12.0 + 12.0;
-            let ew = measurer.measure_width(elapsed, meta_tm.size, true);
-            scene.text(rx - ew, cy - meta_tm.line_height * 0.5, elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            rx -= ew + 8.0;
+            let mut hdr = CommandCardHead::new(head);
+            hdr.take_chevron(scene, pal, IconId::ChevRight);
+            hdr.take_elapsed(scene, pal, measurer, elapsed);
             if let Some(passed) = passed_label {
-                let pw = measurer.measure_width(passed, TypeRole::Meta.metrics().size, false);
-                let passed_slot = Rect::new(rx - pw, cy - 18.0, pw, 36.0);
-                label_in(scene, passed_slot, passed, pal.green, TypeRole::Meta.metrics(), FontWeight::Regular, TextAlign::Left);
-                scene.icon(IconId::Check, Rect::new(rx - pw - 16.0, cy - 18.0, 12.0, 36.0).centered(12.0, 12.0), pal.green, ICON_STROKE);
+                let passed_tm = TypeRole::Meta.metrics();
+                let pw = measurer.measure_width(passed, passed_tm.size, false);
+                let slot = hdr.take_right(16.0 + pw);
+                scene.icon(IconId::Check, Rect::new(slot.x, hdr.cy - 6.0, 12.0, 12.0), pal.green, ICON_STROKE);
+                label_in(scene, Rect::new(slot.x + 16.0, slot.y, pw, slot.h), passed, pal.green, passed_tm, FontWeight::Regular, TextAlign::Left);
             } else if *running {
+                let slot = hdr.take_right(12.0);
                 let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-                scene.spinner(rx - 6.0, cy, 4.5, pal.activity, phase);
+                scene.spinner(slot.x + 6.0, hdr.cy, 4.5, pal.activity, phase);
             }
+            hdr.finish(scene, pal, measurer, cmd);
 
             if tail_h > 0.0 {
                 let tail_r = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, tail_h - 1.0);
@@ -2934,12 +3003,15 @@ fn render_stream_card(
             code,
             has_image,
         } => {
-            let cw = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true) + 14.0 };
-            let reason_w = (w - 37.0 - 13.0 - cw).max(80.0);
+            let insets = CardInsets::error_recovery();
+            let reason_x = insets.title_x(x);
+            let code_w = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true) };
+            let code_reserve = if code.is_empty() { 0.0 } else { code_w + CARD_PAD_X };
+            let reason_w = (x + w - insets.right - code_reserve - reason_x).max(80.0);
             let title_tm = TypeRole::Title.metrics();
             let reason_lines = crate::pause_card::wrap_lines(measurer, reason, title_tm.size, FontWeight::Medium, reason_w, usize::MAX);
             let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
-            let avail_w = (w - 26.0).max(80.0);
+            let avail_w = insets.content_w(w).max(80.0);
             let gap = 8.0;
             let icon_ink = pal.fg2;
             let buttons = [
@@ -2970,24 +3042,44 @@ fn render_stream_card(
             let touch = narrow || fold.coarse_pointer;
             let extra_rows = (rows.len() - 1) as f32;
             let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
-            let card = Rect::new(x, y, w, 64.0 + reason_h + extra_rows * row_step);
+            let btn_gap = 12.0;
+            let btn_h = 28.0;
+            let card_h = insets.top + reason_h + btn_gap + btn_h + insets.bottom + extra_rows * row_step;
+            let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.red_bg, R_CARD);
 
-            let hy = card.y + 8.0;
-            scene.icon(IconId::Warning, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.red, ICON_STROKE);
+            let title_y = card.y + insets.top;
+            let title_cy = title_y + title_tm.line_height * 0.5;
+            scene.icon(
+                IconId::Warning,
+                Rect::new(card.x + insets.left, title_cy - CARD_HEAD_ICON * 0.5, CARD_HEAD_ICON, CARD_HEAD_ICON),
+                pal.red,
+                ICON_STROKE,
+            );
             for (i, line) in reason_lines.iter().enumerate() {
-                scene.text(card.x + 37.0, hy + 2.0 + title_tm.line_height * i as f32, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
+                scene.text(reason_x, title_y + title_tm.line_height * i as f32, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
             }
             if !code.is_empty() {
-                scene.text(card.right() - cw, hy + 6.0, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                scene.text(
+                    card.right() - insets.right - code_w,
+                    title_cy - meta_tm.line_height * 0.5,
+                    code,
+                    pal.fg3,
+                    meta_tm.size,
+                    meta_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
             }
 
-            let by = hy + reason_h + 14.0;
+            let by = title_y + reason_h + btn_gap;
             for (idx, row) in rows.into_iter().enumerate() {
                 let row_y = by + (extra_rows - idx as f32) * row_step;
-                let mut bx = card.x + 13.0;
+                let mut bx = card.x + insets.left;
                 for (label, icon, kind, mut hit, width) in row {
-                    let r = Rect::new(bx, row_y, width, 28.0);
+                    let r = Rect::new(bx, row_y, width, btn_h);
                     hit.target = Some(if touch { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r });
                     recovery_button(&label, icon, kind, icon_ink).render(scene, pal, measurer, r, Some(hit));
                     bx = r.right() + gap;
@@ -3010,15 +3102,17 @@ fn render_stream_card(
             }
             let expand_key = format!("approval:{approval_id}");
             let expanded = fold.expanded_previews.contains(&expand_key);
-            let box_w = w - 26.0;
+            let insets = CardInsets::approval(narrow);
+            let box_w = insets.content_w(w);
             let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
             let cmd_h = layout.height;
             let title_tm = TypeRole::Title.metrics();
             let title = format!("{who} wants to run");
-            let header_avail = (w - 48.0).max(60.0);
+            let header_avail = (w - (insets.left + CARD_HEAD_ICON + CARD_HEAD_ICON_GAP) - insets.right).max(60.0);
+            let tag_style = BadgeStyle::new(pal.fg2, meta_tm).fill(pal.sel);
             let tags_width = |tags: &[String]| -> f32 {
                 if tags.is_empty() { return 0.0; }
-                tags.iter().map(|t| measurer.measure_width(t, meta_tm.size, true) + 10.0).sum::<f32>()
+                tags.iter().map(|t| badge_width(measurer, t, tag_style)).sum::<f32>()
                     + (tags.len().saturating_sub(1) as f32) * 8.0
             };
             let title_single_w = measurer.measure_weighted(&title, title_tm.size, false, FontWeight::Medium);
@@ -3040,41 +3134,39 @@ fn render_stream_card(
             let header_h = (title_lines.len() as f32 * title_tm.line_height + 10.0).max(30.0);
             let reason_lines = reason.as_deref().map_or_else(Vec::new, |text| measurer.wrap_lines(text, box_w, ui_tm.size, false));
             let reason_h = if reason_lines.is_empty() { 0.0 } else { reason_lines.len() as f32 * ui_tm.line_height + 6.0 };
-            let btn_top_gap = if narrow { 14.0 } else { 10.0 };
-            let btn_bottom_pad = if narrow { 16.0 } else { 11.0 };
-            let card_h = 11.0 + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
+            let btn_top_gap = if narrow || fold.coarse_pointer { 16.0 } else { 12.0 };
+            let card_h = insets.top + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + insets.bottom;
             let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
 
-            let hy = card.y + 11.0;
-            scene.icon(IconId::Shield, Rect::new(card.x + 13.0, hy + 6.0, 16.0, 16.0), pal.amber, ICON_STROKE);
+            let hy = card.y + insets.top;
+            scene.icon(IconId::Shield, Rect::new(card.x + insets.left, hy + 6.0, CARD_HEAD_ICON, CARD_HEAD_ICON), pal.amber, ICON_STROKE);
             for (i, line) in title_lines.iter().enumerate() {
-                scene.text(card.x + 37.0, hy + 2.0 + i as f32 * title_tm.line_height, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
+                scene.text(insets.title_x(card.x), hy + 2.0 + i as f32 * title_tm.line_height, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
             }
 
             // Scope tags on right (first tag is hidden when single-line header overflows)
-            let mut trx = card.right() - 11.0;
+            let mut trx = card.right() - insets.right;
             for tag in visible_tags.iter().rev() {
-                let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
+                let tw = badge_width(measurer, tag, tag_style);
                 let tr = Rect::new(trx - tw, hy + 5.0, tw, 18.0);
-                scene.fill_rect(tr, pal.sel, R_CHIP - 2.0);
-                scene.text(tr.x + 5.0, hy + 6.0, tag, pal.fg2, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                badge(scene, measurer, tr, tag, tag_style);
                 trx = tr.x - 8.0;
             }
 
             for (i, line) in reason_lines.iter().enumerate() {
-                scene.text(card.x + 13.0, hy + header_h + i as f32 * ui_tm.line_height, line, pal.fg2,
+                scene.text(card.x + insets.left, hy + header_h + i as f32 * ui_tm.line_height, line, pal.fg2,
                     ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(box_w));
             }
             // Structured preview box
             let cmd_bottom = render_preview_box(
-                scene, pal, measurer, &layout, pal.bg1, card.x + 13.0, hy + header_h + reason_h, box_w, &expand_key, narrow,
+                scene, pal, measurer, &layout, pal.bg1, card.x + insets.left, hy + header_h + reason_h, box_w, &expand_key, narrow,
             );
 
             // Action buttons (44 px vertical hit target on narrow screens, visual height stays 28 px)
             let by = cmd_bottom + btn_top_gap;
             let hit_btn = |r: Rect| if narrow { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
-            let mut bx = card.x + 13.0;
+            let mut bx = card.x + insets.left;
             let allow_key = keys.chord("Mod+Enter");
             let show_keycap = !keys.hide_shortcuts && !narrow;
             let style = ButtonKind::Primary.style().disabled(!armed);
@@ -3118,7 +3210,7 @@ fn render_stream_card(
                     let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
                     let touch = narrow || fold.coarse_pointer;
                     let row_h = crate::menu::menu_row_height(touch);
-                    let row1_h = (rule_lines as f32 * mono_tm.line_height + 10.0).max(row_h);
+                    let row1_h = (rule_lines as f32 * mono_tm.line_height + 12.0).max(row_h);
                     let menu_h = 8.0 + row_h + row1_h;
                     let bottom = scene.viewport_height() - 8.0;
                     let limit = if fold.split_menu_deck_top > 0.0 {
@@ -4009,8 +4101,15 @@ mod tests {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let stage = Rect::new(0.0, 40.0, 1280.0, 600.0);
         let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, false);
+        let find_x = |frame: &vf_gpui::scene::SceneFrame, needle: &str| {
+            frame.all_commands().find_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == needle => Some(*x),
+                _ => None,
+            })
+        };
 
-        // Command card header: 8 px icon-to-title gap and 12 px elapsed-to-chevron gap.
+        // Command card header: 12 px horizontal padding, 8 px icon-to-title gap (text at card_left + 36)
+        // and 12 px elapsed-to-chevron gap.
         let mut cmd_turn = turn(&[], false);
         cmd_turn.blocks = vec![TurnBlock::Card(StreamCard::Command {
             call_node_id: 1,
@@ -4028,21 +4127,14 @@ mod tests {
             false, 100.0, false, false, Keycaps::default(), false, None,
         );
         let frame = scene.finish();
-        let cmd_text_x = frame.all_commands().find_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "cargo test" => Some(*x),
-            _ => None,
-        }).expect("command text");
-        assert!((cmd_text_x - (axis_x + 11.0 + 16.0 + 8.0)).abs() < 0.01);
+        let cmd_text_x = find_x(&frame, "cargo test").expect("command text");
+        assert!((cmd_text_x - (axis_x + 36.0)).abs() < 0.01);
 
-        let elapsed_x = frame.all_commands().find_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "1.2s" => Some(*x),
-            _ => None,
-        }).expect("elapsed text");
-        let elapsed_w = Fixed.measure_width("1.2s", TypeRole::mono_meta().size, true);
-        let chev_x = axis_x + axis_w - 11.0 - 12.0;
-        assert!(((chev_x - (elapsed_x + elapsed_w)) - 12.0).abs() < 0.01);
+        let elapsed_right = find_x(&frame, "1.2s").expect("elapsed text");
+        let chev_x = axis_x + axis_w - CARD_PAD_X - 12.0;
+        assert!(((chev_x - elapsed_right) - 12.0).abs() < 0.01);
 
-        // Job card header (8 px icon-to-title gap) and tail bottom inset (6 px from card bottom).
+        // Job card header (text at card_left + 36) and tail horizontal inset (12 px).
         let mut job_turn = turn(&[], false);
         job_turn.blocks = vec![TurnBlock::Card(StreamCard::Command {
             call_node_id: 2,
@@ -4064,15 +4156,9 @@ mod tests {
             false, 100.0, false, false, Keycaps::default(), false, None,
         );
         let jframe = jscene.finish();
-        let job_cmd_x = jframe.all_commands().find_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "cargo watch" => Some(*x),
-            _ => None,
-        }).expect("job command text");
-        assert!((job_cmd_x - (axis_x + 11.0 + 16.0 + 8.0)).abs() < 0.01);
-        let tail_x = jframe.all_commands().find_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "line 1" => Some(*x),
-            _ => None,
-        }).expect("job tail text");
+        let job_cmd_x = find_x(&jframe, "cargo watch").expect("job command text");
+        assert!((job_cmd_x - (axis_x + 36.0)).abs() < 0.01);
+        let tail_x = find_x(&jframe, "line 1").expect("job tail text");
         assert!((tail_x - (axis_x + WELL_PAD_X)).abs() < 0.01);
 
         // PreviewBox horizontal padding is 12 px.
@@ -4085,11 +4171,58 @@ mod tests {
         let mut pscene = SceneBuilder::new(600.0, 200.0, 1.0);
         render_preview_box(&mut pscene, &pal, &Fixed, &layout, pal.well, 20.0, 10.0, 400.0, "k", false);
         let pframe = pscene.finish();
-        let line_x = pframe.all_commands().find_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { x, text, .. } if text == "echo ok" => Some(*x),
-            _ => None,
-        }).expect("preview line");
+        let line_x = find_x(&pframe, "echo ok").expect("preview line");
         assert!((line_x - (20.0 + WELL_PAD_X)).abs() < 0.01);
+    }
+
+    #[test]
+    fn error_recovery_card_uses_explicit_top_bottom_and_button_gaps() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 600.0);
+        let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, false);
+
+        let mut err_turn = turn(&[], false);
+        err_turn.blocks = vec![TurnBlock::Card(StreamCard::ErrorRecovery {
+            reason: "Model does not support image input".to_owned(),
+            code: "HTTP 501".to_owned(),
+            has_image: false,
+        })];
+        let mut scene = SceneBuilder::new(1280.0, 640.0, 1.0);
+        render_work_stream(
+            &mut scene, &pal, &Fixed, stage, 0.0, &[err_turn], None, None,
+            &mut StreamFold::default(), &mut Vec::new(), 0,
+            false, 100.0, false, false, Keycaps::default(), false, None,
+        );
+        let frame = scene.finish();
+        let red_bg = pal.red_bg.to_css();
+        let card = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *color == red_bg => Some(*rect),
+            _ => None,
+        }).expect("error recovery card rect");
+        let (reason_x, reason_y) = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, y, text, .. } if text == "Model does not support image input" => Some((*x, *y)),
+            _ => None,
+        }).expect("error reason text");
+        let (code_x, code_y) = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, y, text, .. } if text == "HTTP 501" => Some((*x, *y)),
+            _ => None,
+        }).expect("error code text");
+        let switch_btn = frame.hit_regions.iter()
+            .find(|h| h.action == "error:switch_model")
+            .expect("switch model button")
+            .rect;
+
+        let title_h = TypeRole::Title.metrics().line_height;
+        let code_tm = TypeRole::mono_meta();
+        let code_w = Fixed.measure_width("HTTP 501", code_tm.size, true);
+        assert!((reason_x - (axis_x + 36.0)).abs() < 0.01);
+        assert!((reason_y - (card.y + 10.0)).abs() < 0.01);
+        assert!(((card.right() - (code_x + code_w)) - CARD_PAD_X).abs() < 0.01);
+        assert!(((code_y + code_tm.line_height * 0.5) - (reason_y + title_h * 0.5)).abs() < 0.01);
+        assert!(((switch_btn.y - (reason_y + title_h)) - 12.0).abs() < 0.01);
+        assert!(((card.bottom() - switch_btn.bottom()) - 12.0).abs() < 0.01);
+        assert!((switch_btn.x - (axis_x + CARD_PAD_X)).abs() < 0.01);
+        assert!((card.w - axis_w).abs() < 0.01);
     }
 
 }

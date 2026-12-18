@@ -22,12 +22,12 @@ fn image_error_recovery_wraps_above_the_primary_touch_target() {
             frame.hit_regions.iter().find(|hit| hit.action == action).unwrap_or_else(|| panic!("missing {action}"))
         });
         let [primary, remove, edit] = hits.map(|hit| hit.rect);
-        assert_eq!(primary.x, card.x + 13.0);
+        assert_eq!(primary.x, card.x + 12.0);
         assert!(remove.bottom() <= primary.y && edit.bottom() <= primary.y);
         for (idx, hit) in hits.iter().enumerate() {
             let target = hit.rect;
             assert_eq!(target.h, 44.0);
-            assert!(target.x >= card.x + 13.0 && target.right() <= card.right() - 13.0);
+            assert!(target.x >= card.x + 12.0 && target.right() <= card.right() - 12.0);
             assert!(target.y >= card.y && target.bottom() <= card.bottom());
             let face = vf_gpui::layout::Rect::new(target.x, target.y + 8.0, target.w, 28.0);
             let snapped = face.snap(frame.dpr);
@@ -38,7 +38,7 @@ fn image_error_recovery_wraps_above_the_primary_touch_target() {
                 }
                 _ => false,
             }), "missing face for {}", hit.id);
-            assert!(snapped.x >= card.x + 13.0 && snapped.right() <= card.right() - 13.0);
+            assert!(snapped.x >= card.x + 12.0 && snapped.right() <= card.right() - 12.0);
             assert_eq!(hit_test_touch(&frame.hit_regions, face.x + face.w * 0.5, face.y + face.h * 0.5), Some(*hit));
             for other in &hits[..idx] {
                 let overlap = target.intersect(other.rect);
