@@ -765,6 +765,7 @@ mod tests {
         next_node_id: i64,
         nodes: Vec<Node>,
         subscribers: Vec<TcpStream>,
+        history: Vec<(u64, String)>,
         commands: Vec<Value>,
         sse_connects: usize,
         tree_previews: usize,
@@ -772,9 +773,22 @@ mod tests {
         drop_first_sse: bool,
     }
 
+    fn sse_chunk(payload: &str) -> String {
+        format!("{:x}\r\n{payload}\r\n", payload.len())
+    }
+
+    fn parse_after_query(path: &str) -> u64 {
+        path.split_once('?')
+            .into_iter()
+            .flat_map(|(_, q)| q.split('&'))
+            .find_map(|pair| pair.strip_prefix("after="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     impl LoopbackHarness {
         fn new(drop_first_sse: bool) -> Self {
-            Self { seq: 1, next_node_id: 10, nodes: Vec::new(), subscribers: Vec::new(), commands: Vec::new(), sse_connects: 0, tree_previews: 0, last_event_ids: Vec::new(), drop_first_sse }
+            Self { seq: 1, next_node_id: 10, nodes: Vec::new(), subscribers: Vec::new(), history: Vec::new(), commands: Vec::new(), sse_connects: 0, tree_previews: 0, last_event_ids: Vec::new(), drop_first_sse }
         }
 
         fn path_snapshot_json(&self, sid: &str, bid: &str) -> String {
@@ -799,7 +813,8 @@ mod tests {
             let env = Envelope { addr: SessionAddr { session: "sess-1".to_owned(), branch: "main".to_owned() }, run: None, seq: Some(seq), ev };
             let Ok(payload) = serde_json::to_string(&env) else { return seq };
             let frame = format!("id: {seq}\ndata: {payload}\n\n");
-            let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+            let chunk = sse_chunk(&frame);
+            self.history.push((seq, chunk.clone()));
             self.subscribers.retain_mut(|s| s.write_all(chunk.as_bytes()).is_ok() && s.flush().is_ok());
             seq
         }
@@ -893,20 +908,40 @@ mod tests {
         }
         if method == "GET" && (path.starts_with("/v1/sessions/sess-1/branches/main/events") || path.starts_with("/v1/sessions/sess-1/branches/fork-1/events") || path.starts_with("/v1/teams/7/events")) {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let is_session_stream = path.starts_with("/v1/sessions/");
+            let after = parse_after_query(path).max(
+                last_event_id.as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+            );
             if let Ok(mut g) = state.lock() {
                 g.sse_connects += 1;
                 if let Some(id) = last_event_id { g.last_event_ids.push(id); }
-                if sock.write_all(head.as_bytes()).is_err() { return; }
                 if g.drop_first_sse && g.sse_connects == 1 {
-                    let f = "id: 5\n: ping\n\n";
-                    let chunk = format!("{:x}\r\n{f}\r\n0\r\n\r\n", f.len());
-                    let _ = sock.write_all(chunk.as_bytes());
+                    let mut buf = String::from(head);
+                    buf.push_str(&sse_chunk("id: 5\n: ping\n\n"));
+                    buf.push_str("0\r\n\r\n");
+                    let _ = sock.write_all(buf.as_bytes());
                     let _ = sock.flush();
                     return;
                 }
-                let _ = sock.write_all(b"b\r\n: connected\n\r\n");
-                let _ = sock.flush();
-                if path.starts_with("/v1/sessions/") { g.subscribers.push(sock); }
+                let mut buf = String::from(head);
+                buf.push_str(&sse_chunk(": connected\n\n"));
+                if is_session_stream {
+                    for (seq, chunk) in &g.history {
+                        if *seq > after { buf.push_str(chunk); }
+                    }
+                }
+                let pushed = if is_session_stream {
+                    match sock.try_clone() {
+                        Ok(clone) => { g.subscribers.push(clone); true }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                if sock.write_all(buf.as_bytes()).is_err() || sock.flush().is_err() {
+                    if pushed { g.subscribers.pop(); }
+                    g.sse_connects = g.sse_connects.saturating_sub(1);
+                }
             }
             return;
         }
@@ -950,9 +985,15 @@ mod tests {
         let (mut app_a, mut app_b) = (VfWebApp::new(ThemeMode::Light, false), VfWebApp::new(ThemeMode::Light, false));
 
         client_a.open_branch(&mut app_a, "sess-1", "main");
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+                && harness.lock().is_ok_and(|g| g.subscribers.len() >= 1)
+        });
         client_b.open_branch(&mut app_b, "sess-1", "main");
-        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
-        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+                && harness.lock().is_ok_and(|g| g.subscribers.len() >= 2)
+        });
 
         client_a.execute_intents(&mut app_a, vec![ClientIntent::Submit {
             session_uid: "sess-1".to_owned(), branch_id: "main".to_owned(), submit: SubmitKind::Prompt,
@@ -1024,7 +1065,10 @@ mod tests {
         let mut client = LiveTransport::new(base_url, None, None, Arc::new(move |ev| { let _ = tx.send(ev); }));
         let mut app = VfWebApp::new(ThemeMode::Light, false);
         client.open_branch(&mut app, "sess-1", "main");
-        pump_until(&rx, &mut client, &mut app, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
+        pump_until(&rx, &mut client, &mut app, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+                && harness.lock().is_ok_and(|g| g.sse_connects >= 1)
+        });
         let gen_before = client.address_generation();
         let connects_before = harness.lock().map_or(0, |g| g.sse_connects);
 
@@ -1032,7 +1076,6 @@ mod tests {
         assert!(open_intents.iter().any(|i| matches!(i, ClientIntent::SessionTree { .. })));
         client.execute_intents(&mut app, open_intents);
         pump_until(&rx, &mut client, &mut app, |_, _| harness.lock().is_ok_and(|g| g.tree_previews >= 1));
-        if let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) { client.handle_event(&mut app, ev); }
 
         let (_, commit_intents) = app.route_key_down_with_repeat(false, false, false, false, "Enter".to_owned(), false, "sess-1", "main");
         client.execute_intents(&mut app, commit_intents);
