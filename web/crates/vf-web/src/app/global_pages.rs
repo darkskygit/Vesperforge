@@ -422,7 +422,7 @@ impl VfWebApp {
         if global {
             self.discard_archived_origin(intents);
             self.navigate_global(None, intents);
-        } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+        } else if self.current_panes().right_overlay() {
             self.handle_hit_action("inspector:close", "", intents);
             self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
         }

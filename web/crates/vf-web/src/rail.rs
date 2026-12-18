@@ -9,22 +9,22 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::sessions::{RowEnd, SessionListView};
 use crate::state::{ClientState, SessionStatus, SessionSummary, abbreviate_home};
 use crate::tokens::{
-    HAIRLINE, NARROW_BREAKPOINT, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
+    HAIRLINE, PHONE_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOUCH_TARGET, TypeRole, pointer_size,
     format_relative_time,
 };
 use crate::ui::{
     ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, Keycaps, block_hits, label_in,
 };
 
-/// Auto-collapse predicate (`r2-fable-unified.md` §1.1 & `r2-carbon.md` §1.1):
-/// collapses to `0px` when `sessions.len() <= 1 && !has_team && !has_other_active` or `< 900px`.
+/// Auto-collapse predicate: collapses when the viewport cannot dock the rail or when
+/// `sessions.len() <= 1 && !has_team && !has_other_active`.
 pub fn should_auto_collapse_rail(
     sessions: &SessionListView,
     has_team: bool,
     current_uid: Option<&str>,
     viewport_w: f32,
 ) -> bool {
-    if viewport_w < NARROW_BREAKPOINT {
+    if viewport_w < crate::workbench::RAIL_DOCK_MIN_W {
         return true;
     }
     // Until the list arrives the rail stays open, so the stage does not jump sideways when the
@@ -570,7 +570,13 @@ mod tests {
             &sessions,
             true,
             Some("s1"),
-            899.0
+            583.0
+        ));
+        assert!(!should_auto_collapse_rail(
+            &sessions,
+            true,
+            Some("s1"),
+            584.0
         ));
     }
 }

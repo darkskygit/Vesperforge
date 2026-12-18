@@ -192,54 +192,134 @@ impl SurfaceMotion {
 const STAGE_AXIS_MIN_W: f32 = 320.0;
 const STAGE_AXIS_EDGE_PAD: f32 = 16.0;
 pub(crate) const STAGE_MIN_W: f32 = STAGE_AXIS_MIN_W + 2.0 * STAGE_AXIS_EDGE_PAD;
+pub(crate) const RAIL_DOCK_MIN_W: f32 = RAIL_WIDTH + STAGE_MIN_W;
+pub(crate) const RIGHT_DOCK_MIN_W: f32 = INSPECTOR_MIN_W + STAGE_MIN_W;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanePlacement {
+    Closed,
+    Docked,
+    OverlayDrawer,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DesktopPaneLayout {
-    pub rail_open: bool,
+pub(crate) struct PaneLayout {
+    pub rail: PanePlacement,
+    pub right: PanePlacement,
+    pub can_dock_rail: bool,
+    pub can_dock_right: bool,
+    pub left_uses_overlay: bool,
     pub rail_auto_collapsed: bool,
     pub left_w: f32,
     pub drawer_w: f32,
     pub stage_w: f32,
 }
 
-/// Resolves desktop (`!narrow`) side panes while keeping at least `STAGE_MIN_W` for the stage.
-pub(crate) fn resolve_desktop_panes(
+impl PaneLayout {
+    pub(crate) fn rail_overlay(self) -> bool {
+        self.rail == PanePlacement::OverlayDrawer
+    }
+
+    pub(crate) fn right_docked(self) -> bool {
+        self.right == PanePlacement::Docked
+    }
+
+    pub(crate) fn right_overlay(self) -> bool {
+        self.right == PanePlacement::OverlayDrawer
+    }
+
+    pub(crate) fn has_overlay_drawer(self) -> bool {
+        self.rail_overlay() || self.right_overlay()
+    }
+}
+
+/// Resolves left and right side panes from remaining width while keeping at least `STAGE_MIN_W`
+/// for the stage whenever a pane docks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_panes(
     vw: f32,
     want_rail_open: bool,
+    drawer_left_open: bool,
     right_open: bool,
-    plugin_full: bool,
-    changes_maximized: bool,
+    plugin_panel: bool,
+    plugin_full_stage: bool,
+    inspector_maximized: bool,
     inspector_w: f32,
-) -> DesktopPaneLayout {
-    if !right_open {
-        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
-        let drawer_w = inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
-        return DesktopPaneLayout {
-            rail_open: want_rail_open,
+) -> PaneLayout {
+    let can_dock_rail = vw >= RAIL_DOCK_MIN_W;
+    let can_dock_right = vw >= RIGHT_DOCK_MIN_W;
+    let right = if !right_open {
+        PanePlacement::Closed
+    } else if can_dock_right {
+        PanePlacement::Docked
+    } else {
+        PanePlacement::OverlayDrawer
+    };
+    let right_docked = right == PanePlacement::Docked;
+    let right_overlay = right == PanePlacement::OverlayDrawer;
+    let plugin_full = right_docked && plugin_panel && plugin_full_stage;
+    let changes_maximized = right_docked && !plugin_panel && inspector_maximized;
+
+    if !right_docked {
+        let left_uses_overlay = !can_dock_rail;
+        let rail = if left_uses_overlay {
+            if drawer_left_open { PanePlacement::OverlayDrawer } else { PanePlacement::Closed }
+        } else if want_rail_open {
+            PanePlacement::Docked
+        } else {
+            PanePlacement::Closed
+        };
+        let left_w = if rail == PanePlacement::Docked { RAIL_WIDTH } else { 0.0 };
+        let drawer_w = if right_overlay {
+            (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0)
+        } else {
+            inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
+        };
+        return PaneLayout {
+            rail,
+            right,
+            can_dock_rail,
+            can_dock_right,
+            left_uses_overlay,
             rail_auto_collapsed: false,
             left_w,
             drawer_w,
             stage_w: (vw - left_w).max(240.0),
         };
     }
+
     if plugin_full {
-        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
-        return DesktopPaneLayout {
-            rail_open: want_rail_open,
+        let rail = if want_rail_open { PanePlacement::Docked } else { PanePlacement::Closed };
+        let left_w = if rail == PanePlacement::Docked { RAIL_WIDTH } else { 0.0 };
+        return PaneLayout {
+            rail,
+            right,
+            can_dock_rail,
+            can_dock_right,
+            left_uses_overlay: false,
             rail_auto_collapsed: false,
             left_w,
             drawer_w: vw - left_w,
             stage_w: (vw - left_w).max(240.0),
         };
     }
+
     let requested_right_w = if changes_maximized {
         inspector_w.clamp(INSPECTOR_DEFAULT_W, INSPECTOR_MAX_W)
     } else {
         inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
-    let rail_auto_collapsed = want_rail_open && (vw - RAIL_WIDTH - requested_right_w) < STAGE_MIN_W;
-    let rail_open = want_rail_open && !rail_auto_collapsed;
-    let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
+    let rail_blocked_by_right = (vw - RAIL_WIDTH - requested_right_w) < STAGE_MIN_W;
+    let rail_auto_collapsed = want_rail_open && rail_blocked_by_right;
+    let left_uses_overlay = rail_blocked_by_right;
+    let rail = if left_uses_overlay {
+        if drawer_left_open { PanePlacement::OverlayDrawer } else { PanePlacement::Closed }
+    } else if want_rail_open {
+        PanePlacement::Docked
+    } else {
+        PanePlacement::Closed
+    };
+    let left_w = if rail == PanePlacement::Docked { RAIL_WIDTH } else { 0.0 };
     let max_right_w = (vw - left_w - STAGE_MIN_W).max(0.0);
     let drawer_w = if changes_maximized {
         max_right_w
@@ -247,8 +327,12 @@ pub(crate) fn resolve_desktop_panes(
         requested_right_w.min(max_right_w)
     };
     let stage_w = (vw - left_w - drawer_w).max(240.0);
-    DesktopPaneLayout {
-        rail_open,
+    PaneLayout {
+        rail,
+        right,
+        can_dock_rail,
+        can_dock_right,
+        left_uses_overlay,
         rail_auto_collapsed,
         left_w,
         drawer_w,
@@ -293,27 +377,28 @@ pub fn render_workbench_frame(
     let active_right = app.right_stage.clone();
     let member_session = app.state.is_read_only_member();
     let right_drawer_open = global.is_none() && active_right.is_drawer();
-    let right_open = !narrow && right_drawer_open;
     let plugin_panel = global.is_none() && matches!(active_right, RightStageMode::PluginPanel { .. });
-    let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
-    let changes_maximized = !narrow && !plugin_panel && app.inspector_maximized;
-    let desktop_panes = if narrow {
-        None
-    } else {
-        let want_rail_open = app.rail_open_override.unwrap_or_else(|| {
-            global.is_some() || !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
-        });
-        Some(resolve_desktop_panes(
-            vw,
-            want_rail_open,
-            right_open,
-            plugin_full,
-            changes_maximized,
-            app.inspector_w,
-        ))
-    };
-    let rail_open = desktop_panes.is_some_and(|panes| panes.rail_open);
-    let left_w = desktop_panes.map_or(0.0, |panes| panes.left_w);
+    let want_rail_open = app.rail_open_override.unwrap_or_else(|| {
+        global.is_some() || !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
+    });
+    let panes = resolve_panes(
+        vw,
+        want_rail_open,
+        app.panels.drawer_left_open,
+        right_drawer_open,
+        plugin_panel,
+        app.plugin_views.full_stage,
+        app.inspector_maximized,
+        app.inspector_w,
+    );
+    if !panes.left_uses_overlay {
+        app.panels.drawer_left_open = false;
+    }
+    let left_uses_overlay = panes.left_uses_overlay;
+    let right_uses_overlay = !panes.can_dock_right;
+    let plugin_full = panes.right_docked() && plugin_panel && app.plugin_views.full_stage;
+    let changes_maximized = panes.right_docked() && !plugin_panel && app.inspector_maximized;
+    let left_w = panes.left_w;
 
     if app.turn_detail_target().is_none() {
         app.detail_selection_bounds = Rect::default();
@@ -328,7 +413,7 @@ pub fn render_workbench_frame(
     } else {
         0
     };
-    let overlay_obscuring = app.reconcile_overlays_for_frame(narrow, right_drawer_open, process_count);
+    let overlay_obscuring = app.reconcile_overlays_for_frame(panes.has_overlay_drawer(), process_count);
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
     let deck_disabled = app.address_loading || app.team_create.is_some()
@@ -357,13 +442,23 @@ pub fn render_workbench_frame(
 
     let is_empty = app.is_empty_launchpad();
     let (ws_name, ws_path) = app.workspace_identity();
-    let drawer_spec = if narrow { SpringSpec::PANEL_UNIT } else { SpringSpec::OVERLAY };
-    let left_open = if narrow { app.panels.drawer_left_open } else { rail_open };
+    let left_drawer_spec = if left_uses_overlay { SpringSpec::PANEL_UNIT } else { SpringSpec::OVERLAY };
+    let left_open = panes.rail != PanePlacement::Closed;
     if !left_open {
         app.sync_presence(PresenceKey::RowMenu, None, true, SpringSpec::OVERLAY);
     }
-    app.sync_presence(PresenceKey::LeftDrawer, left_open.then_some(PresenceSnapshot::Unit), !narrow && !left_open, drawer_spec);
-    if !narrow && let Some(entry) = app.presence.get(&PresenceKey::LeftDrawer) {
+    let left_snapshot = left_open.then_some(if left_uses_overlay {
+        PresenceSnapshot::LeftOverlay
+    } else {
+        PresenceSnapshot::Unit
+    });
+    let left_was_docked = app
+        .presence
+        .get(&PresenceKey::LeftDrawer)
+        .is_some_and(|entry| matches!(entry.snapshot, PresenceSnapshot::Unit));
+    let left_snap = !left_open && (!left_uses_overlay || left_was_docked);
+    app.sync_presence(PresenceKey::LeftDrawer, left_snapshot, left_snap, left_drawer_spec);
+    if !left_uses_overlay && let Some(entry) = app.presence.get(&PresenceKey::LeftDrawer) {
         let motion = SurfaceMotion::new(&entry, (0.0, 0.0), 0.0, false, &scene);
         if motion.open {
             paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(0.0, 0.0, RAIL_WIDTH, vh),
@@ -438,7 +533,7 @@ pub fn render_workbench_frame(
         is_empty,
         &changes_summary,
         (app.processes.count, process_opacity, app.processes.open, process_count > 0),
-        rail_open || (narrow && app.panels.drawer_left_open),
+        panes.rail != PanePlacement::Closed,
         matches!(active_right, RightStageMode::Changes),
         active_right.is_drawer(),
         app.tree_nav.is_visible(),
@@ -470,16 +565,14 @@ pub fn render_workbench_frame(
     let diff_pending_revert = app.pending_diff_revert.as_ref()
         .map(|pending| (pending.path.clone(), pending.hunk_idx, pending.started_ms));
 
-    let drawer_w = desktop_panes.map_or_else(
-        || (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0),
-        |panes| panes.drawer_w,
-    );
+    let right_drawer_spec = if right_uses_overlay { SpringSpec::PANEL_UNIT } else { SpringSpec::OVERLAY };
+    let drawer_w = panes.drawer_w;
     let right_snapshot = right_drawer_open.then(|| PresenceSnapshot::Right(active_right.clone()));
-    app.sync_presence(PresenceKey::RightDrawer, right_snapshot, (!narrow || security_dialog_open) && !right_drawer_open, drawer_spec);
+    app.sync_presence(PresenceKey::RightDrawer, right_snapshot, (!right_uses_overlay || security_dialog_open) && !right_drawer_open, right_drawer_spec);
     let stage = Rect::new(
         left_w,
         topbar_rect.bottom(),
-        desktop_panes.map_or_else(|| vw.max(240.0), |panes| panes.stage_w),
+        panes.stage_w,
         (vh - topbar_rect.bottom()).max(160.0),
     );
     app.right_stage_metrics = Default::default();
@@ -494,7 +587,7 @@ pub fn render_workbench_frame(
         let rect = if plugin_full {
             Rect::new(left_w, topbar_rect.bottom(), drawer_w,
                 (deck.map_or(vh, |r| r.y) - topbar_rect.bottom()).max(0.0))
-        } else if narrow {
+        } else if right_uses_overlay {
             scene.set_layer(vf_gpui::scene::LayerId::Overlay);
             scrim(scene, plates, Scrim::Workbench(&pal), progress);
             if motion.open {
@@ -568,11 +661,11 @@ pub fn render_workbench_frame(
             wall_ms: app.job_wall_ms() as i64,
             clock_offset_ms: app.state.clock_offset_ms,
             scroll_y: app.diff_scroll_y,
-            narrow,
+            narrow: right_uses_overlay,
             workspace_busy: diff_workspace_busy,
             hunk_revertable: Some(&hunk_revertable_map),
             pending_revert: diff_pending_revert.as_ref().map(|(path, hunk, started)| (path.as_str(), *hunk, *started)),
-            file_action_menu: if narrow { app.file_action_menu.as_deref() } else { None },
+            file_action_menu: if right_uses_overlay { app.file_action_menu.as_deref() } else { None },
             review: (!has_team).then_some(&review_overlay),
             review_key: (!has_team).then_some(review_key),
             review_can_cancel,
@@ -597,21 +690,21 @@ pub fn render_workbench_frame(
             app.right_stage_metrics = metrics;
             app.settle_turn_detail_draw(scene, &pal);
             app.settle_review_scroll();
-            app.register_right_scroll(rect, narrow);
+            app.register_right_scroll(rect, right_uses_overlay);
             if let Some((sidebar, max)) = app.page_frame.sidebar_scroll {
                 app.page_interaction.sidebar_scroll = app.page_interaction.sidebar_scroll.min(max);
                 app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, true);
             }
             if let Some((menu, max)) = app.page_frame.choice_scroll {
-                app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, narrow);
+                app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, right_uses_overlay);
             }
             if let Some((menu, max)) = overflow_scroll {
-                app.register_scroll("plugin_tabs", menu, ScrollAxes::Vertical, app.plugin_views.overflow_scroll, max, narrow);
+                app.register_scroll("plugin_tabs", menu, ScrollAxes::Vertical, app.plugin_views.overflow_scroll, max, right_uses_overlay);
             }
         }
         scene.set_layer(prev);
     };
-    if !narrow && right_open && !plugin_full { paint_right(app, &mut scene, &mut plates, None); }
+    if !right_uses_overlay && panes.right_docked() && !plugin_full { paint_right(app, &mut scene, &mut plates, None); }
 
     let session_uid_owned = app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
     let session_uid = session_uid_owned.as_str();
@@ -634,7 +727,7 @@ pub fn render_workbench_frame(
         && !app.has_modal_overlay()
         && !app.address_loading
         && !app.processes.open
-        && !(narrow && (app.panels.drawer_left_open || right_drawer_open));
+        && !panes.has_overlay_drawer();
     let selection_scrolled = selection_enabled && !app.detail_selection.is_dragging() && app.scroll_text_selection();
     app.selection_bounds = Rect::default();
     if !selection_enabled { app.selection.set_spans(Vec::new()); }
@@ -1121,7 +1214,7 @@ pub fn render_workbench_frame(
         render_split_menu(app, &mut scene, &pal, keys, &mut plates);
     }
 
-    if narrow {
+    if left_uses_overlay {
         if let Some(entry) = app.presence.get(&PresenceKey::LeftDrawer) {
             let progress = entry.progress;
             let mut motion = SurfaceMotion::new(&entry, (0.0, 0.0), 0.0, false, &scene);
@@ -1131,7 +1224,7 @@ pub fn render_workbench_frame(
                 is_empty, keys, true, motion, progress);
         }
     }
-    if narrow || plugin_full {
+    if right_uses_overlay || plugin_full {
         paint_right(app, &mut scene, &mut plates, active_deck_rect);
     }
 
@@ -1257,7 +1350,7 @@ pub fn render_workbench_frame(
         && let PresenceSnapshot::Toast(toast, action) = entry.snapshot
     {
         let archive = app.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive");
-        let drawer = narrow && (right_drawer_open || app.panels.drawer_left_open);
+        let drawer = panes.has_overlay_drawer();
         let deck = toast_deck.filter(|_| !drawer);
         let (left, right, bottom) = if let Some(deck) = deck {
             (deck.x, deck.right(), deck.y - 8.0)
@@ -1388,7 +1481,7 @@ pub fn render_workbench_frame(
         );
     }
 
-    render_rename(app, &mut scene, rail_open || app.panels.drawer_left_open);
+    render_rename(app, &mut scene, panes.rail != PanePlacement::Closed);
     app.state.boundary.end_pass(app.local_clock_ms);
     let tail = scene.finish();
     let mut frame = if let (Some(mut prefix), Some(stream)) = (prefix, stream_frame) {
@@ -2083,43 +2176,85 @@ mod selection_tests {
     }
 
     #[test]
-    fn desktop_panes_preserve_minimum_stage_width_table() {
-        use super::{STAGE_MIN_W, resolve_desktop_panes};
-        use crate::tokens::RAIL_WIDTH;
-        let cases = [
-            // (vw, want_rail, right_open, changes_max, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage)
-            (960.0, true, true, false, 420.0, false, true, 420.0, 540.0),
-            (1000.0, true, true, false, 420.0, false, true, 420.0, 580.0),
-            (1004.0, true, true, false, 420.0, true, false, 420.0, 352.0),
-            (1140.0, true, true, false, 560.0, false, true, 560.0, 580.0),
-            (1144.0, true, true, false, 560.0, true, false, 560.0, 352.0),
-            (1440.0, true, true, false, 420.0, true, false, 420.0, 788.0),
-            (1440.0, true, true, false, 560.0, true, false, 560.0, 648.0),
-            (900.0, true, true, false, 560.0, false, true, 548.0, 352.0),
-            (700.0, false, true, false, 420.0, false, false, 348.0, 352.0),
-            (960.0, true, false, false, 420.0, true, false, 420.0, 728.0),
-            (1440.0, true, true, true, 420.0, true, false, 856.0, 352.0),
-            (1004.0, true, true, true, 420.0, true, false, 420.0, 352.0),
-            (1000.0, true, true, true, 420.0, false, true, 648.0, 352.0),
-            (960.0, true, true, true, 420.0, false, true, 608.0, 352.0),
-            (900.0, true, true, true, 420.0, false, true, 548.0, 352.0),
-            (700.0, false, true, true, 420.0, false, false, 348.0, 352.0),
-            (1100.0, true, true, true, 420.0, true, false, 516.0, 352.0),
-            (1100.0, true, true, true, 560.0, false, true, 748.0, 352.0),
-        ];
-        for (vw, want_rail, right_open, changes_max, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage) in cases {
-            let layout = resolve_desktop_panes(vw, want_rail, right_open, false, changes_max, inspector_w);
-            assert_eq!(layout.rail_open, exp_rail, "vw={vw} max={changes_max} inspector_w={inspector_w}");
-            assert_eq!(layout.rail_auto_collapsed, exp_auto, "vw={vw} max={changes_max} inspector_w={inspector_w}");
-            assert_eq!(layout.left_w, if exp_rail { RAIL_WIDTH } else { 0.0 }, "vw={vw} max={changes_max}");
-            assert_eq!(layout.drawer_w, exp_drawer, "vw={vw} max={changes_max} inspector_w={inspector_w}");
-            assert_eq!(layout.stage_w, exp_stage, "vw={vw} max={changes_max} inspector_w={inspector_w}");
-            assert!(layout.stage_w >= STAGE_MIN_W, "stage dropped below minimum at vw={vw} max={changes_max}");
+    fn panes_dock_by_remaining_width_across_viewport_table() {
+        use super::{PanePlacement, RAIL_DOCK_MIN_W, RIGHT_DOCK_MIN_W, STAGE_MIN_W, resolve_panes};
+        use crate::tokens::{INSPECTOR_DEFAULT_W, INSPECTOR_MIN_W, RAIL_WIDTH};
+
+        let widths = [390.0, 480.0, 583.0, 584.0, 640.0, 711.0, 712.0, 800.0, 900.0, 960.0, 1004.0, 1440.0];
+        for vw in widths {
+            let can_rail = vw >= RAIL_DOCK_MIN_W;
+            let can_right = vw >= RIGHT_DOCK_MIN_W;
+
+            // Neither pane requested.
+            let none = resolve_panes(vw, false, false, false, false, false, false, INSPECTOR_DEFAULT_W);
+            assert_eq!(none.rail, PanePlacement::Closed, "none rail vw={vw}");
+            assert_eq!(none.right, PanePlacement::Closed, "none right vw={vw}");
+            assert_eq!(none.left_w, 0.0, "none left_w vw={vw}");
+            assert_eq!(none.stage_w, vw, "none stage_w vw={vw}");
+            assert!(!none.rail_auto_collapsed, "none auto vw={vw}");
+
+            // Only left pane requested (docked when wide enough, overlay drawer otherwise).
+            let left_only = resolve_panes(vw, true, !can_rail, false, false, false, false, INSPECTOR_DEFAULT_W);
+            let exp_left = if can_rail { PanePlacement::Docked } else { PanePlacement::OverlayDrawer };
+            assert_eq!(left_only.rail, exp_left, "left-only rail vw={vw}");
+            assert_eq!(left_only.right, PanePlacement::Closed, "left-only right vw={vw}");
+            assert!(!left_only.rail_auto_collapsed, "left-only auto vw={vw}");
+            if can_rail {
+                assert_eq!(left_only.left_w, RAIL_WIDTH, "left-only left_w vw={vw}");
+                assert!(left_only.stage_w >= STAGE_MIN_W, "left-only stage_w vw={vw}");
+            } else {
+                assert_eq!(left_only.left_w, 0.0, "left-only overlay left_w vw={vw}");
+            }
+
+            // Only right pane requested.
+            let right_only = resolve_panes(vw, false, false, true, false, false, false, INSPECTOR_DEFAULT_W);
+            let exp_right = if can_right { PanePlacement::Docked } else { PanePlacement::OverlayDrawer };
+            assert_eq!(right_only.rail, PanePlacement::Closed, "right-only rail vw={vw}");
+            assert_eq!(right_only.right, exp_right, "right-only right vw={vw}");
+            assert!(!right_only.rail_auto_collapsed, "right-only auto vw={vw}");
+            if can_right {
+                assert!(right_only.drawer_w >= INSPECTOR_MIN_W, "right-only drawer_w vw={vw}");
+                assert!(right_only.stage_w >= STAGE_MIN_W, "right-only stage_w vw={vw}");
+                assert_eq!(right_only.drawer_w + right_only.stage_w, vw, "right-only sum vw={vw}");
+            }
+
+            // Both panes wanted at default right width.
+            let both = resolve_panes(vw, true, false, true, false, false, false, INSPECTOR_DEFAULT_W);
+            assert_eq!(both.right, exp_right, "both right vw={vw}");
+            let both_fit = can_right && (vw - RAIL_WIDTH - INSPECTOR_DEFAULT_W) >= STAGE_MIN_W;
+            if both_fit {
+                assert_eq!(both.rail, PanePlacement::Docked, "both rail vw={vw}");
+                assert!(!both.rail_auto_collapsed, "both auto vw={vw}");
+                assert!(both.stage_w >= STAGE_MIN_W, "both stage_w vw={vw}");
+                assert_eq!(both.left_w + both.drawer_w + both.stage_w, vw, "both sum vw={vw}");
+            } else if can_right {
+                assert_eq!(both.rail, PanePlacement::Closed, "both collapsed rail vw={vw}");
+                assert!(both.rail_auto_collapsed, "both auto vw={vw}");
+                assert!(both.left_uses_overlay, "both left overlay fallback vw={vw}");
+                assert!(both.stage_w >= STAGE_MIN_W, "both collapsed stage_w vw={vw}");
+                let overlay = resolve_panes(vw, true, true, true, false, false, false, INSPECTOR_DEFAULT_W);
+                assert_eq!(overlay.rail, PanePlacement::OverlayDrawer, "both overlay rail vw={vw}");
+                assert_eq!(overlay.right, PanePlacement::Docked, "both overlay keeps right docked vw={vw}");
+            } else if can_rail {
+                assert_eq!(both.rail, PanePlacement::Docked, "rail docks under right overlay vw={vw}");
+                assert!(both.stage_w >= STAGE_MIN_W, "rail+right-overlay stage_w vw={vw}");
+            } else {
+                assert_eq!(both.rail, PanePlacement::Closed, "narrow rail closed vw={vw}");
+            }
+
+            // Maximized right pane with rail wanted.
+            let maxed = resolve_panes(vw, true, false, true, false, false, true, INSPECTOR_DEFAULT_W);
+            assert_eq!(maxed.right, exp_right, "maxed right vw={vw}");
+            if can_right {
+                assert_eq!(maxed.stage_w, STAGE_MIN_W, "maxed stage_w vw={vw}");
+                assert_eq!(maxed.rail_auto_collapsed, !both_fit, "maxed auto vw={vw}");
+                assert_eq!(maxed.left_w + maxed.drawer_w + maxed.stage_w, vw, "maxed sum vw={vw}");
+            }
         }
     }
 
     #[test]
-    fn every_sidebar_control_closes_a_blocking_right_pane_or_flips_the_rail() {
+    fn every_sidebar_control_opens_overlay_drawer_when_rail_blocked_or_flips_rail() {
         use crate::app::UiEvent;
         use crate::inspector::RightStageMode;
         let controls: [(&str, fn(&mut VfWebApp)); 3] = [
@@ -2140,43 +2275,99 @@ mod selection_tests {
                 app.handle_hit_action("ring0:toggle_sidebar", "", &mut Vec::new());
             }),
         ];
-        // (vw, rail auto collapsed, right stage after, maximized after, rail override after)
-        let widths = [
-            (960.0, true, RightStageMode::Closed, false, Some(true)),
-            (1440.0, false, RightStageMode::Changes, true, Some(false)),
+        let close_methods: [(&str, fn(&mut VfWebApp, fn(&mut VfWebApp))); 3] = [
+            ("toggle", |app, toggle| toggle(app)),
+            ("escape", |app, _| {
+                app.dispatch_ui_event(UiEvent::KeyDown {
+                    mod_primary: false,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    key: "Escape".to_owned(),
+                    repeat: false,
+                });
+            }),
+            ("scrim", |app, _| {
+                app.handle_hit_action("rail:scrim", "", &mut Vec::new());
+            }),
         ];
+
         for (name, toggle) in controls {
-            for (vw, collapsed, exp_stage, exp_max, exp_override) in widths.clone() {
-                let mut app = app(REPLY, 900.0);
-                app.set_reduced_motion(true);
-                app.rail_open_override = Some(true);
-                app.right_stage = RightStageMode::Changes;
-                app.inspector_maximized = true;
-                let frame = app.render_frame(vw, 900.0, 1.0);
-                assert_eq!(
-                    !frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
-                    collapsed,
-                    "{name} at {vw}",
-                );
+            for vw in [800.0, 960.0] {
+                for (close_name, close_fn) in close_methods {
+                    let mut app = app(REPLY, 900.0);
+                    app.set_reduced_motion(true);
+                    app.rail_open_override = Some(true);
+                    app.right_stage = RightStageMode::Changes;
+                    app.inspector_maximized = true;
+                    let frame = app.render_frame(vw, 900.0, 1.0);
+                    assert!(
+                        !frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
+                        "{name}/{close_name} at {vw}: rail starts auto-collapsed",
+                    );
 
-                toggle(&mut app);
-                assert_eq!(app.right_stage, exp_stage, "{name} at {vw}");
-                assert_eq!(app.inspector_maximized, exp_max, "{name} at {vw}");
-                assert_eq!(app.rail_open_override, exp_override, "{name} at {vw}");
-                let frame = app.render_frame(vw, 900.0, 1.0);
-                assert_eq!(
-                    frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
-                    exp_override == Some(true),
-                    "{name} at {vw}",
-                );
+                    // Opening sidebar shows an overlay drawer without closing the right pane or
+                    // changing `rail_open_override`.
+                    toggle(&mut app);
+                    assert_eq!(app.right_stage, RightStageMode::Changes, "{name}/{close_name} at {vw}");
+                    assert!(app.inspector_maximized, "{name}/{close_name} at {vw}");
+                    assert_eq!(app.rail_open_override, Some(true), "{name}/{close_name} at {vw}");
+                    let open_frame = app.render_frame(vw, 900.0, 1.0);
+                    assert!(
+                        open_frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
+                        "{name}/{close_name} at {vw}: overlay rail visible",
+                    );
+                    assert!(
+                        open_frame.scene.hit_regions.iter().any(|h| h.id == "rail:scrim"),
+                        "{name}/{close_name} at {vw}: overlay rail has scrim",
+                    );
 
-                if collapsed {
-                    // Reopening Changes after a sidebar close matches reopening after `inspector:close`.
-                    app.handle_hit_action("topbar:changes", "", &mut Vec::new());
-                    assert_eq!(app.right_stage, RightStageMode::Changes, "{name} at {vw}");
-                    assert!(!app.inspector_maximized, "{name} at {vw}");
+                    // Closing via toggle / Escape / scrim closes only the left overlay drawer.
+                    close_fn(&mut app, toggle);
+                    assert_eq!(app.right_stage, RightStageMode::Changes, "{name}/{close_name} at {vw}");
+                    assert!(app.inspector_maximized, "{name}/{close_name} at {vw}");
+                    assert_eq!(app.rail_open_override, Some(true), "{name}/{close_name} at {vw}");
+                    let closed_frame = app.render_frame(vw, 900.0, 1.0);
+                    assert!(
+                        !closed_frame.scene.hit_regions.iter().any(|h| h.id == "rail:scrim"),
+                        "{name}/{close_name} at {vw}: scrim removed",
+                    );
+                    assert!(
+                        !closed_frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"),
+                        "{name}/{close_name} at {vw}: rail stays auto-collapsed",
+                    );
                 }
             }
+
+            // At 640px (between rail and right dock thresholds), the rail docks and the right pane
+            // is an overlay drawer. Every sidebar control closes the right overlay and keeps the rail docked.
+            let mut mid = app(REPLY, 900.0);
+            mid.set_reduced_motion(true);
+            mid.rail_open_override = Some(true);
+            mid.right_stage = RightStageMode::Changes;
+            let frame = mid.render_frame(640.0, 900.0, 1.0);
+            assert!(frame.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"), "{name} at 640");
+            toggle(&mut mid);
+            assert_eq!(mid.right_stage, RightStageMode::Closed, "{name} at 640");
+            assert_eq!(mid.rail_open_override, Some(true), "{name} at 640");
+            let frame = mid.render_frame(640.0, 900.0, 1.0);
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"), "{name} at 640");
+            assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"), "{name} at 640");
+
+            // At 1440px both panes fit, so every control toggles the docked rail directly.
+            let mut app = app(REPLY, 900.0);
+            app.set_reduced_motion(true);
+            app.rail_open_override = Some(true);
+            app.right_stage = RightStageMode::Changes;
+            app.inspector_maximized = true;
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"), "{name} at 1440");
+            toggle(&mut app);
+            assert_eq!(app.right_stage, RightStageMode::Changes, "{name} at 1440");
+            assert!(app.inspector_maximized, "{name} at 1440");
+            assert_eq!(app.rail_open_override, Some(false), "{name} at 1440");
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"), "{name} at 1440");
         }
     }
 
@@ -2204,42 +2395,205 @@ mod selection_tests {
         app.rail_open_override = Some(true);
         app.right_stage = RightStageMode::Changes;
 
-        let frame = app.render_frame(960.0, 900.0, 1.0);
-        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        for vw in [800.0, 960.0] {
+            let frame = app.render_frame(vw, 900.0, 1.0);
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"), "vw={vw}");
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"), "vw={vw}");
+            assert_eq!(app.rail_open_override, Some(true), "vw={vw}");
+            let deck = app.last_deck_rect.expect("deck rect");
+            let right_margin = if vw < crate::tokens::NARROW_BREAKPOINT { 10.0 } else { STAGE_AXIS_EDGE_PAD };
+            assert!(deck.right() <= vw - INSPECTOR_DEFAULT_W - right_margin, "vw={vw}");
+        }
+
+        // Closing the right pane restores the docked rail at 800px without changing the override.
+        app.handle_hit_action("inspector:close", "", &mut Vec::new());
         assert_eq!(app.rail_open_override, Some(true));
-        let deck = app.last_deck_rect.expect("deck rect");
-        assert!(deck.right() <= 960.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
-
-        // Clicking the sidebar toggle while auto-collapsed closes the right pane and opens the rail.
-        app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
-        assert_eq!(app.right_stage, RightStageMode::Closed);
-        assert_eq!(app.rail_open_override, Some(true));
-        let frame = app.render_frame(960.0, 900.0, 1.0);
+        let frame = app.render_frame(800.0, 900.0, 1.0);
         assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:scrim"));
 
-        // Re-opening the right pane collapses the rail again, and closing it restores the rail.
+        // Re-opening the right pane collapses the rail again, and widening to 1004 restores both.
         app.right_stage = RightStageMode::Changes;
-        let frame = app.render_frame(960.0, 900.0, 1.0);
+        let frame = app.render_frame(800.0, 900.0, 1.0);
         assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
-        app.right_stage = RightStageMode::Closed;
-        let frame = app.render_frame(960.0, 900.0, 1.0);
-        assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
-
-        // Widening to 1004 allows both side panes with the exact minimum stage width.
-        app.right_stage = RightStageMode::Changes;
         let frame = app.render_frame(1004.0, 900.0, 1.0);
         assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
         let deck = app.last_deck_rect.expect("deck rect at 1004");
         assert!(deck.right() <= 1004.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
+    }
 
-        // Maximized changes keeps the same auto-collapse threshold and sidebar mutual exclusion.
-        app.inspector_maximized = true;
-        let frame = app.render_frame(960.0, 900.0, 1.0);
-        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
-        let deck = app.last_deck_rect.expect("deck rect maximized at 960");
-        assert!(deck.right() <= super::STAGE_MIN_W - STAGE_AXIS_EDGE_PAD);
-        app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
-        assert_eq!(app.right_stage, RightStageMode::Closed);
-        assert_eq!(app.rail_open_override, Some(true));
+    #[test]
+    fn member_peek_follows_right_stage_docking_and_overlay_form() {
+        use crate::inspector::RightStageMode;
+        use crate::tokens::{INSPECTOR_DEFAULT_W, INSPECTOR_MIN_W};
+
+        let mut app = app(REPLY, 900.0);
+        app.set_reduced_motion(true);
+        app.right_stage = RightStageMode::MemberPeek {
+            session_uid: "member-1".to_owned(),
+        };
+
+        // At 800px, MemberPeek docks as the right stage with no scrim and keeps the composer active.
+        let docked_800 = app.render_frame(800.0, 900.0, 1.0);
+        assert!(!docked_800.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"));
+        let bg_800 = docked_800
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.id == "inspector:bg")
+            .expect("docked peek bg at 800");
+        assert_eq!(bg_800.rect.w, INSPECTOR_DEFAULT_W);
+        assert!(!docked_800.composer_disabled);
+
+        // At 712px (exact right dock threshold), MemberPeek docks at INSPECTOR_MIN_W.
+        let docked_712 = app.render_frame(712.0, 900.0, 1.0);
+        assert!(!docked_712.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"));
+        let bg_712 = docked_712
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.id == "inspector:bg")
+            .expect("docked peek bg at 712");
+        assert_eq!(bg_712.rect.w, INSPECTOR_MIN_W);
+
+        // At 711px and 390px (below right dock threshold), MemberPeek opens as a full-width overlay.
+        for (vw, vh) in [(711.0, 900.0), (390.0, 844.0)] {
+            let overlay = app.render_frame(vw, vh, 1.0);
+            assert!(overlay.scene.hit_regions.iter().any(|h| h.id == "inspector:scrim"), "vw={vw}");
+            assert!(overlay.composer_disabled, "vw={vw}");
+            let bg = overlay
+                .scene
+                .hit_regions
+                .iter()
+                .find(|h| h.id == "inspector:bg")
+                .expect("overlay peek bg");
+            assert_eq!(bg.rect.w, vw, "vw={vw}");
+        }
+    }
+
+    #[test]
+    fn overlay_rail_closes_on_session_open_and_new() {
+        use crate::inspector::RightStageMode;
+
+        for (action, payload) in [("sessions:open", "other-session"), ("sessions:new", "")] {
+            let mut app = app(REPLY, 900.0);
+            app.set_reduced_motion(true);
+            app.rail_open_override = Some(true);
+            app.right_stage = RightStageMode::Changes;
+            app.render_frame(800.0, 900.0, 1.0);
+
+            app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+            assert!(app.panels.drawer_left_open, "{action}");
+            let open = app.render_frame(800.0, 900.0, 1.0);
+            assert!(open.scene.hit_regions.iter().any(|h| h.id == "rail:scrim"), "{action}");
+
+            app.handle_hit_action(action, payload, &mut Vec::new());
+            assert!(!app.panels.drawer_left_open, "{action} closes overlay rail");
+            assert_eq!(app.rail_open_override, Some(true), "{action} keeps rail_open_override");
+            let closed = app.render_frame(800.0, 900.0, 1.0);
+            assert!(!closed.scene.hit_regions.iter().any(|h| h.id == "rail:scrim"), "{action}");
+        }
+    }
+
+    #[test]
+    fn overlay_rail_blocks_drawer_keys_and_escape_layer_order_in_solo_and_team() {
+        use crate::app::UiEvent;
+        use crate::inspector::RightStageMode;
+
+        let escape = || UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Escape".to_owned(),
+            repeat: false,
+        };
+
+        // 1. Team mode at 800x900 (docked MemberPeek + overlay left drawer): Esc closes left drawer only.
+        let mut team_app = app(REPLY, 900.0);
+        team_app.set_reduced_motion(true);
+        team_app.team = Some(crate::app::team::TeamState::new(
+            serde_json::from_value(serde_json::json!({
+                "team": 1,
+                "lead": "lead",
+                "members": [
+                    {"session": "lead", "name": "lead", "lead": true, "status": "active"},
+                    {"session": "worker", "name": "worker", "lead": false, "status": "active"}
+                ]
+            }))
+            .expect("team snapshot"),
+        ));
+        team_app.rail_open_override = Some(true);
+        team_app.right_stage = RightStageMode::MemberPeek {
+            session_uid: "worker".to_owned(),
+        };
+        team_app.render_frame(800.0, 900.0, 1.0);
+        team_app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+        assert!(team_app.panels.drawer_left_open);
+        team_app.render_frame(800.0, 900.0, 1.0);
+        team_app.dispatch_ui_event(escape());
+        assert!(!team_app.panels.drawer_left_open, "Esc closes team overlay rail");
+        assert!(matches!(team_app.right_stage, RightStageMode::MemberPeek { .. }));
+
+        // Team mode at 640x900 (overlay MemberPeek): Esc closes overlay right drawer.
+        team_app.render_frame(640.0, 900.0, 1.0);
+        team_app.dispatch_ui_event(escape());
+        assert_eq!(team_app.right_stage, RightStageMode::Closed, "Esc closes team overlay peek at 640");
+
+        // 2. Solo mode at 800x900 (docked TurnDetail + overlay left drawer): Esc closes left drawer first.
+        let mut solo = app(REPLY, 900.0);
+        solo.set_reduced_motion(true);
+        solo.rail_open_override = Some(true);
+        solo.right_stage = RightStageMode::TurnDetail { turn: 1 };
+        solo.render_frame(800.0, 900.0, 1.0);
+        solo.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+        assert!(solo.panels.drawer_left_open);
+        solo.render_frame(800.0, 900.0, 1.0);
+        solo.dispatch_ui_event(escape());
+        assert!(!solo.panels.drawer_left_open, "Esc closes overlay rail before TurnDetail");
+        assert_eq!(solo.right_stage, RightStageMode::TurnDetail { turn: 1 });
+
+        // Solo mode at 800x900 (docked Changes + overlay left drawer): `r` does not trigger review.
+        solo.right_stage = RightStageMode::Changes;
+        solo.render_frame(800.0, 900.0, 1.0);
+        solo.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+        solo.render_frame(800.0, 900.0, 1.0);
+        assert!(solo.has_drawer_blocking_overlay());
+        let intents = solo.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "r".to_owned(),
+            repeat: false,
+        });
+        assert!(
+            !intents.iter().any(|i| matches!(i, crate::state::ClientIntent::StartReview { .. })),
+            "overlay rail blocks Changes single-key review shortcut",
+        );
+    }
+
+    #[test]
+    fn clamped_right_stage_resize_starts_from_drawn_width_without_dead_zone() {
+        use crate::app::UiEvent;
+        use crate::inspector::RightStageMode;
+
+        let mut app = app(REPLY, 900.0);
+        app.set_reduced_motion(true);
+        app.right_stage = RightStageMode::Changes;
+        app.inspector_w = 560.0;
+        // At 800px, max right width is 800 - STAGE_MIN_W (352) = 448.
+        app.render_frame(800.0, 900.0, 1.0);
+        app.handle_hit_action("inspector:resize", "", &mut Vec::new());
+        let (start_x, start_w) = app.inspector_drag.expect("resize drag active");
+        assert_eq!(start_w, 448.0);
+
+        // Dragging further left stays clamped at 448 without accumulating dead zone.
+        app.dispatch_ui_event(UiEvent::PointerMove { x: start_x - 40.0, y: 200.0 });
+        assert_eq!(app.inspector_w, 448.0);
+
+        // Dragging right immediately narrows below 448.
+        app.dispatch_ui_event(UiEvent::PointerMove { x: start_x + 20.0, y: 200.0 });
+        assert_eq!(app.inspector_w, 428.0);
     }
 }

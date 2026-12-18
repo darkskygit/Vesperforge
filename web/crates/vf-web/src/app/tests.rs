@@ -7956,7 +7956,7 @@ fn modal_overlay_closes_lower_overlays_and_disables_composer() {
         app.processes.open = true;
         open_test_workspace_editor(&mut app);
         open(&mut app);
-        assert!(app.reconcile_overlays_for_frame(false, false, 3), "{name} must obscure the composer");
+        assert!(app.reconcile_overlays_for_frame(false, 3), "{name} must obscure the composer");
         assert!(!app.processes.open, "{name} must close the process list");
         assert!(app.workspace_editor.is_none(), "{name} must close the workspace editor");
     }
@@ -7964,15 +7964,15 @@ fn modal_overlay_closes_lower_overlays_and_disables_composer() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.processes.open = true;
     open_test_workspace_editor(&mut app);
-    assert!(app.reconcile_overlays_for_frame(false, false, 3), "an open process list obscures the composer");
+    assert!(app.reconcile_overlays_for_frame(false, 3), "an open process list obscures the composer");
     assert!(app.processes.open);
     assert!(app.workspace_editor.is_none());
 
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     open_test_workspace_editor(&mut app);
-    assert!(!app.reconcile_overlays_for_frame(false, true, 0), "a wide drawer leaves the composer usable");
+    assert!(!app.reconcile_overlays_for_frame(false, 0), "a docked pane leaves the composer usable");
     assert!(app.workspace_editor.is_some());
-    assert!(app.reconcile_overlays_for_frame(true, true, 0), "a narrow drawer obscures the composer");
+    assert!(app.reconcile_overlays_for_frame(true, 0), "an overlay drawer obscures the composer");
     assert!(app.workspace_editor.is_none());
 }
 

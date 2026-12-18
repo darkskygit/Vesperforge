@@ -307,13 +307,13 @@ pub(crate) fn render_topbar(
     } else if compact_processes || tablet_touch {
         (rx - lx - branch_chip_w - if branch_count > 1 { 7.0 } else { 0.0 }).max(0.0)
     } else {
-        (rx - lx - branch_chip_w - 12.0).max(80.0)
+        (rx - lx - branch_chip_w - 12.0).max(0.0)
     };
     let ws_text = if details.workspace { workspace_name } else { "" };
     let ws_w = if details.workspace { workspace_w } else { 0.0 };
     let wt_label = worktree_label.filter(|_| details.worktree);
     let wt_w = if wt_label.is_some() { worktree_w } else { 0.0 };
-    let title_floor = if phone || compact_processes || tablet_touch { 0.0 } else { 40.0 };
+    let title_floor = if phone || compact_processes || tablet_touch || compact { 0.0 } else { 40.0 };
     let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
@@ -321,68 +321,70 @@ pub(crate) fn render_topbar(
         tablet_touch).min(max_crumb_w);
     let crumb_rect = if phone { Rect::new(lx, bar.y, max_crumb_w, bar.h) }
         else { Rect::new(lx, cy - 14.0, crumb_w, 28.0) };
-    let crumb_motion = scene.motion("topbar:crumb");
-    if crumb_motion.hover > 0.0 {
-        scene.fill_rect(crumb_rect, pal.hover.faded(crumb_motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled("topbar:crumb");
+    if crumb_rect.w > 0.0 {
+        let crumb_motion = scene.motion("topbar:crumb");
+        if crumb_motion.hover > 0.0 {
+            scene.fill_rect(crumb_rect, pal.hover.faded(crumb_motion.hover), R_CHIP);
+        }
+        scene.mark_hit_styled("topbar:crumb");
 
-    // Every crumb part takes the full crumb height, so text and icons share one center line.
-    let line = |x: f32, w: f32| Rect::new(x, crumb_rect.y, w, crumb_rect.h);
-    let separator = |scene: &mut SceneBuilder, x: f32| {
-        label_in(scene, line(x, 10.0), "/", pal.fg3, ui_tm, FontWeight::Regular, TextAlign::Left);
-    };
-    let mut cx = crumb_rect.x + 6.0;
-    if !ws_text.is_empty() {
-        let ws_text_w = measurer.measure_width(ws_text, ui_tm.size, false);
-        label_in(scene, line(cx, ws_text_w), ws_text, pal.fg2, ui_tm, FontWeight::Regular, TextAlign::Left);
-        cx += ws_text_w + 6.0;
-        separator(scene, cx);
-        cx += 10.0;
+        // Every crumb part takes the full crumb height, so text and icons share one center line.
+        let line = |x: f32, w: f32| Rect::new(x, crumb_rect.y, w, crumb_rect.h);
+        let separator = |scene: &mut SceneBuilder, x: f32| {
+            label_in(scene, line(x, 10.0), "/", pal.fg3, ui_tm, FontWeight::Regular, TextAlign::Left);
+        };
+        let mut cx = crumb_rect.x + 6.0;
+        if !ws_text.is_empty() {
+            let ws_text_w = measurer.measure_width(ws_text, ui_tm.size, false);
+            label_in(scene, line(cx, ws_text_w), ws_text, pal.fg2, ui_tm, FontWeight::Regular, TextAlign::Left);
+            cx += ws_text_w + 6.0;
+            separator(scene, cx);
+            cx += 10.0;
+        }
+        if let Some(wt) = wt_label {
+            let wt_start = cx;
+            scene.icon(IconId::Fork, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
+            cx += 14.0;
+            let wt_text_w = measurer.measure_width(wt, meta_tm.size, true);
+            label_in(scene, line(cx, wt_text_w), wt, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
+            hit_with_tooltip(
+                scene,
+                Rect::new(wt_start - 2.0, cy - 11.0, 14.0 + wt_text_w + 4.0, 22.0),
+                "topbar:worktree_info",
+                "",
+                format!("Worktree from {wt}"),
+                None,
+            );
+            cx += wt_text_w + 6.0;
+            separator(scene, cx);
+            cx += 10.0;
+        }
+        let archive_icon = if archived {
+            let icon = line(cx, 12.0).centered(12.0, 12.0);
+            scene.icon(IconId::Box, icon, pal.fg3, ICON_STROKE);
+            cx += archive_w;
+            Some(icon)
+        } else {
+            None
+        };
+        if team_archived.is_some() {
+            scene.icon(IconId::Team, line(cx, 14.0).centered(14.0, 14.0), pal.fg2, ICON_STROKE);
+            cx += team_icon_w;
+        }
+        label_in(scene, line(cx, title_max_w), &clipped_title, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
+        cx += title_w + 6.0;
+        if !is_empty {
+            scene.icon(IconId::ChevDown, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
+        }
+        hit(scene, hit_rect(crumb_rect), "topbar:crumb", "");
+        if let Some(icon) = archive_icon {
+            scene.mark_hit_styled("topbar:crumb:archived");
+            hit_with_tooltip(scene, icon, "topbar:crumb", "archived", "Archived", None);
+        }
+        lx = crumb_rect.right() + 7.0;
     }
-    if let Some(wt) = wt_label {
-        let wt_start = cx;
-        scene.icon(IconId::Fork, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
-        cx += 14.0;
-        let wt_text_w = measurer.measure_width(wt, meta_tm.size, true);
-        label_in(scene, line(cx, wt_text_w), wt, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
-        hit_with_tooltip(
-            scene,
-            Rect::new(wt_start - 2.0, cy - 11.0, 14.0 + wt_text_w + 4.0, 22.0),
-            "topbar:worktree_info",
-            "",
-            format!("Worktree from {wt}"),
-            None,
-        );
-        cx += wt_text_w + 6.0;
-        separator(scene, cx);
-        cx += 10.0;
-    }
-    let archive_icon = if archived {
-        let icon = line(cx, 12.0).centered(12.0, 12.0);
-        scene.icon(IconId::Box, icon, pal.fg3, ICON_STROKE);
-        cx += archive_w;
-        Some(icon)
-    } else {
-        None
-    };
-    if team_archived.is_some() {
-        scene.icon(IconId::Team, line(cx, 14.0).centered(14.0, 14.0), pal.fg2, ICON_STROKE);
-        cx += team_icon_w;
-    }
-    label_in(scene, line(cx, title_max_w), &clipped_title, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
-    cx += title_w + 6.0;
-    if !is_empty {
-        scene.icon(IconId::ChevDown, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
-    }
-    hit(scene, hit_rect(crumb_rect), "topbar:crumb", "");
-    if let Some(icon) = archive_icon {
-        scene.mark_hit_styled("topbar:crumb:archived");
-        hit_with_tooltip(scene, icon, "topbar:crumb", "archived", "Archived", None);
-    }
-    lx = crumb_rect.right() + 7.0;
 
-    if !phone && branch_count > 1 {
+    if !phone && branch_count > 1 && lx + branch_chip_w <= rx + 0.01 {
         let b_rect = pill_rect(lx, cy, branch_chip_w);
         // A touch pill clamped below its natural width shortens the branch name to fit.
         let spare = b_rect.w - topbar_pill_width(measurer, &branch_parts(branch_icon, Some(""), pal.fg2, branch_count_part));
@@ -627,6 +629,49 @@ mod tests {
             }
         }
         assert!(last_dropped > 0, "some width drops a detail");
+
+        // Docked Run Rail leaves a narrow topbar (`352..=480`) beside `RAIL_WIDTH`.
+        let dense = TopbarChanges { files: 12, added: 39, removed: 1, reviewing: None };
+        let pal = Palette2026::light();
+        let state = ClientState::new(false);
+        for w in (352..=480).step_by(8) {
+            let vw = w as f32 + crate::tokens::RAIL_WIDTH;
+            for processes in [0usize, 2] {
+                for coarse in [false, true] {
+                    let bar = Rect::new(crate::tokens::RAIL_WIDTH, 0.0, w as f32, height(vw, coarse));
+                    let mut scene = SceneBuilder::new(vw, 200.0, 2.0);
+                    render_topbar(
+                        &mut scene, &pal, &measure, &state, None, Some(true),
+                        "vesperforge", "Fix the retry loop", "main", "main", 12, false,
+                        &dense, (processes, if processes > 0 { 1.0 } else { 0.0 }, false, true),
+                        true, false, false, false,
+                        Rect::new(bar.x, bar.y, bar.w, 0.0), vw, coarse, Keycaps::default().with_hover(!coarse),
+                    );
+                    let frame = scene.finish();
+                    let parts: Vec<Rect> = [
+                        "topbar:sidebar", "topbar:crumb", "topbar:branch", "proc:toggle",
+                        "topbar:changes", "topbar:danger_badge", "topbar:cmdk",
+                        "topbar:details", "ring0:toggle_host_menu",
+                    ]
+                    .iter()
+                    .filter_map(|a| frame.hit_regions.iter().find(|h| h.action == *a))
+                    .map(|h| h.rect)
+                    .collect();
+                    for rect in &parts {
+                        assert!(
+                            rect.x >= bar.x - 0.01 && rect.right() <= bar.right() + 0.01,
+                            "docked w={w} proc={processes} coarse={coarse}: {rect:?} outside {bar:?}",
+                        );
+                    }
+                    for pair in parts.windows(2) {
+                        assert!(
+                            pair[0].right() <= pair[1].x + 0.01,
+                            "docked w={w} proc={processes} coarse={coarse}: {pair:?} overlap",
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -620,8 +620,7 @@ pub(crate) fn render_deck_overlays(
     use crate::workbench::SurfaceMotion;
     use vf_gpui::{motion::SpringSpec, scroll::ScrollAxes};
 
-    let narrow = app.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
-    let blocked = app.has_modal_overlay() || (narrow && (app.panels.drawer_left_open || app.right_stage.is_drawer()));
+    let blocked = app.has_modal_overlay() || app.current_panes().has_overlay_drawer();
     let context = overlays.context.filter(|_| !blocked).map(|rect| Snapshot::Context(rect, vm.context_popover.clone()));
     let model = overlays.menu.filter(|(kind, _)| !blocked && *kind == DeckMenuKind::Model)
         .and_then(|(_, rect)| vm.model_menu.clone().map(|menu| Snapshot::Model(rect, menu)));

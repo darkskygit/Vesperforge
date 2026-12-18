@@ -404,7 +404,7 @@ fn the_menu_over_the_viewer_takes_its_keys_and_presses_before_the_viewer() {
     let open = |app: &mut VfWebApp| {
         app.dispatch_ui_event(UiEvent::ContextMenu { x: image.0, y: image.1, touch: false });
         assert_eq!(labels(app), vec!["Copy image", "Save image…"], "no Open inside the viewer");
-        assert!(app.reconcile_overlays_for_frame(false, false, 0), "the composer takes no input under the menu");
+        assert!(app.reconcile_overlays_for_frame(false, 0), "the composer takes no input under the menu");
     };
     open(&mut app);
     let (_, intents) = app.route_key_down(false, false, false, false, "ArrowDown".to_owned(), "rich", "main");

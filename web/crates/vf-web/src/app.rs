@@ -127,6 +127,7 @@ pub(crate) enum PresenceKey {
 #[derive(Clone, Debug)]
 pub(crate) enum PresenceSnapshot {
     Unit,
+    LeftOverlay,
     Dialog(crate::workbench::DialogKind, std::rc::Rc<[vf_gpui::scene::DrawCommand]>, Option<Rect>),
     Rename(String, Rect, String),
     RowMenu(String, Rect, Rect, bool),
@@ -954,18 +955,16 @@ impl VfWebApp {
 
     /// Any overlay that owns the single keys of the Changes drawer.
     pub(crate) fn has_drawer_blocking_overlay(&self) -> bool {
-        self.any_surface_open(|s| s.blocks_drawer_keys)
+        self.any_surface_open(|s| s.blocks_drawer_keys) || self.current_panes().rail_overlay()
     }
 
     /// Closes the overlays a modal surface covers. Returns whether the composer is obscured.
     pub(crate) fn reconcile_overlays_for_frame(
         &mut self,
-        narrow: bool,
-        right_drawer_open: bool,
+        pane_overlay_open: bool,
         process_count: usize,
     ) -> bool {
-        let obscuring =
-            self.has_modal_overlay() || (narrow && (self.panels.drawer_left_open || right_drawer_open));
+        let obscuring = self.has_modal_overlay() || pane_overlay_open;
         if process_count == 0 || obscuring {
             SurfaceId::Processes.close(self);
         }
@@ -3272,6 +3271,7 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.panels.drawer_left_open = false;
         self.peek_stream = None;
         self.reset_viewer();
         self.plugin_views.address_loading();
@@ -3564,19 +3564,35 @@ impl VfWebApp {
             .or_else(|| self.state.session.as_ref().map(|session| session.uid.as_str()))
     }
 
+    pub(crate) fn current_panes(&self) -> crate::workbench::PaneLayout {
+        let vw = self.last_viewport.0.max(320.0);
+        let global = self.global.route.is_some();
+        let right_open = !global && self.right_stage.is_drawer();
+        let plugin_panel = !global
+            && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
+        let want_rail_open = self.rail_open_override.unwrap_or_else(|| {
+            global
+                || !crate::rail::should_auto_collapse_rail(
+                    &self.sessions,
+                    self.team.is_some(),
+                    self.active_rail_uid(),
+                    vw,
+                )
+        });
+        crate::workbench::resolve_panes(
+            vw,
+            want_rail_open,
+            self.panels.drawer_left_open,
+            right_open,
+            plugin_panel,
+            self.plugin_views.full_stage,
+            self.inspector_maximized,
+            self.inspector_w,
+        )
+    }
+
     fn rail_is_visible(&self) -> bool {
-        let width = self.last_viewport.0;
-        if width < crate::tokens::NARROW_BREAKPOINT {
-            return self.panels.drawer_left_open;
-        }
-        self.rail_open_override.unwrap_or_else(|| {
-            !crate::rail::should_auto_collapse_rail(
-                &self.sessions,
-                self.team.is_some(),
-                self.active_rail_uid(),
-                width,
-            )
-        })
+        self.current_panes().rail != crate::workbench::PanePlacement::Closed
     }
 
     fn has_live_spinner(&self) -> bool {
@@ -4327,8 +4343,10 @@ impl VfWebApp {
                 self.pointer_changed |= self.hovered_turn != hovered_turn;
                 self.hovered_turn = hovered_turn;
                 if let Some((start_x, start_w)) = self.inspector_drag {
-                    let width = (start_w + start_x - x)
+                    let max_w = (self.last_viewport.0 - crate::workbench::STAGE_MIN_W)
                         .clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W);
+                    let width = (start_w + start_x - x)
+                        .clamp(crate::tokens::INSPECTOR_MIN_W, max_w);
                     self.pointer_changed |= self.inspector_w != width || self.inspector_maximized;
                     self.inspector_w = width;
                     self.inspector_maximized = false;
@@ -5685,42 +5703,45 @@ impl VfWebApp {
         }
     }
 
-    /// Shows or hides the session sidebar: docked on a wide viewport, as a drawer otherwise.
+    /// Shows or hides the session sidebar: docked when space allows, as an overlay drawer otherwise.
     /// Every sidebar control (top bar button, shortcut and host menu) calls this one function.
     fn toggle_sidebar_left(&mut self) {
-        let vw = self.last_viewport.0;
-        if vw < crate::tokens::NARROW_BREAKPOINT {
+        let vw = self.last_viewport.0.max(320.0);
+        let global = self.global.route.is_some();
+        let right_open = !global && self.right_stage.is_drawer();
+        let plugin_panel = !global
+            && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
+        let probe = crate::workbench::resolve_panes(
+            vw,
+            true,
+            false,
+            right_open,
+            plugin_panel,
+            self.plugin_views.full_stage,
+            self.inspector_maximized,
+            self.inspector_w,
+        );
+        if probe.left_uses_overlay {
             self.panels.drawer_left_open = !self.panels.drawer_left_open;
-            if self.panels.drawer_left_open && self.right_stage.is_drawer() {
+            if self.panels.drawer_left_open && probe.right_overlay() {
                 self.close_right_stage();
             }
             return;
         }
-        let right_open = self.global.route.is_none() && self.right_stage.is_drawer();
-        let plugin_panel = self.global.route.is_none()
-            && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
-        let panes = crate::workbench::resolve_desktop_panes(
-            vw,
-            true,
-            right_open,
-            plugin_panel && self.plugin_views.full_stage,
-            !plugin_panel && self.inspector_maximized,
-            self.inspector_w,
-        );
-        let open = if panes.rail_auto_collapsed {
-            // The right pane holds the space the rail needs, so close it instead of a silent flip.
+        if probe.right_overlay() {
             self.close_right_stage();
-            true
-        } else {
-            !self.rail_open_override.unwrap_or_else(|| {
-                self.global.route.is_some() || !crate::rail::should_auto_collapse_rail(
-                    &self.sessions,
-                    self.team.is_some(),
-                    self.active_rail_uid(),
-                    vw,
-                )
-            })
-        };
+            self.rail_open_override = Some(true);
+            self.panels.sidebar_left = true;
+            return;
+        }
+        let open = !self.rail_open_override.unwrap_or_else(|| {
+            global || !crate::rail::should_auto_collapse_rail(
+                &self.sessions,
+                self.team.is_some(),
+                self.active_rail_uid(),
+                vw,
+            )
+        });
         self.rail_open_override = Some(open);
         self.panels.sidebar_left = open;
     }
@@ -5744,9 +5765,7 @@ impl VfWebApp {
         if opening {
             self.right_stage = if self.team.is_some() { crate::inspector::RightStageMode::Team }
                 else { crate::inspector::RightStageMode::Changes };
-            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
-                self.panels.drawer_left_open = false;
-            }
+            self.panels.drawer_left_open = false;
         } else {
             self.right_stage = crate::inspector::RightStageMode::Closed;
         }

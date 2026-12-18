@@ -152,7 +152,7 @@ impl VfWebApp {
         let blocks_selection = SurfaceId::ALL.iter().any(|&surface| {
             surface != SurfaceId::ContextMenu && surface.spec().blocks_drawer_keys && surface.is_open(self)
         });
-        if self.has_modal_overlay() || blocks_selection {
+        if self.has_modal_overlay() || blocks_selection || self.current_panes().rail_overlay() {
             scene.take_selectable_text();
             self.detail_selection_bounds = Rect::default();
             self.detail_selection.set_spans(Vec::new());

@@ -231,8 +231,10 @@ impl VfWebApp {
                 return (true, intents);
             }
             if !mod_primary && !ctrl && !alt && !self.composer.focused && matches!(lower.as_str(), "z" | "escape" | "esc")
-                && !(key == "Escape" && self.plugin_page_accepts_keys()
-                    && (self.page_interaction.edit.is_some() || self.page_interaction.menu.is_some()))
+                && !(key == "Escape" && (self.current_panes().has_overlay_drawer()
+                    || matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. })
+                    || (self.plugin_page_accepts_keys()
+                        && (self.page_interaction.edit.is_some() || self.page_interaction.menu.is_some()))))
             {
                 if let Some(team) = self.team.as_mut() {
                     team.reply_to = None;
@@ -678,12 +680,28 @@ impl VfWebApp {
             }
             KeyRouteResult::Host(HostAction::SessionSwitcher) => {
                 self.close_transient_overlays();
-                self.panels.sidebar_left = true;
-                self.panels.drawer_left_open = true;
-                if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
-                    && self.right_stage.is_drawer()
-                {
-                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                if self.current_panes().right_overlay() {
+                    self.close_right_stage();
+                }
+                let global = self.global.route.is_some();
+                let right_open = !global && self.right_stage.is_drawer();
+                let plugin_panel = !global
+                    && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
+                let probe = crate::workbench::resolve_panes(
+                    self.last_viewport.0.max(320.0),
+                    true,
+                    false,
+                    right_open,
+                    plugin_panel,
+                    self.plugin_views.full_stage,
+                    self.inspector_maximized,
+                    self.inspector_w,
+                );
+                if probe.left_uses_overlay {
+                    self.panels.drawer_left_open = true;
+                } else {
+                    self.rail_open_override = Some(true);
+                    self.panels.sidebar_left = true;
                 }
                 true
             }
@@ -887,20 +905,18 @@ impl VfWebApp {
             self.close_tree();
         } else if self.selection.has_selection() || self.detail_selection.has_selection() {
             self.clear_text_selection();
-        } else if self.close_turn_detail() {
         } else if self.panels.drawer_left_open {
             self.panels.drawer_left_open = false;
+        } else if self.close_turn_detail() {
+        } else if self.current_panes().right_overlay() {
+            self.close_right_stage();
         } else if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
             if self.plugin_views.full_stage {
                 self.plugin_views.full_stage = false;
             } else {
-                self.save_plugin_scroll();
-                self.right_stage = crate::inspector::RightStageMode::Closed;
+                self.close_right_stage();
             }
             self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
-        } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
-            self.right_stage = crate::inspector::RightStageMode::Closed;
-            self.file_action_menu = None;
         } else {
             return false;
         }

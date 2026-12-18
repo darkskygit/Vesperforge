@@ -161,8 +161,8 @@ impl VfWebApp {
         self.composer.set_draft_text(&session_uid, &branch_id, text);
         self.last_mention = None;
         self.set_finding_status(finding_id, ReviewFindingStatus::Steered, intents);
-        if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
-            self.right_stage = crate::inspector::RightStageMode::Closed;
+        if self.current_panes().right_overlay() {
+            self.close_right_stage();
         }
         self.composer.focused = true;
         self.deck_pulse_started_ms = Some(self.now_ms);
