@@ -756,6 +756,7 @@ pub struct VfWebApp {
     pub(crate) last_plates: crate::ui::surface::Plates,
     pub(crate) last_deck_rect: Option<Rect>,
     pub(crate) stream_paint: Option<crate::workbench::StreamPaint>,
+    pub(crate) page_paint: std::cell::RefCell<Option<crate::view_renderer::PagePaint>>,
     pub(crate) modality: crate::state::InputModality,
     pub(crate) pointer_changed: bool,
     pub(crate) force_full_frame: bool,
@@ -1082,6 +1083,7 @@ impl VfWebApp {
             last_plates: crate::ui::surface::Plates::default(),
             last_deck_rect: None,
             stream_paint: None,
+            page_paint: std::cell::RefCell::new(None),
             modality: crate::state::InputModality::default(),
             pointer_changed: false,
             force_full_frame: false,
@@ -4985,6 +4987,7 @@ impl VfWebApp {
                     self.deck_pulse_started_ms = None;
                     self.mention_flash = None;
                     self.force_full_frame = true;
+                    *self.page_paint.borrow_mut() = None;
                     self.resync_review(&mut intents);
                     if self.needs_model_poll() && !self.model_poll_in_flight {
                         self.model_poll_in_flight = true;

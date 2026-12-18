@@ -455,7 +455,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
 const MAX_VIEW_DEPTH: usize = 6;
 
 fn check_text(value: Option<&str>, path: &str) -> Check {
-    value.map_or(Ok(()), |s| parts(s).map(|_| ()).map_err(|e| invalid(path, e)))
+    value.map_or(Ok(()), |s| compile_view_text(s).map(|_| ()).map_err(|e| invalid(path, e)))
 }
 
 fn check_binding(value: &str, path: &str) -> Check {
@@ -537,7 +537,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             if let Some(template) = template {
                 child(template, "template", &["item"], counts)?;
                 if let ViewNode::Item { title, .. } = template.as_ref()
-                    && !parts(title).is_ok_and(|p| p.iter().any(|s| matches!(s, TemplateSegment::Expr(_))))
+                    && !compile_view_text(title).is_ok_and(|p| p.iter().any(|s| matches!(s, TemplateSegment::Expr(_))))
                 {
                     return Err(invalid(&format!("{path}/template/title"), "expected a data binding"));
                 }
@@ -672,7 +672,7 @@ const BUTTON_ICONS: &[&str] = &[
 fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool, bool)) -> Check {
     let expr = |value: &str, field: &str| parse_expr(value, &EvalBudget::default())
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
-    let text = |value: &str, field: &str| parts(value)
+    let text = |value: &str, field: &str| compile_view_text(value)
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
     match action {
         ViewAction::Invoke { tool, args } => {
@@ -745,7 +745,7 @@ pub fn image_aspect(value: &str) -> Option<f32> {
 }
 
 // The page syntax accepts {field} as shorthand for a document binding.
-fn parts(s: &str) -> Result<Vec<TemplateSegment>, crate::expr::EvalError> {
+pub fn compile_view_text(s: &str) -> Result<Vec<TemplateSegment>, crate::expr::EvalError> {
     let template = s.replace("${", "{").replace('{', "${");
     let budget = EvalBudget::default();
     match parse_template(&template, &budget) {
@@ -767,13 +767,14 @@ fn parts(s: &str) -> Result<Vec<TemplateSegment>, crate::expr::EvalError> {
     }
 }
 
-pub fn view_text(s: &str, ctx: &EvalContext<'_>) -> Option<String> {
+pub fn eval_compiled_view_text(segments: &[TemplateSegment], ctx: &EvalContext<'_>) -> Option<String> {
+    let budget = EvalBudget::default();
     let mut out = String::new();
-    for part in parts(s).ok()? {
+    for part in segments {
         match part {
-            TemplateSegment::Literal(text) => out.push_str(&text),
+            TemplateSegment::Literal(text) => out.push_str(text),
             TemplateSegment::Expr(expr) => {
-                let value = eval_parsed(&expr, ctx, &EvalBudget::default()).ok()?;
+                let value = eval_parsed(expr, ctx, &budget).ok()?;
                 match value {
                     Value::Null => return None,
                     Value::String(s) if s.trim().is_empty() => return None,
@@ -782,9 +783,14 @@ pub fn view_text(s: &str, ctx: &EvalContext<'_>) -> Option<String> {
                 }
             }
         }
-        if out.len() > EvalBudget::default().max_string_len { return None; }
+        if out.len() > budget.max_string_len { return None; }
     }
     Some(out)
+}
+
+pub fn view_text(s: &str, ctx: &EvalContext<'_>) -> Option<String> {
+    let segments = compile_view_text(s).ok()?;
+    eval_compiled_view_text(&segments, ctx)
 }
 
 pub fn validate_view_title(title: &str, parameterized: bool) -> Result<(), &'static str> {
@@ -794,7 +800,7 @@ pub fn validate_view_title(title: &str, parameterized: bool) -> Result<(), &'sta
     {
         return Err("reserved_title");
     }
-    if title.contains(['{', '}']) && (!parameterized || parts(title).is_err()) {
+    if title.contains(['{', '}']) && (!parameterized || compile_view_text(title).is_err()) {
         return Err("invalid_title_binding");
     }
     Ok(())
@@ -811,7 +817,7 @@ impl PluginView {
         if let Some(title) = view_text(&self.title, ctx).filter(|s| !s.trim().is_empty()) {
             return title.trim().to_owned().into();
         }
-        let prefix: String = parts(&self.title).unwrap_or_default().into_iter().filter_map(|part| {
+        let prefix: String = compile_view_text(&self.title).unwrap_or_default().into_iter().filter_map(|part| {
             match part { TemplateSegment::Literal(text) => Some(text), _ => None }
         }).collect();
         if prefix.trim().is_empty() { self.id.as_str().into() } else { prefix.trim().to_owned().into() }

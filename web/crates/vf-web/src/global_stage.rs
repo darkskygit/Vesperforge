@@ -613,7 +613,7 @@ pub(crate) fn render_body(
                 compose_new_session: app.global_origin().is_some(),
             };
             let mut frame = crate::view_renderer::PageFrame::default();
-            let max = page.render(scene, pal, &measure, body, app.global.scroll, plates, &mut frame);
+            let max = page.render_cached(scene, pal, &measure, body, app.global.scroll, plates, &mut frame, app);
             app.page_frame = frame;
             max
         }

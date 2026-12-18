@@ -1,19 +1,59 @@
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap}, rc::Rc, sync::Arc};
 
 use serde_json::{Value, json};
-use vf_gpui::{anchor::DomAnchor, layout::Rect, scene::{FontWeight, IconId, SceneBuilder}, text::TextMeasurer};
+use vf_gpui::{anchor::DomAnchor, input::ControlMotion, layout::Rect, scene::{FontWeight, HitHoverStyle, IconId, LayerId, SceneBuilder, SceneFrame}, text::TextMeasurer, theme::ThemeMode};
 use vf_harness_proto::{
     events::ServiceHealthView,
-    expr::{EvalBudget, EvalContext, eval_expr},
+    expr::{EvalBudget, EvalContext, Expr, TemplateSegment, eval_parsed, parse_expr},
     view::{ButtonVariant, ChoiceOption, FooterDetail, ItemStatus, ListLayout, PluginView, SectionEmphasis,
-        SurfaceStyle, ViewAction, ViewFooter, ViewNode, ViewNotice, image_aspect, view_text},
+        SurfaceStyle, ViewAction, ViewFooter, ViewNode, ViewNotice, compile_view_text, eval_compiled_view_text, image_aspect},
 };
 
 use crate::{
-    state::ClientState,
+    app::VfWebApp,
+    state::{ClientState, PluginRegistration},
     tokens::{HAIRLINE, PHONE_BREAKPOINT, Palette2026, RectExt, TypeRole},
     ui::{self, ButtonHit, ButtonKind, status::StatusDot, toggle::ControlSurface},
 };
+
+const VIEW_PROGRAM_CACHE_MAX: usize = 2048;
+
+#[derive(Default)]
+struct ViewProgramCache {
+    exprs: HashMap<Box<str>, Option<Rc<Expr>>>,
+    templates: HashMap<Box<str>, Option<Rc<[TemplateSegment]>>>,
+}
+
+thread_local! {
+    static VIEW_PROGRAMS: RefCell<ViewProgramCache> = RefCell::new(ViewProgramCache::default());
+}
+
+fn eval_cached_text(src: &str, ctx: &EvalContext<'_>) -> Option<String> {
+    if !src.contains(['{', '}', '\\']) && src.len() <= EvalBudget::default().max_string_len {
+        return Some(src.to_owned());
+    }
+    let template = VIEW_PROGRAMS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(cached) = cache.templates.get(src) { return cached.clone(); }
+        if cache.templates.len() >= VIEW_PROGRAM_CACHE_MAX { cache.templates.clear(); }
+        let compiled = compile_view_text(src).ok().map(Rc::from);
+        cache.templates.insert(src.into(), compiled.clone());
+        compiled
+    })?;
+    eval_compiled_view_text(&template, ctx)
+}
+
+fn eval_cached_expr(src: &str, ctx: &EvalContext<'_>) -> Value {
+    let Some(expr) = VIEW_PROGRAMS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(cached) = cache.exprs.get(src) { return cached.clone(); }
+        if cache.exprs.len() >= VIEW_PROGRAM_CACHE_MAX { cache.exprs.clear(); }
+        let compiled = parse_expr(src, &EvalBudget::default()).ok().map(Rc::new);
+        cache.exprs.insert(src.into(), compiled.clone());
+        compiled
+    }) else { return Value::Null; };
+    eval_parsed(&expr, ctx, &EvalBudget::default()).unwrap_or_default()
+}
 
 #[derive(Clone)]
 pub(crate) struct ViewButtonAction {
@@ -187,9 +227,157 @@ fn split_form_width(page_w: f32) -> Option<f32> {
     SPLIT_RULES.into_iter().find(|(form, results)| page_w - form >= *results).map(|(form, _)| form)
 }
 
+struct CachedDoc {
+    plugin_id: String, view_id: String, view_data: BTreeMap<String, String>, view_param: Option<String>,
+    param: Option<String>, user_global: bool, split: bool, raw_data: Value, doc: Arc<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageScalarKey {
+    flags: [bool; 9], body: [u32; 4], viewport: [u32; 3], layer: LayerId, scroll: u32,
+    offline_since_ms: Option<u64>, local_minute: u64, mode: ThemeMode, measurement_revision: u64,
+}
+
+type InteractionSnap = (
+    Option<String>, u32, String, bool, u32, Option<String>,
+    Option<(String, String)>, bool, Option<(String, u64)>,
+);
+
+struct CachedPageScene {
+    scalars: PageScalarKey, plugin_reg: Option<PluginRegistration>, service: Option<ServiceHealthView>,
+    busy_action: Option<(String, String)>, run_action: Option<(String, PageRunPhase)>,
+    anchor: Option<String>, hovered_view_hit: Option<String>,
+    active_view_motions: Vec<(String, ControlMotion)>, interaction: InteractionSnap, local_value: Value,
+    doc: Arc<Value>, scene: SceneFrame, frame: PageFrame, max_scroll: f32,
+}
+
+pub(crate) struct PagePaint {
+    doc: CachedDoc,
+    paint: Option<CachedPageScene>,
+}
+
+fn is_view_hit(id: &str) -> bool { id.starts_with("view:") || id.starts_with("plugin:") }
+
+fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
+    k.0 == i.menu && k.1 == i.menu_scroll.to_bits() && k.2 == i.menu_query && k.3 == i.menu_search_focused
+        && k.4 == i.sidebar_scroll.to_bits() && k.5 == i.focus && k.7 == i.edit_composing
+        && k.6.as_ref().map(|(id, t)| (id.as_str(), t.as_str())) == i.edit.as_ref().map(|(a, t)| (a.id.as_str(), t.as_str()))
+        && k.8.as_ref().map(|(id, b)| (id.as_str(), *b)) == i.drag.as_ref().map(|(a, v)| (a.id.as_str(), v.to_bits()))
+}
+
+fn clone_page_frame(s: &PageFrame) -> PageFrame {
+    PageFrame {
+        actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
+        sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
+        first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
+    }
+}
+
+fn replay_scene(scene: &mut SceneBuilder, baked: &SceneFrame) {
+    let prev = scene.layer();
+    if !baked.commands.is_empty() { scene.set_layer(LayerId::Content); scene.replay_draws(&baked.commands); }
+    if !baked.overlay.is_empty() { scene.set_layer(LayerId::Overlay); scene.replay_draws(&baked.overlay); }
+    scene.set_layer(prev);
+    let base = scene.hit_count();
+    for hit in &baked.hit_regions { scene.set_hit_hover(&hit.id, HitHoverStyle::None); scene.push_hit(hit.clone()); }
+    for ctx in &baked.context_regions { scene.push_context(ctx.rect, ctx.kind, ctx.payload.clone(), base + ctx.z); }
+    for anchor in &baked.dom_anchors { scene.push_anchor(anchor.clone()); }
+    for (id, tip) in &baked.tooltips { scene.tooltip(id.clone(), tip.label.clone(), tip.keycap.as_deref()); }
+}
+
 impl Page<'_> {
+    pub(crate) fn render_cached(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+        body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame, app: &VfWebApp) -> f32 {
+        let Some(spec) = self.view.spec.as_ref().filter(|_| self.view.entrypoint.is_none()) else {
+            return self.render(scene, pal, measure, body, scroll, plates, frame);
+        };
+        let split = split_form_width(body.w).filter(|_| !spec.sidebar.is_empty()).is_some();
+        let raw_data = self.state.plugin_view_data.get(self.plugin).unwrap_or(&Value::Null);
+        let reg = self.state.plugin_registrations.get(self.plugin);
+        let user_global = reg.is_some_and(|e| e.origin == vf_harness_proto::ext::Origin::UserGlobal);
+        let mut slot = app.page_paint.borrow_mut();
+        let doc = if let Some(c) = slot.as_ref().filter(|c| {
+            c.doc.plugin_id == self.plugin && c.doc.view_id == self.view.id && c.doc.param.as_deref() == self.param
+                && c.doc.user_global == user_global && c.doc.split == split && c.doc.view_param == self.view.param
+                && c.doc.view_data == self.view.data && &c.doc.raw_data == raw_data
+        }) { Arc::clone(&c.doc.doc) } else {
+            let mut built = document(self.state, self.plugin, self.view, self.param);
+            built["viewport"] = json!({"split": split});
+            let built = Arc::new(built);
+            *slot = Some(PagePaint {
+                doc: CachedDoc {
+                    plugin_id: self.plugin.to_owned(), view_id: self.view.id.clone(), view_data: self.view.data.clone(),
+                    view_param: self.view.param.clone(), param: self.param.map(str::to_owned),
+                    user_global, split, raw_data: raw_data.clone(), doc: Arc::clone(&built),
+                },
+                paint: None,
+            });
+            built
+        };
+        if (matches!(self.service, Some(ServiceHealthView::Starting)) && !self.offline)
+            || app.force_full_frame || self.interaction.menu.is_some() || scene.clip_depth() != 0
+        {
+            if let Some(entry) = slot.as_mut() { entry.paint = None; }
+            return self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, Some(doc));
+        }
+        let local = self.state.local_states.get(&instance(self.plugin, &self.view.id, self.param)).unwrap_or(&Value::Null);
+        let motion = app.control_motion();
+        let hovered = app.hovered_hit_id.as_deref().filter(|id| is_view_hit(id));
+        let scalars = PageScalarKey {
+            flags: [self.global, self.invokes_available, self.compose_new_session, self.state.safe_mode,
+                self.state.is_read_only_member(), self.offline, self.stage, self.obscured, self.coarse],
+            body: [body.x.to_bits(), body.y.to_bits(), body.w.to_bits(), body.h.to_bits()],
+            viewport: [scene.viewport_width().to_bits(), scene.viewport_height().to_bits(), scene.dpr().to_bits()],
+            layer: scene.layer(), scroll: scroll.to_bits(), offline_since_ms: self.offline_since_ms,
+            local_minute: self.local_ms / 60_000, mode: app.mode, measurement_revision: measure.measurement_revision(),
+        };
+        if let Some(c) = slot.as_ref().and_then(|e| e.paint.as_ref()).filter(|c| {
+            Arc::ptr_eq(&c.doc, &doc) && c.scalars == scalars && c.plugin_reg.as_ref() == reg
+                && c.service == self.service && interaction_matches(&c.interaction, self.interaction)
+                && c.busy_action.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) == self.busy_action
+                && c.run_action.as_ref().map(|(a, p)| (a.as_str(), *p)) == self.run_action
+                && c.anchor.as_deref() == self.anchor && c.hovered_view_hit.as_deref() == hovered
+                && &c.local_value == local && c.active_view_motions.iter().map(|(id, m)| (id.as_str(), *m))
+                    .eq(motion.iter().filter(|(id, _)| is_view_hit(id)).map(|(id, m)| (id.as_str(), *m)))
+        }) {
+            replay_scene(scene, &c.scene);
+            *frame = clone_page_frame(&c.frame);
+            return c.max_scroll;
+        }
+        let mut sub = SceneBuilder::new(scene.viewport_width(), scene.viewport_height(), scene.dpr());
+        sub.set_layer(scalars.layer);
+        sub.set_host_geometry(scene.host_geometry());
+        let active_view_motions: Vec<_> = motion.iter().filter(|(id, _)| is_view_hit(id)).map(|(id, m)| (id.clone(), *m)).collect();
+        sub.set_interaction(motion);
+        sub.set_palette_hover(pal.hover, pal.sel);
+        let max_scroll = self.render_with_doc(&mut sub, pal, measure, body, scroll, plates, frame, Some(Arc::clone(&doc)));
+        let baked = sub.finish();
+        replay_scene(scene, &baked);
+        if let Some(entry) = slot.as_mut() {
+            let i = self.interaction;
+            entry.paint = (!frame.busy).then(|| CachedPageScene {
+                scalars, plugin_reg: reg.cloned(), service: self.service.clone(),
+                hovered_view_hit: hovered.map(str::to_owned),
+                busy_action: self.busy_action.map(|(a, b)| (a.to_owned(), b.to_owned())),
+                run_action: self.run_action.map(|(a, p)| (a.to_owned(), p)),
+                anchor: self.anchor.map(str::to_owned), active_view_motions, local_value: local.clone(),
+                interaction: (i.menu.clone(), i.menu_scroll.to_bits(), i.menu_query.clone(), i.menu_search_focused,
+                    i.sidebar_scroll.to_bits(), i.focus.clone(), i.edit.as_ref().map(|(a, t)| (a.id.clone(), t.clone())),
+                    i.edit_composing, i.drag.as_ref().map(|(a, v)| (a.id.clone(), v.to_bits()))),
+                doc, scene: baked, frame: clone_page_frame(frame), max_scroll,
+            });
+        }
+        max_scroll
+    }
+
     pub(crate) fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame) -> f32 {
+        self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, None)
+    }
+
+    fn render_with_doc(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+        body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame,
+        cached_doc: Option<Arc<Value>>) -> f32 {
         let mut body = body;
         if self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running) {
             let notice_h = body.h.min(28.0);
@@ -211,9 +399,11 @@ impl Page<'_> {
         let local = self.state.local_states.get(&instance_id).unwrap_or(&Value::Null);
         let form_w = split_form_width(body.w).filter(|_| !spec.sidebar.is_empty());
         let split = form_w.is_some();
-        let mut doc = document(self.state, self.plugin, self.view, self.param);
-        doc["viewport"] = json!({"split":split});
-        let doc = Arc::new(doc);
+        let doc = cached_doc.unwrap_or_else(|| {
+            let mut doc = document(self.state, self.plugin, self.view, self.param);
+            doc["viewport"] = json!({"split":split});
+            Arc::new(doc)
+        });
         let title = self.view.resolved_title(&EvalContext { doc: &doc, local, item: None }).into_owned();
         let plugin_title = self.state.plugin_registrations.get(self.plugin).map_or(self.plugin, |plugin| plugin.title());
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
@@ -472,11 +662,11 @@ impl Draw<'_, '_> {
     }
 
     fn text(&self, src: &str, item: Option<&Value>) -> String {
-        view_text(src, &self.context(item)).unwrap_or_default()
+        eval_cached_text(src, &self.context(item)).unwrap_or_default()
     }
 
     fn value(&self, src: &str, item: Option<&Value>) -> Value {
-        eval_expr(src, &self.context(item), &EvalBudget::default()).unwrap_or_default()
+        eval_cached_expr(src, &self.context(item))
     }
 
     fn bind(&mut self, id: &str, action: &ViewAction, item: Option<&Value>, value: Value, input: Option<InputKind>) -> bool {
@@ -3241,5 +3431,65 @@ mod tests {
         ] {
             assert_eq!(item_value_metrics(value).mono, mono, "{value}");
         }
+    }
+
+    #[test]
+    fn page_paint_cache_invalidates_on_direct_data_mutation_and_starting_spinner() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"label":"Before"}}));
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"gallery","title":"Gallery","data":{"label":"state.label"},
+            "spec":{"sections":[{"kind":"section","children":[{"kind":"caption","label":"State","value":"{$doc.label}"}]}]}
+        })).unwrap();
+        let pal = Palette2026::for_mode(app.mode);
+        let measure = CachedTextMeasurer::new();
+        let body = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let render_one = |app: &VfWebApp, service: Option<ServiceHealthView>, now_ms: u64, scroll: f32, cached: bool| {
+            let mut scene = SceneBuilder::new(640.0, 480.0, 2.0);
+            let mut plates = ui::surface::Plates::default();
+            let mut frame = PageFrame::default();
+            let page = Page {
+                global: false, invokes_available: true, compose_new_session: false,
+                state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
+                param: None, offline: false, offline_since_ms: None, local_ms: 0, service, stage: true,
+                anchor: None, busy_action: None, run_action: None, obscured: false, coarse: false, now_ms,
+            };
+            let max = if cached {
+                page.render_cached(&mut scene, &pal, &measure, body, scroll, &mut plates, &mut frame, app)
+            } else {
+                page.render(&mut scene, &pal, &measure, body, scroll, &mut plates, &mut frame)
+            };
+            (scene.finish(), max)
+        };
+        let has_text = |frame: &SceneFrame, needle: &str| frame.commands.iter().any(|c| matches!(c, DrawCommand::Text { text, .. } if text == needle));
+
+        let (first, _) = render_one(&app, None, 0, 0.0, true);
+        assert!(has_text(&first, "Before"));
+        let doc_before = Arc::clone(&app.page_paint.borrow().as_ref().unwrap().doc.doc);
+
+        // Steady-state hit and scroll-miss (penetrating PagePaint while reusing Arc<Value> doc) match uncached render.
+        let (steady, steady_max) = render_one(&app, None, 0, 0.0, true);
+        let (ref_steady, ref_steady_max) = render_one(&app, None, 0, 0.0, false);
+        assert_eq!(steady.commands, ref_steady.commands);
+        assert_eq!(steady.hit_regions, ref_steady.hit_regions);
+        assert_eq!(steady_max, ref_steady_max);
+
+        let (scrolled, scroll_max) = render_one(&app, None, 0, 12.0, true);
+        let (ref_scrolled, ref_scroll_max) = render_one(&app, None, 0, 12.0, false);
+        assert!(Arc::ptr_eq(&doc_before, &app.page_paint.borrow().as_ref().unwrap().doc.doc));
+        assert_eq!(scrolled.commands, ref_scrolled.commands);
+        assert_eq!(scroll_max, ref_scroll_max);
+
+        // Direct in-place mutation of plugin_view_data invalidates both doc cache and PagePaint immediately.
+        app.state.plugin_view_data.get_mut("studio").unwrap()["live_state"]["label"] = json!("After");
+        let (mutated, _) = render_one(&app, None, 0, 12.0, true);
+        assert!(has_text(&mutated, "After"));
+        assert!(!has_text(&mutated, "Before"));
+
+        // ServiceHealthView::Starting with advancing now_ms bypasses static PagePaint cache.
+        let (spin_a, _) = render_one(&app, Some(ServiceHealthView::Starting), 100, 0.0, true);
+        let (spin_b, _) = render_one(&app, Some(ServiceHealthView::Starting), 400, 0.0, true);
+        assert_ne!(spin_a.commands, spin_b.commands);
+        assert!(app.page_paint.borrow().as_ref().unwrap().paint.is_none());
     }
 }

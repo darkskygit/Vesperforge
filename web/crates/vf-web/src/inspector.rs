@@ -446,7 +446,7 @@ pub(crate) fn render_right_stage(
             let checkpoint = scene.checkpoint();
             let old_plates = plates.clone();
             let old_scroll = diff_state.scroll_y;
-            let mut max_scroll_y = page.render(scene, pal, measurer, body, old_scroll, plates, page_frame);
+            let mut max_scroll_y = page.render_cached(scene, pal, measurer, body, old_scroll, plates, page_frame, app);
             let correction = app.plugin_views.anchor.as_ref().zip(page_frame.anchor_position)
                 .map_or(0.0, |((_, old), new)| new - old);
             let scroll = (old_scroll + correction).clamp(0.0, max_scroll_y);
@@ -454,7 +454,7 @@ pub(crate) fn render_right_stage(
                 scene.rollback(checkpoint);
                 *plates = old_plates;
                 *page_frame = Default::default();
-                max_scroll_y = page.render(scene, pal, measurer, body, scroll, plates, page_frame);
+                max_scroll_y = page.render_cached(scene, pal, measurer, body, scroll, plates, page_frame, app);
             }
             page_frame.scroll_y = Some(scroll);
             page_frame.overflow = draw_tabs(scene);
