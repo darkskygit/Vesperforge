@@ -483,15 +483,15 @@ inline array dense_decode(const TrellisLinearEntry& tr, const array& x) {
 }
 
 inline constexpr auto nax_rotate_header = R"metal(
-template <int K, int KR, int ROT, int XHS, int MT>
-inline void trellis_rotate_rows(const device bfloat* x, const device uint* signs, int k0,
+template <int K, int KR, int ROT, int XHS>
+inline void trellis_rotate_rows(const device bfloat* x, const device uint* signs, int k0, int rows,
                                 threadgroup float* xs, threadgroup half* xh, threadgroup float* xsum_t,
                                 uint tid, uint lane, uint sg) {
     constexpr int T = 256;
     if constexpr (ROT < 512 || ROT < KR) {
         constexpr int VPL = ROT / 32;
         constexpr int NBK = KR / ROT;
-        for (int t = int(sg); t < MT * NBK; t += T / 32) {
+        for (int t = int(sg); t < rows * NBK; t += T / 32) {
             const int mt = t / NBK;
             const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
             const int j = (t % NBK) * ROT + int(lane) * VPL;
@@ -528,7 +528,7 @@ inline void trellis_rotate_rows(const device bfloat* x, const device uint* signs
             for (int r = 0; r < VPL; ++r) xh[mt * XHS + j + r] = half(u[r] * (1.0f / 64.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < uint(MT)) {
+        if (tid < uint(rows)) {
             float t = 0.0f;
             for (int b = 0; b < NBK; ++b) t += xs[tid * NBK + b];
             xsum_t[tid] = t;
@@ -539,7 +539,7 @@ inline void trellis_rotate_rows(const device bfloat* x, const device uint* signs
         constexpr int MPT = (M8 + T - 1) / T;
         const int rbase = (k0 / ROT) * ROT;
         const int kh = (k0 - rbase) / KR;
-        for (int mt = 0; mt < MT; ++mt) {
+        for (int mt = 0; mt < rows; ++mt) {
             const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
             {
                 float u[PPT];
@@ -623,8 +623,8 @@ inline constexpr auto nax_rotate_source = R"metal(
     const int tg = int(threadgroup_position_in_grid.x);
     const int split = tg % NSPLIT, row = tg / NSPLIT;
     const int k0 = split * KR;
-    trellis_rotate_rows<K, KR, ROT, XHS, 1>(x + size_t(row) * K, signs, k0, xs, xh, xsum_t, tid,
-                                           thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
+    trellis_rotate_rows<K, KR, ROT, XHS>(x + size_t(row) * K, signs, k0, 1, xs, xh, xsum_t, tid,
+                                         thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
     for (int j = int(tid); j < KR; j += T) xd[size_t(row) * K + k0 + j] = xh[j];
     if (tid == 0) xsd[row * NSPLIT + split] = xsum_t[0];
 )metal";
@@ -708,7 +708,7 @@ inline constexpr auto nax_rows_setup = R"metal(
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     threadgroup uint4 stage[8 * 128];
-    threadgroup float xsum_t[M];
+    threadgroup float xsum_t[M_CAP];
     const int tg = int(threadgroup_position_in_grid.x);
     const int blk = tg / NSPLIT, split = tg % NSPLIT;
     const int k0 = split * KR;
@@ -777,28 +777,28 @@ inline constexpr auto nax_rows_source = R"metal(
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int m = fm + 8 * (i >> 2), rho = fn + (i & 3);
-        if (m < M) zs[m * 128 + 16 * int(sg) + (rho < 8 ? 2 * rho : 2 * rho - 15)] = ct_c[i] * (64.0f * 16777216.0f);
+        if (m < rows) zs[m * 128 + 16 * int(sg) + (rho < 8 ? 2 * rho : 2 * rho - 15)] = ct_c[i] * (64.0f * 16777216.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(sg) >= M) return;
-    constexpr int MS = (M + 7) / 8;
+    if (int(sg) >= rows) return;
+    constexpr int MS = (M_CAP + 7) / 8;
     const int rb = 4 * int(lane);
     float z[MS][4];
     #pragma unroll
     for (int r = 0; r < MS; ++r) {
         const int m = int(sg) + 8 * r;
-        if (m >= M) break;
+        if (m >= rows) break;
         const float xr = centre * xsum_t[m];
         const float4 v = *(threadgroup float4*)(zs + m * 128 + rb);
         z[r][0] = v.x - xr; z[r][1] = v.y - xr; z[r][2] = v.z - xr; z[r][3] = v.w - xr;
     }
     if (NSPLIT > 1) {
-        device coherent(device) float4* slc = (device coherent(device) float4*)(scratch + NCT) + size_t(blk) * NSPLIT * M * 32 + lane;
+        device coherent(device) float4* slc = (device coherent(device) float4*)(scratch + NCT) + size_t(blk) * NSPLIT * rows * 32 + lane;
         #pragma unroll
         for (int r = 0; r < MS; ++r) {
             const int m = int(sg) + 8 * r;
-            if (m >= M) break;
-            slc[(size_t(split) * M + m) * 32] = float4(z[r][0], z[r][1], z[r][2], z[r][3]);
+            if (m >= rows) break;
+            slc[(size_t(split) * rows + m) * 32] = float4(z[r][0], z[r][1], z[r][2], z[r][3]);
         }
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         simdgroup_barrier(mem_flags::mem_device);
@@ -810,9 +810,9 @@ inline constexpr auto nax_rows_source = R"metal(
         #pragma unroll
         for (int r = 0; r < MS; ++r) {
             const int m = int(sg) + 8 * r;
-            if (m >= M) break;
+            if (m >= rows) break;
             float4 acc = float4(0.0f);
-            for (int s2 = 0; s2 < NSPLIT; ++s2) acc += slc[(size_t(s2) * M + m) * 32];
+            for (int s2 = 0; s2 < NSPLIT; ++s2) acc += slc[(size_t(s2) * rows + m) * 32];
             z[r][0] = acc.x; z[r][1] = acc.y; z[r][2] = acc.z; z[r][3] = acc.w;
         }
     }
@@ -821,7 +821,7 @@ inline constexpr auto nax_rows_source = R"metal(
     #pragma unroll
     for (int r = 0; r < MS; ++r) {
         const int m = int(sg) + 8 * r;
-        if (m >= M) break;
+        if (m >= rows) break;
         float zz[4];
         #pragma unroll
         for (int q = 0; q < 4; ++q) zz[q] = z[r][q] * (float(rs[row0 + q]) * norm);
@@ -835,17 +835,17 @@ inline constexpr auto nax_rows_source = R"metal(
 )metal";
 
 inline constexpr auto nax_fused_source = R"metal(
-    threadgroup half xh[M * XHS];
-    trellis_rotate_rows<K, KR, ROT, XHS, M>(x, signs, k0, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
-    const threadgroup half* xa0 = xh + min(fm, M - 1) * XHS + fn;
-    const threadgroup half* xa1 = xh + min(fm + 8, M - 1) * XHS + fn;
+    threadgroup half xh[M_CAP * XHS];
+    trellis_rotate_rows<K, KR, ROT, XHS>(x, signs, k0, rows, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
+    const threadgroup half* xa0 = xh + min(fm, rows - 1) * XHS + fn;
+    const threadgroup half* xa1 = xh + min(fm + 8, rows - 1) * XHS + fn;
 )metal";
 
 inline constexpr auto nax_device_source = R"metal(
-    if (tid < uint(M)) xsum_t[tid] = xsd[tid * NSPLIT + split];
+    if (tid < uint(rows)) xsum_t[tid] = xsd[tid * NSPLIT + split];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const device half* xa0 = xd + size_t(min(fm, M - 1)) * K + k0 + fn;
-    const device half* xa1 = xd + size_t(min(fm + 8, M - 1)) * K + k0 + fn;
+    const device half* xa0 = xd + size_t(min(fm, rows - 1)) * K + k0 + fn;
+    const device half* xa1 = xd + size_t(min(fm + 8, rows - 1)) * K + k0 + fn;
 )metal";
 
 inline thread_local uint64_t nax_rows_calls = 0;
@@ -859,9 +859,16 @@ inline int nax_split_k(const TrellisLinearEntry& tr) {
     return tr.k;
 }
 
+inline int nax_row_bucket(int rows) {
+    if (rows <= 1) return 1;
+    if (rows <= 3) return 3;
+    if (rows <= 6) return 6;
+    return nax_tile_rows;
+}
+
 inline bool nax_fuses_rotation(int rows, int kr) {
     constexpr int stage_bytes = 8 * 128 * 16;
-    return stage_bytes + rows * (2 * (kr + 8) + 4) <= nax_tg_bytes;
+    return stage_bytes + nax_row_bucket(rows) * (2 * (kr + 8) + 4) <= nax_tg_bytes;
 }
 
 inline std::vector<array> nax_rotate(const TrellisLinearEntry& tr, const array& x, int kr) {
@@ -889,25 +896,25 @@ inline std::vector<array> nax_rows_tile(const TrellisLinearEntry& tr, const arra
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
         codes_header + nax_rows_header;
     static const auto fused = vf::metal_kernel(
-        "trellis_nax_rows_fused", {"w", "x", "signs", "rs"}, {"y", "scratch"},
+        "trellis_nax_rows_fused", {"w", "x", "signs", "rs", "rows"}, {"y", "scratch"},
         std::string(nax_rows_setup) + nax_fused_source + nax_rows_source, header + nax_rotate_header);
     static const auto device = vf::metal_kernel(
-        "trellis_nax_rows_device", {"w", "xd", "xsd", "signs", "rs"}, {"y", "scratch"},
+        "trellis_nax_rows_device", {"w", "xd", "xsd", "signs", "rs", "rows"}, {"y", "scratch"},
         std::string(nax_rows_setup) + nax_device_source + nax_rows_source, header);
 
-    const int rows = x.shape(0), splits = tr.k / kr;
+    const int rows = x.shape(0), m_cap = nax_row_bucket(rows), splits = tr.k / kr;
     const int blocks = tr.n / 128;
     const auto spec = parameters(tr.code);
     const auto norm = rscale_normalizer(tr.rot_in, false);
     const auto& kernel = rotated.empty() ? fused : device;
     const std::vector<array> inputs = rotated.empty()
-        ? std::vector<array>{tr.words, x, tr.signs_concat, tr.rscale}
-        : std::vector<array>{tr.words, rotated[0], rotated[1], tr.signs_concat, tr.rscale};
+        ? std::vector<array>{tr.words, x, tr.signs_concat, tr.rscale, array(rows)}
+        : std::vector<array>{tr.words, rotated[0], rotated[1], tr.signs_concat, tr.rscale, array(rows)};
     return kernel(
         inputs, {{rows, tr.n}, {nax_scratch_size(tr.n, rows, splits)}}, {mx::bfloat16, mx::float32},
         {blocks * splits * nax_threads, 1, 1}, {nax_threads, 1, 1},
         {{"N", tr.n}, {"K", tr.k}, {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
-         {"KR", kr}, {"ROT", tr.rot_in}, {"XHS", kr + 8}, {"NSPLIT", splits}, {"M", rows},
+         {"KR", kr}, {"ROT", tr.rot_in}, {"XHS", kr + 8}, {"NSPLIT", splits}, {"M_CAP", m_cap},
          {"NORM_BITS", std::bit_cast<int>(norm)}, {"CENTRE_BITS", std::bit_cast<int>(spec.centre)}},
         splits > 1 ? std::optional(0.0f) : std::nullopt, false, mx::Device::gpu);
 }

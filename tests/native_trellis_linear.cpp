@@ -254,7 +254,7 @@ void test_poisoned_padding() {
 }
 void test_nax_widths(TrellisCode code, Shape shape) {
     const auto [n, k, rot] = shape;
-    constexpr int widths[] = {2, 3, 5, 6, 7, 8, 15, 16, 17, 20};
+    constexpr int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20};
     constexpr int max_rows = widths[std::size(widths) - 1];
     std::mt19937 rng(910);
     auto weights = make_weights(code, n, k, rot, rng);
@@ -303,7 +303,7 @@ void test_nax_poisoned_pool(Shape shape) {
     auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
     const auto& tr = *weights.trellis_linear("proj");
     const int kr = gpu::nax_split_k(tr), splits = k / kr;
-    for (int rows : {1, 3, 6, 15}) {
+    for (int rows : {1, 2, 3, 4, 5, 6, 15}) {
         std::vector<Bf> values(size_t(rows) * k);
         for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
         const Array x(values.data(), {rows, k}, mx::bfloat16);
@@ -360,7 +360,7 @@ void test_nax_poisoned_pool(Shape shape) {
         for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
         equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
     }
-    std::cout << "NaN-poisoned NAX pool NSPLIT=" << splits << " M={1,3,6,15} passed\n";
+    std::cout << "NaN-poisoned NAX pool NSPLIT=" << splits << " M={1,2,3,4,5,6,15} passed\n";
 }
 
 void test_trellis_decode_readout() {
@@ -370,6 +370,7 @@ void test_trellis_decode_readout() {
     constexpr auto trellis = precision::c_ds41_trellis_nax;
     const bool has_nax = mx::metal::is_nax_available();
 
+    size_t prewarm_dispatches[2] = {};
     for (const int n : {128, 5120}) {
         auto cfg = dsv41::Config::mini_4();
         cfg.vocab_size = n;
@@ -393,6 +394,14 @@ void test_trellis_decode_readout() {
             const auto name = layer + suffix;
             const auto& weight = model.weights.get(name);
             model.weights.tensors.insert_or_assign(name, mx::zeros(weight.shape(), weight.dtype()));
+        }
+        {
+            const uint64_t saved_calls = gpu::nax_rows_calls;
+            gpu::nax_rows_calls = 41u;
+            const auto stats = dsv41::prewarm_decode(model);
+            require(gpu::nax_rows_calls == 41u, "prewarm_decode must restore trellis::nax_rows_calls");
+            gpu::nax_rows_calls = saved_calls;
+            prewarm_dispatches[n == 5120 ? 1 : 0] = stats.dispatches;
         }
         const auto decode = [&](int rows, precision::Plan plan) {
             std::vector<dsv41::Session> storage;
@@ -434,10 +443,19 @@ void test_trellis_decode_readout() {
             }
         }
     }
+    require(prewarm_dispatches[1] - prewarm_dispatches[0] == (has_nax ? 3u : 0u),
+            "prewarm_decode must warm NAX row capacity buckets {1, 3, 6} for supported projections");
     std::cout << "Trellis decode readout routes at M={15,16,17} passed\n";
 }
 
 void test_nax_rows(std::span<const TrellisCode> codes) {
+    for (int m = 1; m <= 16; ++m) {
+        const int expected = m <= 1 ? 1 : m <= 3 ? 3 : m <= 6 ? 6 : 16;
+        require(gpu::nax_row_bucket(m) == expected, "nax_row_bucket M=" + std::to_string(m));
+    }
+    require(gpu::nax_fuses_rotation(3, 2048), "m_cap=3 kr=2048 must fuse rotation");
+    require(!gpu::nax_fuses_rotation(4, 2048), "m_cap=6 kr=2048 must use device rotation");
+    require(!gpu::nax_fuses_rotation(6, 2048), "m_cap=6 kr=2048 must use device rotation");
     constexpr Shape shapes[] = {{128, 1280, 256}, {128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 4096}};
     for (const auto shape : shapes) {
         for (const auto code : codes) test_nax_widths(code, shape);

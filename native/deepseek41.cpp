@@ -2613,17 +2613,24 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
         // Compile each Trellis geometry once. Decode uses the same MoE
-        // pipeline for every row count, while dense decode specializes by MT.
+        // pipeline for every row count, while dense decode specializes by MT
+        // and NAX decode specializes by row capacity bucket.
         std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_shapes;
         constexpr std::string_view suffix = ".tq_words";
+        const bool has_nax = mx::metal::is_nax_available();
         for (const auto& [name, tensor] : weights.tensors) {
             if (tensor.ndim() != 2 || !name.ends_with(suffix)) continue;
             const auto* proj = weights.trellis_linear(name.substr(0, name.size() - suffix.size()));
             if (proj && trellis_dense_shapes.emplace(proj->code, proj->k, proj->n, proj->rot_in).second) {
-                for (const int rows : {1, 2, 3, 4}) {
+                for (const int rows : {1, 2, 3, 4, 5, 6}) {
                     roots.push_back(trellis::dense_decode(*proj, zeros_for(rows, proj->k)));
                 }
-                roots.push_back(trellis::dense_prefill(*proj, zeros_for(5, proj->k), mx::metal::is_nax_available()));
+                if (has_nax && trellis::nax_rows_supported(*proj)) {
+                    for (const int rows : {1, 3, 6}) {
+                        roots.push_back(trellis::nax_rows(*proj, zeros_for(rows, proj->k)));
+                    }
+                }
+                roots.push_back(trellis::dense_prefill(*proj, zeros_for(5, proj->k), has_nax));
             }
         }
         std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_shapes;
