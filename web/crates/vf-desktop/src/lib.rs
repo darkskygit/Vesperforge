@@ -3,8 +3,10 @@
 pub mod color;
 #[cfg(feature = "visual-fixture")]
 pub mod demo_assets;
+pub mod editor;
 pub mod endpoint;
 pub mod http_sse;
+pub mod ime;
 pub mod live_transport;
 pub mod storage;
 pub mod svg_path;

@@ -14,10 +14,10 @@ use serde_json::json;
 use vf_gpui::input::{CursorKind, HitRegion, hit_test};
 use vf_gpui::theme::ThemeMode;
 use vf_web::app::{UiEvent, VfWebApp};
-use vf_web::state::InputModality;
+use vf_web::state::{ClientIntent, InputModality};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
@@ -25,6 +25,7 @@ use winit::window::{CursorIcon, Theme, Window, WindowId};
 use crate::core_text::CoreTextMeasurer;
 use crate::endpoint::{DEFAULT_TOKEN_ENV, EndpointConfig, resolve_or_spawn_endpoint};
 use crate::headless::HeadlessSurface;
+use crate::ime::{AnchorOverlay, ImeHostOp, KeyMods, TextInputHost};
 use crate::live_transport::{LiveTransport, TransportEvent};
 use crate::renderer::MetalRenderer;
 use crate::storage::ui_state_path_for_data_dir;
@@ -78,6 +79,19 @@ impl ActiveTransport {
         match self {
             Self::Offline(_) => None,
             Self::Live(live) => Some(live.ui_state()),
+        }
+    }
+
+    fn base_url(&self) -> Option<&str> {
+        match self {
+            Self::Offline(_) => None,
+            Self::Live(live) => Some(live.base_url()),
+        }
+    }
+
+    fn flush_drafts(&mut self, app: &mut VfWebApp, force: bool) {
+        if let Self::Live(live) = self {
+            live.flush_drafts(app, force);
         }
     }
 
@@ -305,9 +319,12 @@ struct DesktopApp {
     has_presented: bool,
     cursor: (f32, f32),
     last_cursor_kind: CursorKind,
+    last_scene_cursor: CursorKind,
     last_hit_regions: Vec<HitRegion>,
     modifiers: ModifiersState,
     clicks: ClickTracker,
+    native_input: bool,
+    input_host: TextInputHost,
     dirty: bool,
     next_deadline: Option<Instant>,
     fatal_error: Option<String>,
@@ -368,7 +385,8 @@ impl DesktopApp {
             coarse_pointer: false,
             can_hover: true,
         });
-        app.set_native_text_input(false);
+        let native_input = cfg.demo.is_none();
+        app.set_native_text_input(native_input);
         Ok(Self {
             cfg,
             window: None,
@@ -384,13 +402,119 @@ impl DesktopApp {
             has_presented: false,
             cursor: (0.0, 0.0),
             last_cursor_kind: CursorKind::Default,
+            last_scene_cursor: CursorKind::Default,
             last_hit_regions: Vec::new(),
             modifiers: ModifiersState::empty(),
             clicks: ClickTracker::new(),
+            native_input,
+            input_host: TextInputHost::new(),
             dirty: true,
             next_deadline: None,
             fatal_error: None,
         })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.base_now_ms
+            .saturating_add(self.start_instant.elapsed().as_millis() as u64)
+    }
+
+    fn execute_intents(&mut self, intents: Vec<ClientIntent>) {
+        let mut followups = Vec::new();
+        if self.native_input {
+            let now = self.now_ms();
+            for intent in &intents {
+                match intent {
+                    ClientIntent::EditSessionTitle { session_uid, .. } => {
+                        self.input_host
+                            .begin_rename(session_uid.clone(), &mut followups);
+                    }
+                    ClientIntent::BlurComposer => {
+                        followups.extend(self.input_host.blur_composer(now));
+                    }
+                    ClientIntent::FocusComposer => {
+                        followups.extend(self.input_host.focus_composer(false, now));
+                    }
+                    ClientIntent::FocusComposerAtEnd => {
+                        followups.extend(self.input_host.focus_composer(true, now));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.transport.execute(&mut self.app, intents);
+        if !followups.is_empty() {
+            self.dispatch_ui_events(followups);
+        }
+        if self.native_input {
+            self.apply_ime_ops();
+        }
+    }
+
+    fn dispatch_ui_events(&mut self, events: Vec<UiEvent>) {
+        for ev in events {
+            let intents = self.app.dispatch_ui_event(ev);
+            self.execute_intents(intents);
+        }
+    }
+
+    fn apply_ime_ops(&mut self) {
+        let ops = self.input_host.take_ime_ops();
+        let Some(w) = &self.window else {
+            return;
+        };
+        for op in ops {
+            match op {
+                ImeHostOp::SetImeAllowed(on) => w.set_ime_allowed(on),
+                ImeHostOp::ResetIme => {
+                    w.set_ime_allowed(false);
+                    w.set_ime_allowed(true);
+                }
+                ImeHostOp::SetImeCursorArea { x, y, w: cw, h } => {
+                    w.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(cw, h));
+                }
+            }
+        }
+    }
+
+    fn active_session_branch(&self) -> (String, String) {
+        if let Some(team) = &self.app.team {
+            (team.snapshot.lead.clone(), "main".to_owned())
+        } else {
+            (
+                self.app
+                    .state
+                    .session
+                    .as_ref()
+                    .map_or_else(String::new, |s| s.uid.clone()),
+                self.app
+                    .state
+                    .active_branch_id()
+                    .unwrap_or("main")
+                    .to_owned(),
+            )
+        }
+    }
+
+    fn active_draft_key(&self) -> (String, String) {
+        if let Some(team) = &self.app.team {
+            (format!("team:{}", team.snapshot.team), "main".to_owned())
+        } else {
+            self.active_session_branch()
+        }
+    }
+
+    fn open_surface_in_browser(&self, entrypoint: &str) {
+        let Some(base) = self.transport.base_url() else {
+            return;
+        };
+        let (sid, _) = self.active_session_branch();
+        let url = if sid.is_empty() {
+            format!("{base}{entrypoint}")
+        } else {
+            format!("{base}{entrypoint}?session={}", percent_encode(&sid))
+        };
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     }
 
     fn sync_clocks(&mut self) {
@@ -476,25 +600,56 @@ impl DesktopApp {
         let logical_w = (size.width as f32 / dpr).max(1.0);
         let logical_h = (size.height as f32 / dpr).max(1.0);
         self.sync_clocks();
-        let frame = self.app.render_frame(logical_w, logical_h, dpr);
+        let now = self.now_ms();
+        let mut frame = self.app.render_frame(logical_w, logical_h, dpr);
         if !frame.intents.is_empty() {
-            self.transport.execute(&mut self.app, frame.intents.clone());
+            self.execute_intents(frame.intents.clone());
         }
+        if self.native_input {
+            let dk = self.active_draft_key();
+            let sync_evs = self.input_host.sync_frame(&frame, (&dk.0, &dk.1), now);
+            if !sync_evs.is_empty() {
+                self.dispatch_ui_events(sync_evs);
+                frame = self.app.render_frame(logical_w, logical_h, dpr);
+                if !frame.intents.is_empty() {
+                    self.execute_intents(frame.intents.clone());
+                }
+                let dk2 = self.active_draft_key();
+                let _ = self.input_host.sync_frame(&frame, (&dk2.0, &dk2.1), now);
+            }
+            self.input_host.update_ime_cursor_area(&*self.measurer);
+            self.apply_ime_ops();
+        }
+        self.transport.flush_drafts(&mut self.app, false);
         self.transport.poll_turn_detail(&mut self.app);
         self.last_hit_regions = frame.scene.hit_regions.clone();
-        let schedule = FrameSchedule::plan(frame.next_timer_ms);
-        self.next_deadline = match schedule.action {
+        self.last_scene_cursor = frame.scene.cursor;
+        let blink_ms = self
+            .native_input
+            .then(|| self.input_host.caret_blink_delay_ms(now))
+            .flatten();
+        let combined_ms = match (frame.next_timer_ms, blink_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.next_deadline = match FrameSchedule::plan(combined_ms).action {
             ScheduleAction::Wait => None,
             ScheduleAction::WaitUntilMs(ms) => Some(Instant::now() + Duration::from_millis(ms)),
         };
-
+        let anchor_dirty = self.native_input && self.input_host.take_visual_dirty();
         if !sync_transaction
             && self.has_presented
             && frame.content_unchanged
             && frame.overlay_unchanged
+            && !anchor_dirty
         {
             return;
         }
+        let anchors = if self.native_input {
+            self.input_host.build_overlay(&*self.measurer, self.dark)
+        } else {
+            AnchorOverlay::default()
+        };
 
         if sync_transaction {
             CATransaction::begin();
@@ -505,6 +660,7 @@ impl DesktopApp {
         if let Some(drawable) = drawable {
             match self.renderer.render_app_frame_to_drawable(
                 &frame,
+                &anchors,
                 &self.measurer,
                 self.dark,
                 &drawable,
@@ -533,9 +689,12 @@ impl DesktopApp {
     }
 
     fn update_cursor(&mut self, x: f32, y: f32) {
-        let kind = hit_test(&self.last_hit_regions, x, y)
-            .map(|r| r.cursor)
-            .unwrap_or(CursorKind::Default);
+        let kind = self
+            .native_input
+            .then(|| self.input_host.cursor_at(x, y))
+            .flatten()
+            .or_else(|| hit_test(&self.last_hit_regions, x, y).map(|r| r.cursor))
+            .unwrap_or(self.last_scene_cursor);
         if kind != self.last_cursor_kind {
             self.last_cursor_kind = kind;
             if let Some(window) = &self.window {
@@ -543,6 +702,18 @@ impl DesktopApp {
             }
         }
     }
+}
+
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn map_key_name(key: &Key) -> Option<String> {
@@ -690,28 +861,81 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     self.apply_theme(theme);
                 }
             }
+            WindowEvent::Focused(focused) if self.native_input => {
+                let evs = self.input_host.set_window_focused(focused, self.now_ms());
+                self.dispatch_ui_events(evs);
+                self.apply_ime_ops();
+                self.dirty = true;
+            }
+            WindowEvent::Ime(ime) if self.native_input => {
+                let now = self.now_ms();
+                let evs = match ime {
+                    Ime::Preedit(raw, clause) => {
+                        self.input_host.handle_ime_preedit(raw, clause, now)
+                    }
+                    Ime::Commit(text) => self.input_host.handle_ime_commit(text, now),
+                    Ime::Enabled | Ime::Disabled => Vec::new(),
+                };
+                if !evs.is_empty() {
+                    self.dispatch_ui_events(evs);
+                    self.dirty = true;
+                } else if self.input_host.is_visual_dirty() {
+                    self.dirty = true;
+                }
+                self.apply_ime_ops();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let x = position.x as f32 / dpr;
                 let y = position.y as f32 / dpr;
                 self.cursor = (x, y);
+                if self.native_input && self.input_host.handle_pointer_move(x, y, &*self.measurer) {
+                    self.dirty = true;
+                    return;
+                }
                 let intents = self.app.dispatch_ui_event(UiEvent::PointerMove { x, y });
-                self.transport.execute(&mut self.app, intents);
+                self.execute_intents(intents);
                 self.update_cursor(x, y);
                 self.dirty = true;
             }
             WindowEvent::CursorLeft { .. } => {
                 let intents = self.app.dispatch_ui_event(UiEvent::PointerLeave);
-                self.transport.execute(&mut self.app, intents);
+                self.execute_intents(intents);
                 self.dirty = true;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (x, y) = self.cursor;
+                if self.native_input
+                    && button == MouseButton::Left
+                    && state == ElementState::Released
+                {
+                    self.input_host.handle_pointer_up();
+                }
                 let intents = match (state, button) {
                     (ElementState::Pressed, MouseButton::Right) => self
                         .app
                         .dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false }),
                     (ElementState::Pressed, btn) => {
                         let clicks = self.clicks.register(x, y);
+                        let shift = self.modifiers.shift_key();
+                        if self.native_input && btn == MouseButton::Left {
+                            let outcome = self.input_host.handle_pointer_down(
+                                x,
+                                y,
+                                clicks,
+                                shift,
+                                &*self.measurer,
+                                self.now_ms(),
+                            );
+                            self.dispatch_ui_events(outcome.ui_events);
+                            self.apply_ime_ops();
+                            if let Some(ep) = outcome.open_surface {
+                                self.open_surface_in_browser(&ep);
+                            }
+                            if outcome.consumed {
+                                self.dirty = true;
+                                return;
+                            }
+                        }
                         let button_id = match btn {
                             MouseButton::Left => 0,
                             MouseButton::Middle => 1,
@@ -722,7 +946,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                             x,
                             y,
                             clicks,
-                            shift: self.modifiers.shift_key(),
+                            shift,
                             button: button_id,
                             touch: false,
                         })
@@ -731,66 +955,122 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         self.app.dispatch_ui_event(UiEvent::PointerUp { x, y })
                     }
                 };
-                self.transport.execute(&mut self.app, intents);
+                self.execute_intents(intents);
                 self.dirty = true;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.cursor;
-                let ev = match delta {
-                    MouseScrollDelta::PixelDelta(pos) => UiEvent::Wheel {
-                        x,
-                        y,
-                        delta_x: -pos.x as f32 / dpr,
-                        delta_y: -pos.y as f32 / dpr,
-                        delta_mode: 0,
-                    },
-                    MouseScrollDelta::LineDelta(lx, ly) => UiEvent::Wheel {
-                        x,
-                        y,
-                        delta_x: -lx,
-                        delta_y: -ly,
-                        delta_mode: 1,
-                    },
+                let (dx, dy, mode) = match delta {
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        (-pos.x as f32 / dpr, -pos.y as f32 / dpr, 0u8)
+                    }
+                    MouseScrollDelta::LineDelta(lx, ly) => (-lx, -ly, 1u8),
                 };
-                let intents = self.app.dispatch_ui_event(ev);
-                self.transport.execute(&mut self.app, intents);
+                if self.native_input
+                    && self.input_host.handle_wheel(
+                        x,
+                        y,
+                        if mode == 1 { dy * 24.0 } else { dy },
+                        &*self.measurer,
+                    )
+                {
+                    self.dirty = true;
+                    return;
+                }
+                let intents = self.app.dispatch_ui_event(UiEvent::Wheel {
+                    x,
+                    y,
+                    delta_x: dx,
+                    delta_y: dy,
+                    delta_mode: mode,
+                });
+                self.execute_intents(intents);
                 self.dirty = true;
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && let Some(key_name) = map_key_name(&event.logical_key)
-                {
-                    let (sid, bid) = if let Some(team) = &self.app.team {
-                        (team.snapshot.lead.clone(), "main".to_owned())
-                    } else {
-                        (
-                            self.app
-                                .state
-                                .session
+                if event.state == ElementState::Pressed {
+                    let key_name = map_key_name(&event.logical_key);
+                    let text = event.text.as_deref();
+                    if key_name.is_none() && text.is_none() {
+                        return;
+                    }
+                    let (sid, bid) = self.active_session_branch();
+                    if self.native_input && self.input_host.has_active_input() {
+                        let now = self.now_ms();
+                        let mods = KeyMods {
+                            mod_primary: self.modifiers.super_key(),
+                            ctrl: self.modifiers.control_key(),
+                            alt: self.modifiers.alt_key(),
+                            shift: self.modifiers.shift_key(),
+                        };
+                        let menu_open = self.app.composer_has_slash_matches()
+                            || self.last_hit_regions.iter().any(|h| {
+                                matches!(
+                                    h.action.as_str(),
+                                    "mention:select" | "mention:select_skill"
+                                ) || h.id == "composer:slash_menu"
+                            });
+                        let has_pause = self.app.has_pending_pause_card()
+                            || self
+                                .app
+                                .team
                                 .as_ref()
-                                .map_or_else(String::new, |s| s.uid.clone()),
-                            self.app
-                                .state
-                                .active_branch_id()
-                                .unwrap_or("main")
-                                .to_owned(),
-                        )
-                    };
-                    let (_, intents) = self.app.route_key_down_with_repeat(
-                        self.modifiers.super_key(),
-                        self.modifiers.control_key(),
-                        self.modifiers.alt_key(),
-                        self.modifiers.shift_key(),
-                        key_name,
-                        event.repeat,
-                        &sid,
-                        &bid,
-                    );
-                    self.transport.execute(&mut self.app, intents);
-                    self.dirty = true;
+                                .is_some_and(|t| t.latest_question().is_some());
+                        let out = self.input_host.handle_key_down(
+                            key_name.as_deref().unwrap_or(""),
+                            text,
+                            mods,
+                            event.repeat,
+                            menu_open,
+                            has_pause,
+                            &*self.measurer,
+                            now,
+                        );
+                        self.dispatch_ui_events(out.ui_events);
+                        if out.try_tree_undo {
+                            let (handled, intents) = self.app.route_key_down_with_repeat(
+                                true,
+                                false,
+                                false,
+                                false,
+                                "z".into(),
+                                event.repeat,
+                                &sid,
+                                &bid,
+                            );
+                            if handled {
+                                self.execute_intents(intents);
+                            } else {
+                                let evs = self.input_host.undo_active(now);
+                                self.dispatch_ui_events(evs);
+                            }
+                            self.apply_ime_ops();
+                            self.dirty = true;
+                            return;
+                        }
+                        self.apply_ime_ops();
+                        if out.consumed && !out.route_to_app {
+                            self.dirty = true;
+                            return;
+                        }
+                    }
+                    if let Some(key_name) = key_name {
+                        let (_, intents) = self.app.route_key_down_with_repeat(
+                            self.modifiers.super_key(),
+                            self.modifiers.control_key(),
+                            self.modifiers.alt_key(),
+                            self.modifiers.shift_key(),
+                            key_name,
+                            event.repeat,
+                            &sid,
+                            &bid,
+                        );
+                        self.execute_intents(intents);
+                        self.dirty = true;
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -815,6 +1095,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         if let Some(deadline) = self.next_deadline {
             if Instant::now() >= deadline {
                 self.next_deadline = None;
+                if self.native_input {
+                    let now = self.now_ms();
+                    let _ = self.input_host.tick_caret_blink(now);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

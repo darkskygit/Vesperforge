@@ -1245,6 +1245,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "vf-gpui",
  "vf-harness-proto",
  "vf-web",

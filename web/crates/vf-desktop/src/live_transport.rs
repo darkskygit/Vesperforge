@@ -79,6 +79,7 @@ impl LiveTransport {
         }
         Self { base_url: base_url.trim_end_matches('/').to_owned(), bearer_token, ui_state_path, ui_state, notify, job_tx: Some(tx), workers, address_generation: 0, address_loading: false, connection_target: None, streams: [None, None, None], peek_session: None, last_peek_refresh: None, btw_streams: BTreeMap::new(), seqs: SeqCounters::default(), composing_new_session: false }
     }
+    pub fn base_url(&self) -> &str { &self.base_url }
     pub fn ui_state(&self) -> &DesktopUiState { &self.ui_state }
     pub fn address_generation(&self) -> u64 { self.address_generation }
     pub fn is_address_loading(&self) -> bool { self.address_loading }

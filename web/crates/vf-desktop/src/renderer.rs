@@ -26,6 +26,7 @@ use vf_web::app::RenderedAppFrame;
 use crate::atlas::GlyphAtlas;
 use crate::color::parse_css_color;
 use crate::core_text::{CoreTextMeasurer, optical_baseline};
+use crate::ime::AnchorOverlay;
 use crate::metal_ctx::MetalContext;
 use crate::svg_path::{IconFill, PathOp, icon_spec, parse_svg_path};
 
@@ -133,6 +134,7 @@ pub struct MetalRenderer {
     pong_tex: Option<Tex>,
     cached_size: (u32, u32),
     has_content_cache: bool,
+    cached_stage1: Vec<DrawCommand>,
     images_dirty: bool,
     images: HashMap<String, CachedImage>,
     masks: HashMap<u64, MaskEntry>,
@@ -173,6 +175,7 @@ impl MetalRenderer {
             pong_tex: None,
             cached_size: (0, 0),
             has_content_cache: false,
+            cached_stage1: Vec::new(),
             images_dirty: false,
             images: HashMap::new(),
             masks: HashMap::new(),
@@ -231,6 +234,7 @@ impl MetalRenderer {
 
     pub fn invalidate_content_cache(&mut self) {
         self.has_content_cache = false;
+        self.cached_stage1.clear();
     }
 
     /// Renders a complete `RenderedAppFrame` (Content, Scrim, FloatPlates, Overlay) into `target`
@@ -244,6 +248,28 @@ impl MetalRenderer {
     ) -> Result<(), String> {
         let _ = self.render_app_frame_timed(frame, measurer, dark, target)?;
         Ok(())
+    }
+
+    /// Renders `frame` with dual-plane `AnchorOverlay` commands into `target` and waits for GPU.
+    pub fn render_app_frame_with_anchors(
+        &mut self,
+        frame: &RenderedAppFrame,
+        anchors: &AnchorOverlay,
+        measurer: &CoreTextMeasurer,
+        dark: bool,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let cb = self
+                .ctx
+                .queue
+                .commandBuffer()
+                .ok_or("command buffer failed")?;
+            self.encode_app_frame(&cb, frame, anchors, measurer, dark, target)?;
+            cb.commit();
+            cb.waitUntilCompleted();
+            Ok(())
+        })
     }
 
     /// Renders a complete `RenderedAppFrame` into offscreen `target`, waits for GPU completion
@@ -262,7 +288,8 @@ impl MetalRenderer {
                 .queue
                 .commandBuffer()
                 .ok_or("command buffer failed")?;
-            self.encode_app_frame(&cb, frame, measurer, dark, target)?;
+            let empty = AnchorOverlay::default();
+            self.encode_app_frame(&cb, frame, &empty, measurer, dark, target)?;
             cb.commit();
             let encode_cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
             cb.waitUntilCompleted();
@@ -280,11 +307,11 @@ impl MetalRenderer {
         })
     }
 
-    /// Renders `frame` into a `CAMetalDrawable`. Normal interactive frames present asynchronously
-    /// without blocking the CPU. Resize transaction frames commit, wait, and call `drawable.present()`.
+    /// Renders `frame` into a `CAMetalDrawable` with optional dual-plane `AnchorOverlay`.
     pub fn render_app_frame_to_drawable(
         &mut self,
         frame: &RenderedAppFrame,
+        anchors: &AnchorOverlay,
         measurer: &CoreTextMeasurer,
         dark: bool,
         drawable: &ProtocolObject<dyn CAMetalDrawable>,
@@ -297,7 +324,7 @@ impl MetalRenderer {
                 .queue
                 .commandBuffer()
                 .ok_or("command buffer failed")?;
-            self.encode_app_frame(&cb, frame, measurer, dark, &target)?;
+            self.encode_app_frame(&cb, frame, anchors, measurer, dark, &target)?;
             if sync_transaction {
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -314,6 +341,7 @@ impl MetalRenderer {
         &mut self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         frame: &RenderedAppFrame,
+        anchors: &AnchorOverlay,
         measurer: &CoreTextMeasurer,
         dark: bool,
         target: &ProtocolObject<dyn MTLTexture>,
@@ -321,15 +349,22 @@ impl MetalRenderer {
         let dpr = frame.scene.dpr.max(1.0);
         let w_px = (frame.scene.width * dpr).round().max(1.0) as u32;
         let h_px = (frame.scene.height * dpr).round().max(1.0) as u32;
-        let reuse = frame.content_unchanged && self.has_content_cache && !self.images_dirty;
+        let has_s4 = !anchors.stage4.is_empty();
+        let stage1_unchanged = self.cached_stage1 == anchors.stage1;
+        let reuse = frame.content_unchanged
+            && stage1_unchanged
+            && self.has_content_cache
+            && !self.images_dirty;
         let direct = !reuse
             && frame.scrim.is_none()
             && frame.float_plates.is_empty()
-            && frame.scene.overlay.is_empty();
+            && frame.scene.overlay.is_empty()
+            && !has_s4;
         if direct {
             self.images_dirty = false;
-            self.record_pass(
+            self.record_pass_pair(
                 &frame.scene.commands,
+                &anchors.stage1,
                 measurer,
                 dark,
                 dpr,
@@ -339,14 +374,16 @@ impl MetalRenderer {
             self.sync_atlases()?;
             self.encode_pass(cb, target, w_px, h_px, true)?;
             self.has_content_cache = false;
+            self.cached_stage1.clear();
             return Ok(());
         }
         self.ensure_targets(w_px, h_px)?;
         let content_tex = self.content_tex.clone().ok_or("missing content texture")?;
         self.images_dirty = false;
         if !reuse {
-            self.record_pass(
+            self.record_pass_pair(
                 &frame.scene.commands,
+                &anchors.stage1,
                 measurer,
                 dark,
                 dpr,
@@ -355,6 +392,7 @@ impl MetalRenderer {
             );
             self.sync_atlases()?;
             self.encode_pass(cb, &content_tex, w_px, h_px, true)?;
+            self.cached_stage1.clone_from(&anchors.stage1);
             self.has_content_cache = true;
         }
         self.begin_pass();
@@ -401,9 +439,10 @@ impl MetalRenderer {
             };
             self.encode_float_plate(cb, target, &spec, dpr, w_px, h_px)?;
         }
-        if !frame.scene.overlay.is_empty() {
-            self.record_pass(
+        if !frame.scene.overlay.is_empty() || has_s4 {
+            self.record_pass_pair(
                 &frame.scene.overlay,
+                &anchors.stage4,
                 measurer,
                 dark,
                 dpr,
@@ -416,6 +455,30 @@ impl MetalRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_pass_pair(
+        &mut self,
+        primary: &[DrawCommand],
+        extra: &[DrawCommand],
+        measurer: &CoreTextMeasurer,
+        dark: bool,
+        dpr: f32,
+        w_px: f32,
+        h_px: f32,
+    ) {
+        let (g0, c0) = (self.atlas.gray.generation, self.atlas.color.generation);
+        for _ in 0..2 {
+            self.begin_pass();
+            self.record_commands(primary, measurer, dark, dpr, w_px, h_px);
+            if !extra.is_empty() {
+                self.record_commands(extra, measurer, dark, dpr, w_px, h_px);
+            }
+            if (self.atlas.gray.generation, self.atlas.color.generation) == (g0, c0) {
+                break;
+            }
+        }
+    }
+    #[cfg(test)]
     fn record_pass(
         &mut self,
         cmds: &[DrawCommand],
@@ -425,13 +488,7 @@ impl MetalRenderer {
         w_px: f32,
         h_px: f32,
     ) {
-        let (g0, c0) = (self.atlas.gray.generation, self.atlas.color.generation);
-        self.begin_pass();
-        self.record_commands(cmds, measurer, dark, dpr, w_px, h_px);
-        if (self.atlas.gray.generation, self.atlas.color.generation) != (g0, c0) {
-            self.begin_pass();
-            self.record_commands(cmds, measurer, dark, dpr, w_px, h_px);
-        }
+        self.record_pass_pair(cmds, &[], measurer, dark, dpr, w_px, h_px);
     }
 
     fn ensure_targets(&mut self, w_px: u32, h_px: u32) -> Result<(), String> {
@@ -1779,5 +1836,155 @@ impl MetalRenderer {
             cb.waitUntilCompleted();
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vf_gpui::anchor::DomAnchor;
+    use vf_gpui::layout::Rect;
+    use vf_gpui::scene::DrawCommand;
+    use vf_web::app::RenderedAppFrame;
+
+    use crate::headless::HeadlessSurface;
+    use crate::ime::TextInputHost;
+
+    #[test]
+    fn metal_dual_plane_anchors_block_composer_bleed_and_draw_cmdk_on_top() {
+        let mut surface = match HeadlessSurface::new() {
+            Ok(s) => s,
+            Err(e) if std::env::var("VF_REQUIRE_METAL").as_deref() == Ok("1") => {
+                panic!("Metal required: {e}");
+            }
+            Err(_) => return,
+        };
+        let comp_rect = Rect::new(20.0, 30.0, 280.0, 44.0);
+        let cmdk_rect = Rect::new(20.0, 110.0, 280.0, 36.0);
+        let frame_json = json!({
+            "scene": {
+                "width": 320.0, "height": 200.0, "dpr": 1.0,
+                "commands": [DrawCommand::FillRect {
+                    rect: Rect::new(0.0, 0.0, 320.0, 200.0),
+                    color: "#000000".to_owned(),
+                    radius: 0.0,
+                }],
+                "overlay": [],
+                "hit_regions": [],
+                "dom_anchors": [
+                    DomAnchor::composer("vf-composer", comp_rect, true),
+                    DomAnchor::ephemeral_input("vf-cmdk", "palette", cmdk_rect, "Search", "MMMMMM"),
+                ],
+                "cursor": "default",
+                "host": {
+                    "left": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0},
+                    "right": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0},
+                    "safe_bottom": 0.0,
+                    "dock": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+                }
+            },
+            "content_unchanged": false,
+            "overlay_unchanged": false,
+            "scrim": {"color": "#14181e", "opacity": 0.8},
+            "float_plates": [{
+                "rect": {"x": 10.0, "y": 10.0, "w": 300.0, "h": 180.0},
+                "radius": 0.0,
+                "fill": "#182028",
+                "border_top": "#182028",
+                "border_bottom": "#182028",
+                "shadow_tier": "panel",
+                "shadow_color": "rgba(0, 0, 0, 0.0)",
+                "opacity": 1.0
+            }],
+            "composer_text": "WWWWWW",
+            "composer_placeholder": "",
+            "composer_disabled": false,
+            "composer_theme": {
+                "foreground": "#ffffff",
+                "muted_foreground": "#888888",
+                "font_sans": "system-ui",
+                "font_size_px": 20.0,
+                "line_height_px": 28.0,
+                "ui_font_size_px": 16.0,
+                "mono_font_size_px": 16.0
+            },
+            "ephemeral_opacity": 1.0,
+            "safe_mode": false,
+            "title": "",
+            "security_dialog_open": false,
+            "reduced_motion": false
+        });
+        let Ok(frame) = serde_json::from_value::<RenderedAppFrame>(frame_json) else {
+            panic!("test RenderedAppFrame failed to deserialize");
+        };
+
+        let mut host = TextInputHost::new();
+        let _ = host.sync_frame(&frame, ("s1", "main"), 100);
+        let overlay = host.build_overlay(&*surface.measurer, true);
+        assert!(!overlay.stage1.is_empty());
+        assert!(!overlay.stage4.is_empty());
+
+        let Ok(target) = surface.ensure_target(320, 200) else {
+            panic!("target creation failed");
+        };
+        if let Err(err) = surface.renderer.render_app_frame_with_anchors(
+            &frame,
+            &overlay,
+            &surface.measurer,
+            true,
+            &target,
+        ) {
+            panic!("render failed: {err}");
+        }
+        assert!(surface.renderer.has_content_cache);
+        assert_eq!(surface.renderer.cached_stage1, overlay.stage1);
+
+        let bgra = surface.renderer.ctx.readback_bgra(&target, 320, 200);
+        let max_bright = |x0: u32, y0: u32, x1: u32, y1: u32| -> u8 {
+            let mut best = 0u8;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * 320 + x) * 4) as usize;
+                    let r = bgra.get(i + 2).copied().unwrap_or(0);
+                    let g = bgra.get(i + 1).copied().unwrap_or(0);
+                    let b = bgra.get(i).copied().unwrap_or(0);
+                    best = best.max(r).max(g).max(b);
+                }
+            }
+            best
+        };
+
+        let composer_peak = max_bright(20, 30, 220, 72);
+        assert!(
+            composer_peak <= 45,
+            "composer text bled through opaque float plate: max channel {composer_peak}"
+        );
+        let cmdk_peak = max_bright(20, 110, 220, 146);
+        assert!(
+            cmdk_peak >= 200,
+            "cmdk stage4 text did not render above float plate: max channel {cmdk_peak}"
+        );
+
+        let mut frame2 = frame;
+        frame2.content_unchanged = true;
+        frame2.scene.dom_anchors = vec![
+            DomAnchor::composer("vf-composer", comp_rect, true),
+            DomAnchor::ephemeral_input("vf-cmdk", "palette", cmdk_rect, "Search", "MMMMMM2"),
+        ];
+        let _ = host.sync_frame(&frame2, ("s1", "main"), 110);
+        let overlay2 = host.build_overlay(&*surface.measurer, true);
+        assert_eq!(overlay2.stage1, overlay.stage1);
+        assert_ne!(overlay2.stage4, overlay.stage4);
+        if let Err(err) = surface.renderer.render_app_frame_with_anchors(
+            &frame2,
+            &overlay2,
+            &surface.measurer,
+            true,
+            &target,
+        ) {
+            panic!("second render failed: {err}");
+        }
+        assert!(surface.renderer.has_content_cache);
+        assert_eq!(surface.renderer.cached_stage1, overlay2.stage1);
     }
 }
