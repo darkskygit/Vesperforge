@@ -448,6 +448,67 @@ void test_trellis_decode_readout() {
     std::cout << "Trellis decode readout routes at M={15,16,17} passed\n";
 }
 
+void test_nax_prefill(std::span<const TrellisCode> codes) {
+    constexpr Shape shapes[] = {
+        {2304, 5120, 1024},
+        {5120, 2304, 256},
+        {5120, 5120, 1024},
+        {8192, 5120, 1024},
+    };
+    constexpr int widths[] = {5, 16, 31, 32, 33, 63, 64, 65, 128, 256};
+    constexpr int check_rows[] = {0, 4, 15, 30, 31, 32, 62, 63, 64, 127, 255};
+    constexpr int max_rows = 256;
+    double worst_rel_l2 = 0.0;
+    for (const auto shape : shapes) {
+        const auto [n, k, rot] = shape;
+        for (const auto code : codes) {
+            std::mt19937 rng(1207u + static_cast<uint32_t>(code) * 31u + uint32_t(n) + uint32_t(k));
+            auto weights = make_weights(code, n, k, rot, rng);
+            const auto& tr = *weights.trellis_linear("proj");
+            std::vector<Bf> bx(size_t(max_rows) * k);
+            for (auto& value : bx) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+            const Array x(bx.data(), {max_rows, k}, mx::bfloat16);
+            mx::eval({tr.words, tr.rscale, tr.signs_concat});
+            const auto bytes = ref::unpack(tr);
+
+            std::vector<std::pair<int, std::vector<Bf>>> refs;
+            refs.reserve(std::size(check_rows));
+            std::vector<float> fx(k);
+            for (int row : check_rows) {
+                for (int c = 0; c < k; ++c) fx[c] = float(bx[size_t(row) * k + c]);
+                refs.emplace_back(row, split_reference(tr, bytes, fx, true));
+            }
+
+            const auto label = "NAX prefill code=" + std::to_string(static_cast<int>(code)) +
+                               " N=" + std::to_string(n) + " K=" + std::to_string(k);
+            double shape_max = 0.0;
+            for (int rows : widths) {
+                const auto xw = mx::slice(x, {0, 0}, {rows, k});
+                const auto out = gpu::dense_prefill(tr, xw, true);
+                mx::eval(out);
+                require(out.shape() == mx::Shape{rows, n}, label + " M=" + std::to_string(rows) + " shape");
+                const auto* ptr = out.data<Bf>();
+                for (size_t i = 0; i < out.size(); ++i) {
+                    require(std::isfinite(float(ptr[i])), label + " M=" + std::to_string(rows) + " finite");
+                }
+                std::vector<Bf> got_mat, ref_mat;
+                for (const auto& [row, expected] : refs) {
+                    if (row >= rows) break;
+                    const auto* row_ptr = ptr + size_t(row) * n;
+                    got_mat.insert(got_mat.end(), row_ptr, row_ptr + n);
+                    ref_mat.insert(ref_mat.end(), expected.begin(), expected.end());
+                }
+                const double err = rel_l2(got_mat, ref_mat);
+                require(err <= 5e-4, label + " M=" + std::to_string(rows) + " rel_L2=" + std::to_string(err));
+                shape_max = std::max(shape_max, err);
+                worst_rel_l2 = std::max(worst_rel_l2, err);
+            }
+            std::cout << label << " M=5..256 max rel_L2=" << shape_max << '\n';
+        }
+    }
+    std::cout << "NAX prefill 7 codes x 4 shapes x 10 widths passed (worst rel_L2=" << worst_rel_l2 << ")\n";
+}
+
 void test_nax_rows(std::span<const TrellisCode> codes) {
     for (int m = 1; m <= 16; ++m) {
         const int expected = m <= 1 ? 1 : m <= 3 ? 3 : m <= 6 ? 6 : 16;
@@ -478,7 +539,15 @@ int main(int argc, char** argv) {
             test_nax_rows(codes);
             return 0;
         }
-        if (nax) test_nax_rows(codes);
+        if (argc == 2 && std::string_view(argv[1]) == "--nax-prefill-only") {
+            require(nax, "NAX prefill test needs a NAX GPU");
+            test_nax_prefill(codes);
+            return 0;
+        }
+        if (nax) {
+            test_nax_rows(codes);
+            test_nax_prefill(codes);
+        }
         test_trellis_decode_readout();
         std::array<int, 67> exact_widths = {};
         std::iota(exact_widths.begin(), exact_widths.begin() + 64, 1);

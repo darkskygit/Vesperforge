@@ -938,8 +938,212 @@ inline array nax_rows(const TrellisLinearEntry& tr, const array& x) {
     return mx::concatenate(chunks, 0, mx::Device::gpu);
 }
 
+inline constexpr auto nax_prefill_header = R"metal(
+inline uint4 trellis_load_half8_bits(const device half* p) { return *(const device uint4*)p; }
+inline uint4 trellis_load_half8_bits(const constant half* p) { return *(const constant uint4*)p; }
+
+template <int K, int W, int STEP, int FINE, int PAD_K>
+inline void trellis_prefill_load_b_tile(const device uint* w, int col, int k, int tid,
+                                        threadgroup half* b) {
+    const int kc_tile = tid & 3;
+    const int group = (tid >> 2) & 3;
+    const int nr_tile = tid >> 4;
+    const device uint4* wrow = (const device uint4*)w + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k / 16 + kc_tile, group);
+    const int n_local_base = nr_tile * 16 + group * 4;
+    const int k_local_base = kc_tile * 16;
+    #pragma unroll
+    for (int rl = 0; rl < 4; ++rl) {
+        threadgroup half4* dst = (threadgroup half4*)(b + (n_local_base + rl) * PAD_K + k_local_base);
+        #pragma unroll
+        for (int kq = 0; kq < 4; ++kq) {
+            const uchar4 v = decode_quad<STEP, FINE>(words, rl * 4 + kq);
+            dst[kq] = half4(v);
+        }
+    }
+}
+
+template <typename Scale, typename Signs>
+inline void trellis_prefill_fwht128_row(const threadgroup float* smem_row, float offset,
+                                        Scale rs, float rs_scale,
+                                        Signs osign, int col, uint lane,
+                                        thread float* zz) {
+    const int rb = 4 * int(lane);
+    const int col_n = col + rb;
+    const float4 v = *(const threadgroup float4*)(smem_row + rb);
+    zz[0] = (v.x - offset) * (float(rs[col_n]) * rs_scale);
+    zz[1] = (v.y - offset) * (float(rs[col_n + 1]) * rs_scale);
+    zz[2] = (v.z - offset) * (float(rs[col_n + 2]) * rs_scale);
+    zz[3] = (v.w - offset) * (float(rs[col_n + 3]) * rs_scale);
+    fwht128_simd(zz, lane);
+    const uint sbo = (osign[col_n >> 5] >> (col_n & 31)) & 15u;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) zz[q] = ((sbo >> q) & 1u) ? -zz[q] : zz[q];
+}
+
+inline void trellis_store_bf16_quad(device bfloat* dst, const thread float* zz) {
+    device uint* o = (device uint*)dst;
+    o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
+    o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
+}
+)metal";
+
+inline constexpr auto nax_prefill_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int PAD_K = BK + 8;
+    constexpr int SM = BM / 2;
+    constexpr int SN = 32;
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = sg >> 2;
+    const int sg_n = sg & 3;
+    const int col = int(threadgroup_position_in_grid.x) * BN;
+    const int row = int(threadgroup_position_in_grid.y) * BM;
+
+    union alignas(16) PrefillSmem {
+        struct {
+            half a[BM * PAD_K];
+            half b[BN * PAD_K];
+        } ab;
+        float c[32 * BN];
+    };
+    threadgroup PrefillSmem smem;
+    threadgroup float row_xsum[BM];
+
+    if (tid < BM) {
+        const int m_global = row + tid;
+        float s = 0.0f;
+        if (m_global < rows) {
+            for (int g = 0; g < XGROUPS; ++g) s += xsum[size_t(m_global) * XGROUPS + g];
+        }
+        row_xsum[tid] = s;
+    }
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using Input = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+    Input ta(smem.ab.a, Extents(PAD_K, BM), Strides{1, PAD_K});
+    Input tb(smem.ab.b, Extents(PAD_K, BN), Strides{1, PAD_K});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        SM, SN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    using SliceA = decltype(ta.template slice<32, SM>(0, 0));
+    using SliceB = decltype(tb.template slice<32, SN>(0, 0));
+    auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const int a_tid = tid - 128;
+    const int k_vec = a_tid & 7;
+    const int m_base = a_tid >> 3;
+
+    for (int k = 0; k < K; k += BK) {
+        if (tid < 128) {
+            trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K>(w, col, k, tid, smem.ab.b);
+        } else {
+            #pragma unroll
+            for (int mr = m_base; mr < BM; mr += 16) {
+                const int m_global = row + mr;
+                const uint4 val = (m_global < rows)
+                    ? trellis_load_half8_bits(xh + size_t(m_global) * K + k + k_vec * 8)
+                    : uint4(0u);
+                *(threadgroup uint4*)(smem.ab.a + mr * PAD_K + k_vec * 8) = val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto a0 = ta.template slice<32, SM>(0, sg_m * SM);
+        auto b0 = tb.template slice<32, SN>(0, sg_n * SN);
+        op.run(a0, b0, acc);
+        auto a1 = ta.template slice<32, SM>(32, sg_m * SM);
+        auto b1 = tb.template slice<32, SN>(32, sg_n * SN);
+        op.run(a1, b1, acc);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const auto osign = signs + K / 32;
+    const int rb = 4 * int(lane);
+    if constexpr (BM == 64) {
+        Output out(smem.c, Extents(BN, SM), Strides{1, BN});
+        #pragma unroll
+        for (int phase = 0; phase < 2; ++phase) {
+            if (sg_m == phase) {
+                acc.store(out.template slice<SN, SM>(sg_n * SN, 0));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int mr = sg + 8 * r;
+                const int m_global = row + phase * SM + mr;
+                if (m_global < rows) {
+                    float zz[4];
+                    trellis_prefill_fwht128_row(
+                        smem.c + mr * BN, centre * row_xsum[phase * SM + mr],
+                        rs, rs_scale, osign, col, lane, zz);
+                    trellis_store_bf16_quad(y + size_t(m_global) * N + col + rb, zz);
+                }
+            }
+            if (phase == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        Output out(smem.c, Extents(BN, BM), Strides{1, BN});
+        acc.store(out.template slice<SN, SM>(sg_n * SN, sg_m * SM));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int mr = sg + 8 * r;
+            const int m_global = row + mr;
+            if (m_global < rows) {
+                float zz[4];
+                trellis_prefill_fwht128_row(
+                    smem.c + mr * BN, centre * row_xsum[mr],
+                    rs, rs_scale, osign, col, lane, zz);
+                trellis_store_bf16_quad(y + size_t(m_global) * N + col + rb, zz);
+            }
+        }
+    }
+)metal";
+
+inline bool nax_prefill_supported(const TrellisLinearEntry& tr) {
+    return tr.n % 128 == 0 && tr.k % 64 == 0;
+}
+
+inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<array>& rotated, int rows) {
+    static const std::string header = std::string(
+        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+        codes_header + nax_rows_header + nax_prefill_header;
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_prefill_nax", {"w", "xh", "xsum", "rs", "signs", "rows"}, {"y"},
+        nax_prefill_source, header);
+    const int bm = rows <= 32 ? 32 : 64;
+    constexpr int bn = 128;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int n_tiles = tr.n / bn;
+    const auto spec = parameters(tr.code);
+    const float rs_scale = rscale_normalizer(tr.rot_in, true);
+    return kernel(
+        {tr.words, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
+        {{rows, tr.n}}, {mx::bfloat16}, {nax_threads * n_tiles, m_tiles, 1}, {nax_threads, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"W", static_cast<int>(tr.code)},
+         {"STEP", spec.step}, {"FINE", spec.fine}, {"XGROUPS", rotated[1].shape(1)},
+         {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
 inline array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<array>& rotated,
                            int rows, bool nax) {
+    if (nax && nax_prefill_supported(tr)) {
+        return dense_prefill_nax(tr, rotated, rows);
+    }
     static const auto simd_kernel = vf::metal_kernel(
         "trellis_gemm_simd", {"w", "xh", "rows"}, {"partial"}, gemm_source,
         std::string("#include <metal_simdgroup_matrix>\n") + codes_header);
@@ -965,7 +1169,9 @@ inline array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<array
 
 inline array dense_prefill(const TrellisLinearEntry& tr, const array& x, bool nax) {
     const int rows = x.shape(0);
-    const int padded = (rows + prefill_rows - 1) / prefill_rows * prefill_rows;
+    const int padded = (nax && nax_prefill_supported(tr))
+        ? rows
+        : (rows + prefill_rows - 1) / prefill_rows * prefill_rows;
     return prefill_tiles(tr, rotate(tr, x, padded, true), rows, nax);
 }
 
