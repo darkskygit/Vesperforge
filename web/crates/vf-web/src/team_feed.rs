@@ -14,6 +14,7 @@ use crate::tokens::{
     PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
 use crate::ui::{format_clock, hit, hit_with_tooltip};
+use crate::ui::option_row::{OPTION_GAP, OptionLayout, OptionText};
 use vf_harness_proto::events::{RunPhase, RunProgressStage};
 use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamPostView};
 
@@ -1000,18 +1001,29 @@ fn question(
     const HEAD_ICON_W: f32 = 16.0;
     const HEAD_ICON_GAP: f32 = 8.0;
     const SUBMIT_GAP: f32 = 6.0;
+    const OPTION_PAD_L: f32 = 8.0;
+    const OPTION_ICON_W: f32 = 14.0;
+    const OPTION_ICON_GAP: f32 = 8.0;
+    const OPTION_PAD_R: f32 = 8.0;
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let focused = team.question_focus == Some(post.message);
-    let row_h = if coarse { 44.0 } else { 32.0 };
     let prose_w = (width - 2.0 * CARD_PAD_X).min(PROSE_MAX_W);
     let prose_h = crate::prose::cached_layout(measure, &post.body, prose_w, crate::prose::Surface::Card).height;
-    let option_count =
-        post.options.len() + usize::from(post.allow_custom && !post.options.is_empty());
+    // Rows measure with the same layout they draw with, so the card height is exact.
+    let option_text_offset = OPTION_PAD_L + OPTION_ICON_W + OPTION_ICON_GAP;
+    let text_width = width - 2.0 * CARD_PAD_X - option_text_offset - OPTION_PAD_R;
+    let options: Vec<(OptionText<'_>, OptionLayout)> = post.options.iter()
+        .map(|o| OptionText::new(&o.label, o.detail.as_deref()))
+        .chain((post.allow_custom && !post.options.is_empty()).then(|| OptionText::new("Other", None)))
+        .map(|text| (text, text.layout(measure, text_width, coarse)))
+        .collect();
     let actions_h = if post.options.is_empty() {
         if coarse { 44.0 } else { ButtonSize::Regular.height() }
     } else {
-        row_h * option_count as f32 + if post.multiple { SUBMIT_GAP + ButtonSize::Regular.height() } else { 0.0 }
+        options.iter().map(|(_, layout)| layout.height).sum::<f32>()
+            + options.len().saturating_sub(1) as f32 * OPTION_GAP
+            + if post.multiple { SUBMIT_GAP + ButtonSize::Regular.height() } else { 0.0 }
     };
     let progress = collapse.unwrap_or(0.0);
     let h = 40.0 + prose_h + 12.0 + actions_h + 12.0;
@@ -1075,21 +1087,12 @@ fn question(
             ButtonHit { target: Some(rect), ..ButtonHit::new("team:reply_to", &key) },
         );
     } else {
-        const OPTION_PAD_L: f32 = 8.0;
-        const OPTION_ICON_W: f32 = 14.0;
-        const OPTION_ICON_GAP: f32 = 8.0;
-        const OPTION_PAD_R: f32 = 8.0;
-        let option_text_offset = OPTION_PAD_L + OPTION_ICON_W + OPTION_ICON_GAP;
-        let stacked_top = (row_h - (ui_tm.line_height + meta_tm.line_height)) * 0.5;
         let chosen = team.question_choices.get(&post.message);
-        for (i, (option, detail)) in post
-            .options
-            .iter()
-            .map(|o| (o.label.as_str(), o.detail.as_deref()))
-            .chain(post.allow_custom.then_some(("Other", None)))
-            .enumerate()
-        {
-            let row = Rect::new(x + CARD_PAD_X, row_y, width - 2.0 * CARD_PAD_X, row_h);
+        for (i, (text, layout)) in options.iter().enumerate() {
+            if i > 0 {
+                row_y += OPTION_GAP;
+            }
+            let row = Rect::new(x + CARD_PAD_X, row_y, width - 2.0 * CARD_PAD_X, layout.height);
             let payload = format!("{}:{i}", post.message);
             let action = if i < post.options.len() {
                 "team:ask_option"
@@ -1104,8 +1107,8 @@ fn question(
             if picked || (focused && team.question_cursor == i) || hovered {
                 scene.fill_rect(row, if picked { pal.sel } else { pal.hover }, crate::tokens::R_CHIP);
             }
-            let center_y = row.y + (row_h - ui_tm.line_height) * 0.5;
-            let icon = Rect::new(row.x + OPTION_PAD_L, center_y + 2.0, OPTION_ICON_W, OPTION_ICON_W);
+            let label_cy = text.draw(scene, pal, measure, row, row.x + option_text_offset, text_width, *layout);
+            let icon = Rect::new(row.x + OPTION_PAD_L, label_cy - OPTION_ICON_W * 0.5, OPTION_ICON_W, OPTION_ICON_W);
             if post.multiple && i < post.options.len() {
                 crate::ui::toggle::option_checkbox(scene, pal, icon, picked);
             } else if i < 4 && i < post.options.len() {
@@ -1113,57 +1116,15 @@ fn question(
                 scene.label(icon, (i + 1).to_string(), pal.fg3, meta_tm.size, true,
                     FontWeight::Regular, TextAlign::Center);
             }
-            let text_width = row.w - option_text_offset - OPTION_PAD_R;
-            let detail_room = if detail.is_some() && !narrow {
-                text_width * 0.40
-            } else {
-                0.0
-            };
-            let option_w = text_width - detail_room;
-            let label_y = if narrow && detail.is_some() {
-                row.y + stacked_top
-            } else {
-                center_y
-            };
-            let text = truncate_end(measure, option, ui_tm.size, false, option_w);
-            label(
-                scene,
-                Rect::new(row.x + option_text_offset, label_y, option_w, ui_tm.line_height),
-                &text,
-                pal.fg1,
-                ui_tm.size,
-                false,
-                true,
-            );
-            if let Some(detail) = detail {
-                let (dx, dy, dw) = if narrow {
-                    (row.x + option_text_offset, row.y + stacked_top + ui_tm.line_height, text_width)
-                } else {
-                    let offset =
-                        measure.measure_weighted(&text, ui_tm.size, false, FontWeight::Medium) + 8.0;
-                    (row.x + option_text_offset + offset, center_y + 1.0, text_width - offset)
-                };
-                let detail = truncate_end(measure, detail, meta_tm.size, false, dw);
-                label(
-                    scene,
-                    Rect::new(dx, dy, dw, meta_tm.line_height),
-                    &detail,
-                    pal.fg3,
-                    meta_tm.size,
-                    false,
-                    false,
-                );
-            }
+            row_y += layout.height;
             if !team.question_armed(post.message, now_ms) {
-                row_y += row_h;
                 continue;
             }
-            if let Some(detail) = detail {
+            if let Some(detail) = text.detail {
                 hit_with_tooltip(scene, row, action, payload, detail, None);
             } else {
                 hit(scene, row, action, payload);
             }
-            row_y += row_h;
         }
         if post.multiple {
             let enabled = chosen.is_some_and(|ids| !ids.is_empty())
@@ -1454,5 +1415,40 @@ mod tests {
             _ => None,
         }).expect("user post text");
         assert_eq!(first_text.1, y + 12.0);
+    }
+}
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod fixture_tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    #[test]
+    fn question_rows_keep_the_option_gap_and_fill_the_measured_card() {
+        for (vw, vh, touch) in [(1440.0, 900.0, false), (390.0, 844.0, true)] {
+            let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            if touch {
+                app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+            }
+            app.load_demo_state("team-question");
+            let _ = app.render_frame(vw, vh, 2.0);
+            let frame = app.render_frame(vw, vh, 2.0).scene;
+            let text_y = |needle: &str| frame.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Text { y, text, .. } if text == needle => Some(*y),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{vw}: no {needle}"));
+            let row_h = crate::ui::option_row::single_line_height(touch);
+            let label_inset = (row_h - TypeRole::Ui.metrics().line_height) * 0.5;
+            let (ship, hold) = (text_y("Ship") - label_inset, text_y("Hold") - label_inset);
+            assert!((hold - (ship + row_h) - OPTION_GAP).abs() <= 0.25, "{vw}: rows {ship} and {hold}");
+            let card_ink = Palette2026::for_mode(ThemeMode::Light).pause_card.to_css();
+            let card = frame.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::FillRect { rect, color, .. } if *color == card_ink && rect.y < ship && rect.bottom() > hold => Some(*rect),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{vw}: no question card"));
+            assert!((card.bottom() - (hold + row_h) - CARD_PAD_Y).abs() <= 0.25, "{vw}: card ends {} after the last row", card.bottom() - hold - row_h);
+        }
     }
 }

@@ -7,6 +7,8 @@ use vf_gpui::theme::Color;
 
 use crate::tokens::{HAIRLINE, Palette2026, R_CHIP, R_DECK, RectExt, TypeRole};
 
+/// Clear space between a text field's edge and its text.
+pub(crate) const FIELD_TEXT_INSET: f32 = 7.0;
 const FIELD_FOCUS_STROKE: f32 = 1.0;
 const FIELD_FOCUS_HALO: f32 = 2.0;
 /// The halo's centerline sits this far outside the field, so its inner edge meets the line's outer edge.
@@ -147,7 +149,7 @@ pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measu
             (false, true) => "plugin-field-mono",
             (false, false) => "plugin-field",
         };
-        scene.push_anchor(DomAnchor::ephemeral_input(id, purpose, rect.inset(7.0, if multiline { 6.0 } else { 0.0 }), placeholder, text));
+        scene.push_anchor(DomAnchor::ephemeral_input(id, purpose, rect.inset(FIELD_TEXT_INSET, if multiline { 6.0 } else { 0.0 }), placeholder, text));
     } else {
         let opacity = if disabled { 0.55 } else { 1.0 };
         let hit = format!("view:edit:{id}");

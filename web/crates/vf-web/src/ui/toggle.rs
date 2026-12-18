@@ -118,6 +118,8 @@ pub(crate) fn segmented_for_pointer(
 
 pub const SWITCH_W: f32 = 28.0;
 pub const SWITCH_H: f32 = 16.0;
+/// Clear space between a switch and its label.
+pub const SWITCH_LABEL_GAP: f32 = 6.0;
 
 /// A neutral switch whose right edge is `right` and center is `cy`. `on` runs from `0.0` (off)
 /// to `1.0` (on) while the knob slides.

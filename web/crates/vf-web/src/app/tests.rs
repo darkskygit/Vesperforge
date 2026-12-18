@@ -353,7 +353,7 @@ fn narrow_tree_stacks_header_and_footer_with_44_pixel_targets() {
     assert_eq!(rect("nav:restore").x, rect("nav:summary").x);
     assert!(rect("nav:restore").bottom() <= rect("nav:summary").y);
     assert!(rect("nav:summary").bottom() <= rect("nav:commit").y);
-    assert_eq!(rect("nav:commit").w, 366.0);
+    assert_eq!(rect("nav:commit").w, 358.0);
     for hit in hits.iter().filter(|h| h.action.starts_with("nav:")) {
         assert!(hit.rect.h >= 44.0, "{} has height {}", hit.action, hit.rect.h);
     }

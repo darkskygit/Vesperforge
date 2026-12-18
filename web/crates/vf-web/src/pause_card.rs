@@ -10,6 +10,7 @@ use crate::prose;
 use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TOUCH_TARGET, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing, icon_button};
 use crate::ui::{Keycaps, MetaOverflow, hit, meta_row};
+use crate::ui::option_row::{self, OPTION_GAP, OptionLayout, OptionText};
 
 const CARD_PAD_X: f32 = 12.0;
 const CARD_PAD_Y: f32 = 12.0;
@@ -210,18 +211,7 @@ pub fn render_plan_card(
         let title_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
         let max_tw = (card.right() - CARD_PAD_X - title_x).max(40.0);
         let shown_title = truncate_end(measurer, title, title_tm.size, false, max_tw);
-        scene.text(
-            title_x,
-            hy + (HEADER_ICON_SIZE - title_tm.line_height) * 0.5,
-            shown_title,
-            pal.fg1,
-            title_tm.size,
-            title_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(max_tw),
-        );
+        crate::ui::label(scene, title_x, hy + (HEADER_ICON_SIZE - title_tm.line_height) * 0.5, shown_title, pal.fg1, title_tm, FontWeight::Medium, max_tw);
 
         let mut cy = card.y + 40.0;
         if let Some(summary) = summary_text {
@@ -237,18 +227,7 @@ pub fn render_plan_card(
                 let step_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
                 let step_w = (card.right() - CARD_PAD_X - step_x).max(40.0);
                 let shown = truncate_end(measurer, &item.title, ui_tm.size, false, step_w);
-                scene.text(
-                    step_x,
-                    row_cy - ui_tm.line_height * 0.5,
-                    shown,
-                    pal.fg1,
-                    ui_tm.size,
-                    ui_tm.line_height,
-                    false,
-                    FontWeight::Regular,
-                    false,
-                    Some(step_w),
-                );
+                crate::ui::label(scene, step_x, row_cy - ui_tm.line_height * 0.5, shown, pal.fg1, ui_tm, FontWeight::Regular, step_w);
                 cy += 24.0;
             }
         }
@@ -294,6 +273,14 @@ pub fn render_plan_card(
 const OPTION_INSET: f32 = 8.0;
 const OPTION_KEYCAP: f32 = 18.0;
 const OPTION_CHECKBOX: f32 = 14.0;
+/// Clear space from the question to the first option and from the last option to `Submit`.
+const OPTIONS_GAP_Y: f32 = 12.0;
+/// The skip key's face keeps this clear of the card's right edge. Its icon has its own padding,
+/// so it lands near the card's 12 text edge.
+const SKIP_INSET: f32 = 8.0;
+const SKIP_SIZE: f32 = 22.0;
+/// Clear space between the question and the skip key.
+const QUESTION_SKIP_GAP: f32 = 4.0;
 
 /// Horizontal layout of an option row. Measuring and drawing both read it, so a row wraps exactly
 /// when its drawn text would not fit on one line.
@@ -333,38 +320,34 @@ pub fn render_ask_card(
     coarse: bool,
     can_hover: bool,
 ) -> f32 {
-    let ui_tm = TypeRole::Ui.metrics();
     let touch = coarse;
-    let base_row_h = if touch { 44.0 } else { 32.0 };
-    let two_line_row_h = if touch { 56.0 } else { 50.0 };
+    let base_row_h = option_row::single_line_height(touch);
     let show_keycap = can_hover;
 
     let title_tm = TypeRole::Title.metrics();
     let inner_x = x + CARD_PAD_X;
     let inner_w = (w - 2.0 * CARD_PAD_X).max(120.0);
     let q_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
+    let hy = y + CARD_PAD_Y;
+    let skip_r = Rect::new(x + w - SKIP_INSET - SKIP_SIZE, hy + (title_tm.line_height - SKIP_SIZE) * 0.5, SKIP_SIZE, SKIP_SIZE);
     // Header wraps question up to 3 lines.
-    let q_max_w = (x + w - 40.0 - q_x).max(80.0);
+    let q_max_w = (skip_r.x - QUESTION_SKIP_GAP - q_x).max(80.0);
     let q_lines = wrap_lines(measurer, &data.question, title_tm.size, FontWeight::Medium, q_max_w, 3);
-    let header_h = (22.0 + (q_lines.len().max(1) as f32) * title_tm.line_height).max(40.0);
+    let options_top = CARD_PAD_Y + q_lines.len().max(1) as f32 * title_tm.line_height + OPTIONS_GAP_Y;
 
-    // Pre-measure option rows so card height is exact.
+    // Rows measure with the same layout they draw with, so the card height is exact.
     let span = OptionTextSpan::new(inner_x, inner_w, data.multiple, show_keycap);
-    let mut row_heights: Vec<(f32, bool)> = Vec::with_capacity(data.options.len());
-    for opt in &data.options {
-        let text_avail = span.avail();
-        let label_w = measurer.measure_width(&opt.label, ui_tm.size, false);
-        let wrap_detail = opt.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()).is_some_and(|d| {
-            label_w + 8.0 + measurer.measure_width(d, ui_tm.size, false) > text_avail
-        });
-        row_heights.push((if wrap_detail { two_line_row_h } else { base_row_h }, wrap_detail));
-    }
-
-    let options_h: f32 = row_heights.iter().map(|(h, _)| *h).sum::<f32>()
-        + (row_heights.len().saturating_sub(1) as f32) * 2.0;
-    let other_h = if data.allow_custom { base_row_h + 2.0 } else { 0.0 };
-    let footer_h = if data.multiple { 12.0 + 28.0 } else { 0.0 };
-    let card_h = header_h + 2.0 + options_h + other_h + footer_h + 12.0;
+    let rows: Vec<(OptionText<'_>, OptionLayout)> = data.options.iter().map(|opt| {
+        let text = OptionText::new(&opt.label, opt.detail.as_deref());
+        (text, text.layout(measurer, span.avail(), touch))
+    }).collect();
+    let row_count = rows.len() + usize::from(data.allow_custom);
+    let options_h = rows.iter().map(|(_, layout)| layout.height).sum::<f32>()
+        + if data.allow_custom { base_row_h } else { 0.0 }
+        + row_count.saturating_sub(1) as f32 * OPTION_GAP;
+    let submit_h = crate::ui::button::ButtonSize::Regular.height();
+    let footer_h = if data.multiple { OPTIONS_GAP_Y + submit_h } else { 0.0 };
+    let card_h = options_top + options_h + footer_h + CARD_PAD_Y;
     let card = Rect::new(x, y, w, card_h);
 
     scene.fill_rect(card, pal.pause_card, R_CARD);
@@ -373,7 +356,6 @@ pub fn render_ask_card(
     }
 
     // Card header: Chat icon (amber) + question + Skip X button.
-    let hy = card.y + CARD_PAD_Y;
     scene.icon(
         IconId::Chat,
         Rect::new(inner_x, hy + (title_tm.line_height - HEADER_ICON_SIZE) * 0.5, HEADER_ICON_SIZE, HEADER_ICON_SIZE),
@@ -381,43 +363,25 @@ pub fn render_ask_card(
         ICON_STROKE,
     );
     for (idx, line) in q_lines.iter().enumerate() {
-        scene.text(
-            q_x,
-            hy + (idx as f32) * title_tm.line_height,
-            line,
-            pal.fg1,
-            title_tm.size,
-            title_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(q_max_w),
-        );
+        crate::ui::label(scene, q_x, hy + (idx as f32) * title_tm.line_height, line, pal.fg1, title_tm, FontWeight::Medium, q_max_w);
     }
-    let skip_size = 22.0;
-    let skip_r = Rect::new(card.right() - 11.0 - skip_size, hy + (title_tm.line_height - skip_size) * 0.5, skip_size, skip_size);
     let skip_hit = touch.then(|| Rect::new(card.right() - TOUCH_TARGET, card.y, TOUCH_TARGET, TOUCH_TARGET));
     let base_payload = format!("{}:{}", data.call_node_id, data.fingerprint);
     icon_button(scene, pal, skip_r, ButtonKind::Ghost.style().compact(), IconId::X,
         ButtonHit { target: skip_hit, ..ButtonHit::new("ask:skip", &base_payload) }, ("Skip", Some("esc")));
 
     // Options
-    let mut oy = card.y + header_h + 2.0;
-    let OptionTextSpan { badge_x, badge_w, tx, right_limit } = span;
-    for (idx, opt) in data.options.iter().enumerate() {
-        let (rh, wrap_detail) = row_heights.get(idx).copied().unwrap_or((base_row_h, false));
-        let row_r = Rect::new(inner_x, oy, inner_w, rh);
+    let mut oy = card.y + options_top;
+    let OptionTextSpan { badge_x, badge_w, tx, .. } = span;
+    for (idx, (opt, (text, layout))) in data.options.iter().zip(&rows).enumerate() {
+        let row_r = Rect::new(inner_x, oy, inner_w, layout.height);
         let is_cursor = data.focused && data.cursor == idx;
         let action = if data.multiple { "ask:toggle" } else { "ask:pick" };
         let opt_payload = format!("{base_payload}:{}", opt.id);
         let hit_id = format!("{action}:{opt_payload}");
         crate::ui::menu::menu_row(scene, pal, row_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
 
-        let rcy = if wrap_detail {
-            row_r.y + 16.0
-        } else {
-            row_r.y + row_r.h * 0.5
-        };
+        let rcy = text.draw(scene, pal, measurer, row_r, tx, span.avail(), *layout);
         if data.multiple {
             let checked = data.selected.contains(&opt.id);
             let cb = Rect::new(badge_x, rcy - badge_w * 0.5, badge_w, badge_w);
@@ -433,60 +397,8 @@ pub fn render_ask_card(
             crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
         }
 
-        let avail = span.avail();
-        let shown_lbl = truncate_end(measurer, &opt.label, ui_tm.size, false, avail);
-        let lbl_w = measurer.measure_width(&shown_lbl, ui_tm.size, false);
-        scene.text(
-            tx,
-            rcy - ui_tm.line_height * 0.5,
-            shown_lbl,
-            pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some(avail),
-        );
-
-        if let Some(detail) = opt.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if wrap_detail {
-                let shown_d = truncate_end(measurer, detail, ui_tm.size, false, avail);
-                scene.text(
-                    tx,
-                    rcy + ui_tm.line_height * 0.5 + 1.0,
-                    shown_d,
-                    pal.fg3,
-                    ui_tm.size,
-                    ui_tm.line_height,
-                    false,
-                    FontWeight::Regular,
-                    false,
-                    Some(avail),
-                );
-            } else {
-                let dx = tx + lbl_w + 8.0;
-                let davail = (right_limit - dx).max(0.0);
-                if davail > 0.0 {
-                    let shown_d = truncate_end(measurer, detail, ui_tm.size, false, davail);
-                    scene.text(
-                        dx,
-                        rcy - ui_tm.line_height * 0.5,
-                        shown_d,
-                        pal.fg3,
-                        ui_tm.size,
-                        ui_tm.line_height,
-                        false,
-                        FontWeight::Regular,
-                        false,
-                        Some(davail),
-                    );
-                }
-            }
-        }
-
         hit(scene, row_r, action, opt_payload);
-        oy += rh + 2.0;
+        oy += layout.height + OPTION_GAP;
     }
 
     // Optional `Other` row
@@ -505,30 +417,19 @@ pub fn render_ask_card(
                 ICON_STROKE,
             );
         }
-        scene.text(
-            tx,
-            ocy - ui_tm.line_height * 0.5,
-            "Other",
-            pal.fg2,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        crate::ui::label_in(scene, Rect::new(tx, other_r.y, span.avail(), other_r.h), "Other", pal.fg2,
+            TypeRole::Ui.metrics(), FontWeight::Regular, vf_gpui::scene::TextAlign::Left);
         hit(scene, other_r, "ask:other", base_payload.clone());
-        oy += base_row_h + 2.0;
+        oy += base_row_h + OPTION_GAP;
     }
 
     // Multi-select `Submit` button
     if data.multiple {
-        let by = oy + 10.0;
+        let by = oy - OPTION_GAP + OPTIONS_GAP_Y;
         let can_submit = data.armed && (!data.selected.is_empty() || data.has_draft);
         let submit = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_submit), "Submit");
-        let sub_h = crate::ui::button::ButtonSize::Regular.height();
-        let sub_r = Rect::new(inner_x, by, submit.width(measurer), sub_h);
-        let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - (TOUCH_TARGET - sub_h) * 0.5, sub_r.w.max(TOUCH_TARGET), TOUCH_TARGET));
+        let sub_r = Rect::new(inner_x, by, submit.width(measurer), submit_h);
+        let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - (TOUCH_TARGET - submit_h) * 0.5, sub_r.w.max(TOUCH_TARGET), TOUCH_TARGET));
         submit.render(scene, pal, measurer, sub_r,
             Some(ButtonHit { target: sub_hit, ..ButtonHit::new("ask:submit", base_payload) }));
     }
@@ -652,22 +553,11 @@ pub fn render_ask_row(
             let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
             let shown = truncate_end(measurer, &opt.label, ui_tm.size, false, avail);
-            scene.text(
-                tx,
-                rcy - ui_tm.line_height * 0.5,
-                shown,
-                if picked { pal.fg1 } else { pal.fg3 },
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                if picked {
+            crate::ui::label(scene, tx, rcy - ui_tm.line_height * 0.5, shown, if picked { pal.fg1 } else { pal.fg3 }, ui_tm, if picked {
                     FontWeight::Medium
                 } else {
                     FontWeight::Regular
-                },
-                false,
-                Some(avail),
-            );
+                }, avail);
             iy += 24.0;
         }
         if let Some(custom) = extra_custom {
@@ -681,18 +571,7 @@ pub fn render_ask_row(
             let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
             let shown = truncate_end(measurer, custom, ui_tm.size, false, avail);
-            scene.text(
-                tx,
-                rcy - ui_tm.line_height * 0.5,
-                shown,
-                pal.fg1,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(avail),
-            );
+            crate::ui::label(scene, tx, rcy - ui_tm.line_height * 0.5, shown, pal.fg1, ui_tm, FontWeight::Medium, avail);
             iy += 24.0;
         }
         if iy > body_top + 2.0 {
@@ -718,10 +597,31 @@ mod tests {
         })
     }
 
+    fn ask(options: Vec<(&str, Option<&str>)>, multiple: bool, allow_custom: bool) -> AskCardData {
+        AskCardData {
+            call_node_id: 1,
+            fingerprint: "fp".to_owned(),
+            question: "Pick one".to_owned(),
+            options: options.into_iter().map(|(label, detail)| AskUserOption {
+                id: label.to_owned(),
+                label: label.to_owned(),
+                detail: detail.map(str::to_owned),
+                recommended: false,
+            }).collect(),
+            multiple,
+            allow_custom,
+            armed: true,
+            focused: false,
+            cursor: 0,
+            selected: BTreeSet::new(),
+            has_draft: false,
+        }
+    }
+
     #[test]
     fn option_rows_wrap_exactly_when_the_drawn_text_would_overflow() {
         let pal = Palette2026::for_mode(ThemeMode::Light);
-        let size = TypeRole::Ui.metrics().size;
+        let (ui, meta) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
         let (card_x, card_w) = (0.0, 600.0);
         for (multiple, can_hover) in [(false, false), (false, true), (true, false), (true, true)] {
             let span = OptionTextSpan::new(card_x + CARD_PAD_X, card_w - 2.0 * CARD_PAD_X, multiple, can_hover);
@@ -729,26 +629,9 @@ mod tests {
             for (extra, wraps) in [(0.0, false), (1.0, true)] {
                 let case = format!("multiple={multiple} keycap={can_hover} extra={extra}");
                 let mut measurer = CachedTextMeasurer::new();
-                measurer.insert_width("Label", size, false, FontWeight::Regular, 100.0);
-                measurer.insert_width("Detail", size, false, FontWeight::Regular, avail - 108.0 + extra);
-                let data = AskCardData {
-                    call_node_id: 1,
-                    fingerprint: "fp".to_owned(),
-                    question: "Pick one".to_owned(),
-                    options: vec![AskUserOption {
-                        id: "a".to_owned(),
-                        label: "Label".to_owned(),
-                        detail: Some("Detail".to_owned()),
-                        recommended: false,
-                    }],
-                    multiple,
-                    allow_custom: false,
-                    armed: true,
-                    focused: false,
-                    cursor: 0,
-                    selected: BTreeSet::new(),
-                    has_draft: false,
-                };
+                measurer.insert_width("Label", ui.size, false, FontWeight::Regular, 100.0);
+                measurer.insert_width("Detail", meta.size, false, FontWeight::Regular, avail - 108.0 + extra);
+                let data = ask(vec![("Label", Some("Detail"))], multiple, false);
                 let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
                 let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, can_hover);
                 let frame = scene.finish();
@@ -756,56 +639,95 @@ mod tests {
                 let (detail_x, detail_y, detail) = text_at(&frame, "Deta").expect("detail");
                 assert_eq!(label_x, span.tx, "{case}: label starts at the measured text edge");
                 assert_eq!(detail, "Detail", "{case}: the detail is never cut");
-                let row_h = if wraps { 50.0 } else { 32.0 };
-                let header_h = 22.0 + TypeRole::Title.metrics().line_height;
-                let submit_h = if multiple { 12.0 + 28.0 } else { 0.0 };
-                assert_eq!(card_h, header_h + 2.0 + row_h + submit_h + 12.0, "{case}: card height");
+                let row_h = if wraps { option_row::two_line_height(false) } else { option_row::single_line_height(false) };
+                let title_bottom = CARD_PAD_Y + TypeRole::Title.metrics().line_height;
+                let submit_h = if multiple { OPTIONS_GAP_Y + crate::ui::button::ButtonSize::Regular.height() } else { 0.0 };
+                assert_eq!(card_h, title_bottom + OPTIONS_GAP_Y + row_h + submit_h + CARD_PAD_Y, "{case}: card height");
                 if wraps {
-                    assert_eq!((detail_x, detail_y > label_y), (span.tx, true), "{case}: detail on the second line");
+                    assert_eq!((detail_x, detail_y), (span.tx, label_y + ui.line_height + 2.0), "{case}: detail on the second line");
                 } else {
-                    assert_eq!((detail_x, detail_y), (span.tx + 108.0, label_y), "{case}: detail beside the label");
+                    assert_eq!((detail_x, detail_y + meta.line_height * 0.5), (span.tx + 108.0, label_y + ui.line_height * 0.5),
+                        "{case}: detail beside the label, on its center line");
                 }
             }
         }
     }
 
     #[test]
+    fn premeasured_card_height_matches_the_drawn_rows_and_submit() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::new();
+        let long = "Keep the current branch and replay every pending step against the new base";
+        for (touch, multiple, custom) in [(false, false, false), (false, true, true), (true, false, true), (true, true, false)] {
+            let case = format!("touch={touch} multiple={multiple} other={custom}");
+            let mut data = ask(vec![("Short", None), ("Rebase", Some(long)), ("Merge", Some("fast"))], multiple, custom);
+            data.selected.insert("Short".to_owned());
+            let mut scene = SceneBuilder::new(800.0, 900.0, 1.0);
+            let card_h = render_ask_card(&mut scene, &pal, &measurer, &data, 0.0, 0.0, 420.0, touch, !touch);
+            let frame = scene.finish();
+            let rows: Vec<Rect> = frame.hit_regions.iter()
+                .filter(|h| matches!(h.action.as_str(), "ask:pick" | "ask:toggle" | "ask:other")).map(|h| h.rect).collect();
+            assert_eq!(rows.len(), 3 + usize::from(custom), "{case}");
+            assert_eq!(rows[1].h, option_row::two_line_height(touch), "{case}: the long detail wraps");
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].y - pair[0].bottom(), OPTION_GAP, "{case}");
+            }
+            let (_, question_y, _) = text_at(&frame, "Pick one").expect("question");
+            assert_eq!(rows[0].y - (question_y + TypeRole::Title.metrics().line_height), OPTIONS_GAP_Y, "{case}: question to options");
+            let last = rows.last().expect("rows").bottom();
+            let bottom = if multiple {
+                let submit = frame.hit_regions.iter().find(|h| h.action == "ask:submit").map(|h| h.rect).expect("submit");
+                let face_y = if touch { submit.y + (submit.h - crate::ui::button::ButtonSize::Regular.height()) * 0.5 } else { submit.y };
+                assert_eq!(face_y - last, OPTIONS_GAP_Y, "{case}: last option to Submit");
+                face_y + crate::ui::button::ButtonSize::Regular.height()
+            } else {
+                last
+            };
+            assert_eq!(card_h - bottom, CARD_PAD_Y, "{case}: drawn rows fill the measured card");
+        }
+    }
+
+    #[test]
+    fn skip_key_keeps_8_from_the_card_edge_and_4_from_the_question() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let mut measurer = CachedTextMeasurer::new();
+        let title = TypeRole::Title.metrics();
+        let card_w = 420.0;
+        let q_x = CARD_PAD_X + HEADER_ICON_SIZE + HEADER_ICON_GAP;
+        let room = card_w - SKIP_INSET - SKIP_SIZE - QUESTION_SKIP_GAP - q_x;
+        let mut data = ask(vec![("A", None)], false, false);
+        data.question = "Fits".to_owned();
+        measurer.insert_width("Fits", title.size, false, FontWeight::Medium, room);
+        let mut scene = SceneBuilder::new(800.0, 400.0, 1.0);
+        render_ask_card(&mut scene, &pal, &measurer, &data, 0.0, 0.0, card_w, false, true);
+        let frame = scene.finish();
+        let skip = frame.hit_regions.iter().find(|h| h.action == "ask:skip").map(|h| h.rect).expect("skip");
+        assert_eq!(card_w - skip.right(), SKIP_INSET);
+        let (qx, _, shown) = text_at(&frame, "Fits").expect("question");
+        assert_eq!(shown, "Fits", "a question exactly as wide as its room keeps one line");
+        assert_eq!(skip.x - (qx + room), QUESTION_SKIP_GAP);
+    }
+
+    #[test]
     fn short_detail_with_tight_room_and_outer_whitespace_renders_on_one_line() {
         let pal = Palette2026::for_mode(ThemeMode::Light);
-        let size = TypeRole::Ui.metrics().size;
+        let (ui, meta) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
         let (card_x, card_w) = (0.0, 400.0);
         let span = OptionTextSpan::new(card_x + CARD_PAD_X, card_w - 2.0 * CARD_PAD_X, false, true);
         let avail = span.right_limit - span.tx;
         let mut measurer = CachedTextMeasurer::new();
         // Leave exactly 12px (<= 16px) for the trimmed detail "v2", while the untrimmed string is wider.
-        measurer.insert_width("Target", size, false, FontWeight::Regular, avail - 20.0);
-        measurer.insert_width("v2", size, false, FontWeight::Regular, 12.0);
-        measurer.insert_width("  v2  ", size, false, FontWeight::Regular, 40.0);
-        let data = AskCardData {
-            call_node_id: 2,
-            fingerprint: "fp2".to_owned(),
-            question: "Pick target".to_owned(),
-            options: vec![AskUserOption {
-                id: "v2".to_owned(),
-                label: "Target".to_owned(),
-                detail: Some("  v2  ".to_owned()),
-                recommended: false,
-            }],
-            multiple: false,
-            allow_custom: false,
-            armed: true,
-            focused: false,
-            cursor: 0,
-            selected: BTreeSet::new(),
-            has_draft: false,
-        };
+        measurer.insert_width("Target", ui.size, false, FontWeight::Regular, avail - 20.0);
+        measurer.insert_width("v2", meta.size, false, FontWeight::Regular, 12.0);
+        measurer.insert_width("  v2  ", meta.size, false, FontWeight::Regular, 40.0);
+        let data = ask(vec![("Target", Some("  v2  "))], false, false);
         let mut scene = SceneBuilder::new(600.0, 400.0, 1.0);
         render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, true);
         let frame = scene.finish();
         let (_, label_y, _) = text_at(&frame, "Target").expect("label");
         let (detail_x, detail_y, detail) = text_at(&frame, "v2").expect("short detail should render");
         assert_eq!(detail, "v2");
-        assert_eq!(detail_y, label_y);
+        assert_eq!(detail_y + meta.line_height * 0.5, label_y + ui.line_height * 0.5);
         assert_eq!(detail_x, span.tx + (avail - 20.0) + 8.0);
     }
 

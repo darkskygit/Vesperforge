@@ -8,7 +8,7 @@ use crate::launchpad::{ModelResidency, draw_half_dot};
 use vf_harness_proto::session::SpeedTotals;
 use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::menu::{MENU_PAD, MENU_TEXT_X};
-use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, SWITCH_W, icon_button, preset_chip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, SWITCH_LABEL_GAP, SWITCH_W, icon_button, preset_chip};
 use crate::ui::{block_hits, hit};
 
 /// The model menu: catalog models with their residency, the selected model's efforts and the
@@ -102,13 +102,22 @@ impl ContextPopover {
     }
 }
 
-const MODEL_SLOT_W: f32 = 26.0;
+/// The model menu's column edges inside a row: the check at the menu text inset, the residency dot
+/// 8 after it, and the model name 6 after the dot. Effort names share the name column.
+const MODEL_CHECK: f32 = 14.0;
+const MODEL_DOT: f32 = 7.0;
+const MODEL_DOT_X: f32 = MENU_TEXT_X + MODEL_CHECK + 8.0;
+const MODEL_NAME_X: f32 = MODEL_DOT_X + MODEL_DOT + 6.0;
+/// Clear space between a model name and the readout or slot key after it.
+const MODEL_NAME_GAP: f32 = 12.0;
+/// The slot key at the row end and the clear space before it.
+const MODEL_SLOT_KEY: f32 = 22.0;
+const READOUT_SLOT_GAP: f32 = 4.0;
 const POPOVER_ANCHOR_GAP: f32 = 6.0;
 const POPOVER_VIEWPORT_MARGIN: f32 = 8.0;
 const DECK_CHECK_SIZE: f32 = 16.0;
 const DECK_TEXT_COL: f32 = MENU_TEXT_X + DECK_CHECK_SIZE + 8.0;
-const DECK_SWITCH_GAP: f32 = 6.0;
-const DECK_SWITCH_TAIL: f32 = MENU_TEXT_X + SWITCH_W + DECK_SWITCH_GAP;
+const DECK_SWITCH_TAIL: f32 = MENU_TEXT_X + SWITCH_W + SWITCH_LABEL_GAP;
 /// Extra horizontal slack kept so live font widths do not clip trailing details.
 const DECK_MENU_SLACK: f32 = 6.0;
 
@@ -124,7 +133,6 @@ pub(crate) fn render_model_menu(
     plates: &mut crate::ui::surface::Plates,
 ) -> (Rect, f32) {
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::mono_meta();
     let value_w = menu
         .rows
@@ -133,14 +141,16 @@ pub(crate) fn render_model_menu(
         .map(|v| measurer.measure_width(v, mono_tm.size, true))
         .fold(0.0_f32, f32::max);
     let has_slots = menu.rows.iter().any(|r| r.slot.is_some());
-    let right_cols = value_w + if value_w > 0.0 { 8.0 } else { 0.0 } + if has_slots { MODEL_SLOT_W } else { 0.0 };
+    // From the row's right edge: the slot key on the row inset, then the readout 4 before it, or
+    // the readout on the menu text inset when no row has a key.
+    let slot_span = if has_slots { MENU_PAD + MODEL_SLOT_KEY } else { 0.0 };
+    let readout_end = if has_slots { slot_span + READOUT_SLOT_GAP } else { MENU_TEXT_X };
+    let right_cols = if value_w > 0.0 { readout_end + value_w } else { slot_span };
     let widest_name = menu
         .rows
         .iter()
         .map(|r| measurer.measure_width(&r.id, ui_tm.size, false) + if r.reads_images { 18.0 } else { 0.0 })
-        .chain(menu.efforts.iter().map(|(e, _)| {
-            measurer.measure_width(e, ui_tm.size, false) + 12.0 + measurer.measure_width("effort", meta_tm.size, false) - 14.0
-        }))
+        .chain(menu.efforts.iter().map(|(e, _)| measurer.measure_width(e, ui_tm.size, false)))
         .fold(0.0_f32, f32::max);
     let footer = menu.wired.map(|(used, limit)| {
         format!(
@@ -150,7 +160,7 @@ pub(crate) fn render_model_menu(
         )
     });
     let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true) + 8.0);
-    let w = (44.0 + widest_name + 12.0 + right_cols + 8.0).max(footer_w + 8.0).clamp(180.0, 360.0);
+    let w = (MODEL_NAME_X + widest_name + MODEL_NAME_GAP + right_cols + 2.0 * MENU_PAD).max(footer_w + 8.0).clamp(180.0, 360.0);
     let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
     let row_h = crate::menu::menu_row_height(touch);
     let h = 2.0 * MENU_PAD + row_h * n.max(1) as f32;
@@ -165,15 +175,12 @@ pub(crate) fn render_model_menu(
 
     if max_scroll > 0.0 { scene.push_clip(r); }
     let mut y = r.y + MENU_PAD - scroll.clamp(0.0, max_scroll);
-    let check_size = 14.0;
-    let slot_size = 22.0;
-    let dot_size = 7.0;
     let img_size = 12.0;
     for row in &menu.rows {
         let rr = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, row_h);
         let cy = rr.y + row_h * 0.5;
         let row_id = format!("composer:select_model:{}", row.id);
-        let slot_r = Rect::new(rr.right() - MENU_PAD - slot_size, cy - slot_size * 0.5, slot_size, slot_size);
+        let slot_r = Rect::new(rr.right() - MENU_PAD - MODEL_SLOT_KEY, cy - MODEL_SLOT_KEY * 0.5, MODEL_SLOT_KEY, MODEL_SLOT_KEY);
         let (slot_action, slot_icon, slot_label) = match row.slot {
             Some(ModelSlot::Unload { .. }) => ("composer:evict_model", IconId::Unload, "Unload"),
             _ => ("composer:warm_model", IconId::Chip, "Preload"),
@@ -185,27 +192,27 @@ pub(crate) fn render_model_menu(
         let hover = row_hover.max(slot_hover);
         crate::menu::menu_row(scene, pal, rr, &row_id, false, hover);
         if row.checked {
-            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - check_size * 0.5, check_size, check_size), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - MODEL_CHECK * 0.5, MODEL_CHECK, MODEL_CHECK), pal.fg1, ICON_STROKE);
         }
-        let dot_r = dot_size * 0.5;
-        let dot_cx = rr.x + 30.0 + dot_r;
+        let dot_r = MODEL_DOT * 0.5;
+        let dot = Rect::new(rr.x + MODEL_DOT_X, cy - dot_r, MODEL_DOT, MODEL_DOT);
         match &row.residency {
-            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - dot_r, dot_size, dot_size), pal.green, crate::tokens::capsule_radius(dot_size)),
-            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, dot_r, pal.activity),
-            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - dot_r, dot_size, dot_size), pal.fg3, 1.3, crate::tokens::capsule_radius(dot_size), false),
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot, pal.green, crate::tokens::capsule_radius(MODEL_DOT)),
+            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot.x + dot_r, cy, dot_r, pal.activity),
+            Some(ModelResidency::Cold) => scene.stroke_rect(dot, pal.fg3, 1.3, crate::tokens::capsule_radius(MODEL_DOT), false),
             None => {}
         }
-        let name_x = rr.x + 44.0;
-        let right_edge = rr.right() - MENU_PAD - right_cols;
+        let name_x = rr.x + MODEL_NAME_X;
         let img_w = if row.reads_images { 6.0 + img_size } else { 0.0 };
-        let name = truncate_end(measurer, &row.id, ui_tm.size, false, (right_edge - 8.0 - img_w - name_x).max(24.0));
-        scene.text(name_x, cy - ui_tm.line_height * 0.5, &name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        let name_w = (rr.right() - right_cols - MODEL_NAME_GAP - img_w - name_x).max(24.0);
+        let name = truncate_end(measurer, &row.id, ui_tm.size, false, name_w);
+        crate::ui::label(scene, name_x, cy - ui_tm.line_height * 0.5, &name, pal.fg1, ui_tm, FontWeight::Regular, name_w);
         if row.reads_images {
             let ix = name_x + measurer.measure_width(&name, ui_tm.size, false) + 6.0;
             scene.icon(IconId::Image, Rect::new(ix, cy - img_size * 0.5, img_size, img_size), pal.fg3, ICON_STROKE);
         }
         if let Some(value) = &row.value {
-            let vx = rr.right() - MENU_PAD - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
+            let vx = rr.right() - readout_end;
             let vw = measurer.measure_width(value, mono_tm.size, true);
             let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.activity } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
@@ -233,9 +240,10 @@ pub(crate) fn render_model_menu(
         let id = format!("composer:select_effort:{effort}");
         crate::menu::menu_row_hover(scene, pal, rr, &id);
         if *chosen {
-            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - check_size * 0.5, check_size, check_size), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - MODEL_CHECK * 0.5, MODEL_CHECK, MODEL_CHECK), pal.fg1, ICON_STROKE);
         }
-        scene.text(rr.x + 44.0, cy - ui_tm.line_height * 0.5, effort, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        crate::ui::label(scene, rr.x + MODEL_NAME_X, cy - ui_tm.line_height * 0.5, effort, pal.fg1, ui_tm, FontWeight::Regular,
+            rr.w - MODEL_NAME_X - MENU_TEXT_X);
         hit(scene, rr, "composer:select_effort", effort.clone());
         y += row_h;
     }
@@ -654,6 +662,46 @@ mod tests {
     use super::*;
     use vf_gpui::scene::DrawCommand;
     use vf_gpui::text::CachedTextMeasurer;
+
+    #[test]
+    fn model_row_keeps_6_from_dot_to_name_and_4_from_readout_to_slot_key() {
+        let pal = Palette2026::light();
+        let mut measurer = CachedTextMeasurer::new();
+        let ui = TypeRole::Ui.metrics();
+        let mono = TypeRole::mono_meta();
+        measurer.insert_width("qwen-27b", ui.size, false, FontWeight::Regular, 60.0);
+        measurer.insert_width("18.2 GB", mono.size, true, FontWeight::Regular, 42.0);
+        measurer.insert_width("high", ui.size, false, FontWeight::Regular, 24.0);
+        let menu = ModelMenu {
+            rows: vec![ModelMenuRow {
+                id: "qwen-27b".to_owned(), checked: true,
+                residency: Some(ModelResidency::Hot { context_label: String::new() }),
+                reads_images: false, value: Some("18.2 GB".to_owned()), slot: Some(ModelSlot::Unload { blocked: None }),
+            }],
+            efforts: vec![("high".to_owned(), true)],
+            wired: None,
+        };
+        let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
+        scene.set_interaction(std::collections::BTreeMap::from([(
+            "composer:select_model:qwen-27b".to_owned(),
+            vf_gpui::input::ControlMotion { hover: 1.0, ..Default::default() },
+        )]));
+        let mut plates = crate::ui::surface::Plates::default();
+        render_model_menu(&mut scene, &pal, &measurer, Rect::new(100.0, 500.0, 120.0, 28.0), &menu, 0.0, false, &mut plates);
+        let frame = scene.finish();
+        let text_x = |needle: &str| frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { x, text, .. } if text == needle => Some(*x),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no {needle}"));
+        let dot = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.w == MODEL_DOT && rect.h == MODEL_DOT => Some(*rect),
+            _ => None,
+        }).expect("residency dot");
+        assert_eq!(text_x("qwen-27b") - dot.right(), 6.0, "dot to name");
+        assert_eq!(text_x("high"), text_x("qwen-27b"), "efforts share the name column");
+        let slot = frame.hit_regions.iter().find(|h| h.action == "composer:evict_model").map(|h| h.rect).expect("slot key");
+        assert_eq!(slot.x - (text_x("18.2 GB") + 42.0), 4.0, "readout to slot key");
+    }
 
     #[test]
     fn hand_off_row_shares_one_line_and_centers_each_preset() {

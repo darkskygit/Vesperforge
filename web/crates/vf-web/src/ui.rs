@@ -9,6 +9,7 @@ pub mod menu;
 pub(crate) mod chip;
 pub(crate) mod dialog;
 pub(crate) mod input;
+pub(crate) mod option_row;
 pub(crate) mod media;
 pub(crate) mod row;
 pub(crate) mod status;

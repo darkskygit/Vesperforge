@@ -10,7 +10,7 @@ use vf_harness_proto::tree::NodeKind;
 use crate::app::VfWebApp;
 use crate::bridge::tree;
 use crate::ui::{
-    ButtonHit, ButtonKind, ButtonSpec, ControlSurface, KEYCAP_H, Keycaps, SWITCH_W, block_hits,
+    ButtonHit, ButtonKind, ButtonSpec, ControlSurface, KEYCAP_H, Keycaps, SWITCH_LABEL_GAP, SWITCH_W, block_hits,
     format_clock, hit, hit_styled, match_label, match_spans, segmented_for_pointer,
     segmented_width_for_pointer, switch,
 };
@@ -21,14 +21,26 @@ const HEADER_ROW_H: f32 = 48.0;
 const NODE_ICON_SIZE: f32 = 12.0;
 /// Clear space between the widest node icon edge and the row title.
 const NODE_ICON_GAP: f32 = 6.0;
-/// Clear space between a row title and the time or hidden count to its right.
+/// Clear space between a row title, its time or hidden count, and whatever sits to their right.
 const TITLE_READOUT_GAP: f32 = 8.0;
+/// Clear space between two chips of a row.
+const CHIP_GAP: f32 = 4.0;
+/// Clear space between the filter and the close key's target.
+const FILTER_CLOSE_GAP: f32 = 8.0;
+/// Clear space between the label field's spinner and the field's right edge.
+const SPINNER_INSET: f32 = 4.0;
+const SPINNER_R: f32 = 5.0;
+/// Clear space between the two long-press keys.
+const TOUCH_MENU_GAP: f32 = 4.0;
 /// Clear space between a line of text and the full width button under it in the stacked footer.
 const STACKED_BUTTON_GAP: f32 = 8.0;
+/// Height of a sheet's filter band under its search row.
+const SHEET_FILTER_BAND: f32 = 40.0;
 /// A stage narrower than this gets a sheet that fills it and stacks its header and footer.
 const STACK_BELOW: f32 = 560.0;
-/// Inset of the footer content from each panel edge.
-const FOOTER_PAD: f32 = 12.0;
+/// Text in the panel starts and ends this far in from each side: search icon, empty and error
+/// text, row content, the close key and the footer.
+const PANEL_INSET: f32 = 16.0;
 /// Clear space between the turns line and the switches on a one row footer.
 const FOOTER_TEXT_GAP: f32 = 8.0;
 /// Slots of the switches on a one row footer. A switch draws 4 narrower than its slot.
@@ -120,7 +132,8 @@ pub(crate) fn render(
     let row_h = pointer_size(30.0, touch);
     let stacked_switch_h = pointer_size(32.0, touch);
     let stacked_btn_h = pointer_size(crate::ui::button::ButtonSize::Regular.height(), touch);
-    let header_h = if sheet { 88.0 } else { HEADER_ROW_H };
+    // A sheet gives its filter a band under the search row, tall enough for the filter's target.
+    let header_h = if sheet { HEADER_ROW_H + pointer_size(SHEET_FILTER_BAND, touch) } else { HEADER_ROW_H };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
     let stale = panel.previewing || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
@@ -166,7 +179,7 @@ pub(crate) fn render(
     }
     block_hits(scene, rect, "nav:panel");
     scene.push_clip(rect);
-    let search_x = 16.0;
+    let search_x = PANEL_INSET;
     let search_icon = 12.0;
     crate::palette::draw_search_icon(
         scene,
@@ -183,9 +196,11 @@ pub(crate) fn render(
     hit(scene, close, "nav:close", "button");
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
     let tabs_w = segmented_width_for_pointer(&measurer, &tabs.map(|(label, _)| label), touch);
-    let tabs_right = if sheet { x + 12.0 + tabs_w } else { close.x - 10.0 };
+    let tabs_right = if sheet { x + PANEL_INSET + tabs_w } else { close.x - FILTER_CLOSE_GAP };
     let surface = if sheet { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
-    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if sheet { 66.0 } else { HEADER_ROW_H * 0.5 },
+    // A sheet centers its filter between the header row and the header's bottom line.
+    let tabs_cy = if sheet { HEADER_ROW_H + (header_h - HEADER_ROW_H) * 0.5 } else { HEADER_ROW_H * 0.5 };
+    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + tabs_cy,
         &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
         let end = if sheet { close.x } else { tabs_right - tabs_w };
@@ -199,12 +214,17 @@ pub(crate) fn render(
     let body_y = top + header_h + error_h;
     scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, HAIRLINE);
     if let Some(error) = &panel.error {
-        text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0);
-        let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
+        let strip = Rect::new(x, top + header_h, width, error_h);
+        // Retry is a link key whose text ends on the panel's right text edge.
+        let mut text_right = strip.right() - PANEL_INSET;
         if panel.label.is_none() {
-            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.link, 48.0);
-            hit(scene, retry, "nav:retry", "");
+            let retry = ButtonSpec::new(ButtonKind::Ghost.style().compact().link_ink(), "Retry");
+            let face = text_edge_face(&measurer, &retry, text_right, strip, false);
+            retry.render(scene, pal, &measurer, face, Some(ButtonHit { target: Some(face), ..ButtonHit::new("nav:retry", "") }));
+            text_right = face.x + ghost_pad(&measurer, &retry) - TITLE_READOUT_GAP;
         }
+        let ui_lh = TypeRole::Ui.metrics().line_height;
+        text(scene, strip.x + PANEL_INSET, strip.y + (error_h - ui_lh) * 0.5, error, pal.fg2, text_right - strip.x - PANEL_INSET);
     }
     let body = Rect::new(x, body_y, width, (rect.bottom() - body_y - footer_h - menu_h).max(0.0));
     block_hits(scene, body, "nav:list");
@@ -218,7 +238,7 @@ pub(crate) fn render(
     scene.push_clip(body);
     if rows.is_empty() {
         let status = if panel.loading { "Loading tree…" } else if panel.query.is_empty() && panel.filter == 0 { "No turns yet" } else { "No matches" };
-        text(scene, x + 16.0, body.y + 8.0, status, pal.fg3, width - 32.0);
+        text(scene, x + PANEL_INSET, body.y + 8.0, status, pal.fg3, width - 2.0 * PANEL_INSET);
     }
     let first = (scroll / row_h).floor() as usize;
     let count = (body.h / row_h).ceil() as usize + 1;
@@ -283,28 +303,28 @@ pub(crate) fn render(
             hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
         let ui_lh = TypeRole::Ui.metrics().line_height;
-        let mut right = r.right() - 8.0;
-        let mut title_gap = 0.0;
+        let meta_tm = TypeRole::Meta.metrics();
+        let mut cluster = RightCluster { left: rect.right() - PANEL_INSET, last_chip: None };
         let tx = nx + NODE_ICON_SIZE * 0.5 + NODE_ICON_GAP;
         if let Some(label) = panel.label.as_ref().filter(|_| selected) {
-            let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
+            let w = 160.0_f32.min((cluster.edge(false) - tx - 30.0).max(44.0));
             let input_h = 24.0;
-            let input = Rect::new(right - w, cy - input_h * 0.5, w, input_h);
+            let input = Rect::new(cluster.take(w, false), cy - input_h * 0.5, w, input_h);
             crate::ui::input::text_field(scene, pal, input, panel.error.is_some());
-            let mut field = input.inset(3.0, (input_h - ui_lh) * 0.5);
+            let mut field = input.inset(crate::ui::input::FIELD_TEXT_INSET, (input_h - ui_lh) * 0.5);
             if touch {
                 field.y = r.y;
                 field.h = row_h;
             }
             if saving {
                 let angle = if app.reduced_motion { -90.0 } else { (app.now_ms % 900) as f32 * 0.4 - 90.0 };
-                scene.arc(input.right() - 10.0, cy, 5.0, angle, 250.0, pal.fg3, 1.5);
-                field.w -= 14.0;
+                let spinner_left = input.right() - SPINNER_INSET - 2.0 * SPINNER_R;
+                scene.arc(spinner_left + SPINNER_R, cy, SPINNER_R, angle, 250.0, pal.fg3, 1.5);
+                field.w = (spinner_left - SPINNER_INSET - field.x).max(0.0);
             }
             let mut anchor = DomAnchor::ephemeral_input("vf-tree-label", "tree-label", motion.rect(field), "", label);
             anchor.inert = !motion.open;
             scene.push_anchor(anchor);
-            right = input.x - 5.0;
         } else {
             let branch = row.branch.as_ref()
                 .map(|(name, active)| (name.as_str(), *active || row.current, TypeRole::mono_meta()))
@@ -313,26 +333,24 @@ pub(crate) fn render(
             for (value, emphasized, tm) in branch.into_iter()
                 .chain(row.label.as_deref().map(|s| (s, false, TypeRole::Meta.metrics())))
             {
-                let max_w = 160.0_f32.min((right - tx) * 0.42);
+                let max_w = 160.0_f32.min((cluster.edge(true) - tx) * 0.42);
                 if max_w < 20.0 { continue; }
                 let (value, w) = chip_text(&measurer, value, max_w, tm);
-                right -= w;
-                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - chip_h * 0.5, w, chip_h), &value, emphasized, tm);
-                right -= 5.0;
+                let chip_x = cluster.take(w, true);
+                crate::ui::chip::value_chip(scene, pal, Rect::new(chip_x, cy - chip_h * 0.5, w, chip_h), &value, emphasized, tm);
             }
             if selected && !sheet && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
-                right -= 45.0;
-                meta_text(scene, right, cy - ui_lh * 0.5, &time, pal.fg3, 42.0);
-                title_gap = TITLE_READOUT_GAP;
+                let w = measurer.measure_width(&time, meta_tm.size, meta_tm.mono);
+                meta_text(scene, cluster.take(w, false), cy - ui_lh * 0.5, &time, pal.fg3, w);
             }
         }
         if row.hidden > 0 {
-            right -= 28.0;
-            meta_text(scene, right, cy - ui_lh * 0.5, &format!("+{}", row.hidden), pal.fg3, 28.0);
-            title_gap = TITLE_READOUT_GAP;
+            let hidden = format!("+{}", row.hidden);
+            let w = measurer.measure_width(&hidden, meta_tm.size, meta_tm.mono);
+            meta_text(scene, cluster.take(w, false), cy - ui_lh * 0.5, &hidden, pal.fg3, w);
         }
-        let width = (right - title_gap - tx).max(0.0);
+        let width = (cluster.title_right() - tx).max(0.0);
         let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, width);
         let query = panel.query.trim().to_lowercase();
         let mut indices = Vec::new();
@@ -358,11 +376,19 @@ pub(crate) fn render(
     }
     scene.pop_clip();
     if panel.touch_menu {
-        let ui_lh = TypeRole::Ui.metrics().line_height;
-        for (i, (action, label)) in [("nav:label", "Label"), ("nav:details", "Details")].into_iter().enumerate() {
-            let r = Rect::new(x + 12.0 + i as f32 * 86.0, body.bottom(), 84.0, TOUCH_TARGET);
-            text(scene, r.x + 10.0, r.y + (r.h - ui_lh) * 0.5, label, pal.fg1, 72.0);
-            hit(scene, r, action, panel.selected.unwrap_or_default().to_string());
+        // Ghost keys: the first one's text starts on the panel's left text edge.
+        let mut face_x = None;
+        for (action, label) in [("nav:label", "Label"), ("nav:details", "Details")] {
+            let key = ButtonSpec::new(ButtonKind::Ghost.style(), label).ink(pal.fg1);
+            let menu_row = Rect::new(x, body.bottom(), width, TOUCH_TARGET);
+            let face = match face_x {
+                None => text_edge_face(&measurer, &key, x + PANEL_INSET, menu_row, true),
+                Some(left) => Rect { x: left, w: key.width(&measurer), ..menu_row },
+            };
+            let target = Rect { w: face.w.max(TOUCH_TARGET), ..face };
+            key.render(scene, pal, &measurer, face,
+                Some(ButtonHit { target: Some(target), ..ButtonHit::new(action, panel.selected.unwrap_or_default().to_string()) }));
+            face_x = Some(face.right() + TOUCH_MENU_GAP);
         }
     }
     if let Some(parts) = parts {
@@ -373,20 +399,20 @@ pub(crate) fn render(
         let footer_row_h = 40.0;
         let ui_lh = TypeRole::Ui.metrics().line_height;
         let button = if stacked {
-            Rect::new(x + FOOTER_PAD, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * FOOTER_PAD, stacked_btn_h)
+            Rect::new(x + PANEL_INSET, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * PANEL_INSET, stacked_btn_h)
         } else {
             let btn_h = crate::ui::button::ButtonSize::Regular.height();
             let btn_w = commit_btn.width(&measurer);
-            Rect::new(rect.right() - FOOTER_PAD - btn_w, top + (footer_row_h - btn_h) * 0.5, btn_w, btn_h)
+            Rect::new(rect.right() - PANEL_INSET - btn_w, top + (footer_row_h - btn_h) * 0.5, btn_w, btn_h)
         };
         let mut control_y = top + if stacked { 28.0 } else { 0.0 };
         let need = parts.switches_w();
-        let left_w = if stacked { width - 2.0 * FOOTER_PAD } else { (button.x - x - FOOTER_PAD - FOOTER_TEXT_GAP - need).max(24.0) };
+        let left_w = if stacked { width - 2.0 * PANEL_INSET } else { (button.x - x - PANEL_INSET - FOOTER_TEXT_GAP - need).max(24.0) };
         let turns = truncate_end(&measurer, &parts.turns, TypeRole::Ui.metrics().size, false, left_w);
-        text(scene, x + FOOTER_PAD, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
-        let mut control_x = if stacked { x + FOOTER_PAD } else { button.x - need };
+        text(scene, x + PANEL_INSET, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
+        let mut control_x = if stacked { x + PANEL_INSET } else { button.x - need };
         if let Some((label, slot)) = parts.restore.as_ref() {
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * FOOTER_PAD } else { slot - SLOT_GAP },
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * PANEL_INSET } else { slot - SLOT_GAP },
                 if stacked { stacked_switch_h } else { footer_row_h }), "nav:restore", label, panel.restore_files, parts.conflict, alpha);
             if stacked { control_y += stacked_switch_h; } else { control_x += slot; }
         }
@@ -396,8 +422,8 @@ pub(crate) fn render(
         }
         if other_files {
             let note_y = button.y - STACKED_BUTTON_GAP - ui_lh;
-            text(scene, x + FOOTER_PAD, if stacked { note_y } else { top + 38.0 },
-                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * FOOTER_PAD);
+            text(scene, x + PANEL_INSET, if stacked { note_y } else { top + 38.0 },
+                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * PANEL_INSET);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
@@ -423,12 +449,43 @@ fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, 
     hit(scene, r, action, "");
 }
 
-const SWITCH_LABEL_GAP: f32 = 5.0;
 const WARN_ICON: f32 = 12.0;
 
 /// Where a switch label starts, measured from the switch's left edge.
 fn toggle_label_x(conflict: bool) -> f32 {
     SWITCH_W + SWITCH_LABEL_GAP + if conflict { WARN_ICON + 4.0 } else { 0.0 }
+}
+
+/// A row's right side, laid out from the panel's right text edge leftward. Two chips keep
+/// `CHIP_GAP` between them. Every other neighbour, the title included, keeps `TITLE_READOUT_GAP`.
+struct RightCluster {
+    /// Left edge of the leftmost item placed so far, or the text edge before any.
+    left: f32,
+    /// Whether that item is a chip. `None` before any item.
+    last_chip: Option<bool>,
+}
+
+impl RightCluster {
+    /// Right edge of the next item.
+    fn edge(&self, chip: bool) -> f32 {
+        self.left - match self.last_chip {
+            None => 0.0,
+            Some(true) if chip => CHIP_GAP,
+            Some(_) => TITLE_READOUT_GAP,
+        }
+    }
+
+    /// Places an item `w` wide and returns its left edge.
+    fn take(&mut self, w: f32, chip: bool) -> f32 {
+        self.left = self.edge(chip) - w;
+        self.last_chip = Some(chip);
+        self.left
+    }
+
+    /// Where the title must end.
+    fn title_right(&self) -> f32 {
+        self.edge(false)
+    }
 }
 
 /// The footer's words, decided before its layout so the layout can measure them.
@@ -480,10 +537,22 @@ fn footer_row_fits(measurer: &dyn TextMeasurer, width: f32, parts: &FooterParts,
     let tm = TypeRole::Ui.metrics();
     let measure = |value: &str| measurer.measure_width(value, tm.size, tm.mono);
     let label_fits = |label: &str, slot: f32, conflict: bool| toggle_label_x(conflict) + measure(label) <= slot - SLOT_GAP;
-    let turns_w = width - 2.0 * FOOTER_PAD - button_w - FOOTER_TEXT_GAP - parts.switches_w();
+    let turns_w = width - 2.0 * PANEL_INSET - button_w - FOOTER_TEXT_GAP - parts.switches_w();
     measure(&parts.turns) <= turns_w
         && parts.restore.as_ref().is_none_or(|(label, slot)| label_fits(label, *slot, parts.conflict))
         && (!parts.summary || label_fits(SUMMARY_LABEL, SUMMARY_SLOT_W, false))
+}
+
+/// The padding a ghost key keeps around its text, read from the key's own layout.
+fn ghost_pad(measurer: &dyn TextMeasurer, spec: &ButtonSpec<'_>) -> f32 {
+    ButtonSpec { text: "", ..*spec }.width(measurer) * 0.5
+}
+
+/// A ghost key in `row` whose text starts (`left`) or ends on `edge`. The face keeps its padding
+/// outside the edge, so the text lines up with the text around it.
+fn text_edge_face(measurer: &dyn TextMeasurer, spec: &ButtonSpec<'_>, edge: f32, row: Rect, left: bool) -> Rect {
+    let (w, pad) = (spec.width(measurer), ghost_pad(measurer, spec));
+    Rect::new(if left { edge - pad } else { edge + pad - w }, row.y, w, row.h)
 }
 
 fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32, tm: TypeMetrics) -> (String, f32) {
@@ -511,6 +580,23 @@ mod tests {
         let mut measurer = vf_gpui::text::CachedTextMeasurer::new();
         measurer.insert_width("发布确认", 11.0, false, FontWeight::Regular, 44.0);
         assert_eq!(chip_text(&measurer, "发布确认", 52.0, TypeRole::Meta.metrics()), ("发布确认".to_owned(), 52.0));
+    }
+
+    #[test]
+    fn right_cluster_keeps_4_between_chips_and_8_beside_everything_else() {
+        // Items placed right to left as (width, chip), then where each lands and where the title ends.
+        for (items, lefts, title_right) in [
+            (vec![], vec![], 100.0),
+            (vec![(20.0, true)], vec![80.0], 72.0),
+            (vec![(20.0, true), (10.0, true)], vec![80.0, 66.0], 58.0),
+            (vec![(20.0, true), (30.0, false)], vec![80.0, 42.0], 34.0),
+            (vec![(30.0, false), (12.0, false)], vec![70.0, 50.0], 42.0),
+        ] {
+            let mut cluster = RightCluster { left: 100.0, last_chip: None };
+            let placed: Vec<f32> = items.iter().map(|&(w, chip)| cluster.take(w, chip)).collect();
+            assert_eq!(placed, lefts, "{items:?}");
+            assert_eq!(cluster.title_right(), title_right, "{items:?}");
+        }
     }
 
     #[test]
@@ -622,7 +708,7 @@ mod geometry_tests {
         let panel = hit(&closed, "nav:panel");
         assert_eq!((panel.x, panel.w), (40.0, 720.0));
         let commit = hit(&closed, "nav:commit");
-        assert!(commit.right() == panel.right() - 12.0 && commit.w < panel.w * 0.5, "a 720 panel keeps one footer row");
+        assert!(commit.right() == panel.right() - PANEL_INSET && commit.w < panel.w * 0.5, "a 720 panel keeps one footer row");
     }
 
     fn has_text(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> bool {
@@ -640,7 +726,7 @@ mod geometry_tests {
         let panel = hit(&frame, "nav:panel");
         assert_eq!(panel.w, 520.0, "the rail docks at 800");
         let commit = hit(&frame, "nav:commit");
-        assert!(commit.w < panel.w * 0.5 && commit.right() == panel.right() - FOOTER_PAD, "one footer row: {commit:?}");
+        assert!(commit.w < panel.w * 0.5 && commit.right() == panel.right() - PANEL_INSET, "one footer row: {commit:?}");
         assert!(has_text(&frame, "Rewind ↵") && has_text(&frame, "Leaves 1 turn"));
         // The note on other line files sits under the one row, as on a 720 panel.
         let note = text_y(&frame, "Files from the other line are not reapplied.");
@@ -652,7 +738,7 @@ mod geometry_tests {
         preview.conflicted_files = 1;
         let crowded = docked_frame(&mut app);
         let panel = hit(&crowded, "nav:panel");
-        assert_eq!(hit(&crowded, "nav:commit").w, panel.w - 2.0 * FOOTER_PAD, "a crowded footer stacks");
+        assert_eq!(hit(&crowded, "nav:commit").w, panel.w - 2.0 * PANEL_INSET, "a crowded footer stacks");
         assert!(has_text(&crowded, "Rewind ↵"), "a pointer that hovers keeps the return key on a stacked footer");
 
         app.set_input_modality(crate::state::InputModality { can_hover: false, ..app.modality });
@@ -712,6 +798,164 @@ mod geometry_tests {
         let expected_w = ButtonSpec::new(ButtonKind::Primary.style(), "Rewind ↵").width(&measurer);
         assert!((button.w - expected_w).abs() < 0.01, "commit width {} != {expected_w}", button.w);
         let _ = app;
+    }
+
+    fn tree_app(scene: &str, touch: bool) -> VfWebApp {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        if touch {
+            app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+        }
+        app.load_demo_state(scene);
+        app
+    }
+
+    fn frame_of(app: &mut VfWebApp, vw: f32, vh: f32) -> vf_gpui::scene::SceneFrame {
+        let _ = app.render_frame(vw, vh, 2.0);
+        app.render_frame(vw, vh, 2.0).scene
+    }
+
+    fn text_at(frame: &vf_gpui::scene::SceneFrame, needle: &str) -> (f32, f32, Option<f32>) {
+        frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, max_width, .. } if text == needle => Some((*x, *y, *max_width)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no text {needle}"))
+    }
+
+    #[test]
+    fn panel_text_keeps_16_from_each_side() {
+        let ui = TypeRole::Ui.metrics();
+        for (scene, vw, vh, touch) in [
+            ("tree-rewind-plain", 1440.0, 900.0, false),
+            ("tree-rewind-plain", 800.0, 900.0, false),
+            ("tree-rewind-plain", 390.0, 844.0, true),
+        ] {
+            let case = format!("{scene} {vw} touch={touch}");
+            let mut app = tree_app(scene, touch);
+            let frame = frame_of(&mut app, vw, vh);
+            let panel = hit(&frame, "nav:panel");
+            let (left, right) = (panel.x + PANEL_INSET, panel.right() - PANEL_INSET);
+            // The footer: the turns line starts on the left edge and the commit button ends on the right.
+            assert_eq!(text_at(&frame, "Leaves 1 turn").0, left, "{case}: turns line");
+            let commit = hit(&frame, "nav:commit");
+            assert_eq!(commit.right(), right, "{case}: commit");
+            if commit.w > panel.w * 0.5 { assert_eq!(commit.x, left, "{case}: stacked commit"); }
+            // The close key: the esc keycap, or the X key, centers in a target whose visible face ends on the edge.
+            if !touch {
+                // The keycap centers its label, so the label's box is the keycap's face.
+                let (center, _, cap_w) = text_at(&frame, "esc");
+                let cap_right = center + cap_w.expect("keycap width") * 0.5;
+                assert!((cap_right - right).abs() <= 0.5, "{case}: esc ends at {cap_right} not {right}");
+            }
+
+            // The load error strip: text on the left edge, Retry's text ending on the right edge, 8 apart.
+            app.tree_nav.open.as_mut().expect("panel").error = Some("Could not load the tree".to_owned());
+            let frame = frame_of(&mut app, vw, vh);
+            let (error_x, _, error_w) = text_at(&frame, "Could not load the tree");
+            let (retry_x, _, _) = text_at(&frame, "Retry");
+            let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            let retry_w = measurer.measure_width("Retry", ui.size, false);
+            assert_eq!(error_x, left, "{case}: error text");
+            assert!((retry_x + retry_w - right).abs() <= 0.5, "{case}: Retry ends at {} not {right}", retry_x + retry_w);
+            assert!((retry_x - (error_x + error_w.expect("error width")) - TITLE_READOUT_GAP).abs() <= 0.5, "{case}: error to Retry");
+        }
+    }
+
+    #[test]
+    fn empty_list_status_starts_on_the_left_text_edge() {
+        let mut app = tree_app("tree-rewind-plain", false);
+        app.tree_nav.open.as_mut().expect("panel").query = "no such turn".to_owned();
+        let frame = frame_of(&mut app, 1440.0, 900.0);
+        let panel = hit(&frame, "nav:panel");
+        let (x, _, w) = text_at(&frame, "No matches");
+        assert_eq!((x, x + w.expect("width")), (panel.x + PANEL_INSET, panel.right() - PANEL_INSET));
+    }
+
+    #[test]
+    fn selected_row_time_ends_on_the_text_edge_or_8_before_its_chip() {
+        let mut app = tree_app("tree-long-title", false);
+        let frame = frame_of(&mut app, 1440.0, 900.0);
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let panel = hit(&frame, "nav:panel");
+        let meta = TypeRole::Meta.metrics();
+        let (time_x, time_y, time) = texts(&frame).into_iter()
+            .find(|(_, _, t)| t.len() == 5 && t.as_bytes()[2] == b':').expect("time");
+        let time_right = time_x + measurer.measure_width(&time, meta.size, meta.mono);
+        let chip = frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.h == 22.0 && rect.x > time_x && (rect.center_y() - time_y).abs() < 22.0 => Some(rect.x),
+            _ => None,
+        }).fold(f32::MAX, f32::min);
+        let neighbour = if chip < f32::MAX { chip - TITLE_READOUT_GAP } else { panel.right() - PANEL_INSET };
+        assert!((time_right - neighbour).abs() <= 0.5, "time ends at {time_right}, expected {neighbour}");
+    }
+
+    #[test]
+    fn label_field_keeps_8_from_the_title_and_its_text_inset_from_the_field() {
+        let mut app = tree_app("tree-long-title", false);
+        app.tree_nav.open.as_mut().expect("panel").label = Some("v1".to_owned());
+        let frame = frame_of(&mut app, 1440.0, 900.0);
+        let panel = hit(&frame, "nav:panel");
+        let anchor = frame.dom_anchors.iter().find(|a| a.id == "vf-tree-label").map(|a| a.rect).expect("label anchor");
+        let field = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.h == 24.0 && rect.x < anchor.x && rect.right() > anchor.right() => Some(*rect),
+            _ => None,
+        }).expect("label field");
+        assert_eq!(field.right(), panel.right() - PANEL_INSET);
+        assert_eq!(anchor.x - field.x, crate::ui::input::FIELD_TEXT_INSET);
+        let title = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::PushClip { rect } if rect.right() <= field.x && (rect.center_y() - field.center_y()).abs() < 1.0 => Some(*rect),
+            _ => None,
+        }).expect("title clip");
+        assert!((field.x - title.right() - TITLE_READOUT_GAP).abs() <= 0.5, "title clip ends at {}", title.right());
+    }
+
+    #[test]
+    fn touch_menu_keys_start_on_the_left_text_edge_4_apart() {
+        let mut app = tree_app("tree-rewind-plain", true);
+        app.tree_nav.open.as_mut().expect("panel").touch_menu = true;
+        let frame = frame_of(&mut app, 390.0, 844.0);
+        let panel = hit(&frame, "nav:panel");
+        let (label_x, _, _) = text_at(&frame, "Label");
+        assert!((label_x - (panel.x + PANEL_INSET)).abs() <= 0.5, "Label text at {label_x}");
+        let (label, details) = (hit(&frame, "nav:label"), hit(&frame, "nav:details"));
+        assert!((details.x - label.right() - TOUCH_MENU_GAP).abs() <= 0.01, "keys {label:?} {details:?}");
+        assert!(label.h >= TOUCH_TARGET && label.w >= TOUCH_TARGET && details.w >= TOUCH_TARGET);
+    }
+
+    #[test]
+    fn filter_keeps_8_from_close_and_a_sheet_centers_it_between_its_header_lines() {
+        let (_, float) = tree_frame("tree-rewind-plain", 1440.0, 900.0);
+        let close = float.hit_regions.iter().find(|h| h.action == "nav:close" && h.id != "nav:scrim").map(|h| h.rect).expect("close");
+        let filters: Vec<Rect> = float.hit_regions.iter().filter(|h| h.action == "nav:filter").map(|h| h.rect).collect();
+        let (first, last) = (filters.iter().map(|r| r.x).fold(f32::MAX, f32::min), filters.iter().map(|r| r.right()).fold(0.0, f32::max));
+        // The segmented control's own face holds its segments.
+        let face = float.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. }
+                if rect.x <= first && rect.right() >= last && rect.right() <= close.x && rect.y >= filters[0].y - 8.0 => Some(rect.right()),
+            _ => None,
+        }).fold(0.0, f32::max);
+        assert_eq!(close.x - face, FILTER_CLOSE_GAP);
+
+        let (_, sheet) = tree_frame("tree-rewind-plain", 390.0, 844.0);
+        let panel = hit(&sheet, "nav:panel");
+        let header_line = sheet.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Line { y1, y2, x1, .. } if y1 == y2 && *x1 == panel.x && *y1 > panel.y + HEADER_ROW_H => Some(*y1 + 0.5),
+            _ => None,
+        }).fold(f32::MAX, f32::min);
+        let filters: Vec<Rect> = sheet.hit_regions.iter().filter(|h| h.action == "nav:filter").map(|h| h.rect).collect();
+        assert!(!filters.is_empty());
+        // The sheet's filter face starts on the panel's left text edge.
+        let first = filters.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        let face_left = sheet.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { rect, .. } if rect.x <= first && rect.right() > first && rect.x > panel.x
+                && rect.y > panel.y + HEADER_ROW_H && rect.bottom() < header_line => Some(rect.x),
+            _ => None,
+        }).fold(f32::MAX, f32::min);
+        assert!((face_left - (panel.x + PANEL_INSET)).abs() <= 0.25, "filter face starts at {face_left}");
+        for f in filters {
+            // The hairline sits on device pixels, so allow a quarter pixel.
+            assert!((f.center_y() - (panel.y + (HEADER_ROW_H + header_line - panel.y) * 0.5)).abs() <= 0.25, "{f:?} line {header_line}");
+        }
     }
 }
 
