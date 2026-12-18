@@ -521,6 +521,91 @@ void check_decode_union() {
     std::cout << "PASS decode_union 0-ULP across all 7 codes, M={2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
 }
 
+void check_prefill_nax() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP prefill_nax (NAX unavailable)\n";
+        return;
+    }
+    constexpr int hidden = 256, inter = 256, k_topk = 6, k_experts = 16;
+    constexpr int widths[] = {5, 16, 33, 64, 128, 256};
+    constexpr TrellisCode all_codes[] = {
+        TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3,
+        TrellisCode::T3p5, TrellisCode::T4, TrellisCode::T5, TrellisCode::T6,
+    };
+    std::mt19937 rng(2402);
+    double worst_l2_decode = 0.0;
+    double worst_l2_simd = 0.0;
+    for (int ci = 0; ci < 7; ++ci) {
+        const TrellisCode gu_code = all_codes[ci];
+        const TrellisCode dn_code = all_codes[(ci + 2) % 7];
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "pbank.gate_up_proj", gu_code, 2 * inter, hidden, 256, k_experts, shared, rng);
+            add_projection(weights, "pbank.down_proj", dn_code, hidden, inter, 256, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("pbank");
+
+            constexpr int max_m = 256;
+            std::vector<Bf> xs(size_t(max_m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+            std::vector<float> ws(size_t(max_m) * k_topk);
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+            const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
+            const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
+
+            const auto test_case = [&](int m, const char* kind, const std::vector<uint32_t>& ids_vec) {
+                const Array x = mx::slice(x_all, {0, 0}, {m, hidden});
+                const Array rw = mx::slice(w_all, {0, 0}, {m, k_topk});
+                const Array ix(ids_vec.data(), {m, k_topk}, mx::uint32);
+                const auto before = gpu::nax_launches;
+                const auto got = gpu::trellis_moe_prefill(bank, x, ix, rw, limit, true);
+                const auto simd_out = gpu::trellis_moe_prefill(bank, x, ix, rw, limit, false);
+                const auto ref_out = gpu::trellis_moe_decode(bank, x, ix, rw, limit);
+                mx::eval({got, simd_out, ref_out});
+                require(gpu::nax_launches - before == 2u, "prefill_nax must launch twice");
+                for (size_t i = 0; i < got.size(); ++i) {
+                    require(std::isfinite(float(got.data<Bf>()[i])),
+                            "non-finite prefill_nax output");
+                }
+                const double err_simd = rel_l2(got, simd_out);
+                const double err_decode = rel_l2(got, ref_out);
+                worst_l2_simd = std::max(worst_l2_simd, err_simd);
+                worst_l2_decode = std::max(worst_l2_decode, err_decode);
+                require(err_simd <= 1e-3 && err_decode < 0.01,
+                        "prefill_nax rel_L2 simd=" + std::to_string(err_simd) +
+                        " decode=" + std::to_string(err_decode) + " code=" +
+                        std::to_string(static_cast<int>(gu_code)) + "/" +
+                        std::to_string(static_cast<int>(dn_code)) +
+                        " shared=" + std::to_string(shared) +
+                        " m=" + std::to_string(m) + " " + kind);
+            };
+
+            for (const int m : widths) {
+                // Uniform routing across all experts.
+                std::vector<uint32_t> uniform_ids(size_t(m) * k_topk);
+                for (int r = 0; r < m; ++r) {
+                    for (int s = 0; s < k_topk; ++s) {
+                        uniform_ids[size_t(r) * k_topk + s] = uint32_t((r * 5 + s * 3) % k_experts);
+                    }
+                }
+                test_case(m, "uniform", uniform_ids);
+
+                // Skewed routing: hot experts exceed BM=64 while trailing experts remain empty.
+                std::vector<uint32_t> skewed_ids(size_t(m) * k_topk);
+                for (int r = 0; r < m; ++r) {
+                    for (int s = 0; s < k_topk; ++s) {
+                        const int idx = r * k_topk + s;
+                        skewed_ids[idx] = (idx % 5 != 0) ? uint32_t(idx % 3) : uint32_t(3 + (idx % 5));
+                    }
+                }
+                test_case(m, "skewed", skewed_ids);
+            }
+        }
+    }
+    std::cout << "PASS prefill_nax all 7 codes, shared_gu_isign={0,1}, M={5,16,33,64,128,256}, uniform/skewed, worst rel_L2 vs SIMD="
+              << worst_l2_simd << ", vs decode=" << worst_l2_decode << '\n';
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +615,7 @@ int main() {
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
         check_decode_union();
+        check_prefill_nax();
         check_poisoned_padding();
         check_prefill_model();
         mx::synchronize();
