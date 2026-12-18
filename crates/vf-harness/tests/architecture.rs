@@ -1699,3 +1699,141 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     assert_eq!(scan.counts.literal_blues, 4);
     assert_eq!(scan.counts.mono_uses, 7);
 }
+
+/// Yields the trimmed lines that ship: it skips comments, `use` items and each `#[cfg(test)]`
+/// module body. Whole test files (`tests.rs`) yield nothing.
+fn production_lines<'a>(path: &Path, text: &'a str) -> Vec<&'a str> {
+    if path.file_name().is_some_and(|name| name == "tests.rs") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let (mut in_use, mut cfg_test, mut test_depth) = (false, false, 0i32);
+    for line in text.lines().map(str::trim) {
+        if test_depth > 0 {
+            test_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            continue;
+        }
+        if std::mem::take(&mut cfg_test) && line.starts_with("mod ") {
+            test_depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            continue;
+        }
+        if line == "#[cfg(test)]" {
+            cfg_test = true;
+            continue;
+        }
+        in_use |= line.starts_with("use ") || line.starts_with("pub use ");
+        let skip = in_use || line.starts_with("//");
+        in_use &= !line.ends_with(';');
+        if !skip {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Fails in both directions, so a removed finding lowers the expected count in the same change.
+fn assert_exact_counts(label: &str, actual: BTreeMap<String, usize>, expected: BTreeMap<&str, usize>) {
+    let files: BTreeSet<&str> = actual.keys().map(String::as_str).chain(expected.keys().copied()).collect();
+    let failures: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            let found = actual.get(file).copied().unwrap_or(0);
+            let want = expected.get(file).copied().unwrap_or(0);
+            match found.cmp(&want) {
+                std::cmp::Ordering::Greater => {
+                    Some(format!("{file}: found {found} with a ceiling of {want}; remove the new uses"))
+                }
+                std::cmp::Ordering::Less => {
+                    Some(format!("{file}: found {found} with a ceiling of {want}; lower the ceiling to {found}"))
+                }
+                std::cmp::Ordering::Equal => None,
+            }
+        })
+        .collect();
+    assert!(failures.is_empty(), "{label} differs from the per-file ceiling:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn desktop_boundary_dom_anchor_variants() {
+    // A native desktop host replaces each DOM anchor with a native view, so a new kind needs review.
+    let path = root().join("../../web/crates/vf-gpui/src/anchor.rs");
+    let file = syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap();
+    let variants: Vec<String> = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Enum(e) if e.ident == "DomAnchorKind" => {
+                Some(e.variants.iter().map(|v| v.ident.to_string()).collect())
+            }
+            _ => None,
+        })
+        .expect("DomAnchorKind is defined in anchor.rs");
+    assert_eq!(variants, ["ComposerTextarea", "EphemeralInput", "SurfaceIframe"]);
+}
+
+#[test]
+fn desktop_boundary_no_css_var_in_rust() {
+    // Colors and sizes come from theme tokens, not from CSS variables that only a browser resolves.
+    let crates = root().join("../../web/crates");
+    let actual: BTreeMap<String, usize> = rust_files(&crates)
+        .into_iter()
+        .map(|(path, text)| {
+            let count = production_lines(&path, &text).iter().map(|line| line.matches("var(--").count()).sum();
+            let name = path.strip_prefix(&crates).unwrap().to_string_lossy().replace('\\', "/");
+            (name, count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    // Only test code reads CSS variables, to check the recovery stylesheet against the theme tokens.
+    assert_exact_counts("CSS variable uses in Rust", actual, BTreeMap::new());
+}
+
+fn has_touch_size(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let literal = line.match_indices("44.0").any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + 4);
+        !before.is_some_and(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
+            && !after.is_some_and(|b| b.is_ascii_digit() || *b == b'_')
+    });
+    literal || line.contains("TOUCH_TARGET") || line.contains("pointer_size(")
+}
+
+#[test]
+fn pointer_modality_no_narrow_touch_size() {
+    // Touch target size follows the pointer kind, and layout follows the width. A line that picks a
+    // touch size from the narrow layout ties the two together again.
+    let src = root().join("../../web/crates/vf-web/src");
+    let actual: BTreeMap<String, usize> = rust_files(&src)
+        .into_iter()
+        .map(|(path, text)| {
+            let tokens = path.ends_with("tokens.rs");
+            let count = production_lines(&path, &text)
+                .into_iter()
+                .filter(|line| !(tokens && (line.starts_with("pub const ") || line.starts_with("const "))))
+                .filter(|line| has_touch_size(line) && line.to_ascii_lowercase().contains("narrow"))
+                .count();
+            let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            (name, count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    // These two lines fold a control on narrow layouts and keep the pointer size otherwise.
+    assert_exact_counts(
+        "touch sizes chosen by narrow layout",
+        actual,
+        BTreeMap::from([("stream.rs", 1), ("topbar.rs", 1)]),
+    );
+}
+
+#[test]
+fn touch_size_scan_matches_whole_literals() {
+    assert!(has_touch_size("let w = if narrow { 26.0 } else { 44.0 };"));
+    assert!(has_touch_size("pointer_size(w, touch)"));
+    assert!(has_touch_size("h.max(TOUCH_TARGET)"));
+    assert!(!has_touch_size("(\"narrow\", 390.0, 844.0)"));
+    assert!(!has_touch_size("let x = 44.05;"));
+    let text = "let a = 44.0;\n// 44.0 narrow\nuse x::{\n    NARROW, TOUCH_TARGET,\n};\n#[cfg(test)]\nmod tests {\nfn f() {\nlet b = 44.0;\n}\n}\nlet c = 44.0;\n";
+    assert_eq!(production_lines(Path::new("x.rs"), text), ["let a = 44.0;", "let c = 44.0;"]);
+    assert!(production_lines(Path::new("app/tests.rs"), text).is_empty());
+}
