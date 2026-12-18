@@ -3289,6 +3289,18 @@ impl VfWebApp {
         self.theme.replay_overrides_for_mode(mode);
     }
 
+    /// Sets the global reading font scale and invalidates layout caches when `text_base` changes.
+    pub fn set_font_scale(&mut self, scale: f32) -> f32 {
+        let previous = self.theme.geometry().text_base;
+        let applied = self.theme.set_font_scale(scale);
+        if self.theme.geometry().text_base != previous {
+            self.snap_motion();
+            self.force_full_frame = true;
+            *self.page_paint.borrow_mut() = None;
+        }
+        applied
+    }
+
     fn reset_page_interaction_for_address(&mut self) {
         let sidebar_scroll = if matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Page { .. })) {
             self.page_interaction.sidebar_scroll

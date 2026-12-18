@@ -33,6 +33,8 @@ use crate::ime::{AnchorOverlay, ImeHostOp, KeyMods, TextInputHost};
 use crate::live_transport::{
     HostEffect, LiveTransport, MAX_BLOB_BYTES, PendingUploadFile, TransportEvent,
 };
+use crate::macos_menu::{self, DesktopAction, EditAction, MenuHandle, ShortcutDedup};
+use crate::notifications;
 use crate::renderer::MetalRenderer;
 use crate::storage::ui_state_path_for_data_dir;
 use crate::transport::{IntentSink, NoopIntentSink};
@@ -41,6 +43,7 @@ use crate::transport::{IntentSink, NoopIntentSink};
 #[derive(Debug)]
 enum DesktopEvent {
     Transport(TransportEvent),
+    MenuAction(DesktopAction),
 }
 
 enum ActiveTransport {
@@ -78,6 +81,12 @@ impl ActiveTransport {
     fn save_window_size(&mut self, width: u32, height: u32) {
         if let Self::Live(live) = self {
             live.save_window_size(width, height);
+        }
+    }
+
+    fn save_font_scale(&mut self, scale: f32) {
+        if let Self::Live(live) = self {
+            live.save_font_scale(scale);
         }
     }
 
@@ -357,13 +366,20 @@ impl ClickTracker {
 
 struct DesktopApp {
     cfg: WindowConfig,
+    proxy: EventLoopProxy<DesktopEvent>,
     window: Option<Arc<Window>>,
     layer: Option<Retained<CAMetalLayer>>,
+    _menu_handle: Option<MenuHandle>,
     renderer: MetalRenderer,
     measurer: Rc<CoreTextMeasurer>,
     app: VfWebApp,
     transport: ActiveTransport,
     dark: bool,
+    font_scale: f32,
+    window_focused: bool,
+    notify_when_away: bool,
+    last_dock_badge: Option<String>,
+    shortcut_dedup: ShortcutDedup,
     start_instant: Instant,
     base_now_ms: u64,
     base_wall_ms: Option<u64>,
@@ -395,8 +411,9 @@ impl DesktopApp {
                 token_env: cfg.token_env.clone(),
             };
             let resolved = resolve_or_spawn_endpoint(&endpoint_cfg)?;
+            let transport_proxy = proxy.clone();
             let notify = Arc::new(move |ev: TransportEvent| {
-                let _ = proxy.send_event(DesktopEvent::Transport(ev));
+                let _ = transport_proxy.send_event(DesktopEvent::Transport(ev));
             });
             ActiveTransport::Live(LiveTransport::new(
                 resolved.base_url,
@@ -405,6 +422,8 @@ impl DesktopApp {
                 notify,
             ))
         };
+        let mut saved_font_scale = 1.0f32;
+        let mut saved_notify_away = false;
         if let Some(saved) = transport.ui_state() {
             if !cfg.theme_explicit
                 && let Some(pref) = saved.theme_preference.as_deref()
@@ -423,6 +442,10 @@ impl DesktopApp {
                 cfg.width = w;
                 cfg.height = h;
             }
+            if let Some(scale) = saved.font_scale {
+                saved_font_scale = scale;
+            }
+            saved_notify_away = saved.notify_when_away;
         }
         let dark = matches!(cfg.theme, ThemeSelection::Dark);
         let mode = if dark {
@@ -431,6 +454,7 @@ impl DesktopApp {
             ThemeMode::Light
         };
         let mut app = VfWebApp::new(mode, false);
+        let font_scale = app.set_font_scale(saved_font_scale);
         let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = measurer.clone();
         app.measurer.set_backend(measurer_dyn);
         app.set_input_modality(InputModality {
@@ -441,13 +465,20 @@ impl DesktopApp {
         app.set_native_text_input(native_input);
         Ok(Self {
             cfg,
+            proxy,
             window: None,
             layer: None,
+            _menu_handle: None,
             renderer,
             measurer,
             app,
             transport,
             dark,
+            font_scale,
+            window_focused: true,
+            notify_when_away: saved_notify_away,
+            last_dock_badge: None,
+            shortcut_dedup: ShortcutDedup::default(),
             start_instant: Instant::now(),
             base_now_ms: 1000,
             base_wall_ms: None,
@@ -577,6 +608,17 @@ impl DesktopApp {
                     } => {
                         if let Err(err) = file_drop::open_target_native(&target_kind, &target) {
                             self.push_toast(&err, ToastTone::Danger);
+                        }
+                    }
+                    HostEffect::SetNotifyAway { enabled } => {
+                        self.notify_when_away = enabled;
+                        if enabled {
+                            let _ = notifications::request_authorization();
+                        }
+                    }
+                    HostEffect::NotifyAway { title } => {
+                        if self.notify_when_away && !self.window_focused {
+                            let _ = notifications::post_away_notification(&title);
                         }
                     }
                 }
@@ -932,8 +974,9 @@ impl DesktopApp {
         self.sync_clocks();
         let now = self.now_ms();
         let mut frame = self.app.render_frame(logical_w, logical_h, dpr);
-        if !frame.intents.is_empty() {
-            self.execute_intents(frame.intents.clone());
+        let frame_intents = std::mem::take(&mut frame.intents);
+        if !frame_intents.is_empty() {
+            self.execute_intents(frame_intents);
         }
         if self.native_input {
             let dk = self.active_draft_key();
@@ -941,8 +984,9 @@ impl DesktopApp {
             if !sync_evs.is_empty() {
                 self.dispatch_ui_events(sync_evs);
                 frame = self.app.render_frame(logical_w, logical_h, dpr);
-                if !frame.intents.is_empty() {
-                    self.execute_intents(frame.intents.clone());
+                let frame_intents2 = std::mem::take(&mut frame.intents);
+                if !frame_intents2.is_empty() {
+                    self.execute_intents(frame_intents2);
                 }
                 let dk2 = self.active_draft_key();
                 let _ = self.input_host.sync_frame(&frame, (&dk2.0, &dk2.1), now);
@@ -955,6 +999,7 @@ impl DesktopApp {
         self.request_missing_scene_images(&frame, dpr);
         self.last_hit_regions = frame.scene.hit_regions.clone();
         self.last_scene_cursor = frame.scene.cursor;
+        self.sync_dock_badge();
         let blink_ms = self
             .native_input
             .then(|| self.input_host.caret_blink_delay_ms(now))
@@ -1033,6 +1078,142 @@ impl DesktopApp {
             }
         }
     }
+
+    fn sync_dock_badge(&mut self) {
+        let badge = notifications::dock_badge_for_app(&self.app, self.window_focused);
+        if badge != self.last_dock_badge {
+            notifications::set_dock_badge(badge.as_deref());
+            self.last_dock_badge = badge;
+        }
+    }
+
+    fn apply_font_scale(&mut self, applied: f32) {
+        if (self.font_scale - applied).abs() > f32::EPSILON {
+            self.font_scale = applied;
+            self.transport.save_font_scale(applied);
+        }
+        let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = self.measurer.clone();
+        self.app.measurer.set_backend(measurer_dyn);
+        self.renderer.invalidate_content_cache();
+        self.has_presented = false;
+        self.dirty = true;
+    }
+
+    fn execute_desktop_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        action: DesktopAction,
+        is_repeat: bool,
+    ) {
+        if action != DesktopAction::Quit && self.input_host.is_composing() {
+            return;
+        }
+        let now_inst = Instant::now();
+        if self.shortcut_dedup.should_skip(action, now_inst, is_repeat) {
+            return;
+        }
+        self.shortcut_dedup.record(action, now_inst);
+
+        let (sid, bid) = self.active_session_branch();
+        let in_tree_search =
+            self.native_input && self.input_host.active_ephemeral_purpose() == Some("tree-search");
+        let out = macos_menu::route_desktop_action(
+            &mut self.app,
+            action,
+            in_tree_search,
+            self.font_scale,
+            &sid,
+            &bid,
+        );
+        if out.quit_app || out.close_window {
+            self.transport.flush_and_shutdown(&mut self.app);
+            notifications::set_dock_badge(None);
+            self.last_dock_badge = None;
+            event_loop.exit();
+            return;
+        }
+        if !out.intents.is_empty() {
+            self.execute_intents(out.intents);
+        }
+        if !out.ui_events.is_empty() {
+            self.dispatch_ui_events(out.ui_events);
+        }
+        if out.focus_composer {
+            if self.native_input {
+                let evs = self.input_host.focus_composer(false, self.now_ms());
+                self.dispatch_ui_events(evs);
+                self.apply_ime_ops();
+            } else {
+                self.execute_intents(vec![ClientIntent::FocusComposer]);
+            }
+        }
+        if let Some(applied) = out.font_scale_changed {
+            self.apply_font_scale(applied);
+        }
+        if let Some(edit) = out.edit_action
+            && !self.input_host.is_composing()
+        {
+            let now = self.now_ms();
+            match edit {
+                EditAction::Undo => {
+                    let (handled, intents) = self.app.route_key_down_with_repeat(
+                        true,
+                        false,
+                        false,
+                        false,
+                        "z".to_owned(),
+                        false,
+                        &sid,
+                        &bid,
+                    );
+                    if handled {
+                        self.execute_intents(intents);
+                    } else if self.native_input && self.input_host.has_active_input() {
+                        let evs = self.input_host.undo_active(now);
+                        self.dispatch_ui_events(evs);
+                        self.apply_ime_ops();
+                    }
+                }
+                EditAction::Redo => {
+                    if self.native_input && self.input_host.has_active_input() {
+                        let evs = self.input_host.redo_active(now);
+                        self.dispatch_ui_events(evs);
+                        self.apply_ime_ops();
+                    }
+                }
+                EditAction::Cut => {
+                    if self.native_input
+                        && let Some((selected, evs)) = self.input_host.cut_active_selection(now)
+                    {
+                        let _ = clipboard::write_clipboard_text(&selected);
+                        self.dispatch_ui_events(evs);
+                        self.apply_ime_ops();
+                    }
+                }
+                EditAction::Copy => {
+                    if self.native_input
+                        && let Some(selected) = self.input_host.copy_active_selection()
+                    {
+                        let _ = clipboard::write_clipboard_text(&selected);
+                    } else {
+                        let canvas_sel = self.app.selected_text();
+                        if !canvas_sel.is_empty() {
+                            let _ = clipboard::write_clipboard_text(&canvas_sel);
+                        }
+                    }
+                }
+                EditAction::Paste => {
+                    self.handle_paste();
+                }
+                EditAction::SelectAll => {
+                    if self.native_input && self.input_host.has_active_input() {
+                        self.input_host.select_all_active(now);
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
 }
 
 fn percent_encode(raw: &str) -> String {
@@ -1075,13 +1256,21 @@ fn map_key_name(key: &Key) -> Option<String> {
 }
 
 impl ApplicationHandler<DesktopEvent> for DesktopApp {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: DesktopEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopEvent) {
         match event {
             DesktopEvent::Transport(ev) => {
                 if self.transport.handle_event(&mut self.app, ev) {
                     self.dirty = true;
                 }
+                let frame_intents = self.app.take_frame_intents();
+                if !frame_intents.is_empty() {
+                    self.execute_intents(frame_intents);
+                }
                 self.drain_host_effects();
+                self.sync_dock_badge();
+            }
+            DesktopEvent::MenuAction(action) => {
+                self.execute_desktop_action(event_loop, action, false);
             }
         }
     }
@@ -1148,6 +1337,15 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             event_loop.exit();
             return;
         }
+        if self._menu_handle.is_none() {
+            let menu_proxy = self.proxy.clone();
+            self._menu_handle = Some(macos_menu::install_main_menu(Arc::new(move |action| {
+                let _ = menu_proxy.send_event(DesktopEvent::MenuAction(action));
+            })));
+            if self.notify_when_away {
+                let _ = notifications::request_authorization();
+            }
+        }
         self.window = Some(window);
         self.layer = Some(layer);
         self.transport.boot_if_live(&mut self.app);
@@ -1167,6 +1365,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.transport.flush_and_shutdown(&mut self.app);
+                notifications::set_dock_badge(None);
+                self.last_dock_badge = None;
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
@@ -1193,10 +1393,18 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     self.apply_theme(theme);
                 }
             }
-            WindowEvent::Focused(focused) if self.native_input => {
-                let evs = self.input_host.set_window_focused(focused, self.now_ms());
-                self.dispatch_ui_events(evs);
-                self.apply_ime_ops();
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                let vis_intents = self
+                    .app
+                    .dispatch_ui_event(UiEvent::Visibility { hidden: !focused });
+                self.execute_intents(vis_intents);
+                if self.native_input {
+                    let evs = self.input_host.set_window_focused(focused, self.now_ms());
+                    self.dispatch_ui_events(evs);
+                    self.apply_ime_ops();
+                }
+                self.sync_dock_badge();
                 self.dirty = true;
             }
             WindowEvent::Ime(ime) if self.native_input => {
@@ -1330,43 +1538,21 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         return;
                     }
                     let (sid, bid) = self.active_session_branch();
-                    if self.modifiers.super_key()
-                        && !self.modifiers.control_key()
-                        && !self.modifiers.alt_key()
-                        && !self.modifiers.shift_key()
-                        && !self.input_host.is_composing()
-                        && let Some(lower) = key_name.as_deref().map(str::to_ascii_lowercase)
+                    if !self.input_host.is_composing()
+                        && let Some(key) = key_name.as_deref()
                     {
-                        match lower.as_str() {
-                            "c" => {
-                                if self.native_input
-                                    && let Some(selected) = self.input_host.copy_active_selection()
-                                {
-                                    let _ = clipboard::write_clipboard_text(&selected);
-                                    return;
-                                }
-                                let canvas_sel = self.app.selected_text();
-                                if !canvas_sel.is_empty() {
-                                    let _ = clipboard::write_clipboard_text(&canvas_sel);
-                                    return;
-                                }
-                            }
-                            "x" if self.native_input => {
-                                if let Some((selected, evs)) =
-                                    self.input_host.cut_active_selection(self.now_ms())
-                                {
-                                    let _ = clipboard::write_clipboard_text(&selected);
-                                    self.dispatch_ui_events(evs);
-                                    self.apply_ime_ops();
-                                    self.dirty = true;
-                                    return;
-                                }
-                            }
-                            "v" => {
-                                self.handle_paste();
-                                return;
-                            }
-                            _ => {}
+                        let in_tree_search = self.native_input
+                            && self.input_host.active_ephemeral_purpose() == Some("tree-search");
+                        if let Some(action) = macos_menu::match_desktop_shortcut(
+                            self.modifiers.super_key(),
+                            self.modifiers.control_key(),
+                            self.modifiers.alt_key(),
+                            self.modifiers.shift_key(),
+                            key,
+                            in_tree_search,
+                        ) {
+                            self.execute_desktop_action(event_loop, action, event.repeat);
+                            return;
                         }
                     }
                     if self.native_input && self.input_host.has_active_input() {

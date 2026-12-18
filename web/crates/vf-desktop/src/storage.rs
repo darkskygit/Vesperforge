@@ -13,7 +13,7 @@ use crate::endpoint::resolve_vesperforge_home;
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct DesktopUiState {
     #[serde(default)]
     pub drafts: BTreeMap<String, Stored>,
@@ -29,6 +29,8 @@ pub struct DesktopUiState {
     pub team_activity_open: BTreeMap<String, bool>,
     #[serde(default)]
     pub window_size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<f32>,
 }
 
 impl DesktopUiState {
@@ -88,9 +90,9 @@ pub fn load_ui_state(path: &Path) -> DesktopUiState {
 }
 
 pub fn save_ui_state(path: &Path, state: &DesktopUiState) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ui state path has no parent"))?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "ui state path has no parent")
+    })?;
     create_private_dir(parent)?;
     let payload = serde_json::to_string(state)
         .map(String::into_bytes)
@@ -176,6 +178,7 @@ mod tests {
             notify_when_away: true,
             theme_preference: Some("dark".to_owned()),
             window_size: Some((1440, 900)),
+            font_scale: Some(1.2),
             ..DesktopUiState::default()
         };
         let writes = Writes {

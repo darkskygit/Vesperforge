@@ -119,7 +119,7 @@ impl WasmClient {
     /// clamped to `vf_gpui::theme::FONT_SCALE_RANGE`.
     pub fn set_font_scale(&mut self, scale: f32) -> f32 {
         let previous = self.app.theme.geometry().text_base;
-        let applied = self.app.theme.set_font_scale(scale);
+        let applied = self.app.set_font_scale(scale);
         if self.app.theme.geometry().text_base != previous {
             self.invalidate_text_measurements();
         }

@@ -924,6 +924,70 @@ impl VfWebApp {
         true
     }
 
+    /// Closes the highest-priority open overlay, drawer, or global page for desktop `Cmd+W`.
+    /// Returns `None` when the workbench has no open layer so the shell can close its window.
+    pub fn close_top_desktop_layer(&mut self) -> Option<Vec<ClientIntent>> {
+        if self.dialogs.is_open() {
+            return Some(Vec::new());
+        }
+        if let Some(surface) = SurfaceId::ALL
+            .iter()
+            .copied()
+            .filter(|&s| s != SurfaceId::SecurityDialog && s.is_open(self))
+            .max_by_key(|s| s.spec().esc_priority.unwrap_or(u8::MAX))
+        {
+            surface.close(self);
+            if surface == SurfaceId::CommandPalette {
+                self.palette_query.clear();
+            }
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(Vec::new());
+        }
+        if self.plugin_page_accepts_keys()
+            && (self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu())
+        {
+            self.page_interaction.focus = None;
+            self.page_interaction.edit_due = None;
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(Vec::new());
+        }
+        if self.panels.drawer_left_open {
+            self.panels.drawer_left_open = false;
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(Vec::new());
+        }
+        if self.close_turn_detail() {
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(Vec::new());
+        }
+        if !matches!(self.right_stage, crate::inspector::RightStageMode::Closed) {
+            if matches!(
+                self.right_stage,
+                crate::inspector::RightStageMode::PluginPanel { .. }
+            ) && self.plugin_views.full_stage
+            {
+                self.plugin_views.full_stage = false;
+            } else {
+                self.close_right_stage();
+            }
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(Vec::new());
+        }
+        if self.global.route.is_some() {
+            let mut intents = Vec::new();
+            self.return_from_global(&mut intents);
+            self.last_escape_ms = None;
+            self.needs_rerender = true;
+            return Some(intents);
+        }
+        None
+    }
+
     /// Records an `Escape` that nothing else used. The second one within `ESCAPE_TWICE_MS`, with
     /// no run, an empty draft and no run stopped by `Escape` in the last `ESCAPE_AFTER_STOP_MS`,
     /// opens the tree at the last prompt. Returns whether it did.

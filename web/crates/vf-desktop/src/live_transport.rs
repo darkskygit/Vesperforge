@@ -102,6 +102,12 @@ pub enum HostEffect {
         target_kind: String,
         target: String,
     },
+    SetNotifyAway {
+        enabled: bool,
+    },
+    NotifyAway {
+        title: String,
+    },
 }
 
 /// Local file or pasted screenshot payload queued for `POST /blob`.
@@ -671,6 +677,13 @@ impl LiveTransport {
     pub fn save_window_size(&mut self, w: u32, h: u32) {
         if self.ui_state.window_size != Some((w, h)) {
             self.ui_state.window_size = Some((w, h));
+            self.persist_ui_state();
+        }
+    }
+
+    pub fn save_font_scale(&mut self, scale: f32) {
+        if self.ui_state.font_scale != Some(scale) {
+            self.ui_state.font_scale = Some(scale);
             self.persist_ui_state();
         }
     }
@@ -2967,6 +2980,11 @@ impl LiveTransport {
             ClientIntent::SetNotifyAway { enabled } => {
                 self.ui_state.notify_when_away = enabled;
                 self.persist_ui_state();
+                self.pending_effects
+                    .push(HostEffect::SetNotifyAway { enabled });
+            }
+            ClientIntent::NotifyAway { title } => {
+                self.pending_effects.push(HostEffect::NotifyAway { title });
             }
             ClientIntent::SetTheme { preference } => {
                 self.ui_state.theme_preference = Some(

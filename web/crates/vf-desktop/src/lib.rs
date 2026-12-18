@@ -11,6 +11,8 @@ pub mod http_sse;
 pub mod image_io;
 pub mod ime;
 pub mod live_transport;
+pub mod macos_menu;
+pub mod notifications;
 pub mod storage;
 pub mod svg_path;
 pub mod transport;

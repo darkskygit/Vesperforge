@@ -193,6 +193,17 @@ impl TextInputHost {
             }
     }
 
+    pub fn active_ephemeral_purpose(&self) -> Option<&str> {
+        if self.focus == FocusTarget::Ephemeral {
+            self.ephemeral
+                .as_ref()
+                .filter(|s| !s.geom.inert)
+                .map(|s| s.purpose.as_str())
+        } else {
+            None
+        }
+    }
+
     pub fn cursor_at(&self, x: f32, y: f32) -> Option<CursorKind> {
         if self.security_dialog_open {
             return None;
@@ -586,6 +597,18 @@ impl TextInputHost {
 
     pub fn undo_active(&mut self, now_ms: u64) -> Vec<UiEvent> {
         self.handle_ime_update(now_ms, false, TextEditState::undo)
+    }
+
+    pub fn redo_active(&mut self, now_ms: u64) -> Vec<UiEvent> {
+        self.handle_ime_update(now_ms, false, TextEditState::redo)
+    }
+
+    pub fn select_all_active(&mut self, now_ms: u64) {
+        if let Some(ed) = self.active_editor_mut() {
+            ed.select_all();
+            self.refresh_blink(now_ms, true);
+            self.visual_dirty = true;
+        }
     }
 
     pub fn copy_active_selection(&self) -> Option<String> {
