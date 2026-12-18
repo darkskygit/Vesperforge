@@ -16,15 +16,17 @@ use crate::ui::{
     ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonStyle, ButtonTrailing, Keycaps, block_hits, label_in,
 };
 
-/// Auto-collapse predicate: collapses when the viewport cannot dock the rail or when
-/// `sessions.len() <= 1 && !has_team && !has_other_active`.
+/// Auto-collapse predicate: collapses when the viewport cannot dock the rail, when a docked rail
+/// would leave a compact Command Deck that may drop its permission label, or when
+/// `sessions.len() <= 1 && !has_team && !has_other_active`. A rail the user opens docks from
+/// `RAIL_DOCK_MIN_W`.
 pub fn should_auto_collapse_rail(
     sessions: &SessionListView,
     has_team: bool,
     current_uid: Option<&str>,
     viewport_w: f32,
 ) -> bool {
-    if viewport_w < crate::workbench::RAIL_DOCK_MIN_W {
+    if viewport_w < crate::workbench::RAIL_DOCK_MIN_W || rail_leaves_compact_deck(viewport_w) {
         return true;
     }
     // Until the list arrives the rail stays open, so the stage does not jump sideways when the
@@ -40,6 +42,13 @@ pub fn should_auto_collapse_rail(
             && matches!(row.status, SessionStatus::Running | SessionStatus::AsksYou)
     });
     !has_other_active
+}
+
+/// Whether a docked rail leaves a Command Deck no wider than `COMPACT_DECK_W`.
+fn rail_leaves_compact_deck(viewport_w: f32) -> bool {
+    let stage_w = viewport_w - crate::tokens::RAIL_WIDTH;
+    let narrow = viewport_w < crate::tokens::NARROW_BREAKPOINT;
+    crate::deck::bottom_deck_width(stage_w, narrow) <= crate::deck::COMPACT_DECK_W
 }
 
 /// Renders the `232px` Left Run Rail (or narrow drawer) matching `2026-empty-light.png` / `2026-active-light.png`.
@@ -527,22 +536,15 @@ pub fn short_session_title(title: &str, uid: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn auto_collapse_hides_rail_for_single_idle_session_or_narrow_viewport() {
-        let mut sessions = SessionListView::default();
-        assert!(
-            !should_auto_collapse_rail(&sessions, false, None, 1440.0),
-            "open until the list loads"
-        );
-        sessions.loaded = true;
-        sessions.rows.push(SessionSummary {
-            uid: "s1".to_owned(),
+    fn idle_row(uid: &str) -> SessionSummary {
+        SessionSummary {
+            uid: uid.to_owned(),
             workspace: "vesperforge".to_owned(),
             source_workspace: None,
-            title: "One".to_owned(),
+            title: uid.to_owned(),
             archived: false,
             meta_rev: 0,
             branch_count: 1,
@@ -553,30 +555,64 @@ mod tests {
             updated_ms: 0,
             team: None,
             isolation: None,
-        });
-        assert!(should_auto_collapse_rail(
-            &sessions,
-            false,
-            Some("s1"),
-            1440.0
-        ));
-        assert!(!should_auto_collapse_rail(
-            &sessions,
-            true,
-            Some("s1"),
-            1440.0
-        ));
-        assert!(should_auto_collapse_rail(
-            &sessions,
-            true,
-            Some("s1"),
-            583.0
-        ));
-        assert!(!should_auto_collapse_rail(
-            &sessions,
-            true,
-            Some("s1"),
-            584.0
-        ));
+        }
+    }
+
+    /// The first whole viewport width where a docked rail leaves a Command Deck wider than
+    /// `COMPACT_DECK_W`, found from the deck width formula alone.
+    pub(crate) fn auto_dock_min_w() -> f32 {
+        let rail_w = crate::tokens::RAIL_WIDTH;
+        let mut vw = crate::workbench::RAIL_DOCK_MIN_W;
+        while crate::deck::bottom_deck_width(vw - rail_w, vw < crate::tokens::NARROW_BREAKPOINT)
+            <= crate::deck::COMPACT_DECK_W
+        {
+            vw += 1.0;
+        }
+        vw
+    }
+
+    #[test]
+    fn auto_collapse_hides_rail_for_single_idle_session() {
+        let mut sessions = SessionListView::default();
+        assert!(
+            !should_auto_collapse_rail(&sessions, false, None, 1440.0),
+            "open until the list loads"
+        );
+        sessions.loaded = true;
+        sessions.rows.push(idle_row("s1"));
+        assert!(should_auto_collapse_rail(&sessions, false, Some("s1"), 1440.0));
+        assert!(!should_auto_collapse_rail(&sessions, true, Some("s1"), 1440.0));
+    }
+
+    #[test]
+    fn auto_dock_starts_where_a_docked_rail_leaves_a_wide_deck() {
+        let min_w = auto_dock_min_w();
+        assert!(min_w > crate::workbench::RAIL_DOCK_MIN_W);
+        let loading = SessionListView::default();
+        let mut solo_team = SessionListView::default();
+        solo_team.loaded = true;
+        solo_team.rows.push(idle_row("s1"));
+        let mut many = SessionListView::default();
+        many.loaded = true;
+        many.rows.extend([idle_row("s1"), idle_row("s2")]);
+        let cases: [(&str, &SessionListView, bool); 3] =
+            [("loading", &loading, false), ("team", &solo_team, true), ("many sessions", &many, false)];
+        for (name, sessions, has_team) in cases {
+            for (vw, collapsed) in [
+                (crate::workbench::RAIL_DOCK_MIN_W - 1.0, true),
+                (crate::workbench::RAIL_DOCK_MIN_W, true),
+                (min_w - 1.0, true),
+                (min_w, false),
+                (min_w + 1.0, false),
+                (crate::tokens::NARROW_BREAKPOINT, false),
+                (1440.0, false),
+            ] {
+                assert_eq!(
+                    should_auto_collapse_rail(sessions, has_team, Some("s1"), vw),
+                    collapsed,
+                    "{name} at {vw}",
+                );
+            }
+        }
     }
 }

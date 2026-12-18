@@ -135,14 +135,19 @@ pub struct DeckMenu {
     pub session_rules: Vec<vf_harness_proto::events::SessionRuleView>,
 }
 
+/// Width of the floating bottom Command Deck in a stage of `stage_w`.
+pub(crate) fn bottom_deck_width(stage_w: f32, narrow: bool) -> f32 {
+    if narrow {
+        (stage_w - 20.0).max(260.0)
+    } else {
+        single_axis_bounds(0.0, stage_w, narrow).1
+    }
+}
+
 /// Computes the floating bottom Command Deck rect.
 pub fn bottom_deck_rect(stage: Rect, pulse: &PulseState, narrow: bool) -> Rect {
-    let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
-    let deck_w = if narrow {
-        (stage.w - 20.0).max(260.0)
-    } else {
-        axis_w
-    };
+    let (axis_x, _) = single_axis_bounds(stage.x, stage.w, narrow);
+    let deck_w = bottom_deck_width(stage.w, narrow);
     let deck_x = if narrow { stage.x + 10.0 } else { axis_x };
     let bottom_gap = if narrow {
         DECK_BOTTOM_GAP_NARROW

@@ -2422,6 +2422,85 @@ mod selection_tests {
         assert!(deck.right() <= 1004.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
     }
 
+    fn two_session_app() -> VfWebApp {
+        let mut app = app(REPLY, 900.0);
+        app.set_reduced_motion(true);
+        let page = serde_json::from_value(serde_json::json!({"sessions": [
+            {"uid": "selection", "workspace": "/tmp/ws", "title": "One", "archived": false, "meta_rev": 1,
+                "branch_count": 1, "preview": "", "updated_ms": 1, "status": "idle"},
+            {"uid": "other", "workspace": "/tmp/ws", "title": "Two", "archived": false, "meta_rev": 1,
+                "branch_count": 1, "preview": "", "updated_ms": 1, "status": "idle"}
+        ]}))
+        .unwrap();
+        app.dispatch_ui_event(UiEvent::SessionsLoaded { page, now_ms: 10 });
+        app.state.permissions = Some(serde_json::from_value(serde_json::json!(
+            {"mode": "ask", "sandbox": "workspace-write", "allow_network": false}
+        )).unwrap());
+        app
+    }
+
+    fn rail_docked(frame: &crate::app::RenderedAppFrame) -> bool {
+        frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session")
+            && !frame.scene.hit_regions.iter().any(|h| h.id == "rail:scrim")
+    }
+
+    #[test]
+    fn a_rail_the_user_opens_docks_from_the_rail_dock_minimum() {
+        use super::RAIL_DOCK_MIN_W;
+        let mut app = two_session_app();
+        let frame = app.render_frame(RAIL_DOCK_MIN_W, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        app.rail_open_override = Some(true);
+        let frame = app.render_frame(RAIL_DOCK_MIN_W, 900.0, 1.0);
+        assert!(rail_docked(&frame));
+        let frame = app.render_frame(RAIL_DOCK_MIN_W - 1.0, 900.0, 1.0);
+        assert!(!rail_docked(&frame));
+    }
+
+    #[test]
+    fn an_auto_docked_rail_keeps_the_deck_permission_label_for_every_mode_idle_or_running() {
+        use crate::state::{ActiveRunState, PermissionMode, permission_label};
+        use vf_harness_proto::events::RunPhase;
+        let min_w = crate::rail::tests::auto_dock_min_w();
+        let mut app = two_session_app();
+        let modes = [PermissionMode::Ask, PermissionMode::SandboxAuto, PermissionMode::Plan, PermissionMode::FullAccess];
+        for running in [false, true] {
+            if running {
+                app.state.active_runs.insert("main".to_owned(), ActiveRunState {
+                    run_id: 4,
+                    epoch: 1,
+                    phase: RunPhase::Running,
+                    turn_key: Some("t-run".to_owned()),
+                    resume_turn_key: None,
+                    started_ms: 0,
+                    elapsed_s: 0,
+                    streaming_text: String::new(),
+                    streaming_reasoning: String::new(),
+                    reasoning_collapsed: false,
+                    active_tool_count: 0,
+                    progress: None,
+                });
+            }
+            for mode in modes {
+                app.state.permissions.as_mut().expect("permissions").mode = mode;
+                let label = permission_label(mode);
+                let rail_min = super::RAIL_DOCK_MIN_W;
+                for vw in [rail_min, 640.0, 720.0, min_w - 1.0, min_w, min_w + 1.0, 760.0, 800.0, 899.0, 900.0, 960.0, 1440.0] {
+                    let frame = app.render_frame(vw, 900.0, 1.0);
+                    let case = format!("{label} running={running} at {vw}");
+                    assert_eq!(app.rail_open_override, None, "{case}");
+                    assert_eq!(rail_docked(&frame), vw >= min_w, "{case}: rail docks by default from {min_w}");
+                    let deck = app.last_deck_rect.expect("deck rect");
+                    assert!(deck.w > crate::deck::COMPACT_DECK_W, "{case}: deck {}", deck.w);
+                    let drawn = frame.scene.all_commands().any(|cmd| matches!(cmd,
+                        DrawCommand::Text { text, x, y, .. }
+                            if text == label && deck.contains(*x, *y)));
+                    assert!(drawn, "{case}: deck draws the permission label");
+                }
+            }
+        }
+    }
+
     #[test]
     fn member_peek_follows_right_stage_docking_and_overlay_form() {
         use crate::inspector::RightStageMode;
