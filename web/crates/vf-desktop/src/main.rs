@@ -20,9 +20,24 @@ static INFO_PLIST: [u8; INFO_PLIST_BYTES.len()] = *INFO_PLIST_BYTES;
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
         println!("vf-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    #[cfg(feature = "visual-fixture")]
+    if args.first().map(String::as_str) == Some("--capture-demos") {
+        let rest = args.get(1..).unwrap_or(&[]);
+        return match vf_desktop::headless::run_capture_demos(rest) {
+            Ok(count) => {
+                println!("captured {count} pngs");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("vf-desktop: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
     ExitCode::SUCCESS
 }

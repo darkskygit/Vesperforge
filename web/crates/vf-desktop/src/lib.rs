@@ -1,9 +1,18 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 pub mod color;
+#[cfg(feature = "visual-fixture")]
+pub mod demo_assets;
+pub mod svg_path;
 pub mod transport;
 
 #[cfg(target_os = "macos")]
 pub mod atlas;
 #[cfg(target_os = "macos")]
 pub mod core_text;
+#[cfg(target_os = "macos")]
+pub mod headless;
+#[cfg(target_os = "macos")]
+pub mod metal_ctx;
+#[cfg(target_os = "macos")]
+pub mod renderer;
