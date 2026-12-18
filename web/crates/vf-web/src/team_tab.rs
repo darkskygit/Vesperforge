@@ -649,7 +649,7 @@ pub(crate) fn confirmation(
     coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::ui::dialog::{ConfirmFooter, ConfirmLayout, draw_lines, wrapped};
+    use crate::ui::dialog::{ConfirmFooter, ConfirmLayout, ConfirmWidth, draw_lines, wrapped};
     use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing};
     let (title, message) = if let Some(retire) = retire {
         let count = retire.files;
@@ -683,12 +683,9 @@ pub(crate) fn confirmation(
     let previous = scene.layer();
     scene.set_layer(LayerId::Overlay);
     block_hits(scene, viewport, "dialog:surface");
-    let width = viewport.w.min(592.0) - 32.0;
+    let width = if retire.is_some() { ConfirmWidth::Wide } else { ConfirmWidth::Compact }.px(viewport.w);
     let column = ConfirmLayout::column(width);
-    // Labels draw at the medium weight in every button of this dialog.
-    let spec = |kind: ButtonKind, enabled: bool, text| {
-        ButtonSpec::new(kind.style().disabled(!enabled), text).weight(FontWeight::Medium)
-    };
+    let spec = |kind: ButtonKind, enabled: bool, text| ButtonSpec::new(kind.style().disabled(!enabled), text);
     let cap = keys.chord("Mod+Enter");
     let cancel = spec(ButtonKind::Secondary, true, "Cancel");
     let mut buttons = vec![(cancel, ButtonHit::new("team:confirm_cancel", ""))];
@@ -702,7 +699,7 @@ pub(crate) fn confirmation(
         buttons.push((apply, ButtonHit::new("team:retire_apply", "")));
     } else if let Some(archive) = archive {
         let text = if archive.files > 0 { "Discard and archive" } else { "Archive" };
-        buttons.push((spec(ButtonKind::Primary, true, text), ButtonHit::new("team:archive_confirm", "")));
+        buttons.push((spec(ButtonKind::Reversed, true, text), ButtonHit::new("team:archive_confirm", "")));
     }
     let footer = ConfirmFooter::new(buttons.iter().map(|(spec, _)| spec.width(measure)).collect(), column, coarse);
     let lines = wrapped(measure, &message, TypeRole::Ui, column);

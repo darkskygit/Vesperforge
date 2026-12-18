@@ -1763,11 +1763,11 @@ pub(crate) fn render_plugin_confirmation(
     scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps, coarse: bool,
     confirmation: &crate::app::plugin_pages::Confirmation, plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::ui::{self, dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, draw_lines, wrapped}};
-    // The card keeps this margin to the viewport on every side.
+    use crate::ui::{self, dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, ConfirmWidth, draw_lines, wrapped}};
+    // The card keeps this margin to the top and bottom of the viewport.
     const MARGIN: f32 = 16.0;
     let viewport = Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height());
-    let width = 392.0_f32.min(viewport.w - 2.0 * MARGIN);
+    let width = ConfirmWidth::Compact.px(viewport.w);
     let column = ConfirmLayout::column(width);
     let (ui_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
     let body = wrapped(measure, &format!("{} will do this right away.", confirmation.call.plugin_title),
@@ -1908,7 +1908,7 @@ mod geometry_tests {
     fn retire_confirmation_keeps_its_buttons_inside_the_card() {
         // The card is centered on the viewport, at most 560px wide and 16px in from each side.
         for (vw, vh) in [(1440.0_f32, 900.0), (390.0, 844.0)] {
-            let card_w = vw.min(592.0) - 32.0;
+            let card_w = if vw >= 1440.0 { 560.0 } else { 358.0 };
             let card_x = (vw - card_w) * 0.5;
             for touch in [false, true] {
                 let frame = modal_frame("team-retire-confirm", vw, vh, touch);
@@ -1974,15 +1974,109 @@ mod geometry_tests {
         (app, frame)
     }
 
-    const CONFIRM_DIALOGS: [(&str, &[&str]); 7] = [
+    const CONFIRM_DIALOGS: [(&str, &[&str]); 8] = [
         ("apply-preflight", &["worktree:apply_cancel", "worktree:apply_confirm"]),
         ("archive-dirty-worktree", &["worktree:archive_discard", "worktree:archive_cancel"]),
+        ("archive-running-session", &["worktree:archive_discard", "worktree:archive_cancel"]),
         ("revert-irreversible-dialog", &["diff:revert_confirm_cancel", "diff:revert_confirm_apply"]),
         ("team-retire-confirm", &["team:confirm_cancel", "team:retire_discard", "team:retire_apply"]),
         ("team-archive-confirm", &["team:confirm_cancel", "team:archive_confirm"]),
         ("plugin-view-home-confirm", &["view:cancel", "view:confirm"]),
         ("plugin-view-home-confirm-long", &["view:cancel", "view:confirm"]),
     ];
+
+    #[test]
+    fn confirm_dialogs_draw_the_compact_or_wide_card() {
+        let cases: [(&str, &[&str], f32); 9] = [
+            ("plugin-view-home-confirm", &["view:cancel", "view:confirm"], 420.0),
+            ("plugin-view-home-confirm-long", &["view:cancel", "view:confirm"], 420.0),
+            ("revert-irreversible-dialog", &["diff:revert_confirm_cancel", "diff:revert_confirm_apply"], 420.0),
+            ("archive-running-session", &["worktree:archive_cancel", "worktree:archive_discard"], 420.0),
+            ("team-archive-confirm", &["team:confirm_cancel", "team:archive_confirm"], 420.0),
+            ("archive-dirty-worktree", &["worktree:archive_cancel", "worktree:archive_discard"], 560.0),
+            ("apply-preflight", &["worktree:apply_cancel", "worktree:apply_confirm"], 560.0),
+            ("apply-conflict", &["worktree:apply_cancel"], 560.0),
+            ("team-retire-confirm", &["team:confirm_cancel", "team:retire_discard", "team:retire_apply"], 560.0),
+        ];
+        for (scene, actions, wide) in cases {
+            for (vw, vh, expected) in [(1440.0_f32, 900.0, wide), (800.0, 900.0, wide), (390.0, 844.0, 358.0)] {
+                let (_, frame) = confirm_render(scene, vw, vh, false);
+                let faces: Vec<_> = actions.iter().map(|action| {
+                    frame.scene.hit_regions.iter().rev().find(|hit| hit.action == *action)
+                        .map(|hit| hit.rect).unwrap_or_else(|| panic!("{scene}: no {action}"))
+                }).collect();
+                let card = confirm_card(&frame, &faces);
+                assert_eq!(card.w, expected, "{scene} @{vw}: card width");
+                assert_eq!(card.x, (vw - expected) * 0.5, "{scene} @{vw}: card is centered");
+            }
+        }
+    }
+
+    /// Whether `fill` is the face `face` after its edges snap to device pixels.
+    fn snapped(fill: vf_gpui::layout::Rect, face: vf_gpui::layout::Rect) -> bool {
+        (fill.x - face.x).abs() <= 0.5 && (fill.right() - face.right()).abs() <= 0.5
+            && (fill.y - face.y).abs() <= 0.5 && (fill.bottom() - face.bottom()).abs() <= 0.5
+    }
+
+    #[test]
+    fn team_archive_confirms_with_the_reversed_fill_and_regular_cancel() {
+        use crate::tokens::Palette2026;
+        use vf_gpui::scene::FontWeight;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let pal = Palette2026::for_mode(mode);
+            for (files, label) in [(3_u64, "Discard and archive"), (0, "Archive")] {
+                let mut app = VfWebApp::new(mode, false);
+                app.set_reduced_motion(true);
+                app.set_now_ms(10_000);
+                app.load_demo_state("team-archive-confirm");
+                app.archive_team.as_mut().expect("archive confirmation").files = files;
+                let _ = app.render_frame(1440.0, 900.0, 2.0);
+                let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
+                let at = format!("{mode:?} files={files}");
+                let last_hit = |action: &str| frame.hit_regions.iter().rev().find(|hit| hit.action == action)
+                    .map(|hit| hit.rect).unwrap_or_else(|| panic!("{at}: no {action}"));
+                let face = last_hit("team:archive_confirm");
+                let fills: Vec<String> = frame.all_commands().filter_map(|cmd| match cmd {
+                    DrawCommand::FillRect { rect, color, .. } if snapped(*rect, face) => Some(color.clone()),
+                    _ => None,
+                }).collect();
+                assert_eq!(fills, [pal.fg1.to_css()], "{at}: action fill");
+                let text = |rect: vf_gpui::layout::Rect, label: &str| frame.all_commands().find_map(|cmd| match cmd {
+                    DrawCommand::Text { x, y, text, color, weight, .. } if text == label && rect.contains(*x + 1.0, *y + 1.0) =>
+                        Some((color.clone(), *weight)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{at}: no {label} in {rect:?}"));
+                assert_eq!(text(face, label), (pal.bg1.to_css(), FontWeight::Medium as u16), "{at}: action label");
+                let cancel = text(last_hit("team:confirm_cancel"), "Cancel");
+                assert_eq!(cancel.1, FontWeight::Regular as u16, "{at}: cancel label");
+            }
+        }
+    }
+
+    #[test]
+    fn team_retire_keeps_the_primary_apply_and_regular_secondary_labels() {
+        use vf_gpui::scene::FontWeight;
+        let frame = modal_frame("team-retire-confirm", 1440.0, 900.0, false);
+        let hit_rect = |frame: &vf_gpui::scene::SceneFrame, action: &str| frame.hit_regions.iter().rev()
+            .find(|hit| hit.action == action).map(|hit| hit.rect).unwrap_or_else(|| panic!("no {action}"));
+        for (action, label, weight) in [
+            ("team:confirm_cancel", "Cancel", FontWeight::Regular),
+            ("team:retire_discard", "Discard and retire", FontWeight::Regular),
+            ("team:retire_apply", "Apply and retire", FontWeight::Medium),
+        ] {
+            let face = hit_rect(&frame, action);
+            let found = frame.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Text { x, y, text, weight, .. } if text == label && face.contains(*x + 1.0, *y + 1.0) => Some(*weight),
+                _ => None,
+            });
+            assert_eq!(found, Some(weight as u16), "{action}: {label}");
+        }
+        let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+        let apply = hit_rect(&frame, "team:retire_apply");
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::FillRect { rect, color, .. } if snapped(*rect, apply) && *color == pal.accent_bg.to_css())),
+            "apply and retire keeps the primary fill");
+    }
 
     #[test]
     fn confirm_dialogs_share_one_frame_and_right_aligned_footer() {

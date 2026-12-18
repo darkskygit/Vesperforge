@@ -272,6 +272,9 @@ fn pg8_coarse_pointer_targets() {
         "plugin-view-home-devices",
         "plugin-view-studio-recipe",
         "changes-apply-header",
+        "archive-running-session",
+        "team-archive-confirm",
+        "team-retire-confirm",
         "changes-line-selected",
         "changes-file-actions",
         "drawer-narrow-details",
@@ -303,6 +306,9 @@ fn pg8_coarse_pointer_targets() {
                 &["viewer:image", "viewer:focus_cell", "viewer:toggle_compare", "viewer:close"]
             }
             "changes-apply-header" => &["worktree:apply", "worktree:copy_patch", "diff:toggle_file"],
+            "archive-running-session" => &["worktree:archive_cancel", "worktree:archive_discard"],
+            "team-archive-confirm" => &["team:confirm_cancel", "team:archive_confirm"],
+            "team-retire-confirm" => &["team:confirm_cancel", "team:retire_discard", "team:retire_apply"],
             "approval-split" => &["approval:allow_once", "approval:split_menu", "approval:deny"],
             "drawer-narrow-details" => &["inspector:close"],
             "drawer-narrow-team" => &["team:peek"],

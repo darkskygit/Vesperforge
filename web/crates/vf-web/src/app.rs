@@ -1564,16 +1564,22 @@ impl VfWebApp {
         } else {
             None
         };
-        self.archive_worktree_dialog = if name == "archive-dirty-worktree" {
-            Some(crate::inspector::ArchiveWorktreeDialog {
+        self.archive_worktree_dialog = match name {
+            "archive-dirty-worktree" => Some(crate::inspector::ArchiveWorktreeDialog {
                 remove_worktree: true,
                 running_jobs: 0,
                 session_uid: "demo-cli".to_owned(),
                 expected_meta_rev: 1,
                 files: vec!["src/net.rs".to_owned(), "tests/net_retry.rs".to_owned()],
-            })
-        } else {
-            None
+            }),
+            "archive-running-session" => Some(crate::inspector::ArchiveWorktreeDialog {
+                remove_worktree: false,
+                running_jobs: 2,
+                session_uid: "demo-cli".to_owned(),
+                expected_meta_rev: 1,
+                files: Vec::new(),
+            }),
+            _ => None,
         };
         self.fold.split_menu_for = matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
             .then(|| self.state.active_approval().and_then(|(_, exec)| exec.pending_approval.as_ref())

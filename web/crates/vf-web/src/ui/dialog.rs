@@ -62,6 +62,33 @@ impl DialogTier {
 
 const CONFIRM: DialogMetrics = DialogTier::Confirm.metrics(0.0);
 
+/// The two widths of a confirm dialog. A body that lists paths or a footer with three buttons
+/// takes the wide one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmWidth {
+    Compact,
+    Wide,
+}
+
+impl ConfirmWidth {
+    /// The card keeps this margin to each side of the viewport.
+    const MARGIN: f32 = 16.0;
+    /// The card never gets narrower than this, even on a smaller viewport.
+    const MIN: f32 = 280.0;
+
+    const fn max(self) -> f32 {
+        match self {
+            Self::Compact => 420.0,
+            Self::Wide => 560.0,
+        }
+    }
+
+    /// Card width on a viewport `viewport_w` wide.
+    pub(crate) fn px(self, viewport_w: f32) -> f32 {
+        self.max().min((viewport_w - 2.0 * Self::MARGIN).max(Self::MIN))
+    }
+}
+
 /// Between two lines or list rows of a confirm dialog body.
 pub(crate) const CONFIRM_LINE_GAP: f32 = 4.0;
 
@@ -264,6 +291,15 @@ mod tests {
         assert_eq!(faces[1].right(), 300.0, "the row above starts at the right edge too");
         assert_eq!(faces[2].y - faces[1].bottom(), CONFIRM.row_gap);
         assert_eq!(two.rows_height(), 2.0 * ButtonSize::Regular.height() + CONFIRM.row_gap);
+    }
+
+    #[test]
+    fn confirm_width_keeps_a_16px_margin_down_to_the_minimum() {
+        for (vw, compact, wide) in [(1440.0, 420.0, 560.0), (800.0, 420.0, 560.0), (480.0, 420.0, 448.0),
+            (390.0, 358.0, 358.0), (300.0, 280.0, 280.0)] {
+            assert_eq!(ConfirmWidth::Compact.px(vw), compact, "compact @{vw}");
+            assert_eq!(ConfirmWidth::Wide.px(vw), wide, "wide @{vw}");
+        }
     }
 
     #[test]

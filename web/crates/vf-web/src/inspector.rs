@@ -1693,14 +1693,14 @@ pub(crate) fn render_apply_preflight_dialog(
     coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout};
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, ConfirmWidth};
     let viewport = Rect::new(0.0, 0.0, vw, vh);
     block_hits(scene, viewport, "dialog:surface");
 
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::Meta.metrics();
-    let w = 560.0_f32.min((vw - 32.0).max(280.0));
+    let w = ConfirmWidth::Wide.px(vw);
     let column = ConfirmLayout::column(w);
     let extra_files = dlg.result.files.len().saturating_sub(8);
     let has_err = !dlg.result.conflicts.is_empty() || !dlg.result.message.is_empty();
@@ -1763,14 +1763,14 @@ pub(crate) fn render_archive_worktree_dialog(
     coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, draw_lines, wrapped};
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, ConfirmWidth, draw_lines, wrapped};
     let viewport = Rect::new(0.0, 0.0, vw, vh);
     block_hits(scene, viewport, "dialog:surface");
 
     let mono_tm = TypeRole::Mono.metrics();
-    let w = 480.0_f32.min((vw - 32.0).max(280.0));
-    let column = ConfirmLayout::column(w);
     let shown = dlg.files.len().min(6);
+    let w = if shown > 0 { ConfirmWidth::Wide } else { ConfirmWidth::Compact }.px(vw);
+    let column = ConfirmLayout::column(w);
     let message = (dlg.running_jobs > 0).then(|| {
         let action = if dlg.remove_worktree { "Removing the worktree" } else { "Archiving" };
         let message = format!("{action} stops {}.", crate::proc_popover::process_count(dlg.running_jobs));
@@ -1830,7 +1830,7 @@ pub(crate) fn render_irreversible_revert_dialog(
     coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
-    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout};
+    use crate::ui::dialog::{CONFIRM_LINE_GAP, ConfirmFooter, ConfirmLayout, ConfirmWidth};
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let viewport = Rect::new(0.0, 0.0, vw, vh);
@@ -1838,7 +1838,7 @@ pub(crate) fn render_irreversible_revert_dialog(
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
-    let w = 420.0_f32.min((vw - 32.0).max(280.0));
+    let w = ConfirmWidth::Compact.px(vw);
     let column = ConfirmLayout::column(w);
     let show_hint = dlg.hint_until_ms.is_some_and(|u| now_ms < u);
 
