@@ -435,7 +435,7 @@ async function main() {
               hit => hit.action === "view:edit")`), "An offline Library must disable asset edits");
             await captureClick("global:tab", "image-studio/gallery", "gallery-open", async () => {
               assert(await evaluate(`window.__vfLastFrame.scene.hit_regions.some(
-                hit => hit.action === "view:button" && hit.payload.startsWith("s0/0/key:"))`),
+                hit => hit.action === "view:button" && /^s\\d+\\/0\\/key:/.test(hit.payload))`),
                 "Gallery must open from the cached reference receipts");
               await evaluate(`(async () => {
                 await (${loadDemoBitmaps.toString()})(window.__vfLastFrame, ${imagesJson});

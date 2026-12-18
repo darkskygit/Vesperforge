@@ -249,7 +249,7 @@ jobs:
         run: |
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --features visual-fixture --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
-          node tools/capture_visual_fixtures.mjs --scenes cjk-mixed-prose --out "$RUNNER_TEMP/cjk-fixtures"
+          node tools/capture_visual_fixtures.mjs --scenes cjk-mixed-prose,plugin-view-offline,plugin-view-studio-recipes-offline --out "$RUNNER_TEMP/cjk-fixtures"
 
   harness-macos:
     needs: changes
