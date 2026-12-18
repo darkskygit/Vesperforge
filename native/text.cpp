@@ -539,7 +539,9 @@ struct Session {
             return;
         }
         if (model.deepseek) {
+            const bool bos_sink_guard = deepseek ? deepseek->bos_sink_guard : model.deepseek->has_bos_sink_guard;
             deepseek.emplace(model.deepseek->config, context_len);
+            deepseek->bos_sink_guard = bos_sink_guard;
             if (deepseek_copy_draft_k() != 0) {
                 deepseek_copy.emplace(deepseek_copy_ngram());
             } else {
@@ -6442,7 +6444,7 @@ uint32_t vf_dsv41_prefill_chunk_rows(size_t max_streams) noexcept {
 }
 
 int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
-                       bool cone, int32_t image_token, int32_t prefill_chunk_rows,
+                       bool cone, int32_t image_token, int32_t bos_token, int32_t prefill_chunk_rows,
                        void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         vf::set_default_device(vf::mx::Device::gpu);
@@ -6451,6 +6453,7 @@ int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
         }
         auto cfg = vf::dsv41::Config::checkpoint(static_cast<int>(count));
         cfg.max_position_embeddings = max_context;
+        cfg.bos_token_id = bos_token;
         cfg.compress_ratios.assign(ratios, ratios + count);
         cfg.prefill_chunk_rows = prefill_chunk_rows;
         auto model = std::make_unique<vf::Model>(false, false);
@@ -6614,6 +6617,14 @@ void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead re
     model.deepseek_engram_group_size = engram_group_size;
     model.deepseek_identity.weight_digest = weight_digest;
     model.deepseek_identity.config_digest = config_digest;
+    if (model.deepseek) {
+        try {
+            model.deepseek->refresh_bos_sink_guard();
+        } catch (...) {
+            model.deepseek->has_bos_sink_guard = false;
+            model.deepseek->bos_sink_bias.clear();
+        }
+    }
     if (!model.deepseek || prefetch_decode == nullptr || vf::mx::default_device() != vf::mx::Device::gpu) {
         return;
     }
@@ -7844,6 +7855,20 @@ extern "C" int vf_text_cohort_prefill_p(const VfCohortSegment* segments, size_t 
                                                     nullptr, 0));
         vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0});
     });
+}
+
+extern "C" bool vf_dsv41_has_bos_sink_guard(const void* handle) noexcept {
+    if (!handle) return false;
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    return model.deepseek && model.deepseek->has_bos_sink_guard;
+}
+
+extern "C" void vf_dsv41_session_set_bos_sink_guard(void* handle, bool enabled) noexcept {
+    if (!handle) return;
+    auto& state = *static_cast<vf::Session*>(handle);
+    if (state.model.deepseek && state.deepseek) {
+        state.deepseek->bos_sink_guard = enabled && state.model.deepseek->has_bos_sink_guard;
+    }
 }
 
 extern "C" int vf_dsv41_cohort_prefill_p(
@@ -9935,8 +9960,12 @@ extern "C" int vf_text_session_snapshot_export(
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size(), cells);
         };
         if (session.deepseek) {
+            auto identity = session.model.deepseek_identity;
+            if (session.model.deepseek->has_bos_sink_guard && session.deepseek->bos_sink_guard) {
+                identity.config_digest ^= 0x424f5353494e4b31ULL;
+            }
             vf::snapshot::export_deepseek(*session.deepseek, *session.model.deepseek,
-                session.model.deepseek_identity, length, {ends, count}, anchor, write);
+                identity, length, {ends, count}, anchor, write);
         } else if (session.bailing) {
             vf::snapshot::export_bailing(*session.bailing, session.model.bailing_identity,
                 length, {ends, count}, anchor, write);
@@ -9987,9 +10016,13 @@ extern "C" int vf_text_session_snapshot_begin(
             if (state.active_turn || state.active_step || length > static_cast<uint64_t>(state.context_limit)) {
                 throw std::invalid_argument("DeepSeek snapshot does not fit this session");
             }
+            auto identity = session.model.deepseek_identity;
+            if (session.model.deepseek->has_bos_sink_guard && session.deepseek->bos_sink_guard) {
+                identity.config_digest ^= 0x424f5353494e4b31ULL;
+            }
             importer->deepseek = std::make_unique<vf::dsv41::SnapshotImporter>(
                 state, std::span<const uint8_t>{anchor, anchor_size},
-                session.model.deepseek_identity, static_cast<int>(length));
+                identity, static_cast<int>(length));
         } else if (session.bailing) {
             if (fault) throw std::invalid_argument("Bailing snapshots have no QSA cells");
             session.reset();

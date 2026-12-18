@@ -577,6 +577,7 @@ impl TextModel {
             source_weight_fingerprint: None,
             _allocator_lease: allocator_lease,
             source: Some(source),
+            has_bos_sink_guard: false,
             effective_weight_fingerprint: {
                 let mut hasher = crate::moss_lora::Sha256::new();
                 hasher.update(b"bailing-effective-v1");

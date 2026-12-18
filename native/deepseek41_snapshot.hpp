@@ -318,6 +318,7 @@ public:
           anchor_bytes_(anchor_bytes.begin(), anchor_bytes.end()),
           ar_(anchor_bytes_),
           staged_(session.config, session.context_limit, session.rng.state) {
+        staged_.bos_sink_guard = session.bos_sink_guard;
         if (ar_.u32() != kAnchorMagic) {
             throw std::invalid_argument("deepseek41 snapshot: invalid anchor magic");
         }

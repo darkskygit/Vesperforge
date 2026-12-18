@@ -1220,8 +1220,8 @@ fn admit<'model>(
     let snapshot = if let Some((scope, weights)) = cache {
         model.verify_streaming_weights().map_err(|err| ("prompt_tokens", err.to_string()))?;
         let layout = model.layout();
-        let canonical = layout.session_cache_domain(weights, plan, mtp, false);
-        let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+        let canonical = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, false);
+        let ragged = layout.session_cache_domain_for_mode(weights, plan, mode, mtp, true);
         let boundaries = layout.prefill_boundaries(tokens.len());
         let picked = text_engine::pick_snapshot(
             mode,
@@ -2972,6 +2972,18 @@ fn prefill_telemetry_reports_shared_dispatch_time_for_each_chunk() {
     }));
 }
 
+fn admitted_mode_for_model(
+    kind: precision::ModelKind,
+    requested: PrecisionMode,
+    active: impl IntoIterator<Item = PrecisionMode>,
+) -> PrecisionMode {
+    if kind == precision::ModelKind::DeepSeek41 {
+        requested
+    } else {
+        scheduler::admitted_mode(requested, active)
+    }
+}
+
 fn prefill_cohort<'model>(
     model: &TextModel,
     slots: &mut [Option<Lane<'model>>],
@@ -2987,7 +2999,7 @@ fn prefill_cohort<'model>(
             if !lane.generation.ids.is_empty() || lane.core.special {
                 return None;
             }
-            lane.session.prefill_cohort_id().map(|id| (lane.mode, id))
+            lane.session.prefill_cohort_id().map(|id| (lane.session.precision_mode(), id))
         });
         let mut exact_cones = 0;
         let mut cohort = None;
@@ -3071,7 +3083,7 @@ fn prefill_cohort<'model>(
             for (slot, outcome) in selected.into_iter().zip(outcomes) {
                 if !outcome.chunks.is_empty() {
                     let lane = slots[slot].as_mut().expect("prefilling slot");
-                    if shared && lane.mode != PrecisionMode::Exact && let Some(snapshot) = &mut lane.snapshot {
+                    if shared && lane.session.precision_mode() != PrecisionMode::Exact && let Some(snapshot) = &mut lane.snapshot {
                         snapshot.ragged = true;
                     }
                     // Every segment in this dispatch shares the observed wall time.
@@ -3947,9 +3959,15 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                 let id = request.id.clone();
                 let line_no = request.line_no;
                 let admitted_at = run.started.elapsed();
-                // An auto request joins the exact plan of an active exact lane.
+                // DeepSeek-V4.1 keeps each lane's requested mode because auto decode already
+                // normalizes to exact while preserving the per-lane BOS sink guard. Other
+                // models join the exact plan of an active exact lane.
                 let requested = mode_of(&request);
-                let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
+                let mode = admitted_mode_for_model(
+                    model.kind(),
+                    requested,
+                    slots.iter().flatten().map(|lane| lane.mode),
+                );
                 reclaim_telemetry::set_stage(Stage::SessionOpen);
                 let admission = admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
                             run.next_admit_seq, (requested, mode), options.streams, think,
@@ -6003,4 +6021,32 @@ fn dsv41_verify_nax_saves_frontier_at_narrow_and_wide_widths() {
         assert!(guard.frontier.is_some(),
                    "width={width} observe_margins={observe_margins}");
     }
+}
+
+#[test]
+fn admitted_mode_for_deepseek41_preserves_requested_mode_beside_exact_lane() {
+    assert_eq!(
+        admitted_mode_for_model(
+            precision::ModelKind::DeepSeek41,
+            PrecisionMode::Auto,
+            [PrecisionMode::Exact],
+        ),
+        PrecisionMode::Auto,
+    );
+    assert_eq!(
+        admitted_mode_for_model(
+            precision::ModelKind::DeepSeek41,
+            PrecisionMode::Exact,
+            [PrecisionMode::Auto],
+        ),
+        PrecisionMode::Exact,
+    );
+    assert_eq!(
+        admitted_mode_for_model(
+            precision::ModelKind::Qwen27,
+            PrecisionMode::Auto,
+            [PrecisionMode::Exact],
+        ),
+        PrecisionMode::Exact,
+    );
 }

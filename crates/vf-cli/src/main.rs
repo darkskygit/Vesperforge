@@ -1786,6 +1786,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         && precision::candidate_plan_override()?.is_some();
     let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), sampling_active,
         explicit_candidate, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
+    session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
     let plan = session.plan();
     let mtp = prompt_mtp_for_plan(mtp, plan, model.kind());

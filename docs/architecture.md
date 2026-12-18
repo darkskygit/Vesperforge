@@ -124,6 +124,12 @@ DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
 take up to four lanes and size their chunk width once at load time from the
 configured concurrency: 2,048-token chunks for one or two streams, and
 1,024-token chunks for three to 32 streams (up to 4,096 rows per cohort).
+When a 40-layer, 384-expert DeepSeek-V4.1 checkpoint with `bos_token_id == 0`
+matches the known `ffn.gate.bias` BF16 SHA-256 fingerprint, `--precision auto`
+and `--precision fast` guard non-BOS text tokens against the 22 known BOS sink
+experts across 19 layers via a precomputed `-1e4` bias penalty, while
+`--precision exact` preserves the unmodified checkpoint routing graph at `0 ULP`
+and uses a separate snapshot identity.
 `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS=1024|2048|4096` overrides that chunk size
 and allows up to 16,384 rows per cohort. The device budget counts
 each decode lane's KV state and at most four lanes of deferred Cone state.

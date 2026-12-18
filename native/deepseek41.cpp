@@ -31,7 +31,150 @@ std::mutex& profile_mutex() {
     return mutex;
 }
 
+uint16_t f32_to_bf16_rne(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        if ((bits & 0x007fffffu) != 0) {
+            return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+        }
+        return static_cast<uint16_t>(bits >> 16);
+    }
+    const uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7fffu + lsb;
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+std::array<uint8_t, 32> sha256_bytes(std::span<const uint8_t> data) {
+    static constexpr std::array<uint32_t, 64> k{{
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    }};
+    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+    std::array<uint32_t, 8> h{{
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    }};
+    auto compress = [&](const uint8_t block[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[4 * i]) << 24) |
+                   (static_cast<uint32_t>(block[4 * i + 1]) << 16) |
+                   (static_cast<uint32_t>(block[4 * i + 2]) << 8) |
+                   static_cast<uint32_t>(block[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + s1 + ch + k[static_cast<size_t>(i)] + w[i];
+            const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+
+    size_t offset = 0;
+    while (data.size() - offset >= 64) {
+        compress(data.data() + offset);
+        offset += 64;
+    }
+    uint8_t tail[128]{};
+    const size_t rem = data.size() - offset;
+    if (rem > 0) {
+        std::memcpy(tail, data.data() + offset, rem);
+    }
+    tail[rem] = 0x80u;
+    const size_t total_blocks = (rem + 1 + 8 <= 64) ? 1 : 2;
+    const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        tail[total_blocks * 64 - 8 + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((bit_len >> (56 - 8 * i)) & 0xffu);
+    }
+    compress(tail);
+    if (total_blocks == 2) {
+        compress(tail + 64);
+    }
+
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < 8; ++i) {
+        out[4 * i] = static_cast<uint8_t>((h[i] >> 24) & 0xffu);
+        out[4 * i + 1] = static_cast<uint8_t>((h[i] >> 16) & 0xffu);
+        out[4 * i + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xffu);
+        out[4 * i + 3] = static_cast<uint8_t>(h[i] & 0xffu);
+    }
+    return out;
+}
+
 }  // namespace
+
+std::optional<std::array<uint8_t, 32>> compute_gate_bias_bf16_sha256(
+    const Weights& weights, const std::string& prefix, int num_layers, int moe_experts) {
+    if (num_layers <= 0 || moe_experts <= 0) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> bytes;
+    bytes.reserve(static_cast<size_t>(num_layers) * static_cast<size_t>(moe_experts) * 2u);
+    const std::string base = prefix.empty() ? std::string() : (prefix + ".");
+    for (int l = 0; l < num_layers; ++l) {
+        const std::string key = base + "layers." + std::to_string(l) + ".ffn.gate.bias";
+        if (!weights.has(key)) {
+            return std::nullopt;
+        }
+        const auto& tensor = weights.get(key);
+        if (tensor.ndim() != 1 || tensor.shape(0) != moe_experts) {
+            return std::nullopt;
+        }
+        if (tensor.dtype() == mx::bfloat16) {
+            Array c = (tensor.is_available() && !tensor.has_primitive() && tensor.flags().row_contiguous)
+                          ? tensor
+                          : mx::contiguous(tensor);
+            if (!c.is_available() || c.has_primitive()) {
+                mx::eval(c);
+            }
+            const auto* ptr = c.data<uint16_t>();
+            for (int e = 0; e < moe_experts; ++e) {
+                const uint16_t bits = ptr[e];
+                bytes.push_back(static_cast<uint8_t>(bits & 0xffu));
+                bytes.push_back(static_cast<uint8_t>((bits >> 8) & 0xffu));
+            }
+        } else {
+            Array c = tensor.dtype() == mx::float32 ? mx::contiguous(tensor)
+                                                    : mx::contiguous(mx::astype(tensor, mx::float32));
+            if (!c.is_available() || c.has_primitive()) {
+                mx::eval(c);
+            }
+            const auto* ptr = c.data<float>();
+            for (int e = 0; e < moe_experts; ++e) {
+                const uint16_t bits = f32_to_bf16_rne(ptr[e]);
+                bytes.push_back(static_cast<uint8_t>(bits & 0xffu));
+                bytes.push_back(static_cast<uint8_t>((bits >> 8) & 0xffu));
+            }
+        }
+    }
+    return sha256_bytes(bytes);
+}
 
 void ProfileTotals::merge(const ProfileTotals& other) {
     for (size_t i = 0; i < ms.size(); ++i) ms[i] += other.ms[i];
@@ -171,6 +314,64 @@ void ProfileScope::routed_experts(const Array& ids, int experts) {
     ++totals.routed_layers;
 }
 
+bool Model::refresh_bos_sink_guard() {
+    return refresh_bos_sink_guard_with_spec(kBosSinkGateBiasSha256, 40, 384, kBosSinkExperts);
+}
+
+bool Model::refresh_bos_sink_guard_with_spec(const std::array<uint8_t, 32>& expected_sha256,
+                                             int required_layers,
+                                             int required_experts,
+                                             std::span<const BosSinkExpertEntry> entries) {
+    has_bos_sink_guard = false;
+    bos_sink_bias.assign(static_cast<size_t>(std::max(0, config.num_layers)), std::nullopt);
+    if (config.num_layers != required_layers || config.moe_experts != required_experts ||
+        config.bos_token_id != 0 || entries.empty()) {
+        return false;
+    }
+    const auto digest = compute_gate_bias_bf16_sha256(weights, prefix, required_layers, required_experts);
+    if (!digest || *digest != expected_sha256) {
+        return false;
+    }
+    enable_bos_sink_guard_for_test(entries);
+    return true;
+}
+
+void Model::enable_bos_sink_guard_for_test(std::span<const BosSinkExpertEntry> entries) {
+    has_bos_sink_guard = false;
+    bos_sink_bias.assign(static_cast<size_t>(std::max(0, config.num_layers)), std::nullopt);
+    std::map<int, std::vector<int>> by_layer;
+    for (const auto& entry : entries) {
+        if (entry.layer < 0 || entry.layer >= config.num_layers ||
+            entry.expert < 0 || entry.expert >= config.moe_experts) {
+            throw std::out_of_range("DeepSeek BOS sink guard entry out of model bounds");
+        }
+        by_layer[entry.layer].push_back(entry.expert);
+    }
+    if (by_layer.empty()) {
+        return;
+    }
+    std::vector<Array> to_eval;
+    to_eval.reserve(by_layer.size());
+    for (const auto& [layer, experts] : by_layer) {
+        const std::string key = layer_key(layer) + ".ffn.gate.bias";
+        const auto& src = weights.get(key);
+        Array f32 = src.dtype() == mx::float32 ? mx::contiguous(src) : mx::contiguous(mx::astype(src, mx::float32));
+        if (!f32.is_available() || f32.has_primitive()) {
+            mx::eval(f32);
+        }
+        std::vector<float> vals(static_cast<size_t>(config.moe_experts));
+        std::memcpy(vals.data(), f32.data<float>(), vals.size() * sizeof(float));
+        for (int e : experts) {
+            vals[static_cast<size_t>(e)] -= kBosSinkBiasPenalty;
+        }
+        Array penalized(vals.data(), {config.moe_experts}, mx::float32);
+        to_eval.push_back(penalized);
+        bos_sink_bias[static_cast<size_t>(layer)] = std::move(penalized);
+    }
+    mx::eval(to_eval);
+    has_bos_sink_guard = true;
+}
+
 uint64_t Model::weight_bytes() const {
     std::unordered_set<uintptr_t> seen_ids;
     std::unordered_set<const void*> seen_buffers;
@@ -201,7 +402,8 @@ struct ConeCohort {
     struct LaneChunk {
         int start;
         int end;
-        bool has_image_mask;
+        bool has_row_kinds;
+        bool all_non_bos;
     };
 
     ConeCohort(uint64_t id, size_t width, bool exact_trellis, bool nax_sparse_prefill, bool shard_prefill)
@@ -218,6 +420,83 @@ struct ConeCohort {
 };
 
 namespace {
+
+struct CohortRouteMasks {
+    std::vector<std::vector<uint8_t>> storage;
+    std::vector<const std::vector<uint8_t>*> lane_masks;
+    bool all_non_bos = false;
+};
+
+CohortRouteMasks build_cohort_route_masks(const Model& model,
+                                          std::span<Session* const> sessions,
+                                          std::span<const std::span<const int32_t>> lane_tokens,
+                                          std::span<const std::vector<uint8_t>* const> lane_image_masks) {
+    CohortRouteMasks out;
+    const size_t width = sessions.size();
+    if (!model.has_bos_sink_guard) {
+        out.lane_masks.assign(lane_image_masks.begin(), lane_image_masks.end());
+        return out;
+    }
+    const int bos_id = model.config.bos_token_id;
+    bool all_non_bos = true;
+    bool any_non_default = false;
+    for (size_t i = 0; i < width; ++i) {
+        const bool guard = sessions[i]->bos_sink_guard;
+        const auto tokens = lane_tokens[i];
+        const auto* img = lane_image_masks[i];
+        if (!guard) {
+            all_non_bos = false;
+        }
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            const bool is_img = img != nullptr && t < img->size() && (*img)[t] != 0;
+            if (is_img) {
+                all_non_bos = false;
+                any_non_default = true;
+            } else if (guard && tokens[t] != bos_id) {
+                any_non_default = true;
+            } else {
+                all_non_bos = false;
+            }
+        }
+    }
+    out.lane_masks.assign(width, nullptr);
+    if (all_non_bos) {
+        out.all_non_bos = true;
+        return out;
+    }
+    if (!any_non_default) {
+        return out;
+    }
+    out.storage.resize(width);
+    for (size_t i = 0; i < width; ++i) {
+        const bool guard = sessions[i]->bos_sink_guard;
+        const auto tokens = lane_tokens[i];
+        const auto* img = lane_image_masks[i];
+        bool lane_has_non_default = false;
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            const bool is_img = img != nullptr && t < img->size() && (*img)[t] != 0;
+            if (is_img || (guard && tokens[t] != bos_id)) {
+                lane_has_non_default = true;
+                break;
+            }
+        }
+        if (!lane_has_non_default) {
+            continue;
+        }
+        auto& dst = out.storage[i];
+        dst.resize(tokens.size(), kRouteRowDefault);
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            const bool is_img = img != nullptr && t < img->size() && (*img)[t] != 0;
+            if (is_img) {
+                dst[t] = kRouteRowImage;
+            } else if (guard && tokens[t] != bos_id) {
+                dst[t] = kRouteRowNonBos;
+            }
+        }
+        out.lane_masks[i] = &dst;
+    }
+    return out;
+}
 
 bool exact_trellis_prefill(const Model& model, vf::precision::Plan plan) {
     return model.weights.has_trellis_weights() && (plan & vf::precision::c_ds41_trellis_prefill) == 0;
@@ -380,7 +659,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool verify_nax = false,
                                          const Array* batch_positions = nullptr,
                                          bool exact_trellis = false,
-                                         bool trellis_nax = false) {
+                                         bool trellis_nax = false,
+                                         bool all_non_bos = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -770,7 +1050,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
-                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax, exact_trellis, trellis_nax);
+                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax, exact_trellis, trellis_nax,
+                            model.bos_sink_bias_for_layer(layer), all_non_bos);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -900,9 +1181,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
 
         std::vector<Array> h_parts, pre_parts;
         std::vector<int> starts, lengths;
-        std::vector<std::vector<uint8_t>> image_masks(width);
+        std::vector<std::vector<uint8_t>> row_kinds(width);
         std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
         std::vector<LaneSharedAttn> shared(width);
+        const bool chunk_all_non_bos =
+            model.has_bos_sink_guard &&
+            std::all_of(chunk.begin(), chunk.end(), [](const auto& r) { return r.all_non_bos; });
         bool need_dspark_taps = false;
         for (size_t i = 0; i < width; ++i) {
             const auto& rows = chunk[i];
@@ -911,8 +1195,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             lengths.push_back(len);
             h_parts.emplace_back(0.0f);
             pre_parts.emplace_back(0.0f);
-            cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), image_masks[i]);
-            if (rows.has_image_mask) masks[i] = &image_masks[i];
+            cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), row_kinds[i]);
+            if (!chunk_all_non_bos && rows.has_row_kinds) masks[i] = &row_kinds[i];
             if (cfg.has_dspark() && rows.end > final_ends[i] - cfg.dspark_ring_size) {
                 need_dspark_taps = true;
             }
@@ -957,7 +1241,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        masks, shared, nullptr, false, l == mid,
                                                        0, false, {}, false, tap_ptr,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill,
-                                                       nullptr, false, nullptr, cohort.exact_trellis);
+                                                       nullptr, false, nullptr, cohort.exact_trellis, false,
+                                                       chunk_all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < layer_end) {
@@ -1125,6 +1410,8 @@ Array forward_prefill_multimodal(const Model& model,
         std::vector<int> lane_lengths{len};
         std::vector<const std::vector<uint8_t>*> lane_image_masks{
             (image_mask != nullptr && !image_mask->empty()) ? image_mask : nullptr};
+        const std::array<std::span<const int32_t>, 1> lane_tokens{tokens};
+        const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, lane_image_masks);
         std::vector<LaneSharedAttn> shared_attns(1);
         std::vector<size_t> caller_by_lane;
         const bool exact_trellis = exact_trellis_prefill(model, plan);
@@ -1134,9 +1421,10 @@ Array forward_prefill_multimodal(const Model& model,
         for (int l = 0; l < cfg.num_layers; ++l) {
             auto [h_next, pre_next] = run_layer_cohort(
                 model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)), h, pre_mix, sessions,
-                start_positions, lane_lengths, lane_image_masks, shared_attns,
+                start_positions, lane_lengths, route_masks.lane_masks, shared_attns,
                 engram_inputs, false, false, 0, false,
-                caller_by_lane, false, nullptr, false, shard_prefill, nullptr, false, nullptr, exact_trellis);
+                caller_by_lane, false, nullptr, false, shard_prefill, nullptr, false, nullptr, exact_trellis, false,
+                route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -1286,6 +1574,7 @@ void forward_prefill_cohort(const Model& model,
     auto& sessions = caller_by_lane.empty() ? caller_sessions : ordered_sessions;
     std::vector<int> start_positions(sessions.size()), lane_lengths(sessions.size());
     std::vector<const std::vector<uint8_t>*> lane_image_masks(sessions.size());
+    std::vector<std::span<const int32_t>> lane_tokens(sessions.size());
     std::vector<int32_t> flat_tokens;
     flat_tokens.reserve(static_cast<size_t>(total_n));
     for (size_t lane = 0; lane < sessions.size(); ++lane) {
@@ -1293,8 +1582,10 @@ void forward_prefill_cohort(const Model& model,
         start_positions[lane] = sessions[lane]->cursor;
         lane_lengths[lane] = static_cast<int>(segment.tokens.size());
         lane_image_masks[lane] = segment.is_image.empty() ? nullptr : &segment.is_image;
+        lane_tokens[lane] = segment.tokens;
         flat_tokens.insert(flat_tokens.end(), segment.tokens.begin(), segment.tokens.end());
     }
+    const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, lane_image_masks);
 
     const rope::LayerInvFreqs rope_freqs(cfg);
     const auto run_trunk = [&](int layers, std::vector<Array>* captured_taps) {
@@ -1318,10 +1609,11 @@ void forward_prefill_cohort(const Model& model,
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
-                                                       lane_image_masks, shared_attns,
+                                                       route_masks.lane_masks, shared_attns,
                                                        engram_inputs, false, false, 0, false,
                                                        caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
-                                                       nullptr, false, nullptr, exact_trellis);
+                                                       nullptr, false, nullptr, exact_trellis, false,
+                                                       route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < layers) {
@@ -1430,13 +1722,15 @@ void forward_prefill_cohort(const Model& model,
             const int len = lane_lengths[i];
             const int end = offset + len;
             const auto* image_mask = lane_image_masks[i];
+            const auto* route_mask = route_masks.lane_masks[i];
             auto lane_h = sessions.size() == 1 ? h
                 : mx::slice(h, {offset, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size});
             auto lane_pre = sessions.size() == 1 ? pre_mix
                 : mx::slice(pre_mix, {offset, 0}, {end, cfg.hc_mult});
             auto lane_x = sessions.size() == 1 ? x_norm
                 : mx::slice(x_norm, {offset, 0}, {end, cfg.hidden_size});
-            replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, image_mask);
+            replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, route_mask,
+                                          route_masks.all_non_bos ? kRouteRowNonBos : kRouteRowDefault);
             {
                 ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
                 compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", false,
@@ -1449,7 +1743,11 @@ void forward_prefill_cohort(const Model& model,
                 session.push_engram_history(segments[caller_index(i)].tokens[static_cast<size_t>(t)], image);
             }
             session.cursor += len;
-            chunk.push_back({start, session.cursor, image_mask != nullptr});
+            const bool lane_all_non_bos = route_masks.all_non_bos ||
+                (route_mask != nullptr && !route_mask->empty() &&
+                 std::all_of(route_mask->begin(), route_mask->end(),
+                             [](uint8_t k) { return k == kRouteRowNonBos; }));
+            chunk.push_back({start, session.cursor, route_masks.all_non_bos || route_mask != nullptr, lane_all_non_bos});
             roots.push_back(*replay.midpoint.h_bf16);
             roots.push_back(*replay.midpoint.pre_mix_f32);
             append_state_roots(session, roots);
@@ -1500,6 +1798,7 @@ void forward_decode_batch(const Model& model,
     std::vector<int> lane_lengths(static_cast<size_t>(w), 1);
     std::vector<std::vector<uint8_t>> single_masks(static_cast<size_t>(w));
     std::vector<const std::vector<uint8_t>*> lane_image_masks(static_cast<size_t>(w), nullptr);
+    std::vector<std::span<const int32_t>> lane_tokens(static_cast<size_t>(w));
 
     for (int i = 0; i < w; ++i) {
         if (sessions[static_cast<size_t>(i)]->cone.active) {
@@ -1507,11 +1806,13 @@ void forward_decode_batch(const Model& model,
         }
         sessions[static_cast<size_t>(i)]->check_capacity(1);
         start_positions[static_cast<size_t>(i)] = sessions[static_cast<size_t>(i)]->cursor;
+        lane_tokens[static_cast<size_t>(i)] = {&tokens[static_cast<size_t>(i)], 1};
         if (is_image != nullptr && i < static_cast<int>(is_image->size())) {
             single_masks[static_cast<size_t>(i)] = {(*is_image)[static_cast<size_t>(i)]};
             lane_image_masks[static_cast<size_t>(i)] = &single_masks[static_cast<size_t>(i)];
         }
     }
+    const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, lane_image_masks);
 
     std::optional<ProfileScope> profile;
     begin_profile(profile, sessions, cfg, false);
@@ -1547,10 +1848,11 @@ void forward_decode_batch(const Model& model,
         auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                    h, pre_mix, sessions,
                                                    start_positions, lane_lengths,
-                                                   lane_image_masks, shared_attns,
+                                                   route_masks.lane_masks, shared_attns,
                                                    engram_inputs, exact_lanes, false, 0, single_row_mqa8,
                                                    {}, split_attn, tap_ptr, false, false, nullptr,
-                                                   verify_nax, &positions, false, trellis_nax);
+                                                   verify_nax, &positions, false, trellis_nax,
+                                                   route_masks.all_non_bos);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
         const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1653,6 +1955,8 @@ VerifyStepResult forward_verify_step(const Model& model,
         std::vector<int> lane_lengths{rows};
         std::vector<const std::vector<uint8_t>*> lane_image_masks{
             (is_image != nullptr && !is_image->empty()) ? is_image : nullptr};
+        const std::array<std::span<const int32_t>, 1> lane_tokens{tokens};
+        const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, lane_image_masks);
 
         auto tok_buf = mx::allocator::malloc(tokens.size() * sizeof(int32_t));
         std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), tokens.size() * sizeof(int32_t));
@@ -1684,10 +1988,11 @@ VerifyStepResult forward_verify_step(const Model& model,
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
-                                                       lane_image_masks, shared_attns,
+                                                       route_masks.lane_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax, nullptr, false, trellis_nax);
+                                                       false, false, nullptr, verify_nax, nullptr, false, trellis_nax,
+                                                       route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1929,6 +2234,11 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
         }
         const Array positions(row_positions.data(), mx::Shape{total_rows}, mx::int32);
+        std::vector<std::span<const int32_t>> lane_tokens(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            lane_tokens[i] = lanes[i].tokens;
+        }
+        const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, masks);
         if (engram_inputs && engram_inputs->prefetch_decode) engram_inputs->prefetch_decode();
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
@@ -1940,10 +2250,11 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions, starts, lengths,
-                                                       masks, shared_attns, engram_inputs, true, false, 0,
+                                                       route_masks.lane_masks, shared_attns, engram_inputs, true, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
                                                        false, false, nullptr, verify_nax,
-                                                       &positions, false, trellis_nax);
+                                                       &positions, false, trellis_nax,
+                                                       route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&

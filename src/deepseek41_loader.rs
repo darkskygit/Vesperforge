@@ -169,6 +169,8 @@ pub struct DeepSeek41Config {
     pub max_position_embeddings: usize,
     pub num_hidden_layers: usize,
     #[serde(default)]
+    pub bos_token_id: Option<u32>,
+    #[serde(default)]
     pub image_token_id: Option<u32>,
     #[serde(default)]
     pub num_nextn_predict_layers: Option<usize>,
@@ -211,12 +213,15 @@ impl DeepSeek41Config {
         #[derive(Deserialize)]
         struct ConfigFile {
             #[serde(default)]
+            bos_token_id: Option<u32>,
+            #[serde(default)]
             image_token_id: Option<u32>,
             text_config: DeepSeek41Config,
         }
         let parsed = serde_json::from_slice::<ConfigFile>(bytes)
             .map_err(|err| err.to_string())?;
         let mut config = parsed.text_config;
+        config.bos_token_id = config.bos_token_id.or(parsed.bos_token_id);
         config.image_token_id = parsed
             .image_token_id
             .or(config.image_token_id)
@@ -2125,5 +2130,39 @@ mod tests {
         let (codes, scales) = encode_woa8(&source, 32).unwrap();
         assert_eq!(scales, [0]);
         assert_eq!(&codes[..4], &[8, 184, 0, 128]);
+    }
+
+    #[test]
+    fn deepseek41_config_merges_top_level_bos_token_id() {
+        let top_level = serde_json::json!({
+            "bos_token_id": 7,
+            "text_config": {
+                "engram_vocab_size": 128,
+                "engram_compressed_vocab_size": 32,
+                "engram_num_embeddings": [16, 16],
+                "engram_layer_ids": [0, 1],
+                "engram_head_dim": 256,
+                "engram_n_heads": 8,
+                "engram_max_ngram_size": 4,
+                "engram_pad_token_id": 2,
+                "vocab_size": 256,
+                "index_n_heads": 4,
+                "rope_scaling": {
+                    "rope_type": "yarn",
+                    "factor": 4.0,
+                    "original_max_position_embeddings": 64
+                },
+                "compress_ratios": [0, 2, 1, 1],
+                "max_position_embeddings": 2048,
+                "num_hidden_layers": 4
+            }
+        });
+        let parsed = DeepSeek41Config::parse(&serde_json::to_vec(&top_level).unwrap()).unwrap();
+        assert_eq!(parsed.bos_token_id, Some(7));
+
+        let mut nested = top_level.clone();
+        nested["text_config"]["bos_token_id"] = serde_json::json!(3);
+        let parsed_nested = DeepSeek41Config::parse(&serde_json::to_vec(&nested).unwrap()).unwrap();
+        assert_eq!(parsed_nested.bos_token_id, Some(3));
     }
 }

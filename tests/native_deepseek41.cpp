@@ -6800,6 +6800,487 @@ void test_verify_readout() {
     std::puts("[verify readout] exact finite flags and argmax");
 }
 
+void test_bos_sink_guard_fingerprint_and_routing() {
+    auto require = [](bool cond, const std::string& msg) {
+        if (!cond) {
+            throw std::runtime_error("BOS sink guard test failed: " + msg);
+        }
+    };
+    auto require_exact = [&](const Array& a, const Array& b, const std::string& label) {
+        require(compare_exact_f32(a, b, label).equal, label);
+    };
+    auto arrays_bit_equal = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(mx::astype(a_in, mx::float32));
+        auto b = mx::contiguous(mx::astype(b_in, mx::float32));
+        mx::eval(a, b);
+        if (a.shape() != b.shape()) return false;
+        return std::memcmp(a.data<float>(), b.data<float>(), a.size() * sizeof(float)) == 0;
+    };
+
+    // 1. Verify the 19-layer, 22-expert table and absence of L36 E370.
+    {
+        require(kBosSinkExperts.size() == 22, "expected 22 BOS sink experts");
+        std::unordered_set<int> layers;
+        for (const auto& entry : kBosSinkExperts) {
+            layers.insert(entry.layer);
+            require(!(entry.layer == 36 && entry.expert == 370), "L36 E370 must not be in BOS sink table");
+        }
+        require(layers.size() == 19, "expected 19 distinct layers in BOS sink table");
+    }
+
+    // 2. Verify SHA-256 fingerprint normalization (BF16 vs F32 round-to-nearest-even) and hit/miss gates.
+    {
+        Config cfg = Config::production_40();
+        Weights w_bf16;
+        Weights w_f32;
+        for (int l = 0; l < 40; ++l) {
+            auto f32 = synth_array({384}, mx::float32, 9001u + static_cast<uint32_t>(l), 1.5f);
+            auto bf16 = mx::astype(f32, mx::bfloat16);
+            mx::eval(f32, bf16);
+            const std::string key = "language_model.layers." + std::to_string(l) + ".ffn.gate.bias";
+            insert_tensor(w_bf16, key, bf16);
+            insert_tensor(w_f32, key, f32);
+        }
+        const auto d_bf16 = compute_gate_bias_bf16_sha256(w_bf16, "language_model", 40, 384);
+        const auto d_f32 = compute_gate_bias_bf16_sha256(w_f32, "language_model", 40, 384);
+        require(d_bf16.has_value() && d_f32.has_value(), "gate.bias SHA-256 must compute");
+        require(*d_bf16 == *d_f32, "F32 RNE and BF16 gate.bias SHA-256 must match");
+        require(*d_bf16 != kBosSinkGateBiasSha256, "synthetic weights must not match real checkpoint SHA-256");
+
+        Model m_prod(cfg, std::move(w_bf16), "language_model");
+        require(!m_prod.has_bos_sink_guard, "synthetic weights must not enable BOS sink guard");
+
+        // Exact match activates only the 19 affected layers with -1e4f on the 22 sink experts.
+        require(m_prod.refresh_bos_sink_guard_with_spec(*d_bf16, 40, 384, kBosSinkExperts),
+                "matching SHA-256 spec must enable BOS sink guard");
+        require(m_prod.has_bos_sink_guard, "has_bos_sink_guard must be true after match");
+        int active_layers = 0;
+        for (int l = 0; l < 40; ++l) {
+            const Array* pen = m_prod.bos_sink_bias_for_layer(l);
+            std::unordered_set<int> expected_sinks;
+            for (const auto& entry : kBosSinkExperts) {
+                if (entry.layer == l) expected_sinks.insert(entry.expert);
+            }
+            if (expected_sinks.empty()) {
+                require(pen == nullptr, "unaffected layer must have null bos_sink_bias");
+            } else {
+                ++active_layers;
+                require(pen != nullptr && pen->dtype() == mx::float32 && pen->shape(0) == 384,
+                        "affected layer must precompute [384] FP32 bos_sink_bias");
+                auto orig = mx::astype(m_prod.weights.get(m_prod.layer_key(l) + ".ffn.gate.bias"), mx::float32);
+                auto pen_c = mx::contiguous(*pen);
+                mx::eval(orig, pen_c);
+                const float* op = orig.data<float>();
+                const float* pp = pen_c.data<float>();
+                for (int e = 0; e < 384; ++e) {
+                    const float expected = op[e] - (expected_sinks.count(e) ? kBosSinkBiasPenalty : 0.0f);
+                    require(std::memcmp(&pp[e], &expected, sizeof(float)) == 0,
+                            "precomputed bos_sink_bias value mismatch");
+                }
+            }
+        }
+        require(active_layers == 19, "exactly 19 layers must hold bos_sink_bias");
+
+        // Wrong bos_token_id must disable guard.
+        m_prod.config.bos_token_id = 1;
+        require(!m_prod.refresh_bos_sink_guard_with_spec(*d_bf16, 40, 384, kBosSinkExperts),
+                "non-zero bos_token_id must reject BOS sink guard");
+        require(!m_prod.has_bos_sink_guard, "has_bos_sink_guard must reset on mismatch");
+        m_prod.config.bos_token_id = 0;
+
+        // 1-bit flip in gate.bias must miss SHA-256.
+        auto flipped = mx::contiguous(m_prod.weights.get("language_model.layers.15.ffn.gate.bias"));
+        mx::eval(flipped);
+        std::vector<uint16_t> raw_bits(384);
+        std::memcpy(raw_bits.data(), flipped.data<uint16_t>(), 384 * sizeof(uint16_t));
+        raw_bits[355] ^= 1u;
+        auto buf = mx::allocator::malloc(384 * sizeof(uint16_t));
+        std::memcpy(buf.buffer().raw_ptr(), raw_bits.data(), 384 * sizeof(uint16_t));
+        m_prod.weights.tensors.insert_or_assign(
+            "language_model.layers.15.ffn.gate.bias", Array(std::move(buf), {384}, mx::bfloat16));
+        require(!m_prod.refresh_bos_sink_guard_with_spec(*d_bf16, 40, 384, kBosSinkExperts),
+                "1-bit gate.bias flip must reject BOS sink guard");
+    }
+
+    // 3. Verify 3-state moe_route vs moe_route_stock (0-ULP) and zero-overhead all_non_bos fast path.
+    {
+        Config cfg = Config::production_40();
+        Weights w;
+        insert_tensor(w, "gate.bias", synth_array({384}, mx::float32, 9201u, 0.05f));
+        insert_tensor(w, "gate.bias_vl", synth_array({384}, mx::float32, 9202u, 0.5f));
+        auto bias_f32 = mx::contiguous(w.get("gate.bias"));
+        mx::eval(bias_f32);
+        std::vector<float> pen(384);
+        std::memcpy(pen.data(), bias_f32.data<float>(), 384 * sizeof(float));
+        pen[355] -= kBosSinkBiasPenalty;
+        Array bias_non_bos(pen.data(), {384}, mx::float32);
+
+        // Give expert 355 a huge logit so BOS/default picks it, while non-BOS must exclude it.
+        std::vector<float> logit_vals(4 * 384, 0.0f);
+        for (int r = 0; r < 4; ++r) {
+            logit_vals[static_cast<size_t>(r * 384 + 355)] = 25.0f;
+            for (int e = 0; e < 8; ++e) {
+                logit_vals[static_cast<size_t>(r * 384 + e)] = 1.0f + 0.1f * static_cast<float>(e);
+            }
+        }
+        Array logits(logit_vals.data(), {4, 384}, mx::float32);
+        const std::vector<uint8_t> mixed_kinds{kRouteRowDefault, kRouteRowImage, kRouteRowNonBos, kRouteRowNonBos};
+        auto got_mixed = moe_route(logits, mixed_kinds, w, "gate", cfg, &bias_non_bos, false);
+        auto ref_mixed = moe_route_stock(logits, mixed_kinds, w, "gate", cfg, &bias_non_bos, false);
+        require_same_route(got_mixed, ref_mixed, "moe_route 3-state mixed");
+
+        auto idx_c = mx::contiguous(got_mixed.indices);
+        mx::eval(idx_c);
+        const uint32_t* idx = idx_c.data<uint32_t>();
+        auto row_has_355 = [&](int row) {
+            for (int k = 0; k < cfg.moe_topk; ++k) {
+                if (idx[static_cast<size_t>(row * cfg.moe_topk + k)] == 355u) return true;
+            }
+            return false;
+        };
+        require(row_has_355(0), "BOS/default row must allow sink expert 355");
+        require(!row_has_355(2) && !row_has_355(3), "non-BOS text rows must exclude sink expert 355");
+
+        // Fast path (empty row_kinds, all_non_bos = true) must match explicit {2,2,2,2} at 0-ULP.
+        const std::vector<uint8_t> all_two(4, kRouteRowNonBos);
+        auto got_fast = moe_route(logits, {}, w, "gate", cfg, &bias_non_bos, true);
+        auto ref_two = moe_route_stock(logits, all_two, w, "gate", cfg, &bias_non_bos, false);
+        require_same_route(got_fast, ref_two, "moe_route all_non_bos fast path");
+    }
+
+    // 4. End-to-end mini_4 model: exact vs auto isolation, [BOS, tok1, tok2] mixed rows,
+    //    ConeCohort replay across L2..L3, ragged cohort, decode batch, verify step & cohort.
+    {
+        Config cfg = Config::mini_4();
+        Model unguarded = build_mini_model(cfg, 777u);
+        Model guarded = build_mini_model(cfg, 777u);
+        const std::array<BosSinkExpertEntry, 3> mini_sinks{{{1, 3}, {2, 5}, {3, 6}}};
+        guarded.enable_bos_sink_guard_for_test(mini_sinks);
+        require(guarded.has_bos_sink_guard, "test helper must enable BOS sink guard on mini_4");
+
+        // Pure BOS [0] prefill: auto must match exact at 0-ULP.
+        {
+            Session s_exact(cfg, 128), s_auto(cfg, 128);
+            s_exact.bos_sink_guard = false;
+            s_auto.bos_sink_guard = true;
+            std::vector<Session*> l_exact{&s_exact}, l_auto{&s_auto};
+            std::vector<Array> out_exact, out_auto;
+            forward_prefill_cohort(guarded, l_exact, {{.tokens = {0}}}, nullptr, vf::precision::exact, false, out_exact);
+            forward_prefill_cohort(guarded, l_auto, {{.tokens = {0}}}, nullptr, vf::precision::exact, false, out_auto);
+            require_exact(out_auto[0], out_exact[0], "pure BOS prefill auto vs exact");
+        }
+
+        // Mixed [BOS=0, tok1, tok2, ...] prefill where exact matches unguarded at 0-ULP, auto diverges,
+        // and ConeCohort (use_cone=true) matches non-cone (use_cone=false) at 0-ULP across 2 chunks.
+        const std::vector<int32_t> chunk0{0, 11, 22, 33, 44, 55, 66, 77};
+        const std::vector<int32_t> chunk1{88, 99, 101, 112, 123, 134};
+        auto make_prefilled = [&](const Model& m, bool guard, bool use_cone, Array* last_logits = nullptr) {
+            Session s(cfg, 128);
+            s.bos_sink_guard = guard;
+            std::vector<Session*> lanes{&s};
+            std::vector<Array> out;
+            forward_prefill_cohort(m, lanes, {{.tokens = chunk0, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, use_cone, out);
+            forward_prefill_cohort(m, lanes, {{.tokens = chunk1, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, use_cone, out);
+            if (last_logits) *last_logits = std::move(out[0]);
+            return s;
+        };
+        {
+            Array ou(0.0f), oe(0.0f), of(0.0f), oc(0.0f);
+            Session s_unguarded = make_prefilled(unguarded, false, false, &ou);
+            Session s_exact = make_prefilled(guarded, false, false, &oe);
+            Session s_auto_flat = make_prefilled(guarded, true, false, &of);
+            Session s_auto_cone = make_prefilled(guarded, true, true, &oc);
+            (void)s_unguarded;
+            (void)s_auto_cone;
+
+            require_exact(oe, ou, "exact session on guarded model vs unguarded model");
+            require_exact(oc, of, "ConeCohort replay with BOS sink guard vs flat prefill");
+            require(!arrays_bit_equal(of, oe), "auto guarded prefill must diverge from exact on non-BOS tokens");
+
+            // Decode batch mixing exact lane + auto lane must match single-lane references at 0-ULP.
+            Session s_exact_ref = make_prefilled(guarded, false, false);
+            Session s_auto_ref = make_prefilled(guarded, true, false);
+            std::vector<Session*> mix_lanes{&s_exact, &s_auto_flat};
+            std::vector<Session*> ref_e{&s_exact_ref}, ref_a{&s_auto_ref};
+            Array mix_logits(0.0f), ref_e_logits(0.0f), ref_a_logits(0.0f);
+            forward_decode_batch(guarded, mix_lanes, {15, 27}, nullptr, nullptr, vf::precision::exact, mix_logits, false);
+            forward_decode_batch(guarded, ref_e, {15}, nullptr, nullptr, vf::precision::exact, ref_e_logits, false);
+            forward_decode_batch(guarded, ref_a, {27}, nullptr, nullptr, vf::precision::exact, ref_a_logits, false);
+            require_exact(mx::slice(mix_logits, {0, 0}, {1, cfg.vocab_size}), ref_e_logits,
+                          "mixed decode batch exact lane vs single-lane exact");
+            require_exact(mx::slice(mix_logits, {1, 0}, {2, cfg.vocab_size}), ref_a_logits,
+                          "mixed decode batch auto lane vs single-lane auto");
+
+            // VerifyStep (with [tok1, BOS=0, tok2]) and VerifyCohort (mixed exact + auto) must match sequential decode.
+            Session s_verify = make_prefilled(guarded, true, false);
+            Session s_seq = make_prefilled(guarded, true, false);
+            const std::vector<int32_t> verify_toks{41, 0, 52};
+            Array verify_logits(0.0f);
+            forward_verify_step(guarded, s_verify, verify_toks, nullptr, nullptr, vf::precision::exact,
+                                3, {}, &verify_logits, false);
+            for (size_t r = 0; r < verify_toks.size(); ++r) {
+                std::vector<Session*> one{&s_seq};
+                Array seq_logits(0.0f);
+                forward_decode_batch(guarded, one, {verify_toks[r]}, nullptr, nullptr, vf::precision::exact, seq_logits, false);
+                require_exact(
+                    mx::slice(verify_logits, {static_cast<int>(r), 0}, {static_cast<int>(r) + 1, cfg.vocab_size}),
+                    seq_logits, "verify_step with BOS + non-BOS vs sequential decode");
+            }
+
+            Session vc_exact = make_prefilled(guarded, false, false);
+            Session vc_auto = make_prefilled(guarded, true, false);
+            Session vc_exact_seq = make_prefilled(guarded, false, false);
+            Session vc_auto_seq = make_prefilled(guarded, true, false);
+            const std::vector<int32_t> vc_toks_e{19, 29};
+            const std::vector<int32_t> vc_toks_a{0, 61};
+            const std::array<VerifyCohortLane, 2> vc_lanes{{
+                {&vc_exact, vc_toks_e, {}, 2, {}},
+                {&vc_auto, vc_toks_a, {}, 2, {}},
+            }};
+            Array vc_logits(0.0f);
+            forward_verify_cohort(guarded, vc_lanes, nullptr, vf::precision::exact, &vc_logits, false);
+            for (size_t r = 0; r < vc_toks_e.size(); ++r) {
+                std::vector<Session*> one{&vc_exact_seq};
+                Array seq_logits(0.0f);
+                forward_decode_batch(guarded, one, {vc_toks_e[r]}, nullptr, nullptr, vf::precision::exact, seq_logits, false);
+                require_exact(
+                    mx::slice(vc_logits, {static_cast<int>(r), 0}, {static_cast<int>(r) + 1, cfg.vocab_size}),
+                    seq_logits, "verify_cohort mixed exact lane vs sequential decode");
+            }
+            for (size_t r = 0; r < vc_toks_a.size(); ++r) {
+                std::vector<Session*> one{&vc_auto_seq};
+                Array seq_logits(0.0f);
+                forward_decode_batch(guarded, one, {vc_toks_a[r]}, nullptr, nullptr, vf::precision::exact, seq_logits, false);
+                require_exact(
+                    mx::slice(vc_logits, {static_cast<int>(vc_toks_e.size() + r), 0},
+                              {static_cast<int>(vc_toks_e.size() + r) + 1, cfg.vocab_size}),
+                    seq_logits, "verify_cohort mixed auto lane vs sequential decode");
+            }
+        }
+
+        // 5. Multi-lane exact + auto mixed ConeCohort replay across 2 chunks matches flat prefill at 0-ULP.
+        {
+            const std::vector<int32_t> lane0_c0{0, 13, 25, 37, 49, 61};
+            const std::vector<int32_t> lane0_c1{73, 85, 97, 109};
+            const std::vector<int32_t> lane1_c0{0, 17, 29, 41, 53, 65, 77, 89};
+            const std::vector<int32_t> lane1_c1{101, 113, 125, 137, 149};
+
+            Session flat_e(cfg, 128), flat_a(cfg, 128), cone_e(cfg, 128), cone_a(cfg, 128), unguarded_e(cfg, 128);
+            flat_e.bos_sink_guard = false;
+            flat_a.bos_sink_guard = true;
+            cone_e.bos_sink_guard = false;
+            cone_a.bos_sink_guard = true;
+
+            std::vector<Session*> flat_lanes{&flat_e, &flat_a};
+            std::vector<Session*> cone_lanes{&cone_e, &cone_a};
+            std::vector<Session*> ung_lanes{&unguarded_e};
+            std::vector<Array> out_flat, out_cone, out_ung;
+
+            forward_prefill_cohort(guarded, flat_lanes,
+                                   {{.tokens = lane0_c0, .flush_cone = false, .emit_logits = false},
+                                    {.tokens = lane1_c0, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, out_flat);
+            forward_prefill_cohort(guarded, flat_lanes,
+                                   {{.tokens = lane0_c1, .flush_cone = true, .emit_logits = true},
+                                    {.tokens = lane1_c1, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out_flat);
+
+            forward_prefill_cohort(guarded, cone_lanes,
+                                   {{.tokens = lane0_c0, .flush_cone = false, .emit_logits = false},
+                                    {.tokens = lane1_c0, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, true, out_cone);
+            forward_prefill_cohort(guarded, cone_lanes,
+                                   {{.tokens = lane0_c1, .flush_cone = true, .emit_logits = true},
+                                    {.tokens = lane1_c1, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, true, out_cone);
+
+            forward_prefill_cohort(unguarded, ung_lanes,
+                                   {{.tokens = lane0_c0, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, out_ung);
+            forward_prefill_cohort(unguarded, ung_lanes,
+                                   {{.tokens = lane0_c1, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out_ung);
+
+            require_exact(out_cone[0], out_flat[0], "mixed ConeCohort exact lane vs flat");
+            require_exact(out_cone[1], out_flat[1], "mixed ConeCohort auto lane vs flat");
+            require_exact(out_cone[0], out_ung[0], "mixed ConeCohort exact lane vs unguarded");
+        }
+
+        // 6. Guarded snapshot round-trip preserves bos_sink_guard, matches cold run at 0-ULP,
+        //    supports deeper re-export, and rejects cross-mode exact/auto identity mismatch.
+        {
+            const SnapshotIdentity base_id{0x1122334455667788ULL, 0x99aabbccddeeff01ULL};
+            const SnapshotIdentity guarded_id{base_id.weight_digest, base_id.config_digest ^ 0x424f5353494e4b31ULL};
+            std::vector<int32_t> prompt(520);
+            prompt[0] = 0;
+            for (size_t i = 1; i < prompt.size(); ++i) {
+                prompt[i] = static_cast<int32_t>(1 + (i * 17) % (cfg.vocab_size - 1));
+            }
+            const std::vector<int32_t> p256(prompt.begin(), prompt.begin() + 256);
+            const std::vector<int32_t> p512(prompt.begin() + 256, prompt.begin() + 512);
+            const std::vector<int32_t> tail(prompt.begin() + 512, prompt.end());
+
+            Session cold(cfg, 640);
+            cold.bos_sink_guard = true;
+            std::vector<Session*> cold_lanes{&cold};
+            std::vector<Array> cold_out;
+            forward_prefill_cohort(guarded, cold_lanes, {{.tokens = p256, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, cold_out);
+            forward_prefill_cohort(guarded, cold_lanes, {{.tokens = p512, .flush_cone = false, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, cold_out);
+            forward_prefill_cohort(guarded, cold_lanes, {{.tokens = tail, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, cold_out);
+            Array cold_decode(0.0f);
+            forward_decode_batch(guarded, cold_lanes, {42}, nullptr, nullptr, vf::precision::exact, cold_decode, false);
+
+            Session src(cfg, 640);
+            src.bos_sink_guard = true;
+            std::vector<Session*> src_lanes{&src};
+            std::vector<Array> src_out;
+            forward_prefill_cohort(guarded, src_lanes, {{.tokens = p256, .flush_cone = true, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, src_out);
+
+            std::vector<std::vector<uint8_t>> blocks_256;
+            std::vector<uint8_t> anchor_256;
+            const std::array<uint64_t, 1> ends_256{256};
+            vf::snapshot::export_deepseek(
+                src, guarded, guarded_id, 256, ends_256, true,
+                [&](bool is_anchor, uint64_t, std::span<const uint8_t> bytes, uint32_t) {
+                    if (is_anchor) anchor_256.assign(bytes.begin(), bytes.end());
+                    else blocks_256.emplace_back(bytes.begin(), bytes.end());
+                    return true;
+                });
+
+            // Cross-mode exact session must reject guarded snapshot anchor.
+            Session wrong_mode(cfg, 640);
+            wrong_mode.bos_sink_guard = false;
+            bool rejected = false;
+            try {
+                SnapshotImporter imp(wrong_mode, anchor_256, base_id, 256);
+                (void)imp;
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "exact identity must reject guarded snapshot anchor");
+
+            // Guarded import must preserve bos_sink_guard and match cold run at 0-ULP through re-export + decode.
+            Session restored(cfg, 640);
+            restored.bos_sink_guard = true;
+            {
+                SnapshotImporter imp(restored, anchor_256, guarded_id, 256);
+                for (size_t i = 0; i < blocks_256.size(); ++i) imp.stage_block(i, blocks_256[i]);
+                imp.finish();
+            }
+            require(restored.bos_sink_guard, "SnapshotImporter::finish must preserve bos_sink_guard");
+
+            std::vector<Session*> res_lanes{&restored};
+            std::vector<Array> res_out;
+            forward_prefill_cohort(guarded, res_lanes, {{.tokens = p512, .flush_cone = true, .emit_logits = false}},
+                                   nullptr, vf::precision::exact, false, res_out);
+
+            // Second deeper export at 512 tokens with guarded_id must succeed and re-import cleanly.
+            std::vector<std::vector<uint8_t>> blocks_512;
+            std::vector<uint8_t> anchor_512;
+            const std::array<uint64_t, 2> ends_512{256, 512};
+            vf::snapshot::export_deepseek(
+                restored, guarded, guarded_id, 512, ends_512, true,
+                [&](bool is_anchor, uint64_t, std::span<const uint8_t> bytes, uint32_t) {
+                    if (is_anchor) anchor_512.assign(bytes.begin(), bytes.end());
+                    else blocks_512.emplace_back(bytes.begin(), bytes.end());
+                    return true;
+                });
+            Session restored2(cfg, 640);
+            restored2.bos_sink_guard = true;
+            {
+                SnapshotImporter imp(restored2, anchor_512, guarded_id, 512);
+                for (size_t i = 0; i < blocks_512.size(); ++i) imp.stage_block(i, blocks_512[i]);
+                imp.finish();
+            }
+            require(restored2.bos_sink_guard, "second SnapshotImporter::finish must preserve bos_sink_guard");
+
+            std::vector<Session*> res2_lanes{&restored2};
+            std::vector<Array> res2_out;
+            forward_prefill_cohort(guarded, res2_lanes, {{.tokens = tail, .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, res2_out);
+            require_exact(res2_out[0], cold_out[0], "guarded snapshot round-trip tail prefill vs cold");
+            Array res2_decode(0.0f);
+            forward_decode_batch(guarded, res2_lanes, {42}, nullptr, nullptr, vf::precision::exact, res2_decode, false);
+            require_exact(res2_decode, cold_decode, "guarded snapshot round-trip decode vs cold");
+        }
+
+        // 7. Guarded multimodal 3-state end-to-end: [BOS=0, image, non_bos_text] keeps
+        //    eng_hist_image strictly 0/1, routes BOS to bias, image to bias_vl, non-BOS to bias_non_bos.
+        {
+            auto make_mm_model = [&](bool enable_guard, bool alt_vl) {
+                Model m = build_mini_model(cfg, 777u);
+                for (const auto& entry : mini_sinks) {
+                    const std::string key = m.layer_key(entry.layer) + ".ffn.gate.bias";
+                    auto cur = mx::contiguous(mx::astype(m.weights.get(key), mx::float32));
+                    mx::eval(cur);
+                    std::vector<float> vals(static_cast<size_t>(cfg.moe_experts));
+                    std::memcpy(vals.data(), cur.data<float>(), vals.size() * sizeof(float));
+                    vals[static_cast<size_t>(entry.expert)] += 5.0f;
+                    m.weights.tensors.insert_or_assign(key, Array(vals.data(), {cfg.moe_experts}, mx::float32));
+                }
+                if (alt_vl) {
+                    m.weights.tensors.insert_or_assign(
+                        "language_model.layers.2.ffn.gate.bias_vl",
+                        synth_array({cfg.moe_experts}, mx::float32, 9999u, 5.0f));
+                }
+                if (enable_guard) {
+                    m.enable_bos_sink_guard_for_test(mini_sinks);
+                }
+                return m;
+            };
+            Model mm_unguarded = make_mm_model(false, false);
+            Model mm_guarded = make_mm_model(true, false);
+            Model mm_guarded_alt_vl = make_mm_model(true, true);
+
+            const std::vector<int32_t> mm_tokens{0, 129, 77};
+            const std::vector<uint8_t> mm_image_mask{0, 1, 0};
+            const Array mm_emb = embed_tokens(mm_guarded, mm_tokens);
+
+            Session mm_ung(cfg, 128), mm_exact(cfg, 128), mm_auto(cfg, 128);
+            mm_exact.bos_sink_guard = false;
+            mm_auto.bos_sink_guard = true;
+            Array out_ung = forward_prefill_multimodal(
+                mm_unguarded, mm_ung, mm_tokens, mm_emb, &mm_image_mask, nullptr, vf::precision::exact, true);
+            Array out_exact = forward_prefill_multimodal(
+                mm_guarded, mm_exact, mm_tokens, mm_emb, &mm_image_mask, nullptr, vf::precision::exact, true);
+            Array out_auto = forward_prefill_multimodal(
+                mm_guarded, mm_auto, mm_tokens, mm_emb, &mm_image_mask, nullptr, vf::precision::exact, true);
+
+            require_exact(out_exact, out_ung, "multimodal exact on guarded model vs unguarded");
+            require(!arrays_bit_equal(out_auto, out_exact), "multimodal auto must apply non-BOS guard");
+            require(mm_auto.eng_hist_image == std::array<uint8_t, kEngramHistoryLen>{0, 1, 0},
+                    "multimodal eng_hist_image must remain 0/1 without kRouteRowNonBos pollution");
+
+            // Perturbing bias_vl on layer 2 must change multimodal auto output (proves image row uses bias_vl).
+            Session mm_alt_vl(cfg, 128);
+            mm_alt_vl.bos_sink_guard = true;
+            Array out_alt_vl = forward_prefill_multimodal(
+                mm_guarded_alt_vl, mm_alt_vl, mm_tokens, mm_emb, &mm_image_mask, nullptr, vf::precision::exact, true);
+            require(!arrays_bit_equal(out_alt_vl, out_auto), "multimodal image row must use bias_vl under guard");
+
+            // Pure BOS multimodal prefill must match exact at 0-ULP.
+            const std::vector<int32_t> bos_only{0};
+            const std::vector<uint8_t> bos_img{0};
+            const Array bos_emb = embed_tokens(mm_guarded, bos_only);
+            Session bos_exact(cfg, 128), bos_auto(cfg, 128);
+            bos_exact.bos_sink_guard = false;
+            bos_auto.bos_sink_guard = true;
+            Array out_bos_exact = forward_prefill_multimodal(
+                mm_guarded, bos_exact, bos_only, bos_emb, &bos_img, nullptr, vf::precision::exact, true);
+            Array out_bos_auto = forward_prefill_multimodal(
+                mm_guarded, bos_auto, bos_only, bos_emb, &bos_img, nullptr, vf::precision::exact, true);
+            require_exact(out_bos_auto, out_bos_exact, "multimodal pure BOS auto vs exact");
+        }
+    }
+    std::printf("PASS: test_bos_sink_guard_fingerprint_and_routing\n");
+}
+
 }  // namespace
 
 void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
@@ -8463,6 +8944,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--router") {
             test_moe_route_zero_ulp();
+            test_bos_sink_guard_fingerprint_and_routing();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
@@ -8492,6 +8974,10 @@ int main(int argc, char** argv) {
             test_decode_kernel_prewarm();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bos-sink-guard") {
+            test_bos_sink_guard_fingerprint_and_routing();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
@@ -8509,6 +8995,7 @@ int main(int argc, char** argv) {
         test_wide_indexer_scores();
         test_verify_readout();
         test_moe_route_zero_ulp();
+        test_bos_sink_guard_fingerprint_and_routing();
         test_profile_expert_counts();
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();

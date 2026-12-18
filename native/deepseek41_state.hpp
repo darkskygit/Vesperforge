@@ -45,6 +45,7 @@ inline int prefill_chunk_rows_for_streams(size_t max_streams) {
 
 struct Config {
     int vocab_size = 129280;
+    int bos_token_id = 0;
     int hidden_size = 5120;
     int num_layers = 40;
     int num_heads = 64;
@@ -995,7 +996,7 @@ struct ConeMidpointBuffer {
     }
 
     void push_rows_gpu(int start_pos, const Array& h_rows, const Array& pre_rows,
-                       const std::vector<uint8_t>* img_mask) {
+                       const std::vector<uint8_t>* img_mask, uint8_t default_kind = 0) {
         const int count = h_rows.shape(0);
         ensure_allocated();
 
@@ -1015,7 +1016,7 @@ struct ConeMidpointBuffer {
                 image_mask[static_cast<size_t>(slot + i)] =
                     (img_mask != nullptr && src_i < static_cast<int>(img_mask->size()))
                         ? (*img_mask)[static_cast<size_t>(src_i)]
-                        : 0;
+                        : default_kind;
             }
             written += take;
         }
@@ -1095,6 +1096,7 @@ struct Session {
     LaneRng rng;
     ConeState cone;
     bool multimodal_ = false;
+    bool bos_sink_guard = false;
     bool profiling = false;
     std::shared_ptr<ProfileRun> prefill_profile;
     std::shared_ptr<ProfileRun> generation_profile;

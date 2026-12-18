@@ -231,6 +231,7 @@ impl TextModel {
             _allocator_lease: wired,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
             policy_cap_bytes: None,
         };
         load_weights(native, &manifest, with_dspark)

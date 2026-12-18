@@ -2814,8 +2814,8 @@ impl NativeText {
                 } else {
                     scope.with_vision_pad_tokens(vision_pads.clone())
                 };
-                let canonical = layout.session_cache_domain(weights, plan, mtp, false);
-                let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+                let canonical = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, false);
+                let ragged = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, true);
                 let boundaries = layout.prefill_boundaries(ids.len());
                 let picked = text_engine::pick_snapshot(
                     self.precision,

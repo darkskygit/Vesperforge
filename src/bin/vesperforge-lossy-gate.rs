@@ -401,6 +401,7 @@ impl Gate {
 
     fn session(&self, context: usize, plan: Plan) -> Result<TextSession<'_>> {
         let mut session = self.model()?.session(context + self.rows.saturating_sub(1))?;
+        session.set_precision_mode(vesperforge::precision::PrecisionMode::Auto);
         session.set_plan(plan)?;
         if self.draft.is_some() {
             session.set_preserve_dflash_on_savepoint(true);

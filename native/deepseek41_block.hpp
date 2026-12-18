@@ -1065,14 +1065,21 @@ inline Array scores_to_sort_keys_gpu(const Array& scores) {
                   {}, std::nullopt, false, {})[0];
 }
 
+inline constexpr uint8_t kRouteRowDefault = 0;
+inline constexpr uint8_t kRouteRowImage = 1;
+inline constexpr uint8_t kRouteRowNonBos = 2;
+
 // FP32 MoE routing of gate logits [N, E] as the stock MLX graph, matching official
-// model.py:811-829. `image_rows` holds one flag per row, or nothing when no row is an image
-// token. It is the reference of `moe_route` and serves the shapes that kernel does not take.
+// model.py:811-829. `row_kinds` holds one routing kind per row (0 = original bias,
+// 1 = image bias_vl, 2 = non-BOS text bias_non_bos), or is empty when every row shares
+// one bias (`all_non_bos` selects `bias_non_bos` when provided).
 inline GateSelection moe_route_stock(const Array& logits,
-                                     const std::vector<uint8_t>& image_rows,
+                                     const std::vector<uint8_t>& row_kinds,
                                      const Weights& weights,
                                      const std::string& gate_prefix,
-                                     const Config& cfg) {
+                                     const Config& cfg,
+                                     const Array* bias_non_bos = nullptr,
+                                     bool all_non_bos = false) {
     const int n = logits.shape(0);
     const int n_exp = cfg.moe_experts;
     const int topk = cfg.moe_topk;
@@ -1088,19 +1095,59 @@ inline GateSelection moe_route_stock(const Array& logits,
     auto scores = mx::sqrt(sp);
 
     auto bias = mx::astype(weights.get(gate_prefix + ".bias"), mx::float32);
-    Array sel_scores(0.0f);
-    if (!image_rows.empty()) {
-        auto mbuf = mx::allocator::malloc(static_cast<size_t>(n));
-        auto* mp = static_cast<bool*>(mbuf.buffer().raw_ptr());
+    bool has_image = false;
+    bool has_non_bos = false;
+    bool has_default = false;
+    if (!row_kinds.empty()) {
         for (int i = 0; i < n; ++i) {
-            mp[i] = image_rows[static_cast<size_t>(i)] != 0;
+            const uint8_t kind = row_kinds[static_cast<size_t>(i)];
+            if (kind == kRouteRowImage) {
+                has_image = true;
+            } else if (kind == kRouteRowNonBos && bias_non_bos != nullptr) {
+                has_non_bos = true;
+            } else {
+                has_default = true;
+            }
         }
-        Array mask_arr(std::move(mbuf), {n, 1}, mx::bool_);
-        auto bias_vl = mx::astype(weights.get(gate_prefix + ".bias_vl"), mx::float32);
-        auto eff_bias = mx::where(mask_arr, mx::expand_dims(bias_vl, 0), mx::expand_dims(bias, 0));
-        sel_scores = mx::add(scores, eff_bias);
+    } else if (all_non_bos && bias_non_bos != nullptr) {
+        has_non_bos = true;
     } else {
+        has_default = true;
+    }
+
+    Array sel_scores(0.0f);
+    if (!has_image && has_non_bos && !has_default) {
+        auto non_bos = bias_non_bos->dtype() == mx::float32
+                           ? *bias_non_bos
+                           : mx::astype(*bias_non_bos, mx::float32);
+        sel_scores = mx::add(scores, mx::expand_dims(non_bos, 0));
+    } else if (!has_image && !has_non_bos) {
         sel_scores = mx::add(scores, mx::expand_dims(bias, 0));
+    } else {
+        auto eff_bias = mx::broadcast_to(mx::expand_dims(bias, 0), {n, n_exp});
+        if (has_image) {
+            auto mbuf = mx::allocator::malloc(static_cast<size_t>(n));
+            auto* mp = static_cast<bool*>(mbuf.buffer().raw_ptr());
+            for (int i = 0; i < n; ++i) {
+                mp[i] = row_kinds[static_cast<size_t>(i)] == kRouteRowImage;
+            }
+            Array img_mask(std::move(mbuf), {n, 1}, mx::bool_);
+            auto bias_vl = mx::astype(weights.get(gate_prefix + ".bias_vl"), mx::float32);
+            eff_bias = mx::where(img_mask, mx::expand_dims(bias_vl, 0), eff_bias);
+        }
+        if (has_non_bos) {
+            auto mbuf = mx::allocator::malloc(static_cast<size_t>(n));
+            auto* mp = static_cast<bool*>(mbuf.buffer().raw_ptr());
+            for (int i = 0; i < n; ++i) {
+                mp[i] = row_kinds[static_cast<size_t>(i)] == kRouteRowNonBos;
+            }
+            Array non_bos_mask(std::move(mbuf), {n, 1}, mx::bool_);
+            auto non_bos = bias_non_bos->dtype() == mx::float32
+                               ? *bias_non_bos
+                               : mx::astype(*bias_non_bos, mx::float32);
+            eff_bias = mx::where(non_bos_mask, mx::expand_dims(non_bos, 0), eff_bias);
+        }
+        sel_scores = mx::add(scores, eff_bias);
     }
 
     auto keys = scores_to_sort_keys_gpu(sel_scores);
@@ -1136,10 +1183,12 @@ inline constexpr int kMoeRouteMaxTopk = 32;
 // in ascending order, which is the order argpartition and argsort give. Thread 0 sums the
 // chosen scores from left to right as the stock row reduction does, normalizes and scales them.
 inline GateSelection moe_route(const Array& logits,
-                               const std::vector<uint8_t>& image_rows,
+                               const std::vector<uint8_t>& row_kinds,
                                const Weights& weights,
                                const std::string& gate_prefix,
-                               const Config& cfg) {
+                               const Config& cfg,
+                               const Array* bias_non_bos = nullptr,
+                               bool all_non_bos = false) {
     if (logits.ndim() != 2) {
         throw std::invalid_argument("DeepSeek MoE router needs 2-D logits");
     }
@@ -1149,21 +1198,42 @@ inline GateSelection moe_route(const Array& logits,
     if (logits.shape(1) != n_exp) {
         throw std::invalid_argument("DeepSeek MoE router needs one logit per expert");
     }
-    const bool has_mask = !image_rows.empty();
-    if (has_mask && image_rows.size() != static_cast<size_t>(n)) {
-        throw std::invalid_argument("DeepSeek MoE router image mask has " + std::to_string(image_rows.size()) +
+    if (!row_kinds.empty() && row_kinds.size() != static_cast<size_t>(n)) {
+        throw std::invalid_argument("DeepSeek MoE router row kind mask has " + std::to_string(row_kinds.size()) +
                                     " rows for " + std::to_string(n) + " logits rows");
     }
-    if (has_mask && !weights.has(gate_prefix + ".bias_vl")) {
+    bool has_image = false;
+    bool has_non_bos = false;
+    bool has_default = false;
+    if (!row_kinds.empty()) {
+        for (int i = 0; i < n; ++i) {
+            const uint8_t kind = row_kinds[static_cast<size_t>(i)];
+            if (kind == kRouteRowImage) {
+                has_image = true;
+            } else if (kind == kRouteRowNonBos && bias_non_bos != nullptr) {
+                has_non_bos = true;
+            } else {
+                has_default = true;
+            }
+        }
+    } else if (all_non_bos && bias_non_bos != nullptr) {
+        has_non_bos = true;
+    } else {
+        has_default = true;
+    }
+    if (has_image && !weights.has(gate_prefix + ".bias_vl")) {
         throw std::invalid_argument("DeepSeek multimodal MoE layer missing " + gate_prefix + ".bias_vl");
     }
     if (logits.dtype() != mx::float32 || n <= 0 ||
         n_exp > kMoeRouteMaxExperts || topk <= 0 || topk > n_exp || topk > kMoeRouteMaxTopk) {
-        return moe_route_stock(logits, image_rows, weights, gate_prefix, cfg);
+        return moe_route_stock(logits, row_kinds, weights, gate_prefix, cfg, bias_non_bos, all_non_bos);
     }
+    const bool uniform_non_bos = !has_image && has_non_bos && !has_default;
+    const bool uniform_default = !has_image && !has_non_bos;
+    const bool has_mask = !uniform_non_bos && !uniform_default;
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_route",
-        {"logits", "bias", "bias_vl", "image_rows", "params"},
+        {"logits", "bias", "bias_vl", "bias_non_bos", "row_kinds", "params"},
         {"indices", "weights"},
         R"metal(
         #pragma clang fp reassociate(off) contract(off)
@@ -1171,7 +1241,7 @@ inline GateSelection moe_route(const Array& logits,
         const uint lane = thread_index_in_simdgroup;
         const uint row = thread_position_in_grid.y;
         const size_t base = size_t(row) * uint(E);
-        const bool image = HAS_MASK && image_rows[row] != 0;
+        const uint kind = HAS_MASK ? uint(row_kinds[row]) : 0u;
         float scores[SLOTS];
         ulong keys[SLOTS];
         for (uint s = 0u; s < SLOTS; ++s) {
@@ -1199,7 +1269,9 @@ inline GateSelection moe_route(const Array& logits,
             }
             const float sp = (v > 20.0f) ? v : lp;
             const float sc = metal::precise::sqrt(sp);
-            const float b = image ? float(bias_vl[e]) : float(bias[e]);
+            const float b = (kind == 2u) ? float(bias_non_bos[e])
+                          : (kind == 1u) ? float(bias_vl[e])
+                                         : float(bias[e]);
             scores[s] = sc;
             keys[s] = dsv41_score_to_sort_key(sc + b, e);
         }
@@ -1242,16 +1314,18 @@ inline GateSelection moe_route(const Array& logits,
         }
         )metal",
         quant::kQuantMetalHeader);
-    const auto& bias = weights.get(gate_prefix + ".bias");
-    const auto& bias_vl = has_mask ? weights.get(gate_prefix + ".bias_vl") : bias;
+    const auto& raw_bias = weights.get(gate_prefix + ".bias");
+    const auto& primary_bias = uniform_non_bos ? *bias_non_bos : raw_bias;
+    const auto& bias_vl = (has_mask && has_image) ? weights.get(gate_prefix + ".bias_vl") : primary_bias;
+    const auto& non_bos_buf = (has_mask && has_non_bos) ? *bias_non_bos : primary_bias;
     const uint8_t text_row = 0;
-    Array rows = has_mask ? Array(image_rows.data(), {n}, mx::uint8) : Array(&text_row, {1}, mx::uint8);
+    Array rows = has_mask ? Array(row_kinds.data(), {n}, mx::uint8) : Array(&text_row, {1}, mx::uint8);
     const std::array<float, 2> pvals{cfg.gate_temp, cfg.route_scale};
     const auto contiguous = [](const Array& a) {
         return a.status() != Array::unscheduled && a.flags().row_contiguous ? a : mx::contiguous(a);
     };
-    auto out = kernel({contiguous(logits), contiguous(bias), contiguous(bias_vl), rows,
-                       Array(pvals.data(), {2}, mx::float32)},
+    auto out = kernel({contiguous(logits), contiguous(primary_bias), contiguous(bias_vl),
+                       contiguous(non_bos_buf), rows, Array(pvals.data(), {2}, mx::float32)},
                       {{n, topk}, {n, topk}}, {mx::uint32, mx::float32},
                       {32, n, 1}, {32, 1, 1},
                       {{"E", n_exp}, {"TOPK", topk}, {"HAS_MASK", has_mask},
@@ -1367,34 +1441,39 @@ inline Array moe_gate_cohort_logits(const Array& x,
 }
 
 // MoE routing of a packed cohort: x [N, hidden] holds `lane_lengths` rows per lane.
-// `lane_image_masks[i]` flags the image tokens of lane i, or is null.
+// `lane_row_kinds[i]` carries 3-state routing kinds (0 = default bias, 1 = image bias_vl,
+// 2 = non-BOS bias_non_bos) for lane i, or is null. When `all_non_bos` is true and every
+// lane pointer is null, `moe_route` binds `bias_non_bos` directly without uploading a mask.
 inline GateSelection moe_gate_cohort(const Array& x,
                                      const std::vector<int>& lane_lengths,
-                                     const std::vector<const std::vector<uint8_t>*>& lane_image_masks,
+                                     const std::vector<const std::vector<uint8_t>*>& lane_row_kinds,
                                      const Weights& weights,
                                      const std::string& gate_prefix,
                                      const Config& cfg,
-                                     bool exact_lanes) {
+                                     bool exact_lanes,
+                                     const Array* bias_non_bos = nullptr,
+                                     bool all_non_bos = false) {
     const auto logits = moe_gate_cohort_logits(x, lane_lengths, weights, gate_prefix, exact_lanes);
     const int n = logits.shape(0);
     if (n == 0) {
         return {mx::zeros({0, cfg.moe_topk}, mx::uint32), mx::zeros({0, cfg.moe_topk}, mx::float32)};
     }
-    std::vector<uint8_t> image_rows;
+    std::vector<uint8_t> row_kinds;
     int offset = 0;
     for (size_t i = 0; i < lane_lengths.size(); ++i) {
         const int len = lane_lengths[i];
         if (len <= 0) continue;
-        const auto* mask = lane_image_masks[i];
+        const auto* mask = lane_row_kinds[i];
         if (mask != nullptr && !mask->empty()) {
-            image_rows.resize(static_cast<size_t>(n), 0);
+            row_kinds.resize(static_cast<size_t>(n), kRouteRowDefault);
             for (int t = 0; t < len && t < static_cast<int>(mask->size()); ++t) {
-                image_rows[static_cast<size_t>(offset + t)] = (*mask)[static_cast<size_t>(t)] != 0;
+                row_kinds[static_cast<size_t>(offset + t)] = (*mask)[static_cast<size_t>(t)];
             }
         }
         offset += len;
     }
-    return moe_route(logits, image_rows, weights, gate_prefix, cfg);
+    return moe_route(logits, row_kinds, weights, gate_prefix, cfg, bias_non_bos,
+                     row_kinds.empty() && all_non_bos);
 }
 
 inline Array moe_sum_routed_shared_stock(const Array& down, const Array& shared_out) {
@@ -1966,7 +2045,7 @@ inline Array moe_forward_routed(const Array& x,
 inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const Array& attn_pre,
                                                 const std::vector<int>& lane_lengths,
-                                                const std::vector<const std::vector<uint8_t>*>& lane_image_masks,
+                                                const std::vector<const std::vector<uint8_t>*>& lane_row_kinds,
                                                 const Weights& weights,
                                                 const std::string& lp,
                                                 const Config& cfg,
@@ -1974,7 +2053,9 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 HessianTap* tap = nullptr,
                                                 bool verify_nax = false,
                                                 bool exact_trellis = false,
-                                                bool trellis_nax = false) {
+                                                bool trellis_nax = false,
+                                                const Array* bias_non_bos = nullptr,
+                                                bool all_non_bos = false) {
     auto [ffn_mix, x_ffn] = hc_mixes_and_pre_norm(
         h, weights.get(lp + ".hc_ffn_fn"),
         weights.get(lp + ".hc_ffn_scale"),
@@ -1982,8 +2063,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         attn_pre, weights.get(lp + ".ffn_norm.weight"), cfg, exact_lanes);
 
     profile_materialize(x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb);
-    auto combined = moe_gate_cohort(x_ffn, lane_lengths, lane_image_masks, weights,
-                                    lp + ".ffn.gate", cfg, exact_lanes);
+    auto combined = moe_gate_cohort(x_ffn, lane_lengths, lane_row_kinds, weights,
+                                    lp + ".ffn.gate", cfg, exact_lanes, bias_non_bos, all_non_bos);
     profile_eval(ProfilePhase::moe_router, combined.indices, combined.weights);
     if (auto* profile = active_profile) profile->routed_experts(combined.indices, cfg.moe_experts);
     int min_lane_len = std::numeric_limits<int>::max();

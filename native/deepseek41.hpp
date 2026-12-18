@@ -35,12 +35,39 @@ inline constexpr size_t MAX_DECODE_LANES = 32;
 inline constexpr int MAX_COHORT_VERIFY_ROWS = 128;
 inline constexpr int MAX_VERIFY_ROWS_PER_LANE = 6;
 
+// Layer and expert pair masked for non-BOS tokens when a checkpoint matches the
+// BOS sink gate-bias fingerprint. Table adapted from Apache-2.0 upstream analysis.
+struct BosSinkExpertEntry {
+    int layer;
+    int expert;
+};
+
+inline constexpr std::array<BosSinkExpertEntry, 22> kBosSinkExperts{{
+    {15, 355}, {16, 3},   {18, 147}, {20, 180}, {21, 320}, {22, 121},
+    {23, 268}, {24, 339}, {25, 244}, {26, 170}, {27, 223}, {28, 7},
+    {29, 18},  {29, 243}, {30, 50},  {31, 370}, {33, 332}, {34, 344},
+    {35, 282}, {35, 316}, {35, 364}, {37, 290},
+}};
+inline constexpr float kBosSinkBiasPenalty = 1e4f;
+// SHA-256 of layers.0..39.ffn.gate.bias normalized to 16-bit LE BF16 (30,720 bytes).
+inline constexpr std::array<uint8_t, 32> kBosSinkGateBiasSha256{{
+    0x1f, 0xf6, 0x67, 0xd1, 0x9f, 0x4f, 0x76, 0x7d,
+    0x97, 0x1f, 0xca, 0xd0, 0xa1, 0xaf, 0x7b, 0x64,
+    0x9f, 0x1a, 0xd5, 0xc6, 0x98, 0x7e, 0x3f, 0xe5,
+    0x8f, 0xc6, 0x76, 0x32, 0xec, 0xa2, 0x70, 0xbe,
+}};
+
+std::optional<std::array<uint8_t, 32>> compute_gate_bias_bf16_sha256(
+    const Weights& weights, const std::string& prefix, int num_layers, int moe_experts);
+
 struct Model {
     Config config;
     Weights weights;
     std::string prefix = "language_model";
     std::vector<std::optional<Woa8Policy>> woa8_policies;
     std::vector<std::optional<Woa8Policy>> dspark_woa8_policies;
+    bool has_bos_sink_guard = false;
+    std::vector<std::optional<Array>> bos_sink_bias;
     // Lanes own their deferred state. The model tracks live cohorts to cap the
     // number of midpoint rings when the prefill scheduler switches cohorts.
     mutable std::array<std::weak_ptr<ConeCohort>, MAX_PREFILL_LANES> prefill_cones;
@@ -51,6 +78,23 @@ struct Model {
         config.validate();
         woa8_policies.resize(static_cast<size_t>(config.num_layers));
         dspark_woa8_policies.resize(static_cast<size_t>(std::max(0, config.dspark_num_stages)));
+        refresh_bos_sink_guard();
+    }
+
+    // Recompute the gate-bias SHA-256 fingerprint and precompute penalized FP32 biases
+    // for the 19 affected layers when the checkpoint matches.
+    bool refresh_bos_sink_guard();
+    bool refresh_bos_sink_guard_with_spec(const std::array<uint8_t, 32>& expected_sha256,
+                                          int required_layers,
+                                          int required_experts,
+                                          std::span<const BosSinkExpertEntry> entries);
+    void enable_bos_sink_guard_for_test(std::span<const BosSinkExpertEntry> entries);
+
+    const Array* bos_sink_bias_for_layer(int layer) const {
+        if (!has_bos_sink_guard || layer < 0 || static_cast<size_t>(layer) >= bos_sink_bias.size()) {
+            return nullptr;
+        }
+        return bos_sink_bias[static_cast<size_t>(layer)] ? &*bos_sink_bias[static_cast<size_t>(layer)] : nullptr;
     }
 
     // Deduplicated total resident byte size of all loaded model tensors.

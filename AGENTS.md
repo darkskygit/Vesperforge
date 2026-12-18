@@ -89,7 +89,12 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   DeepSeek-V4.1 uses `AUTO_CERTIFIED` `C_DS41_PREFILL` for compatible sparse attention
   on NAX GPUs with at least 16 rows per prefill chunk. The kernel matches the FP32
   reference within tolerance. Decode, shorter chunks and `--precision exact` use
-  exact kernels. Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
+  exact kernels. For DeepSeek-V4.1 checkpoints whose 40-layer `ffn.gate.bias` BF16
+  SHA-256 matches the known BOS sink fingerprint with `bos_token_id == 0`,
+  `--precision auto` and `--precision fast` apply a `-1e4` routing bias penalty to the
+  22 known BOS sink experts across 19 layers on non-BOS text tokens, while
+  `--precision exact` keeps the unmodified checkpoint graph at `0 ULP`.
+  Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

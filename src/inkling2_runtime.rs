@@ -391,6 +391,7 @@ impl TextModel {
             _allocator_lease: allocator_lease,
             source: Some(source),
             effective_weight_fingerprint,
+            has_bos_sink_guard: false,
         };
         load_weights(native, &manifest, budget.with_mtp)
             .await
@@ -727,6 +728,7 @@ impl TextModel {
             _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0u8; 32],
+            has_bos_sink_guard: false,
         }
     }
 }

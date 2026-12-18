@@ -1074,10 +1074,11 @@ impl DeepSeekLayerHost {
         .map_err(|err| file_error(&tokenizer_path, err))?
         .with_image_token_id(image_token_id);
         let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(path, &manifest, &pinned_files, hasher, 1)?);
+        let bos_token_id = manifest.config.bos_token_id.unwrap_or(0);
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), false, image_token_id as i32,
-                               engram.prefill_rows as i32, &mut native, err, cap)
+                               bos_token_id as i32, engram.prefill_rows as i32, &mut native, err, cap)
         })?;
         let host = Self {
             native: NonNull::new(native).expect("successful DeepSeek model creation"),
@@ -1242,6 +1243,7 @@ pub struct TextModel {
     /// The checkpoint files every other loader read, which name the source weights.
     source: Option<Arc<PinnedSource>>,
     effective_weight_fingerprint: [u8; 32],
+    has_bos_sink_guard: bool,
     _allocator_lease: Option<crate::governor::WiredLease<'static>>,
 }
 
@@ -2304,6 +2306,7 @@ impl TextModel {
                 &quant.source,
                 &BTreeMap::new(),
             ),
+            has_bos_sink_guard: false,
         };
         if flash_next {
             if matches!(mode, LoadMode::Batch(_)) {
@@ -2606,10 +2609,11 @@ impl TextModel {
             engram
         };
 
+        let bos_token_id = manifest.config.bos_token_id.unwrap_or(0);
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
-                               image_token_id as i32, engram.prefill_rows as i32,
+                               image_token_id as i32, bos_token_id as i32, engram.prefill_rows as i32,
                                &mut native, err, cap)
         })?;
         if let Some(dspark) = &dspark_cfg {
@@ -2662,6 +2666,7 @@ impl TextModel {
             _allocator_lease: allocator_lease,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
         };
         let mut shards = BTreeMap::<PathBuf, Vec<(String, String)>>::new();
         for (key, tensor) in manifest.tensors() {
@@ -2807,6 +2812,7 @@ impl TextModel {
                 Some(deepseek_engram_prefetch), digest(&source),
                 digest(&model.effective_weight_fingerprint), bits, group_size);
         }
+        model.has_bos_sink_guard = unsafe { vf_dsv41_has_bos_sink_guard(native) };
         native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) })?;
         let resident = unsafe { vf_text_model_weight_bytes(native) };
         model.loaded_weight_bytes = resident.saturating_add(model.streamed_table_bytes);
@@ -2961,6 +2967,7 @@ impl TextModel {
                 &quant.source,
                 &BTreeMap::new(),
             ),
+            has_bos_sink_guard: false,
         };
         let sort_prefill = crate::glm53::sort_prefill(width);
         let own_conv_tail = crate::glm53::own_conv_tail(width);
@@ -4636,6 +4643,10 @@ impl TextModel {
         self.effective_weight_fingerprint
     }
 
+    pub fn has_bos_sink_guard(&self) -> bool {
+        self.has_bos_sink_guard
+    }
+
     /// Build the disk KV snapshot [`Domain`](crate::session_cache::Domain) for `session` from
     /// the source checkpoint digest and this model's effective post-load weight identity.
     pub fn session_cache_domain(
@@ -4643,8 +4654,13 @@ impl TextModel {
         source_weights: [u8; 32],
         session: &TextSession<'_>,
     ) -> crate::session_cache::Domain {
-        self.layout()
-            .session_cache_domain(source_weights, session.plan, session.mtp, false)
+        self.layout().session_cache_domain_for_mode(
+            source_weights,
+            session.plan,
+            session.precision_mode,
+            session.mtp,
+            false,
+        )
     }
 
     /// The prefill chunk grid of every session of this model. It depends on the model and the
@@ -4686,6 +4702,7 @@ impl TextModel {
             schedule: self.prefill_schedule(),
             source_weights: self.source_weight_fingerprint(),
             effective_weights: self.effective_weight_fingerprint,
+            bos_sink_guard: self.has_bos_sink_guard,
         }
     }
 
@@ -4804,6 +4821,7 @@ pub struct TextLayout {
     schedule: PrefillChunks,
     source_weights: Option<[u8; 32]>,
     effective_weights: [u8; 32],
+    bos_sink_guard: bool,
 }
 
 impl TextLayout {
@@ -4814,6 +4832,11 @@ impl TextLayout {
     /// Whether the model loaded its MTP head.
     pub fn mtp_loaded(&self) -> bool {
         self.mtp
+    }
+
+    /// Whether the loaded model activates the DeepSeek-V4.1 BOS sink routing guard in non-exact modes.
+    pub fn has_bos_sink_guard(&self) -> bool {
+        self.bos_sink_guard
     }
 
     /// Digest of the source checkpoint pinned during model load, when bound by handle.
@@ -4835,10 +4858,25 @@ impl TextLayout {
         mtp: bool,
         ragged: bool,
     ) -> crate::session_cache::Domain {
+        let mode = if plan.is_exact() { PrecisionMode::Exact } else { PrecisionMode::Auto };
+        self.session_cache_domain_for_mode(source_weights, plan, mode, mtp, ragged)
+    }
+
+    /// Build the disk KV snapshot [`Domain`](crate::session_cache::Domain) for a session with
+    /// explicit `mode`, isolating exact sessions from auto/fast sessions when the BOS sink guard
+    /// is active on this model.
+    pub fn session_cache_domain_for_mode(
+        &self,
+        source_weights: [u8; 32],
+        plan: Plan,
+        mode: PrecisionMode,
+        mtp: bool,
+        ragged: bool,
+    ) -> crate::session_cache::Domain {
         crate::session_cache::Domain::with_effective_weights(
             self.source_weights.unwrap_or(source_weights),
             self.effective_weights,
-            self.snapshot_identity(plan, mtp, ragged),
+            self.snapshot_identity_for_mode(plan, mode, mtp, ragged),
         )
     }
 
@@ -4848,13 +4886,43 @@ impl TextLayout {
     /// [`TextSession::snapshot_identity`], and a ragged one adds a byte, so exact sessions
     /// never read ragged state. DeepSeek identities also carry the prefill version.
     pub fn snapshot_identity(&self, plan: Plan, mtp: bool, ragged: bool) -> Vec<u8> {
-        let qsa_override = env::var_os("VESPERFORGE_QSA_NATIVE");
-        self.snapshot_identity_with_qsa_override(plan, mtp, ragged, qsa_override.as_deref())
+        let mode = if plan.is_exact() { PrecisionMode::Exact } else { PrecisionMode::Auto };
+        self.snapshot_identity_for_mode(plan, mode, mtp, ragged)
     }
 
+    pub fn snapshot_identity_for_mode(
+        &self,
+        plan: Plan,
+        mode: PrecisionMode,
+        mtp: bool,
+        ragged: bool,
+    ) -> Vec<u8> {
+        let qsa_override = env::var_os("VESPERFORGE_QSA_NATIVE");
+        self.snapshot_identity_with_overrides(
+            plan,
+            mode,
+            mtp,
+            ragged,
+            qsa_override.as_deref(),
+        )
+    }
+
+    #[cfg(test)]
     fn snapshot_identity_with_qsa_override(
         &self,
         plan: Plan,
+        mtp: bool,
+        ragged: bool,
+        qsa_override: Option<&std::ffi::OsStr>,
+    ) -> Vec<u8> {
+        let mode = if plan.is_exact() { PrecisionMode::Exact } else { PrecisionMode::Auto };
+        self.snapshot_identity_with_overrides(plan, mode, mtp, ragged, qsa_override)
+    }
+
+    fn snapshot_identity_with_overrides(
+        &self,
+        plan: Plan,
+        mode: PrecisionMode,
         mtp: bool,
         ragged: bool,
         qsa_override: Option<&std::ffi::OsStr>,
@@ -4863,7 +4931,7 @@ impl TextLayout {
             PrefillChunks::Bounded(width) => (0_u8, width),
             PrefillChunks::Full(width) => (1_u8, width),
         };
-        let mut bytes = Vec::with_capacity(48);
+        let mut bytes = Vec::with_capacity(64);
         bytes.extend_from_slice(&plan.for_prefill().bits().to_le_bytes());
         bytes.push(kind);
         bytes.extend_from_slice(&(width as u64).to_le_bytes());
@@ -4878,6 +4946,9 @@ impl TextLayout {
         }
         if ragged {
             bytes.push(1);
+        }
+        if self.bos_sink_guard && mode != PrecisionMode::Exact {
+            bytes.extend_from_slice(b"bos_sink_guard=1");
         }
         if let Some(raw) = qsa_override {
             bytes.extend_from_slice(b"qsa_native=");
@@ -5411,6 +5482,14 @@ impl TextSession<'_> {
     /// Record the requested/admitted precision mode for this session.
     pub fn set_precision_mode(&mut self, mode: PrecisionMode) {
         self.precision_mode = mode;
+        if self.model.kind == ModelKind::DeepSeek41 {
+            unsafe {
+                vf_dsv41_session_set_bos_sink_guard(
+                    self.native.as_ptr(),
+                    mode != PrecisionMode::Exact,
+                );
+            }
+        }
     }
 
     pub fn prefill(&mut self, token_ids: &[u32]) -> Result<TextOutput, TextError> {
@@ -5844,7 +5923,12 @@ impl TextSession<'_> {
     /// prefill precision plan, the chunk schedule, the MTP head and the model's effective
     /// weight identity.
     pub fn snapshot_identity(&self) -> Vec<u8> {
-        self.model.layout().snapshot_identity(self.plan, self.mtp, false)
+        self.model.layout().snapshot_identity_for_mode(
+            self.plan,
+            self.precision_mode,
+            self.mtp,
+            false,
+        )
     }
 
     /// Export the session at the snapshot point `length`: one block record for each end in
@@ -8821,8 +8905,11 @@ unsafe extern "C" {
     fn vf_text_model_free(model: *mut c_void);
     fn vf_dsv41_model_new(
         max_context: i32, ratios: *const i32, layers: usize, cone: bool, image_token: i32,
-        prefill_chunk_rows: i32, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+        bos_token: i32, prefill_chunk_rows: i32, output: *mut *mut c_void, error: *mut c_char,
+        capacity: usize,
     ) -> i32;
+    fn vf_dsv41_has_bos_sink_guard(model: *const c_void) -> bool;
+    fn vf_dsv41_session_set_bos_sink_guard(session: *mut c_void, enabled: bool);
     fn vf_dsv41_set_dspark(
         model: *mut c_void, num_stages: i32, block_size: i32, noise_token_id: i32,
         target_layer_ids: *const i32, target_layer_count: usize, markov_rank: i32,
@@ -10655,6 +10742,7 @@ mod tests {
             schedule: PrefillChunks::Full(1024),
             source_weights: None,
             effective_weights: [0xAB; 32],
+            bos_sink_guard: false,
         };
         let weights = [7; 32];
         for ragged in [false, true] {
@@ -10675,6 +10763,7 @@ mod tests {
             schedule: PrefillChunks::Full(4096),
             source_weights: None,
             effective_weights: [0xAB; 32],
+            bos_sink_guard: false,
         };
         let mut canonical = Plan::EXACT.bits().to_le_bytes().to_vec();
         canonical.push(1);
@@ -11373,6 +11462,7 @@ mod tests {
             _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
         };
 
         if at_load {
@@ -11887,6 +11977,7 @@ mod tests {
                     &Source::Fp8 { block: Some([128, 128]) },
                     layouts,
                 ),
+                has_bos_sink_guard: false,
             }
         };
 
@@ -12440,6 +12531,7 @@ mod tests {
             _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
         });
         let make_session = |consumed: usize, next_position: i32| {
             ManuallyDrop::new(TextSession {
@@ -13505,6 +13597,7 @@ mod tests {
                 _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
             }
         };
 
@@ -13770,6 +13863,7 @@ mod tests {
             _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
         };
         // Each tensor of a converted cache by name, so the comparison ignores file order.
         let tensors = |path: &Path| -> BTreeMap<String, (serde_json::Value, Vec<u8>)> {
@@ -13969,6 +14063,7 @@ mod tests {
                 _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
             }
         };
 
@@ -14128,6 +14223,7 @@ mod tests {
                 _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
             }
         };
 
@@ -14760,6 +14856,7 @@ mod tests {
             _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            has_bos_sink_guard: false,
         };
 
         // 3. Build two distinct 128x128 RGB images (16 merged visual tokens each).
@@ -15497,6 +15594,7 @@ mod tests {
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),
             effective_weights: weights,
+            bos_sink_guard: false,
         };
         let layout_2048 = TextLayout {
             schedule: PrefillChunks::Full(2048),
@@ -15566,6 +15664,7 @@ mod tests {
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),
             effective_weights: weights,
+            bos_sink_guard: false,
         };
         let layout_2048 = TextLayout { schedule: PrefillChunks::Full(2048), ..layout_1024 };
         let layout_4096 = TextLayout { schedule: PrefillChunks::Full(4096), ..layout_1024 };
@@ -15584,6 +15683,42 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_bos_sink_guard_isolates_exact_and_auto_cache_domains() {
+        let weights = [0x44_u8; 32];
+        let guarded = TextLayout {
+            kind: ModelKind::DeepSeek41,
+            mtp: false,
+            schedule: PrefillChunks::Full(2048),
+            source_weights: Some(weights),
+            effective_weights: weights,
+            bos_sink_guard: true,
+        };
+        let unguarded = TextLayout { bos_sink_guard: false, ..guarded };
+
+        // Even when Plan::EXACT is passed (decode or Sentinel rollback), exact and auto/fast
+        // sessions on a guarded checkpoint must never share snapshot identities or cache domains.
+        let exact_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Exact, false, false);
+        let auto_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Auto, false, false);
+        let fast_id = guarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Fast, false, false);
+        assert_ne!(exact_id, auto_id);
+        assert_eq!(auto_id, fast_id);
+        assert_ne!(
+            guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Exact, false, false),
+            guarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
+        );
+
+        // Non-guarded checkpoints keep identical domains across exact and auto on Plan::EXACT.
+        assert_eq!(
+            unguarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Exact, false, false),
+            unguarded.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Auto, false, false),
+        );
+        assert_eq!(
+            unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Exact, false, false),
+            unguarded.session_cache_domain_for_mode(weights, Plan::EXACT, PrecisionMode::Auto, false, false),
+        );
+    }
+
+    #[test]
     fn bailing_snapshot_identity_includes_version_byte_2_without_ragged_collision() {
         let weights = [0x55_u8; 32];
         let legacy_no_version = TextLayout {
@@ -15592,6 +15727,7 @@ mod tests {
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),
             effective_weights: weights,
+            bos_sink_guard: false,
         };
         let bailing = TextLayout { kind: ModelKind::Bailing, ..legacy_no_version };
         let legacy_ragged = legacy_no_version.snapshot_identity_with_qsa_override(Plan::EXACT, true, true, None);
@@ -15612,6 +15748,7 @@ mod tests {
             schedule: PrefillChunks::Full(1024),
             source_weights: Some(weights),
             effective_weights: weights,
+            bos_sink_guard: false,
         };
         let inkling = TextLayout { kind: ModelKind::Inkling2, ..base };
         let base_id = base.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
