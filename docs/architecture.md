@@ -195,7 +195,14 @@ Shorter chunks and `--precision exact` use exact kernels. Deferred Cone chunks r
 with the prefill route that created them. Decode and DSpark keep their exact
 attention paths under these defaults. Trellis projections use row-exact prefill by
 default. The explicit `C_DS41_TRELLIS_PREFILL` candidate enables Trellis GEMM from
-five rows and is independent of the sparse attention candidate. The explicit
+five rows and is independent of the sparse attention candidate. The explicit greedy
+decode candidate `C_DS41_TRELLIS_NAX` uses the Metal tensor unit for eligible Trellis
+projections from one row. It uses the same 16-row tile for decode and verification
+and splits wider inputs into 16-row slices. The route requires an input rotation
+of 128 to 4,096 elements and at least 40 threadgroups for a single K split or
+80 threadgroups when multiple splits must merge. `C_DS41_VERIFY_NAX` uses the same Trellis
+route. Both candidates keep row-exact Trellis decode outside the eligible shapes.
+The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never
 enabled by `--precision exact`) uses MLX's narrow NAX projection on NAX GPUs for compatible

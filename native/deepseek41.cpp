@@ -260,13 +260,14 @@ Array final_readout(const Model& model,
                     const Array& final_pre_mix,
                     bool exact_lanes,
                     bool verify_nax = false,
-                    bool exact_trellis = false) {
+                    bool exact_trellis = false,
+                    bool trellis_nax = false) {
     const Config& cfg = model.config;
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
     auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax,
-                                false, exact_trellis);
+                                false, exact_trellis, trellis_nax);
     auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
     profile_eval(ProfilePhase::lm_head, result);
     return result;
@@ -378,7 +379,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          HessianTap* hessian_tap = nullptr,
                                          bool verify_nax = false,
                                          const Array* batch_positions = nullptr,
-                                         bool exact_trellis = false) {
+                                         bool exact_trellis = false,
+                                         bool trellis_nax = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -399,7 +401,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }();
         if (eng_in) {
             profile_materialize(h);
-            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax, exact_trellis);
+            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax, exact_trellis, trellis_nax);
             profile_eval(ProfilePhase::engram_merge, h);
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
@@ -421,7 +423,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
-        return decode_linear(model.weights, in, key, exact_lanes, verify_nax, exact_trellis);
+        return decode_linear(model.weights, in, key, exact_lanes, verify_nax, exact_trellis, trellis_nax);
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
@@ -762,12 +764,13 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                              cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
     }();
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
-                                                  model.woa8_policy(layer), verify_nax, fused_woa_input, exact_trellis);
+                                                  model.woa8_policy(layer), verify_nax, fused_woa_input,
+                                                  exact_trellis, trellis_nax);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
-                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax, exact_trellis);
+                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax, exact_trellis, trellis_nax);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -1491,6 +1494,7 @@ void forward_decode_batch(const Model& model,
     const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
     const bool exact_lanes = w > 1;
     const bool verify_nax = verify_nax_active(plan);
+    const bool trellis_nax = (plan & vf::precision::ds41_decode_nax) != 0;
 
     std::vector<int> start_positions(static_cast<size_t>(w), 0);
     std::vector<int> lane_lengths(static_cast<size_t>(w), 1);
@@ -1546,7 +1550,7 @@ void forward_decode_batch(const Model& model,
                                                    lane_image_masks, shared_attns,
                                                    engram_inputs, exact_lanes, false, 0, single_row_mqa8,
                                                    {}, split_attn, tap_ptr, false, false, nullptr,
-                                                   verify_nax, &positions);
+                                                   verify_nax, &positions, false, trellis_nax);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
         const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1585,7 +1589,7 @@ void forward_decode_batch(const Model& model,
         sessions[static_cast<size_t>(i)]->cursor += 1;
     }
 
-    out_logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax);
+    out_logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax, false, trellis_nax);
     if (profile) {
         ++profile->totals.steps;
         profile->totals.total_verify_rows += w;
@@ -1641,6 +1645,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
         const bool exact_lanes = rows > 1;
         const bool verify_nax = !sample && verify_nax_active(plan);
+        const bool trellis_nax = !sample && (plan & vf::precision::ds41_decode_nax) != 0;
 
         const int start_pos = session.cursor;
         std::vector<Session*> sessions{&session};
@@ -1682,7 +1687,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax);
+                                                       false, false, nullptr, verify_nax, nullptr, false, trellis_nax);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1701,7 +1706,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         session.cursor += rows;
 
-        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax);
+        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax, false, trellis_nax);
         // Copy proposes a point mass at the draft token. Take the ordinary target
         // draw at each position. Equality accepts with p(draft), and conditional
         // on inequality the draw already has the normalized residual law.
@@ -1814,9 +1819,9 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
     Array* out_logits,
     bool maintain_dspark) {
     vf::precision::check(plan);
-    if ((plan & ~vf::precision::c_ds41_verify_nax) != vf::precision::exact ||
+    if ((plan & ~vf::precision::ds41_decode_nax) != vf::precision::exact ||
         lanes.size() < 2 || lanes.size() > MAX_DECODE_LANES) {
-        throw std::invalid_argument("DeepSeek cohort verification needs 2 to 32 lanes with exact or C_DS41_VERIFY_NAX plan");
+        throw std::invalid_argument("DeepSeek cohort verification needs 2 to 32 lanes and a supported decode plan");
     }
 
     std::vector<Session*> sessions;
@@ -1899,6 +1904,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
         const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
         const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
         const bool verify_nax = verify_nax_active(plan);
+        const bool trellis_nax = (plan & vf::precision::ds41_decode_nax) != 0;
 
         auto tok_buf = mx::allocator::malloc(static_cast<size_t>(total_rows) * sizeof(int32_t));
         std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), static_cast<size_t>(total_rows) * sizeof(int32_t));
@@ -1937,7 +1943,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
                                                        masks, shared_attns, engram_inputs, true, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
                                                        false, false, nullptr, verify_nax,
-                                                       &positions);
+                                                       &positions, false, trellis_nax);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -1949,7 +1955,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
         }
 
-        Array logits = final_readout(model, h, pre_mix, true, verify_nax);
+        Array logits = final_readout(model, h, pre_mix, true, verify_nax, false, trellis_nax);
         Array readout = vf::verify_readout(logits);
         std::vector<Array> roots{readout};
         if (out_logits != nullptr) roots.push_back(logits);
@@ -2122,17 +2128,20 @@ struct RestorePrewarmCalls {
     uint64_t saved_affine;
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
-    uint64_t saved_trellis_nax;
+    uint64_t saved_trellis_moe_nax;
+    uint64_t saved_trellis_rows;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
-          saved_trellis_nax(trellis_moe::nax_launches) {}
+          saved_trellis_moe_nax(trellis_moe::nax_launches),
+          saved_trellis_rows(trellis::nax_rows_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
-        trellis_moe::nax_launches = saved_trellis_nax;
+        trellis_moe::nax_launches = saved_trellis_moe_nax;
+        trellis::nax_rows_calls = saved_trellis_rows;
     }
 };
 

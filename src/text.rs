@@ -8487,6 +8487,16 @@ pub fn reset_dsv41_verify_nax_hits() {
     unsafe { vf_dsv41_reset_verify_nax_hits() }
 }
 
+/// Read the current thread's DeepSeek dense Trellis NAX projection count.
+pub fn dsv41_trellis_nax_hits() -> u64 {
+    unsafe { vf_dsv41_trellis_nax_hits() }
+}
+
+/// Reset the current thread's DeepSeek dense Trellis NAX projection count.
+pub fn reset_dsv41_trellis_nax_hits() {
+    unsafe { vf_dsv41_reset_trellis_nax_hits() }
+}
+
 /// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
 pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
     let mut counts = [0; 4];
@@ -8511,6 +8521,8 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 unsafe extern "C" {
     fn vf_dsv41_verify_nax_hits() -> u64;
     fn vf_dsv41_reset_verify_nax_hits();
+    fn vf_dsv41_trellis_nax_hits() -> u64;
+    fn vf_dsv41_reset_trellis_nax_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;

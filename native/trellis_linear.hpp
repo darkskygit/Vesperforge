@@ -5,11 +5,15 @@
 // Tile addressing and the decode and prefill conventions follow oMLX (Apache-2.0).
 // codes.py: bf407591b5aaa5bdf6ca29cc621332d5b18d3fd1093b4bb540a13dea5fdf52fc
 // gemv.py: 9a8de41a4ef56eab292900e3794e4a703b3280ba22d21ec4fa05c14b007b194a
+// NAX row kernels adapt oMLX #6574 at d8c48494de3badf4d949cd89399e78819dc1545a
+// (Apache-2.0, copyright oMLX contributors).
+// nax_rows.py: a66903705033a289c7098ed5dc8a177c134dc84b1b28203d015a2c080e9e282d
 // gemm.py: 837e319e85875f55503e2dafa2c3cc2078e1af8a612fcb2f7d0cb4e26b689087
 
 #include "metal_kernel.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 
@@ -136,6 +140,9 @@ inline constexpr auto rotate_source = R"metal(
 )metal";
 
 inline constexpr auto codes_header = R"metal(
+template <int STEP, int FINE, typename Words>
+inline uchar4 decode_quad(Words words, int q);
+
 template <int W, int STEP, int FINE>
 struct Tile {
     const device uint* base;
@@ -158,46 +165,51 @@ struct Tile {
     }
 
     inline uchar4 quad(int q) const {
-        constexpr uint syav[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
-        constexpr uint k0[] = {0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423};
-        constexpr uint k1[] = {0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37};
-        constexpr uint nibble = 0x0f0f0f0f;
-        const int end = (q + 1) * STEP;
-        const int hi = (end / 32 + 2 * STEP - 1) % (2 * STEP);
-        const int shift = end % 32;
-        uint state = coarse(hi);
-        if (shift != 0) state = (state << shift) | (coarse((hi + 1) % (2 * STEP)) >> (32 - shift));
-        const int phase = q % 4;
-        if constexpr (FINE == 0) {
-            const uint r = state * syav[phase];
-            return as_type<uchar4>(r + (r & 0x87878787u) * 17u);
-        } else {
-            if constexpr (STEP == 6) state &= 0x00ffffffu;
-            const uint a = state * k0[phase];
-            uint c = (a & nibble) + ((a >> 4) & nibble);
-            if constexpr (STEP != 6) c += (state * k1[phase]) & nibble;
-            if constexpr (FINE == 2) {
-                return as_type<uchar4>(c + 4u * ((fine(q / 4) >> (2 * phase)) & 0x03030303));
-            } else if constexpr (FINE == 3) {
-                const int start = 3 * (q / 8);
-                const int t = q % 8;
-                uint f;
-                if (t < 6) {
-                    f = (fine(start + t / 2) >> (3 * (t % 2))) & 0x07070707u;
-                } else if (t == 6) {
-                    f = ((fine(start) >> 6) & 0x03030303u) |
-                        ((fine(start + 1) >> 4) & 0x04040404u);
-                } else {
-                    f = ((fine(start + 1) >> 7) & 0x01010101u) |
-                        ((fine(start + 2) >> 5) & 0x06060606u);
-                }
-                return as_type<uchar4>(4u * c + 7u * f);
-            } else {
-                return as_type<uchar4>(4u * c + 3u * ((fine(q / 2) >> (4 * (q % 2))) & nibble));
-            }
-        }
+        return decode_quad<STEP, FINE>(*this, q);
     }
 };
+
+template <int STEP, int FINE, typename Words>
+inline uchar4 decode_quad(Words words, int q) {
+    constexpr uint syav[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
+    constexpr uint k0[] = {0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423};
+    constexpr uint k1[] = {0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37};
+    constexpr uint nibble = 0x0f0f0f0f;
+    const int end = (q + 1) * STEP;
+    const int hi = (end / 32 + 2 * STEP - 1) % (2 * STEP);
+    const int shift = end % 32;
+    uint state = words.coarse(hi);
+    if (shift != 0) state = (state << shift) | (words.coarse((hi + 1) % (2 * STEP)) >> (32 - shift));
+    const int phase = q % 4;
+    if constexpr (FINE == 0) {
+        const uint r = state * syav[phase];
+        return as_type<uchar4>(r + (r & 0x87878787u) * 17u);
+    } else {
+        if constexpr (STEP == 6) state &= 0x00ffffffu;
+        const uint a = state * k0[phase];
+        uint c = (a & nibble) + ((a >> 4) & nibble);
+        if constexpr (STEP != 6) c += (state * k1[phase]) & nibble;
+        if constexpr (FINE == 2) {
+            return as_type<uchar4>(c + 4u * ((words.fine(q / 4) >> (2 * phase)) & 0x03030303));
+        } else if constexpr (FINE == 3) {
+            const int start = 3 * (q / 8);
+            const int t = q % 8;
+            uint f;
+            if (t < 6) {
+                f = (words.fine(start + t / 2) >> (3 * (t % 2))) & 0x07070707u;
+            } else if (t == 6) {
+                f = ((words.fine(start) >> 6) & 0x03030303u) |
+                    ((words.fine(start + 1) >> 4) & 0x04040404u);
+            } else {
+                f = ((words.fine(start + 1) >> 7) & 0x01010101u) |
+                    ((words.fine(start + 2) >> 5) & 0x06060606u);
+            }
+            return as_type<uchar4>(4u * c + 7u * f);
+        } else {
+            return as_type<uchar4>(4u * c + 3u * ((words.fine(q / 2) >> (4 * (q % 2))) & nibble));
+        }
+    }
+}
 
 template <int K, int W, int STEP, int FINE>
 inline Tile<W, STEP, FINE> open_tile(const device uint* w, int r, int c) {
@@ -470,6 +482,455 @@ inline array dense_decode(const TrellisLinearEntry& tr, const array& x) {
     return finish(tr, partial, rotated[1], spec.centre, false);
 }
 
+inline constexpr auto nax_rotate_header = R"metal(
+template <int K, int KR, int ROT, int XHS, int MT>
+inline void trellis_rotate_rows(const device bfloat* x, const device uint* signs, int k0,
+                                threadgroup float* xs, threadgroup half* xh, threadgroup float* xsum_t,
+                                uint tid, uint lane, uint sg) {
+    constexpr int T = 256;
+    if constexpr (ROT < 512 || ROT < KR) {
+        constexpr int VPL = ROT / 32;
+        constexpr int NBK = KR / ROT;
+        for (int t = int(sg); t < MT * NBK; t += T / 32) {
+            const int mt = t / NBK;
+            const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
+            const int j = (t % NBK) * ROT + int(lane) * VPL;
+            const int j0 = k0 + j;
+            const uint sbits = signs[j0 >> 5] >> (j0 & 31);
+            float u[VPL];
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const float v = as_type<float>(uint(xm[j0 + r]) << 16);
+                u[r] = ((sbits >> r) & 1u) ? -v : v;
+            }
+            if (lane == 0u) xs[t] = float(ROT) * u[0];
+            #pragma unroll
+            for (int h = 1; h < VPL; h <<= 1) {
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    if ((r & h) == 0) {
+                        const float a = u[r], b2 = u[r + h];
+                        u[r] = a + b2;
+                        u[r + h] = a - b2;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint dl = 1; dl < 32u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    const float yv = simd_shuffle_xor(u[r], dl);
+                    u[r] = up ? yv - u[r] : u[r] + yv;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) xh[mt * XHS + j + r] = half(u[r] * (1.0f / 64.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(MT)) {
+            float t = 0.0f;
+            for (int b = 0; b < NBK; ++b) t += xs[tid * NBK + b];
+            xsum_t[tid] = t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        constexpr int PPT = KR / T, NSB = ROT / KR, M8 = KR / 8;
+        constexpr int MPT = (M8 + T - 1) / T;
+        const int rbase = (k0 / ROT) * ROT;
+        const int kh = (k0 - rbase) / KR;
+        for (int mt = 0; mt < MT; ++mt) {
+            const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
+            {
+                float u[PPT];
+                const int jl = (int(tid) >> 5) * M8 + int(lane) * PPT;
+                #pragma unroll
+                for (int r = 0; r < PPT; ++r) u[r] = 0.0f;
+                #pragma unroll
+                for (int sb = 0; sb < NSB; ++sb) {
+                    const int j0 = rbase + sb * KR + jl;
+                    const uint sbits = signs[j0 >> 5] >> (j0 & 31);
+                    const uint nb = popcount(uint(kh & sb)) & 1u;
+                    const device uint* xp = (const device uint*)(xm + j0);
+                    #pragma unroll
+                    for (int r2 = 0; r2 < PPT / 2; ++r2) {
+                        const uint p = xp[r2];
+                        const float v0 = as_type<float>(p << 16), v1 = as_type<float>(p & 0xFFFF0000u);
+                        u[2 * r2] += (((sbits >> (2 * r2)) & 1u) ^ nb) ? -v0 : v0;
+                        u[2 * r2 + 1] += (((sbits >> (2 * r2 + 1)) & 1u) ^ nb) ? -v1 : v1;
+                    }
+                }
+                if (tid == 0) xsum_t[mt] = float(KR) * u[0];
+                #pragma unroll
+                for (int h = 1; h < PPT; h <<= 1) {
+                    #pragma unroll
+                    for (int r = 0; r < PPT; ++r) {
+                        if ((r & h) == 0) {
+                            const float a = u[r], b = u[r + h];
+                            u[r] = a + b;
+                            u[r + h] = a - b;
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint dl = 1; dl < 32u; dl <<= 1) {
+                    const bool up = (lane & dl) != 0u;
+                    #pragma unroll
+                    for (int r = 0; r < PPT; ++r) {
+                        const float yv = simd_shuffle_xor(u[r], dl);
+                        u[r] = up ? yv - u[r] : u[r] + yv;
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < PPT; ++r) xs[jl + r] = u[r];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int mi = 0; mi < MPT; ++mi) {
+                const int m = int(tid) + mi * T;
+                if (m < M8) {
+                    float o[8];
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) o[g] = xs[g * M8 + m];
+                    #pragma unroll
+                    for (int h = 1; h < 8; h <<= 1) {
+                        #pragma unroll
+                        for (int g = 0; g < 8; ++g) {
+                            if ((g & h) == 0) {
+                                const float a = o[g], b = o[g + h];
+                                o[g] = a + b;
+                                o[g + h] = a - b;
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int g = 0; g < 8; ++g) xh[mt * XHS + g * M8 + m] = half(o[g] * (1.0f / 64.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+)metal";
+
+inline constexpr auto nax_rotate_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int T = 256;
+    threadgroup float xs[KR];
+    threadgroup half xh[XHS];
+    threadgroup float xsum_t[1];
+    const uint tid = thread_position_in_threadgroup.x;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int split = tg % NSPLIT, row = tg / NSPLIT;
+    const int k0 = split * KR;
+    trellis_rotate_rows<K, KR, ROT, XHS, 1>(x + size_t(row) * K, signs, k0, xs, xh, xsum_t, tid,
+                                           thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
+    for (int j = int(tid); j < KR; j += T) xd[size_t(row) * K + k0 + j] = xh[j];
+    if (tid == 0) xsd[row * NSPLIT + split] = xsum_t[0];
+)metal";
+
+inline constexpr auto nax_rows_header = R"metal(
+// A lane holds one four-row group of the tile and the previous group's
+// last word. The codebook decoder uses the same word windows as Tile.
+template <int W, int STEP, int FINE>
+struct TrellisRowGroup {
+    uint4 first;
+    uint previous;
+    uint tail[W > 16 ? W / 4 - 4 : 1];
+
+    inline uint coarse(int i) const {
+        if (i == 2 * STEP - 1) return previous;
+        if constexpr (FINE == 0) return i < 4 ? first[i] : tail[i - 4];
+        return tail[2 * FINE - 4 + i];
+    }
+
+    inline uint fine(int i) const {
+        return i < 4 ? first[i] : tail[i - 4];
+    }
+};
+
+template <int K, int W, int STEP, int FINE>
+inline TrellisRowGroup<W, STEP, FINE> trellis_load_row_group(const device uint4* row, int col, int group) {
+    constexpr int NB = W / 4 - 4, REM = (K / 16) % 32;
+    const int stride = REM > 0 && col / 32 == K / 512 ? REM : 32;
+    const device uint4* tile = row + (col / 32) * (W / 4 * 32) + col % 32;
+    TrellisRowGroup<W, STEP, FINE> words;
+    words.first = tile[group * stride];
+    if constexpr (NB > 0) {
+        const int prev = ((group + 3) & 3) * NB + NB - 1;
+        words.previous = tile[(4 + prev / 4) * stride][prev % 4];
+        #pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int j = group * NB + i;
+            words.tail[i] = tile[(4 + j / 4) * stride][j % 4];
+        }
+    } else {
+        words.previous = tile[((group + 3) & 3) * stride].w;
+    }
+    return words;
+}
+
+inline uint f2bf(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+inline void fwht128_simd(thread float* z, uint lane) {
+    float a, b;
+    a = z[0]; b = z[1]; z[0] = a + b; z[1] = a - b;
+    a = z[2]; b = z[3]; z[2] = a + b; z[3] = a - b;
+    a = z[0]; b = z[2]; z[0] = a + b; z[2] = a - b;
+    a = z[1]; b = z[3]; z[1] = a + b; z[3] = a - b;
+    #pragma unroll
+    for (uint dl = 1; dl < 32u; dl <<= 1) {
+        const bool up = (lane & dl) != 0u;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float y = simd_shuffle_xor(z[q], dl);
+            z[q] = up ? y - z[q] : z[q] + y;
+        }
+    }
+}
+
+inline half4 load_half4(const threadgroup half* p) { return *(const threadgroup half4*)p; }
+inline half4 load_half4(const device half* p) { return *(const device half4*)p; }
+)metal";
+
+inline constexpr auto nax_rows_setup = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int W4 = W / 4;
+    constexpr int STEPS = KR / 128;
+    constexpr int NCT = N / 16;
+    constexpr float norm = as_type<float>(uint(NORM_BITS));
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup uint4 stage[8 * 128];
+    threadgroup float xsum_t[M];
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int blk = tg / NSPLIT, split = tg % NSPLIT;
+    const int k0 = split * KR;
+    threadgroup uint4* st = stage + sg * 128;
+    threadgroup uint2* st2 = (threadgroup uint2*)st;
+    const int dg = int(lane) >> 3, dt = int(lane) & 7;
+    const int wsw = (dg & 1) << 2;
+    const device uint4* wrow = (const device uint4*)w + size_t(blk * 8 + int(sg)) * (K / 16) * W4;
+    // Coordinates of this lane in the two 8-row halves of the MPP tile.
+    const int qid = int(lane) >> 2;
+    const int fm = (qid & 4) | ((int(lane) >> 1) & 3);
+    const int fn = ((qid & 2) | (int(lane) & 1)) * 4;
+    const int rbase_s = (fm >> 1) * 8, rlow = (4 * (fm & 1)) | (fn >> 2), rsw = ((fm >> 1) & 1) << 2;
+
+    auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k0 / 16 + dt, dg);
+)metal";
+
+inline constexpr auto nax_rows_source = R"metal(
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 16, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ct_c[i] = 0.0f;
+    for (int s = 0; s < STEPS; ++s) {
+        const int kb = s * 128;
+        #pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            #pragma unroll
+            for (int kq = 0; kq < 4; ++kq) {
+                const uint d0 = as_type<uint>(decode_quad<STEP, FINE>(words, 8 * pair + kq));
+                const uint d1 = as_type<uint>(decode_quad<STEP, FINE>(words, 8 * pair + 4 + kq));
+                const int index = (dt >> 1) * 32 + dg * 8 + ((4 * pair + kq) ^ (wsw | (dt >> 1)));
+                st2[2 * index + (dt & 1)] = uint2(d0, d1);
+            }
+        }
+        if (s + 1 < STEPS) words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const half4 a0 = load_half4(xa0 + kb + 32 * j + 16 * h);
+                const half4 a1 = load_half4(xa1 + kb + 32 * j + 16 * h);
+                ct_a[8 * h] = a0.x; ct_a[8 * h + 1] = a0.z; ct_a[8 * h + 2] = a0.y; ct_a[8 * h + 3] = a0.w;
+                ct_a[8 * h + 4] = a1.x; ct_a[8 * h + 5] = a1.z; ct_a[8 * h + 6] = a1.y; ct_a[8 * h + 7] = a1.w;
+            }
+            const uint4 wq = st[j * 32 + rbase_s + (rlow ^ (rsw | j))];
+            const uint wv[4] = {wq.x, wq.y, wq.z, wq.w};
+            #pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const half2 l = as_type<half2>(wv[f] & 0x00FF00FFu);
+                const half2 hh = as_type<half2>((wv[f] >> 8u) & 0x00FF00FFu);
+                ct_b[4 * f] = l.x; ct_b[4 * f + 1] = l.y; ct_b[4 * f + 2] = hh.x; ct_b[4 * f + 3] = hh.y;
+            }
+            op.run(ct_a, ct_b, ct_c);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* zs = (threadgroup float*)stage;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = fm + 8 * (i >> 2), rho = fn + (i & 3);
+        if (m < M) zs[m * 128 + 16 * int(sg) + (rho < 8 ? 2 * rho : 2 * rho - 15)] = ct_c[i] * (64.0f * 16777216.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(sg) >= M) return;
+    constexpr int MS = (M + 7) / 8;
+    const int rb = 4 * int(lane);
+    float z[MS][4];
+    #pragma unroll
+    for (int r = 0; r < MS; ++r) {
+        const int m = int(sg) + 8 * r;
+        if (m >= M) break;
+        const float xr = centre * xsum_t[m];
+        const float4 v = *(threadgroup float4*)(zs + m * 128 + rb);
+        z[r][0] = v.x - xr; z[r][1] = v.y - xr; z[r][2] = v.z - xr; z[r][3] = v.w - xr;
+    }
+    if (NSPLIT > 1) {
+        device coherent(device) float4* slc = (device coherent(device) float4*)(scratch + NCT) + size_t(blk) * NSPLIT * M * 32 + lane;
+        #pragma unroll
+        for (int r = 0; r < MS; ++r) {
+            const int m = int(sg) + 8 * r;
+            if (m >= M) break;
+            slc[(size_t(split) * M + m) * 32] = float4(z[r][0], z[r][1], z[r][2], z[r][3]);
+        }
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        simdgroup_barrier(mem_flags::mem_device);
+        uint old = 0u;
+        if (lane == 0u) old = atomic_fetch_add_explicit((device atomic_uint*)scratch + blk * 8 + int(sg), 1u, memory_order_relaxed);
+        old = simd_broadcast(old, 0);
+        if (old != uint(NSPLIT - 1)) return;
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        #pragma unroll
+        for (int r = 0; r < MS; ++r) {
+            const int m = int(sg) + 8 * r;
+            if (m >= M) break;
+            float4 acc = float4(0.0f);
+            for (int s2 = 0; s2 < NSPLIT; ++s2) acc += slc[(size_t(s2) * M + m) * 32];
+            z[r][0] = acc.x; z[r][1] = acc.y; z[r][2] = acc.z; z[r][3] = acc.w;
+        }
+    }
+    const int row0 = blk * 128 + rb;
+    const uint sbo = (signs[K / 32 + (row0 >> 5)] >> (row0 & 31)) & 15u;
+    #pragma unroll
+    for (int r = 0; r < MS; ++r) {
+        const int m = int(sg) + 8 * r;
+        if (m >= M) break;
+        float zz[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) zz[q] = z[r][q] * (float(rs[row0 + q]) * norm);
+        fwht128_simd(zz, lane);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) zz[q] = ((sbo >> q) & 1u) ? -zz[q] : zz[q];
+        device uint* o = (device uint*)(y + size_t(m) * N + row0);
+        o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
+        o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
+    }
+)metal";
+
+inline constexpr auto nax_fused_source = R"metal(
+    threadgroup half xh[M * XHS];
+    trellis_rotate_rows<K, KR, ROT, XHS, M>(x, signs, k0, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
+    const threadgroup half* xa0 = xh + min(fm, M - 1) * XHS + fn;
+    const threadgroup half* xa1 = xh + min(fm + 8, M - 1) * XHS + fn;
+)metal";
+
+inline constexpr auto nax_device_source = R"metal(
+    if (tid < uint(M)) xsum_t[tid] = xsd[tid * NSPLIT + split];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device half* xa0 = xd + size_t(min(fm, M - 1)) * K + k0 + fn;
+    const device half* xa1 = xd + size_t(min(fm + 8, M - 1)) * K + k0 + fn;
+)metal";
+
+inline thread_local uint64_t nax_rows_calls = 0;
+inline constexpr int nax_tile_rows = 16;
+inline constexpr int nax_threads = 256;
+inline constexpr int nax_tg_bytes = 32512;
+
+inline int nax_split_k(const TrellisLinearEntry& tr) {
+    if (tr.rot_in >= 2048) return 2048;
+    if (tr.k % 1024 == 0 && tr.rot_in <= 1024) return 1024;
+    return tr.k;
+}
+
+inline bool nax_fuses_rotation(int rows, int kr) {
+    constexpr int stage_bytes = 8 * 128 * 16;
+    return stage_bytes + rows * (2 * (kr + 8) + 4) <= nax_tg_bytes;
+}
+
+inline std::vector<array> nax_rotate(const TrellisLinearEntry& tr, const array& x, int kr) {
+    static const auto kernel = vf::metal_kernel(
+        "trellis_nax_rotate", {"x", "signs"}, {"xd", "xsd"}, nax_rotate_source, nax_rotate_header);
+    const int rows = x.shape(0), splits = tr.k / kr;
+    return kernel(
+        {x, tr.signs_concat}, {{rows, tr.k}, {rows * splits}}, {mx::float16, mx::float32},
+        {rows * splits * nax_threads, 1, 1}, {nax_threads, 1, 1},
+        {{"K", tr.k}, {"KR", kr}, {"ROT", tr.rot_in}, {"XHS", kr + 8}, {"NSPLIT", splits}},
+        std::nullopt, false, mx::Device::gpu);
+}
+
+inline int nax_scratch_size(int n, int rows, int splits) {
+    // Each block has eight counters followed by its per-row split sums.
+    return splits == 1 ? 1 : n / 16 + n * rows * splits;
+}
+
+inline std::vector<array> nax_rows_tile(const TrellisLinearEntry& tr, const array& x, int kr,
+                                        const std::vector<array>& rotated) {
+    if (!mx::metal::is_nax_available()) {
+        return {dense_decode(tr, x)};
+    }
+    static const std::string header = std::string(
+        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+        codes_header + nax_rows_header;
+    static const auto fused = vf::metal_kernel(
+        "trellis_nax_rows_fused", {"w", "x", "signs", "rs"}, {"y", "scratch"},
+        std::string(nax_rows_setup) + nax_fused_source + nax_rows_source, header + nax_rotate_header);
+    static const auto device = vf::metal_kernel(
+        "trellis_nax_rows_device", {"w", "xd", "xsd", "signs", "rs"}, {"y", "scratch"},
+        std::string(nax_rows_setup) + nax_device_source + nax_rows_source, header);
+
+    const int rows = x.shape(0), splits = tr.k / kr;
+    const int blocks = tr.n / 128;
+    const auto spec = parameters(tr.code);
+    const auto norm = rscale_normalizer(tr.rot_in, false);
+    const auto& kernel = rotated.empty() ? fused : device;
+    const std::vector<array> inputs = rotated.empty()
+        ? std::vector<array>{tr.words, x, tr.signs_concat, tr.rscale}
+        : std::vector<array>{tr.words, rotated[0], rotated[1], tr.signs_concat, tr.rscale};
+    return kernel(
+        inputs, {{rows, tr.n}, {nax_scratch_size(tr.n, rows, splits)}}, {mx::bfloat16, mx::float32},
+        {blocks * splits * nax_threads, 1, 1}, {nax_threads, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
+         {"KR", kr}, {"ROT", tr.rot_in}, {"XHS", kr + 8}, {"NSPLIT", splits}, {"M", rows},
+         {"NORM_BITS", std::bit_cast<int>(norm)}, {"CENTRE_BITS", std::bit_cast<int>(spec.centre)}},
+        splits > 1 ? std::optional(0.0f) : std::nullopt, false, mx::Device::gpu);
+}
+
+inline array nax_rows(const TrellisLinearEntry& tr, const array& x) {
+    if (!mx::metal::is_nax_available()) return dense_decode(tr, x);
+    ++nax_rows_calls;
+    const int rows = x.shape(0), kr = nax_split_k(tr);
+    const auto project = [&](const array& tile) {
+        const auto rotated = nax_fuses_rotation(tile.shape(0), kr)
+            ? std::vector<array>{} : nax_rotate(tr, tile, kr);
+        return nax_rows_tile(tr, tile, kr, rotated)[0];
+    };
+    if (rows <= nax_tile_rows) return project(x);
+    std::vector<array> chunks;
+    chunks.reserve((rows + nax_tile_rows - 1) / nax_tile_rows);
+    for (int start = 0; start < rows; start += nax_tile_rows) {
+        chunks.push_back(project(mx::slice(x, {start, 0}, {std::min(start + nax_tile_rows, rows), tr.k},
+                                           mx::Device::gpu)));
+    }
+    return mx::concatenate(chunks, 0, mx::Device::gpu);
+}
+
 inline array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<array>& rotated,
                            int rows, bool nax) {
     static const auto simd_kernel = vf::metal_kernel(
@@ -501,8 +962,17 @@ inline array dense_prefill(const TrellisLinearEntry& tr, const array& x, bool na
     return prefill_tiles(tr, rotate(tr, x, padded, true), rows, nax);
 }
 
+inline bool nax_rows_supported(const TrellisLinearEntry& tr) {
+    if (tr.rot_in < 128 || tr.rot_in > 4096 || tr.n % 128 != 0) return false;
+    const int kr = nax_split_k(tr);
+    const int splits = tr.k / kr;
+    // A single split skips the global counters and partial sum traffic.
+    const int min_threadgroups = splits == 1 ? 40 : 80;
+    return kr <= 4096 && size_t(tr.n / 128) * splits >= size_t(min_threadgroups);
+}
+
 inline array project_linear(const TrellisLinearEntry& tr, const array& x,
-                            bool exact_lanes, bool verify_nax = false) {
+                            bool exact_lanes, bool nax_decode = false) {
     if (x.ndim() == 0 || x.shape(-1) != tr.k || tr.words.ndim() != 2) {
         throw std::invalid_argument("invalid dense trellis projection shape");
     }
@@ -512,7 +982,11 @@ inline array project_linear(const TrellisLinearEntry& tr, const array& x,
     if (rows == 0) return mx::zeros(shape, x.dtype());
     const auto flat = mx::reshape(mx::astype(x, mx::bfloat16, mx::Device::gpu), {rows, tr.k}, mx::Device::gpu);
     auto out = [&] {
-        if (rows >= 5 && (!exact_lanes || verify_nax)) {
+        if (nax_decode && nax_rows_supported(tr) && mx::default_device() == mx::Device::gpu &&
+            mx::metal::is_nax_available()) {
+            return nax_rows(tr, flat);
+        }
+        if (rows >= 5 && !exact_lanes && !nax_decode) {
             return dense_prefill(tr, flat, mx::metal::is_nax_available());
         }
         constexpr int chunk = decode_tile_rows;

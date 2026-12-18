@@ -30,7 +30,10 @@ use vesperforge::{
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, VisibleStream},
     sampling::StopRules,
     stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
-    text::{DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession, dsv41_verify_nax_hits},
+    text::{
+        DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession,
+        dsv41_trellis_nax_hits, dsv41_verify_nax_hits,
+    },
     text_engine::{self, Capture, Retired},
 };
 
@@ -385,6 +388,31 @@ struct Frontier {
     first_eos: Option<usize>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Dsv41NaxHits {
+    verify: u64,
+    trellis: u64,
+}
+
+impl Dsv41NaxHits {
+    fn read(plan: Plan) -> Self {
+        let verify = plan.contains(Plan::C_DS41_VERIFY_NAX);
+        let trellis = verify || plan.contains(Plan::C_DS41_TRELLIS_NAX);
+        Self {
+            verify: verify.then(dsv41_verify_nax_hits).unwrap_or(0),
+            trellis: trellis.then(dsv41_trellis_nax_hits).unwrap_or(0),
+        }
+    }
+
+    fn delta(self, plan: Plan) -> Self {
+        let after = Self::read(plan);
+        Self {
+            verify: after.verify.wrapping_sub(self.verify),
+            trellis: after.trellis.wrapping_sub(self.trellis),
+        }
+    }
+}
+
 /// Sentinel state of one request.
 struct Guard {
     contract: Option<ContractSpec>,
@@ -393,6 +421,7 @@ struct Guard {
     /// A decode step used a lossy plan since the saved frontier.
     decoded_lossy: bool,
     exercised_dsv41_verify_nax: bool,
+    exercised_dsv41_trellis_nax: bool,
     /// The trigger that rewound this lane to an exact rerun (one attempt per request).
     rewound_for: Option<Trigger>,
     /// The rerun hit the detector that rewound it.
@@ -404,18 +433,27 @@ struct Guard {
 }
 
 impl Guard {
-    fn record_decode_plan(&mut self, plan: Plan, rows: usize, used_nax: bool) -> bool {
-        let dsv41_lossy = plan.contains(Plan::C_DS41_VERIFY_NAX)
-            && (used_nax || rows >= Plan::DSV41_VERIFY_NAX_MIN_ROWS);
-        let other_lossy = !plan.without(Plan::C_DS41_VERIFY_NAX).is_exact();
-        let lossy_step = other_lossy || dsv41_lossy;
+    fn record_decode_plan(&mut self, plan: Plan, rows: usize, hits: Dsv41NaxHits) -> bool {
+        // Wide verification also uses stock projections without a hit counter.
+        let verify = plan.contains(Plan::C_DS41_VERIFY_NAX)
+            && (hits.verify > 0 || hits.trellis > 0 || rows >= Plan::DSV41_VERIFY_NAX_MIN_ROWS);
+        let trellis = plan.contains(Plan::C_DS41_TRELLIS_NAX) && hits.trellis > 0;
+        let other_lossy = !plan.without(Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_TRELLIS_NAX).is_exact();
+        let lossy_step = other_lossy || verify || trellis;
         self.decoded_lossy |= lossy_step;
-        self.exercised_dsv41_verify_nax |= dsv41_lossy;
+        self.exercised_dsv41_verify_nax |= verify;
+        self.exercised_dsv41_trellis_nax |= trellis;
         lossy_step
     }
 
-    fn committed_plan(&self, plan: Plan) -> Plan {
-        if self.exercised_dsv41_verify_nax { plan } else { plan.without(Plan::C_DS41_VERIFY_NAX) }
+    fn committed_plan(&self, mut plan: Plan) -> Plan {
+        if !self.exercised_dsv41_verify_nax {
+            plan = plan.without(Plan::C_DS41_VERIFY_NAX);
+        }
+        if !self.exercised_dsv41_trellis_nax {
+            plan = plan.without(Plan::C_DS41_TRELLIS_NAX);
+        }
+        plan
     }
 
     fn record(&mut self, trigger: Trigger) {
@@ -1234,6 +1272,7 @@ fn admit<'model>(
             frontier: None,
             decoded_lossy: false,
             exercised_dsv41_verify_nax: false,
+            exercised_dsv41_trellis_nax: false,
             rewound_for: None,
             rerun_triggered: false,
             repetition_seen: false,
@@ -1921,13 +1960,13 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         slot: usize,
         error: &TextError,
         plan: Plan,
-        used_nax: bool,
+        nax_hits: Dsv41NaxHits,
         ready_at: Duration,
     ) -> CliResult<()> {
         let lane = slots[slot].as_mut().expect("ready slot");
         let rows = error.copy_nonfinite_rows();
         if let Some(rows) = rows {
-            lane.guard.record_decode_plan(plan, rows, used_nax);
+            lane.guard.record_decode_plan(plan, rows, nax_hits);
         }
         if rows.is_some() && lane.has_lossy_state()
             && self.trigger(slots, slot, Trigger::NonFinite, ready_at)?
@@ -1999,6 +2038,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         lane.guard.rewound_for = Some(trigger);
         lane.guard.decoded_lossy = false;
         lane.guard.exercised_dsv41_verify_nax = false;
+        lane.guard.exercised_dsv41_trellis_nax = false;
         lane.guard.repetition_seen = false;
         // Nothing was streamed since the frontier (a sent event seals it): replay the kept
         // tokens through fresh grammar and parser state.
@@ -2547,20 +2587,20 @@ fn decode_copy<'model>(
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let start = Instant::now();
     let plan = lane.session.decode_plan_for_width(1).for_decode();
-    let nax_before = plan.contains(Plan::C_DS41_VERIFY_NAX).then(dsv41_verify_nax_hits);
+    let nax_before = Dsv41NaxHits::read(plan);
     let result = lane.session.copy_step_wide_with_rows(token, remaining);
-    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
+    let nax_hits = nax_before.delta(plan);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok((step, rows)) => {
-            lane.guard.record_decode_plan(plan, rows, used_nax);
+            lane.guard.record_decode_plan(plan, rows, nax_hits);
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
             run.accept_committed(slots, slot, step.committed(), warmup, finished - run.started, None)?;
         }
-        Err(err) => run.fail_copy_decode(slots, slot, &err, plan, used_nax, finished - run.started)?,
+        Err(err) => run.fail_copy_decode(slots, slot, &err, plan, nax_hits, finished - run.started)?,
     }
     Ok(())
 }
@@ -2585,10 +2625,10 @@ fn decode_copy_batch<'model>(
     }
     let width = batch_slots.len();
     let start = Instant::now();
-    let nax_before = inputs.iter().any(|(session, _, _)| session.plan().contains(Plan::C_DS41_VERIFY_NAX))
-        .then(dsv41_verify_nax_hits);
+    let plan = inputs.iter().fold(Plan::EXACT, |plan, (session, _, _)| plan | session.plan().for_decode());
+    let nax_before = Dsv41NaxHits::read(plan);
     let result = model.decode_copy_batch(&mut inputs);
-    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
+    let nax_hits = nax_before.delta(plan);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     let ready_at = finished - run.started;
@@ -2602,7 +2642,7 @@ fn decode_copy_batch<'model>(
             let total_rows = steps.iter().map(|step| step.verify_rows()).sum();
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 let lane = slots[slot].as_mut().expect("active slot");
-                lane.guard.record_decode_plan(lane.session.decode_plan_for_width(width).for_decode(), total_rows, used_nax);
+                lane.guard.record_decode_plan(lane.session.decode_plan_for_width(width).for_decode(), total_rows, nax_hits);
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
@@ -2612,7 +2652,7 @@ fn decode_copy_batch<'model>(
             for &slot in &batch_slots {
                 let lane = slots[slot].as_ref().expect("active slot");
                 let plan = lane.session.decode_plan_for_width(width).for_decode();
-                run.fail_copy_decode(slots, slot, &err, plan, used_nax, ready_at)?;
+                run.fail_copy_decode(slots, slot, &err, plan, nax_hits, ready_at)?;
             }
         }
     }
@@ -2758,7 +2798,7 @@ fn decode_group<'model>(
         .for_active_decode_width(inputs.len(), inputs[0].0.guards_nax_width())
         .for_decode();
     let observe = run.sentinel.enabled() && (!plan.is_exact() || observe_history);
-    let nax_before = plan.contains(Plan::C_DS41_VERIFY_NAX).then(dsv41_verify_nax_hits);
+    let nax_before = Dsv41NaxHits::read(plan);
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
     let result = if observe {
@@ -2779,7 +2819,7 @@ fn decode_group<'model>(
     let elapsed = (finished - start).as_secs_f64();
     let ready_at = finished - run.started;
     let width = inputs.len();
-    let used_nax = nax_before.is_some_and(|before| dsv41_verify_nax_hits() != before);
+    let nax_hits = nax_before.delta(plan);
     drop(inputs);
     match result {
         Ok((tokens, margins)) => {
@@ -2787,7 +2827,7 @@ fn decode_group<'model>(
             run.stats.record_decode(width, elapsed, timed);
             for (i, (slot, token)) in ready.iter().copied().zip(tokens).enumerate() {
                 let lane = slots[slot].as_mut().expect("active slot");
-                lane.guard.record_decode_plan(plan, width, used_nax);
+                lane.guard.record_decode_plan(plan, width, nax_hits);
                 lane.record_decode(width, elapsed);
                 run.stats.record_token(lane.warmup);
                 if observe {
@@ -5804,9 +5844,9 @@ fn dsv41_verify_nax_hidden_reasoning_saves_frontier_without_reporting_an_unused_
     assert!(!guard.decoded_lossy);
     let other = Plan::C_QWEN_DFLASH_QMM;
     let composite = Plan::C_DS41_VERIFY_NAX | other;
-    assert!(guard.record_decode_plan(composite, 1, false));
+    assert!(guard.record_decode_plan(composite, 1, Dsv41NaxHits::default()));
     assert_eq!(guard.committed_plan(composite), other);
-    assert!(guard.record_decode_plan(composite, Plan::DSV41_VERIFY_NAX_MIN_ROWS, false));
+    assert!(guard.record_decode_plan(composite, Plan::DSV41_VERIFY_NAX_MIN_ROWS, Dsv41NaxHits::default()));
     assert_eq!(guard.committed_plan(composite), composite);
     guard.decoded_lossy = false;
     guard.exercised_dsv41_verify_nax = false;
@@ -5818,18 +5858,62 @@ fn dsv41_verify_nax_hidden_reasoning_saves_frontier_without_reporting_an_unused_
 
 #[cfg(test)]
 #[test]
+fn dsv41_guard_reports_trellis_nax_only_after_a_hit() {
+    for plan in [
+        Plan::C_DS41_TRELLIS_NAX,
+        Plan::C_DS41_VERIFY_NAX,
+        Plan::C_DS41_TRELLIS_NAX | Plan::C_DS41_VERIFY_NAX,
+    ] {
+        let mut guard = Guard {
+            contract: None,
+            visible_stream: VisibleStream::new(false),
+            frontier: None,
+            decoded_lossy: false,
+            exercised_dsv41_verify_nax: false,
+            exercised_dsv41_trellis_nax: false,
+            rewound_for: None,
+            rerun_triggered: false,
+            repetition_seen: false,
+            triggers: Vec::new(),
+            fallback_recommended: false,
+            fallback_suppressed: false,
+        };
+        assert!(!guard.record_decode_plan(plan, 1, Dsv41NaxHits::default()));
+        assert!(!guard.decoded_lossy);
+        assert_eq!(guard.committed_plan(plan), Plan::EXACT);
+        if plan == Plan::C_DS41_TRELLIS_NAX {
+            assert!(!guard.record_decode_plan(plan, 16, Dsv41NaxHits { verify: 1, trellis: 0 }));
+            assert_eq!(guard.committed_plan(plan), Plan::EXACT);
+        }
+
+        assert!(guard.record_decode_plan(plan, 1, Dsv41NaxHits { verify: 0, trellis: 1 }));
+        assert!(guard.decoded_lossy);
+        assert_eq!(guard.committed_plan(plan), plan);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn dsv41_copy_nonfinite_rewinds_to_the_exact_frontier() {
-    check_dsv41_copy_nonfinite_rewind(false);
+    check_dsv41_copy_nonfinite_rewind(Plan::C_DS41_VERIFY_NAX, Dsv41NaxHits { verify: 1, trellis: 0 });
 }
 
 #[cfg(test)]
 #[test]
 fn dsv41_copy_nonfinite_rewinds_after_shrinking_without_nax_hits() {
-    check_dsv41_copy_nonfinite_rewind(true);
+    check_dsv41_copy_nonfinite_rewind(Plan::C_DS41_VERIFY_NAX, Dsv41NaxHits::default());
 }
 
 #[cfg(test)]
-fn check_dsv41_copy_nonfinite_rewind(shrank: bool) {
+#[test]
+fn dsv41_trellis_nax_nonfinite_rewinds_one_row_to_the_exact_frontier() {
+    for plan in [Plan::C_DS41_TRELLIS_NAX, Plan::C_DS41_VERIFY_NAX] {
+        check_dsv41_copy_nonfinite_rewind(plan, Dsv41NaxHits { verify: 0, trellis: 1 });
+    }
+}
+
+#[cfg(test)]
+fn check_dsv41_copy_nonfinite_rewind(plan: Plan, hits: Dsv41NaxHits) {
     let fixture = bailing_fixture::session_fixture("batch-dsv41-copy-nonfinite", false, false);
     let model = TextModel::load(fixture.root()).unwrap();
     let chat = Chat::load(fixture.root()).unwrap();
@@ -5848,7 +5932,7 @@ fn check_dsv41_copy_nonfinite_rewind(shrank: bool) {
     let mut lane = admit(&model, &chat, &run.core, request, 64, Duration::ZERO, 0,
                          (PrecisionMode::Auto, PrecisionMode::Auto), 2, (None, None), None, None, false, false, SentinelMode::Active).unwrap();
     assert!(lane.session.prefill_step_greedy().unwrap().is_some());
-    lane.plan = Plan::C_DS41_VERIFY_NAX;
+    lane.plan = plan;
     lane.session.set_plan(lane.plan).unwrap();
     if let Some(cfg) = lane.core.parser_cfg.as_mut() {
         cfg.starts_in_reasoning = true;
@@ -5857,17 +5941,18 @@ fn check_dsv41_copy_nonfinite_rewind(shrank: bool) {
     lane.core.restart(&chat, &[]).unwrap();
     let mut slots: [Option<Lane<'_>>; 2] = [Some(lane), None];
     assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
-    if shrank {
+    if hits.verify == 0 && hits.trellis == 0 {
         let guard = &mut slots[0].as_mut().unwrap().guard;
-        assert!(guard.record_decode_plan(Plan::C_DS41_VERIFY_NAX, 16, false));
+        assert!(guard.record_decode_plan(Plan::C_DS41_VERIFY_NAX, 16, Dsv41NaxHits::default()));
         assert!(guard.decoded_lossy);
     }
     let error = TextError::copy_nonfinite(1, "non-finite text logits");
-    run.fail_copy_decode(&mut slots, 0, &error, Plan::C_DS41_VERIFY_NAX, !shrank, Duration::ZERO).unwrap();
+    run.fail_copy_decode(&mut slots, 0, &error, plan, hits, Duration::ZERO).unwrap();
     let lane = slots[0].as_ref().unwrap();
     assert_eq!(lane.guard.rewound_for, Some(Trigger::NonFinite));
     assert!(!lane.guard.decoded_lossy);
     assert!(!lane.guard.exercised_dsv41_verify_nax);
+    assert!(!lane.guard.exercised_dsv41_trellis_nax);
     assert_eq!(lane.session.plan(), Plan::EXACT);
     assert_eq!(lane.generation.ids, [3]);
     assert_eq!(lane.session.consumed(), 3);

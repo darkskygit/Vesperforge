@@ -6737,13 +6737,14 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           std::optional<Woa8Policy> woa8_policy = std::nullopt,
                                           bool verify_nax = false,
                                           bool grouped_input = false,
-                                          bool exact_trellis = false) {
+                                          bool exact_trellis = false,
+                                          bool trellis_nax = false) {
     const int total_n = o_all.shape(grouped_input ? 1 : 0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
-        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax, exact_trellis);
+        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax, exact_trellis, trellis_nax);
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;

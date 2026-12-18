@@ -1746,7 +1746,8 @@ inline Array moe_forward_routed(const Array& x,
                                 HessianTap* tap = nullptr,
                                 bool verify_nax = false,
                                 const HcPostInput* hc = nullptr,
-                                bool exact_trellis = false) {
+                                bool exact_trellis = false,
+                                bool trellis_nax = false) {
     const std::string ep = ffn_prefix + ".experts";
     const auto* te = weights.trellis_experts(ep);
     const int n = x.shape(0);
@@ -1933,17 +1934,20 @@ inline Array moe_forward_routed(const Array& x,
     const bool narrow_nax_w13 = can_verify_nax && !use_verify_nax &&
         narrow_verify_nax_supported(weights, x, w1) && narrow_verify_nax_supported(weights, x, w3) &&
         weights.quant(w1).bits == weights.quant(w3).bits;
+    const bool shared_trellis_nax = trellis_nax || verify_nax;
     auto sh_act = shared_ffn::project_shared_w13_swiglu(
         weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
     if (!sh_act) {
         const auto shared_gate_up = [&](const std::string& key) {
             return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
-                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax, exact_trellis);
+                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax,
+                                                  exact_trellis, shared_trellis_nax);
         };
         sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
                                      cfg.swiglu_limit, x.dtype());
     }
-    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, exact_trellis);
+    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax,
+                                    exact_trellis, shared_trellis_nax);
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
         auto out = down_inverse
@@ -1969,7 +1973,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 bool exact_lanes,
                                                 HessianTap* tap = nullptr,
                                                 bool verify_nax = false,
-                                                bool exact_trellis = false) {
+                                                bool exact_trellis = false,
+                                                bool trellis_nax = false) {
     auto [ffn_mix, x_ffn] = hc_mixes_and_pre_norm(
         h, weights.get(lp + ".hc_ffn_fn"),
         weights.get(lp + ".hc_ffn_scale"),
@@ -1994,7 +1999,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     const HcPostInput post{h, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
                                     min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post,
-                                    exact_trellis);
+                                    exact_trellis, trellis_nax);
     if (tap && tap->pass_a_only) {
         return {h, ffn_mix.pre};
     }
