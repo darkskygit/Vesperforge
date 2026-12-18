@@ -8,6 +8,7 @@ use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::app::team::{TeamMainEntry, TeamState};
+use crate::layout_row::{CARD_GAP_Y, TURN_GAP_Y};
 use crate::state::ClientState;
 use crate::stream::{StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
 use crate::tokens::{
@@ -23,6 +24,8 @@ const CARD_PAD_Y: f32 = 12.0;
 const PILL_TOP_DELTA: f32 = 1.0;
 const PILL_H: f32 = 20.0;
 const DELIVERY_ICON_SIZE: f32 = 12.0;
+/// Gap above a post that continues the same author's run of posts.
+const GROUPED_POST_GAP: f32 = 8.0;
 
 pub(crate) fn label(
     scene: &mut SceneBuilder,
@@ -374,7 +377,7 @@ pub(crate) fn render(
         let entry = match row {
             FeedRow::Entry(entry) => entry,
             FeedRow::Lead { turn, post } => {
-                if index > 0 && !after_lead { y += 14.0; }
+                if index > 0 && !after_lead { y += CARD_GAP_Y; }
                 if let Some(id) = post {
                     tops.push((id, y));
                 }
@@ -405,11 +408,11 @@ pub(crate) fn render(
                 });
                 if index > 0 && !after_lead {
                     y += if post.from.is_none() {
-                        22.0
+                        TURN_GAP_Y
                     } else if grouped {
-                        10.0
+                        GROUPED_POST_GAP
                     } else {
-                        14.0
+                        CARD_GAP_Y
                     };
                 }
                 if let Some((id, old_y)) = anchor
@@ -463,7 +466,7 @@ pub(crate) fn render(
                 ..
             } => {
                 if index > 0 && !after_lead {
-                    y += 14.0;
+                    y += CARD_GAP_Y;
                 }
                 if let Some((word, icon, color)) = match status.as_str() {
                     "aborted" => Some(("stopped", IconId::Stop, pal.fg3)),
@@ -553,7 +556,7 @@ pub(crate) fn render(
             team,
             post,
             x,
-            y + 22.0,
+            y + TURN_GAP_Y,
             width,
             narrow,
             fold.coarse_pointer,
@@ -1415,6 +1418,41 @@ mod tests {
             _ => None,
         }).expect("user post text");
         assert_eq!(first_text.1, y + 12.0);
+    }
+
+    #[test]
+    fn team_posts_keep_the_stream_rhythm() {
+        let mut team = TeamState::new(serde_json::from_value(json!({
+            "team": 1, "lead": "s-lead",
+            "members": [
+                {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+                {"session": "s-a", "name": "Ada", "status": "active"}
+            ],
+            "main": [
+                {"type": "post", "message": 42, "to": "lead", "body": PROMPT, "created_ms": 1_000},
+                {"type": "post", "message": 43, "from": "s-lead", "to": "user", "body": "Queued the build.", "created_ms": 2_000},
+                {"type": "post", "message": 44, "from": "s-lead", "to": "user", "body": "It passed.", "created_ms": 2_500},
+                {"type": "post", "message": 45, "from": "s-a", "to": "user", "body": "Logs are clean.", "created_ms": 3_000},
+                {"type": "post", "message": 46, "to": "lead", "body": "Ship it", "created_ms": 4_000}
+            ]
+        })).unwrap());
+        let lead = ClientState::new(false);
+        let stage = Rect::new(0.0, 0.0, 1440.0, 1200.0);
+        let mut scene = SceneBuilder::new(stage.w, stage.h, 2.0);
+        render(&mut scene, &Palette2026::light(), &Fixed, &mut team, &lead, &mut StreamFold::default(),
+            stage, 0.0, 0.0, 900, 13_001, 0, false, 0.0, None, false, &mut Vec::new(),
+            None, false, false);
+        let frame = scene.finish();
+        let post = |id: i64| frame.hit_regions.iter()
+            .find(|h| h.id == format!("team:post_hover:{id}"))
+            .map(|h| h.rect)
+            .unwrap_or_else(|| panic!("post {id}"));
+        // Gaps above each post: another author, the same author again, another author, the user.
+        let cases = [(42, 43, 12.0), (43, 44, 8.0), (44, 45, 12.0), (45, 46, 24.0)];
+        for (above, below, want) in cases {
+            let gap = post(below).y - post(above).bottom();
+            assert!((gap - want).abs() < 0.01, "{above} to {below}: gap {gap}, want {want}");
+        }
     }
 }
 

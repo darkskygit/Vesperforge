@@ -27,7 +27,10 @@ pub const CHIP_GAP: f32 = 6.0;
 
 /// Single-source vertical rhythm constants (shared by single-session and Team streams).
 pub const DECK_BODY_H: f32 = 82.0; // 40px input + 40px controls + 2px top/bottom border
-pub const TURN_GAP_Y: f32 = 22.0;
+/// Gap above each turn of a stream and above each user message of the Team stream.
+pub const TURN_GAP_Y: f32 = 24.0;
+/// Gap above and below a card in a turn, and between stacked cards in the right drawer.
+pub const CARD_GAP_Y: f32 = 12.0;
 
 // ---------------------------------------------------------------------------
 // HRow: two-ended horizontal flow container with automatic gaps & centering

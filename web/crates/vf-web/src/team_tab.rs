@@ -525,8 +525,15 @@ pub(crate) fn preview_header(
     speed.map_or(top, |speed| member_speed(scene, pal, speed, Rect::new(body.x, top, body.w, MEMBER_SPEED_H)))
 }
 
+/// Space above the speed rows and between the rows and the separator under them.
+const SPEED_PAD_Y: f32 = 8.0;
+/// Space between the two speed rows.
+const SPEED_ROW_GAP: f32 = 2.0;
+/// Space between the separator and the block bottom. The control row below keeps 4 px above
+/// its control, so the separator sits `SPEED_PAD_Y` from the content on both sides.
+const SPEED_SEP_BELOW: f32 = 4.0;
 /// Height of a member's `Prefill` and `Decode` rows under the detail header.
-const MEMBER_SPEED_H: f32 = 53.0;
+const MEMBER_SPEED_H: f32 = SPEED_PAD_Y * 2.0 + TypeRole::Meta.metrics().line_height * 2.0 + SPEED_ROW_GAP + SPEED_SEP_BELOW;
 
 /// The member's token weighted `Prefill` and `Decode` rates over all of its model calls, with
 /// the same cells as the context popover's `Session` column. Returns the bottom.
@@ -541,15 +548,21 @@ fn member_speed(
     let cells = crate::deck_popovers::speed_cells(Some(speed));
     let content = crate::inspector::content_rect(r);
     for (row, (label, value)) in ["Prefill", "Decode"].iter().zip(&cells).enumerate() {
-        let y = r.y + 9.0 + 18.0 * row as f32;
+        let y = r.y + SPEED_PAD_Y + (label_tm.line_height + SPEED_ROW_GAP) * row as f32;
         let line = Rect::new(content.x, y, content.w, label_tm.line_height);
         crate::ui::label_in(scene, line, *label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
         let fg = if value == crate::deck_popovers::NO_SPEED { pal.fg3 } else { pal.fg1 };
         crate::ui::label_in(scene, line, value.as_str(), fg, meta_tm, FontWeight::Regular, TextAlign::Right);
     }
-    crate::menu::menu_separator(scene, pal, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), r.bottom() - 5.0);
+    // `menu_separator` takes the top of its band: 4 px, the 1 px line, then 4 px.
+    let line_y = r.bottom() - SPEED_SEP_BELOW;
+    let band_y = line_y - (crate::menu::MENU_SEP_H - 1.0) * 0.5;
+    crate::menu::menu_separator(scene, pal, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), band_y);
     r.bottom()
 }
+
+/// Team Changes content top. Each 28 px member head keeps 4 px above its name.
+const CHANGES_PAD_TOP: f32 = 8.0;
 
 pub(crate) fn changes(
     scene: &mut SceneBuilder,
@@ -560,7 +573,7 @@ pub(crate) fn changes(
     scroll: f32,
 ) -> RightStageMetrics {
     let content = crate::inspector::content_rect(body);
-    let start = body.y + 8.0 - scroll;
+    let start = body.y + CHANGES_PAD_TOP - scroll;
     let mut y = start;
     for member in &team.snapshot.members {
         let mut files = team
@@ -618,7 +631,7 @@ pub(crate) fn changes(
         }
     }
     RightStageMetrics {
-        max_scroll_y: (y - start + 16.0 - body.h).max(0.0),
+        max_scroll_y: (if y > start { crate::inspector::card_list_height(start, y, CHANGES_PAD_TOP) - body.h } else { 0.0 }).max(0.0),
         viewport_h: body.h,
         ..Default::default()
     }
@@ -881,5 +894,51 @@ mod tests {
             .rect
             .y;
         assert_eq!(touch_writer_y, touch_row_y + 7.0);
+    }
+
+    #[test]
+    fn member_speed_rows_sit_eight_from_the_header_and_the_separator() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let r = Rect::new(1000.0, 100.0, 440.0, MEMBER_SPEED_H);
+        let speed = vf_harness_proto::session::SpeedTotals { prefill_tokens: 4_000, prefill_ms: 2_000, decode_tokens: 300, decode_ms: 6_000 };
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let bottom = member_speed(&mut scene, &pal, speed, r);
+        let frame = scene.finish();
+        let row = |name: &str| frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Text { y, text, line_height, .. } if text == name => Some((*y, *y + *line_height)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{name} row"));
+        // The top edge of the drawn hairline, which snaps to the device grid.
+        let separator = frame.commands.iter().find_map(|c| match c {
+            DrawCommand::Line { y1, y2, width, .. } if y1 == y2 => Some(*y1 - *width * 0.5),
+            _ => None,
+        }).expect("separator");
+        let (prefill, decode) = (row("Prefill"), row("Decode"));
+        let gaps = [
+            ("header to rows", prefill.0 - r.y, 8.0),
+            ("between rows", decode.0 - prefill.1, 2.0),
+            ("rows to separator", separator - decode.1, 8.0),
+            ("separator to block bottom", r.bottom() - separator, 4.0),
+            ("block height", bottom - r.y, 54.0),
+        ];
+        for (name, got, want) in gaps {
+            assert!((got - want).abs() < 0.01, "{name}: {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn team_changes_leave_sixteen_under_the_last_file_at_full_scroll() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        let team = sample_team();
+        let body = Rect::new(1000.0, 40.0, 440.0, 40.0);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let metrics = changes(&mut scene, &pal, &measure, &team, body, 0.0);
+        let frame = scene.finish();
+        let last = frame.hit_regions.iter().filter(|h| h.action == "team:peek")
+            .map(|h| h.rect.bottom()).fold(f32::MIN, f32::max);
+        assert!(metrics.max_scroll_y > 0.0, "list must scroll");
+        let gap = body.bottom() - (last - metrics.max_scroll_y);
+        assert!((gap - 16.0).abs() < 0.01, "gap under the last file: {gap}");
     }
 }

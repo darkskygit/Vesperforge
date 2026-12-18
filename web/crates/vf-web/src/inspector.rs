@@ -5,6 +5,7 @@ use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
+use crate::layout_row::CARD_GAP_Y;
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     HAIRLINE, INSPECTOR_MAX_W, Palette2026, R_CARD, RectExt, TOPBAR_H, TOUCH_TARGET, TypeRole, pointer_size, truncate_end,
@@ -19,6 +20,18 @@ pub(crate) const GHOST_KEY_GAP: f32 = 4.0;
 pub(crate) const SOLID_KEY_GAP: f32 = 8.0;
 /// Room between the header tabs and the leftmost header key.
 const TABS_END_GAP: f32 = 8.0;
+/// Space between the drawer content and the nearest visible thing above it, and below the
+/// last item when scrolled to the end.
+const SCROLL_PAD_Y: f32 = 16.0;
+/// MemberPeek content top. The 36 px segmented row above it keeps 4 px below its control,
+/// which adds up to `SCROLL_PAD_Y`.
+const PEEK_PAD_TOP: f32 = 12.0;
+
+/// Scroll height of a card list whose first card starts `top_pad` under the viewport top,
+/// so a full scroll leaves `SCROLL_PAD_Y` under `last_bottom`.
+pub(crate) fn card_list_height(start_y: f32, last_bottom: f32, top_pad: f32) -> f32 {
+    last_bottom - start_y + top_pad + SCROLL_PAD_Y
+}
 
 /// Content column inset from the right drawer's edges, with the 1px left divider inside it.
 pub(crate) fn content_rect(body: Rect) -> Rect {
@@ -554,7 +567,7 @@ pub(crate) fn render_right_stage(
             } else {
                 body
             };
-            let start_y = changes_body.y + 16.0 - diff_state.scroll_y;
+            let start_y = changes_body.y + SCROLL_PAD_Y - diff_state.scroll_y;
             let mut y = start_y;
             let content = content_rect(changes_body);
             let card_w = content.w.max(160.0);
@@ -600,15 +613,15 @@ pub(crate) fn render_right_stage(
                 };
                 let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, content.x, y, card_w, &opts, &mut review_tops);
                 diff_max_scroll_x.insert(file.path.clone(), max_x);
-                y = next_y + 10.0;
+                y = next_y + CARD_GAP_Y;
             }
             if changes.is_empty() {
-                scene.text(content.x, changes_body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                scene.text(content.x, changes_body.y + SCROLL_PAD_Y, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             }
             let max_scroll_y = if changes.is_empty() {
                 0.0
             } else {
-                let content_h = (y - start_y) + 22.0;
+                let content_h = card_list_height(start_y, y - CARD_GAP_Y, SCROLL_PAD_Y);
                 (content_h - changes_body.h).max(0.0)
             };
             scene.pop_clip();
@@ -714,7 +727,7 @@ fn render_member_activity(
     if turns.is_empty() {
         let content = content_rect(body);
         let text = if running { "Starting" } else { "No activity yet" };
-        crate::team_feed::label(scene, Rect::new(content.x, body.y + 10.0, content.w, 20.0),
+        crate::team_feed::label(scene, Rect::new(content.x, body.y + PEEK_PAD_TOP, content.w, 20.0),
             text, pal.fg3, TypeRole::Ui.metrics().size, false, false);
         return RightStageMetrics::default();
     }
@@ -759,7 +772,7 @@ fn render_member_peek_body(
     let content = content_rect(body);
     let px = content.x;
     let pw = content.w.max(180.0);
-    let start_y = body.y + 10.0 - diff_state.scroll_y;
+    let start_y = body.y + PEEK_PAD_TOP - diff_state.scroll_y;
     let mut y = start_y;
     if data.files.is_empty() {
         crate::team_feed::label(scene, Rect::new(px, y, pw, 20.0), "No changes yet", pal.fg3, TypeRole::Ui.metrics().size, false, false);
@@ -802,9 +815,10 @@ fn render_member_peek_body(
         };
         let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, f, px, y, pw, &opts, &mut Vec::new());
         diff_max_scroll_x.insert(f.path.clone(), max_x);
-        y = next_y + 10.0;
+        y = next_y + CARD_GAP_Y;
     }
-    let content_h = if y > start_y { (y - start_y) + 16.0 } else { 0.0 };
+    let last_bottom = if data.files.is_empty() { y } else { y - CARD_GAP_Y };
+    let content_h = if y > start_y { card_list_height(start_y, last_bottom, PEEK_PAD_TOP) } else { 0.0 };
     RightStageMetrics {
         max_scroll_y: (content_h - body.h).max(0.0),
         diff_max_scroll_x,
@@ -898,7 +912,7 @@ fn render_general_findings(
                 true,
             );
         }
-        y += (h + 10.0 * item.open).round();
+        y += (h + CARD_GAP_Y * item.open).round();
     }
     y
 }
@@ -1614,7 +1628,7 @@ fn render_details_body(
     let ui_tm = TypeRole::Ui.metrics();
     let content = content_rect(body);
     let x = content.x;
-    let mut y = body.y + 14.0 - scroll_y;
+    let mut y = body.y + SCROLL_PAD_Y - scroll_y;
     for section in sections {
         // A section's key column fits its widest key up to half the drawer. A longer key wraps.
         let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false)).fold(0.0, f32::max);
@@ -2062,5 +2076,71 @@ pub(crate) mod tests {
             let frame = scene.finish();
             assert_eq!(key_gaps(&frame.hit_regions, actions, rect.right(), band), gaps, "{name}");
         }
+    }
+
+    #[test]
+    fn right_drawer_card_lists_keep_the_vertical_rhythm() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::default();
+        let files: Vec<ChangedFileSummary> = (0..5).map(|i| ChangedFileSummary {
+            path: format!("src/file{i}.rs"),
+            status_char: 'M',
+            added: 2,
+            removed: 1,
+            binary: false,
+            truncated: false,
+            has_revert: false,
+            preview_lines: Vec::new(),
+        }).collect();
+        let rect = Rect::new(1000.0, 0.0, 440.0, 260.0);
+        let cards = |frame: &vf_gpui::scene::SceneFrame| {
+            let mut cards: Vec<Rect> = frame.commands.iter().filter_map(|c| match c {
+                DrawCommand::FillRect { rect: r, color, radius } if *color == pal.bg1.to_css() && *radius == R_CARD
+                    && (r.w - (rect.w - 32.0)).abs() < 0.01 => Some(*r),
+                _ => None,
+            }).collect();
+            cards.sort_by(|a, b| a.y.total_cmp(&b.y));
+            cards
+        };
+        // The top gap, each card gap, and the gap under the last card at full scroll.
+        let check = |name: &str, body: Rect, cards: &[Rect], max_scroll: f32, top: f32| {
+            assert!(cards.len() == files.len(), "{name}: {} cards", cards.len());
+            assert!(max_scroll > 0.0, "{name}: list must scroll");
+            let mut gaps = vec![("top", cards[0].y - body.y, top)];
+            gaps.extend(cards.windows(2).map(|w| ("between", w[1].y - w[0].bottom(), 12.0)));
+            gaps.push(("bottom at full scroll", body.bottom() - (cards[cards.len() - 1].bottom() - max_scroll), 16.0));
+            for (what, got, want) in gaps {
+                assert!((got - want).abs() < 0.01, "{name} {what}: {got}, want {want}");
+            }
+        };
+
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let metrics = render_right_stage(
+            &mut scene, &pal, &measurer, &RightStageMode::Changes, rect, &files, None, &[], &[], 0, false,
+            &InspectorDiffViewState::default(), &mut crate::ui::surface::Plates::default(),
+            &mut crate::view_renderer::PageFrame::default(),
+        );
+        let frame = scene.finish();
+        let found = cards(&frame);
+        let body = frame.commands.iter().find_map(|c| match c {
+            DrawCommand::PushClip { rect: r, .. } if r.x <= found[0].x && r.right() >= found[0].right() && r.y <= found[0].y => Some(*r),
+            _ => None,
+        }).expect("changes body clip");
+        check("changes", body, &found, metrics.max_scroll_y, 16.0);
+
+        let peek_body = Rect::new(1000.0, 120.0, 440.0, 200.0);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        let data = MemberPeekData { running: false, files: files.clone() };
+        let metrics = render_member_peek_body(&mut scene, &pal, &measurer, &data, peek_body, 0, &InspectorDiffViewState::default());
+        check("member peek", peek_body, &cards(&scene.finish()), metrics.max_scroll_y, 12.0);
+
+        let details = vec![DetailSection { title: "Session".to_owned(), rows: vec![("Model".to_owned(), "Qwen3.8-27B".to_owned())] }];
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        render_details_body(&mut scene, &pal, &measurer, &details, peek_body, 0.0);
+        let title_y = scene.finish().commands.iter().find_map(|c| match c {
+            DrawCommand::Text { y, text, .. } if text == "Session" => Some(*y),
+            _ => None,
+        }).expect("section title");
+        assert_eq!(title_y - peek_body.y, 16.0);
     }
 }

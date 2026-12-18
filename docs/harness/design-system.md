@@ -199,6 +199,8 @@ A metadata row places short text items 12 px apart. A tooltip or other single te
 
 Spacing in units of `space-unit` (u): 0.5u, 1u, 1.5u, 2u, 3u, 4u, 6u, 8u (2, 4, 6, 8, 12, 16, 24, 32 px at default).
 
+The stream keeps one vertical rhythm. Turns sit 24 px apart. Body text, a card or an image starts 12 px below a prompt block. A step row starts 6 px below it, since the row carries 6 px of its own. A card keeps 12 px above and below it, and other neighbors keep 8 px, or 0 px between two rows. A narration paragraph between open step rows keeps 4 px above and below. The Team stage uses the same values: 24 px above a user message, 12 px above a post from another author, a Lead block or a run event, and 8 px above a post that continues the same author. Right drawer content starts 16 px below the nearest visible edge above it, cards in a list sit 12 px apart, and a list scrolled to its end leaves 16 px below the last item.
+
 A modal dialog takes one of two tiers by its body. A confirm dialog holds a title, a few sentences or a short list and its buttons. Its text sits 20 px in from the sides and 16 px from the top and bottom, with 6 px from the title to the body, 4 px between body lines and 16 px from the body to the buttons. Its 28 px buttons end on the right edge of the text, 8 px apart, and wrap into rows 8 px apart with the primary button alone on the bottom row. On a coarse pointer each button takes a 44 px target and wrapped rows keep 8 px between their targets. A review dialog holds structured blocks, tables or a body that scrolls and uses the frame in section 13.
 
 Hover and press come in four classes. Icon keys, chips, menu rows, list rows and outlined buttons fill with `hover`, then `selected` on press. The primary button (`accent-fill`) keeps its white label at 4.5 or more in every state. In the light theme it darkens with 20/255 black on hover and 41/255 black on press. In the dark theme it takes 13/255 white on hover and 26/255 black on press. Other solid buttons take 10 percent white on hover and 10 percent black on press. Controls that draw their own hover fill with `selected` on press. All three follow the control's own radius and draw no outline. Regions such as scrims, scroll areas and whole cards show nothing. A pointer hit with no style of its own gets the first class at a 6 px radius.
@@ -709,7 +711,8 @@ Member details open on `Activity`, with the same read-only
 stream rows following the latest step. It reads the Lead branch already on the canvas and follows
 one additional branch for another member. Switching members, backing out or closing the drawer
 releases that branch. A member with measured calls shows token-weighted `Prefill` and `Decode`
-rows under the header, using the cells of the context popover's `Session` column. `Changes` shows
+rows under the header, using the cells of the context popover's `Session` column. The rows sit 8 px below
+the header and 8 px above a separator that closes the block 4 px above the control row. `Changes` shows
 the member's workspace diff and the file count when present.
 When the Right Stage is an overlay drawer (below 712 px), the member detail fills the viewport. When the Right Stage docks (712 px and wider), the member detail stays inside the docked right pane so the stage and composer remain usable. A pending copy can be applied from the
 preview. Retiring a member with unapplied files asks whether to apply or discard the patch.

@@ -131,6 +131,8 @@ pub(crate) fn format_receipt_duration(ms: u64) -> String {
 
 /// Space between a turn's last block and its receipt line.
 const RECEIPT_GAP: f32 = 6.0;
+/// Space above and below each narration paragraph between the 28 px step rows of an open work row.
+const NARRATION_PAD_Y: f32 = 4.0;
 /// Step-row disclosure chevron box width and gap to the step icon.
 const STEP_CHEVRON_BOX: f32 = 12.0;
 const STEP_CHEVRON_GAP: f32 = 6.0;
@@ -1157,22 +1159,16 @@ pub fn render_work_stream(
             if relay < 0.999 {
                 scene.pop_layer();
             }
-            pb + 4.0
+            pb
         };
         y = prompt_bottom;
 
         // 2. Reply pieces in the order the run produced them. Steps fold into work rows.
         let mut first_card_top: Option<f32> = None;
         let last_prose = turn.blocks.iter().rposition(|b| matches!(b, TurnBlock::Prose(_)));
-        let mut prev: Option<PieceKind> = None;
+        let mut prev = (!turn.hide_prompt).then_some(PieceKind::Prompt);
         let mut gap = |next: PieceKind| -> f32 {
-            let g = match (prev, next) {
-                (None, PieceKind::Prose) => 6.0,
-                (None, _) => 2.0,
-                (Some(PieceKind::Row), PieceKind::Row) => 0.0,
-                (Some(_), PieceKind::Card) | (Some(PieceKind::Card), _) => 10.0,
-                _ => 8.0,
-            };
+            let g = piece_gap(prev, next);
             prev = Some(next);
             g
         };
@@ -1939,10 +1935,31 @@ fn render_thought_row(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PieceKind {
+    /// The prompt block or wake row at the top of a turn. Only ever the piece before the first.
+    Prompt,
     Row,
     Prose,
     Card,
     Media,
+}
+
+/// Gap above a step row that follows the prompt block. The row's own 6 px inset above its
+/// content makes it read as `CARD_GAP_Y`, the gap above every other piece after the prompt.
+const PROMPT_ROW_GAP: f32 = 6.0;
+
+/// The gap between the reply piece `prev` and the next piece of kind `next`. `prev` is `None`
+/// at the top of a turn whose prompt is hidden.
+fn piece_gap(prev: Option<PieceKind>, next: PieceKind) -> f32 {
+    use crate::layout_row::CARD_GAP_Y;
+    match (prev, next) {
+        (None, PieceKind::Prose) => 6.0,
+        (None, _) => 2.0,
+        (Some(PieceKind::Prompt), PieceKind::Row) => PROMPT_ROW_GAP,
+        (Some(PieceKind::Prompt), _) => CARD_GAP_Y,
+        (Some(PieceKind::Row), PieceKind::Row) => 0.0,
+        (Some(_), PieceKind::Card) | (Some(PieceKind::Card), _) => CARD_GAP_Y,
+        _ => 8.0,
+    }
 }
 
 impl PieceKind {
@@ -2425,9 +2442,9 @@ fn render_narration(
         let TurnBlock::Prose(text) = &turn.blocks[i] else { continue };
         scene.set_selectable_owner(turn.node_id, (i + 1) as u32);
         let plain = text.trim().replace("**", "").replace('`', "");
-        y += 5.0;
+        y += NARRATION_PAD_Y;
         y = render_selectable_lines(scene, pal, measurer, &plain, x + STEP_TITLE_X, y, wrap_w, usize::MAX);
-        y += 5.0;
+        y += NARRATION_PAD_Y;
     }
     y
 }
@@ -4701,6 +4718,102 @@ mod tests {
                 // snaps within half a device pixel.
                 let gap = top - r.bottom();
                 assert!((gap - SPINE_MARK_GAP).abs() <= 0.25, "{name}: end gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_vertical_rhythm_gaps_follow_the_ladder() {
+        use vf_gpui::scene::{ContextKind, DrawCommand};
+        // Each case draws turns and lists measured gaps between drawn edges with the value the
+        // reader must see.
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 2000.0);
+        let render = |turns: &[StreamTurn], fold: &mut StreamFold| {
+            let mut scene = SceneBuilder::new(1280.0, 2040.0, 2.0);
+            render_work_stream(&mut scene, &pal, &Fixed, stage, 0.0, turns, None, None, fold,
+                &mut Vec::new(), 0, false, 100.0, false, false, Keycaps::default(), false, None);
+            scene.finish()
+        };
+        let prompt = |frame: &vf_gpui::scene::SceneFrame, node: i64| frame.hit_regions.iter()
+            .find(|h| h.id == format!("turn:prompt:{node}")).map(|h| h.rect).expect("prompt block");
+        let prose = |frame: &vf_gpui::scene::SceneFrame, node: i64, block: usize| frame.context_regions.iter()
+            .find(|c| c.kind == ContextKind::Message && c.payload == format!("{node}:{block}")).map(|c| c.rect).expect("reply text");
+        let rows = |frame: &vf_gpui::scene::SceneFrame, action: &str| {
+            let mut rows: Vec<Rect> = frame.hit_regions.iter().filter(|h| h.action == action).map(|h| h.rect).collect();
+            rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+            rows
+        };
+        let text_box = |frame: &vf_gpui::scene::SceneFrame, needle: &str| frame.all_commands().find_map(|c| match c {
+            DrawCommand::Text { x, y, text, line_height, .. } if text == needle => Some(Rect::new(*x, *y, 0.0, *line_height)),
+            _ => None,
+        }).expect("narration text");
+        let with_id = |mut t: StreamTurn, id: i64| { t.node_id = id; t };
+
+        let mut cases: Vec<(&str, Vec<(f32, f32)>)> = Vec::new();
+
+        // Turn to turn, and the prompt block to body text.
+        let turns = vec![with_id(turn(&[B::Text("first reply")], false), 1), with_id(turn(&[B::Text("second reply")], false), 2)];
+        let frame = render(&turns, &mut StreamFold::default());
+        cases.push(("prompt to body text", vec![(prose(&frame, 1, 0).y - prompt(&frame, 1).bottom(), 12.0)]));
+        cases.push(("turn to turn", vec![(prompt(&frame, 2).y - prose(&frame, 1, 0).bottom(), 24.0)]));
+
+        // The prompt block to a work row and to a single step row.
+        let work = with_id(turn(&[B::T, B::Tool("read", ToolStatus::Done, false), B::Text(LONG_REPLY)], false), 3);
+        let frame = render(std::slice::from_ref(&work), &mut StreamFold::default());
+        cases.push(("prompt to work row", vec![(rows(&frame, "turn:toggle_work")[0].y - prompt(&frame, 3).bottom(), 6.0)]));
+        let step = with_id(turn(&[B::Tool("read", ToolStatus::Done, false), B::Text(LONG_REPLY)], false), 4);
+        let frame = render(std::slice::from_ref(&step), &mut StreamFold::default());
+        cases.push(("prompt to step row", vec![(rows(&frame, "turn:toggle_step")[0].y - prompt(&frame, 4).bottom(), 6.0)]));
+
+        // A card between two paragraphs.
+        let card = with_id(turn(&[B::Text("before the card"), B::Error, B::Text(LONG_REPLY)], false), 5);
+        let frame = render(std::slice::from_ref(&card), &mut StreamFold::default());
+        let (above, below) = (prose(&frame, 5, 0), prose(&frame, 5, 2));
+        let card_rect = frame.all_commands().filter_map(|c| match c {
+            DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. } => Some(*rect),
+            _ => None,
+        }).filter(|r| r.y >= above.bottom() - 0.01 && r.bottom() <= below.y + 0.01)
+            .max_by(|a, b| a.h.total_cmp(&b.h)).expect("error card");
+        cases.push(("card gaps", vec![(card_rect.y - above.bottom(), 12.0), (below.y - card_rect.bottom(), 12.0)]));
+
+        // The prompt block straight to a card and to an image.
+        let lone_card = with_id(turn(&[B::Error], false), 7);
+        let frame = render(std::slice::from_ref(&lone_card), &mut StreamFold::default());
+        let head = prompt(&frame, 7);
+        let card_top = frame.all_commands().filter_map(|c| match c {
+            DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. } if rect.y >= head.bottom() - 0.01 => Some(*rect),
+            _ => None,
+        }).max_by(|a, b| a.h.total_cmp(&b.h)).expect("error card").y;
+        cases.push(("prompt to card", vec![(card_top - head.bottom(), 12.0)]));
+        let mut image = turn(&[], false);
+        image.node_id = 8;
+        image.blocks = vec![TurnBlock::Images(ToolImageBlock {
+            call_node_id: 30,
+            images: vec![StreamAttachment { name: "shot.png".to_owned(), content_hash: "a".repeat(64),
+                mime: "image/png".to_owned(), size: Some([320, 200]), byte_len: 1 }],
+            duration_ms: None,
+        })];
+        image.ends_ms = vec![0];
+        let frame = render(std::slice::from_ref(&image), &mut StreamFold::default());
+        let thumb = frame.hit_regions.iter().find(|h| h.action == "viewer:open").map(|h| h.rect).expect("image");
+        cases.push(("prompt to image", vec![(thumb.y - prompt(&frame, 8).bottom(), 12.0)]));
+
+        // A narration paragraph between two open step rows.
+        let narrated = with_id(turn(&[B::Tool("read", ToolStatus::Done, false), B::Text("short note"),
+            B::Tool("bash", ToolStatus::Done, false), B::Text(LONG_REPLY)], false), 6);
+        let mut fold = StreamFold { reduced_motion: true, ..StreamFold::default() };
+        fold.toggle_work((6, 0), 0);
+        let frame = render(std::slice::from_ref(&narrated), &mut fold);
+        let steps = rows(&frame, "turn:toggle_step");
+        let note = text_box(&frame, "short note");
+        let before = steps.iter().filter(|r| r.bottom() <= note.y + 0.01).map(|r| r.bottom()).fold(f32::MIN, f32::max);
+        let after = steps.iter().filter(|r| r.y >= note.bottom() - 0.01).map(|r| r.y).fold(f32::MAX, f32::min);
+        cases.push(("narration padding", vec![(note.y - before, 4.0), (after - note.bottom(), 4.0)]));
+
+        for (name, gaps) in cases {
+            for (measured, want) in gaps {
+                assert!((measured - want).abs() < 0.01, "{name}: gap {measured}, want {want}");
             }
         }
     }
