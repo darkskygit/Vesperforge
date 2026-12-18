@@ -1,10 +1,6 @@
 use super::*;
-use crate::bridge::tree::{self, Completion, Request, RequestKind, TreePanel};
-#[cfg(any(test, target_arch = "wasm32"))]
-use crate::bridge::tree::{NavigationResponse, TreeUndo};
-use vf_harness_proto::tree::{TreeNavigateMode, TreeNavigatePlacement, TreeNavigateRequest};
-#[cfg(any(test, target_arch = "wasm32"))]
-use vf_harness_proto::tree::{SessionTreeView, TreeNavigatePreview};
+use crate::bridge::tree::{self, Completion, NavigationResponse, Request, RequestKind, TreePanel, TreeUndo};
+use vf_harness_proto::tree::{SessionTreeView, TreeNavigateMode, TreeNavigatePlacement, TreeNavigatePreview, TreeNavigateRequest};
 
 impl VfWebApp {
     pub(super) fn rewind_turn(&mut self, node: i64, intents: &mut Vec<ClientIntent>) {
@@ -39,7 +35,7 @@ impl VfWebApp {
                 .is_some_and(|branch| branch.id == undo.branch && branch.head_node_id == undo.head))
     }
 
-    pub(crate) fn close_tree(&mut self) {
+    pub fn close_tree(&mut self) {
         self.tree_nav.open = None;
         self.tree_nav.loading = None;
         self.tree_nav.previewing = None;
@@ -382,12 +378,21 @@ impl VfWebApp {
             })
     }
 
-    pub(crate) fn discard_tree_request(&mut self, generation: u32) -> bool {
+    pub fn set_tree_summary(&mut self, enabled: bool) {
+        self.tree_nav.carry_summary = enabled;
+    }
+
+    pub fn discard_pending_tree_write(&mut self) {
+        if let Some(generation) = self.tree_nav.writing.as_ref().map(|req| req.generation) {
+            self.discard_tree_request(generation);
+        }
+    }
+
+    pub fn discard_tree_request(&mut self, generation: u32) -> bool {
         self.take_tree_request(generation).is_some()
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn finish_tree_request(&mut self, generation: u32, ok: bool, body: &str) -> bool {
+    pub fn finish_tree_request(&mut self, generation: u32, ok: bool, body: &str) -> bool {
         let Some(request) = self.take_tree_request(generation) else { return false };
         if !self.tree_allowed()
             || self.state.session.as_ref().is_none_or(|s| s.uid != request.session)
@@ -462,7 +467,6 @@ impl VfWebApp {
         false
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
     fn finish_tree_navigation(&mut self, request: TreeNavigateRequest, previous: Option<i64>, completion: Completion, response: NavigationResponse) {
         let NavigationResponse { navigation, snapshot } = response;
         let previous = previous.filter(|head| Some(*head) != navigation.head_node_id);

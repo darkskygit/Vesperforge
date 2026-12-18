@@ -30,7 +30,7 @@ pub(crate) struct ArchiveTeam {
 }
 
 impl VfWebApp {
-    pub(crate) fn active_member_peek(&self) -> Option<&str> {
+    pub fn active_member_peek(&self) -> Option<&str> {
         if self.address_loading || self.global.route.is_some() || self.team.is_none() {
             return None;
         }
@@ -40,13 +40,54 @@ impl VfWebApp {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn load_team_lead_path(&mut self, snap: PathSnapshot) {
+    pub fn load_team_lead_path(&mut self, snap: PathSnapshot) {
         let before = self.snapshot_marks();
         self.state.load_path_snapshot(snap);
         self.state.member_view = None;
         self.restore_run_telemetry();
         self.settle_after_load(before, None);
+    }
+
+    pub fn load_peek_stream(&mut self, session_uid: &str, snap: PathSnapshot) -> Option<u64> {
+        if snap.addr.session != session_uid
+            || snap.addr.branch != "main"
+            || self.active_member_peek() != Some(session_uid)
+            || self.team.as_ref().is_some_and(|team| team.snapshot.lead == session_uid)
+        {
+            return None;
+        }
+        let state = self.peek_stream.get_or_insert_with(Default::default);
+        state.load_path_snapshot(snap);
+        Some(state.last_seq)
+    }
+
+    pub fn ingest_peek_event(
+        &mut self,
+        session_uid: &str,
+        env: vf_harness_proto::events::Envelope,
+    ) -> bool {
+        if self.active_member_peek() != Some(session_uid)
+            || env.addr.session != session_uid
+            || env.addr.branch != "main"
+        {
+            return false;
+        }
+        let Some(state) = self
+            .peek_stream
+            .as_mut()
+            .filter(|state| state.matches_session(session_uid))
+        else {
+            return false;
+        };
+        state.apply_server_event(vf_harness_proto::events::ServerEventEnvelope {
+            seq: env.seq.unwrap_or(0),
+            event: env.ev,
+        });
+        true
+    }
+
+    pub fn clear_peek_stream(&mut self) {
+        self.peek_stream = None;
     }
 
     pub(crate) fn team_preset(&self) -> Option<team::TeamPresetOption> {
@@ -167,7 +208,7 @@ impl VfWebApp {
         self.team_error(message);
     }
 
-    pub(crate) fn team_error(&mut self, message: &str) {
+    pub fn team_error(&mut self, message: &str) {
         self.state.toast = Some(ToastMessage {
             text: message.to_owned(),
             tone: ToastTone::Danger,

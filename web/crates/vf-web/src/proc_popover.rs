@@ -308,8 +308,7 @@ impl crate::app::VfWebApp {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn refresh_jobs(&mut self, revision: u64, jobs: Option<Vec<JobView>>) {
+    pub fn refresh_jobs(&mut self, revision: u64, jobs: Option<Vec<JobView>>) {
         self.processes.syncing = false;
         if let Some(jobs) = jobs
             && revision == self.state.job_revision

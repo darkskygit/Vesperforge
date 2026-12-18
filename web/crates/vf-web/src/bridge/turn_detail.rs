@@ -16,7 +16,6 @@ pub(crate) struct Detail {
 }
 
 impl Detail {
-    #[cfg(any(test, target_arch = "wasm32"))]
     fn decode(raw: &str) -> Option<Self> {
         let wire: TurnDetailView = serde_json::from_str(raw).ok()?;
         let diff =
@@ -76,12 +75,12 @@ pub(crate) struct TurnInspector {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Request {
+pub struct Request {
     pub generation: u32,
-    session_uid: String,
-    branch_id: String,
-    turn: i64,
-    tip: i64,
+    pub session_uid: String,
+    pub branch_id: String,
+    pub turn: i64,
+    pub tip: i64,
     pub node: Option<i64>,
 }
 
@@ -240,8 +239,7 @@ impl VfWebApp {
         Some((turn, live))
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn take_turn_detail_request(&mut self) -> Option<Request> {
+    pub fn take_turn_detail_request(&mut self) -> Option<Request> {
         let (turn, live) = self.turn_detail_target()?;
         let session = &self.state.session.as_ref()?.uid;
         let branch = self.state.active_branch_id()?;
@@ -260,8 +258,7 @@ impl VfWebApp {
         Some(request())
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn turn_detail_is_current(&self, generation: u32) -> bool {
+    pub fn turn_detail_is_current(&self, generation: u32) -> bool {
         self.turn_detail.pending.as_ref().is_some_and(|req| {
             req.generation == generation
                 && self.turn_detail_target() == Some((req.turn, false))
@@ -271,20 +268,17 @@ impl VfWebApp {
         })
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn fail_turn_detail_request(&mut self) {
+    pub fn fail_turn_detail_request(&mut self) {
         if let Some(generation) = self.turn_detail.pending.as_ref().map(|req| req.generation) {
             self.finish_turn_detail_request(generation, false, String::new());
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn discard_turn_detail_request(&mut self, generation: u32) -> bool {
+    pub fn discard_turn_detail_request(&mut self, generation: u32) -> bool {
         self.turn_detail.pending.take_if(|req| req.generation == generation).is_some()
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(crate) fn finish_turn_detail_request(&mut self, generation: u32, ok: bool, mut body: String) {
+    pub fn finish_turn_detail_request(&mut self, generation: u32, ok: bool, mut body: String) {
         let current = self.turn_detail_is_current(generation);
         let ui = &mut self.turn_detail;
         let Some(req) = ui.pending.take_if(|req| req.generation == generation) else { return };

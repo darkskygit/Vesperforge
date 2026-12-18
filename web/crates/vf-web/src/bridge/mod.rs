@@ -1,10 +1,10 @@
 mod changes;
 mod models;
 mod sessions;
-pub(crate) mod tree;
+pub mod tree;
 mod stream;
 pub(crate) mod team;
-pub(crate) mod turn_detail;
+pub mod turn_detail;
 
 pub use changes::{build_changes, format_unified_patch, from_git_diff_view, hunk_revertable_map};
 pub use models::{

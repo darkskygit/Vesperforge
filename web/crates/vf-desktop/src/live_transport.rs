@@ -1,0 +1,1110 @@
+//! Live HTTP/1.1 and SSE transport bridging `VfWebApp` intents and real-time harness events.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use serde::Serialize;
+use serde_json::{Value, json};
+use vf_harness_proto::events::{ActionResponse, BtwFrame, Envelope, KernelCommand, SessionRuleView};
+use vf_harness_proto::jobs::JobView;
+use vf_harness_proto::rollback::{FileRollbackDiff, FileRollbackPlan};
+use vf_harness_proto::search::SearchResponse;
+use vf_harness_proto::session::{SessionPage, SessionSummary};
+use vf_harness_proto::tree::{OpId, SessionAddr};
+use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, WorktreeInfo};
+use vf_web::app::{ReviewReply, UiEvent, VfWebApp};
+use vf_web::bridge::tree::RequestKind as TreeRequestKind;
+use vf_web::state::{ClientIntent, ConnectionStatus, ContextProbeResult, FsDirsResponse, ModelCatalogPage, PathSnapshot, SkillEntry, ThemePreference, ToastMessage, ToastTone, UnavailableTarget};
+use crate::http_sse::{CancelHandle, HttpRequest, HttpResponse, SseStreamExit, http_request, stream_sse};
+use crate::storage::{DesktopUiState, load_ui_state, save_ui_state};
+use crate::transport::IntentSink;
+
+const WORKER_THREADS: usize = 4;
+const MAX_TURN_DETAIL_BYTES: usize = 4 * 1024 * 1024;
+const EVENT_NEEDS_RENDER: u32 = 1;
+const EVENT_REFRESH_DIFF: u32 = 1 << 1;
+const TEAM_EVENT_NEEDS_SNAPSHOT: u32 = 1 << 1;
+
+/// Four-level algebraic fence guarding asynchronous replies against stale views.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FenceScope { Generation, Session { session_uid: String }, Branch { session_uid: String, branch_id: String }, Team { team_id: i64, lead_uid: String } }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConnectionTarget { Branch { session: String, branch: String }, Team { team: i64 } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSlot { MainBranch, MainTeam, TeamLead, MemberPeek }
+#[derive(Clone, Debug)]
+struct HttpOutcome { ok: bool, status: u16, text: String }
+type HttpSettle = Box<dyn FnOnce(&mut LiveTransport, &mut VfWebApp, HttpOutcome) -> bool + Send>;
+
+/// Asynchronous event emitted by background HTTP/SSE threads to wake the UI thread.
+pub struct TransportEvent(TransportEventInner);
+impl std::fmt::Debug for TransportEvent { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("TransportEvent(..)") } }
+enum TransportEventInner {
+    HttpDone { g: u64, scope: FenceScope, bypass_fence: bool, settle_on_401: bool, on_stale: Option<HttpSettle>, settle: HttpSettle, response: Result<HttpResponse, String> },
+    SseOpened { g: u64, slot: StreamSlot, stream_id: u64 },
+    SseActivity { g: u64, slot: StreamSlot, stream_id: u64 },
+    SseReconnecting { g: u64, slot: StreamSlot, stream_id: u64, retry_in_s: u32 },
+    SseEvent { g: u64, slot: StreamSlot, stream_id: u64, session_uid: String, data: String },
+    SseClosed { g: u64, slot: StreamSlot, stream_id: u64, exit: Result<SseStreamExit, String> },
+    BtwFrame { req: u64, frame: BtwFrame },
+    BtwFailed { req: u64, message: String },
+}
+struct WorkerJob { g: u64, scope: FenceScope, bypass_fence: bool, settle_on_401: bool, on_stale: Option<HttpSettle>, settle: HttpSettle, request: HttpRequest }
+#[derive(Default)]
+struct SeqCounters { stream: u64, models: u64, models_applied: u64, sessions: u64, archived: u64, settings: u64, worktree: u64 }
+
+pub struct LiveTransport {
+    base_url: String, bearer_token: Option<String>, ui_state_path: Option<PathBuf>, ui_state: DesktopUiState,
+    notify: Arc<dyn Fn(TransportEvent) + Send + Sync>, job_tx: Option<mpsc::Sender<WorkerJob>>, workers: Vec<JoinHandle<()>>,
+    address_generation: u64, address_loading: bool, connection_target: Option<ConnectionTarget>,
+    streams: [Option<(u64, CancelHandle)>; 3], peek_session: Option<String>, last_peek_refresh: Option<Instant>,
+    btw_streams: BTreeMap<u64, CancelHandle>, seqs: SeqCounters, composing_new_session: bool,
+}
+
+impl LiveTransport {
+    pub fn new(base_url: String, bearer_token: Option<String>, ui_state_path: Option<PathBuf>, notify: Arc<dyn Fn(TransportEvent) + Send + Sync>) -> Self {
+        let ui_state = ui_state_path.as_deref().map(load_ui_state).unwrap_or_default();
+        let (tx, rx) = mpsc::channel::<WorkerJob>();
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(WORKER_THREADS);
+        for _ in 0..WORKER_THREADS {
+            let (rx_c, n_c) = (Arc::clone(&shared_rx), Arc::clone(&notify));
+            if let Ok(h) = thread::Builder::new().name("vf-http-worker".to_owned()).spawn(move || loop {
+                let Some(j) = rx_c.lock().ok().and_then(|g| g.recv().ok()) else { break };
+                let response = http_request(&j.request);
+                (n_c)(TransportEvent(TransportEventInner::HttpDone { g: j.g, scope: j.scope, bypass_fence: j.bypass_fence, settle_on_401: j.settle_on_401, on_stale: j.on_stale, settle: j.settle, response }));
+            }) { workers.push(h); }
+        }
+        Self { base_url: base_url.trim_end_matches('/').to_owned(), bearer_token, ui_state_path, ui_state, notify, job_tx: Some(tx), workers, address_generation: 0, address_loading: false, connection_target: None, streams: [None, None, None], peek_session: None, last_peek_refresh: None, btw_streams: BTreeMap::new(), seqs: SeqCounters::default(), composing_new_session: false }
+    }
+    pub fn ui_state(&self) -> &DesktopUiState { &self.ui_state }
+    pub fn address_generation(&self) -> u64 { self.address_generation }
+    pub fn is_address_loading(&self) -> bool { self.address_loading }
+    pub fn open_branch(&mut self, app: &mut VfWebApp, sid: &str, bid: &str) { self.load_branch_snapshot(app, sid, bid, None, false); }
+    pub fn open_team(&mut self, app: &mut VfWebApp, team_id: i64) { self.load_team_snapshot(app, team_id, false); }
+    pub fn flush_drafts(&mut self, app: &mut VfWebApp, force: bool) { if self.ui_state.apply_draft_writes(&app.take_draft_writes(force)) { self.persist_ui_state(); } }
+    pub fn save_window_size(&mut self, w: u32, h: u32) { if self.ui_state.window_size != Some((w, h)) { self.ui_state.window_size = Some((w, h)); self.persist_ui_state(); } }
+    pub fn shutdown(&mut self) {
+        self.close_all_streams();
+        for (_, h) in std::mem::take(&mut self.btw_streams) { h.cancel(); }
+        self.job_tx.take();
+        for w in self.workers.drain(..) { let _ = w.join(); }
+    }
+    pub fn boot(&mut self, app: &mut VfWebApp, default_cwd: Option<&str>) {
+        if self.ui_state.apply_draft_writes(&app.load_drafts(self.ui_state.draft_entries())) { self.persist_ui_state(); }
+        app.set_tree_summary(self.ui_state.tree_summary);
+        if !self.ui_state.collapsed_groups.is_empty() { let _ = app.dispatch_ui_event(UiEvent::RestoreCollapsedGroups { groups: self.ui_state.collapsed_groups.clone() }); }
+        let _ = app.dispatch_ui_event(UiEvent::NotifyAway { enabled: self.ui_state.notify_when_away });
+        self.address_generation = self.address_generation.saturating_add(1);
+        let g = self.address_generation;
+        self.post(g, FenceScope::Generation, "/v1/sessions", to_json_bytes(&json!({ "cwd": default_cwd.unwrap_or(".") })), false, Box::new(move |this, app, res| {
+            let d: Option<Value> = serde_json::from_str(&res.text).ok();
+            if let Some(sid) = d.as_ref().and_then(|v| v.get("session")).and_then(Value::as_str) {
+                this.load_branch_snapshot(app, sid, d.as_ref().and_then(|v| v.get("branch")).and_then(Value::as_str).unwrap_or("main"), None, false);
+            } else { this.show_connection_error(app, g, res.status, "Unable to open session".to_owned()); }
+            true
+        }));
+        self.fetch_model_catalog(g, None); self.fetch_global_settings(g); self.fetch_session_list(g, false);
+    }
+
+    /// Consumes a pending right-pane turn-detail or raw-output request when not switching addresses.
+    pub fn poll_turn_detail(&mut self, app: &mut VfWebApp) {
+        if self.address_loading { return; }
+        let Some(req) = app.take_turn_detail_request() else { return };
+        let (g, dgen) = (self.address_generation, req.generation);
+        let path = match req.node {
+            Some(node) => format!("{}/nodes/{node}/raw", session_path(&req.session_uid)),
+            None => format!("{}/turns/{}?tip={}", branch_path(&req.session_uid, &req.branch_id), req.turn, req.tip),
+        };
+        self.request_http(g, FenceScope::Branch { session_uid: req.session_uid, branch_id: req.branch_id }, false, true, "GET", &path, None, Some(MAX_TURN_DETAIL_BYTES),
+            Some(Box::new(move |_, app, _| app.discard_turn_detail_request(dgen))),
+            Box::new(move |_, app, res| {
+                if !app.turn_detail_is_current(dgen) || res.status == 401 { return app.discard_turn_detail_request(dgen); }
+                app.finish_turn_detail_request(dgen, res.ok, res.text); true
+            }),
+        );
+    }
+
+    /// Synchronizes the team member peek snapshot and SSE stream with `app.active_member_peek()`.
+    pub fn sync_member_peek(&mut self, app: &mut VfWebApp) {
+        let uid = (self.streams.get(1).is_some_and(Option::is_some) && !self.address_loading).then(|| app.active_member_peek().map(str::to_owned)).flatten();
+        if uid == self.peek_session { return; }
+        if let Some(slot) = self.streams.get_mut(2) && let Some((_, h)) = slot.take() { h.cancel(); app.clear_peek_stream(); }
+        self.peek_session = uid.clone();
+        let (Some(uid), Some(team_id)) = (uid, app.active_team_id()) else { return };
+        let lead = active_session_uid(app);
+        if uid == lead { return; }
+        let g = self.address_generation;
+        self.get(g, FenceScope::Team { team_id, lead_uid: lead }, &branch_path(&uid, "main"), false, Box::new(move |this, app, res| {
+            if !res.ok || app.active_member_peek() != Some(uid.as_str()) { return false; }
+            let Ok(snap) = serde_json::from_str::<PathSnapshot>(&res.text) else { return false };
+            let Some(after) = app.load_peek_stream(&uid, snap) else { return false };
+            this.spawn_sse_slot(StreamSlot::MemberPeek, g, format!("{}/events?after={after}", branch_path(&uid, "main")), after, uid); true
+        }));
+    }
+
+    fn persist_ui_state(&self) { if let Some(path) = &self.ui_state_path { let _ = save_ui_state(path, &self.ui_state); } }
+    fn auth_headers(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut h: Vec<(String, String)> = extra.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if let Some(t) = &self.bearer_token { h.push(("Authorization".to_owned(), format!("Bearer {t}"))); }
+        h
+    }
+    fn get(&self, g: u64, scope: FenceScope, path: &str, settle_on_401: bool, settle: HttpSettle) { self.request_http(g, scope, false, settle_on_401, "GET", path, None, None, None, settle); }
+    fn post(&self, g: u64, scope: FenceScope, path: &str, body: Option<Vec<u8>>, settle_on_401: bool, settle: HttpSettle) { self.request_http(g, scope, false, settle_on_401, "POST", path, body, None, None, settle); }
+    #[allow(clippy::too_many_arguments)]
+    fn request_http(&self, g: u64, scope: FenceScope, bypass_fence: bool, settle_on_401: bool, method: &str, path: &str, body: Option<Vec<u8>>, max_bytes: Option<usize>, on_stale: Option<HttpSettle>, settle: HttpSettle) {
+        let Some(tx) = &self.job_tx else { return };
+        let extra = if body.is_some() { &[("Content-Type", "application/json")][..] } else { &[] };
+        let request = HttpRequest { method: method.to_owned(), url: format!("{}{path}", self.base_url), headers: self.auth_headers(extra), body, timeout: Some(Duration::from_secs(30)), max_bytes };
+        let _ = tx.send(WorkerJob { g, scope, bypass_fence, settle_on_401, on_stale, settle, request });
+    }
+
+    pub fn check_fence(&self, app: &VfWebApp, g: u64, scope: &FenceScope) -> bool {
+        if g != self.address_generation { return false; }
+        match scope {
+            FenceScope::Generation => true,
+            FenceScope::Team { team_id, lead_uid } => !self.address_loading && app.active_team_id() == Some(*team_id) && active_session_uid(app) == *lead_uid,
+            FenceScope::Session { session_uid } => !self.address_loading && !session_uid.is_empty() && active_session_uid(app) == *session_uid,
+            FenceScope::Branch { session_uid, branch_id } => !self.address_loading && !session_uid.is_empty() && active_session_uid(app) == *session_uid && active_branch_id(app) == *branch_id,
+        }
+    }
+
+    fn close_all_streams(&mut self) { for slot in &mut self.streams { if let Some((_, h)) = slot.take() { h.cancel(); } } self.peek_session = None; }
+    fn slot_index(slot: StreamSlot) -> usize { match slot { StreamSlot::MainBranch | StreamSlot::MainTeam => 0, StreamSlot::TeamLead => 1, StreamSlot::MemberPeek => 2 } }
+    fn is_current_stream(&self, g: u64, slot: StreamSlot, id: u64) -> bool { g == self.address_generation && self.streams.get(Self::slot_index(slot)).and_then(Option::as_ref).is_some_and(|(s, _)| *s == id) }
+
+    fn spawn_sse_slot(&mut self, slot: StreamSlot, g: u64, path: String, after: u64, session_uid: String) {
+        self.seqs.stream = self.seqs.stream.saturating_add(1);
+        let (stream_id, cancel) = (self.seqs.stream, CancelHandle::new());
+        if let Some(cell) = self.streams.get_mut(Self::slot_index(slot)) && let Some((_, old)) = cell.replace((stream_id, cancel.clone())) { old.cancel(); }
+        let (base_url, headers, notify) = (self.base_url.clone(), self.auth_headers(&[]), Arc::clone(&self.notify));
+        let _ = thread::Builder::new().name("vf-sse-stream".to_owned()).spawn(move || {
+            let (mut cursor, mut retry_s) = (after.to_string(), 1u32);
+            while !cancel.is_cancelled() {
+                let mut on_open = || (notify)(TransportEvent(TransportEventInner::SseOpened { g, slot, stream_id }));
+                let mut on_act = || { retry_s = 1; (notify)(TransportEvent(TransportEventInner::SseActivity { g, slot, stream_id })); };
+                let mut on_ev = |ty: &str, data: &str| if ty == "message" { (notify)(TransportEvent(TransportEventInner::SseEvent { g, slot, stream_id, session_uid: session_uid.clone(), data: data.to_owned() })); };
+                let exit = stream_sse(&format!("{base_url}{path}"), "GET", &headers, None, &mut cursor, &cancel, &mut on_open, &mut on_act, &mut on_ev);
+                if matches!(exit, Ok(SseStreamExit::Cancelled) | Ok(SseStreamExit::HttpError { .. })) || cancel.is_cancelled() {
+                    (notify)(TransportEvent(TransportEventInner::SseClosed { g, slot, stream_id, exit })); break;
+                }
+                let wait = if matches!(exit, Ok(SseStreamExit::Ended { received_activity: true })) { Duration::from_millis(250) } else {
+                    let cur = retry_s; retry_s = (retry_s * 2).min(16);
+                    (notify)(TransportEvent(TransportEventInner::SseReconnecting { g, slot, stream_id, retry_in_s: cur }));
+                    Duration::from_secs(u64::from(cur))
+                };
+                if cancel.wait_cancel_timeout(wait) { break; }
+            }
+        });
+    }
+
+    fn begin_address_load(&mut self, app: &mut VfWebApp, target: ConnectionTarget) -> u64 {
+        self.close_all_streams(); app.clear_peek_stream();
+        self.address_generation = self.address_generation.saturating_add(1);
+        self.address_loading = true; self.connection_target = Some(target);
+        app.begin_address_load(); app.state.connection = ConnectionStatus::LoadingHistory;
+        self.address_generation
+    }
+
+    fn load_branch_snapshot(&mut self, app: &mut VfWebApp, sid: &str, bid: &str, after_compose: Option<(String, bool)>, team_lp: bool) {
+        if sid.is_empty() { return; }
+        let (sid, bid) = (sid.to_owned(), if bid.is_empty() { "main" } else { bid }.to_owned());
+        let g = self.begin_address_load(app, ConnectionTarget::Branch { session: sid.clone(), branch: bid.clone() });
+        self.get(g, FenceScope::Generation, &branch_path(&sid, &bid), false, Box::new(move |this, app, res| {
+            this.address_loading = false;
+            if !res.ok { this.show_connection_error(app, g, res.status, extract_error_message(&res.text, res.status)); return true; }
+            let Ok(snap) = serde_json::from_str::<PathSnapshot>(&res.text) else { this.show_connection_error(app, g, 0, "Invalid path snapshot".to_owned()); return true; };
+            if snap.addr.session != sid || snap.addr.branch != bid { this.show_connection_error(app, g, 0, "Snapshot address mismatch".to_owned()); return true; }
+            let after = snap.last_seq;
+            app.load_path_snapshot(snap);
+            if let Some((text, submit)) = after_compose { let f = app.settle_compose_new_session(text, submit); this.execute_intents(app, f); }
+            if team_lp { let _ = app.activate_team_launchpad(&sid); }
+            this.flush_drafts(app, false);
+            this.spawn_sse_slot(StreamSlot::MainBranch, g, format!("{}/events?after={after}", branch_path(&sid, &bid)), after, sid.clone());
+            this.fetch_session_diff_and_worktree(g, &sid, true);
+            this.dispatch_and_execute(app, UiEvent::SessionsStale); true
+        }));
+    }
+
+    fn load_team_snapshot(&mut self, app: &mut VfWebApp, team_id: i64, keep_stream: bool) {
+        if team_id <= 0 { return; }
+        let g = if keep_stream { self.address_generation } else { self.begin_address_load(app, ConnectionTarget::Team { team: team_id }) };
+        let scope = if keep_stream { FenceScope::Team { team_id, lead_uid: active_session_uid(app) } } else { FenceScope::Generation };
+        self.get(g, scope, &team_path(team_id), false, Box::new(move |this, app, res| {
+            if !res.ok { if !keep_stream { this.address_loading = false; } this.show_connection_error(app, g, res.status, extract_error_message(&res.text, res.status)); return true; }
+            let Ok(snap) = serde_json::from_str::<vf_web::app::team::TeamSnapshot>(&res.text) else {
+                if !keep_stream { this.address_loading = false; } this.show_connection_error(app, g, 0, "Invalid team snapshot".to_owned()); return true;
+            };
+            if snap.team != team_id { return false; }
+            if keep_stream { app.load_team_snapshot(snap); return true; }
+            let (lead_uid, team_after) = (snap.lead.clone(), snap.last_seq);
+            this.get(g, FenceScope::Generation, &branch_path(&lead_uid, "main"), false, Box::new(move |this, app, lr| {
+                this.address_loading = false;
+                if !lr.ok { this.show_connection_error(app, g, lr.status, extract_error_message(&lr.text, lr.status)); return true; }
+                let Ok(ls) = serde_json::from_str::<PathSnapshot>(&lr.text) else { this.show_connection_error(app, g, 0, "Invalid team lead snapshot".to_owned()); return true; };
+                if ls.addr.session != lead_uid || ls.addr.branch != "main" { this.show_connection_error(app, g, 0, "Team branch address mismatch".to_owned()); return true; }
+                let lead_after = ls.last_seq;
+                app.load_team_snapshot(snap); app.load_team_lead_path(ls);
+                if let Some(t) = app.team.as_mut() && let Some(&open) = this.ui_state.team_activity_open.get(&team_id.to_string()) { t.activity_open = open; }
+                this.spawn_sse_slot(StreamSlot::MainTeam, g, format!("{}/events?after={team_after}", team_path(team_id)), team_after, lead_uid.clone());
+                this.spawn_sse_slot(StreamSlot::TeamLead, g, format!("{}/events?after={lead_after}", branch_path(&lead_uid, "main")), lead_after, lead_uid);
+                this.sync_member_peek(app); this.dispatch_and_execute(app, UiEvent::SessionsStale); true
+            }));
+            true
+        }));
+    }
+
+    fn fetch_model_catalog(&mut self, g: u64, evict_model: Option<String>) {
+        self.seqs.models = self.seqs.models.saturating_add(1);
+        let seq = self.seqs.models;
+        let (m, path) = match &evict_model { Some(v) => ("POST", format!("/v1/models/{}/evict", url_encode(v))), None => ("GET", "/v1/models".to_owned()) };
+        self.request_http(g, FenceScope::Generation, true, false, m, &path, None, None, None, Box::new(move |this, app, res| {
+            if seq < this.seqs.models_applied { return false; }
+            this.seqs.models_applied = seq;
+            let failure = evict_model.map(|v| format!("Could not unload {v}"));
+            if let Ok(page) = serde_json::from_str::<ModelCatalogPage>(&res.text) { this.dispatch_and_execute(app, UiEvent::ModelsLoaded { page, error: (!res.ok).then_some(failure).flatten() }); return true; }
+            if !res.ok { this.dispatch_and_execute(app, UiEvent::ModelsLoaded { page: ModelCatalogPage::default(), error: Some(failure.unwrap_or_else(|| if res.status > 0 { format!("HTTP {}", res.status) } else { "Network error".to_owned() })) }); return true; }
+            false
+        }));
+    }
+
+    fn fetch_session_list(&mut self, g: u64, archived: bool) {
+        let seq = if archived { self.seqs.archived += 1; self.seqs.archived } else { self.seqs.sessions += 1; self.seqs.sessions };
+        let path = if archived { "/v1/sessions?archived=true&limit=50" } else { "/v1/sessions?limit=100" };
+        self.request_http(g, FenceScope::Generation, false, true, "GET", path, None, None,
+            Some(Box::new(move |this, app, _| { this.dispatch_and_execute(app, UiEvent::SessionListAborted { archived }); true })),
+            Box::new(move |this, app, res| {
+                if seq != if archived { this.seqs.archived } else { this.seqs.sessions } { return false; }
+                let page = res.ok.then(|| serde_json::from_str::<SessionPage>(&res.text).ok()).flatten();
+                this.dispatch_and_execute(app, match (archived, page) {
+                    (false, Some(p)) => UiEvent::SessionsLoaded { page: p, now_ms: wall_now_ms() }, (false, None) => UiEvent::SessionsFailed,
+                    (true, Some(p)) => UiEvent::ArchivedSessionsLoaded { page: p }, (true, None) => UiEvent::ArchivedSessionsFailed,
+                }); true
+            }),
+        );
+    }
+
+    fn fetch_global_settings(&mut self, g: u64) {
+        self.seqs.settings = self.seqs.settings.saturating_add(1);
+        let seq = self.seqs.settings;
+        self.get(g, FenceScope::Generation, "/v1/settings", false, Box::new(move |this, app, res| {
+            if seq != this.seqs.settings || !res.ok || res.text.is_empty() { return false; }
+            this.dispatch_and_execute(app, UiEvent::GlobalSettings { payload: res.text }); true
+        }));
+    }
+
+    fn fetch_session_diff_and_worktree(&mut self, g: u64, sid: &str, include_diff: bool) {
+        if sid.is_empty() { return; }
+        let scope = FenceScope::Session { session_uid: sid.to_owned() };
+        if include_diff {
+            let sid_d = sid.to_owned();
+            self.get(g, scope.clone(), &format!("{}/diff", session_path(&sid_d)), false, Box::new(move |_, app, res| res.ok && serde_json::from_str::<GitDiffView>(&res.text).map(|d| app.set_session_diff(&sid_d, d)).is_ok()));
+        }
+        self.seqs.worktree = self.seqs.worktree.saturating_add(1);
+        let (seq, sid_w) = (self.seqs.worktree, sid.to_owned());
+        self.get(g, scope, &format!("{}/worktree", session_path(&sid_w)), true, Box::new(move |this, app, res| {
+            if seq != this.seqs.worktree { return false; }
+            app.set_worktree_info(&sid_w, res.ok.then(|| serde_json::from_str::<WorktreeInfo>(&res.text).ok()).flatten()); true
+        }));
+    }
+
+    fn fail_connection(&mut self, app: &mut VfWebApp, status: ConnectionStatus) {
+        if matches!(app.state.connection, ConnectionStatus::Connected) || app.plugin_offline_since_ms.is_none() { app.plugin_offline_since_ms = Some(wall_now_ms()); }
+        app.snap_surface_motion(); app.fail_turn_detail_request(); app.discard_pending_tree_write(); app.close_tree(); app.state.fence_stream(status);
+    }
+
+    fn require_sign_in(&mut self, app: &mut VfWebApp, g: u64) {
+        if g != self.address_generation { return; }
+        self.close_all_streams(); app.clear_peek_stream(); self.address_loading = false;
+        self.address_generation = self.address_generation.saturating_add(1);
+        app.clear_global_settings(); self.fail_connection(app, ConnectionStatus::AuthRequired);
+    }
+
+    fn show_connection_error(&mut self, app: &mut VfWebApp, g: u64, status: u16, message: String) {
+        if g != self.address_generation { return; }
+        if status == 401 { self.require_sign_in(app, g); return; }
+        self.close_all_streams(); app.clear_peek_stream(); self.address_loading = false;
+        if matches!(status, 403 | 404 | 410) {
+            let is_team = matches!(self.connection_target, Some(ConnectionTarget::Team { .. }));
+            self.fail_connection(app, ConnectionStatus::Unavailable { target: if is_team { UnavailableTarget::Team } else { UnavailableTarget::Session } });
+            app.sessions.stale = true;
+        } else { self.fail_connection(app, ConnectionStatus::Error { message }); }
+    }
+
+    fn dispatch_and_execute(&mut self, app: &mut VfWebApp, event: UiEvent) { let f = app.dispatch_ui_event(event); if !f.is_empty() { self.execute_intents(app, f); } }
+    pub fn execute_intents(&mut self, app: &mut VfWebApp, intents: Vec<ClientIntent>) { let g = self.address_generation; for i in intents { self.execute_one(app, i, g); } self.sync_member_peek(app); }
+
+    fn send_projected_command(&mut self, app: &mut VfWebApp, intent: &ClientIntent, g: u64, scope: FenceScope, reload: bool) {
+        let Ok(proj) = intent.project(&mut app.state) else { return };
+        if proj.get("kind").and_then(Value::as_str) == Some("stale_host_view") { push_danger_toast(app, "This action needs a current view. Refresh and try again."); return; }
+        let Some(cmd) = proj.get("command") else { return };
+        let (ty, op, addr) = (cmd.get("type").and_then(Value::as_str).unwrap_or("").to_owned(), cmd.get("op").and_then(Value::as_str).unwrap_or("").to_owned(), extract_cmd_addr(cmd));
+        self.post(g, scope, "/v1/commands", to_json_bytes(cmd), true, Box::new(move |this, app, res| {
+            let d: Option<Value> = serde_json::from_str(&res.text).ok();
+            if ty == "prompt" || ty == "steer" {
+                let ok = res.ok && command_accepted(d.as_ref());
+                let retry = !ok && (d.is_none() || res.status == 0 || res.status >= 500 || d.as_ref().and_then(|v| v.get("code")).and_then(Value::as_str).is_some_and(|c| c == "internal" || c.starts_with("http_5")));
+                app.handle_prompt_response(&op, ok, retry, command_failure(d.as_ref(), res.status).as_deref(), d.as_ref().and_then(|v| v.get("run")).and_then(Value::as_i64));
+                this.flush_drafts(app, false); return true;
+            }
+            let resp = parse_action_response(&res.text, d.as_ref(), res.status);
+            let (stale, acc) = (matches!(resp, ActionResponse::StaleView { .. }), !matches!(resp, ActionResponse::Rejected { .. }));
+            app.handle_action_response(resp);
+            if res.status != 401 && let Some((sid, bid)) = addr && !this.address_loading && active_session_uid(app) == sid && active_branch_id(app) == bid && (stale || (reload && acc)) {
+                this.load_branch_snapshot(app, &sid, &bid, None, false);
+            }
+            true
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_update_session(&self, g: u64, sid: String, rev: u64, title: Option<String>, archived: Option<bool>, cwd: Option<String>, force: bool) {
+        let mut body = json!({ "expected_meta_rev": rev });
+        if let Some(o) = body.as_object_mut() {
+            if let Some(t) = title { o.insert("title".to_owned(), Value::String(t)); }
+            if let Some(a) = archived { o.insert("archived".to_owned(), Value::Bool(a)); }
+            if let Some(c) = cwd { o.insert("cwd".to_owned(), Value::String(c)); }
+            if force { o.insert("force".to_owned(), Value::Bool(true)); }
+        }
+        self.request_http(g, FenceScope::Generation, false, true, "PATCH", &session_path(&sid), to_json_bytes(&body), None,
+            Some(Box::new(move |this, app, res| { if !res.ok { return false; } this.dispatch_and_execute(app, if archived.is_none() { UiEvent::SessionsStale } else { UiEvent::SessionArchiveStale }); true })),
+            Box::new(move |this, app, res| {
+                if res.ok && let Ok(summary) = serde_json::from_str::<SessionSummary>(&res.text) && summary.uid == sid {
+                    this.dispatch_and_execute(app, UiEvent::SessionUpdated { summary, archive_requested: archived == Some(true) });
+                } else {
+                    let code = serde_json::from_str::<Value>(&res.text).ok().and_then(|v| v.get("code").and_then(Value::as_str).map(ToOwned::to_owned));
+                    this.dispatch_and_execute(app, UiEvent::SessionUpdateFailed { session_uid: sid, code, message: extract_error_message(&res.text, res.status) });
+                }
+                true
+            }),
+        );
+    }
+
+    fn open_new_session(&mut self, g: u64, cwd: String, worktree: bool, compose: Option<(String, bool)>, team_lp: bool, plugin_op: Option<String>) {
+        let is_compose = compose.is_some();
+        if is_compose { if self.composing_new_session { return; } self.composing_new_session = true; }
+        let body = if worktree { json!({ "cwd": cwd, "worktree": true }) } else { json!({ "cwd": cwd }) };
+        let on_stale = is_compose.then(|| Box::new(|this: &mut LiveTransport, _: &mut VfWebApp, _| { this.composing_new_session = false; false }) as HttpSettle);
+        self.request_http(g, FenceScope::Generation, false, true, "POST", "/v1/sessions", to_json_bytes(&body), None, on_stale, Box::new(move |this, app, res| {
+            if is_compose { this.composing_new_session = false; }
+            let d: Option<Value> = serde_json::from_str(&res.text).ok();
+            let opened = res.ok.then(|| d.as_ref().and_then(|v| v.get("session")).and_then(Value::as_str)).flatten();
+            let branch = d.as_ref().and_then(|v| v.get("branch")).and_then(Value::as_str).unwrap_or("main");
+            if let Some(op) = plugin_op {
+                if let Some(sid) = opened {
+                    this.load_branch_snapshot(app, sid, branch, None, false);
+                    this.dispatch_and_execute(app, UiEvent::PluginRunOpened { op, session_uid: Some(sid.to_owned()), message: None });
+                } else { this.dispatch_and_execute(app, UiEvent::PluginRunOpened { op, session_uid: None, message: Some(extract_error_message(&res.text, res.status)) }); }
+            } else if let Some(sid) = opened { this.load_branch_snapshot(app, sid, branch, compose, team_lp); }
+            else { this.dispatch_and_execute(app, UiEvent::SessionCreateFailed { message: extract_error_message(&res.text, res.status) }); }
+            true
+        }));
+    }
+
+    fn execute_one(&mut self, app: &mut VfWebApp, intent: ClientIntent, g: u64) {
+        let (sid, bid) = (active_session_uid(app), active_branch_id(app));
+        match intent {
+            ClientIntent::Submit { .. } | ClientIntent::AnswerUser { .. } => self.send_projected_command(app, &intent, g, FenceScope::Generation, false),
+            ClientIntent::SelectModel { ref session_uid, ref branch_id, .. } | ClientIntent::SetContextConfig { ref session_uid, ref branch_id, .. } | ClientIntent::Compact { ref session_uid, ref branch_id, .. } =>
+                self.send_projected_command(app, &intent, g, FenceScope::Branch { session_uid: session_uid.clone(), branch_id: branch_id.clone() }, true),
+            ClientIntent::AdoptReceipt { .. } | ClientIntent::RunToolHere { .. } | ClientIntent::MarkToolSkipped { .. } | ClientIntent::ResolveUnknownExec { .. } | ClientIntent::SandboxAllowOnce { .. } | ClientIntent::SandboxKeepDenied { .. } | ClientIntent::TogglePluginDisabled { .. } | ClientIntent::RetryPlugin { .. } | ClientIntent::TrustPlugin { .. } | ClientIntent::CancelPluginTrust { .. } | ClientIntent::ReloadPlugin { .. } =>
+                self.send_projected_command(app, &intent, g, FenceScope::Branch { session_uid: sid, branch_id: bid }, false),
+            ClientIntent::CreateTeam { .. } => if let Ok(p) = intent.project(&mut app.state) && let Some(cmd) = p.get("command") {
+                let (op, s) = (cmd.get("op").and_then(Value::as_str).unwrap_or("").to_owned(), cmd.get("session_uid").and_then(Value::as_str).unwrap_or(&sid).to_owned());
+                self.post(g, FenceScope::Session { session_uid: s }, "/v1/commands", to_json_bytes(cmd), true, Box::new(move |this, app, res| {
+                    if res.ok && let Some(tid) = serde_json::from_str::<Value>(&res.text).ok().and_then(|v| v.get("team").and_then(Value::as_i64)) { this.load_team_snapshot(app, tid, false); }
+                    else { app.fail_team_create(&op, &extract_error_message(&res.text, res.status)); }
+                    true
+                }));
+            },
+            ClientIntent::TeamPost { team_id, .. } | ClientIntent::StopTeamMembers { team_id, .. } | ClientIntent::SetTeamExternalInbox { team_id, .. } => {
+                let is_post = matches!(intent, ClientIntent::TeamPost { .. });
+                if let Ok(p) = intent.project(&mut app.state) && let Some(cmd) = p.get("command") {
+                    let op = cmd.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
+                    self.post(g, FenceScope::Team { team_id, lead_uid: sid }, "/v1/commands", to_json_bytes(cmd), true, Box::new(move |this, app, res| {
+                        let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                        let ok = res.ok && command_accepted(d.as_ref());
+                        if ok { this.load_team_snapshot(app, team_id, true); }
+                        if is_post { app.settle_team_post(team_id, &op, ok.then(|| d.as_ref().and_then(|v| v.get("message")).and_then(Value::as_i64)).flatten(), (!ok).then(|| extract_error_message(&res.text, res.status))); }
+                        else if !ok { app.team_error(&extract_error_message(&res.text, res.status)); }
+                        true
+                    }));
+                }
+            }
+            ClientIntent::ResolveApproval { approval, decision } => self.post(g, FenceScope::Generation, "/v1/commands", to_json_bytes(&KernelCommand::Resolve { approval: approval.clone(), decision }), true, Box::new(move |this, app, res| {
+                let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                let ok = res.ok && command_accepted(d.as_ref());
+                this.dispatch_and_execute(app, UiEvent::ApprovalResolved { approval, decision, ok, message: (!ok).then(|| command_failure(d.as_ref(), res.status)).flatten() }); true
+            })),
+            ClientIntent::StopRun { session_uid, branch_id, .. } => self.post(g, FenceScope::Generation, "/v1/commands", to_json_bytes(&KernelCommand::Cancel { addr: SessionAddr { session: session_uid, branch: branch_id } }), true,
+                Box::new(|_, app, res| { app.handle_action_response(parse_action_response(&res.text, serde_json::from_str(&res.text).ok().as_ref(), res.status)); true })),
+            ClientIntent::ForkBranch { session_uid, branch_id, node_id, new_branch_name, op_id } if !self.address_loading && sid == session_uid && bid == branch_id => {
+                self.address_generation = self.address_generation.saturating_add(1);
+                let body = to_json_bytes(&KernelCommand::Fork { addr: SessionAddr { session: session_uid.clone(), branch: branch_id }, op: OpId(op_id), at: node_id, name: new_branch_name });
+                self.post(self.address_generation, FenceScope::Generation, "/v1/commands", body, true, Box::new(move |this, app, res| {
+                    let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                    if res.ok && command_accepted(d.as_ref()) && let Some(b) = d.as_ref().and_then(|v| v.get("branch")).and_then(Value::as_str) { this.load_branch_snapshot(app, &session_uid, b, None, false); }
+                    else { app.handle_action_response(parse_action_response(&res.text, d.as_ref(), res.status)); }
+                    true
+                }));
+            }
+            ClientIntent::FileRollback { session_uid, branch_id, plan_id, plan_fp, choices, op_id } => self.post(g, FenceScope::Generation, "/v1/commands", to_json_bytes(&KernelCommand::FileRollback { addr: SessionAddr { session: session_uid, branch: branch_id }, op: OpId(op_id.clone()), plan_id, plan_fp, choices }), true, Box::new(move |_, app, res| {
+                let ok = res.ok && command_accepted(serde_json::from_str(&res.text).ok().as_ref());
+                app.handle_rollback_apply_response(&op_id, ok, if res.text.is_empty() { "{\"code\":\"transport\",\"message\":\"Request failed\"}" } else { &res.text }); true
+            })),
+            ClientIntent::KeepBtw { req, session_uid, branch_id, op_id, anchor_head, name, question, answer } => self.post(g, FenceScope::Generation, "/v1/commands", to_json_bytes(&KernelCommand::KeepBtw { addr: SessionAddr { session: session_uid.clone(), branch: branch_id }, op: OpId(op_id), anchor_head, name: (!name.is_empty()).then(|| name.clone()), question: question.clone(), answer }), true, Box::new(move |this, app, res| {
+                let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                let br = d.as_ref().and_then(|v| v.get("branch")).and_then(Value::as_str).map(ToOwned::to_owned);
+                let ok = res.ok && command_accepted(d.as_ref()) && br.is_some();
+                this.dispatch_and_execute(app, UiEvent::BtwKept { req, session_uid, ok, branch: ok.then_some(br).flatten(), node: ok.then(|| d.as_ref().and_then(|v| v.get("node")).and_then(Value::as_i64)).flatten(), name, anchor_head, question, message: (!ok).then(|| command_failure(d.as_ref(), res.status)).flatten() }); true
+            })),
+            ClientIntent::SessionTree { request } => self.send_tree_request(g, request),
+            ClientIntent::StopJobs { session_uid, job_id } => {
+                let path = match &job_id { Some(id) => format!("{}/jobs/{}/stop", session_path(&session_uid), url_encode(id)), None => format!("{}/jobs/stop", session_path(&session_uid)) };
+                self.post(g, FenceScope::Generation, &path, to_json_bytes(&json!({})), true, Box::new(move |this, app, res| {
+                    if active_session_uid(app) != session_uid { if res.ok { this.dispatch_and_execute(app, UiEvent::SessionsStale); } return res.ok; }
+                    #[derive(serde::Deserialize)] struct W { #[serde(default)] jobs: Vec<JobView> }
+                    let out = if !res.ok { Err(extract_error_message(&res.text, res.status)) } else if job_id.is_some() { serde_json::from_str::<JobView>(&res.text).map(|j| vec![j]).map_err(|e| e.to_string()) } else { serde_json::from_str::<W>(&res.text).map(|w| w.jobs).map_err(|e| e.to_string()) };
+                    app.finish_stopping_jobs(job_id.as_deref(), out); true
+                }));
+            }
+            ClientIntent::RefreshJobs { session_uid, branch_id, revision } => self.get(g, FenceScope::Session { session_uid: session_uid.clone() }, &branch_path(&session_uid, &branch_id), true, Box::new(move |_, app, res| {
+                #[derive(serde::Deserialize)] struct W { #[serde(default)] jobs: Vec<JobView> }
+                app.refresh_jobs(revision, res.ok.then(|| serde_json::from_str::<W>(&res.text).ok().map(|s| s.jobs)).flatten()); true
+            })),
+            ClientIntent::AskBtw { req, session_uid, branch_id, question, head } => self.spawn_btw_stream(req, &session_uid, &branch_id, &question, head),
+            ClientIntent::CancelBtw { req } => { if let Some(h) = self.btw_streams.remove(&req) { h.cancel(); } }
+            ClientIntent::CheckoutBranch { session_uid, branch_id } => { self.flush_drafts(app, true); self.load_branch_snapshot(app, &session_uid, &branch_id, None, false); }
+            ClientIntent::OpenTeam { team_id } => { self.flush_drafts(app, true); self.load_team_snapshot(app, team_id, false); }
+            ClientIntent::ClearSessionAddress if g == self.address_generation => { self.flush_drafts(app, true); self.close_all_streams(); app.clear_peek_stream(); self.address_loading = false; self.address_generation = self.address_generation.saturating_add(1); self.connection_target = None; }
+            ClientIntent::ReconnectStream if g == self.address_generation => {
+                self.close_all_streams();
+                match self.connection_target.clone() { Some(ConnectionTarget::Team { team }) => self.load_team_snapshot(app, team, false), Some(ConnectionTarget::Branch { session, branch }) => self.load_branch_snapshot(app, &session, &branch, None, false), None => self.boot(app, None) }
+            }
+            ClientIntent::LoadSessions => self.fetch_session_list(g, false),
+            ClientIntent::LoadArchivedSessions => self.fetch_session_list(g, true),
+            ClientIntent::NewSession { cwd } => self.open_new_session(g, cwd, false, None, false, None),
+            ClientIntent::NewWorktreeSession { cwd } => self.open_new_session(g, cwd, true, None, false, None),
+            ClientIntent::NewTeamLaunchpad { cwd } => self.open_new_session(g, cwd, false, None, true, None),
+            ClientIntent::ComposeNewSession { cwd, text, submit } => self.open_new_session(g, cwd, false, Some((text, submit)), false, None),
+            ClientIntent::OpenPluginRunSession { op, cwd } => self.open_new_session(g, cwd, false, None, false, Some(op)),
+            ClientIntent::RunPluginTool { session_uid, branch_id, command } => {
+                let op = match &command { vf_harness_proto::events::KernelCommand::Action { op, .. } => op.0.clone(), _ => String::new() };
+                self.post(g, FenceScope::Branch { session_uid: session_uid.clone(), branch_id }, "/v1/commands", to_json_bytes(&command), true, Box::new(move |this, app, res| {
+                    let d: Option<Value> = serde_json::from_str(&res.text).ok();
+                    let run_id = res.ok.then(|| d.as_ref().and_then(|v| v.get("run")).and_then(Value::as_i64)).flatten();
+                    let nsr = res.status == 409 && d.as_ref().and_then(|v| v.get("code")).and_then(Value::as_str).is_some_and(|c| matches!(c, "session_archived" | "team_session" | "plan_mode"));
+                    this.dispatch_and_execute(app, UiEvent::PluginRunReply { session_uid, op, run_id, message: run_id.is_none().then(|| extract_error_message(&res.text, res.status)), new_session_required: nsr }); true
+                }));
+            }
+            ClientIntent::UpdateSession { session_uid, expected_meta_rev, title, archived, cwd } => self.send_update_session(g, session_uid, expected_meta_rev, title, archived, cwd, false),
+            ClientIntent::RemoveWorktreeAndArchive { session_uid, expected_meta_rev } => self.request_http(g, FenceScope::Generation, false, false, "DELETE", &format!("{}/worktree", session_path(&session_uid)), None, None, None, Box::new(move |this, app, res| {
+                if !res.ok && res.status != 404 { app.handle_archive_check_error(&session_uid, &extract_error_message(&res.text, res.status)); } else { this.send_update_session(g, session_uid, expected_meta_rev, None, Some(true), None, false); }
+                true
+            })),
+            ClientIntent::SetPermissionMode { session_uid, mode } => self.post(g, FenceScope::Session { session_uid: session_uid.clone() }, &format!("{}/permissions", session_path(&session_uid)), to_json_bytes(&json!({ "mode": mode })), false, Box::new(move |this, app, res| {
+                if res.ok { return false; }
+                let code = serde_json::from_str::<Value>(&res.text).ok().and_then(|v| v.get("code").and_then(Value::as_str).map(ToOwned::to_owned));
+                this.dispatch_and_execute(app, UiEvent::SessionUpdateFailed { session_uid: session_uid.clone(), code, message: extract_error_message(&res.text, res.status) });
+                let b = active_branch_id(app); this.load_branch_snapshot(app, &session_uid, &b, None, false); true
+            })),
+            ClientIntent::RevokeSessionRule { session_uid, rule_id, label } => self.send_session_rule(g, session_uid, rule_id, label, false),
+            ClientIntent::RestoreSessionRule { session_uid, rule_id } => self.send_session_rule(g, session_uid, rule_id, String::new(), true),
+            ClientIntent::FetchFsDirs { seq, prefix } => self.get(g, FenceScope::Generation, &format!("/v1/fs/dirs?prefix={}&limit=20", url_encode(&prefix)), false, Box::new(move |this, app, res| { this.dispatch_and_execute(app, UiEvent::FsDirsLoaded { seq, response: res.ok.then(|| serde_json::from_str::<FsDirsResponse>(&res.text).ok()).flatten().unwrap_or_default() }); true })),
+            ClientIntent::FetchWorkspaceFiles { session_uid, query } => self.get(g, FenceScope::Session { session_uid: session_uid.clone() }, &format!("{}/files?q={}&limit=32", session_path(&session_uid), url_encode(&query)), false, Box::new(move |this, app, res| { #[derive(serde::Deserialize)] struct R { files: Vec<String> } res.ok && serde_json::from_str::<R>(&res.text).map(|p| this.dispatch_and_execute(app, UiEvent::WorkspaceFilesLoaded { session_uid, query, files: p.files })).is_ok() })),
+            ClientIntent::FetchWorkspaceSkills { session_uid } => self.get(g, FenceScope::Session { session_uid: session_uid.clone() }, &format!("{}/skills", session_path(&session_uid)), false, Box::new(move |this, app, res| { #[derive(serde::Deserialize)] struct R { skills: Vec<SkillEntry> } res.ok && serde_json::from_str::<R>(&res.text).map(|p| this.dispatch_and_execute(app, UiEvent::WorkspaceSkillsLoaded { session_uid, skills: p.skills })).is_ok() })),
+            ClientIntent::FetchExportSnapshot { session_uid, branch_id, title, copy, file_name } => self.get(g, FenceScope::Generation, &branch_path(&session_uid, &branch_id), false, Box::new(move |this, app, res| { if !res.ok { return false; } this.dispatch_and_execute(app, UiEvent::ExportSnapshotLoaded { snapshot: res.text, title, copy, file_name }); true })),
+            ClientIntent::ProbeContextCache { session_uid, branch_id, head_node_id, handoff } => self.post(g, FenceScope::Branch { session_uid: session_uid.clone(), branch_id: branch_id.clone() }, &format!("{}/context/probe", branch_path(&session_uid, &branch_id)), to_json_bytes(&json!({ "head": head_node_id, "handoff": handoff })), false, Box::new(move |_, app, res| res.ok && serde_json::from_str::<ContextProbeResult>(&res.text).is_ok_and(|p| app.handle_context_probe_response(&session_uid, &branch_id, p)))),
+            ClientIntent::SearchMessages { seq, query } => self.get(g, FenceScope::Generation, &format!("/v1/search?q={}&limit=20", url_encode(&query)), true, Box::new(move |this, app, res| { this.dispatch_and_execute(app, UiEvent::MessageSearchLoaded { seq, query, response: res.ok.then(|| serde_json::from_str::<SearchResponse>(&res.text).ok()).flatten(), now_ms: wall_now_ms() }); true })),
+            ClientIntent::FetchSessionDiff { session_uid } => self.fetch_session_diff_and_worktree(g, &session_uid, true),
+            ClientIntent::FetchWorktreeInfo { session_uid } => self.fetch_session_diff_and_worktree(g, &session_uid, false),
+            ClientIntent::ApplyWorktree { session_uid, dry_run } => self.send_apply_patch(g, FenceScope::Session { session_uid: session_uid.clone() }, "worktree", session_uid.clone(), dry_run, &format!("{}/worktree/apply", session_path(&session_uid))),
+            ClientIntent::ApplyTeamMemberPatch { team_id, session_uid, dry_run } => self.send_apply_patch(g, FenceScope::Team { team_id, lead_uid: sid }, "team", session_uid.clone(), dry_run, &format!("{}/apply-patch", member_path(team_id, &session_uid))),
+            ClientIntent::RevertSessionDiff { session_uid, request } => self.send_revert_diff(g, session_uid.clone(), false, &format!("{}/diff/revert-hunk", session_path(&session_uid)), to_json_bytes(&request)),
+            ClientIntent::UndoSessionDiffRevert { session_uid, undo_id } => self.send_revert_diff(g, session_uid.clone(), true, &format!("{}/diff/undo-revert", session_path(&session_uid)), to_json_bytes(&json!({ "undo_id": undo_id }))),
+            ClientIntent::CheckArchiveWorktree { session_uid, .. } => self.get(g, FenceScope::Generation, &format!("{}/diff", session_path(&session_uid)), false, Box::new(move |this, app, res| { if res.ok && let Ok(d) = serde_json::from_str::<GitDiffView>(&res.text) { let mut f = Vec::new(); app.handle_archive_diff_check(&session_uid, d, &mut f); if !f.is_empty() { this.execute_intents(app, f); } } else { app.handle_archive_check_error(&session_uid, &extract_error_message(&res.text, res.status)); } true })),
+            ClientIntent::CheckArchiveTeam { team_id, lead, meta_rev } => self.get(g, FenceScope::Generation, &team_path(team_id), false, Box::new(move |this, app, res| { if res.ok && let Ok(s) = serde_json::from_str::<vf_web::app::team::TeamSnapshot>(&res.text) && s.team == team_id && s.lead == lead { let f = app.request_archive_team(s, meta_rev); if !f.is_empty() { this.execute_intents(app, f); } } else { app.team_error(&extract_error_message(&res.text, res.status)); } true })),
+            ClientIntent::ArchiveTeam { team_id, lead, meta_rev, archived, force, stop } => if stop.is_empty() { self.send_update_session(g, lead, meta_rev, None, Some(archived), None, force); } else { self.post(g, FenceScope::Generation, "/v1/commands", to_json_bytes(&KernelCommand::StopMembers { team: team_id, targets: stop }), false, Box::new(move |this, app, res| { if !res.ok || !command_accepted(serde_json::from_str(&res.text).ok().as_ref()) { app.team_error(&extract_error_message(&res.text, res.status)); } else { this.send_update_session(g, lead, meta_rev, None, Some(archived), None, force); } true })); },
+            ClientIntent::RetireTeamMember { team_id, session_uid, apply_first } => self.post(g, FenceScope::Team { team_id, lead_uid: sid }, &format!("{}/retire", member_path(team_id, &session_uid)), to_json_bytes(&json!({ "apply_first": apply_first })), true, Box::new(move |this, app, res| { app.settle_team_retire(team_id, &session_uid, (!res.ok).then(|| extract_error_message(&res.text, res.status))); if res.ok { this.load_team_snapshot(app, team_id, true); } true })),
+            ClientIntent::LoadMemberPatch { team_id, session_uid } => self.get(g, FenceScope::Team { team_id, lead_uid: sid }, &format!("{}/patch", member_path(team_id, &session_uid)), true, Box::new(move |_, app, res| { app.set_team_member_patch(team_id, &session_uid, res.ok, &res.text); true })),
+            ClientIntent::LoadMemberPeek { session_uid } => if let Some(tid) = app.active_team_id() { self.get(g, FenceScope::Team { team_id: tid, lead_uid: sid }, &format!("{}/diff", session_path(&session_uid)), false, Box::new(move |_, app, res| res.ok && app.active_member_peek() == Some(session_uid.as_str()) && serde_json::from_str::<GitDiffView>(&res.text).map(|d| app.set_member_peek_data(&session_uid, d)).is_ok())); },
+            ClientIntent::StartReview { session_uid, branch_id, focus } => self.send_review(g, ReviewReply::Start, session_uid.clone(), branch_id.clone(), 0, "POST", &format!("{}/review", branch_path(&session_uid, &branch_id)), to_json_bytes(&match focus { Some(f) if !f.is_empty() => json!({ "focus": f }), _ => json!({}) })),
+            ClientIntent::CancelReview { session_uid, branch_id, review_id } => self.send_review(g, ReviewReply::Cancel, session_uid.clone(), branch_id.clone(), 0, "POST", &format!("{}/review/{}/cancel", branch_path(&session_uid, &branch_id), url_encode(&review_id)), None),
+            ClientIntent::SetReviewFinding { session_uid, branch_id, finding_id, status, seq } => self.send_review(g, ReviewReply::Finding, session_uid.clone(), branch_id.clone(), seq, "PATCH", &format!("{}/review/findings/{}", branch_path(&session_uid, &branch_id), url_encode(&finding_id)), to_json_bytes(&json!({ "status": status }))),
+            ClientIntent::FetchReview { session_uid, branch_id } => self.send_review(g, ReviewReply::Fetch, session_uid.clone(), branch_id.clone(), 0, "GET", &format!("{}/review", branch_path(&session_uid, &branch_id)), None),
+            ClientIntent::RollbackPreflight { session_uid, branch_id, anchor, tip } => self.send_rollback_preflight(g, session_uid.clone(), branch_id.clone(), &format!("{}/rollback/preflight?{}", branch_path(&session_uid, &branch_id), match anchor { Some(a) => format!("anchor={a}&tip={tip}"), None => format!("tip={tip}") })),
+            ClientIntent::RollbackUndoPreflight { session_uid, branch_id, record } => self.send_rollback_preflight(g, session_uid.clone(), branch_id.clone(), &format!("{}/rollback/undo-preflight?record={record}", branch_path(&session_uid, &branch_id))),
+            ClientIntent::RollbackDiff { session_uid, branch_id, plan_id, path: fp, from, to } => { let (f, t) = (serde_json::to_string(&from).unwrap_or_default(), serde_json::to_string(&to).unwrap_or_default()); self.get(g, FenceScope::Branch { session_uid: session_uid.clone(), branch_id: branch_id.clone() }, &format!("{}/rollback/diff?plan={}&path={}&from={}&to={}", branch_path(&session_uid, &branch_id), url_encode(&plan_id), url_encode(&fp), url_encode(f.trim_matches('"')), url_encode(t.trim_matches('"'))), false, Box::new(move |_, app, res| { app.handle_rollback_diff(&fp, from, to, if res.ok { serde_json::from_str::<FileRollbackDiff>(&res.text).map_err(|e| e.to_string()) } else { Err(extract_error_message(&res.text, res.status)) }); true })); }
+            ClientIntent::PluginViewState { session_uid, plugin_id, request } => self.send_plugin(g, "view_state", plugin_id.clone(), request, "GET", &format!("{}/view-state", plugin_path(&session_uid, &plugin_id)), None),
+            ClientIntent::PluginReceipts { session_uid, plugin_id, request, before_ms, before_node_id } => self.send_plugin(g, "receipts", plugin_id.clone(), request, "GET", &format!("{}/receipts?before_ms={}&before_node_id={}&limit=64", plugin_path(&session_uid, &plugin_id), url_encode(&before_ms), url_encode(&before_node_id)), None),
+            ClientIntent::PluginUiCall { session_uid, plugin_id, op_id, tool, args, confirmed } => self.send_plugin(g, "ui_call", plugin_id.clone(), op_id.clone(), "POST", &format!("{}/ui-call", plugin_path(&session_uid, &plugin_id)), to_json_bytes(&json!({ "tool": tool, "args": args, "op_id": op_id, "confirmed": confirmed }))),
+            ClientIntent::WarmModel { model } => self.post(g, FenceScope::Generation, &format!("/v1/models/{}/warm", url_encode(&model)), None, false, Box::new(move |this, _, _| { this.fetch_model_catalog(g, None); true })),
+            ClientIntent::EvictModel { model } => self.fetch_model_catalog(g, Some(model)),
+            ClientIntent::RefreshModels => self.fetch_model_catalog(g, None),
+            ClientIntent::SetGlobalRoute { .. } => self.fetch_global_settings(g),
+            ClientIntent::SetGlobalPluginEnabled { plugin_id, enabled } => self.send_global_plugin(g, "/v1/settings", to_json_bytes(&json!({ "plugin_id": plugin_id, "enabled": enabled }))),
+            ClientIntent::ReloadGlobalPlugin { plugin_id } => self.send_global_plugin(g, &format!("/v1/plugins/{}/reload", url_encode(&plugin_id)), None),
+            ClientIntent::SignOut => { self.flush_drafts(app, true); self.require_sign_in(app, g); self.request_http(self.address_generation, FenceScope::Generation, true, false, "POST", "/auth/logout?app=true", None, None, None, Box::new(|_, _, _| false)); }
+            ClientIntent::SaveCollapsedGroups { groups } => { self.ui_state.collapsed_groups = groups; self.persist_ui_state(); }
+            ClientIntent::SaveTreeSummary { enabled } => { self.ui_state.tree_summary = enabled; self.persist_ui_state(); }
+            ClientIntent::SetNotifyAway { enabled } => { self.ui_state.notify_when_away = enabled; self.persist_ui_state(); }
+            ClientIntent::SetTheme { preference } => { self.ui_state.theme_preference = Some(match preference { ThemePreference::System => "system", ThemePreference::Light => "light", ThemePreference::Dark => "dark" }.to_owned()); self.persist_ui_state(); }
+            ClientIntent::SaveTeamActivity { team_id, open } => { self.ui_state.team_activity_open.insert(team_id.to_string(), open); self.persist_ui_state(); }
+            _ => {}
+        }
+    }
+
+    fn send_tree_request(&self, g: u64, request: vf_web::bridge::tree::Request) {
+        let (tgen, base) = (request.generation, session_path(&request.session));
+        let (method, path, body) = match request.kind {
+            TreeRequestKind::Load => ("GET", format!("{base}/tree?branch={}", url_encode(&request.branch)), None),
+            TreeRequestKind::Preview { target, placement } => ("GET", format!("{base}/tree/preview?branch={}&target={target}&placement={}", url_encode(&request.branch), url_encode(serde_json::to_string(&placement).unwrap_or_default().trim_matches('"'))), None),
+            TreeRequestKind::Navigate { navigation, .. } => ("POST", format!("{base}/tree/navigate?branch={}", url_encode(&request.branch)), to_json_bytes(&navigation)),
+            TreeRequestKind::Label { target, label } => ("PUT", format!("{base}/nodes/{target}/label"), to_json_bytes(&json!({ "label": label }))),
+        };
+        self.request_http(g, FenceScope::Branch { session_uid: request.session, branch_id: request.branch }, false, true, method, &path, body, None,
+            Some(Box::new(move |_, app, _| app.discard_tree_request(tgen))),
+            Box::new(move |this, app, res| {
+                if res.status == 401 { app.discard_tree_request(tgen); return true; }
+                if app.finish_tree_request(tgen, res.ok, &res.text) {
+                    this.address_generation = this.address_generation.saturating_add(1);
+                    let (ng, s, b, after) = (this.address_generation, active_session_uid(app), active_branch_id(app), app.state.last_seq);
+                    this.connection_target = Some(ConnectionTarget::Branch { session: s.clone(), branch: b.clone() });
+                    this.spawn_sse_slot(StreamSlot::MainBranch, ng, format!("{}/events?after={after}", branch_path(&s, &b)), after, s.clone());
+                    this.fetch_session_diff_and_worktree(ng, &s, true); this.dispatch_and_execute(app, UiEvent::SessionsStale);
+                } else { let f = app.take_frame_intents(); if !f.is_empty() { this.execute_intents(app, f); } }
+                true
+            }),
+        );
+    }
+
+    fn send_global_plugin(&self, g: u64, path: &str, body: Option<Vec<u8>>) {
+        self.post(g, FenceScope::Generation, path, body, false, Box::new(move |this, app, res| { if res.ok { this.fetch_global_settings(g); } else { push_danger_toast(app, &extract_error_message(&res.text, res.status)); } true }));
+    }
+    fn send_session_rule(&self, g: u64, sid: String, rule_id: String, label: String, restored: bool) {
+        let path = format!("{}/approvals/{}{}", session_path(&sid), url_encode(&rule_id), if restored { "/restore" } else { "" });
+        self.request_http(g, FenceScope::Session { session_uid: sid.clone() }, false, false, if restored { "POST" } else { "DELETE" }, &path, None, None, None, Box::new(move |this, app, res| {
+            #[derive(serde::Deserialize)] struct R { session_rules: Vec<SessionRuleView> }
+            if res.ok && let Ok(p) = serde_json::from_str::<R>(&res.text) { this.dispatch_and_execute(app, UiEvent::SessionRulesUpdated { session_uid: sid, session_rules: p.session_rules, revoked_id: (!restored).then_some(rule_id), revoked_label: (!restored).then_some(label), restored }); }
+            else { this.dispatch_and_execute(app, UiEvent::SessionRuleOpFailed { message: extract_error_message(&res.text, res.status) }); }
+            true
+        }));
+    }
+    fn send_apply_patch(&self, g: u64, scope: FenceScope, kind: &'static str, target_id: String, dry_run: bool, path: &str) {
+        self.post(g, scope, path, to_json_bytes(&json!({ "dry_run": dry_run })), !dry_run, Box::new(move |this, app, res| {
+            let parsed = serde_json::from_str::<ApplyPatchResult>(&res.text).unwrap_or_else(|_| ApplyPatchResult { applied: false, dry_run, files: Vec::new(), conflicts: Vec::new(), message: extract_error_message(&res.text, res.status) });
+            let mut f = Vec::new(); app.handle_apply_patch_result(kind, &target_id, res.ok, parsed, &mut f);
+            if res.status != 401 && !f.is_empty() { this.execute_intents(app, f); } true
+        }));
+    }
+    fn send_revert_diff(&self, g: u64, sid: String, undo: bool, path: &str, body: Option<Vec<u8>>) {
+        self.post(g, FenceScope::Session { session_uid: sid.clone() }, path, body, true, Box::new(move |this, app, res| {
+            let raw = if res.status == 401 { "{\"message\":\"Sign in required.\"}".to_owned() } else if res.text.is_empty() { format!("{{\"message\":\"HTTP {}\"}}", res.status) } else { res.text };
+            let mut f = Vec::new();
+            if undo { app.handle_undo_diff_revert_result(&sid, res.ok, res.status, &raw, &mut f); } else { app.handle_revert_diff_result(&sid, res.ok, res.status, &raw, &mut f); }
+            if res.status != 401 && !f.is_empty() { this.execute_intents(app, f); } true
+        }));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn send_review(&self, g: u64, kind: ReviewReply, sid: String, bid: String, seq: u64, method: &str, path: &str, body: Option<Vec<u8>>) {
+        self.request_http(g, FenceScope::Branch { session_uid: sid.clone(), branch_id: bid.clone() }, false, true, method, path, body, None, None, Box::new(move |this, app, res| {
+            let raw = if res.text.is_empty() { format!("{{\"message\":\"{}\"}}", if res.status > 0 { format!("HTTP {}", res.status) } else { "Could not reach the server.".to_owned() }) } else { res.text };
+            let mut f = Vec::new(); app.handle_review_reply(kind, &sid, &bid, res.ok, res.status, &raw, seq, &mut f);
+            if res.status != 401 && !f.is_empty() { this.execute_intents(app, f); } true
+        }));
+    }
+    fn send_rollback_preflight(&self, g: u64, sid: String, bid: String, path: &str) {
+        self.get(g, FenceScope::Branch { session_uid: sid, branch_id: bid }, path, false, Box::new(|_, app, res| {
+            if res.ok { match serde_json::from_str::<FileRollbackPlan>(&res.text) { Ok(p) => app.handle_rollback_plan(p), Err(e) => app.handle_rollback_preflight_error(&e.to_string()) } }
+            else { app.handle_rollback_preflight_error(&extract_error_message(&res.text, res.status)); } true
+        }));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn send_plugin(&self, g: u64, kind: &'static str, plugin_id: String, request: String, method: &str, path: &str, body: Option<Vec<u8>>) {
+        self.request_http(g, FenceScope::Generation, false, true, method, path, body, None, None, Box::new(move |this, app, res| {
+            if let Some(ev) = build_plugin_reply(kind, plugin_id, request, res.status, res.text) { this.dispatch_and_execute(app, ev); } true
+        }));
+    }
+    fn spawn_btw_stream(&mut self, req: u64, sid: &str, bid: &str, question: &str, head: Option<i64>) {
+        let cancel = CancelHandle::new();
+        if let Some(prev) = self.btw_streams.insert(req, cancel.clone()) { prev.cancel(); }
+        let (url, headers, body, notify) = (format!("{}{}/btw", self.base_url, branch_path(sid, bid)), self.auth_headers(&[("Content-Type", "application/json")]), to_json_bytes(&json!({ "question": question, "head": head })), Arc::clone(&self.notify));
+        let _ = thread::Builder::new().name("vf-btw-stream".to_owned()).spawn(move || {
+            let (mut cursor, mut finished) = (String::new(), false);
+            let mut on_ev = |_ty: &str, data: &str| if let Ok(frame) = serde_json::from_str::<BtwFrame>(data) {
+                if matches!(frame, BtwFrame::Done { .. } | BtwFrame::Error { .. }) { finished = true; }
+                (notify)(TransportEvent(TransportEventInner::BtwFrame { req, frame }));
+            };
+            let exit = stream_sse(&url, "POST", &headers, body.as_deref(), &mut cursor, &cancel, &mut || {}, &mut || {}, &mut on_ev);
+            if !cancel.is_cancelled() && !finished {
+                let message = match exit { Ok(SseStreamExit::HttpError { status, body }) => extract_error_message(&body, status), Err(err) => err, _ => String::new() };
+                (notify)(TransportEvent(TransportEventInner::BtwFailed { req, message }));
+            }
+        });
+    }
+
+    /// Handles one `TransportEvent` on the main UI thread. Returns `true` when the UI should redraw.
+    pub fn handle_event(&mut self, app: &mut VfWebApp, event: TransportEvent) -> bool {
+        let redraw = match event.0 {
+            TransportEventInner::BtwFrame { req, frame } => { if matches!(frame, BtwFrame::Done { .. } | BtwFrame::Error { .. }) { self.btw_streams.remove(&req); } self.dispatch_and_execute(app, UiEvent::BtwFrame { req, frame }); true }
+            TransportEventInner::BtwFailed { req, message } => { self.btw_streams.remove(&req); self.dispatch_and_execute(app, UiEvent::BtwFailed { req, message }); true }
+            TransportEventInner::SseOpened { g, slot, stream_id } if self.is_current_stream(g, slot, stream_id) => {
+                if matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam) { set_connection_connected(app); }
+                if slot == StreamSlot::MainBranch { self.dispatch_and_execute(app, UiEvent::EventStreamOpened); } true
+            }
+            TransportEventInner::SseActivity { g, slot, stream_id } if self.is_current_stream(g, slot, stream_id) => matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam) && set_connection_connected(app),
+            TransportEventInner::SseReconnecting { g, slot, stream_id, retry_in_s } if self.is_current_stream(g, slot, stream_id) => {
+                if !matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam) { return false; }
+                if matches!(app.state.connection, ConnectionStatus::Connected) || app.plugin_offline_since_ms.is_none() { app.plugin_offline_since_ms = Some(wall_now_ms()); }
+                app.snap_surface_motion(); app.state.connection = ConnectionStatus::Reconnecting { retry_in_s }; true
+            }
+            TransportEventInner::SseEvent { g, slot, stream_id, session_uid, data } if self.is_current_stream(g, slot, stream_id) => match slot {
+                StreamSlot::MainBranch | StreamSlot::TeamLead => {
+                    let Ok(env) = serde_json::from_str::<Envelope>(&data) else { return false };
+                    if slot == StreamSlot::TeamLead && app.team.as_ref().is_some_and(|t| env.addr.session != t.snapshot.lead || env.addr.branch != "main") { return false; }
+                    let flags = app.ingest_wire_event(env);
+                    if slot == StreamSlot::MainBranch && (flags & EVENT_REFRESH_DIFF) != 0 && !session_uid.is_empty() { self.fetch_session_diff_and_worktree(g, &session_uid, true); }
+                    (flags & EVENT_NEEDS_RENDER) != 0
+                }
+                StreamSlot::MainTeam => {
+                    let Ok(ev) = serde_json::from_str::<vf_web::app::team::TeamEvent>(&data) else { return false };
+                    let flags = app.ingest_team_event(ev);
+                    if (flags & TEAM_EVENT_NEEDS_SNAPSHOT) != 0 && let Some(tid) = app.active_team_id() { self.load_team_snapshot(app, tid, true); }
+                    if (flags & EVENT_NEEDS_RENDER) != 0 && let Some(puid) = app.active_member_peek().map(str::to_owned) && self.last_peek_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        self.last_peek_refresh = Some(Instant::now()); self.execute_one(app, ClientIntent::LoadMemberPeek { session_uid: puid }, g);
+                    }
+                    (flags & EVENT_NEEDS_RENDER) != 0
+                }
+                StreamSlot::MemberPeek => serde_json::from_str::<Envelope>(&data).is_ok_and(|env| app.ingest_peek_event(&session_uid, env)),
+            },
+            TransportEventInner::SseClosed { g, slot, stream_id, exit } if self.is_current_stream(g, slot, stream_id) => match exit {
+                Ok(SseStreamExit::HttpError { status: 401, .. }) => { self.require_sign_in(app, g); true }
+                Ok(SseStreamExit::HttpError { status, body }) if matches!(slot, StreamSlot::MainBranch | StreamSlot::MainTeam | StreamSlot::TeamLead) => { self.show_connection_error(app, g, status, extract_error_message(&body, status)); true }
+                _ => false,
+            },
+            TransportEventInner::HttpDone { g, scope, bypass_fence, settle_on_401, on_stale, settle, response } => {
+                let out = match response { Ok(r) => HttpOutcome { ok: r.ok(), status: r.status, text: r.text() }, Err(e) => HttpOutcome { ok: false, status: 0, text: e } };
+                if !bypass_fence && !self.check_fence(app, g, &scope) { return on_stale.is_some_and(|f| f(self, app, out)); }
+                let unauth = out.status == 401;
+                let mut changed = (!unauth || settle_on_401) && settle(self, app, out);
+                if unauth { self.require_sign_in(app, g); changed = true; }
+                changed
+            }
+            _ => false,
+        };
+        self.sync_member_peek(app); redraw
+    }
+}
+
+impl IntentSink for LiveTransport { fn execute(&mut self, app: &mut VfWebApp, intents: Vec<ClientIntent>) { self.execute_intents(app, intents); } }
+impl Drop for LiveTransport { fn drop(&mut self) { self.shutdown(); } }
+
+fn set_connection_connected(app: &mut VfWebApp) -> bool {
+    app.plugin_offline_since_ms = None;
+    if matches!(app.state.connection, ConnectionStatus::Connected) { return false; }
+    if matches!(app.state.connection, ConnectionStatus::Reconnecting { .. }) { app.snap_surface_motion(); }
+    app.state.connection = ConnectionStatus::Connected; true
+}
+fn to_json_bytes<T: Serialize + ?Sized>(val: &T) -> Option<Vec<u8>> { serde_json::to_string(val).ok().map(String::into_bytes) }
+fn active_session_uid(app: &VfWebApp) -> String { if let Some(t) = &app.team { return t.snapshot.lead.clone(); } app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone()) }
+fn active_branch_id(app: &VfWebApp) -> String { if app.team.is_some() { return "main".to_owned(); } app.state.active_branch_id().unwrap_or("main").to_owned() }
+fn push_danger_toast(app: &mut VfWebApp, msg: &str) { app.state.toast_action = None; app.state.toast = Some(ToastMessage { text: msg.to_owned(), tone: ToastTone::Danger }); }
+fn wall_now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+fn extract_cmd_addr(cmd: &Value) -> Option<(String, String)> { let a = cmd.get("addr")?; Some((a.get("session")?.as_str()?.to_owned(), a.get("branch").and_then(Value::as_str).unwrap_or("main").to_owned())) }
+fn command_accepted(d: Option<&Value>) -> bool { d.is_some_and(|v| v.get("code").is_none() && v.get("status").and_then(Value::as_str) != Some("rejected")) }
+fn command_failure(d: Option<&Value>, status: u16) -> Option<String> {
+    if let Some(v) = d {
+        if let Some(m) = v.get("message").and_then(Value::as_str) && !m.is_empty() { return Some(m.to_owned()); }
+        if let Some(c) = v.get("code").and_then(Value::as_str) { return Some(format!("Request failed ({c})")); }
+    }
+    Some(if status > 0 { format!("HTTP {status}") } else { "Request failed".to_owned() })
+}
+fn build_plugin_reply(kind: &str, plugin_id: String, request: String, status: u16, payload: String) -> Option<UiEvent> { Some(UiEvent::PluginReply { kind: serde_json::from_str(&format!("\"{kind}\"")).ok()?, plugin_id, request, status, payload }) }
+fn parse_action_response(raw: &str, data: Option<&Value>, status: u16) -> ActionResponse {
+    if let Ok(parsed) = serde_json::from_str::<ActionResponse>(raw) { return parsed; }
+    if let Some(v) = data && let (Some(c), Some(m)) = (v.get("code").and_then(Value::as_str), v.get("message").and_then(Value::as_str)) { return ActionResponse::Rejected { code: c.to_owned(), message: m.to_owned() }; }
+    ActionResponse::Rejected { code: if status > 0 { format!("http_{status}") } else { "transport".to_owned() }, message: if status > 0 { format!("HTTP {status}") } else { "Request failed".to_owned() } }
+}
+fn extract_error_message(raw: &str, status: u16) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) && let Some(m) = v.get("message").and_then(Value::as_str) && !m.is_empty() { return m.to_owned(); }
+    if status == 0 && !raw.trim().is_empty() { return raw.trim().to_owned(); }
+    if status > 0 { format!("HTTP {status}") } else { "Request failed".to_owned() }
+}
+fn session_path(sid: &str) -> String { format!("/v1/sessions/{}", url_encode(sid)) }
+fn branch_path(sid: &str, bid: &str) -> String { format!("/v1/sessions/{}/branches/{}", url_encode(sid), url_encode(if bid.is_empty() { "main" } else { bid })) }
+fn team_path(tid: i64) -> String { format!("/v1/teams/{tid}") }
+fn member_path(tid: i64, sid: &str) -> String { format!("/v1/teams/{tid}/members/{}", url_encode(sid)) }
+fn plugin_path(sid: &str, pid: &str) -> String { if sid.is_empty() { format!("/v1/plugins/{}", url_encode(pid)) } else { format!("{}/plugins/{}", session_path(sid), url_encode(pid)) } }
+fn url_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() { if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(char::from(b)); } else { out.push_str(&format!("%{b:02X}")); } }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use vf_gpui::theme::ThemeMode;
+    use vf_harness_proto::events::{ApprovalDecision, ApprovalId, Envelope, ServerEvent};
+    use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
+    use vf_web::app::VfWebApp;
+    use vf_web::state::{ClientIntent, ConnectionStatus, SubmitKind};
+
+    use super::{FenceScope, LiveTransport, TransportEvent};
+
+    struct LoopbackHarness {
+        seq: u64,
+        next_node_id: i64,
+        nodes: Vec<Node>,
+        subscribers: Vec<TcpStream>,
+        commands: Vec<Value>,
+        sse_connects: usize,
+        tree_previews: usize,
+        last_event_ids: Vec<String>,
+        drop_first_sse: bool,
+    }
+
+    impl LoopbackHarness {
+        fn new(drop_first_sse: bool) -> Self {
+            Self { seq: 1, next_node_id: 10, nodes: Vec::new(), subscribers: Vec::new(), commands: Vec::new(), sse_connects: 0, tree_previews: 0, last_event_ids: Vec::new(), drop_first_sse }
+        }
+
+        fn path_snapshot_json(&self, sid: &str, bid: &str) -> String {
+            json!({
+                "addr": { "session": sid, "branch": bid },
+                "title": "Sync Test",
+                "head": self.nodes.last().map(|n| n.id),
+                "rev": 1,
+                "last_seq": self.seq,
+                "nodes": self.nodes,
+                "run": null,
+            }).to_string()
+        }
+
+        fn team_snapshot_json(&self) -> String {
+            json!({ "team": 7, "lead": "sess-1", "last_seq": 1 }).to_string()
+        }
+
+        fn broadcast(&mut self, ev: ServerEvent) -> u64 {
+            self.seq += 1;
+            let seq = self.seq;
+            let env = Envelope { addr: SessionAddr { session: "sess-1".to_owned(), branch: "main".to_owned() }, run: None, seq: Some(seq), ev };
+            let Ok(payload) = serde_json::to_string(&env) else { return seq };
+            let frame = format!("id: {seq}\ndata: {payload}\n\n");
+            let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+            self.subscribers.retain_mut(|s| s.write_all(chunk.as_bytes()).is_ok() && s.flush().is_ok());
+            seq
+        }
+    }
+
+    fn spawn_loopback_harness(drop_first_sse: bool) -> (String, Arc<Mutex<LoopbackHarness>>) {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { panic!("bind loopback") };
+        let Ok(addr) = listener.local_addr() else { panic!("local addr") };
+        let state = Arc::new(Mutex::new(LoopbackHarness::new(drop_first_sse)));
+        let st_c = Arc::clone(&state);
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(stream) = incoming else { break };
+                let st = Arc::clone(&st_c);
+                thread::spawn(move || handle_conn(stream, st));
+            }
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 { return; }
+        let mut parts = req_line.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let (mut content_len, mut last_event_id) = (0usize, None::<String>);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() { break; }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") { content_len = v.trim().parse().unwrap_or(0); }
+                if k.eq_ignore_ascii_case("last-event-id") { last_event_id = Some(v.trim().to_owned()); }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body).is_err() { return; }
+        let mut sock = reader.into_inner();
+        let send_json = |s: &mut TcpStream, j: &str| {
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{j}", j.len());
+            let _ = s.write_all(resp.as_bytes());
+        };
+
+        if method == "GET" && path == "/v1/sessions/sess-1/branches/main" {
+            let j = state.lock().map(|s| s.path_snapshot_json("sess-1", "main")).unwrap_or_default();
+            send_json(&mut sock, &j);
+            return;
+        }
+        if method == "GET" && path == "/v1/teams/7" {
+            let j = state.lock().map(|s| s.team_snapshot_json()).unwrap_or_default();
+            send_json(&mut sock, &j);
+            return;
+        }
+        if method == "GET" && path.starts_with("/v1/sessions/sess-1/tree?branch=") {
+            let nodes = state.lock().map(|s| s.nodes.clone()).unwrap_or_default();
+            let head = nodes.last().map(|n| n.id);
+            let tree_nodes: Vec<vf_harness_proto::tree::TreeTurnNode> = nodes.iter().map(|n| vf_harness_proto::tree::TreeTurnNode {
+                kind: n.kind, turn_node_id: n.id, tip_node_id: n.id, parent_node_id: n.parent_id, user_parent_node_id: None,
+                depth: 0, branch_ids: vec!["main".to_owned()], is_detached_tip: false, on_active_path: true, bookmark_label: None,
+                prompt_preview: n.body.clone(), last_reply_node_id: None, reply_preview: String::new(), tool_names: Vec::new(),
+                changed_files: Vec::new(), steps: 0, tokens_out: 0, duration_ms: 0, has_compaction: false, has_file_checkpoint: false,
+                created_ms: n.created_ms, items: Vec::new(),
+            }).collect();
+            let view = vf_harness_proto::tree::SessionTreeView {
+                session_uid: "sess-1".to_owned(), active_branch: "main".to_owned(), active_head_node_id: head, tree_rev: 1,
+                branches: vec![vf_harness_proto::tree::Branch { id: "main".to_owned(), session_uid: "sess-1".to_owned(), name: "main".to_owned(), head_node_id: head, rev: 1, updated_ms: 1000 }],
+                total_nodes: tree_nodes.len() as u64, nodes: tree_nodes, truncated: false,
+            };
+            let j = serde_json::to_string(&view).unwrap_or_default();
+            send_json(&mut sock, &j);
+            return;
+        }
+        if method == "GET" && path.starts_with("/v1/sessions/sess-1/tree/preview") {
+            if let Ok(mut g) = state.lock() { g.tree_previews += 1; }
+            let preview = vf_harness_proto::tree::TreeNavigatePreview {
+                target_node_id: 10, effective_head_node_id: Some(10), lca_node_id: Some(10),
+                leaves_turns: 0, leaves_has_reply: false, joins_other_line: false,
+                restore_files: 0, conflicted_files: 0, other_line_modified_files: false, running_jobs: 0,
+            };
+            let j = serde_json::to_string(&preview).unwrap_or_default();
+            send_json(&mut sock, &j);
+            return;
+        }
+        if method == "POST" && path.starts_with("/v1/sessions/sess-1/tree/navigate") {
+            let snap: Value = state.lock().ok().and_then(|s| serde_json::from_str(&s.path_snapshot_json("sess-1", "fork-1")).ok()).unwrap_or(Value::Null);
+            let j = json!({ "branch_id": "fork-1", "head_node_id": 10, "abandoned_turns": 0, "snapshot": snap }).to_string();
+            send_json(&mut sock, &j);
+            return;
+        }
+        if method == "GET" && (path.starts_with("/v1/sessions/sess-1/branches/main/events") || path.starts_with("/v1/sessions/sess-1/branches/fork-1/events") || path.starts_with("/v1/teams/7/events")) {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if let Ok(mut g) = state.lock() {
+                g.sse_connects += 1;
+                if let Some(id) = last_event_id { g.last_event_ids.push(id); }
+                if sock.write_all(head.as_bytes()).is_err() { return; }
+                if g.drop_first_sse && g.sse_connects == 1 {
+                    let f = "id: 5\n: ping\n\n";
+                    let chunk = format!("{:x}\r\n{f}\r\n0\r\n\r\n", f.len());
+                    let _ = sock.write_all(chunk.as_bytes());
+                    let _ = sock.flush();
+                    return;
+                }
+                let _ = sock.write_all(b"b\r\n: connected\n\r\n");
+                let _ = sock.flush();
+                if path.starts_with("/v1/sessions/") { g.subscribers.push(sock); }
+            }
+            return;
+        }
+        if method == "POST" && path == "/v1/commands" {
+            let cmd: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let ty = cmd.get("type").and_then(Value::as_str).unwrap_or("");
+            let reply = if let Ok(mut g) = state.lock() {
+                g.commands.push(cmd.clone());
+                if ty == "prompt" {
+                    let nid = g.next_node_id;
+                    g.next_node_id += 1;
+                    let text = cmd.get("content").and_then(Value::as_array).and_then(|a| a.first()).and_then(|p| p.get("text")).and_then(Value::as_str).unwrap_or("").to_owned();
+                    let node = Node { id: nid, session_uid: "sess-1".to_owned(), parent_id: g.nodes.last().map(|n| n.id), gen_id: None, kind: NodeKind::User, call_node_id: None, call_id: None, body: text, body_bytes: None, body_truncated: false, meta: None, blobs: Vec::new(), created_ms: 2000 };
+                    g.nodes.push(node.clone());
+                    let seq = g.broadcast(ServerEvent::NodeCommitted { session_uid: "sess-1".to_owned(), branch_id: "main".to_owned(), node });
+                    json!({ "status": "accepted", "run": 1, "seq": seq }).to_string()
+                } else { json!({ "status": "accepted" }).to_string() }
+            } else { json!({ "status": "rejected" }).to_string() };
+            send_json(&mut sock, &reply);
+            return;
+        }
+        send_json(&mut sock, "{}");
+    }
+
+    fn pump_until<F>(rx: &mpsc::Receiver<TransportEvent>, transport: &mut LiveTransport, app: &mut VfWebApp, mut done: F)
+    where F: FnMut(&VfWebApp, &LiveTransport) -> bool {
+        for _ in 0..96 {
+            if done(app, transport) { return; }
+            let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("timed out waiting for transport event") };
+            transport.handle_event(app, ev);
+        }
+        assert!(done(app, transport), "condition not met after pumping events");
+    }
+
+    #[test]
+    fn dual_clients_sync_prompt_and_approval_bidirectional_over_http_sse() {
+        let (base_url, harness) = spawn_loopback_harness(false);
+        let ((tx_a, rx_a), (tx_b, rx_b)) = (mpsc::channel(), mpsc::channel());
+        let mut client_a = LiveTransport::new(base_url.clone(), None, None, Arc::new(move |ev| { let _ = tx_a.send(ev); }));
+        let mut client_b = LiveTransport::new(base_url, None, None, Arc::new(move |ev| { let _ = tx_b.send(ev); }));
+        let (mut app_a, mut app_b) = (VfWebApp::new(ThemeMode::Light, false), VfWebApp::new(ThemeMode::Light, false));
+
+        client_a.open_branch(&mut app_a, "sess-1", "main");
+        client_b.open_branch(&mut app_b, "sess-1", "main");
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
+
+        client_a.execute_intents(&mut app_a, vec![ClientIntent::Submit {
+            session_uid: "sess-1".to_owned(), branch_id: "main".to_owned(), submit: SubmitKind::Prompt,
+            turn_key: "turn-a".to_owned(), head_node_id: None, text: "hello from A".to_owned(), attachment_blobs: Vec::new(), op_id: "op-a-1".to_owned(),
+        }]);
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| a.state.last_seq >= 2 && a.state.nodes.contains_key(&10));
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| a.state.last_seq >= 2 && a.state.nodes.contains_key(&10));
+        assert_eq!(app_a.state.last_seq, app_b.state.last_seq);
+
+        client_b.execute_intents(&mut app_b, vec![
+            ClientIntent::Submit {
+                session_uid: "sess-1".to_owned(), branch_id: "main".to_owned(), submit: SubmitKind::Prompt,
+                turn_key: "turn-b".to_owned(), head_node_id: Some(10), text: "reply from B".to_owned(), attachment_blobs: Vec::new(), op_id: "op-b-1".to_owned(),
+            },
+            ClientIntent::ResolveApproval { approval: ApprovalId { call_node_id: 10, fingerprint: "fp-1".to_owned() }, decision: ApprovalDecision::Allow },
+            ClientIntent::TeamPost { op_id: "op-team-1".to_owned(), team_id: 7, targets: vec!["lead".to_owned()], body: "sync check".to_owned(), reply_to: None, needs_reply: false, selected_ids: Vec::new() },
+        ]);
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| {
+            let n = harness.lock().map_or(0, |g| g.commands.len());
+            a.state.last_seq >= 3 && a.state.nodes.contains_key(&11) && n >= 4
+        });
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| a.state.last_seq >= 3 && a.state.nodes.contains_key(&11));
+        assert_eq!(app_a.state.last_seq, app_b.state.last_seq);
+        assert!(harness.lock().is_ok_and(|g| g.commands.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("resolve"))));
+        assert!(harness.lock().is_ok_and(|g| g.commands.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("post"))));
+
+        let g = client_a.address_generation();
+        assert!(client_a.check_fence(&app_a, g, &FenceScope::Generation));
+        assert!(!client_a.check_fence(&app_a, g.saturating_sub(1), &FenceScope::Generation));
+        assert!(client_a.check_fence(&app_a, g, &FenceScope::Branch { session_uid: "sess-1".to_owned(), branch_id: "main".to_owned() }));
+        assert!(!client_a.check_fence(&app_a, g, &FenceScope::Branch { session_uid: "sess-1".to_owned(), branch_id: "other".to_owned() }));
+        client_a.shutdown();
+        client_b.shutdown();
+    }
+
+    #[test]
+    fn open_team_keeps_team_state_after_lead_snapshot_loads() {
+        let (base_url, _) = spawn_loopback_harness(false);
+        let (tx, rx) = mpsc::channel();
+        let mut client = LiveTransport::new(base_url, None, None, Arc::new(move |ev| { let _ = tx.send(ev); }));
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        client.open_team(&mut app, 7);
+        pump_until(&rx, &mut client, &mut app, |a, t| !t.is_address_loading() && a.active_team_id() == Some(7));
+        assert!(app.team.is_some());
+        assert_eq!(app.state.session.as_ref().map(|s| s.uid.as_str()), Some("sess-1"));
+        client.shutdown();
+    }
+
+    #[test]
+    fn sse_reconnects_with_last_event_id_after_eof() {
+        let (base_url, harness) = spawn_loopback_harness(true);
+        let (tx, rx) = mpsc::channel();
+        let mut client = LiveTransport::new(base_url, None, None, Arc::new(move |ev| { let _ = tx.send(ev); }));
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        client.open_branch(&mut app, "sess-1", "main");
+        pump_until(&rx, &mut client, &mut app, |_, _| {
+            harness.lock().is_ok_and(|g| g.sse_connects >= 2 && g.last_event_ids.iter().any(|id| id == "5"))
+        });
+        client.shutdown();
+    }
+
+    #[test]
+    fn session_tree_navigation_updates_generation_and_resubscribes_sse() {
+        let (base_url, harness) = spawn_loopback_harness(false);
+        if let Ok(mut g) = harness.lock() {
+            g.nodes.push(Node { id: 10, session_uid: "sess-1".to_owned(), parent_id: None, gen_id: None, kind: NodeKind::User, call_node_id: None, call_id: None, body: "initial turn".to_owned(), body_bytes: None, body_truncated: false, meta: None, blobs: Vec::new(), created_ms: 1000 });
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut client = LiveTransport::new(base_url, None, None, Arc::new(move |ev| { let _ = tx.send(ev); }));
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        client.open_branch(&mut app, "sess-1", "main");
+        pump_until(&rx, &mut client, &mut app, |a, _| matches!(a.state.connection, ConnectionStatus::Connected));
+        let gen_before = client.address_generation();
+        let connects_before = harness.lock().map_or(0, |g| g.sse_connects);
+
+        let (_, open_intents) = app.route_key_down_with_repeat(true, false, false, true, "t".to_owned(), false, "sess-1", "main");
+        assert!(open_intents.iter().any(|i| matches!(i, ClientIntent::SessionTree { .. })));
+        client.execute_intents(&mut app, open_intents);
+        pump_until(&rx, &mut client, &mut app, |_, _| harness.lock().is_ok_and(|g| g.tree_previews >= 1));
+        if let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) { client.handle_event(&mut app, ev); }
+
+        let (_, commit_intents) = app.route_key_down_with_repeat(false, false, false, false, "Enter".to_owned(), false, "sess-1", "main");
+        client.execute_intents(&mut app, commit_intents);
+        pump_until(&rx, &mut client, &mut app, |a, t| {
+            t.address_generation() > gen_before
+                && a.state.active_branch_id() == Some("fork-1")
+                && harness.lock().is_ok_and(|g| g.sse_connects > connects_before)
+        });
+        client.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_harness_daemon_dual_clients_sync_over_http_sse() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let Some(bin) = std::env::var_os("VESPERFORGE_HARNESS_BIN").map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+            return;
+        };
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let data_dir = std::env::temp_dir().join(format!("vf-real-daemon-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = crate::endpoint::EndpointConfig { connect: None, data_dir: Some(data_dir.clone()), token_env: crate::endpoint::DEFAULT_TOKEN_ENV.to_owned() };
+        assert!(bin.is_file());
+        let Ok(resolved) = crate::endpoint::resolve_or_spawn_endpoint(&cfg) else { panic!("failed to spawn real harness daemon") };
+        let Ok(Some(info)) = crate::endpoint::discover_active_serve(&data_dir) else { panic!("expected active serve.json") };
+        assert_eq!(info.write_lock_protocol, crate::endpoint::WRITE_LOCK_PROTOCOL);
+        if let Ok(meta) = std::fs::metadata(data_dir.join("locks").join("serve.json")) {
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        }
+
+        struct DaemonGuard { pid: u32, dir: std::path::PathBuf }
+        impl Drop for DaemonGuard {
+            fn drop(&mut self) {
+                if self.pid > 1 {
+                    unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM); }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _guard = DaemonGuard { pid: info.pid, dir: data_dir };
+
+        let ((tx_a, rx_a), (tx_b, rx_b)) = (mpsc::channel(), mpsc::channel());
+        let mut client_a = LiveTransport::new(resolved.base_url.clone(), resolved.bearer_token.clone(), None, Arc::new(move |ev| { let _ = tx_a.send(ev); }));
+        let mut client_b = LiveTransport::new(resolved.base_url, resolved.bearer_token, None, Arc::new(move |ev| { let _ = tx_b.send(ev); }));
+        let (mut app_a, mut app_b) = (VfWebApp::new(ThemeMode::Light, false), VfWebApp::new(ThemeMode::Light, false));
+
+        client_a.boot(&mut app_a, Some("/tmp"));
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| {
+            a.state.session.is_some() && matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        let sid = app_a.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
+        assert!(!sid.is_empty());
+
+        client_b.open_branch(&mut app_b, &sid, "main");
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| {
+            a.state.session.as_ref().is_some_and(|s| s.uid == sid) && matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        let seq_before = app_b.state.last_seq;
+
+        client_a.execute_intents(&mut app_a, vec![ClientIntent::SetContextConfig {
+            session_uid: sid.clone(),
+            branch_id: "main".to_owned(),
+            limits: vf_web::state::PathContextLimits::default(),
+            op_id: "op-real-sync-1".to_owned(),
+        }]);
+        pump_until(&rx_b, &mut client_b, &mut app_b, |a, _| a.state.last_seq > seq_before);
+        pump_until(&rx_a, &mut client_a, &mut app_a, |a, _| a.state.last_seq >= app_b.state.last_seq);
+        assert_eq!(app_a.state.last_seq, app_b.state.last_seq);
+
+        client_a.shutdown();
+        client_b.shutdown();
+    }
+}

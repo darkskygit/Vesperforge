@@ -742,7 +742,7 @@ pub struct VfWebApp {
     native_text_input: bool,
     #[cfg(feature = "visual-fixture")]
     fixture_wall_ms: Option<u64>,
-    pub(crate) plugin_offline_since_ms: Option<u64>,
+    pub plugin_offline_since_ms: Option<u64>,
     pub(crate) draft_store: crate::draft_store::DraftStore,
     /// The prompt history item the composer shows, as `(session, branch, index)`.
     pub(crate) recall: Option<(String, String, usize)>,
@@ -912,11 +912,8 @@ const UNDO_TOAST_MS: u64 = 6_000;
 /// How long `Mod+Z` can undo the last diff revert.
 const DIFF_UNDO_TTL_MS: u64 = 60_000;
 
-#[cfg(any(target_arch = "wasm32", test))]
 const EVENT_NEEDS_RENDER: u32 = 1;
-#[cfg(any(target_arch = "wasm32", test))]
 const EVENT_REFRESH_DIFF: u32 = 1 << 1;
-#[cfg(any(target_arch = "wasm32", test))]
 const EVENT_SURFACE_DOC_PATCH: u32 = 1 << 2;
 
 impl VfWebApp {
@@ -1809,7 +1806,11 @@ impl VfWebApp {
         self.motion_event_ms = None;
     }
 
-    pub(crate) fn snap_surface_motion(&mut self) {
+    pub fn take_frame_intents(&mut self) -> Vec<ClientIntent> {
+        std::mem::take(&mut self.frame_intents)
+    }
+
+    pub fn snap_surface_motion(&mut self) {
         self.motion_cause = MotionCause::Epistemic;
         self.motion_event_ms = None;
         self.presence.snap_all();
@@ -2530,8 +2531,7 @@ impl VfWebApp {
             && self.state.active_branch_id() == Some(branch_id)
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn ingest_wire_event(&mut self, env: vf_harness_proto::events::Envelope) -> u32 {
+    pub fn ingest_wire_event(&mut self, env: vf_harness_proto::events::Envelope) -> u32 {
         use vf_harness_proto::events::ServerEvent;
         use vf_harness_proto::tree::ExecStatus;
 

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use super::{acp, cli};
 
 const SOCKET: &str = "daemon.sock";
 const SOCKET_POINTER: &str = "daemon.sock.path";
+const SERVE_INFO: &str = "serve.json";
 const HELLO_LIMIT: usize = 512 * 1024;
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -135,10 +137,21 @@ enum RunFrame {
     Cancel { code: u8 },
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ServeInfo {
+    pid: u32,
+    listen_url: String,
+    bind_addr: String,
+    auth_required: bool,
+    write_lock_protocol: i64,
+}
+
 pub struct Daemon {
     listener: UnixListener,
+    locks_dir: PathBuf,
     path: PathBuf,
     pointer: Option<PathBuf>,
+    serve_info_path: Option<PathBuf>,
     _fallback_dir: Option<SocketDir>,
     _lock: FileLock,
 }
@@ -164,8 +177,10 @@ impl Daemon {
             publish_socket_pointer(&locks, &pointer, &path)?;
             return Ok(Self {
                 listener,
+                locks_dir: locks,
                 path,
                 pointer: Some(pointer),
+                serve_info_path: None,
                 _fallback_dir: Some(dir),
                 _lock: lock,
             });
@@ -185,11 +200,46 @@ impl Daemon {
         let _ = fs::remove_dir_all(staging);
         Ok(Self {
             listener: bound?,
+            locks_dir: locks,
             path,
             pointer: None,
+            serve_info_path: None,
             _fallback_dir: None,
             _lock: lock,
         })
+    }
+
+    pub fn publish_http(&mut self, bound_addr: SocketAddr, auth_required: bool) -> io::Result<()> {
+        let listen_url = normalize_listen_url(bound_addr);
+        let info = ServeInfo {
+            pid: std::process::id(),
+            listen_url,
+            bind_addr: bound_addr.to_string(),
+            auth_required,
+            write_lock_protocol: WRITE_LOCK_PROTOCOL,
+        };
+        let payload = serde_json::to_vec(&info)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        let target = self.locks_dir.join(SERVE_INFO);
+        let temp = self
+            .locks_dir
+            .join(format!(".serve-{}.json", Uuid::new_v4().simple()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(&payload)?;
+            fs::rename(&temp, &target)
+        })();
+        if result.is_err() {
+            let _ = unlink(&temp);
+            return result;
+        }
+        self.serve_info_path = Some(target);
+        Ok(())
     }
 
     pub async fn accept(
@@ -229,6 +279,11 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Some(serve_info) = &self.serve_info_path
+            && let Err(err) = unlink(serve_info)
+        {
+            eprintln!("vesperforge-harness serve: remove serve info: {err}");
+        }
         if let Some(pointer) = &self.pointer
             && let Err(err) = unlink(pointer)
         {
@@ -237,6 +292,17 @@ impl Drop for Daemon {
         if let Err(err) = unlink(&self.path) {
             eprintln!("vesperforge-harness serve: remove daemon socket: {err}");
         }
+    }
+}
+
+fn normalize_listen_url(bound_addr: SocketAddr) -> String {
+    if bound_addr.ip().is_unspecified() {
+        match bound_addr {
+            SocketAddr::V4(v4) => format!("http://127.0.0.1:{}", v4.port()),
+            SocketAddr::V6(v6) => format!("http://[::1]:{}", v6.port()),
+        }
+    } else {
+        format!("http://{bound_addr}")
     }
 }
 
@@ -766,5 +832,36 @@ mod tests {
                 ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[tokio::test]
+    async fn publish_http_writes_atomic_serve_json_normalizes_unspecified_and_cleans_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let locks = data_dir.join("locks");
+        fs::create_dir_all(&locks).unwrap();
+        let mut daemon = Daemon::bind(data_dir).unwrap();
+        let serve_path = locks.join(SERVE_INFO);
+
+        let cases = [
+            ("0.0.0.0:7878", false, "http://127.0.0.1:7878"),
+            ("[::]:7879", true, "http://[::1]:7879"),
+            ("127.0.0.1:8080", false, "http://127.0.0.1:8080"),
+        ];
+        for (raw_addr, auth_required, expected_url) in cases {
+            let addr: SocketAddr = raw_addr.parse().unwrap();
+            daemon.publish_http(addr, auth_required).unwrap();
+            assert_eq!(fs::metadata(&serve_path).unwrap().mode() & 0o777, 0o600);
+            let parsed: ServeInfo =
+                serde_json::from_slice(&fs::read(&serve_path).unwrap()).unwrap();
+            assert_eq!(parsed.pid, std::process::id());
+            assert_eq!(parsed.listen_url, expected_url);
+            assert_eq!(parsed.bind_addr, addr.to_string());
+            assert_eq!(parsed.auth_required, auth_required);
+            assert_eq!(parsed.write_lock_protocol, WRITE_LOCK_PROTOCOL);
+        }
+
+        drop(daemon);
+        assert!(!serve_path.exists());
     }
 }

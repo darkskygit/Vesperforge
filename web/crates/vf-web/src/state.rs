@@ -976,9 +976,8 @@ pub struct ContextProbeFence {
     pub model: Option<String>,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl ClientIntent {
-    pub(crate) fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
+    pub fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
         use vf_harness_proto::events::{ContentPart, HostAction, KernelCommand};
         use vf_harness_proto::tree::OpId;
 

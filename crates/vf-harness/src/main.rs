@@ -651,6 +651,7 @@ fn serve(args: Args) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let auth_required = token.is_some();
             // The policy checks the address the socket really got, after name resolution. A refused
             // listener is dropped before it accepts a connection.
             let app = listener
@@ -673,13 +674,17 @@ fn serve(args: Args) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let daemon = match Daemon::bind(&data_dir) {
+            let mut daemon = match Daemon::bind(&data_dir) {
                 Ok(daemon) => daemon,
                 Err(err) => {
                     eprintln!("vesperforge-harness serve: daemon: {err}");
                     return ExitCode::FAILURE;
                 }
             };
+            if let Err(err) = daemon.publish_http(addr, auth_required) {
+                eprintln!("vesperforge-harness serve: publish serve info: {err}");
+                return ExitCode::FAILURE;
+            }
             if let Err(error) = kernel.ensure_global_plugins().await {
                 eprintln!("vesperforge-harness: load global plugins: {error}");
             }

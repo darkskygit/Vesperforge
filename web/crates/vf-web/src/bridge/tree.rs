@@ -35,7 +35,6 @@ pub enum Completion {
     UndoReview { record: i64 },
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Deserialize)]
 pub(crate) struct NavigationResponse {
     #[serde(flatten)]

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,14 +18,76 @@ use vf_web::state::InputModality;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 use crate::core_text::CoreTextMeasurer;
+use crate::endpoint::{DEFAULT_TOKEN_ENV, EndpointConfig, resolve_or_spawn_endpoint};
 use crate::headless::HeadlessSurface;
+use crate::live_transport::{LiveTransport, TransportEvent};
 use crate::renderer::MetalRenderer;
+use crate::storage::ui_state_path_for_data_dir;
 use crate::transport::{IntentSink, NoopIntentSink};
+
+/// Custom user events that wake the winit runloop without polling timers.
+#[derive(Debug)]
+enum DesktopEvent {
+    Transport(TransportEvent),
+}
+
+enum ActiveTransport {
+    Offline(NoopIntentSink),
+    Live(LiveTransport),
+}
+
+impl ActiveTransport {
+    fn execute(&mut self, app: &mut VfWebApp, intents: Vec<vf_web::state::ClientIntent>) {
+        match self {
+            Self::Offline(sink) => sink.execute(app, intents),
+            Self::Live(live) => live.execute(app, intents),
+        }
+    }
+
+    fn boot_if_live(&mut self, app: &mut VfWebApp) {
+        if let Self::Live(live) = self {
+            live.boot(app, None);
+        }
+    }
+
+    fn handle_event(&mut self, app: &mut VfWebApp, event: TransportEvent) -> bool {
+        match self {
+            Self::Offline(_) => false,
+            Self::Live(live) => live.handle_event(app, event),
+        }
+    }
+
+    fn poll_turn_detail(&mut self, app: &mut VfWebApp) {
+        if let Self::Live(live) = self {
+            live.poll_turn_detail(app);
+        }
+    }
+
+    fn save_window_size(&mut self, width: u32, height: u32) {
+        if let Self::Live(live) = self {
+            live.save_window_size(width, height);
+        }
+    }
+
+    fn ui_state(&self) -> Option<&crate::storage::DesktopUiState> {
+        match self {
+            Self::Offline(_) => None,
+            Self::Live(live) => Some(live.ui_state()),
+        }
+    }
+
+    fn flush_and_shutdown(&mut self, app: &mut VfWebApp) {
+        if let Self::Live(live) = self {
+            live.flush_drafts(app, true);
+            live.shutdown();
+        }
+    }
+}
 
 /// Next runloop scheduling action derived from `RenderedAppFrame.next_timer_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,9 +139,14 @@ enum ThemeSelection {
 
 struct WindowConfig {
     demo: Option<String>,
+    connect: Option<String>,
+    data_dir: Option<PathBuf>,
+    token_env: String,
     theme: ThemeSelection,
+    theme_explicit: bool,
     width: u32,
     height: u32,
+    size_explicit: bool,
 }
 
 fn parse_size(raw: &str) -> Result<(u32, u32), String> {
@@ -96,9 +164,14 @@ fn parse_size(raw: &str) -> Result<(u32, u32), String> {
 fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
     let mut cfg = WindowConfig {
         demo: None,
+        connect: None,
+        data_dir: None,
+        token_env: DEFAULT_TOKEN_ENV.to_owned(),
         theme: ThemeSelection::System,
+        theme_explicit: false,
         width: 1440,
         height: 900,
+        size_explicit: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -110,8 +183,36 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
                     .ok_or_else(|| "missing scene name after --demo".to_owned())?;
                 cfg.demo = Some(scene.clone());
             }
+            Some("--connect") => {
+                i += 1;
+                let url = args
+                    .get(i)
+                    .ok_or_else(|| "missing URL after --connect".to_owned())?;
+                cfg.connect = Some(crate::endpoint::validate_connect_url(url)?);
+            }
+            Some("--data-dir") => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing path after --data-dir".to_owned())?;
+                cfg.data_dir = Some(PathBuf::from(raw));
+            }
+            Some("--token-env") => {
+                i += 1;
+                let var = args
+                    .get(i)
+                    .ok_or_else(|| "missing env var name after --token-env".to_owned())?;
+                if var.is_empty() {
+                    return Err("--token-env requires a non-empty variable name".to_owned());
+                }
+                cfg.token_env = var.clone();
+            }
+            Some("--token") => {
+                return Err("plaintext --token is not supported, use --token-env <VAR>".to_owned());
+            }
             Some("--theme") => {
                 i += 1;
+                cfg.theme_explicit = true;
                 cfg.theme = match args.get(i).map(String::as_str) {
                     Some("light") => ThemeSelection::Light,
                     Some("dark") => ThemeSelection::Dark,
@@ -129,6 +230,7 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
                 let (w, h) = parse_size(raw)?;
                 cfg.width = w;
                 cfg.height = h;
+                cfg.size_explicit = true;
             }
             Some(other) => return Err(format!("unknown argument: {other}")),
             None => {}
@@ -142,11 +244,14 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
     Ok(cfg)
 }
 
-/// Launches the native 120Hz `CAMetalLayer` desktop window for either a demo scene or default app.
+/// Launches the native 120Hz `CAMetalLayer` desktop window for either a demo scene or live harness.
 pub fn run_window_cli(args: &[String]) -> Result<(), String> {
     let cfg = parse_window_config(args)?;
-    let event_loop = EventLoop::new().map_err(|e| format!("event loop failed: {e}"))?;
-    let mut handler = DesktopApp::new(cfg)?;
+    let event_loop = EventLoop::<DesktopEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("event loop failed: {e}"))?;
+    let proxy = event_loop.create_proxy();
+    let mut handler = DesktopApp::new(cfg, proxy)?;
     event_loop
         .run_app(&mut handler)
         .map_err(|e| format!("event loop error: {e}"))?;
@@ -192,7 +297,7 @@ struct DesktopApp {
     renderer: MetalRenderer,
     measurer: Rc<CoreTextMeasurer>,
     app: VfWebApp,
-    intent_sink: Box<dyn IntentSink>,
+    transport: ActiveTransport,
     dark: bool,
     start_instant: Instant,
     base_now_ms: u64,
@@ -209,9 +314,47 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(cfg: WindowConfig) -> Result<Self, String> {
+    fn new(mut cfg: WindowConfig, proxy: EventLoopProxy<DesktopEvent>) -> Result<Self, String> {
         let renderer = MetalRenderer::new()?;
         let measurer = Rc::new(CoreTextMeasurer::new());
+        let transport = if cfg.demo.is_some() {
+            ActiveTransport::Offline(NoopIntentSink)
+        } else {
+            let endpoint_cfg = EndpointConfig {
+                connect: cfg.connect.clone(),
+                data_dir: cfg.data_dir.clone(),
+                token_env: cfg.token_env.clone(),
+            };
+            let resolved = resolve_or_spawn_endpoint(&endpoint_cfg)?;
+            let notify = Arc::new(move |ev: TransportEvent| {
+                let _ = proxy.send_event(DesktopEvent::Transport(ev));
+            });
+            ActiveTransport::Live(LiveTransport::new(
+                resolved.base_url,
+                resolved.bearer_token,
+                ui_state_path_for_data_dir(cfg.data_dir.as_deref()),
+                notify,
+            ))
+        };
+        if let Some(saved) = transport.ui_state() {
+            if !cfg.theme_explicit
+                && let Some(pref) = saved.theme_preference.as_deref()
+            {
+                cfg.theme = match pref {
+                    "light" => ThemeSelection::Light,
+                    "dark" => ThemeSelection::Dark,
+                    _ => ThemeSelection::System,
+                };
+            }
+            if !cfg.size_explicit
+                && let Some((w, h)) = saved.window_size
+                && w > 0
+                && h > 0
+            {
+                cfg.width = w;
+                cfg.height = h;
+            }
+        }
         let dark = matches!(cfg.theme, ThemeSelection::Dark);
         let mode = if dark {
             ThemeMode::Dark
@@ -233,7 +376,7 @@ impl DesktopApp {
             renderer,
             measurer,
             app,
-            intent_sink: Box::new(NoopIntentSink),
+            transport,
             dark,
             start_instant: Instant::now(),
             base_now_ms: 1000,
@@ -335,8 +478,9 @@ impl DesktopApp {
         self.sync_clocks();
         let frame = self.app.render_frame(logical_w, logical_h, dpr);
         if !frame.intents.is_empty() {
-            self.intent_sink.execute(frame.intents.clone());
+            self.transport.execute(&mut self.app, frame.intents.clone());
         }
+        self.transport.poll_turn_detail(&mut self.app);
         self.last_hit_regions = frame.scene.hit_regions.clone();
         let schedule = FrameSchedule::plan(frame.next_timer_ms);
         self.next_deadline = match schedule.action {
@@ -428,7 +572,17 @@ fn map_key_name(key: &Key) -> Option<String> {
     }
 }
 
-impl ApplicationHandler for DesktopApp {
+impl ApplicationHandler<DesktopEvent> for DesktopApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: DesktopEvent) {
+        match event {
+            DesktopEvent::Transport(ev) => {
+                if self.transport.handle_event(&mut self.app, ev) {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -493,6 +647,7 @@ impl ApplicationHandler for DesktopApp {
         }
         self.window = Some(window);
         self.layer = Some(layer);
+        self.transport.boot_if_live(&mut self.app);
         self.dirty = true;
     }
 
@@ -507,9 +662,15 @@ impl ApplicationHandler for DesktopApp {
             .as_ref()
             .map_or(1.0, |w| w.scale_factor().max(1.0) as f32);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.transport.flush_and_shutdown(&mut self.app);
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 self.configure_layer_size(new_size, f64::from(dpr));
+                let logical_w = (new_size.width as f32 / dpr).round().max(1.0) as u32;
+                let logical_h = (new_size.height as f32 / dpr).round().max(1.0) as u32;
+                self.transport.save_window_size(logical_w, logical_h);
                 self.renderer.invalidate_content_cache();
                 self.has_presented = false;
                 self.render_now(true);
@@ -534,13 +695,13 @@ impl ApplicationHandler for DesktopApp {
                 let y = position.y as f32 / dpr;
                 self.cursor = (x, y);
                 let intents = self.app.dispatch_ui_event(UiEvent::PointerMove { x, y });
-                self.intent_sink.execute(intents);
+                self.transport.execute(&mut self.app, intents);
                 self.update_cursor(x, y);
                 self.dirty = true;
             }
             WindowEvent::CursorLeft { .. } => {
                 let intents = self.app.dispatch_ui_event(UiEvent::PointerLeave);
-                self.intent_sink.execute(intents);
+                self.transport.execute(&mut self.app, intents);
                 self.dirty = true;
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -570,7 +731,7 @@ impl ApplicationHandler for DesktopApp {
                         self.app.dispatch_ui_event(UiEvent::PointerUp { x, y })
                     }
                 };
-                self.intent_sink.execute(intents);
+                self.transport.execute(&mut self.app, intents);
                 self.dirty = true;
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -592,7 +753,7 @@ impl ApplicationHandler for DesktopApp {
                     },
                 };
                 let intents = self.app.dispatch_ui_event(ev);
-                self.intent_sink.execute(intents);
+                self.transport.execute(&mut self.app, intents);
                 self.dirty = true;
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -602,6 +763,22 @@ impl ApplicationHandler for DesktopApp {
                 if event.state == ElementState::Pressed
                     && let Some(key_name) = map_key_name(&event.logical_key)
                 {
+                    let (sid, bid) = if let Some(team) = &self.app.team {
+                        (team.snapshot.lead.clone(), "main".to_owned())
+                    } else {
+                        (
+                            self.app
+                                .state
+                                .session
+                                .as_ref()
+                                .map_or_else(String::new, |s| s.uid.clone()),
+                            self.app
+                                .state
+                                .active_branch_id()
+                                .unwrap_or("main")
+                                .to_owned(),
+                        )
+                    };
                     let (_, intents) = self.app.route_key_down_with_repeat(
                         self.modifiers.super_key(),
                         self.modifiers.control_key(),
@@ -609,10 +786,10 @@ impl ApplicationHandler for DesktopApp {
                         self.modifiers.shift_key(),
                         key_name,
                         event.repeat,
-                        "",
-                        "",
+                        &sid,
+                        &bid,
                     );
-                    self.intent_sink.execute(intents);
+                    self.transport.execute(&mut self.app, intents);
                     self.dirty = true;
                 }
             }
@@ -758,7 +935,39 @@ mod tests {
     use vf_gpui::input::CursorKind;
     use winit::window::CursorIcon;
 
-    use super::{FrameSchedule, ScheduleAction, cursor_icon};
+    use super::{FrameSchedule, ScheduleAction, cursor_icon, parse_window_config};
+
+    #[test]
+    fn parse_window_config_supports_connect_data_dir_and_rejects_plaintext_token() {
+        let args: Vec<String> = [
+            "--connect",
+            "http://127.0.0.1:7878/",
+            "--data-dir",
+            "/tmp/vf-data",
+            "--token-env",
+            "CUSTOM_TOKEN",
+            "--theme",
+            "dark",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let Ok(cfg) = parse_window_config(&args) else {
+            panic!("valid window config should parse");
+        };
+        assert_eq!(cfg.connect.as_deref(), Some("http://127.0.0.1:7878"));
+        assert_eq!(
+            cfg.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/vf-data"))
+        );
+        assert_eq!(cfg.token_env, "CUSTOM_TOKEN");
+
+        let bad: Vec<String> = ["--token", "secret"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(parse_window_config(&bad).is_err());
+    }
 
     #[test]
     fn frame_schedule_waits_when_idle_and_sets_timer_when_animating() {

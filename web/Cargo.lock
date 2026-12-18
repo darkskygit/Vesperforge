@@ -1243,8 +1243,10 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "png",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "vf-gpui",
+ "vf-harness-proto",
  "vf-web",
  "winit",
 ]

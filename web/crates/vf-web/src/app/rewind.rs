@@ -80,8 +80,7 @@ impl VfWebApp {
         });
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn finish_stopping_jobs(
+    pub fn finish_stopping_jobs(
         &mut self, job_id: Option<&str>, result: Result<Vec<vf_harness_proto::jobs::JobView>, String>,
     ) {
         if let Some(id) = job_id {
