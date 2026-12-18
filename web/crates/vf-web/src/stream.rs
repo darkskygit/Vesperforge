@@ -134,8 +134,28 @@ const RECEIPT_GAP: f32 = 6.0;
 /// Step-row disclosure chevron box width and gap to the step icon.
 const STEP_CHEVRON_BOX: f32 = 12.0;
 const STEP_CHEVRON_GAP: f32 = 6.0;
-/// Total horizontal slot reserved for a step row's disclosure chevron.
+/// Total horizontal slot reserved for a step row's disclosure chevron. Opened step content
+/// indents by it, so it lines up with the step icon.
 const STEP_CHEVRON_SLOT: f32 = STEP_CHEVRON_BOX + STEP_CHEVRON_GAP;
+/// The drawn chevron glyph inside its box.
+const STEP_CHEVRON_ICON: f32 = 11.0;
+/// How far a step row's hover fill and hit area reach past the text column on each side.
+const STEP_ROW_BLEED: f32 = 8.0;
+/// Step icon size and its gap to the title.
+const STEP_ICON: f32 = 16.0;
+const STEP_ICON_GAP: f32 = 6.0;
+/// Left edge of a step title from the text column. Narration lines up with it.
+const STEP_TITLE_X: f32 = STEP_CHEVRON_SLOT + STEP_ICON + STEP_ICON_GAP;
+/// Gap between peers in a step row: a title and its secondary text, the items of the right
+/// status cluster, and the left text and that cluster.
+const STEP_GAP: f32 = 8.0;
+/// Gap inside a tight pair: a count and its unit word, a failure count and its mark.
+const STEP_PAIR_GAP: f32 = 4.0;
+/// Gap between the added and removed line counts.
+const CHANGE_COUNT_GAP: f32 = 6.0;
+/// Narrowest room worth drawing secondary step text into.
+const STEP_MIN_TEXT: f32 = 24.0;
+
 /// Horizontal padding inside embedded output and preview wells.
 const WELL_PAD_X: f32 = 12.0;
 /// Standard horizontal and vertical padding inside stream cards.
@@ -144,8 +164,110 @@ const CARD_PAD_Y: f32 = 12.0;
 /// Leading icon size and icon-to-title gap in stream card headers.
 const CARD_HEAD_ICON: f32 = 16.0;
 const CARD_HEAD_ICON_GAP: f32 = 8.0;
+/// Visible gap between the spine and each node or end mark it passes.
+const SPINE_MARK_GAP: f32 = 4.0;
+/// Radius of a turn node dot and of a fork node diamond.
+const TURN_NODE_R: f32 = 4.5;
+const FORK_NODE_R: f32 = 5.5;
+/// Size of the error cross at the spine end, and its center below the error card top.
+const ERROR_MARK: f32 = 14.0;
+const ERROR_MARK_CY: f32 = 18.0;
+/// How far the cross ink sits inside its box: its strokes with round caps span 3.5 to 12.5
+/// of 16 units, and 3.5 / 16 * 14 is about 3.06 px.
+const ERROR_MARK_INSET: f32 = 3.0;
+/// Radius of the approval dot at the spine end, and its center below the approval card top.
+const APPROVAL_MARK_R: f32 = 3.5;
+const APPROVAL_MARK_CY: f32 = 22.0;
+/// Radius of the live spinner at the spine end, and its center above the turn bottom. The
+/// spinner stroke adds half its width to the visible edge.
+const LIVE_MARK_R: f32 = 5.5;
+const LIVE_MARK_LIFT: f32 = 10.5;
+/// Failure mark at the right of a step row.
+const FAIL_MARK: f32 = 13.0;
+/// Width of the plugin key at the right of a step row.
+const STEP_KEY: f32 = 28.0;
+/// Small status marks in a step row: plan and rule badges and the running spinner.
+const STATUS_MARK: f32 = 12.0;
+/// Horizontal padding and height of a work row's change pill.
+const CHANGE_PILL_PAD_X: f32 = 6.0;
+const CHANGE_PILL_H: f32 = 20.0;
+/// Command icon of a wake row, smaller than a step icon since the row has no chevron.
+const WAKE_ICON: f32 = 14.0;
+/// Gap between a wake row's text and its rewind and tree keys.
+const WAKE_KEY_GAP: f32 = 4.0;
 /// Height of Command and Job card header bars.
 const COMMAND_HEAD_H: f32 = 36.0;
+
+/// Shared layout of one stream step row. The left end holds the chevron slot, the icon and
+/// the title, then secondary text. The right end holds a status cluster with `STEP_GAP`
+/// between its items, and the left text stops `STEP_GAP` short of it.
+struct StepRow {
+    row: Rect,
+    cy: f32,
+    left: f32,
+    right: f32,
+}
+
+impl StepRow {
+    /// A row whose text column starts at `x` and spans `w`.
+    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        let row = Rect::new(x - STEP_ROW_BLEED, y, w + STEP_ROW_BLEED * 2.0, h);
+        Self { row, cy: row.center_y(), left: x, right: x + w }
+    }
+
+    /// Reserves the chevron slot and draws the chevron when the row can open.
+    fn chevron(&mut self, scene: &mut SceneBuilder, pal: &Palette2026, open: Option<bool>) {
+        if let Some(open) = open {
+            // The glyph sits half a pixel above its box so its optical center meets the title.
+            let glyph = Rect::new(self.left, self.cy - STEP_CHEVRON_BOX * 0.5 - 0.5, STEP_CHEVRON_ICON, STEP_CHEVRON_ICON);
+            scene.icon(if open { IconId::ChevDown } else { IconId::ChevRight }, glyph, pal.fg3, ICON_STROKE);
+        }
+        self.left += STEP_CHEVRON_SLOT;
+    }
+
+    /// The square box of a `size` icon at the left end. The title follows `STEP_ICON_GAP` after it.
+    fn take_icon(&mut self, size: f32) -> Rect {
+        let rect = Rect::new(self.left, self.cy - size * 0.5, size, size);
+        self.left += size + STEP_ICON_GAP;
+        rect
+    }
+
+    fn icon(&mut self, scene: &mut SceneBuilder, id: IconId, size: f32, color: vf_gpui::theme::Color) {
+        let rect = self.take_icon(size);
+        scene.icon(id, rect, color, ICON_STROKE);
+    }
+
+    /// Space left for text between the two ends.
+    fn room(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    /// Draws one line of text at the left end and moves past it plus `gap`. The text is
+    /// clipped to `max_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn text(&mut self, scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, text: &str, color: vf_gpui::theme::Color, tm: vf_gpui::text::TypeMetrics, weight: FontWeight, max_w: f32, gap: f32) {
+        let w = measurer.measure_weighted(text, tm.size, tm.mono, weight).min(max_w);
+        label_in(scene, Rect::new(self.left, self.row.y, max_w, self.row.h), text, color, tm, weight, TextAlign::Left);
+        self.left += w + gap;
+    }
+
+    /// Takes a slot of width `w` from the right end of the status cluster.
+    fn take_right(&mut self, w: f32) -> Rect {
+        self.right -= w;
+        let slot = Rect::new(self.right, self.row.y, w, self.row.h);
+        self.right -= STEP_GAP;
+        slot
+    }
+
+    /// Draws right aligned text as the next status item.
+    fn right_text(&mut self, scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, text: &str, color: vf_gpui::theme::Color, tm: vf_gpui::text::TypeMetrics) {
+        let w = measurer.measure_width(text, tm.size, tm.mono);
+        let slot = self.take_right(w);
+        // The label box reaches back to the row start so a measured width never clips the text.
+        let label = Rect::new(self.row.x, slot.y, slot.right() - self.row.x, slot.h);
+        label_in(scene, label, text, color, tm, FontWeight::Regular, TextAlign::Right);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct CardInsets {
@@ -1074,7 +1196,7 @@ pub fn render_work_stream(
                         }
                         TurnBlock::LiveStage { label, elapsed_ms } => {
                             y = render_live_stage_row(scene, pal, measurer, label, *elapsed_ms,
-                                Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h),
+                                StepRow::new(axis_x, y, axis_w, row_h),
                                 if fold.reduced_motion { 0 } else { now_ms });
                         }
                         TurnBlock::Images(images) => y = render_tool_images(
@@ -1186,26 +1308,26 @@ pub fn render_work_stream(
         y += crate::layout_row::TURN_GAP_Y;
     }
 
-    // Draw continuous causal spine, turn nodes, and end marks (3.5px visual gap around nodes)
+    // Draw the continuous causal spine, turn nodes and end marks. The spine stops
+    // `SPINE_MARK_GAP` short of the visible edge of each node and end mark.
     let spine_x = axis_x - if narrow { SPINE_AXIS_GAP } else { SPINE_OFFSET_X };
     let node_cx = spine_x + SPINE_W * 0.5;
     let spine_view = stage.y - 24.0..=stage.bottom() + 24.0;
+    let node_r = |fork: bool| if fork { FORK_NODE_R } else { TURN_NODE_R };
     for (idx, info) in spine_infos.iter().enumerate().filter(|_| !read_only) {
-        let next_node_cy = spine_infos.get(idx + 1).map(|n| n.node_cy);
-        let spine_start = info.node_cy + if info.is_fork { 9.0 } else { 8.5 };
+        let next_node = spine_infos.get(idx + 1);
+        let spine_start = info.node_cy + node_r(info.is_fork) + SPINE_MARK_GAP;
+        let card_y = info.first_card_top.unwrap_or(info.top + 52.0);
         let spine_end = if info.is_error {
-            let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 18.0;
-            ey - 9.0
+            card_y + ERROR_MARK_CY - ERROR_MARK * 0.5 + ERROR_MARK_INSET - SPINE_MARK_GAP
         } else if info.is_approval {
-            let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 22.0;
-            ey - 8.0
+            card_y + APPROVAL_MARK_CY - APPROVAL_MARK_R - SPINE_MARK_GAP
         } else if info.is_live {
-            let ey = info.bottom - 10.5;
-            ey - 8.5
-        } else if let Some(ncy) = next_node_cy {
-            ncy - 9.0
+            info.bottom - LIVE_MARK_LIFT - LIVE_MARK_R - ICON_STROKE * 0.5 - SPINE_MARK_GAP
+        } else if let Some(next) = next_node {
+            next.node_cy - node_r(next.is_fork) - SPINE_MARK_GAP
         } else {
-            info.bottom - 4.0
+            info.bottom - SPINE_MARK_GAP
         };
         let spine_h = (spine_end - spine_start).max(0.0);
         if spine_h > 0.0 && spine_start <= *spine_view.end() && spine_end >= *spine_view.start() {
@@ -1225,7 +1347,7 @@ pub fn render_work_stream(
         let node_cy = info.node_cy;
         let node_visible = spine_view.contains(&node_cy);
         if node_visible && info.is_fork {
-            let r = 5.5;
+            let r = FORK_NODE_R;
             let d = PathData::new()
                 .move_to(node_cx, node_cy - r)
                 .line_to(node_cx + r, node_cy)
@@ -1235,24 +1357,26 @@ pub fn render_work_stream(
             scene.path(&d, pal.fg1, None);
         } else if node_visible {
             scene.fill_rect(Rect::new(node_cx - 6.0, node_cy - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
-            scene.fill_rect(Rect::new(node_cx - 4.5, node_cy - 4.5, 9.0, 9.0), pal.fg1, crate::tokens::capsule_radius(9.0));
+            let d = TURN_NODE_R * 2.0;
+            scene.fill_rect(Rect::new(node_cx - TURN_NODE_R, node_cy - TURN_NODE_R, d, d), pal.fg1, crate::tokens::capsule_radius(d));
 
         }
 
         // End mark (priority: error > approval > live spinner)
-        let card_y = info.first_card_top.unwrap_or(info.top + 52.0);
-        let ey = if info.is_error { card_y + 18.0 } else if info.is_approval { card_y + 22.0 } else { info.bottom - 10.5 };
+        let ey = if info.is_error { card_y + ERROR_MARK_CY } else if info.is_approval { card_y + APPROVAL_MARK_CY } else { info.bottom - LIVE_MARK_LIFT };
         if !spine_view.contains(&ey) { continue; }
         if info.is_error {
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
-            scene.icon(IconId::X, Rect::new(node_cx - 7.0, ey - 7.0, 14.0, 14.0), pal.red, ICON_STROKE);
+            let half = ERROR_MARK * 0.5;
+            scene.icon(IconId::X, Rect::new(node_cx - half, ey - half, ERROR_MARK, ERROR_MARK), pal.red, ICON_STROKE);
         } else if info.is_approval {
             scene.fill_rect(Rect::new(node_cx - 6.0, ey - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
-            scene.fill_rect(Rect::new(node_cx - 3.5, ey - 3.5, 7.0, 7.0), pal.amber_dot, crate::tokens::capsule_radius(7.0));
+            let d = APPROVAL_MARK_R * 2.0;
+            scene.fill_rect(Rect::new(node_cx - APPROVAL_MARK_R, ey - APPROVAL_MARK_R, d, d), pal.amber_dot, crate::tokens::capsule_radius(d));
         } else if info.is_live && !fold.waiting_job {
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(node_cx, ey, 5.5, pal.activity, phase);
+            scene.spinner(node_cx, ey, LIVE_MARK_R, pal.activity, phase);
         }
     }
 
@@ -1590,8 +1714,11 @@ fn render_wake_row(
     read_only: bool,
 ) -> f32 {
     use crate::perm_rules::truncate_middle;
-    let row = Rect::new(x, y, w, crate::tokens::pointer_size(28.0, coarse));
-    let cy = row.y + row.h * 0.5;
+    // The wake row sits in the prompt slot, so its hover fill spans the text column and its
+    // content keeps the step row bleed as an inner pad.
+    let mut line = StepRow::new(x + STEP_ROW_BLEED, y, w - STEP_ROW_BLEED * 2.0, crate::tokens::pointer_size(28.0, coarse));
+    let row = line.row;
+    let cy = line.cy;
     scene.push_hit(HitRegion {
         id: format!("turn:hover:{node_id}"),
         rect: row,
@@ -1600,22 +1727,24 @@ fn render_wake_row(
         payload: node_id.to_string(),
     });
     hit_styled(scene, row, "proc:wake", wake.call_node_id.to_string(), HitHoverStyle::Solid { radius: 6.0 });
-    scene.icon(IconId::Terminal, Rect::new(x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
+    line.icon(scene, IconId::Terminal, WAKE_ICON, pal.fg3);
     let actions = (hovered || prompt_menu) && !read_only;
     let touch = coarse;
-    let action_w = if touch { 92.0 } else { 54.0 };
-    let content_w = (w - 36.0 - if actions { action_w } else { 0.0 }).max(0.0);
+    if actions {
+        // The keys sit in the bleed at the row's right end and carry their own inner space,
+        // so the text stops `WAKE_KEY_GAP` before their press area, which is the whole key box.
+        let keys_w = if touch { 88.0 } else { 50.0 };
+        line.right = row.right() - keys_w - WAKE_KEY_GAP;
+    }
+    let content_w = line.room();
     let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let reason = truncate_end(measurer, &wake.reason, meta_tm.size, false, content_w * 0.52);
     let reason_w = measurer.measure_width(&reason, meta_tm.size, false);
-    let cmd_w = (content_w - reason_w - 8.0).max(0.0);
-    let cmd = truncate_middle(measurer, &wake.command, mono_tm.size, true, cmd_w);
-    let cmd_x = x + 28.0;
-    scene.text(cmd_x, cy - mono_tm.line_height * 0.5, &cmd, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_w));
-    let cmd_width = measurer.measure_width(&cmd, mono_tm.size, true).min(cmd_w);
-    scene.text(cmd_x + cmd_width + 8.0, cy - 8.0, reason, pal.fg3, meta_tm.size, meta_tm.line_height,
-        false, FontWeight::Regular, false, Some(reason_w));
+    let cmd_w = (content_w - reason_w - STEP_GAP).max(0.0);
+    let cmd = truncate_middle(measurer, &wake.command, mono_tm.size, mono_tm.mono, cmd_w);
+    line.text(scene, measurer, &cmd, pal.fg2, mono_tm, FontWeight::Regular, cmd_w, STEP_GAP);
+    line.text(scene, measurer, &reason, pal.fg3, meta_tm, FontWeight::Regular, reason_w, 0.0);
     if actions {
         for (idx, (icon, action, label)) in [
             (IconId::Undo, "turn:rewind", "Rewind"),
@@ -1625,7 +1754,7 @@ fn render_wake_row(
             let rect = if touch { target.inset(10.0, 10.0) }
                 else { Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0) };
             icon_button(scene, pal, rect, ButtonKind::Ghost.style().compact(), icon,
-                ButtonHit { target: touch.then_some(target), ..ButtonHit::new(action, node_id.to_string()) }, (label, None));
+                ButtonHit { target: Some(if touch { target } else { rect }), ..ButtonHit::new(action, node_id.to_string()) }, (label, None));
         }
     }
     row.bottom()
@@ -1761,29 +1890,26 @@ fn render_live_stage_row(
     measurer: &dyn TextMeasurer,
     label: &str,
     elapsed_ms: Option<u64>,
-    row: Rect,
+    mut line: StepRow,
     now_ms: u64,
 ) -> f32 {
-    let cy = row.y + row.h * 0.5;
+    line.chevron(scene, pal, None);
+    let spinner = line.take_icon(STEP_ICON);
     let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-    scene.spinner(row.x + 34.0, cy, 5.5, pal.activity, phase);
-    let ui = TypeRole::Ui.metrics();
-    scene.text(row.x + 48.0, cy - ui.line_height * 0.5, label, pal.fg2, ui.size,
-        ui.line_height, false, FontWeight::Regular, false, None);
+    scene.spinner(spinner.x + spinner.w * 0.5, line.cy, LIVE_MARK_R, pal.activity, phase);
     if let Some(ms) = elapsed_ms {
-        let elapsed = format_duration_ms(ms);
-        let meta = TypeRole::mono_meta();
-        let width = measurer.measure_width(&elapsed, meta.size, true);
-        scene.text(row.right() - 8.0 - width, cy - meta.line_height * 0.5, &elapsed,
-            pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);
+        line.right_text(scene, measurer, &format_duration_ms(ms), pal.fg3, TypeRole::mono_meta());
     }
-    row.bottom()
+    let room = line.room();
+    line.text(scene, measurer, label, pal.fg2, TypeRole::Ui.metrics(), FontWeight::Regular, room, 0.0);
+    line.row.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_thought_row(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
     node_id: i64,
     duration_ms: Option<u64>,
     live: bool,
@@ -1794,32 +1920,21 @@ fn render_thought_row(
     expanded: bool,
     row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
-    let ui_tm = TypeRole::Ui.metrics();
-    let cy = row.y + row.h * 0.5;
-    let mut lx = axis_x;
-    if expandable {
-        scene.icon(
-            if expanded { IconId::ChevDown } else { IconId::ChevRight },
-            Rect::new(lx, cy - 6.5, 11.0, 11.0),
-            pal.fg3,
-            ICON_STROKE,
-        );
-    }
-    lx += STEP_CHEVRON_SLOT;
+    let mut line = StepRow::new(axis_x, y, axis_w, row_h);
+    line.chevron(scene, pal, expandable.then_some(expanded));
     // The spine end carries the turn's only spinner.
-    scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    lx += 22.0;
+    line.icon(scene, IconId::Spark, STEP_ICON, pal.fg2);
     let label = match (live, duration_ms) {
         (true, _) => "Thinking".to_owned(),
         (false, Some(ms)) => format!("Thought {}", format_duration_ms(ms)),
         (false, None) => "Thought".to_owned(),
     };
-    scene.text(lx, cy - ui_tm.line_height * 0.5, &label, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    let room = line.room();
+    line.text(scene, measurer, &label, pal.fg2, TypeRole::Ui.metrics(), FontWeight::Regular, room, 0.0);
     if expandable {
-        hit(scene, row, "turn:toggle_step", node_id.to_string());
+        hit(scene, line.row, "turn:toggle_step", node_id.to_string());
     }
-    row.bottom()
+    line.row.bottom()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2101,7 +2216,7 @@ fn render_step(
     match block {
         TurnBlock::Thought { node_id, duration_ms, detail, live } => {
             let expandable = !detail.is_empty() || !narration.is_empty();
-            y = render_thought_row(scene, pal, *node_id, *duration_ms, *live, expandable, x, y, w, opened, row_h);
+            y = render_thought_row(scene, pal, measurer, *node_id, *duration_ms, *live, expandable, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
                 let top = y;
@@ -2237,57 +2352,55 @@ fn render_summary_row(
     expanded: bool,
     row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
+    let mut line = StepRow::new(axis_x, y, axis_w, row_h);
     let ui_tm = TypeRole::Ui.metrics();
-    let mono = TypeRole::mono_meta();
-    let cy = row.y + row.h * 0.5;
-    let ty = cy - ui_tm.line_height * 0.5;
-    let label = |scene: &mut SceneBuilder, x: f32, text: &str| {
-        scene.text(x, ty, text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        x + measurer.measure_weighted(text, ui_tm.size, false, FontWeight::Medium) + 8.0
+    let title = |line: &mut StepRow, scene: &mut SceneBuilder, text: &str| {
+        let room = line.room();
+        line.text(scene, measurer, text, pal.fg1, ui_tm, FontWeight::Medium, room, STEP_GAP);
     };
-    let mut right = axis_x + axis_w;
+    // The secondary text on the left, in whatever room the right cluster left.
+    let detail = |line: &mut StepRow, scene: &mut SceneBuilder, text: &str| {
+        let avail = line.room();
+        if avail > STEP_MIN_TEXT {
+            let shown = truncate_end(measurer, text, ui_tm.size, false, avail);
+            line.text(scene, measurer, &shown, pal.fg2, ui_tm, FontWeight::Regular, avail, 0.0);
+        }
+    };
     match summary.handoff {
         Some(HandoffRow::Writing) => {
-            scene.icon(IconId::Handoff, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            label(scene, axis_x + 40.0, "Writing handoff");
-            return row.bottom();
+            line.chevron(scene, pal, None);
+            line.icon(scene, IconId::Handoff, STEP_ICON, pal.fg2);
+            title(&mut line, scene, "Writing handoff");
+            return line.row.bottom();
         }
         Some(HandoffRow::Failed(reason)) => {
-            scene.icon(IconId::Warning, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.amber, ICON_STROKE);
-            let lx = label(scene, axis_x + 40.0, "Hand off failed");
+            line.chevron(scene, pal, None);
+            line.icon(scene, IconId::Warning, STEP_ICON, pal.amber);
+            title(&mut line, scene, "Hand off failed");
             let retry_w = measurer.measure_width("Retry", ui_tm.size, false) + 16.0;
-            let retry = Rect::new(right - retry_w, cy - 11.0, retry_w, 22.0);
+            let retry = line.take_right(retry_w).centered(retry_w, 22.0);
             crate::ui::button(scene, pal, retry, ButtonKind::Ghost.style().compact().link_ink(), "Retry", ButtonHit::new("composer:handoff_now", ""));
-            right = retry.x - 8.0;
-            if right - lx > 24.0 {
-                let shown = truncate_end(measurer, reason, ui_tm.size, false, right - lx);
-                scene.text(lx, ty, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(right - lx));
-            }
-            return row.bottom();
+            detail(&mut line, scene, reason);
+            return line.row.bottom();
         }
         None => {}
     }
-    scene.icon(if expanded { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(axis_x, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
-    scene.icon(IconId::Handoff, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    let lx = label(scene, axis_x + 40.0, "Summary");
+    line.chevron(scene, pal, Some(expanded));
+    line.icon(scene, IconId::Handoff, STEP_ICON, pal.fg2);
+    title(&mut line, scene, "Summary");
     if let Some((before, after)) = summary.tokens {
         let drop = format!("{} → {}", crate::composer::format_tokens(before), crate::composer::format_tokens(after));
-        let w = measurer.measure_width(&drop, mono.size, true);
-        if right - w - lx > 24.0 {
-            right -= w;
-            scene.text(right, cy - mono.line_height * 0.5, &drop, pal.fg3, mono.size, mono.line_height, true, FontWeight::Regular, false, None);
-            right -= 12.0;
+        let mono = TypeRole::mono_meta();
+        if line.room() - measurer.measure_width(&drop, mono.size, mono.mono) > STEP_MIN_TEXT {
+            line.right_text(scene, measurer, &drop, pal.fg3, mono);
         }
     }
-    let avail = right - lx;
     // Opened, the whole text shows below, so the row does not repeat its first line.
-    if avail > 24.0 && !expanded {
-        let shown = truncate_end(measurer, &crate::bridge::plain_preview_line(summary.text), ui_tm.size, false, avail);
-        scene.text(lx, ty, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
+    if !expanded {
+        detail(&mut line, scene, &crate::bridge::plain_preview_line(summary.text));
     }
-    hit(scene, row, "turn:toggle_step", summary.node_id.to_string());
-    row.bottom()
+    hit(scene, line.row, "turn:toggle_step", summary.node_id.to_string());
+    line.row.bottom()
 }
 
 /// The viewport a step body may fill before its reveal jumps to the end.
@@ -2307,13 +2420,13 @@ fn render_narration(
     mut y: f32,
     w: f32,
 ) -> f32 {
-    let wrap_w = (w.min(PROSE_MAX_W) - 40.0).max(120.0);
+    let wrap_w = (w.min(PROSE_MAX_W) - STEP_TITLE_X).max(120.0);
     for &i in narration {
         let TurnBlock::Prose(text) = &turn.blocks[i] else { continue };
         scene.set_selectable_owner(turn.node_id, (i + 1) as u32);
         let plain = text.trim().replace("**", "").replace('`', "");
         y += 5.0;
-        y = render_selectable_lines(scene, pal, measurer, &plain, x + 40.0, y, wrap_w, usize::MAX);
+        y = render_selectable_lines(scene, pal, measurer, &plain, x + STEP_TITLE_X, y, wrap_w, usize::MAX);
         y += 5.0;
     }
     y
@@ -2351,22 +2464,32 @@ fn render_step_list(
     y
 }
 
-/// Draws `+A −D` with its right edge at `right`. Returns the left edge.
-fn draw_change_counts(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, added: usize, removed: usize, right: f32, cy: f32) -> f32 {
+/// The `+A −D` labels of a change, from left to right. A zero count has no label.
+fn change_count_labels(pal: &Palette2026, added: usize, removed: usize) -> Vec<(String, vf_gpui::theme::Color)> {
+    [(added, '+', pal.green), (removed, '−', pal.red)]
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, sign, color)| (format!("{sign}{n}"), color))
+        .collect()
+}
+
+/// Width of the `+A −D` labels of a change.
+fn change_counts_width(pal: &Palette2026, measurer: &dyn TextMeasurer, added: usize, removed: usize) -> f32 {
     let tm = TypeRole::Mono.metrics();
-    let mut rx = right;
-    for (text, color, show) in [(format!("−{removed}"), pal.red, removed > 0), (format!("+{added}"), pal.green, added > 0)] {
-        if !show {
-            continue;
-        }
-        if rx < right {
-            rx -= 6.0;
-        }
-        let w = measurer.measure_width(&text, tm.size, true);
-        scene.text(rx - w, cy - tm.line_height * 0.5, &text, color, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
-        rx -= w;
+    let labels = change_count_labels(pal, added, removed);
+    let gaps = labels.len().saturating_sub(1) as f32 * CHANGE_COUNT_GAP;
+    labels.iter().map(|(text, _)| measurer.measure_width(text, tm.size, tm.mono)).sum::<f32>() + gaps
+}
+
+/// Draws `+A −D` from the left edge of `slot`, centered on its height.
+fn draw_change_counts(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, added: usize, removed: usize, slot: Rect) {
+    let tm = TypeRole::Mono.metrics();
+    let mut x = slot.x;
+    for (text, color) in change_count_labels(pal, added, removed) {
+        let w = measurer.measure_width(&text, tm.size, tm.mono);
+        label_in(scene, Rect::new(x, slot.y, slot.right() - x, slot.h), text, color, tm, FontWeight::Regular, TextAlign::Left);
+        x += w + CHANGE_COUNT_GAP;
     }
-    rx
 }
 
 /// The work row: a run of steps as one line. Its geometry matches a step row.
@@ -2384,7 +2507,8 @@ fn render_work_row(
     opened: bool,
     row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
+    let mut line = StepRow::new(axis_x, y, axis_w, row_h);
+    let row = line.row;
     let payload = format!("{turn_node}:{}", seg.ordinal);
     let hit_id = format!("turn:toggle_work:{payload}");
     let motion = scene.motion(&hit_id);
@@ -2395,33 +2519,24 @@ fn render_work_row(
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::Meta.metrics();
-    let cy = row.y + row.h * 0.5;
-    scene.icon(
-        if opened { IconId::ChevDown } else { IconId::ChevRight },
-        Rect::new(axis_x, cy - 6.5, 11.0, 11.0),
-        pal.fg3,
-        ICON_STROKE,
-    );
-    scene.icon(IconId::Steps, Rect::new(axis_x + STEP_CHEVRON_SLOT, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    let mut lx = axis_x + 40.0;
-    let count = seg.steps.to_string();
-    scene.text(lx, cy - ui_tm.line_height * 0.5, &count, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    lx += measurer.measure_width(&count, ui_tm.size, false) + 4.0;
-    scene.text(lx, cy - ui_tm.line_height * 0.5, "steps", pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    lx += measurer.measure_width("steps", ui_tm.size, false) + 10.0;
+    line.chevron(scene, pal, Some(opened));
+    line.icon(scene, IconId::Steps, STEP_ICON, pal.fg2);
+    let room = line.room();
+    line.text(scene, measurer, &seg.steps.to_string(), pal.fg2, ui_tm, FontWeight::Regular, room, STEP_PAIR_GAP);
+    let room = line.room();
+    line.text(scene, measurer, "steps", pal.fg2, ui_tm, FontWeight::Regular, room, STEP_GAP);
 
     // Right side, from the edge inward: failures, then the change pill. The turn's receipt
     // carries its time.
-    let mut rx = axis_x + axis_w;
     if seg.failed > 0 {
-        if seg.failed > 1 {
-            let n = seg.failed.to_string();
-            let nw = measurer.measure_width(&n, meta_tm.size, false);
-            scene.text(rx - nw, cy - meta_tm.line_height * 0.5, &n, pal.red, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-            rx -= nw + 4.0;
+        // A count above one sits right of the mark as a tight pair.
+        let count = (seg.failed > 1).then(|| seg.failed.to_string());
+        let count_w = count.as_deref().map_or(0.0, |n| measurer.measure_width(n, meta_tm.size, meta_tm.mono) + STEP_PAIR_GAP);
+        let pair = line.take_right(FAIL_MARK + count_w);
+        scene.icon(IconId::X, Rect::new(pair.x, line.cy - FAIL_MARK * 0.5, FAIL_MARK, FAIL_MARK), pal.red, ICON_STROKE);
+        if let Some(n) = count {
+            label_in(scene, pair, n, pal.red, meta_tm, FontWeight::Regular, TextAlign::Right);
         }
-        scene.icon(IconId::X, Rect::new(rx - 13.0, cy - 6.5, 13.0, 13.0), pal.red, ICON_STROKE);
-        rx -= 13.0 + 10.0;
     }
     let mut pill: Option<(Rect, String)> = None;
     if seg.added > 0 || seg.removed > 0 {
@@ -2429,32 +2544,24 @@ fn render_work_row(
         let pill_id = format!("topbar:changes:{path}");
         let pm = scene.motion(&pill_id);
         scene.mark_hit_styled(&pill_id);
-        let inner_r = rx - 6.0;
-        // Measure first, then paint the hover fill under the text.
-        let probe_w = {
-            let tm = TypeRole::Mono.metrics();
-            let a = if seg.added > 0 { measurer.measure_width(&format!("+{}", seg.added), tm.size, true) } else { 0.0 };
-            let d = if seg.removed > 0 { measurer.measure_width(&format!("−{}", seg.removed), tm.size, true) } else { 0.0 };
-            a + d + if seg.added > 0 && seg.removed > 0 { 6.0 } else { 0.0 }
-        };
-        let rect = Rect::new(inner_r - probe_w - 6.0, cy - 10.0, probe_w + 12.0, 20.0);
+        let counts_w = change_counts_width(pal, measurer, seg.added, seg.removed);
+        let rect = line.take_right(counts_w + CHANGE_PILL_PAD_X * 2.0).centered(counts_w + CHANGE_PILL_PAD_X * 2.0, CHANGE_PILL_H);
+        // Paint the hover fill under the text.
         if pm.hover > 0.0 {
             scene.fill_rect(rect, pal.hover.faded(pm.hover), R_CHIP);
         }
-        draw_change_counts(scene, pal, measurer, seg.added, seg.removed, inner_r, cy);
-        rx = rect.x - 10.0;
+        draw_change_counts(scene, pal, measurer, seg.added, seg.removed, Rect::new(rect.x + CHANGE_PILL_PAD_X, row.y, counts_w, row.h));
         pill = Some((rect, path));
     }
     if let Some((tool, arg)) = current {
-        let avail = rx - lx;
-        if avail > 24.0 {
+        let avail = line.room();
+        if avail > STEP_MIN_TEXT {
             let shown_tool = truncate_end(measurer, tool, ui_tm.size, false, avail);
-            let tool_w = measurer.measure_width(&shown_tool, ui_tm.size, false);
-            scene.text(lx, cy - ui_tm.line_height * 0.5, shown_tool, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            let ax = lx + tool_w + 6.0;
-            if !arg.is_empty() && rx - ax > 24.0 {
-                let shown = truncate_end(measurer, arg, mono_tm.size, true, rx - ax);
-                scene.text(ax, cy - mono_tm.line_height * 0.5, shown, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+            line.text(scene, measurer, &shown_tool, pal.fg3, ui_tm, FontWeight::Regular, avail, STEP_GAP);
+            let avail = line.room();
+            if !arg.is_empty() && avail > STEP_MIN_TEXT {
+                let shown = truncate_end(measurer, arg, mono_tm.size, mono_tm.mono, avail);
+                line.text(scene, measurer, &shown, pal.fg3, mono_tm, FontWeight::Regular, avail, 0.0);
             }
         }
     }
@@ -2564,81 +2671,59 @@ fn render_tool_row(
     now_ms: u64,
     row_h: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
+    let mut line = StepRow::new(axis_x, y, axis_w, row_h);
+    let row = line.row;
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
-    let cy = row.y + row.h * 0.5;
-    let mut lx = axis_x;
-    if expandable {
-        scene.icon(
-            if expanded { IconId::ChevDown } else { IconId::ChevRight },
-            Rect::new(lx, cy - 6.5, 11.0, 11.0),
-            pal.fg3,
-            ICON_STROKE,
-        );
-    }
-    lx += STEP_CHEVRON_SLOT;
+    line.chevron(scene, pal, expandable.then_some(expanded));
     let icon_col = if step.status == ToolStatus::Failed { pal.red } else { pal.fg2 };
-    scene.icon(tool_icon(&step.tool), Rect::new(lx, cy - 8.0, 16.0, 16.0), icon_col, ICON_STROKE);
-    lx += 22.0;
+    line.icon(scene, tool_icon(&step.tool), STEP_ICON, icon_col);
     if step.tool != "job_wait" {
-        scene.text(lx, cy - ui_tm.line_height * 0.5, &step.tool, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        lx += measurer.measure_weighted(&step.tool, ui_tm.size, false, FontWeight::Medium) + 8.0;
+        let room = line.room();
+        line.text(scene, measurer, &step.tool, pal.fg1, ui_tm, FontWeight::Medium, room, STEP_GAP);
     }
 
     // Right status: spinner while running, the failure mark, the changed lines, then the time.
-    let mut rx = axis_x + axis_w;
-    let plugin_button = step.plugin_page.as_ref().map(|page| {
-        let rect = Rect::new(rx - 28.0, y, 28.0, row.h);
-        rx -= 34.0;
-        (rect, page)
-    });
+    let plugin_button = step.plugin_page.as_ref().map(|page| (line.take_right(STEP_KEY), page));
     if let Some(ms) = step.duration_ms {
         let elapsed = if step.tool == "job_wait" && step.status == ToolStatus::Running {
             crate::proc_popover::elapsed_text(ms)
         } else {
             format_duration_ms(ms)
         };
-        let ew = measurer.measure_width(&elapsed, meta_tm.size, true);
-        scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        rx -= ew + 8.0;
+        line.right_text(scene, measurer, &elapsed, pal.fg3, TypeRole::mono_meta());
     }
-    let plan_blocked_rect = step.policy_blocked.then(|| {
-        let r = Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0);
-        scene.icon(IconId::Eye, r, pal.fg3, ICON_STROKE);
-        rx -= 20.0;
+    let status_mark = |line: &mut StepRow, scene: &mut SceneBuilder, id: IconId| {
+        let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
+        scene.icon(id, r, pal.fg3, ICON_STROKE);
         r
-    });
-    let rule_shield_rect = step.approved_by_rule.as_ref().map(|_| {
-        let r = Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0);
-        scene.icon(IconId::ShieldCheck, r, pal.fg3, ICON_STROKE);
-        rx -= 20.0;
-        r
-    });
+    };
+    let plan_blocked_rect = step.policy_blocked.then(|| status_mark(&mut line, scene, IconId::Eye));
+    let rule_shield_rect = step.approved_by_rule.as_ref().map(|_| status_mark(&mut line, scene, IconId::ShieldCheck));
     if let Some(change) = &step.changed
         && (change.added > 0 || change.removed > 0)
     {
-        rx = draw_change_counts(scene, pal, measurer, change.added, change.removed, rx, cy) - 10.0;
+        let slot = line.take_right(change_counts_width(pal, measurer, change.added, change.removed));
+        draw_change_counts(scene, pal, measurer, change.added, change.removed, slot);
     }
     match step.status {
         ToolStatus::Running if step.tool == "job_wait" => {}
         ToolStatus::Running => {
+            let slot = line.take_right(STATUS_MARK);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(rx - 6.0, cy, 4.5, pal.activity, phase);
-            rx -= 18.0;
+            scene.spinner(slot.x + slot.w * 0.5, line.cy, 4.5, pal.activity, phase);
         }
         ToolStatus::Failed => {
-            scene.icon(IconId::X, Rect::new(rx - 13.0, cy - 6.5, 13.0, 13.0), pal.red, ICON_STROKE);
-            rx -= 21.0;
+            let r = line.take_right(FAIL_MARK).centered(FAIL_MARK, FAIL_MARK);
+            scene.icon(IconId::X, r, pal.red, ICON_STROKE);
         }
         ToolStatus::Done => {}
     }
     if !step.summary.is_empty() {
-        let avail = (rx - lx - 8.0).max(0.0);
-        if avail > 24.0 {
-            let shown = truncate_end(measurer, &step.summary, mono_tm.size, true, avail);
-            scene.text(lx, cy - mono_tm.line_height * 0.5, shown, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        let avail = line.room();
+        if avail > STEP_MIN_TEXT {
+            let shown = truncate_end(measurer, &step.summary, mono_tm.size, mono_tm.mono, avail);
+            line.text(scene, measurer, &shown, pal.fg2, mono_tm, FontWeight::Regular, avail, 0.0);
         }
     }
     if let Some(change) = &step.changed {
@@ -2648,7 +2733,8 @@ fn render_tool_row(
     }
     if let Some((rect, page)) = plugin_button {
         crate::ui::icon_button(scene, pal, rect, crate::ui::ButtonKind::Ghost.style().compact(), IconId::External,
-            crate::ui::ButtonHit::new("view:page", page), ("Open plugin receipts", None));
+            // The compact face is smaller than the row, so the key's whole slot takes the press.
+            crate::ui::ButtonHit { target: Some(rect), ..crate::ui::ButtonHit::new("view:page", page) }, ("Open plugin receipts", None));
     }
     if let Some(eye_r) = plan_blocked_rect {
         crate::ui::inert_with_tooltip(
@@ -4384,4 +4470,238 @@ mod tests {
         assert!(saw_wrapped, "expected Deny and steer to wrap onto a second row at 390 coarse");
     }
 
+    /// Seven logical pixels per character at every size, so layout lands on whole pixels.
+    struct Grid;
+
+    impl TextMeasurer for Grid {
+        fn measure_weighted(&self, text: &str, _size: f32, _mono: bool, _weight: FontWeight) -> f32 {
+            text.chars().count() as f32 * 7.0
+        }
+    }
+
+    /// A drawn piece of a step row with its horizontal extent and vertical center.
+    #[derive(Debug)]
+    struct Piece {
+        name: String,
+        left: f32,
+        right: f32,
+        cy: f32,
+        /// The right edge of the room a left text may fill.
+        room_end: f32,
+    }
+
+    fn row_pieces(frame: &vf_gpui::scene::SceneFrame) -> Vec<Piece> {
+        use vf_gpui::scene::DrawCommand;
+        let mut pieces: Vec<Piece> = frame.all_commands().filter_map(|c| match c {
+            DrawCommand::Text { x, y, text, line_height, max_width, align, .. } => {
+                let w = Grid.measure_width(text, 13.0, false);
+                let left = if *align == TextAlign::Right { x - w } else { *x };
+                Some(Piece { name: text.clone(), left, right: left + w, cy: y + line_height * 0.5, room_end: x + max_width.unwrap_or(w) })
+            }
+            DrawCommand::Icon { id, rect, .. } => Some(Piece { name: format!("{id:?}"), left: rect.x, right: rect.right(), cy: rect.center_y(), room_end: rect.right() }),
+            DrawCommand::Spinner { cx, cy, .. } => Some(Piece { name: "spinner".to_owned(), left: cx - STATUS_MARK * 0.5, right: cx + STATUS_MARK * 0.5, cy: *cy, room_end: cx + STATUS_MARK * 0.5 }),
+            _ => None,
+        }).collect();
+        pieces.sort_by(|a, b| a.left.total_cmp(&b.left));
+        pieces
+    }
+
+    fn tool_step(tool: &str, status: ToolStatus) -> ToolStep {
+        ToolStep {
+            node_id: 7,
+            tool: tool.to_owned(),
+            summary: "src/lib.rs".to_owned(),
+            status,
+            duration_ms: Some(1_200),
+            output: String::new(),
+            changed: None,
+            approved_by_rule: None,
+            policy_blocked: false,
+            request_preview: None,
+            plugin_page: None,
+        }
+    }
+
+    #[test]
+    fn step_rows_share_one_shell_on_fine_and_coarse_pointers() {
+        // Each case lists piece pairs and the gap from the right edge of the first to the left
+        // edge of the second. `room:` measures from the room a left text may fill, so a
+        // truncated text keeps the same gap to the right cluster.
+        type Draw = Box<dyn Fn(&mut SceneBuilder, &Palette2026, f32, f32, f32, bool) -> f32>;
+        let failed_tool = || {
+            let mut step = tool_step("edit", ToolStatus::Failed);
+            step.plugin_page = Some("receipts".to_owned());
+            step.policy_blocked = true;
+            step.approved_by_rule = Some("Allow edits".to_owned());
+            step.changed = Some(ChangedFile { path: "src/lib.rs".to_owned(), added: 3, removed: 1 });
+            step
+        };
+        let cases: Vec<(&str, Draw, Vec<(&str, &str, f32)>)> = vec![
+            ("work row", Box::new(|scene, pal, x, w, h, _| {
+                let seg = WorkSegment { ordinal: 0, items: Vec::new(), steps: 5, added: 3, removed: 1, failed: 2,
+                    first_changed_path: Some("src/a.rs".to_owned()), current: None, tail: None };
+                let current = ("read".to_owned(), "src/main.rs".to_owned());
+                render_work_row(scene, pal, &Grid, &seg, Some(&current), 1, x, 0.0, w, false, h)
+            }), vec![("Steps", "5", STEP_ICON_GAP), ("5", "steps", STEP_PAIR_GAP), ("steps", "read", STEP_GAP),
+                ("read", "src/main.rs", STEP_GAP), ("room:src/main.rs", "pill", STEP_GAP), ("pill+", "+3", CHANGE_PILL_PAD_X),
+                ("+3", "−1", CHANGE_COUNT_GAP), ("pill", "X", STEP_GAP), ("X", "2", STEP_PAIR_GAP), ("2", "end", 0.0)]),
+            ("tool row with every status item", Box::new(move |scene, pal, x, w, h, _| {
+                render_tool_row(scene, pal, &Grid, &failed_tool(), x, 0.0, w, false, false, 0, h)
+            }), vec![("edit", "src/lib.rs", STEP_GAP), ("room:src/lib.rs", "X", STEP_GAP), ("X", "+3", STEP_GAP),
+                ("+3", "−1", CHANGE_COUNT_GAP), ("−1", "ShieldCheck", STEP_GAP), ("ShieldCheck", "Eye", STEP_GAP),
+                ("Eye", "1.2s", STEP_GAP), ("1.2s", "key", STEP_GAP), ("key", "end", 0.0)]),
+            ("running tool row", Box::new(|scene, pal, x, w, h, _| {
+                render_tool_row(scene, pal, &Grid, &tool_step("grep", ToolStatus::Running), x, 0.0, w, false, true, 0, h)
+            }), vec![("ChevRight", "Box", STEP_CHEVRON_SLOT - STEP_CHEVRON_ICON), ("grep", "src/lib.rs", STEP_GAP),
+                ("room:src/lib.rs", "spinner", STEP_GAP), ("spinner", "1.2s", STEP_GAP), ("1.2s", "end", 0.0)]),
+            ("summary row", Box::new(|scene, pal, x, w, h, _| {
+                let row = SummaryRow { node_id: 3, text: "Kept the retry plan", tokens: Some((120_000, 8_000)), handoff: None };
+                render_summary_row(scene, pal, &Grid, &row, x, 0.0, w, false, h)
+            }), vec![("Handoff", "Summary", STEP_ICON_GAP), ("Summary", "Kept the retry plan", STEP_GAP),
+                ("room:Kept the retry plan", "tokens", STEP_GAP), ("tokens", "end", 0.0)]),
+            ("failed hand off row", Box::new(|scene, pal, x, w, h, _| {
+                let failed = HandoffRow::Failed("Context too small".to_owned());
+                let row = SummaryRow { node_id: 3, text: "", tokens: None, handoff: Some(&failed) };
+                render_summary_row(scene, pal, &Grid, &row, x, 0.0, w, false, h)
+            }), vec![("Hand off failed", "Context too small", STEP_GAP), ("room:Context too small", "retry", STEP_GAP), ("retry", "end", 0.0)]),
+            ("thought row", Box::new(|scene, pal, x, w, h, _| {
+                render_thought_row(scene, pal, &Grid, 4, Some(2_000), false, true, x, 0.0, w, false, h)
+            }), vec![("ChevRight", "Spark", STEP_CHEVRON_SLOT - STEP_CHEVRON_ICON), ("Spark", "Thought 2.0s", STEP_ICON_GAP)]),
+            ("live stage row", Box::new(|scene, pal, x, w, h, _| {
+                render_live_stage_row(scene, pal, &Grid, "Loading model", Some(3_000), StepRow::new(x, 0.0, w, h), 0)
+            }), vec![("spinner", "Loading model", STEP_ICON_GAP + (STEP_ICON - STATUS_MARK) * 0.5), ("3.0s", "end", 0.0)]),
+            ("wake row", Box::new(|scene, pal, x, w, _, coarse| {
+                let wake = vf_harness_proto::jobs::JobWakeMeta { job_id: "j".to_owned(), call_node_id: 9, command: "cargo watch".to_owned(), reason: "exited 0".to_owned() };
+                render_wake_row(scene, pal, &Grid, 1, &wake, x - STEP_ROW_BLEED, 0.0, w + STEP_ROW_BLEED * 2.0, false, coarse, false, false)
+            }), vec![("Terminal", "cargo watch", STEP_ICON_GAP), ("cargo watch", "exited 0", STEP_GAP)]),
+            // The command gets the room the reason leaves, so the room ends one reason and one
+            // gap past the end of the command's share.
+            ("hovered wake row truncated", Box::new(|scene, pal, x, w, _, coarse| {
+                let wake = vf_harness_proto::jobs::JobWakeMeta { job_id: "j".to_owned(), call_node_id: 9,
+                    command: "cargo watch --workspace --all-targets --exec 'test --release --locked'".repeat(4), reason: "exited 0".to_owned() };
+                render_wake_row(scene, pal, &Grid, 1, &wake, x - STEP_ROW_BLEED, 0.0, w + STEP_ROW_BLEED * 2.0, true, coarse, false, false)
+            }), vec![("Terminal", "cargo", STEP_ICON_GAP), ("wake room", "rewind", WAKE_KEY_GAP)]),
+        ];
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        // Wide desktop column, and a phone column with a coarse pointer.
+        for (x, w, coarse) in [(240.0_f32, 720.0_f32, false), (24.0, 342.0, true)] {
+            let h = crate::tokens::pointer_size(28.0, coarse);
+            for (name, draw, gaps) in &cases {
+                // At 2x the half pixel marks land on the device grid unchanged.
+                let mut scene = SceneBuilder::new(1440.0, 200.0, 2.0);
+                let bottom = draw(&mut scene, &pal, x, w, h, coarse);
+                let frame = scene.finish();
+                let pieces = row_pieces(&frame);
+                let cy = h * 0.5;
+                // The chevron glyph sits half a pixel above its box on purpose.
+                for piece in pieces.iter().filter(|p| !p.name.starts_with("Chev")) {
+                    assert!((piece.cy - cy).abs() < 0.01, "{name} at {w}: {} is centered at {} not {cy}", piece.name, piece.cy);
+                    assert!(name.ends_with("truncated") || !piece.name.contains('…'), "{name} at {w}: {} is truncated", piece.name);
+                }
+                assert!((bottom - h).abs() < 0.01, "{name} at {w}: row height");
+                let min_hit = if coarse { 44.0 } else { 28.0 };
+                let row_targets = ["turn:toggle_step", "turn:toggle_work", "turn:hover", "view:page"];
+                for region in frame.hit_regions.iter().filter(|r| row_targets.contains(&r.action.as_str())) {
+                    assert!(region.rect.h >= min_hit, "{name} at {w}: {} is {} high", region.action, region.rect.h);
+                }
+                let find = |key: &str| -> (f32, f32) {
+                    let region = |action: &str| frame.hit_regions.iter().find(|r| r.action == action).map(|r| r.rect);
+                    match key {
+                        "end" => (x + w, x + w),
+                        "pill" | "pill+" => region("topbar:changes").map(|r| (r.x, r.right())).expect("pill"),
+                        "retry" => region("composer:handoff_now").map(|r| (r.x, r.right())).expect("retry"),
+                        "key" => region("view:page").map(|r| (r.x, r.right())).expect("plugin key"),
+                        "wake room" => {
+                            let cmd = pieces.iter().find(|p| p.name.starts_with("cargo")).expect("command");
+                            let end = cmd.room_end + STEP_GAP + Grid.measure_width("exited 0", 13.0, false);
+                            (end, end)
+                        }
+                        "rewind" => region("turn:rewind").map(|r| (r.x, r.right())).expect("rewind key"),
+                        "tokens" => pieces.iter().find(|p| p.name.contains('→')).map(|p| (p.left, p.right)).expect("tokens"),
+                        _ => {
+                            let (room, text) = key.strip_prefix("room:").map_or((false, key), |t| (true, t));
+                            let piece = pieces.iter().find(|p| p.name == text || (text == "cargo" && p.name.starts_with("cargo")))
+                                .unwrap_or_else(|| panic!("{name} at {w}: no {text} in {pieces:?}"));
+                            (piece.left, if room { piece.room_end } else { piece.right })
+                        }
+                    }
+                };
+                for (a, b, gap) in gaps {
+                    let a_edge = if *a == "pill+" { find(a).0 } else { find(a).1 };
+                    let actual = find(b).0 - a_edge;
+                    assert!((actual - gap).abs() < 0.01, "{name} at {w}: {a} to {b} is {actual}, want {gap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spine_stops_four_pixels_from_each_visible_mark() {
+        use vf_gpui::scene::DrawCommand;
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 900.0);
+        let (axis_x, _) = single_axis_bounds(stage.x, stage.w, false);
+        let spine_x = axis_x - SPINE_OFFSET_X;
+        let finished = |id: i64, fork: bool| {
+            let mut t = turn(&[B::Text("done")], false);
+            t.node_id = id;
+            t.is_fork = fork;
+            t
+        };
+        let mut approval = turn(&[B::Text("Need permission."), B::Approval], false);
+        approval.node_id = 30;
+        let mut error = turn(&[B::Text("Failed."), B::Error], false);
+        error.node_id = 40;
+        error.is_error = true;
+        let mut live = turn(&[B::Live, B::Text("Working")], true);
+        live.node_id = 50;
+        // The cross ink spans 3.5 to 12.5 of its 16 unit box with round caps.
+        let cross_ink = |rect: Rect| rect.h * 4.5 / 16.0;
+        let cases: Vec<(&str, Vec<StreamTurn>, usize)> = vec![
+            ("fork above a dot", vec![finished(10, true), finished(11, false)], 1),
+            ("dot above a fork", vec![finished(10, false), finished(11, true)], 1),
+            ("approval end", vec![approval], 1),
+            ("error end", vec![error], 1),
+            ("live end", vec![live], 1),
+        ];
+        for (name, turns, spans) in cases {
+            let mut scene = SceneBuilder::new(1280.0, 940.0, 2.0);
+            render_work_stream(&mut scene, &pal, &Fixed, stage, 0.0, &turns, None, None,
+                &mut StreamFold::default(), &mut Vec::new(), 0, false, 100.0, false, false, Keycaps::default(), false, None);
+            let frame = scene.finish();
+            // Vertical extent of each visible mark on the spine.
+            let mut marks: Vec<(f32, f32)> = Vec::new();
+            let mut spine: Vec<Rect> = Vec::new();
+            for c in frame.all_commands() {
+                match c {
+                    DrawCommand::FillRect { rect, color, .. } if (rect.x - spine_x).abs() < 0.01 && (rect.w - SPINE_W).abs() < 0.01 => spine.push(*rect),
+                    DrawCommand::FillRect { rect, color, .. } if *color == pal.fg1.to_css() && (rect.w - TURN_NODE_R * 2.0).abs() < 0.01 => marks.push((rect.y, rect.bottom())),
+                    DrawCommand::FillRect { rect, color, .. } if *color == pal.amber_dot.to_css() => marks.push((rect.y, rect.bottom())),
+                    DrawCommand::Icon { id: IconId::X, rect, .. } if rect.w == ERROR_MARK => {
+                        let cy = rect.center_y();
+                        marks.push((cy - cross_ink(*rect), cy + cross_ink(*rect)));
+                    }
+                    DrawCommand::Spinner { cy, radius, .. } => marks.push((cy - radius - ICON_STROKE * 0.5, cy + radius + ICON_STROKE * 0.5)),
+                    DrawCommand::Path { d, color, .. } if *color == pal.fg1.to_css() => {
+                        let ys: Vec<f32> = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                            .filter_map(|n| n.parse().ok()).skip(1).step_by(2).collect();
+                        let (top, bottom) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+                        marks.push((top, bottom));
+                    }
+                    _ => {}
+                }
+            }
+            let spine: Vec<Rect> = spine.into_iter().filter(|r| r.h > 2.0).collect();
+            assert!(spine.len() >= spans, "{name}: spine {spine:?}");
+            let r = spine[0];
+            let above = marks.iter().filter(|m| m.1 <= r.y + 0.01).map(|m| m.1).fold(f32::MIN, f32::max);
+            assert!((r.y - above - SPINE_MARK_GAP).abs() < 0.01, "{name}: start gap {}", r.y - above);
+            if let Some(&(top, _)) = marks.iter().filter(|m| m.0 >= r.bottom() - 0.01).min_by(|a, b| a.0.total_cmp(&b.0)) {
+                // The spinner and cross edges are not on the device grid, so the spine end
+                // snaps within half a device pixel.
+                let gap = top - r.bottom();
+                assert!((gap - SPINE_MARK_GAP).abs() <= 0.25, "{name}: end gap {gap}");
+            }
+        }
+    }
 }

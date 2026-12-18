@@ -1184,7 +1184,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
-    "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations",
+    "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict", "team-drafting", "team-eight",
@@ -3008,6 +3008,32 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 ],
             );
             Some(base_shell(vec![t], None))
+        }
+        "step-live-work-and-tools" => {
+            // A live work row with its running step, a change pill and two failures, opened to
+            // show the running tool row with its spinner.
+            let with_status = |block: TurnBlock, status: ToolStatus| match block {
+                TurnBlock::Tool(step) => TurnBlock::Tool(ToolStep { status, ..step }),
+                other => other,
+            };
+            let t = mk_turn(
+                1,
+                "Add a retry with backoff to fetch() and keep the tests green.",
+                true,
+                false,
+                false,
+                vec![
+                    tool(10, "edit", "src/net.rs", 260, Some(("src/net.rs", 3, 1))),
+                    with_status(tool(11, "bash", "cargo test -p net", 1_200, None), ToolStatus::Failed),
+                    with_status(tool(12, "bash", "cargo test -p net -- retry", 1_200, None), ToolStatus::Failed),
+                    TurnBlock::Prose("Checking the retry path.".to_owned()),
+                    with_status(tool(13, "read", "src/net.rs", 300, None), ToolStatus::Running),
+                ],
+            );
+            let pulse = PulseState::RunningTool { command: "read src/net.rs".to_owned(), elapsed_s: 0.3 };
+            let mut d = base_shell(vec![t], Some(pulse));
+            d.open_work = vec![(1, 0)];
+            Some(d)
         }
         "step-blocked-in-plan" => {
             let blocked_edit = TurnBlock::Tool(ToolStep {
