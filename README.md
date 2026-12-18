@@ -111,8 +111,10 @@ Each format loads every variant except these:
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
   `engram.wkv.scales` (`U8`). Both tables can use sidecar shards under `engram/`
   with `engram.embed.weight` (`F8_E4M3`) and `engram.embed.scale` (`F8_E8M0`),
-  or main shards with affine `engram.embed.weight` (`U32`),
-  `engram.embed.scales` and `engram.embed.biases` (both `BF16`). Affine tables
+  main shards with the same FP8 rows as `engram.embed.weight` (`F8_E4M3`) and
+  `engram.embed.scales` (`F8_E8M0`), or main shards with affine
+  `engram.embed.weight` (`U32`), `engram.embed.scales` and `engram.embed.biases`
+  (both `BF16`). Affine tables
   share the same bit width (2, 4 or 8) and group size (32, 64 or 128).
   Official upstream `FP8`/`FP4` snapshots do not load directly:
   convert them once with `vesperforge quantize` (see

@@ -1195,15 +1195,21 @@ fn engram_specs(
         };
         let main_embeds = embeds(engram_main);
         let sidecar_embeds = embeds(sidecar);
-        let affine = !main_embeds.is_empty();
+        let in_main = !main_embeds.is_empty();
+        let main_fp8 = in_main
+            && engram_main
+                .get(&format!("{table_prefix}weight"))
+                .is_some_and(|tensor| tensor.dtype == "F8_E4M3");
         let unexpected = || format!("unexpected Engram layout for layer {layer}");
-        if (affine && !sidecar_embeds.is_empty())
+        if (in_main && !sidecar_embeds.is_empty())
             || main.contains_key(&format!("{prefix}.wkv.scale"))
             || sidecar.contains_key(&format!("{prefix}.wkv.scales"))
         {
             return Err(unexpected());
         }
-        let (names, allowed) = if affine {
+        let (names, allowed) = if main_fp8 {
+            (main_embeds, &["weight", "scales"][..])
+        } else if in_main {
             (main_embeds, &["weight", "scales", "biases"][..])
         } else {
             (sidecar_embeds, &["weight", "scale"][..])
@@ -1212,7 +1218,11 @@ fn engram_specs(
             return Err(format!("unexpected Engram tensor {table_prefix}{suffix}"));
         }
         let rows_usize = usize::try_from(rows).map_err(|err| err.to_string())?;
-        let (format, parts) = if affine {
+        let (format, parts) = if main_fp8 {
+            let weights = get(engram_main, "embed.weight", "F8_E4M3", &[rows_usize, ENGRAM_WIDTH])?;
+            let scales = get(engram_main, "embed.scales", "F8_E8M0", &[rows_usize, ENGRAM_WIDTH / MX_GROUP])?;
+            (EngramFormat::Fp8, vec![(weights, ENGRAM_WIDTH), (scales, ENGRAM_WIDTH / MX_GROUP)])
+        } else if in_main {
             let cols = |suffix| {
                 engram_main.get(&format!("{table_prefix}{suffix}")).and_then(|tensor| {
                     let [_, cols] = tensor.shape[..] else { return None };
@@ -1241,7 +1251,7 @@ fn engram_specs(
             let scales = get(sidecar, "embed.scale", "F8_E8M0", &[rows_usize, ENGRAM_WIDTH / MX_GROUP])?;
             (EngramFormat::Fp8, vec![(weights, ENGRAM_WIDTH), (scales, ENGRAM_WIDTH / MX_GROUP)])
         };
-        if *table_format.get_or_insert(format) != format {
+        if *table_format.get_or_insert((format, in_main)) != (format, in_main) {
             return Err(unexpected());
         }
         byte_len += parts.iter().map(|(tensor, _)| tensor.bytes()).sum::<u64>();
@@ -1261,7 +1271,7 @@ fn engram_specs(
     Ok((
         tables.try_into().expect("two Engram tables"),
         StreamableTableBytes::same(byte_len),
-        table_format.expect("two Engram tables"),
+        table_format.expect("two Engram tables").0,
     ))
 }
 
@@ -1614,6 +1624,14 @@ mod tests {
         ]
     }
 
+    fn fp8_main_table(layer: usize, rows: u64) -> Vec<FixtureTensor> {
+        let prefix = format!("language_model.layers.{layer}.engram.embed");
+        vec![
+            (format!("{prefix}.weight"), "F8_E4M3", vec![rows as usize, ENGRAM_WIDTH], None),
+            (format!("{prefix}.scales"), "F8_E8M0", vec![rows as usize, ENGRAM_WIDTH / MX_GROUP], None),
+        ]
+    }
+
     fn affine_fixture(tables: &[(usize, Vec<FixtureTensor>)], keep_sidecars: &[usize]) -> OqhFixture {
         let fixture = oqh_fixture(Vec::new(), serde_json::json!({}));
         let dir = &fixture.0;
@@ -1684,6 +1702,72 @@ mod tests {
     }
 
     #[test]
+    fn fp8_engram_streams_from_pinned_main_shards() {
+        let tables = LAYER_IDS.into_iter().zip(TABLE_ROWS)
+            .map(|(layer, rows)| (layer, fp8_main_table(layer, rows)))
+            .collect::<Vec<_>>();
+        let fixture = affine_fixture(&tables, &[]);
+        for (table, (layer, rows)) in LAYER_IDS.into_iter().zip(TABLE_ROWS).enumerate() {
+            let path = fixture.0.join(format!("table-{layer}.safetensors"));
+            let file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let header = Header::read(&file).unwrap();
+            let weight_name = format!("language_model.layers.{layer}.engram.embed.weight");
+            let scale_name = format!("language_model.layers.{layer}.engram.embed.scales");
+            let weight_entry: Entry = serde_json::from_value(header.entries[&weight_name].clone()).unwrap();
+            let scale_entry: Entry = serde_json::from_value(header.entries[&scale_name].clone()).unwrap();
+            let weight_range = header.range(&weight_entry, entry_bytes(&weight_entry).unwrap()).unwrap();
+            let scale_range = header.range(&scale_entry, entry_bytes(&scale_entry).unwrap()).unwrap();
+            let weight_row = vec![0x30u8 + table as u8; ENGRAM_WIDTH];
+            let scale_row = vec![0x70u8 + table as u8; ENGRAM_WIDTH / MX_GROUP];
+            file.write_all_at(&weight_row, weight_range.start as u64 + (rows - 1) * ENGRAM_WIDTH as u64).unwrap();
+            file.write_all_at(&scale_row, scale_range.start as u64 + (rows - 1) * (ENGRAM_WIDTH / MX_GROUP) as u64).unwrap();
+        }
+        let sidecar = oqh_fixture(Vec::new(), serde_json::json!({}));
+        let sidecar = DeepSeek41Manifest::inspect(&sidecar.0, false).unwrap();
+        let pinned = DeepSeek41Manifest::inspect_pinned(&fixture.0, false).unwrap();
+        let manifest = &pinned.manifest;
+        assert_eq!(manifest.engram_format(), EngramFormat::Fp8);
+        assert!(!pinned.root.join("engram").exists());
+        assert!(manifest.tensors().keys().all(|name| !name.contains(".engram.embed.")));
+        assert_eq!(manifest.base_bytes, sidecar.base_bytes);
+        assert_eq!(manifest.resident_bytes(false), sidecar.resident_bytes(false));
+        assert_eq!(
+            manifest.device_projection_bytes(false, false, 0),
+            sidecar.device_projection_bytes(false, false, 0),
+        );
+        assert_eq!(
+            manifest.streamable_table_bytes(),
+            StreamableTableBytes::same(TABLE_ROWS.iter().sum::<u64>() * 264),
+        );
+
+        let specs = manifest.engram_table_specs();
+        for (table, spec) in specs.iter().enumerate() {
+            let path = pinned.root.join(format!("table-{}.safetensors", LAYER_IDS[table]));
+            assert!(manifest.adopted_files().contains(&path));
+            assert_eq!(spec.table_id as usize, table);
+            assert_eq!(spec.rows, TABLE_ROWS[table]);
+            assert_eq!(spec.extents.len(), 2);
+            let header = Header::read(&pinned.files[&path].file).unwrap();
+            for ((extent, stride), (name, ..)) in spec.extents.iter().zip([256u64, 8]).zip(&tables[table].1) {
+                let entry: Entry = serde_json::from_value(header.entries[name].clone()).unwrap();
+                let range = header.range(&entry, entry_bytes(&entry).unwrap()).unwrap();
+                assert_eq!(extent.path, path);
+                assert_eq!(extent.base, range.start as u64);
+                assert_eq!(extent.stride, stride);
+                assert_eq!(extent.bytes, stride as usize);
+            }
+        }
+        let reader = RowTableReader::with_cache_budget_with_opener(&specs, 0, |path| {
+            Ok(pinned.files[path].clone())
+        }).unwrap();
+        for (table, rows) in TABLE_ROWS.into_iter().enumerate() {
+            let mut expected = vec![0x30u8 + table as u8; ENGRAM_WIDTH];
+            expected.extend(vec![0x70u8 + table as u8; ENGRAM_WIDTH / MX_GROUP]);
+            assert_eq!(reader.fetch_rows_ordered(table as u32, 1, &[rows - 1]).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn rejects_invalid_engram_table_layouts() {
         let [first, second] = LAYER_IDS;
         let [rows1, rows2] = TABLE_ROWS;
@@ -1732,6 +1816,36 @@ mod tests {
         let mut wrong_dtype = table2();
         wrong_dtype[2].1 = "F16";
         check(&[(first, table1()), (second, wrong_dtype)], &[], "embed.biases");
+
+        let fp8_1 = || fp8_main_table(first, rows1);
+        let fp8_2 = || fp8_main_table(second, rows2);
+        check(&[(first, table1()), (second, fp8_2())], &[], &second_layout);
+        check(&[(first, fp8_1())], &[second], &second_layout);
+        check(&[(first, fp8_1()), (second, fp8_2())], &[first], &first_layout);
+
+        let mut fp8_biases = fp8_2();
+        fp8_biases.push((format!("language_model.layers.{second}.engram.embed.biases"), "BF16", vec![rows2 as usize, 8], None));
+        check(&[(first, fp8_1()), (second, fp8_biases)], &[], "unexpected Engram tensor");
+
+        let mut fp8_singular = fp8_2();
+        fp8_singular[1].0 = format!("language_model.layers.{second}.engram.embed.scale");
+        check(&[(first, fp8_1()), (second, fp8_singular)], &[], "unexpected Engram tensor");
+
+        let mut fp8_extra = fp8_2();
+        fp8_extra.push((format!("language_model.layers.{second}.engram.embed.extra"), "F8_E8M0", vec![1, 1], None));
+        check(&[(first, fp8_1()), (second, fp8_extra)], &[], "unexpected Engram tensor");
+
+        let mut fp8_missing_scales = fp8_2();
+        fp8_missing_scales.pop();
+        check(&[(first, fp8_1()), (second, fp8_missing_scales)], &[], "embed.scales");
+
+        let mut fp8_wrong_scale_dtype = fp8_2();
+        fp8_wrong_scale_dtype[1].1 = "U8";
+        check(&[(first, fp8_1()), (second, fp8_wrong_scale_dtype)], &[], "embed.scales");
+
+        let mut fp8_wrong_shape = fp8_2();
+        fp8_wrong_shape[0].2[1] = 128;
+        check(&[(first, fp8_1()), (second, fp8_wrong_shape)], &[], "embed.weight");
     }
 
     /// A rotated affine projection `[2 experts, rows, cols]` with its signs.

@@ -268,8 +268,9 @@ more time to complete, which lowers reported `engram_wait_ms`. Use the default
 asynchronous route to measure end-to-end throughput.
 
 The checkpoint manifest selects one copy of each Engram projection.
-Engram tables stream directly from two SafeTensors extents per FP8 sidecar table
-or three extents per affine main-shard table. Cohort and single-session
+Engram tables stream directly from two SafeTensors extents per FP8 table in
+sidecar or main shards, or three extents per affine main-shard table. Cohort and
+single-session
 prefill start each table's next chunk independently after consuming its current
 rows. Reads coalesce byte ranges and share an evictable Clock cache. Local
 CLI and batch loads can also keep the FP8 scale extents in an evictable host
