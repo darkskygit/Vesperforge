@@ -8,6 +8,7 @@
 #include "oqh_fwht.hpp"
 #include "precision.hpp"
 #include "row_exact_qmv.hpp"
+#include "trellis_linear.hpp"
 
 #include <mlx/mlx.h>
 #include <algorithm>
@@ -278,25 +279,6 @@ inline uint64_t next_weights_generation() {
     static std::atomic<uint64_t> counter{1};
     return counter.fetch_add(1, std::memory_order_relaxed);
 }
-
-// The numeric values are the number of U32 words in a 16 x 16 tile.
-enum class TrellisCode : uint32_t {
-    T2 = 16, T2p5 = 20, T3 = 24, T3p5 = 28, T4 = 32, T5 = 40, T6 = 48,
-};
-
-struct TrellisLinearEntry {
-    TrellisCode code;
-    int n;
-    int k;
-    int rot_in;
-    Array words;
-    Array rscale;
-    Array rs_decode;
-    Array rs_prefill;
-    Array isign;
-    Array osign;
-    Array signs_concat;
-};
 
 struct TrellisExpertBank {
     int num_experts;
@@ -623,6 +605,9 @@ private:
 
 public:
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
+        if (const auto* tr = trellis_linear(prefix)) {
+            return trellis::project_linear(*tr, x, exact_lanes);
+        }
         if (is_iq4_nl(prefix)) {
             throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
         }
