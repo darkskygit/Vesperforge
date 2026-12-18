@@ -104,15 +104,36 @@ impl VfWebApp {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
                 }
             } else {
-                let current = self.rail_open_override.unwrap_or_else(|| {
-                    !crate::rail::should_auto_collapse_rail(
-                        &self.sessions,
-                        self.team.is_some(),
-                        self.state.session.as_ref().map(|s| s.uid.as_str()),
-                        self.last_viewport.0,
-                    )
-                });
-                self.rail_open_override = Some(!current);
+                let right_open = self.global.route.is_none() && self.right_stage.is_drawer();
+                let plugin_panel = self.global.route.is_none()
+                    && matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. });
+                let plugin_full = plugin_panel && self.plugin_views.full_stage;
+                let changes_maximized = !plugin_panel && self.inspector_maximized;
+                let panes = crate::workbench::resolve_desktop_panes(
+                    self.last_viewport.0,
+                    true,
+                    right_open,
+                    plugin_full,
+                    changes_maximized,
+                    self.inspector_w,
+                );
+                if panes.rail_auto_collapsed {
+                    self.save_plugin_scroll();
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    self.peek_stream = None;
+                    self.file_action_menu = None;
+                    self.rail_open_override = Some(true);
+                } else {
+                    let current = self.rail_open_override.unwrap_or_else(|| {
+                        !crate::rail::should_auto_collapse_rail(
+                            &self.sessions,
+                            self.team.is_some(),
+                            self.state.session.as_ref().map(|s| s.uid.as_str()),
+                            self.last_viewport.0,
+                        )
+                    });
+                    self.rail_open_override = Some(!current);
+                }
             }
             return true;
         }

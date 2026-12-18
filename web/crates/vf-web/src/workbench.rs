@@ -188,6 +188,77 @@ impl SurfaceMotion {
     }
 }
 
+/// Minimum content column (`320`) plus `16` px margin on each side (`tokens::single_axis_bounds`).
+const STAGE_AXIS_MIN_W: f32 = 320.0;
+const STAGE_AXIS_EDGE_PAD: f32 = 16.0;
+pub(crate) const STAGE_MIN_W: f32 = STAGE_AXIS_MIN_W + 2.0 * STAGE_AXIS_EDGE_PAD;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DesktopPaneLayout {
+    pub rail_open: bool,
+    pub rail_auto_collapsed: bool,
+    pub left_w: f32,
+    pub drawer_w: f32,
+    pub stage_w: f32,
+}
+
+/// Resolves desktop (`!narrow`) side panes while keeping at least `STAGE_MIN_W` for the stage.
+pub(crate) fn resolve_desktop_panes(
+    vw: f32,
+    want_rail_open: bool,
+    right_open: bool,
+    plugin_full: bool,
+    changes_maximized: bool,
+    inspector_w: f32,
+) -> DesktopPaneLayout {
+    if !right_open {
+        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
+        let drawer_w = inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
+        return DesktopPaneLayout {
+            rail_open: want_rail_open,
+            rail_auto_collapsed: false,
+            left_w,
+            drawer_w,
+            stage_w: (vw - left_w).max(240.0),
+        };
+    }
+    if plugin_full {
+        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
+        return DesktopPaneLayout {
+            rail_open: want_rail_open,
+            rail_auto_collapsed: false,
+            left_w,
+            drawer_w: vw - left_w,
+            stage_w: (vw - left_w).max(240.0),
+        };
+    }
+    if changes_maximized {
+        let left_w = if want_rail_open { RAIL_WIDTH } else { 0.0 };
+        let drawer_w = (vw - left_w - STAGE_AXIS_MIN_W).max(INSPECTOR_DEFAULT_W);
+        return DesktopPaneLayout {
+            rail_open: want_rail_open,
+            rail_auto_collapsed: false,
+            left_w,
+            drawer_w,
+            stage_w: (vw - left_w - drawer_w).max(240.0),
+        };
+    }
+    let requested_right_w = inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W);
+    let rail_auto_collapsed = want_rail_open && (vw - RAIL_WIDTH - requested_right_w) < STAGE_MIN_W;
+    let rail_open = want_rail_open && !rail_auto_collapsed;
+    let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
+    let max_right_w = (vw - left_w - STAGE_MIN_W).max(0.0);
+    let drawer_w = requested_right_w.min(max_right_w);
+    let stage_w = (vw - left_w - drawer_w).max(240.0);
+    DesktopPaneLayout {
+        rail_open,
+        rail_auto_collapsed,
+        left_w,
+        drawer_w,
+        stage_w,
+    }
+}
+
 /// Renders the 2026 single-axis workbench frame.
 pub fn render_workbench_frame(
     app: &mut VfWebApp,
@@ -222,14 +293,30 @@ pub fn render_workbench_frame(
     let has_team = app.team.is_some();
     let current_uid_owned = app.active_rail_uid().map(ToOwned::to_owned);
     let current_uid = current_uid_owned.as_deref();
-    let rail_open = if narrow {
-        false
+    let active_right = app.right_stage.clone();
+    let member_session = app.state.is_read_only_member();
+    let right_drawer_open = global.is_none() && active_right.is_drawer();
+    let right_open = !narrow && right_drawer_open;
+    let plugin_panel = global.is_none() && matches!(active_right, RightStageMode::PluginPanel { .. });
+    let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
+    let changes_maximized = !narrow && !plugin_panel && app.inspector_maximized;
+    let desktop_panes = if narrow {
+        None
     } else {
-        app.rail_open_override.unwrap_or_else(|| {
+        let want_rail_open = app.rail_open_override.unwrap_or_else(|| {
             global.is_some() || !should_auto_collapse_rail(&app.sessions, has_team, current_uid, vw)
-        })
+        });
+        Some(resolve_desktop_panes(
+            vw,
+            want_rail_open,
+            right_open,
+            plugin_full,
+            changes_maximized,
+            app.inspector_w,
+        ))
     };
-    let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
+    let rail_open = desktop_panes.is_some_and(|panes| panes.rail_open);
+    let left_w = desktop_panes.map_or(0.0, |panes| panes.left_w);
 
     if app.turn_detail_target().is_none() {
         app.detail_selection_bounds = Rect::default();
@@ -237,10 +324,6 @@ pub fn render_workbench_frame(
     } else if app.detail_selection.is_dragging() {
         app.scroll_text_selection();
     }
-    let active_right = app.right_stage.clone();
-    let member_session = app.state.is_read_only_member();
-    let right_drawer_open = global.is_none() && active_right.is_drawer();
-    let right_open = !narrow && right_drawer_open;
     let security_dialog_open = app.has_blocking_dialog();
     let palette_open = app.command_palette_open;
     let process_count = if app.team.is_none() && !app.state.is_read_only_member() && !app.address_loading {
@@ -390,24 +473,16 @@ pub fn render_workbench_frame(
     let diff_pending_revert = app.pending_diff_revert.as_ref()
         .map(|pending| (pending.path.clone(), pending.hunk_idx, pending.started_ms));
 
-    let plugin_panel = global.is_none() && matches!(active_right, RightStageMode::PluginPanel { .. });
-    let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
-    let changes_maximized = !narrow && !plugin_panel && app.inspector_maximized;
-    let drawer_w = if narrow {
-        (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0)
-    } else if plugin_full {
-        vw - left_w
-    } else if changes_maximized {
-        (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
-    } else {
-        app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
-    };
+    let drawer_w = desktop_panes.map_or_else(
+        || (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0),
+        |panes| panes.drawer_w,
+    );
     let right_snapshot = right_drawer_open.then(|| PresenceSnapshot::Right(active_right.clone()));
     app.sync_presence(PresenceKey::RightDrawer, right_snapshot, (!narrow || security_dialog_open) && !right_drawer_open, drawer_spec);
     let stage = Rect::new(
         left_w,
         topbar_rect.bottom(),
-        (vw - left_w - if right_open && !plugin_full { drawer_w } else { 0.0 }).max(240.0),
+        desktop_panes.map_or_else(|| vw.max(240.0), |panes| panes.stage_w),
         (vh - topbar_rect.bottom()).max(160.0),
     );
     app.right_stage_metrics = Default::default();
@@ -2010,5 +2085,72 @@ mod selection_tests {
         app.render_frame(1440.0, 900.0, 1.0);
         assert!(app.selection.spans().is_empty());
         assert!(app.selection.selected_text().is_empty());
+    }
+
+    #[test]
+    fn desktop_panes_preserve_minimum_stage_width_table() {
+        use super::{STAGE_MIN_W, resolve_desktop_panes};
+        use crate::tokens::RAIL_WIDTH;
+        let cases = [
+            // (vw, want_rail, right_open, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage)
+            (960.0, true, true, 420.0, false, true, 420.0, 540.0),
+            (1000.0, true, true, 420.0, false, true, 420.0, 580.0),
+            (1004.0, true, true, 420.0, true, false, 420.0, 352.0),
+            (1140.0, true, true, 560.0, false, true, 560.0, 580.0),
+            (1144.0, true, true, 560.0, true, false, 560.0, 352.0),
+            (1440.0, true, true, 420.0, true, false, 420.0, 788.0),
+            (1440.0, true, true, 560.0, true, false, 560.0, 648.0),
+            (900.0, true, true, 560.0, false, true, 548.0, 352.0),
+            (700.0, false, true, 420.0, false, false, 348.0, 352.0),
+            (960.0, true, false, 420.0, true, false, 420.0, 728.0),
+        ];
+        for (vw, want_rail, right_open, inspector_w, exp_rail, exp_auto, exp_drawer, exp_stage) in cases {
+            let layout = resolve_desktop_panes(vw, want_rail, right_open, false, false, inspector_w);
+            assert_eq!(layout.rail_open, exp_rail, "vw={vw} inspector_w={inspector_w}");
+            assert_eq!(layout.rail_auto_collapsed, exp_auto, "vw={vw} inspector_w={inspector_w}");
+            assert_eq!(layout.left_w, if exp_rail { RAIL_WIDTH } else { 0.0 }, "vw={vw}");
+            assert_eq!(layout.drawer_w, exp_drawer, "vw={vw} inspector_w={inspector_w}");
+            assert_eq!(layout.stage_w, exp_stage, "vw={vw} inspector_w={inspector_w}");
+            assert!(layout.stage_w >= STAGE_MIN_W, "stage dropped below minimum at vw={vw}");
+        }
+    }
+
+    #[test]
+    fn mid_width_auto_collapses_rail_and_restores_on_close_or_widen() {
+        use super::STAGE_AXIS_EDGE_PAD;
+        use crate::inspector::RightStageMode;
+        use crate::tokens::INSPECTOR_DEFAULT_W;
+        let mut app = app(REPLY, 900.0);
+        app.set_reduced_motion(true);
+        app.rail_open_override = Some(true);
+        app.right_stage = RightStageMode::Changes;
+
+        let frame = app.render_frame(960.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        assert_eq!(app.rail_open_override, Some(true));
+        let deck = app.last_deck_rect.expect("deck rect");
+        assert!(deck.right() <= 960.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
+
+        // Clicking the sidebar toggle while auto-collapsed closes the right pane and opens the rail.
+        app.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
+        assert_eq!(app.right_stage, RightStageMode::Closed);
+        assert_eq!(app.rail_open_override, Some(true));
+        let frame = app.render_frame(960.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+
+        // Re-opening the right pane collapses the rail again, and closing it restores the rail.
+        app.right_stage = RightStageMode::Changes;
+        let frame = app.render_frame(960.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        app.right_stage = RightStageMode::Closed;
+        let frame = app.render_frame(960.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+
+        // Widening to 1004 allows both side panes with the exact minimum stage width.
+        app.right_stage = RightStageMode::Changes;
+        let frame = app.render_frame(1004.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.id == "rail:new_session"));
+        let deck = app.last_deck_rect.expect("deck rect at 1004");
+        assert!(deck.right() <= 1004.0 - INSPECTOR_DEFAULT_W - STAGE_AXIS_EDGE_PAD);
     }
 }
