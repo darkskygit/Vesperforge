@@ -1368,8 +1368,9 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    return (prefill ? (plan & ~precision::c_ds41_prefill)
-                    : (plan & ~precision::c_ds41_verify_nax)) == precision::exact;
+    const auto allowed = prefill ? precision::c_ds41_prefill | precision::c_ds41_trellis_prefill
+                                 : precision::c_ds41_verify_nax;
+    return (plan & ~allowed) == precision::exact;
 }
 
 void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
@@ -5172,6 +5173,9 @@ void check_projection(const Weights& weights, const std::string& name, int input
         if (name == "embed" || name.ends_with(".embed")) {
             throw std::runtime_error("trellis projections cannot serve token lookup for " + name);
         }
+        if (name.ends_with(".attn.wo_a") || name.ends_with(".markov_head.head")) {
+            throw std::runtime_error("unsupported trellis projection " + name);
+        }
         if (count != 0 || entry->k != input || entry->n != output) {
             throw std::runtime_error("invalid trellis projection dimensions for " + name);
         }
@@ -7190,6 +7194,12 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             const auto& deepseek = *model.deepseek;
             const auto& cfg = deepseek.config;
             const auto& weights = deepseek.weights;
+            const auto check_router = [&](const std::string& base) {
+                const auto name = base + ".ffn.gate";
+                if (weights.has_trellis_projection(name)) {
+                    throw std::runtime_error("unsupported trellis projection " + name);
+                }
+            };
             const auto check_shared_experts = [&](const std::string& base) {
                 if (cfg.shared_experts > 0) {
                     const int intermediate = cfg.moe_inter_dim * cfg.shared_experts;
@@ -7205,12 +7215,20 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             size_t trellis_banks = 0;
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
                 const auto base = deepseek.layer_key(layer);
+                check_router(base);
                 vf::check_projection(weights, base + ".attn.wq_a", cfg.hidden_size, cfg.q_lora_rank);
                 vf::check_projection(weights, base + ".attn.wq_b", cfg.q_lora_rank, cfg.num_heads * cfg.head_dim);
                 vf::check_projection(weights, base + ".attn.wkv", cfg.hidden_size, cfg.head_dim);
                 vf::check_projection(weights, base + ".attn.wo_a",
                     cfg.num_heads / cfg.o_groups * cfg.head_dim, cfg.o_groups * cfg.o_lora_rank);
                 vf::check_projection(weights, base + ".attn.wo_b", cfg.o_groups * cfg.o_lora_rank, cfg.hidden_size);
+                if (cfg.is_kv_source(layer)) {
+                    const auto compressor = base + ".attn.compressor";
+                    vf::check_projection(weights, compressor + ".wkv", cfg.hidden_size, cfg.head_dim);
+                    if (cfg.compress_ratio(layer) == 2) {
+                        vf::check_projection(weights, compressor + ".wgate", cfg.hidden_size, cfg.head_dim);
+                    }
+                }
                 vf::check_deepseek_indexer(deepseek, layer, base + ".attn");
                 const auto experts = base + ".ffn.experts";
                 if (const auto* bank = weights.trellis_experts(experts)) {
@@ -7245,6 +7263,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_shape(weights, p0 + ".main_norm.weight", {cfg.hidden_size});
                 for (int s = 0; s < cfg.dspark_num_stages; ++s) {
                     const auto base = deepseek.key("mtp." + std::to_string(s));
+                    check_router(base);
                     vf::check_projection(weights, base + ".attn.wq_a", cfg.hidden_size, cfg.q_lora_rank);
                     vf::check_projection(weights, base + ".attn.wq_b", cfg.q_lora_rank, cfg.num_heads * cfg.head_dim);
                     vf::check_projection(weights, base + ".attn.wkv", cfg.hidden_size, cfg.head_dim);

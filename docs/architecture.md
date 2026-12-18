@@ -193,7 +193,9 @@ draft, `auto` and `fast` use `Plan::C_DS41_PREFILL` by default. Compatible spars
 attention uses Metal 4 NAX for prefill chunks of at least 16 rows on NAX GPUs.
 Shorter chunks and `--precision exact` use exact kernels. Deferred Cone chunks replay
 with the prefill route that created them. Decode and DSpark keep their exact
-attention paths under these defaults. The explicit
+attention paths under these defaults. Trellis projections use row-exact prefill by
+default. The explicit `C_DS41_TRELLIS_PREFILL` candidate enables Trellis GEMM from
+five rows and is independent of the sparse attention candidate. The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never
 enabled by `--precision exact`) uses MLX's narrow NAX projection on NAX GPUs for compatible

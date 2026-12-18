@@ -27,8 +27,6 @@ struct TrellisLinearEntry {
     int rot_in;
     mlx::core::array words;
     mlx::core::array rscale;
-    mlx::core::array rs_decode;
-    mlx::core::array rs_prefill;
     mlx::core::array isign;
     mlx::core::array osign;
     mlx::core::array signs_concat;
@@ -45,8 +43,14 @@ inline int rotation_group(int rot) {
     return std::min(rot, 512);
 }
 
+inline float rscale_normalizer(int rot_in, bool prefill) {
+    // Prefill normalizes the input before casting to half. Decode defers that factor.
+    return static_cast<float>(1.0 / std::sqrt(prefill ? 128.0 : double(rot_in) * 128.0));
+}
+
 inline constexpr auto signs_header = R"metal(
-inline float with_sign(float v, const device uint* signs, int i) {
+template <typename Signs>
+inline float with_sign(float v, Signs signs, int i) {
     return as_type<float>(as_type<uint>(v) ^ (((signs[i / 32] >> (i % 32)) & 1u) << 31));
 }
 )metal";
@@ -68,15 +72,27 @@ inline constexpr auto rotate_source = R"metal(
         return;
     }
 
+    #ifdef VF_TRELLIS_MOE
+    const int source = DN ? m : (PREFILL ? int(order[m]) : m) / TOPK;
+    const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+    const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
+    auto read = [&](int i) {
+        if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
+        return float(in[i]);
+    };
+    #else
     const device X* in = x + size_t(m) * K + first;
+    const auto mask = signs;
+    auto read = [&](int i) { return float(in[i]); };
+    #endif
     threadgroup float values[ROT];
-    for (int i = tid; i < ROT; i += 128) values[i] = with_sign(float(in[i]), signs, first + i);
+    for (int i = tid; i < ROT; i += 128) values[i] = with_sign(read(i), mask, first + i);
     if constexpr (!PREFILL) {
         // Summing a split of the FWHT before rounding keeps only the first
         // column of its inner transform. Apply the remaining butterflies to it.
         if (tid < GROUPS) {
             float v[GROUPS];
-            for (int i = 0; i < GROUPS; ++i) v[i] = with_sign(float(in[i * XG]), signs, first + i * XG);
+            for (int i = 0; i < GROUPS; ++i) v[i] = with_sign(read(i * XG), mask, first + i * XG);
             for (int h = 1; h < GROUPS; h *= 2) {
                 for (int j = 0; j < GROUPS; j += 2 * h) {
                     for (int i = j; i < j + h; ++i) {
@@ -200,8 +216,13 @@ inline constexpr auto decode_source = R"metal(
     const int split = int(threadgroup_position_in_grid.z);
     float acc[MT] = {};
     const int first = split * XG;
+    #ifdef VF_TRELLIS_MOE
+    const device uint* bank = w + size_t(experts[first_row]) * (size_t(N / 16) * (K / 16) * W);
+    #else
+    const device uint* bank = w;
+    #endif
     for (int c = first; c < first + XG; c += 16) {
-        const auto tile = open_tile<K, W, STEP, FINE>(w, n / 16, c / 16);
+        const auto tile = open_tile<K, W, STEP, FINE>(bank, n / 16, c / 16);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const uchar4 bytes = tile.quad((n % 16) * 4 + q);
@@ -232,7 +253,17 @@ inline constexpr auto gemm_source = R"metal(
     constexpr int BM = 16, BN = 64, BK = 32, SN = 16;
     const int tid = int(thread_position_in_threadgroup.x);
     const int sg = int(simdgroup_index_in_threadgroup);
+    #ifdef VF_TRELLIS_MOE
+    const int tile_id = int(threadgroup_position_in_grid.y);
+    if (uint(tile_id) >= count[0]) return;
+    const device uint* tile_info = tiles + tile_id * 4;
+    const int row = int(tile_info[0]), len = int(tile_info[2]);
+    const device uint* bank = w + size_t(tile_info[1]) * (size_t(N / 16) * (K / 16) * W);
+    #else
     const int row = int(threadgroup_position_in_grid.y) * BM;
+    const int len = min(BM, rows - row);
+    const device uint* bank = w;
+    #endif
     const int col = int(threadgroup_position_in_grid.x) * BN;
     const int split = int(threadgroup_position_in_grid.z);
     threadgroup half a[BM * BK];
@@ -262,11 +293,19 @@ inline constexpr auto gemm_source = R"metal(
 
     const int first = split * (K / S);
     for (int k = first; k < first + K / S; k += BK) {
-        for (int i = tid; i < BM * BK; i += 128) a[i] = xh[size_t(row + i / BK) * K + k + i % BK];
+        for (int i = tid; i < BM * BK; i += 128) {
+            #ifdef VF_TRELLIS_MOE
+            // Incomplete expert tiles read the explicitly zeroed sentinel row.
+            const int m = i / BK < len ? row + i / BK : rows;
+            #else
+            const int m = row + i / BK;
+            #endif
+            a[i] = xh[size_t(m) * K + k + i % BK];
+        }
         for (int i = tid; i < BN * BK / 4; i += 128) {
             const int n = col + i / (BK / 4);
             const int c = k + (i % (BK / 4)) * 4;
-            const auto tile = open_tile<K, W, STEP, FINE>(w, n / 16, c / 16);
+            const auto tile = open_tile<K, W, STEP, FINE>(bank, n / 16, c / 16);
             const half4 v = half4(tile.quad((n % 16) * 4 + (c % 16) / 4));
             for (int j = 0; j < 4; ++j) b[4 * i + j] = half(256.0h + v[j]);
         }
@@ -302,7 +341,7 @@ inline constexpr auto gemm_source = R"metal(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = tid; i < BM * BN; i += 128) {
         const int m = row + i / BN;
-        if (m < rows) partial[(size_t(m) * S + split) * N + col + i % BN] = result[i];
+        if (i / BN < len) partial[(size_t(m) * S + split) * N + col + i % BN] = result[i];
     }
 )metal";
 
@@ -328,7 +367,15 @@ inline constexpr auto finish_source = R"metal(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         sum -= offset;
     }
-    float v = sum * scale[n];
+    #ifdef VF_TRELLIS_MOE
+    const uint expert = experts[m];
+    const auto mask = signs + size_t(expert) * (N / 32);
+    const float normalized_scale = float(scale[size_t(expert) * N + n]) * rs_scale;
+    #else
+    const auto mask = signs + K / 32;
+    const float normalized_scale = float(scale[n]) * rs_scale;
+    #endif
+    float v = sum * normalized_scale;
     for (uint bit = 1; bit < 32; bit *= 2) {
         const float p = simd_shuffle_xor(v, bit);
         v = (uint(lane) & bit) ? p - v : v + p;
@@ -344,7 +391,17 @@ inline constexpr auto finish_source = R"metal(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    y[size_t(m) * N + n] = bfloat(with_sign(vals[tid], signs + K / 32, n));
+    #ifdef VF_TRELLIS_MOE
+    const float result = with_sign(vals[tid], mask, n);
+    if constexpr (DN) {
+        const int route = PREFILL ? int(order[m]) : m;
+        y[size_t(route) * N + n] = Y(result * route_w[route]);
+    } else {
+        y[size_t(m) * N + n] = Y(result);
+    }
+    #else
+    y[size_t(m) * N + n] = bfloat(with_sign(vals[tid], mask, n));
+    #endif
 )metal";
 
 struct CodeParameters {
@@ -382,9 +439,11 @@ inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x,
 inline array finish(const TrellisLinearEntry& tr, const array& partial,
                     const array& sums, float centre, bool prefill) {
     static const auto kernel = vf::metal_kernel(
-        "trellis_finish", {"partial", "xsum", "scale", "signs", "centre"}, {"y"}, finish_source, signs_header);
+        "trellis_finish", {"partial", "xsum", "scale", "signs", "centre", "rs_scale"},
+        {"y"}, finish_source, signs_header);
     const int rows = partial.shape(0);
-    return kernel({partial, sums, prefill ? tr.rs_prefill : tr.rs_decode, tr.signs_concat, array(centre)},
+    return kernel({partial, sums, tr.rscale, tr.signs_concat, array(centre),
+                   array(rscale_normalizer(tr.rot_in, prefill))},
                   {{rows, tr.n}}, {mx::bfloat16}, {tr.n, rows, 1}, {threads, 1, 1},
                   {{"N", tr.n}, {"K", tr.k}, {"S", partial.shape(1)}, {"XGROUPS", sums.shape(1)},
                    {"PREFILL", prefill}}, std::nullopt, false, mx::Device::gpu)[0];

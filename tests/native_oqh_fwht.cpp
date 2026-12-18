@@ -46,6 +46,7 @@
 // target/native_oqh_fwht
 
 #include "text.cpp"
+#include "weights_fixture.hpp"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1237,6 +1238,10 @@ void r9_deepseek() {
 }
 
 void check_trellis_load_layout() {
+    constexpr auto trellis_plan = vf::precision::c_ds41_trellis_prefill;
+    constexpr auto sparse_plan = vf::precision::c_ds41_prefill;
+    CHECK(vf::deepseek_plan_supported(trellis_plan | sparse_plan, true), "DeepSeek accepts both prefill candidates");
+    CHECK(!vf::deepseek_plan_supported(trellis_plan), "DeepSeek rejects the Trellis prefill bit in decode");
     vf::Model model(false, false);
     auto& ds = model.deepseek.emplace();
     ds.config = vf::dsv41::Config::mini_4();
@@ -1245,6 +1250,7 @@ void check_trellis_load_layout() {
     cfg.head_dim = 128;
     cfg.q_lora_rank = 128;
     cfg.moe_inter_dim = 128;
+    cfg.o_lora_rank = 64;
     auto& weights = ds.weights;
     const auto put = [&](const std::string& key, const mx::Shape& shape) {
         weights.tensors.insert_or_assign(key, mx::zeros(shape, mx::bfloat16));
@@ -1295,6 +1301,10 @@ void check_trellis_load_layout() {
             projection(attn + ".indexer.wq_b", cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank);
         }
         if (cfg.is_kv_source(layer)) {
+            projection(attn + ".compressor.wkv", cfg.head_dim, cfg.hidden_size);
+            if (cfg.compress_ratio(layer) == 2) {
+                projection(attn + ".compressor.wgate", cfg.head_dim, cfg.hidden_size);
+            }
             projection(attn + ".indexer.wk", cfg.index_head_dim, cfg.head_dim);
         }
         const auto shared = base + ".ffn.shared_experts";
@@ -1320,6 +1330,54 @@ void check_trellis_load_layout() {
     const auto bank = ds.layer_key(0) + ".ffn.experts";
     add_bank(bank);
     verify("");
+
+    const auto reject_special_projection = [&](const std::string& name, int outputs, int inputs, bool dspark = false) {
+        auto saved_weights = std::move(weights);
+        const auto saved_cfg = cfg;
+        weights = vf::test::make_weights_variant(saved_weights);
+        add_bank(bank);
+        if (dspark) {
+            cfg.dspark_num_stages = 1;
+            cfg.dspark_target_layer_ids = {0};
+            cfg.dspark_n_routed_experts = cfg.moe_experts;
+            cfg.dspark_markov_rank = 128;
+            const auto stage = ds.dspark_stage_key(0);
+            const auto trunk = ds.layer_key(1);
+            for (const auto* suffix : {".attn.wq_a.weight", ".attn.wq_b.weight", ".attn.wkv.weight",
+                                       ".attn.wo_a.weight", ".attn.wo_b.weight", ".ffn.experts.w1.weight",
+                                       ".ffn.experts.w2.weight", ".ffn.experts.w3.weight",
+                                       ".ffn.shared_experts.w1.weight", ".ffn.shared_experts.w2.weight",
+                                       ".ffn.shared_experts.w3.weight"}) {
+                weights.tensors.emplace(stage + suffix, weights.get(trunk + suffix));
+            }
+            projection(stage + ".main_proj", cfg.hidden_size, cfg.hidden_size);
+            put(stage + ".main_norm.weight", {cfg.hidden_size});
+            put(stage + ".norm.weight", {cfg.hidden_size});
+            projection(stage + ".markov_head.embed", cfg.vocab_size, cfg.dspark_markov_rank);
+        }
+        weights.tensors.erase(name + ".weight");
+        trellis(name, outputs, inputs, 0, true);
+        const char* names[] = {name.c_str()};
+        constexpr uint32_t widths[] = {16};
+        register_codes(names, widths);
+        verify("unsupported trellis projection " + name);
+        cfg = saved_cfg;
+        weights = std::move(saved_weights);
+    };
+    reject_special_projection(ds.layer_key(0) + ".attn.wo_a", cfg.o_groups * cfg.o_lora_rank,
+                              cfg.num_heads / cfg.o_groups * cfg.head_dim);
+    reject_special_projection(ds.layer_key(0) + ".ffn.gate", 128, cfg.hidden_size);
+    reject_special_projection(ds.dspark_stage_key(0) + ".markov_head.head", cfg.vocab_size, 128, true);
+
+    const auto compressor = ds.layer_key(1) + ".attn.compressor";
+    for (const auto* suffix : {".wkv", ".wgate"}) {
+        const auto name = compressor + suffix;
+        weights.tensors.erase(name + ".weight");
+        verify("missing text tensor " + name);
+        projection(name, cfg.head_dim, cfg.hidden_size / 2);
+        verify("invalid checkpoint projection shape for " + name);
+        projection(name, cfg.head_dim, cfg.hidden_size);
+    }
 
     const auto query = ds.layer_key(3) + ".attn.indexer.wq_b";
     weights.tensors.erase(query + ".weight");

@@ -1779,9 +1779,18 @@ mod tests {
         assert_eq!(crate::quant_convert::estimated_resident_bytes(
             &fixture.0, &raw, &|_| true, crate::quant_convert::Target::Auto, budget,
         ).unwrap(), None);
-        let error = crate::text::TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false))
-            .err().expect("trellis model must stop before runtime construction");
-        assert!(error.to_string().contains("Trellis runtime dispatch not yet wired"));
+        // The sparse fixture has no full model weights. Stop after the pinned
+        // manifest passes inspection and before the runtime loads those weights.
+        let reached_load = std::cell::Cell::new(false);
+        let _ = crate::text::TextModel::load_deepseek41_with_hooks(
+            &fixture.0, 1, None, false, None,
+            || {
+                reached_load.set(true);
+                Err(std::io::Error::other("stop before loading the sparse fixture"))
+            },
+            || unreachable!("the hook stops before fingerprinting"),
+        );
+        assert!(reached_load.get());
         let manifest = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
         let baseline = DeepSeek41Manifest::inspect(&oqh_fixture(Vec::new(), serde_json::json!({})).0, false).unwrap();
         let trellis = "layers.2.attn.wq_b";

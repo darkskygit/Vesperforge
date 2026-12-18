@@ -2457,7 +2457,7 @@ impl TextModel {
     }
 
     #[cfg(test)]
-    fn load_deepseek41_with_hooks(
+    pub(crate) fn load_deepseek41_with_hooks(
         path: &Path,
         streams: usize,
         cache: Option<&Path>,
@@ -2490,9 +2490,6 @@ impl TextModel {
             .map_err(|err| file_error(path, err))?;
         let root = pinned.root;
         let mut manifest = pinned.manifest;
-        if manifest.tensors().keys().any(|name| name.ends_with(oqh::TRELLIS_WORDS)) {
-            return Err(TextError::other("Trellis runtime dispatch not yet wired".into()));
-        }
         let config_bytes = pinned.config_bytes;
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;

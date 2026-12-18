@@ -141,7 +141,7 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
                                               HessianTap* tap = nullptr);
 
 // Logits of the last layer's output: its learned pre_mix, the final norm and the head (FP32).
-Array forward_readout(const Model& model, const Array& h, const Array& pre_mix);
+Array forward_readout(const Model& model, const Array& h, const Array& pre_mix, bool exact_trellis = false);
 
 // Token embedding lookup without norm (BF16 [tokens.size(), hidden_size]).
 Array embed_tokens(const Model& model, std::span<const int32_t> tokens);

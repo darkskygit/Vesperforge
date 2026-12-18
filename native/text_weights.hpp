@@ -456,6 +456,10 @@ struct Weights {
         return trellis_banks_.size();
     }
 
+    bool has_trellis_weights() const {
+        return !trellis_linears_.empty() || !trellis_banks_.empty();
+    }
+
     bool has_fast(const std::string& prefix) const {
         return decode_hot_weights == this && has(prefix + ".fast.weight");
     }
@@ -548,11 +552,7 @@ private:
         const auto is = mx::reshape(isign, isign.ndim() == 2 ? mx::Shape{cols / 32} : mx::Shape{experts, cols / 32}, mx::Device::cpu);
         const auto os = mx::reshape(osign, bank ? mx::Shape{experts, n / 32} : mx::Shape{n / 32}, mx::Device::cpu);
         const auto inputs = bank && isign.ndim() == 2 ? mx::broadcast_to(is, {experts, cols / 32}, mx::Device::cpu) : is;
-        // Decode rotates unnormalized half inputs. Prefill normalizes before casting to half.
-        // Keep both derived scales and the joined masks lazy until a projection uses them.
-        const auto decode = mx::multiply(scale, Array(static_cast<float>(1 / std::sqrt(double(rot) * 128))), mx::Device::cpu);
-        const auto prefill = mx::multiply(scale, Array(static_cast<float>(1 / std::sqrt(128.0))), mx::Device::cpu);
-        return {code, n, cols, static_cast<int>(rot), words, scale, decode, prefill, isign, osign,
+        return {code, n, cols, static_cast<int>(rot), words, scale, isign, osign,
                 mx::concatenate({inputs, os}, -1, mx::Device::cpu)};
     }
 

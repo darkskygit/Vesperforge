@@ -50,7 +50,8 @@ std::vector<Bf> split_reference(const vf::TrellisLinearEntry& tr,
     const int k = tr.k, n = tr.n, rot = tr.rot_in;
     const int xg = std::min(rot, 512), splits = k / xg;
     const float centre = ref::code_spec(tr.code).centre;
-    const auto& scale = prefill ? tr.rs_prefill : tr.rs_decode;
+    const float scale_factor = static_cast<float>(1.0 / std::sqrt(prefill ? 128.0 : double(rot) * 128.0));
+    const auto* scale = tr.rscale.data<float>();
     std::vector<float> x(input.begin(), input.end()), sums(splits), y(n);
     ref::apply_signs(x, {tr.isign.data<uint32_t>(), size_t(k / 32)});
     for (int i = 0; i < splits; ++i) sums[i] = x[i * xg];
@@ -80,7 +81,7 @@ std::vector<Bf> split_reference(const vf::TrellisLinearEntry& tr,
                 sum += dot * 0x1p30f - offset;
             }
         }
-        y[j] = sum * scale.data<float>()[j];
+        y[j] = sum * (scale[j] * scale_factor);
     }
     ref::fwht(y, 128);
     ref::apply_signs(y, {tr.osign.data<uint32_t>(), size_t(n / 32)});
@@ -137,7 +138,7 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
         fx[i] = float(bx[i]);
     }
     const Array x(bx.data(), {m, k}, mx::bfloat16);
-    mx::eval({tr.words, tr.rs_decode, tr.rs_prefill, tr.signs_concat});
+    mx::eval({tr.words, tr.rscale, tr.signs_concat});
     const auto bytes = ref::unpack(tr);
     std::vector<Array> singles;
     for (int row = 0; row < m; ++row) {

@@ -204,11 +204,13 @@ struct ConeCohort {
         bool has_image_mask;
     };
 
-    ConeCohort(uint64_t id, size_t width, bool nax_sparse_prefill, bool shard_prefill)
-        : id(id), nax_sparse_prefill(nax_sparse_prefill), shard_prefill(shard_prefill), lanes(width) {}
+    ConeCohort(uint64_t id, size_t width, bool exact_trellis, bool nax_sparse_prefill, bool shard_prefill)
+        : id(id), exact_trellis(exact_trellis), nax_sparse_prefill(nax_sparse_prefill),
+          shard_prefill(shard_prefill), lanes(width) {}
 
     // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
     uint64_t id;
+    const bool exact_trellis;
     const bool nax_sparse_prefill;
     const bool shard_prefill;
     std::vector<Lane> lanes;
@@ -216,6 +218,10 @@ struct ConeCohort {
 };
 
 namespace {
+
+bool exact_trellis_prefill(const Model& model, vf::precision::Plan plan) {
+    return model.weights.has_trellis_weights() && (plan & vf::precision::c_ds41_trellis_prefill) == 0;
+}
 
 void begin_profile(std::optional<ProfileScope>& scope, std::span<Session* const> sessions,
                    const Config& cfg, bool prefill, bool instrument = true) {
@@ -253,12 +259,14 @@ Array final_readout(const Model& model,
                     const Array& h,
                     const Array& final_pre_mix,
                     bool exact_lanes,
-                    bool verify_nax = false) {
+                    bool verify_nax = false,
+                    bool exact_trellis = false) {
     const Config& cfg = model.config;
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
-    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax);
+    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax,
+                                false, exact_trellis);
     auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
     profile_eval(ProfilePhase::lm_head, result);
     return result;
@@ -369,7 +377,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool shard_prefill = false,
                                          HessianTap* hessian_tap = nullptr,
                                          bool verify_nax = false,
-                                         const Array* batch_positions = nullptr) {
+                                         const Array* batch_positions = nullptr,
+                                         bool exact_trellis = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -390,7 +399,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }();
         if (eng_in) {
             profile_materialize(h);
-            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax);
+            h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes, wide_nax, exact_trellis);
             profile_eval(ProfilePhase::engram_merge, h);
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
@@ -412,7 +421,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
-        return decode_linear(model.weights, in, key, exact_lanes, verify_nax);
+        return decode_linear(model.weights, in, key, exact_lanes, verify_nax, exact_trellis);
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
@@ -473,7 +482,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim) *
                                                static_cast<float>(cfg.index_n_heads));
         iw_all = mx::astype(
-            mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes),
+            mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes, false, exact_trellis),
                          Array(w_scale, mx::bfloat16)),
             mx::bfloat16);
         if (!batch_single_rows && !batch_ragged_cohort) {
@@ -657,7 +666,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                             x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                             start_positions[i], layer, *sessions[i], shared_attns[i],
                             model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
-                            swa_valid_start, shard_prefill));
+                            swa_valid_start, shard_prefill, exact_trellis));
                     }
                 } else if (exact_multi_row) {
                     const auto rows = attention_prepare_exact_rows_after_swa(
@@ -672,7 +681,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                         start_positions[i], layer, *sessions[i], shared_attns[i],
                         model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
-                        swa_valid_start, shard_prefill);
+                        swa_valid_start, shard_prefill, exact_trellis);
                     const auto o_lane = sparse_attn_split_gpu(
                         {&lane, 1}, model.weights.get(ap + ".attn_sink"),
                         cfg.swa_main_group_size, cfg.global_kv_group_size,
@@ -683,7 +692,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         x_lane, std::move(q_lane), swa_src, 0, true, iq_lane, iw_lane,
                         start_positions[i], layer, *sessions[i], shared_attns[i],
                         model.weights, lp, inv_freqs, exact_lanes, skip_owner_compress,
-                        swa_valid_start, shard_prefill);
+                        swa_valid_start, shard_prefill, exact_trellis);
                     o_parts.push_back(attention_run_lane(
                         lane, cfg, model.weights.get(ap + ".attn_sink"),
                         single_row_mqa8, nax_sparse_prefill, !fused_woa_input));
@@ -701,7 +710,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                                      start_positions[i], layer, *sessions[i],
                                                                      shared_attns[i], model.weights, lp, inv_freqs,
                                                                      exact_lanes, skip_owner_compress, swa_valid_start,
-                                                                     shard_prefill));
+                                                                     shard_prefill, exact_trellis));
                     }
                 } else if (exact_multi_row) {
                     o_parts.push_back(attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
@@ -713,7 +722,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              start_positions[i], layer, *sessions[i],
                                                              shared_attns[i], model.weights, lp, inv_freqs,
                                                              exact_lanes, skip_owner_compress, swa_valid_start,
-                                                             shard_prefill);
+                                                             shard_prefill, exact_trellis);
                     const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
                                                               cfg.swa_main_group_size, cfg.global_kv_group_size, nullptr,
                                                               nullptr, &lane.inv_freqs, cfg.rope_head_dim, verify_nax);
@@ -724,7 +733,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              shared_attns[i], model.weights, lp, inv_freqs,
                                                              exact_lanes, skip_owner_compress, swa_valid_start,
                                                              single_row_mqa8, nax_sparse_prefill, shard_prefill,
-                                                             !fused_woa_input));
+                                                             !fused_woa_input, exact_trellis));
                 }
             }
             offset += len;
@@ -753,12 +762,12 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                              cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
     }();
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
-                                                  model.woa8_policy(layer), verify_nax, fused_woa_input);
+                                                  model.woa8_policy(layer), verify_nax, fused_woa_input, exact_trellis);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
-                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax);
+                            model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax, exact_trellis);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -794,10 +803,10 @@ void append_state_roots(const Session& session, std::vector<Array>& roots) {
 }
 
 std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions,
-                                       bool nax_sparse_prefill, bool shard_prefill) {
+                                       bool exact_trellis, bool nax_sparse_prefill, bool shard_prefill) {
     static std::atomic<uint64_t> next_id{1};
     auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed),
-                                                sessions.size(), nax_sparse_prefill, shard_prefill);
+                                                sessions.size(), exact_trellis, nax_sparse_prefill, shard_prefill);
     const int mid = cfg.candidate_source_layer;
     for (size_t i = 0; i < sessions.size(); ++i) {
         auto& lane = cohort->lanes[i];
@@ -944,7 +953,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                                        h, pre_mix, sessions, starts, lengths,
                                                        masks, shared, nullptr, false, l == mid,
                                                        0, false, {}, false, tap_ptr,
-                                                       cohort.nax_sparse_prefill, cohort.shard_prefill);
+                                                       cohort.nax_sparse_prefill, cohort.shard_prefill,
+                                                       nullptr, false, nullptr, cohort.exact_trellis);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < layer_end) {
@@ -972,7 +982,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                                             {tap_off + len, cfg.hidden_size}));
                     }
                     inject_dspark_context_kv(model.weights, model.prefix, cfg, *sessions[i],
-                                             lane_taps, keep_start, false);
+                                             lane_taps, keep_start, false, cohort.exact_trellis);
                 }
                 tap_off += len;
             }
@@ -987,7 +997,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                 if (!(*segments)[caller].emit_logits) continue;
                 auto last_h = mx::slice(h, {end - 1, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size});
                 auto last_pre = mx::slice(pre_mix, {end - 1, 0}, {end, cfg.hc_mult});
-                (*out_logits)[caller] = final_readout(model, last_h, last_pre, false);
+                (*out_logits)[caller] = final_readout(model, last_h, last_pre, false, false,
+                                                       cohort.exact_trellis);
                 roots.push_back((*out_logits)[caller]);
             }
         }
@@ -1044,13 +1055,14 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
     const auto inv_freqs = rope::layer_inv_freqs_gpu(model.config, layer);
     auto out = run_layer_cohort(model, layer, inv_freqs, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
                                 engram_inputs, false, false, 0, false, {}, false, nullptr,
-                                (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(), tap);
+                                (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(),
+                                tap, false, nullptr, exact_trellis_prefill(model, plan));
     shared = std::move(shared_attns[0]);
     return out;
 }
 
-Array forward_readout(const Model& model, const Array& h, const Array& pre_mix) {
-    return final_readout(model, h, pre_mix, false);
+Array forward_readout(const Model& model, const Array& h, const Array& pre_mix, bool exact_trellis) {
+    return final_readout(model, h, pre_mix, false, false, exact_trellis);
 }
 
 Array embed_tokens(const Model& model, std::span<const int32_t> tokens) {
@@ -1112,7 +1124,7 @@ Array forward_prefill_multimodal(const Model& model,
             (image_mask != nullptr && !image_mask->empty()) ? image_mask : nullptr};
         std::vector<LaneSharedAttn> shared_attns(1);
         std::vector<size_t> caller_by_lane;
-        constexpr bool exact_lanes = false;
+        const bool exact_trellis = exact_trellis_prefill(model, plan);
         const bool shard_prefill = !stock_indexer_control();
 
         const rope::LayerInvFreqs rope_freqs(cfg);
@@ -1120,8 +1132,8 @@ Array forward_prefill_multimodal(const Model& model,
             auto [h_next, pre_next] = run_layer_cohort(
                 model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)), h, pre_mix, sessions,
                 start_positions, lane_lengths, lane_image_masks, shared_attns,
-                engram_inputs, exact_lanes, false, 0, false,
-                caller_by_lane, false, nullptr, false, shard_prefill);
+                engram_inputs, false, false, 0, false,
+                caller_by_lane, false, nullptr, false, shard_prefill, nullptr, false, nullptr, exact_trellis);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -1142,7 +1154,7 @@ Array forward_prefill_multimodal(const Model& model,
         if (emit_logits) {
             auto hi = mx::slice(h, {len - 1, 0, 0}, {len, cfg.hc_mult, cfg.hidden_size});
             auto pi = mx::slice(pre_mix, {len - 1, 0}, {len, cfg.hc_mult});
-            scores = final_readout(model, hi, pi, exact_lanes);
+            scores = final_readout(model, hi, pi, false, false, exact_trellis);
             mx::eval(scores);
         } else {
             std::vector<Array> roots;
@@ -1190,7 +1202,7 @@ void forward_prefill_cohort(const Model& model,
     if (caller_sessions.empty()) return;
 
     const Config& cfg = model.config;
-    constexpr bool exact_lanes = false;
+    const bool exact_trellis = exact_trellis_prefill(model, plan);
     const bool nax_sparse_prefill = (plan & vf::precision::c_ds41_prefill) != 0;
     const bool shard_prefill = !stock_indexer_control();
 
@@ -1225,6 +1237,7 @@ void forward_prefill_cohort(const Model& model,
     if (cone_enabled) {
         const size_t width = caller_sessions.size();
         cone_enabled = !cohort || (cohort->lanes.size() == width &&
+                                   cohort->exact_trellis == exact_trellis &&
                                    cohort->nax_sparse_prefill == nax_sparse_prefill &&
                                    cohort->shard_prefill == shard_prefill);
         if (cohort) caller_by_lane.resize(width, width);
@@ -1303,8 +1316,9 @@ void forward_prefill_cohort(const Model& model,
                                                        h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
-                                                       engram_inputs, exact_lanes, false, 0, false,
-                                                       caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill);
+                                                       engram_inputs, false, false, 0, false,
+                                                       caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
+                                                       nullptr, false, nullptr, exact_trellis);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < layers) {
@@ -1339,7 +1353,7 @@ void forward_prefill_cohort(const Model& model,
                             : mx::slice(t, {src_start, 0}, {offset + len, cfg.hidden_size}));
                 }
                 inject_dspark_context_kv(model.weights, model.prefix, cfg, *sessions[i],
-                                         lane_taps, start_positions[i] + (len - keep), exact_lanes);
+                                         lane_taps, start_positions[i] + (len - keep), false, exact_trellis);
                 for (const auto& ring : sessions[i]->dspark_rings) {
                     roots.push_back(ring.ring_array());
                 }
@@ -1354,7 +1368,7 @@ void forward_prefill_cohort(const Model& model,
                 const int first = segments[i].full_logits ? offset : offset + len - 1;
                 auto hi = mx::slice(h, {first, 0, 0}, {offset + len, cfg.hc_mult, cfg.hidden_size});
                 auto pi = mx::slice(pre_mix, {first, 0}, {offset + len, cfg.hc_mult});
-                out_logits[i] = final_readout(model, hi, pi, exact_lanes);
+                out_logits[i] = final_readout(model, hi, pi, false, false, exact_trellis);
             } else {
                 append_state_roots(*sessions[i], roots);
             }
@@ -1388,7 +1402,7 @@ void forward_prefill_cohort(const Model& model,
                 const auto live = entry.lock();
                 return !live || live->chunks.empty();
             });
-            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill);
+            cohort = start_cone(cfg, sessions, exact_trellis, nax_sparse_prefill, shard_prefill);
             *free = cohort;
         }
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
@@ -1422,8 +1436,8 @@ void forward_prefill_cohort(const Model& model,
             replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, image_mask);
             {
                 ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
-                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes,
-                                          rope_freqs.for_ratio(cfg.compress_ratio(mid)));
+                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", false,
+                                          rope_freqs.for_ratio(cfg.compress_ratio(mid)), exact_trellis);
             }
             replay.decoder.global_pools[owner] = session.global_pools[owner];
 
@@ -2108,14 +2122,17 @@ struct RestorePrewarmCalls {
     uint64_t saved_affine;
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
+    uint64_t saved_trellis_nax;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_shared(shared_ffn::calls),
-          saved_moe_fused(moe_fused::calls) {}
+          saved_moe_fused(moe_fused::calls),
+          saved_trellis_nax(trellis_moe::nax_launches) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
+        trellis_moe::nax_launches = saved_trellis_nax;
     }
 };
 
@@ -2136,9 +2153,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         cfg.hidden_size >= 8 && (cfg.hidden_size % 4) == 0 &&
         ((cfg.num_layers > 0 && cfg.moe_experts > 0 && cfg.moe_topk > 0) ||
          (cfg.has_dspark() && cfg.dspark_n_routed_experts > 0 && cfg.dspark_num_experts_per_tok > 0));
-    if (!warm_affine && !warm_shared && !warm_moe && !warm_hc_post) {
-        return {};
-    }
     const RestorePrewarmCalls restore;
     std::map<std::pair<int, int>, Array> zero_inputs;
     std::map<std::pair<int, int>, Array> idx_inputs;
@@ -2420,12 +2434,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
 
-        if (affine_shapes.empty() && shared_shapes.empty() &&
-            moe_w13_shapes.empty() && moe_w2_shapes.empty() && hc_post_shapes.empty()) {
-            clear_temps();
-            return {};
-        }
-
         std::set<int> moe_union_topks;
         if (warm_moe_batch) {
             for (const auto& entry : moe_w13_shapes) {
@@ -2506,6 +2514,32 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                             down, zeros_for(rows, dim), residual, hc_post_vec, hc_comb)) {
                         roots.push_back(std::move(*out));
                     }
+                }
+            }
+        }
+        // Compile each Trellis geometry once. Decode uses the same MoE
+        // pipeline for every row count, while dense decode specializes by MT.
+        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_shapes;
+        constexpr std::string_view suffix = ".tq_words";
+        for (const auto& [name, tensor] : weights.tensors) {
+            if (tensor.ndim() != 2 || !name.ends_with(suffix)) continue;
+            const auto* proj = weights.trellis_linear(name.substr(0, name.size() - suffix.size()));
+            if (proj && trellis_dense_shapes.emplace(proj->code, proj->k, proj->n, proj->rot_in).second) {
+                for (const int rows : {1, 2, 3, 4}) {
+                    roots.push_back(trellis::dense_decode(*proj, zeros_for(rows, proj->k)));
+                }
+                roots.push_back(trellis::dense_prefill(*proj, zeros_for(5, proj->k), mx::metal::is_nax_available()));
+            }
+        }
+        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_shapes;
+        for (int layer = 0; layer < cfg.num_layers; ++layer) {
+            const auto* bank = weights.trellis_experts(model.layer_key(layer) + ".ffn.experts");
+            if (bank && trellis_moe_shapes.emplace(bank->gu.code, bank->dn.code, bank->hidden, bank->inter,
+                                                   bank->rot_gu, bank->rot_dn, bank->shared_gu_isign).second) {
+                for (const int rows : {1, 5}) {
+                    roots.push_back(trellis_moe::forward_routed(
+                        *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
+                        sw_for(rows, cfg.moe_topk), cfg.swiglu_limit, rows == 1));
                 }
             }
         }

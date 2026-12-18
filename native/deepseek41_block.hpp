@@ -12,6 +12,7 @@
 #include "dsv41_moe_fused.hpp"
 #include "dsv41_prefill_seg.hpp"
 #include "dsv41_shared_ffn.hpp"
+#include "trellis_moe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1744,7 +1745,10 @@ inline Array moe_forward_routed(const Array& x,
                                 int min_lane_len = -1,
                                 HessianTap* tap = nullptr,
                                 bool verify_nax = false,
-                                const HcPostInput* hc = nullptr) {
+                                const HcPostInput* hc = nullptr,
+                                bool exact_trellis = false) {
+    const std::string ep = ffn_prefix + ".experts";
+    const auto* te = weights.trellis_experts(ep);
     const int n = x.shape(0);
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
@@ -1753,11 +1757,10 @@ inline Array moe_forward_routed(const Array& x,
         mx::metal::is_nax_available();
     const bool use_verify_nax = can_verify_nax && n >= kVerifyNaxMinRows;
 
-    const std::string ep = ffn_prefix + ".experts";
     // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: w1 and w3 rotate x
     // once before the gather, and w2 rotates the weighted BF16 activations at the same point
     // on every path. The router and the shared experts read x.
-    const auto* rotation = weights.rotation(ep);
+    const auto* rotation = te ? nullptr : weights.rotation(ep);
     const auto rotate = [&](const std::shared_ptr<const oqh::Mask>& mask) {
         return mask ? oqh::fwht(x, *mask) : x;
     };
@@ -1770,7 +1773,12 @@ inline Array moe_forward_routed(const Array& x,
     };
     Array down(0.0f);
     std::optional<Array> down_inverse;
-    if (!exact_lanes && eff_min_lane >= 64) {
+    if (te) {
+        if (tap) throw std::invalid_argument("Hessian taps do not support trellis expert banks");
+        down = trellis_moe::forward_routed(
+            *te, x, sel.indices, sel.weights, cfg.swiglu_limit, exact_lanes || exact_trellis, verify_nax);
+        profile_eval(ProfilePhase::moe_w2, down);
+    } else if (!exact_lanes && eff_min_lane >= 64) {
         // Group routes by expert for the sorted prefill projections. Small lanes
         // keep the unsorted path so a cohort cannot change their reduction.
         const auto [sorted_idx, sorted_w] = sort_moe_routes(sel);
@@ -1930,12 +1938,12 @@ inline Array moe_forward_routed(const Array& x,
     if (!sh_act) {
         const auto shared_gate_up = [&](const std::string& key) {
             return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
-                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax);
+                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax, exact_trellis);
         };
         sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
                                      cfg.swiglu_limit, x.dtype());
     }
-    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax);
+    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, exact_trellis);
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
         auto out = down_inverse
@@ -1960,7 +1968,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const Config& cfg,
                                                 bool exact_lanes,
                                                 HessianTap* tap = nullptr,
-                                                bool verify_nax = false) {
+                                                bool verify_nax = false,
+                                                bool exact_trellis = false) {
     auto [ffn_mix, x_ffn] = hc_mixes_and_pre_norm(
         h, weights.get(lp + ".hc_ffn_fn"),
         weights.get(lp + ".hc_ffn_scale"),
@@ -1984,7 +1993,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     }
     const HcPostInput post{h, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post);
+                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post,
+                                    exact_trellis);
     if (tap && tap->pass_a_only) {
         return {h, ffn_mix.pre};
     }
