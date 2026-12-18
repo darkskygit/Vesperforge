@@ -180,6 +180,22 @@ Array timestep_sinusoidal_cos_sin(float sigma, int dim);
 // Returns false when VESPERFORGE_ANIMA_NO_SINK=1 is set in the environment.
 bool anima_sink_enabled();
 
+// Returns false when VESPERFORGE_ANIMA_FUSED_ROPE=0 is set in the environment,
+// disabling both the fused self-attention QK RMSNorm + 3D NTK RoPE kernel and
+// the fused cross-attention Q RMSNorm + FP32 pack kernel.
+bool anima_fused_rope_enabled();
+
+// Fuses Q/K RMSNorm and 3D NTK split-half RoPE in one Metal kernel.
+// q and k have shape [L_img, H, D_h] with matching dtype (FP32, BF16, or FP16)
+// and D_h in {32, 64, 128}. When output_bhld is true, outputs have contiguous
+// [1, H, L_img, D_h] layout, or [L_img, H, D_h] otherwise.
+std::pair<Array, Array> qk_norm_3d_ntk_rope_fused(
+    const Array& q, const Array& k,
+    const Array& q_norm_weight, const Array& k_norm_weight,
+    const Rope3DTable& rope, float eps,
+    bool output_bhld = false,
+    mx::StreamOrDevice stream = {});
+
 // Precomputes Cross-Attention K (after k_norm) and V for all DiT layers.
 // context_valid: [T_t5, D_text]. When use_sink is true, stores only T_t5
 // tokens and records pad_tokens = max(0, context_pad_len - T_t5) for native

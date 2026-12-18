@@ -48,6 +48,42 @@ bool bit_equal_f32(const Array& a, const Array& b) {
     return std::memcmp(ac.data<float>(), bc.data<float>(), n * sizeof(float)) == 0;
 }
 
+bool bit_equal_raw(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    const auto ac = mx::contiguous(a);
+    const auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnvVar(std::string key, const char* value) : name(std::move(key)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            setenv(name.c_str(), prev.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
 float max_abs_diff_f32(const Array& a, const Array& b) {
     const auto diff = mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32));
     const auto m = mx::max(diff);
@@ -1460,6 +1496,313 @@ void test_run_handle_parity_and_cancellation() {
     std::filesystem::remove_all(f.dir);
 }
 
+void test_fused_qk_norm_3d_ntk_rope_0ulp() {
+    // 1. Operator-level 0-ULP parity across BF16/FP16/FP32, head_dims, and
+    //    non-aligned plus 512^2 / 768^2 / 1024^2 patch token counts.
+    struct Case {
+        int hp;
+        int wp;
+        int heads;
+        int head_dim;
+        mx::Dtype dtype;
+        const char* label;
+    };
+    const Case cases[] = {
+        {3, 5, 4, 128, mx::bfloat16, "fused_qk_rope_bf16_3x5_d128_0ulp"},
+        {3, 5, 4, 128, mx::float16, "fused_qk_rope_fp16_3x5_d128_0ulp"},
+        {3, 5, 4, 128, mx::float32, "fused_qk_rope_fp32_3x5_d128_0ulp"},
+        {7, 11, 2, 64, mx::bfloat16, "fused_qk_rope_bf16_7x11_d64_0ulp"},
+        {7, 11, 2, 32, mx::float16, "fused_qk_rope_fp16_7x11_d32_0ulp"},
+        {32, 32, 4, 128, mx::bfloat16, "fused_qk_rope_bf16_512sq_1024tok_0ulp"},
+        {48, 48, 4, 128, mx::float16, "fused_qk_rope_fp16_768sq_2304tok_0ulp"},
+        {64, 64, 4, 128, mx::bfloat16, "fused_qk_rope_bf16_1024sq_4096tok_0ulp"},
+        {64, 64, 2, 128, mx::float32, "fused_qk_rope_fp32_1024sq_4096tok_0ulp"},
+    };
+
+    uint32_t seed = 9100;
+    for (const auto& c : cases) {
+        DitConfig cfg;
+        cfg.num_heads = c.heads;
+        cfg.head_dim = c.head_dim;
+        const auto rope = build_3d_ntk_rope(c.hp, c.wp, cfg);
+        const int l_img = c.hp * c.wp;
+
+        const Array q = mx::astype(synth_f32({l_img, c.heads, c.head_dim}, seed++, 0.6f), c.dtype);
+        const Array k = mx::astype(synth_f32({l_img, c.heads, c.head_dim}, seed++, 0.6f), c.dtype);
+        const Array qw = mx::astype(synth_norm_f32(c.head_dim, seed++), c.dtype);
+        const Array kw = mx::astype(synth_norm_f32(c.head_dim, seed++), c.dtype);
+
+        const Array q_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(q, qw, cfg.norm_eps), rope);
+        const Array k_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(k, kw, cfg.norm_eps), rope);
+        const Array q_ref_bhld = mx::transpose(mx::expand_dims(q_ref, 0), {0, 2, 1, 3});
+        const Array k_ref_bhld = mx::transpose(mx::expand_dims(k_ref, 0), {0, 2, 1, 3});
+
+        const auto [q_lhd, k_lhd] =
+            qk_norm_3d_ntk_rope_fused(q, k, qw, kw, rope, cfg.norm_eps, false);
+        const auto [q_bhld, k_bhld] =
+            qk_norm_3d_ntk_rope_fused(q, k, qw, kw, rope, cfg.norm_eps, true);
+
+        const bool ok = bit_equal_raw(q_lhd, q_ref) && bit_equal_raw(k_lhd, k_ref) &&
+                        bit_equal_raw(q_bhld, q_ref_bhld) && bit_equal_raw(k_bhld, k_ref_bhld);
+        check(ok, c.label);
+
+        // Also check cross-attention Q norm + FP32 [1, H, L, D] pack path at 0-ULP.
+        const Array cq_ref = mx::astype(
+            mx::transpose(mx::expand_dims(mx::fast::rms_norm(q, qw, cfg.norm_eps), 0), {0, 2, 1, 3}),
+            mx::float32);
+        const Array cq_fused = q_norm_pack_fp32_fused(q, qw, cfg.norm_eps);
+        const std::string cross_label = std::string(c.label) + "_cross_q_pack";
+        check(bit_equal_raw(cq_fused, cq_ref), cross_label.c_str());
+    }
+
+    // 2. Non-contiguous views: non-zero offset, x_step != 1 transpose/stride,
+    //    strided weights/cos/sin, and negative-stride reversed slices at 0-ULP.
+    {
+        DitConfig cfg;
+        cfg.num_heads = 3;
+        cfg.head_dim = 128;
+        const int hp = 3;
+        const int wp = 5;
+        const int l_img = hp * wp;
+        const auto base_rope = build_3d_ntk_rope(hp, wp, cfg);
+
+        // Non-zero offset + strided last dim (x_step != 1) via transpose + slice.
+        const Array q_parent = synth_bf16({l_img + 2, cfg.head_dim * 2 + 2, cfg.num_heads + 1}, seed++, 0.6f);
+        const Array k_parent = synth_bf16({l_img + 2, cfg.head_dim * 2 + 2, cfg.num_heads + 1}, seed++, 0.6f);
+        const Array q_strided = mx::transpose(
+            mx::slice(q_parent, {1, 2, 1}, {1 + l_img, 2 + cfg.head_dim * 2, 1 + cfg.num_heads}, {1, 2, 1}),
+            {0, 2, 1});
+        const Array k_strided = mx::transpose(
+            mx::slice(k_parent, {1, 2, 1}, {1 + l_img, 2 + cfg.head_dim * 2, 1 + cfg.num_heads}, {1, 2, 1}),
+            {0, 2, 1});
+        const Array qw_parent = synth_norm_bf16(cfg.head_dim * 2 + 3, seed++);
+        const Array kw_parent = synth_norm_bf16(cfg.head_dim * 2 + 3, seed++);
+        const Array qw_strided = mx::slice(qw_parent, {1}, {1 + cfg.head_dim * 2}, {2});
+        const Array kw_strided = mx::slice(kw_parent, {2}, {2 + cfg.head_dim * 2}, {2});
+
+        const Array cos_parent = mx::concatenate({base_rope.cos, base_rope.cos}, 2);
+        const Array sin_parent = mx::concatenate({base_rope.sin, base_rope.sin}, 2);
+        Rope3DTable strided_rope;
+        strided_rope.half_t = base_rope.half_t;
+        strided_rope.half_spatial = base_rope.half_spatial;
+        strided_rope.cos = mx::slice(cos_parent, {0, 0, 1}, {l_img, 1, 1 + base_rope.half_spatial * 2}, {1, 1, 2});
+        strided_rope.sin = mx::slice(sin_parent, {0, 0, 1}, {l_img, 1, 1 + base_rope.half_spatial * 2}, {1, 1, 2});
+
+        const Array q_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(q_strided, qw_strided, cfg.norm_eps), strided_rope);
+        const Array k_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(k_strided, kw_strided, cfg.norm_eps), strided_rope);
+        const auto [q_got, k_got] =
+            qk_norm_3d_ntk_rope_fused(q_strided, k_strided, qw_strided, kw_strided, strided_rope, cfg.norm_eps, false);
+        check(bit_equal_raw(q_got, q_ref) && bit_equal_raw(k_got, k_ref),
+              "fused_qk_rope_noncontiguous_offset_strided_0ulp");
+
+        const Array cq_ref = mx::astype(
+            mx::transpose(mx::expand_dims(mx::fast::rms_norm(q_strided, qw_strided, cfg.norm_eps), 0), {0, 2, 1, 3}),
+            mx::float32);
+        const Array cq_got = q_norm_pack_fp32_fused(q_strided, qw_strided, cfg.norm_eps);
+        check(bit_equal_raw(cq_got, cq_ref), "fused_cross_q_pack_noncontiguous_offset_strided_0ulp");
+
+        // Negative-stride reversed slices on rows, last dim, weights, and cos/sin.
+        // Materialize contiguous copies for the stock rms_norm reference so the
+        // reference itself is unaffected by negative weight strides.
+        const Array q_rev = mx::slice(q_strided, {l_img - 1, cfg.num_heads - 1, cfg.head_dim - 1},
+                                      {-l_img - 1, -cfg.num_heads - 1, -cfg.head_dim - 1}, {-1, -1, -1});
+        const Array k_rev = mx::slice(k_strided, {l_img - 1, cfg.num_heads - 1, cfg.head_dim - 1},
+                                      {-l_img - 1, -cfg.num_heads - 1, -cfg.head_dim - 1}, {-1, -1, -1});
+        const Array qw_rev = mx::slice(qw_strided, {cfg.head_dim - 1}, {-cfg.head_dim - 1}, {-1});
+        const Array kw_rev = mx::slice(kw_strided, {cfg.head_dim - 1}, {-cfg.head_dim - 1}, {-1});
+        Rope3DTable rev_rope;
+        rev_rope.half_t = base_rope.half_t;
+        rev_rope.half_spatial = base_rope.half_spatial;
+        rev_rope.cos = mx::slice(base_rope.cos, {l_img - 1, 0, base_rope.half_spatial - 1},
+                                 {-l_img - 1, 1, -base_rope.half_spatial - 1}, {-1, 1, -1});
+        rev_rope.sin = mx::slice(base_rope.sin, {l_img - 1, 0, base_rope.half_spatial - 1},
+                                 {-l_img - 1, 1, -base_rope.half_spatial - 1}, {-1, 1, -1});
+        Rope3DTable rev_rope_c = rev_rope;
+        rev_rope_c.cos = mx::contiguous(rev_rope.cos);
+        rev_rope_c.sin = mx::contiguous(rev_rope.sin);
+
+        const Array q_rev_c = mx::contiguous(q_rev);
+        const Array k_rev_c = mx::contiguous(k_rev);
+        const Array qw_rev_c = mx::contiguous(qw_rev);
+        const Array kw_rev_c = mx::contiguous(kw_rev);
+        const Array q_rev_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(q_rev_c, qw_rev_c, cfg.norm_eps), rev_rope_c);
+        const Array k_rev_ref = apply_3d_ntk_rope_fp32(mx::fast::rms_norm(k_rev_c, kw_rev_c, cfg.norm_eps), rev_rope_c);
+        const auto [q_rev_got, k_rev_got] =
+            qk_norm_3d_ntk_rope_fused(q_rev, k_rev, qw_rev, kw_rev, rev_rope, cfg.norm_eps, false);
+        check(bit_equal_raw(q_rev_got, q_rev_ref) && bit_equal_raw(k_rev_got, k_rev_ref),
+              "fused_qk_rope_negative_stride_reversed_0ulp");
+
+        const Array cq_rev_ref = mx::astype(
+            mx::transpose(mx::expand_dims(mx::fast::rms_norm(q_rev_c, qw_rev_c, cfg.norm_eps), 0), {0, 2, 1, 3}),
+            mx::float32);
+        const Array cq_rev_got = q_norm_pack_fp32_fused(q_rev, qw_rev, cfg.norm_eps);
+        check(bit_equal_raw(cq_rev_got, cq_rev_ref), "fused_cross_q_pack_negative_stride_reversed_0ulp");
+    }
+
+    // 3. Boundary cases: empty l_img == 0, invalid arguments, and unsupported head_dim fallback.
+    {
+        const Array q0 = mx::zeros({0, 4, 128}, mx::bfloat16);
+        const Array k0 = mx::zeros({0, 4, 128}, mx::bfloat16);
+        const Array w0 = mx::ones({128}, mx::bfloat16);
+        Rope3DTable rope0;
+        rope0.half_t = 22;
+        rope0.half_spatial = 42;
+        rope0.cos = mx::zeros({0, 1, 42}, mx::float32);
+        rope0.sin = mx::zeros({0, 1, 42}, mx::float32);
+        const auto [qo0, ko0] = qk_norm_3d_ntk_rope_fused(q0, k0, w0, w0, rope0, 1e-6f, false);
+        const auto [qo1, ko1] = qk_norm_3d_ntk_rope_fused(q0, k0, w0, w0, rope0, 1e-6f, true);
+        const Array cqo0 = q_norm_pack_fp32_fused(q0, w0, 1e-6f);
+        check(qo0.shape() == mx::Shape{0, 4, 128} && ko0.shape() == mx::Shape{0, 4, 128} &&
+                  qo1.shape() == mx::Shape{1, 4, 0, 128} && ko1.shape() == mx::Shape{1, 4, 0, 128} &&
+                  cqo0.shape() == mx::Shape{1, 4, 0, 128} && cqo0.dtype() == mx::float32,
+              "fused_qk_rope_empty_l0_shapes_and_dtypes");
+
+        auto expect_invalid = [](auto&& fn, const char* label) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, label);
+        };
+
+        // Unsupported head_dim = 96
+        {
+            DitConfig bad_cfg;
+            bad_cfg.head_dim = 96;
+            const auto bad_rope = build_3d_ntk_rope(2, 2, bad_cfg);
+            const Array q96 = synth_bf16({4, 2, 96}, seed++);
+            const Array k96 = synth_bf16({4, 2, 96}, seed++);
+            const Array w96 = synth_norm_bf16(96, seed++);
+            expect_invalid(
+                [&] { (void)qk_norm_3d_ntk_rope_fused(q96, k96, w96, w96, bad_rope, 1e-6f, false); },
+                "fused_qk_rope_rejects_head_dim_96");
+        }
+        // Dtype mismatch (q BF16 vs k FP32, and q BF16 vs q_w FP32)
+        {
+            DitConfig ok_cfg;
+            ok_cfg.head_dim = 128;
+            const auto ok_rope = build_3d_ntk_rope(2, 2, ok_cfg);
+            const Array qb = synth_bf16({4, 2, 128}, seed++);
+            const Array kf = synth_f32({4, 2, 128}, seed++);
+            const Array wb = synth_norm_bf16(128, seed++);
+            const Array wf = synth_norm_f32(128, seed++);
+            expect_invalid(
+                [&] { (void)qk_norm_3d_ntk_rope_fused(qb, kf, wb, wb, ok_rope, 1e-6f, false); },
+                "fused_qk_rope_rejects_qk_dtype_mismatch");
+            expect_invalid(
+                [&] { (void)qk_norm_3d_ntk_rope_fused(qb, qb, wf, wb, ok_rope, 1e-6f, false); },
+                "fused_qk_rope_rejects_weight_dtype_mismatch");
+            // Non-float32 rope cos/sin
+            Rope3DTable bf16_rope = ok_rope;
+            bf16_rope.cos = mx::astype(ok_rope.cos, mx::bfloat16);
+            expect_invalid(
+                [&] { (void)qk_norm_3d_ntk_rope_fused(qb, qb, wb, wb, bf16_rope, 1e-6f, false); },
+                "fused_qk_rope_rejects_non_fp32_rope");
+            // Invalid rope half split
+            Rope3DTable bad_split = ok_rope;
+            bad_split.half_t = 20;
+            expect_invalid(
+                [&] { (void)qk_norm_3d_ntk_rope_fused(qb, qb, wb, wb, bad_split, 1e-6f, false); },
+                "fused_qk_rope_rejects_invalid_rope_split");
+        }
+        // Unsupported head_dim = 24 in dit_forward_step falls back to stock path at 0-ULP
+        {
+            DitConfig fb_cfg;
+            fb_cfg.num_layers = 1;
+            fb_cfg.hidden_size = 48;
+            fb_cfg.num_heads = 2;
+            fb_cfg.head_dim = 24;
+            fb_cfg.text_dim = 32;
+            fb_cfg.ffn_size = 96;
+            fb_cfg.adaln_rank = 16;
+            fb_cfg.context_pad_len = 8;
+
+            auto raw = build_raw_dit_single(fb_cfg, "net.", true, false, seed++);
+            Weights w;
+            DitConfig inferred{};
+            normalize_anima_tensors(raw, &w, nullptr, &inferred, nullptr);
+            inferred.context_pad_len = fb_cfg.context_pad_len;
+
+            const Array latent = synth_f32({1, 16, 4, 6}, seed++, 0.35f);
+            const Array ctx = synth_f32({4, fb_cfg.text_dim}, seed++, 0.25f);
+            const auto rope = build_3d_ntk_rope(2, 3, inferred);
+            const auto kv = precompute_cross_kv(w, ctx, inferred, true);
+
+            Array v_default(0.0f);
+            {
+                ScopedEnvVar env("VESPERFORGE_ANIMA_FUSED_ROPE", nullptr);
+                v_default = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+                mx::eval(v_default);
+            }
+            Array v_stock(0.0f);
+            {
+                ScopedEnvVar env("VESPERFORGE_ANIMA_FUSED_ROPE", "0");
+                v_stock = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+                mx::eval(v_stock);
+            }
+            check(bit_equal_raw(v_default, v_stock), "dit_forward_step_unsupported_head_dim_24_fallback_0ulp");
+        }
+    }
+
+    // 4. End-to-end synthetic DiT forward step: fused (default) vs VESPERFORGE_ANIMA_FUSED_ROPE=0.
+    struct DitCase {
+        mx::Dtype dtype;
+        const char* label;
+    };
+    const DitCase dit_cases[] = {
+        {mx::bfloat16, "dit_forward_step_fused_vs_env0_bf16_0ulp"},
+        {mx::float16, "dit_forward_step_fused_vs_env0_fp16_0ulp"},
+        {mx::float32, "dit_forward_step_fused_vs_env0_fp32_0ulp"},
+    };
+    for (const auto& dc : dit_cases) {
+        DitConfig cfg;
+        cfg.num_layers = 2;
+        cfg.hidden_size = 512;
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 1024;
+        cfg.adaln_rank = 64;
+        cfg.context_pad_len = 16;
+
+        auto raw = build_raw_dit_single(cfg, "net.", false, false, seed++);
+        for (auto& [key, arr] : raw) {
+            if (arr.dtype() != dc.dtype) {
+                arr = mx::astype(arr, dc.dtype);
+            }
+        }
+        Weights w;
+        DitConfig inferred{};
+        normalize_anima_tensors(raw, &w, nullptr, &inferred, nullptr);
+        inferred.context_pad_len = cfg.context_pad_len;
+
+        const int lat_h = 10; // 5 patches
+        const int lat_w = 14; // 7 patches -> non-aligned 35 tokens
+        const Array latent = synth_f32({1, 16, lat_h, lat_w}, seed++, 0.35f);
+        const Array ctx = synth_f32({6, cfg.text_dim}, seed++, 0.25f);
+        const auto rope = build_3d_ntk_rope(lat_h / 2, lat_w / 2, inferred);
+        const auto kv = precompute_cross_kv(w, ctx, inferred, true);
+
+        Array v_fused(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ANIMA_FUSED_ROPE", nullptr);
+            check(anima_fused_rope_enabled(), "anima_fused_rope_enabled_default_true");
+            v_fused = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+            mx::eval(v_fused);
+        }
+        Array v_stock(0.0f);
+        {
+            ScopedEnvVar env("VESPERFORGE_ANIMA_FUSED_ROPE", "0");
+            check(!anima_fused_rope_enabled(), "anima_fused_rope_enabled_env0_false");
+            v_stock = dit_forward_step(w, latent, kv, rope, 0.5f, inferred);
+            mx::eval(v_stock);
+        }
+        check(bit_equal_raw(v_fused, v_stock), dc.label);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1468,6 +1811,7 @@ int main() {
     test_standalone_diffusers_text_conditioner_without_prefix();
     test_patchify_68_to_64_and_asymmetric_unpatchify();
     test_3d_ntk_rope_fp32_and_temporal_skip();
+    test_fused_qk_norm_3d_ntk_rope_0ulp();
     test_three_schemas_dynamic_layers_and_pos_embedder_whitelist();
     test_mlx_sinks_vs_explicit_zero_pad();
     test_dual_domain_lora_and_fail_closed();
