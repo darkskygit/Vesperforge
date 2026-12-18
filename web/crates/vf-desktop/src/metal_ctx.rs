@@ -59,6 +59,28 @@ impl MetalContext {
         fmt: MTLPixelFormat,
         usage: MTLTextureUsage,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+        self.create_texture_with_mode(w, h, fmt, usage, MTLStorageMode::Shared)
+    }
+
+    /// Allocates a GPU-private 2D `MTLTexture` for lossless tile-compressed render targets.
+    pub fn create_private_texture(
+        &self,
+        w: u32,
+        h: u32,
+        fmt: MTLPixelFormat,
+        usage: MTLTextureUsage,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+        self.create_texture_with_mode(w, h, fmt, usage, MTLStorageMode::Private)
+    }
+
+    fn create_texture_with_mode(
+        &self,
+        w: u32,
+        h: u32,
+        fmt: MTLPixelFormat,
+        usage: MTLTextureUsage,
+        mode: MTLStorageMode,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 fmt,
@@ -68,7 +90,7 @@ impl MetalContext {
             )
         };
         desc.setUsage(usage);
-        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setStorageMode(mode);
         self.device
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| "failed to create Metal texture".to_owned())

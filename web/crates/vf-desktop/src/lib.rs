@@ -8,6 +8,8 @@ pub mod transport;
 
 #[cfg(target_os = "macos")]
 pub mod atlas;
+#[cfg(all(target_os = "macos", feature = "visual-fixture"))]
+pub mod bench;
 #[cfg(target_os = "macos")]
 pub mod core_text;
 #[cfg(target_os = "macos")]
@@ -16,3 +18,5 @@ pub mod headless;
 pub mod metal_ctx;
 #[cfg(target_os = "macos")]
 pub mod renderer;
+#[cfg(target_os = "macos")]
+pub mod window;

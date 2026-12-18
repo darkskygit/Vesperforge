@@ -55,7 +55,7 @@ impl HeadlessSurface {
         })
     }
 
-    fn ensure_target(
+    pub(crate) fn ensure_target(
         &mut self,
         w: u32,
         h: u32,
@@ -99,7 +99,7 @@ impl HeadlessSurface {
 }
 
 #[cfg(feature = "visual-fixture")]
-fn ensure_demo_images(
+pub(crate) fn ensure_demo_images(
     renderer: &mut MetalRenderer,
     frame: &RenderedAppFrame,
 ) -> Result<(), String> {

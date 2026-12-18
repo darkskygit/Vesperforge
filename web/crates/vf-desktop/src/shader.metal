@@ -63,18 +63,24 @@ vertex VertOut prim_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
                          const device Prim *prims [[buffer(0)]], constant float2 &vp [[buffer(1)]]) {
     const float2 corners[6] = { {0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1} };
     float2 c = corners[vid];
-    Prim pr = prims[iid];
-    float2 px = pr.bounds.xy + c * pr.bounds.zw;
-    return { float4(px.x / vp.x * 2.0 - 1.0, 1.0 - px.y / vp.y * 2.0, 0.0, 1.0), px, mix(pr.uv.xy, pr.uv.zw, c), iid };
+    const device Prim &pr = prims[iid];
+    float2 lo = max(pr.bounds.xy, pr.clip.xy - 1.0);
+    float2 hi = min(pr.bounds.xy + pr.bounds.zw, pr.clip.zw + 1.0);
+    if (any(hi <= lo)) {
+        return { float4(-2.0, -2.0, 0.0, 1.0), float2(0.0), float2(0.0), iid };
+    }
+    float2 px = mix(lo, hi, c);
+    float2 t = (px - pr.bounds.xy) / max(pr.bounds.zw, 1e-4);
+    return { float4(px.x / vp.x * 2.0 - 1.0, 1.0 - px.y / vp.y * 2.0, 0.0, 1.0), px, mix(pr.uv.xy, pr.uv.zw, t), iid };
 }
 
 fragment float4 prim_frag(VertOut in [[stage_in]], const device Prim *prims [[buffer(0)]], const device GradStop *stops [[buffer(2)]],
                           texture2d<float> gray_tex [[texture(0)]], texture2d<float> color_tex [[texture(1)]],
                           sampler lin_s [[sampler(0)]], sampler near_s [[sampler(1)]]) {
-    Prim pr = prims[in.iid];
+    const device Prim &pr = prims[in.iid];
     float2 p = in.px;
     float clip = clamp(min(p.x - pr.clip.x, pr.clip.z - p.x) + 0.5, 0.0, 1.0) * clamp(min(p.y - pr.clip.y, pr.clip.w - p.y) + 0.5, 0.0, 1.0);
-    if (clip <= 0.0) discard_fragment();
+    if (clip <= 0.0) return float4(0.0);
     float4 col = pr.color0;
     float cov = 1.0;
     if (pr.kind == 0u) {
@@ -85,7 +91,7 @@ fragment float4 prim_frag(VertOut in [[stage_in]], const device Prim *prims [[bu
     } else if (pr.kind == 2u) {
         float2 a = pr.rect.xy, ab = pr.rect.zw - a;
         float len = length(ab);
-        if (len < 1e-4) discard_fragment();
+        if (len < 1e-4) return float4(0.0);
         float2 dir = ab / len, rel = p - a;
         cov = clamp(0.5 - max(abs(dot(rel, dir) - len * 0.5) - len * 0.5, abs(rel.x * -dir.y + rel.y * dir.x) - pr.p0.y * 0.5), 0.0, 1.0);
     } else if (pr.kind == 3u) {

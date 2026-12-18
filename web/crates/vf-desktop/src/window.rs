@@ -1,0 +1,918 @@
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_core_foundation::CGSize;
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_metal::MTLPixelFormat;
+use objc2_quartz_core::{CAMetalLayer, CATransaction};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde_json::json;
+use vf_gpui::input::{CursorKind, HitRegion, hit_test};
+use vf_gpui::theme::ThemeMode;
+use vf_web::app::{UiEvent, VfWebApp};
+use vf_web::state::InputModality;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Theme, Window, WindowId};
+
+use crate::core_text::CoreTextMeasurer;
+use crate::headless::HeadlessSurface;
+use crate::renderer::MetalRenderer;
+use crate::transport::{IntentSink, NoopIntentSink};
+
+/// Next runloop scheduling action derived from `RenderedAppFrame.next_timer_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleAction {
+    Wait,
+    WaitUntilMs(u64),
+}
+
+/// Deterministic event-loop schedule that suspends the thread completely when idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSchedule {
+    pub action: ScheduleAction,
+    pub redraw_requested: bool,
+}
+
+impl FrameSchedule {
+    /// Plans the next event-loop wait policy from the frame's requested timer.
+    pub fn plan(next_timer_ms: Option<u64>) -> Self {
+        match next_timer_ms {
+            None => Self {
+                action: ScheduleAction::Wait,
+                redraw_requested: false,
+            },
+            Some(ms) => Self {
+                action: ScheduleAction::WaitUntilMs(ms.max(1)),
+                redraw_requested: false,
+            },
+        }
+    }
+}
+
+/// Maps all five `CursorKind` variants to native `winit` cursor icons.
+pub fn cursor_icon(kind: CursorKind) -> CursorIcon {
+    match kind {
+        CursorKind::Default => CursorIcon::Default,
+        CursorKind::Pointer => CursorIcon::Pointer,
+        CursorKind::Text => CursorIcon::Text,
+        CursorKind::ColResize => CursorIcon::ColResize,
+        CursorKind::RowResize => CursorIcon::RowResize,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeSelection {
+    Light,
+    Dark,
+    System,
+}
+
+struct WindowConfig {
+    demo: Option<String>,
+    theme: ThemeSelection,
+    width: u32,
+    height: u32,
+}
+
+fn parse_size(raw: &str) -> Result<(u32, u32), String> {
+    let (w, h) = raw
+        .split_once('x')
+        .ok_or_else(|| format!("bad --size {raw}"))?;
+    let w: u32 = w.parse().map_err(|_| format!("bad width {w}"))?;
+    let h: u32 = h.parse().map_err(|_| format!("bad height {h}"))?;
+    if w == 0 || h == 0 {
+        return Err(format!("size must be non-zero: {raw}"));
+    }
+    Ok((w, h))
+}
+
+fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
+    let mut cfg = WindowConfig {
+        demo: None,
+        theme: ThemeSelection::System,
+        width: 1440,
+        height: 900,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        match args.get(i).map(String::as_str) {
+            Some("--demo") => {
+                i += 1;
+                let scene = args
+                    .get(i)
+                    .ok_or_else(|| "missing scene name after --demo".to_owned())?;
+                cfg.demo = Some(scene.clone());
+            }
+            Some("--theme") => {
+                i += 1;
+                cfg.theme = match args.get(i).map(String::as_str) {
+                    Some("light") => ThemeSelection::Light,
+                    Some("dark") => ThemeSelection::Dark,
+                    Some("system") => ThemeSelection::System,
+                    other => {
+                        return Err(format!("bad --theme {}", other.unwrap_or("<missing>")));
+                    }
+                };
+            }
+            Some("--size") => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing WxH after --size".to_owned())?;
+                let (w, h) = parse_size(raw)?;
+                cfg.width = w;
+                cfg.height = h;
+            }
+            Some(other) => return Err(format!("unknown argument: {other}")),
+            None => {}
+        }
+        i += 1;
+    }
+    #[cfg(not(feature = "visual-fixture"))]
+    if cfg.demo.is_some() {
+        return Err("--demo requires the visual-fixture feature".to_owned());
+    }
+    Ok(cfg)
+}
+
+/// Launches the native 120Hz `CAMetalLayer` desktop window for either a demo scene or default app.
+pub fn run_window_cli(args: &[String]) -> Result<(), String> {
+    let cfg = parse_window_config(args)?;
+    let event_loop = EventLoop::new().map_err(|e| format!("event loop failed: {e}"))?;
+    let mut handler = DesktopApp::new(cfg)?;
+    event_loop
+        .run_app(&mut handler)
+        .map_err(|e| format!("event loop error: {e}"))?;
+    if let Some(err) = handler.fatal_error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+struct ClickTracker {
+    last_time: Option<Instant>,
+    last_pos: (f32, f32),
+    count: u8,
+}
+
+impl ClickTracker {
+    fn new() -> Self {
+        Self {
+            last_time: None,
+            last_pos: (0.0, 0.0),
+            count: 0,
+        }
+    }
+
+    fn register(&mut self, x: f32, y: f32) -> u8 {
+        let now = Instant::now();
+        let near = self.last_time.is_some_and(|t| {
+            let dx = x - self.last_pos.0;
+            let dy = y - self.last_pos.1;
+            now.duration_since(t) <= Duration::from_millis(350) && (dx * dx + dy * dy) <= 36.0
+        });
+        self.count = if near { (self.count % 3) + 1 } else { 1 };
+        self.last_time = Some(now);
+        self.last_pos = (x, y);
+        self.count
+    }
+}
+
+struct DesktopApp {
+    cfg: WindowConfig,
+    window: Option<Arc<Window>>,
+    layer: Option<Retained<CAMetalLayer>>,
+    renderer: MetalRenderer,
+    measurer: Rc<CoreTextMeasurer>,
+    app: VfWebApp,
+    intent_sink: Box<dyn IntentSink>,
+    dark: bool,
+    start_instant: Instant,
+    base_now_ms: u64,
+    base_wall_ms: Option<u64>,
+    has_presented: bool,
+    cursor: (f32, f32),
+    last_cursor_kind: CursorKind,
+    last_hit_regions: Vec<HitRegion>,
+    modifiers: ModifiersState,
+    clicks: ClickTracker,
+    dirty: bool,
+    next_deadline: Option<Instant>,
+    fatal_error: Option<String>,
+}
+
+impl DesktopApp {
+    fn new(cfg: WindowConfig) -> Result<Self, String> {
+        let renderer = MetalRenderer::new()?;
+        let measurer = Rc::new(CoreTextMeasurer::new());
+        let dark = matches!(cfg.theme, ThemeSelection::Dark);
+        let mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let mut app = VfWebApp::new(mode, false);
+        let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = measurer.clone();
+        app.measurer.set_backend(measurer_dyn);
+        app.set_input_modality(InputModality {
+            coarse_pointer: false,
+            can_hover: true,
+        });
+        app.set_native_text_input(false);
+        Ok(Self {
+            cfg,
+            window: None,
+            layer: None,
+            renderer,
+            measurer,
+            app,
+            intent_sink: Box::new(NoopIntentSink),
+            dark,
+            start_instant: Instant::now(),
+            base_now_ms: 1000,
+            base_wall_ms: None,
+            has_presented: false,
+            cursor: (0.0, 0.0),
+            last_cursor_kind: CursorKind::Default,
+            last_hit_regions: Vec::new(),
+            modifiers: ModifiersState::empty(),
+            clicks: ClickTracker::new(),
+            dirty: true,
+            next_deadline: None,
+            fatal_error: None,
+        })
+    }
+
+    fn sync_clocks(&mut self) {
+        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(elapsed_ms);
+        apply_clock_offset(
+            &mut self.app,
+            self.base_now_ms,
+            self.base_wall_ms,
+            elapsed_ms,
+            wall_ms,
+        );
+    }
+
+    fn init_demo_if_requested(
+        &mut self,
+        logical_w: f32,
+        logical_h: f32,
+        dpr: f32,
+    ) -> Result<(), String> {
+        #[cfg(feature = "visual-fixture")]
+        if let Some(scene) = self.cfg.demo.clone() {
+            let team = scene == "team"
+                || scene.starts_with("team-")
+                || matches!(
+                    scene.as_str(),
+                    "at-team-members"
+                        | "drawer-narrow-team"
+                        | "drawer-narrow-peek"
+                        | "peek-running"
+                );
+            let wall_origin: u64 = if team {
+                1_781_532_030_000
+            } else {
+                1_735_689_600_000
+            };
+            self.app.set_now_ms(1000);
+            self.app.set_local_clock_ms(wall_origin + 1000);
+            self.app.load_demo_state(&scene);
+            self.app.set_native_text_input(false);
+            let mut frame = self.app.render_frame(logical_w, logical_h, dpr);
+            for step in 1..=3u64 {
+                let now = 1000 + step * 1000;
+                self.app.set_now_ms(now);
+                self.app.set_local_clock_ms(wall_origin + now);
+                frame = self.app.render_frame(logical_w, logical_h, dpr);
+            }
+            crate::headless::ensure_demo_images(&mut self.renderer, &frame)?;
+            self.renderer.invalidate_content_cache();
+            self.base_now_ms = 4000;
+            self.base_wall_ms = Some(wall_origin + 4000);
+            self.start_instant = Instant::now();
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            let _ = (logical_w, logical_h, dpr);
+        }
+        Ok(())
+    }
+
+    fn configure_layer_size(&self, size: PhysicalSize<u32>, dpr: f64) {
+        if let Some(layer) = &self.layer {
+            layer.setDrawableSize(CGSize::new(
+                f64::from(size.width.max(1)),
+                f64::from(size.height.max(1)),
+            ));
+            layer.setContentsScale(dpr.max(1.0));
+        }
+    }
+
+    fn render_now(&mut self, sync_transaction: bool) {
+        let (Some(window), Some(layer)) = (self.window.clone(), self.layer.clone()) else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let dpr = window.scale_factor().max(1.0) as f32;
+        let logical_w = (size.width as f32 / dpr).max(1.0);
+        let logical_h = (size.height as f32 / dpr).max(1.0);
+        self.sync_clocks();
+        let frame = self.app.render_frame(logical_w, logical_h, dpr);
+        if !frame.intents.is_empty() {
+            self.intent_sink.execute(frame.intents.clone());
+        }
+        self.last_hit_regions = frame.scene.hit_regions.clone();
+        let schedule = FrameSchedule::plan(frame.next_timer_ms);
+        self.next_deadline = match schedule.action {
+            ScheduleAction::Wait => None,
+            ScheduleAction::WaitUntilMs(ms) => Some(Instant::now() + Duration::from_millis(ms)),
+        };
+
+        if !sync_transaction
+            && self.has_presented
+            && frame.content_unchanged
+            && frame.overlay_unchanged
+        {
+            return;
+        }
+
+        if sync_transaction {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setPresentsWithTransaction(true);
+        }
+        let drawable = layer.nextDrawable();
+        if let Some(drawable) = drawable {
+            match self.renderer.render_app_frame_to_drawable(
+                &frame,
+                &self.measurer,
+                self.dark,
+                &drawable,
+                sync_transaction,
+            ) {
+                Ok(()) => self.has_presented = true,
+                Err(err) => self.fatal_error = Some(err),
+            }
+        }
+        if sync_transaction {
+            CATransaction::commit();
+            layer.setPresentsWithTransaction(false);
+        }
+    }
+
+    fn apply_theme(&mut self, theme: Theme) {
+        let mode = match theme {
+            Theme::Dark => ThemeMode::Dark,
+            Theme::Light => ThemeMode::Light,
+        };
+        self.dark = matches!(mode, ThemeMode::Dark);
+        self.app.set_theme_mode(mode);
+        self.renderer.invalidate_content_cache();
+        self.has_presented = false;
+        self.dirty = true;
+    }
+
+    fn update_cursor(&mut self, x: f32, y: f32) {
+        let kind = hit_test(&self.last_hit_regions, x, y)
+            .map(|r| r.cursor)
+            .unwrap_or(CursorKind::Default);
+        if kind != self.last_cursor_kind {
+            self.last_cursor_kind = kind;
+            if let Some(window) = &self.window {
+                window.set_cursor(cursor_icon(kind));
+            }
+        }
+    }
+}
+
+fn map_key_name(key: &Key) -> Option<String> {
+    match key {
+        Key::Named(named) => Some(
+            match named {
+                NamedKey::Enter => "Enter",
+                NamedKey::Escape => "Escape",
+                NamedKey::Backspace => "Backspace",
+                NamedKey::Tab => "Tab",
+                NamedKey::Space => " ",
+                NamedKey::ArrowUp => "ArrowUp",
+                NamedKey::ArrowDown => "ArrowDown",
+                NamedKey::ArrowLeft => "ArrowLeft",
+                NamedKey::ArrowRight => "ArrowRight",
+                NamedKey::Home => "Home",
+                NamedKey::End => "End",
+                NamedKey::PageUp => "PageUp",
+                NamedKey::PageDown => "PageDown",
+                NamedKey::Delete => "Delete",
+                _ => return None,
+            }
+            .to_owned(),
+        ),
+        Key::Character(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+impl ApplicationHandler for DesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let mut attrs = Window::default_attributes()
+            .with_title("Vesperforge")
+            .with_inner_size(LogicalSize::new(
+                f64::from(self.cfg.width),
+                f64::from(self.cfg.height),
+            ));
+        attrs = match self.cfg.theme {
+            ThemeSelection::Light => attrs.with_theme(Some(Theme::Light)),
+            ThemeSelection::Dark => attrs.with_theme(Some(Theme::Dark)),
+            ThemeSelection::System => attrs,
+        };
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.fatal_error = Some(format!("window creation failed: {err}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        if self.cfg.theme == ThemeSelection::System
+            && let Some(sys_theme) = window.theme()
+        {
+            self.apply_theme(sys_theme);
+        }
+
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&self.renderer.ctx.device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        if let Some(cs) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
+            layer.setColorspace(Some(&cs));
+        }
+        layer.setDisplaySyncEnabled(true);
+        layer.setMaximumDrawableCount(3);
+        let phys = window.inner_size();
+        let dpr = window.scale_factor().max(1.0);
+        layer.setDrawableSize(CGSize::new(
+            f64::from(phys.width.max(1)),
+            f64::from(phys.height.max(1)),
+        ));
+        layer.setContentsScale(dpr);
+
+        if let Ok(wh) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = wh.as_raw()
+        {
+            let ns_view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+            unsafe {
+                let _: () = objc2::msg_send![ns_view, setWantsLayer: true];
+                let _: () = objc2::msg_send![ns_view, setLayer: &*layer];
+            }
+        }
+
+        let logical_w = (phys.width as f64 / dpr).max(1.0) as f32;
+        let logical_h = (phys.height as f64 / dpr).max(1.0) as f32;
+        if let Err(err) = self.init_demo_if_requested(logical_w, logical_h, dpr as f32) {
+            self.fatal_error = Some(err);
+            event_loop.exit();
+            return;
+        }
+        self.window = Some(window);
+        self.layer = Some(layer);
+        self.dirty = true;
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let dpr = self
+            .window
+            .as_ref()
+            .map_or(1.0, |w| w.scale_factor().max(1.0) as f32);
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                self.configure_layer_size(new_size, f64::from(dpr));
+                self.renderer.invalidate_content_cache();
+                self.has_presented = false;
+                self.render_now(true);
+                self.dirty = false;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(window) = &self.window {
+                    self.configure_layer_size(window.inner_size(), scale_factor);
+                }
+                self.renderer.invalidate_content_cache();
+                self.has_presented = false;
+                self.render_now(true);
+                self.dirty = false;
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                if self.cfg.theme == ThemeSelection::System {
+                    self.apply_theme(theme);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let x = position.x as f32 / dpr;
+                let y = position.y as f32 / dpr;
+                self.cursor = (x, y);
+                let intents = self.app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+                self.intent_sink.execute(intents);
+                self.update_cursor(x, y);
+                self.dirty = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let intents = self.app.dispatch_ui_event(UiEvent::PointerLeave);
+                self.intent_sink.execute(intents);
+                self.dirty = true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = self.cursor;
+                let intents = match (state, button) {
+                    (ElementState::Pressed, MouseButton::Right) => self
+                        .app
+                        .dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false }),
+                    (ElementState::Pressed, btn) => {
+                        let clicks = self.clicks.register(x, y);
+                        let button_id = match btn {
+                            MouseButton::Left => 0,
+                            MouseButton::Middle => 1,
+                            MouseButton::Right => 2,
+                            _ => 0,
+                        };
+                        self.app.dispatch_ui_event(UiEvent::PointerDown {
+                            x,
+                            y,
+                            clicks,
+                            shift: self.modifiers.shift_key(),
+                            button: button_id,
+                            touch: false,
+                        })
+                    }
+                    (ElementState::Released, _) => {
+                        self.app.dispatch_ui_event(UiEvent::PointerUp { x, y })
+                    }
+                };
+                self.intent_sink.execute(intents);
+                self.dirty = true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = self.cursor;
+                let ev = match delta {
+                    MouseScrollDelta::PixelDelta(pos) => UiEvent::Wheel {
+                        x,
+                        y,
+                        delta_x: -pos.x as f32 / dpr,
+                        delta_y: -pos.y as f32 / dpr,
+                        delta_mode: 0,
+                    },
+                    MouseScrollDelta::LineDelta(lx, ly) => UiEvent::Wheel {
+                        x,
+                        y,
+                        delta_x: -lx,
+                        delta_y: -ly,
+                        delta_mode: 1,
+                    },
+                };
+                let intents = self.app.dispatch_ui_event(ev);
+                self.intent_sink.execute(intents);
+                self.dirty = true;
+            }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(key_name) = map_key_name(&event.logical_key)
+                {
+                    let (_, intents) = self.app.route_key_down_with_repeat(
+                        self.modifiers.super_key(),
+                        self.modifiers.control_key(),
+                        self.modifiers.alt_key(),
+                        self.modifiers.shift_key(),
+                        key_name,
+                        event.repeat,
+                        "",
+                        "",
+                    );
+                    self.intent_sink.execute(intents);
+                    self.dirty = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.dirty = false;
+                self.render_now(false);
+                if self.fatal_error.is_some() {
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.dirty {
+            self.dirty = false;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        if let Some(deadline) = self.next_deadline {
+            if Instant::now() >= deadline {
+                self.next_deadline = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+fn process_cpu_time_ms() -> f64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    if rc != 0 {
+        return 0.0;
+    }
+    let u = unsafe { usage.assume_init() };
+    let user_ms = (u.ru_utime.tv_sec as f64) * 1000.0 + (u.ru_utime.tv_usec as f64) / 1000.0;
+    let sys_ms = (u.ru_stime.tv_sec as f64) * 1000.0 + (u.ru_stime.tv_usec as f64) / 1000.0;
+    user_ms + sys_ms
+}
+
+fn wait_idle_kqueue(secs: u64) -> Result<(), String> {
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err("kqueue creation failed".to_owned());
+    }
+    let ts = libc::timespec {
+        tv_sec: secs as libc::time_t,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::kevent(kq, std::ptr::null(), 0, std::ptr::null_mut(), 0, &ts) };
+    unsafe {
+        libc::close(kq);
+    }
+    if rc < 0 {
+        return Err("kevent idle wait failed".to_owned());
+    }
+    Ok(())
+}
+
+/// Converges a static scene, renders one Metal frame, verifies `FrameSchedule::Wait`, suspends
+/// for `secs` via `kqueue`, and measures `getrusage(RUSAGE_SELF)` CPU time delta.
+pub fn run_check_idle_cpu(secs: u64) -> Result<(String, bool), String> {
+    let mut surface = HeadlessSurface::new()?;
+    let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = surface.measurer.clone();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.measurer.set_backend(measurer_dyn);
+    app.set_input_modality(InputModality {
+        coarse_pointer: false,
+        can_hover: true,
+    });
+    let wall_origin: u64 = 1_735_689_600_000;
+    app.set_now_ms(1000);
+    app.set_local_clock_ms(wall_origin + 1000);
+    #[cfg(feature = "visual-fixture")]
+    app.load_demo_state("cjk-mixed-prose");
+    app.set_native_text_input(false);
+    let mut frame = app.render_frame(1440.0, 900.0, 2.0);
+    for step in 1..=3u64 {
+        let now = 1000 + step * 1000;
+        app.set_now_ms(now);
+        app.set_local_clock_ms(wall_origin + now);
+        frame = app.render_frame(1440.0, 900.0, 2.0);
+    }
+    #[cfg(feature = "visual-fixture")]
+    crate::headless::ensure_demo_images(&mut surface.renderer, &frame)?;
+    let target = surface.ensure_target(2880, 1800)?;
+    surface
+        .renderer
+        .render_app_frame(&frame, &surface.measurer, false, &target)?;
+
+    let schedule = FrameSchedule::plan(frame.next_timer_ms);
+    let cpu_before = process_cpu_time_ms();
+    if schedule.action == ScheduleAction::Wait && !schedule.redraw_requested {
+        wait_idle_kqueue(secs)?;
+    }
+    let cpu_after = process_cpu_time_ms();
+    let cpu_ms = (cpu_after - cpu_before).max(0.0);
+    let cpu_pct = (cpu_ms / (secs as f64 * 1000.0)) * 100.0;
+    let pass = frame.next_timer_ms.is_none()
+        && schedule.action == ScheduleAction::Wait
+        && !schedule.redraw_requested
+        && cpu_ms < 1.0;
+
+    let report = json!({
+        "seconds": secs,
+        "next_timer_ms": frame.next_timer_ms,
+        "schedule": match schedule.action {
+            ScheduleAction::Wait => "wait",
+            ScheduleAction::WaitUntilMs(_) => "wait_until",
+        },
+        "redraw_requested": schedule.redraw_requested,
+        "cpu_ms": (cpu_ms * 10000.0).round() / 10000.0,
+        "cpu_pct": (cpu_pct * 10000.0).round() / 10000.0,
+        "pass": pass,
+    });
+    let pretty = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    Ok((pretty, pass))
+}
+
+fn apply_clock_offset(
+    app: &mut VfWebApp,
+    base_now_ms: u64,
+    base_wall_ms: Option<u64>,
+    elapsed_ms: u64,
+    system_wall_ms: u64,
+) {
+    app.set_now_ms(base_now_ms.saturating_add(elapsed_ms));
+    let wall = base_wall_ms.map_or(system_wall_ms, |b| b.saturating_add(elapsed_ms));
+    app.set_local_clock_ms(wall);
+}
+
+#[cfg(test)]
+mod tests {
+    use vf_gpui::input::CursorKind;
+    use winit::window::CursorIcon;
+
+    use super::{FrameSchedule, ScheduleAction, cursor_icon};
+
+    #[test]
+    fn frame_schedule_waits_when_idle_and_sets_timer_when_animating() {
+        assert_eq!(
+            FrameSchedule::plan(None),
+            FrameSchedule {
+                action: ScheduleAction::Wait,
+                redraw_requested: false,
+            }
+        );
+        assert_eq!(
+            FrameSchedule::plan(Some(16)),
+            FrameSchedule {
+                action: ScheduleAction::WaitUntilMs(16),
+                redraw_requested: false,
+            }
+        );
+        assert_eq!(
+            FrameSchedule::plan(Some(0)),
+            FrameSchedule {
+                action: ScheduleAction::WaitUntilMs(1),
+                redraw_requested: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cursor_kind_maps_all_five_variants() {
+        let cases = [
+            (CursorKind::Default, CursorIcon::Default),
+            (CursorKind::Pointer, CursorIcon::Pointer),
+            (CursorKind::Text, CursorIcon::Text),
+            (CursorKind::ColResize, CursorIcon::ColResize),
+            (CursorKind::RowResize, CursorIcon::RowResize),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(cursor_icon(kind), expected);
+        }
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn static_scene_converges_to_idle_wait_and_active_animates() {
+        use crate::core_text::CoreTextMeasurer;
+        use std::rc::Rc;
+        use vf_gpui::theme::ThemeMode;
+        use vf_web::app::VfWebApp;
+        use vf_web::state::InputModality;
+
+        let measurer: Rc<dyn vf_gpui::text::TextMeasurer> = Rc::new(CoreTextMeasurer::new());
+        let wall_origin: u64 = 1_735_689_600_000;
+
+        let mut static_app = VfWebApp::new(ThemeMode::Light, false);
+        static_app.measurer.set_backend(Rc::clone(&measurer));
+        static_app.set_input_modality(InputModality {
+            coarse_pointer: false,
+            can_hover: true,
+        });
+        static_app.set_now_ms(1000);
+        static_app.set_local_clock_ms(wall_origin + 1000);
+        static_app.load_demo_state("cjk-mixed-prose");
+        static_app.set_native_text_input(false);
+        let mut static_frame = static_app.render_frame(1440.0, 900.0, 2.0);
+        for step in 1..=3u64 {
+            let now = 1000 + step * 1000;
+            static_app.set_now_ms(now);
+            static_app.set_local_clock_ms(wall_origin + now);
+            static_frame = static_app.render_frame(1440.0, 900.0, 2.0);
+        }
+        assert_eq!(static_frame.next_timer_ms, None);
+        assert_eq!(
+            FrameSchedule::plan(static_frame.next_timer_ms),
+            FrameSchedule {
+                action: ScheduleAction::Wait,
+                redraw_requested: false,
+            }
+        );
+
+        let mut active_app = VfWebApp::new(ThemeMode::Light, false);
+        active_app.measurer.set_backend(measurer);
+        active_app.set_input_modality(InputModality {
+            coarse_pointer: false,
+            can_hover: true,
+        });
+        active_app.set_now_ms(1000);
+        active_app.set_local_clock_ms(wall_origin + 1000);
+        active_app.load_demo_state("active");
+        active_app.set_native_text_input(false);
+        let mut active_frame = active_app.render_frame(1440.0, 900.0, 2.0);
+        for step in 1..=3u64 {
+            let now = 1000 + step * 1000;
+            active_app.set_now_ms(now);
+            active_app.set_local_clock_ms(wall_origin + now);
+            active_frame = active_app.render_frame(1440.0, 900.0, 2.0);
+        }
+        assert_eq!(active_frame.next_timer_ms, Some(16));
+        assert_eq!(
+            FrameSchedule::plan(active_frame.next_timer_ms),
+            FrameSchedule {
+                action: ScheduleAction::WaitUntilMs(16),
+                redraw_requested: false,
+            }
+        );
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn demo_clock_advances_active_spinner_after_convergence() {
+        use crate::core_text::CoreTextMeasurer;
+        use std::rc::Rc;
+        use vf_gpui::scene::DrawCommand;
+        use vf_gpui::theme::ThemeMode;
+        use vf_web::app::VfWebApp;
+        use vf_web::state::InputModality;
+
+        let measurer: Rc<dyn vf_gpui::text::TextMeasurer> = Rc::new(CoreTextMeasurer::new());
+        let wall_origin: u64 = 1_735_689_600_000;
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.measurer.set_backend(measurer);
+        app.set_input_modality(InputModality {
+            coarse_pointer: false,
+            can_hover: true,
+        });
+        app.set_now_ms(1000);
+        app.set_local_clock_ms(wall_origin + 1000);
+        app.load_demo_state("active");
+        app.set_native_text_input(false);
+        let _ = app.render_frame(1440.0, 900.0, 2.0);
+        for step in 1..=3u64 {
+            let now = 1000 + step * 1000;
+            app.set_now_ms(now);
+            app.set_local_clock_ms(wall_origin + now);
+            let _ = app.render_frame(1440.0, 900.0, 2.0);
+        }
+
+        let base_now_ms = 4000;
+        let base_wall_ms = Some(wall_origin + 4000);
+        super::apply_clock_offset(&mut app, base_now_ms, base_wall_ms, 0, 0);
+        let frame0 = app.render_frame(1440.0, 900.0, 2.0);
+        super::apply_clock_offset(&mut app, base_now_ms, base_wall_ms, 250, 0);
+        let frame1 = app.render_frame(1440.0, 900.0, 2.0);
+
+        let spinner_phase = |cmds: &[DrawCommand]| -> Option<f32> {
+            cmds.iter().find_map(|c| match c {
+                DrawCommand::Spinner { phase_deg, .. } => Some(*phase_deg),
+                _ => None,
+            })
+        };
+        let p0 = spinner_phase(&frame0.scene.commands);
+        let p1 = spinner_phase(&frame1.scene.commands);
+        assert!(
+            p0.is_some() && p1.is_some(),
+            "active scene must draw a spinner"
+        );
+        assert_ne!(p0, p1, "spinner phase must advance with demo elapsed_ms");
+    }
+}

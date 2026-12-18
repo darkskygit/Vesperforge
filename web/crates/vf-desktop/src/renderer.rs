@@ -4,6 +4,8 @@ use std::fmt::{Debug, Write as _};
 use std::hash::{Hash, Hasher};
 use std::ptr::{NonNull, null};
 
+use std::time::Instant;
+
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -12,10 +14,11 @@ use objc2_core_graphics::{
     CGMutablePath, CGPath,
 };
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect,
-    MTLStoreAction, MTLTexture, MTLTextureUsage,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDrawable, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLScissorRect, MTLStoreAction, MTLTexture, MTLTextureUsage,
 };
+use objc2_quartz_core::CAMetalDrawable;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{DrawCommand, FontWeight, IconId, TextAlign};
 use vf_web::app::RenderedAppFrame;
@@ -108,6 +111,13 @@ pub struct PlateSpec<'a> {
     pub panel_shadow: bool,
     pub shadow_color: &'a str,
     pub opacity: f32,
+}
+
+/// Per-frame CPU encode and GPU execution timing from an offscreen Metal submission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTiming {
+    pub encode_cpu_ms: f64,
+    pub gpu_ms: f64,
 }
 
 /// Retained Metal 2D renderer covering all 20 `DrawCommand` variants, 56 icons, and plate blur.
@@ -223,9 +233,86 @@ impl MetalRenderer {
         self.has_content_cache = false;
     }
 
-    /// Renders a complete `RenderedAppFrame` (Content, Scrim, FloatPlates, Overlay) into `target`.
+    /// Renders a complete `RenderedAppFrame` (Content, Scrim, FloatPlates, Overlay) into `target`
+    /// and waits for GPU completion (for offscreen readback).
     pub fn render_app_frame(
         &mut self,
+        frame: &RenderedAppFrame,
+        measurer: &CoreTextMeasurer,
+        dark: bool,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<(), String> {
+        let _ = self.render_app_frame_timed(frame, measurer, dark, target)?;
+        Ok(())
+    }
+
+    /// Renders a complete `RenderedAppFrame` into offscreen `target`, waits for GPU completion
+    /// without readback, and returns CPU encode time and Metal GPU execution time.
+    pub fn render_app_frame_timed(
+        &mut self,
+        frame: &RenderedAppFrame,
+        measurer: &CoreTextMeasurer,
+        dark: bool,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<FrameTiming, String> {
+        autoreleasepool(|_| {
+            let t0 = Instant::now();
+            let cb = self
+                .ctx
+                .queue
+                .commandBuffer()
+                .ok_or("command buffer failed")?;
+            self.encode_app_frame(&cb, frame, measurer, dark, target)?;
+            cb.commit();
+            let encode_cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            cb.waitUntilCompleted();
+            let gpu_start = cb.GPUStartTime();
+            let gpu_end = cb.GPUEndTime();
+            let gpu_ms = if gpu_end > gpu_start {
+                (gpu_end - gpu_start) * 1000.0
+            } else {
+                0.0
+            };
+            Ok(FrameTiming {
+                encode_cpu_ms,
+                gpu_ms,
+            })
+        })
+    }
+
+    /// Renders `frame` into a `CAMetalDrawable`. Normal interactive frames present asynchronously
+    /// without blocking the CPU. Resize transaction frames commit, wait, and call `drawable.present()`.
+    pub fn render_app_frame_to_drawable(
+        &mut self,
+        frame: &RenderedAppFrame,
+        measurer: &CoreTextMeasurer,
+        dark: bool,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        sync_transaction: bool,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let target = drawable.texture();
+            let cb = self
+                .ctx
+                .queue
+                .commandBuffer()
+                .ok_or("command buffer failed")?;
+            self.encode_app_frame(&cb, frame, measurer, dark, &target)?;
+            if sync_transaction {
+                cb.commit();
+                cb.waitUntilCompleted();
+                drawable.present();
+            } else {
+                cb.presentDrawable(ProtocolObject::from_ref(drawable));
+                cb.commit();
+            }
+            Ok(())
+        })
+    }
+
+    fn encode_app_frame(
+        &mut self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
         frame: &RenderedAppFrame,
         measurer: &CoreTextMeasurer,
         dark: bool,
@@ -234,89 +321,99 @@ impl MetalRenderer {
         let dpr = frame.scene.dpr.max(1.0);
         let w_px = (frame.scene.width * dpr).round().max(1.0) as u32;
         let h_px = (frame.scene.height * dpr).round().max(1.0) as u32;
-        self.ensure_targets(w_px, h_px)?;
         let reuse = frame.content_unchanged && self.has_content_cache && !self.images_dirty;
+        let direct = !reuse
+            && frame.scrim.is_none()
+            && frame.float_plates.is_empty()
+            && frame.scene.overlay.is_empty();
+        if direct {
+            self.images_dirty = false;
+            self.record_pass(
+                &frame.scene.commands,
+                measurer,
+                dark,
+                dpr,
+                w_px as f32,
+                h_px as f32,
+            );
+            self.sync_atlases()?;
+            self.encode_pass(cb, target, w_px, h_px, true)?;
+            self.has_content_cache = false;
+            return Ok(());
+        }
+        self.ensure_targets(w_px, h_px)?;
         let content_tex = self.content_tex.clone().ok_or("missing content texture")?;
         self.images_dirty = false;
-        autoreleasepool(|_| {
-            let cb = self
-                .ctx
-                .queue
-                .commandBuffer()
-                .ok_or("command buffer failed")?;
-            if !reuse {
-                self.record_pass(
-                    &frame.scene.commands,
-                    measurer,
-                    dark,
-                    dpr,
-                    w_px as f32,
-                    h_px as f32,
-                );
-                self.sync_atlases()?;
-                self.encode_pass(&cb, &content_tex, w_px, h_px, true)?;
-                self.has_content_cache = true;
-            }
-            self.begin_pass();
-            let full = [0.0, 0.0, w_px as f32, h_px as f32];
+        if !reuse {
+            self.record_pass(
+                &frame.scene.commands,
+                measurer,
+                dark,
+                dpr,
+                w_px as f32,
+                h_px as f32,
+            );
+            self.sync_atlases()?;
+            self.encode_pass(cb, &content_tex, w_px, h_px, true)?;
+            self.has_content_cache = true;
+        }
+        self.begin_pass();
+        let full = [0.0, 0.0, w_px as f32, h_px as f32];
+        self.push_prim(
+            Prim {
+                bounds: full,
+                rect: full,
+                clip: full,
+                color0: [1.0; 4],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                kind: 4,
+                flags: 8,
+                ..Prim::default()
+            },
+            Some(content_tex),
+        );
+        if let Some(scrim) = &frame.scrim {
+            let mut col = parse_css_color(&scrim.color);
+            col[3] *= scrim.opacity.clamp(0.0, 1.0);
             self.push_prim(
                 Prim {
                     bounds: full,
                     rect: full,
                     clip: full,
-                    color0: [1.0; 4],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    kind: 4,
-                    flags: 8,
+                    color0: col,
+                    kind: 0,
                     ..Prim::default()
                 },
-                Some(content_tex),
+                None,
             );
-            if let Some(scrim) = &frame.scrim {
-                let mut col = parse_css_color(&scrim.color);
-                col[3] *= scrim.opacity.clamp(0.0, 1.0);
-                self.push_prim(
-                    Prim {
-                        bounds: full,
-                        rect: full,
-                        clip: full,
-                        color0: col,
-                        kind: 0,
-                        ..Prim::default()
-                    },
-                    None,
-                );
-            }
-            self.encode_pass(&cb, target, w_px, h_px, true)?;
-            for p in &frame.float_plates {
-                let spec = PlateSpec {
-                    rect: p.rect,
-                    radius: p.radius,
-                    fill: &p.fill,
-                    border_top: &p.border_top,
-                    border_bottom: &p.border_bottom,
-                    panel_shadow: is_panel_shadow(&p.shadow_tier),
-                    shadow_color: &p.shadow_color,
-                    opacity: p.opacity,
-                };
-                self.encode_float_plate(&cb, target, &spec, dpr, w_px, h_px)?;
-            }
-            if !frame.scene.overlay.is_empty() {
-                self.record_pass(
-                    &frame.scene.overlay,
-                    measurer,
-                    dark,
-                    dpr,
-                    w_px as f32,
-                    h_px as f32,
-                );
-                self.sync_atlases()?;
-                self.encode_pass(&cb, target, w_px, h_px, false)?;
-            }
-            cb.commit();
-            cb.waitUntilCompleted();
-            Ok(())
-        })
+        }
+        self.encode_pass(cb, target, w_px, h_px, true)?;
+        for p in &frame.float_plates {
+            let spec = PlateSpec {
+                rect: p.rect,
+                radius: p.radius,
+                fill: &p.fill,
+                border_top: &p.border_top,
+                border_bottom: &p.border_bottom,
+                panel_shadow: is_panel_shadow(&p.shadow_tier),
+                shadow_color: &p.shadow_color,
+                opacity: p.opacity,
+            };
+            self.encode_float_plate(cb, target, &spec, dpr, w_px, h_px)?;
+        }
+        if !frame.scene.overlay.is_empty() {
+            self.record_pass(
+                &frame.scene.overlay,
+                measurer,
+                dark,
+                dpr,
+                w_px as f32,
+                h_px as f32,
+            );
+            self.sync_atlases()?;
+            self.encode_pass(cb, target, w_px, h_px, false)?;
+        }
+        Ok(())
     }
 
     fn record_pass(
@@ -346,16 +443,18 @@ impl MetalRenderer {
         self.content_tex =
             Some(
                 self.ctx
-                    .create_texture(w_px, h_px, MTLPixelFormat::BGRA8Unorm, usage)?,
+                    .create_private_texture(w_px, h_px, MTLPixelFormat::BGRA8Unorm, usage)?,
             );
-        self.ping_tex = Some(
-            self.ctx
-                .create_texture(hw, hh, MTLPixelFormat::BGRA8Unorm, usage)?,
-        );
-        self.pong_tex = Some(
-            self.ctx
-                .create_texture(hw, hh, MTLPixelFormat::BGRA8Unorm, usage)?,
-        );
+        self.ping_tex =
+            Some(
+                self.ctx
+                    .create_private_texture(hw, hh, MTLPixelFormat::BGRA8Unorm, usage)?,
+            );
+        self.pong_tex =
+            Some(
+                self.ctx
+                    .create_private_texture(hw, hh, MTLPixelFormat::BGRA8Unorm, usage)?,
+            );
         self.cached_size = (w_px, h_px);
         self.has_content_cache = false;
         Ok(())
@@ -818,7 +917,7 @@ impl MetalRenderer {
                     let fw = font_weight(*weight);
                     let fit =
                         max_width.map(|mw| measurer.fit_text(text, mw, *size, *mono, fw, *italic));
-                    let sh = measurer.shape_line(
+                    let sh = measurer.shape_line_cached(
                         fit.as_deref().unwrap_or(text),
                         *size,
                         *mono,
@@ -866,7 +965,8 @@ impl MetalRenderer {
                             None,
                         );
                     }
-                    let sh = measurer.shape_line(text, *size, *mono, font_weight(*weight), false);
+                    let sh =
+                        measurer.shape_line_cached(text, *size, *mono, font_weight(*weight), false);
                     self.emit_shaped(
                         &sh,
                         sc.tx + *x * sc.scale,
