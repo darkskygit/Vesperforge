@@ -1426,7 +1426,7 @@ pub fn render_workbench_frame(
     if let Some(entry) = app.presence.get(&PresenceKey::TreeNavigator)
         && let PresenceSnapshot::Tree(tree) = entry.snapshot
     {
-        let motion = SurfaceMotion::new(&entry, (stage.x + stage.w * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, !narrow, &scene);
+        let motion = SurfaceMotion::new(&entry, (stage.x + stage.w * 0.5, crate::tokens::PALETTE_TOP.min((vh * 0.14).max(24.0))), 0.0, !crate::tree_nav::fills_stage(stage), &scene);
         let previous = scene.layer();
         scene.set_layer(vf_gpui::scene::LayerId::Overlay);
         let first = plates.floats.len();

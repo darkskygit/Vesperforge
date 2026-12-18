@@ -14,7 +14,7 @@ use crate::ui::{
     format_clock, hit, hit_styled, match_label, match_spans, segmented_for_pointer,
     segmented_width_for_pointer, switch,
 };
-use crate::tokens::{DOT_STROKE, HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TOUCH_TARGET, TypeRole, pointer_size, truncate_end};
+use crate::tokens::{DOT_STROKE, HAIRLINE, PALETTE_TOP, Palette2026, RectExt, TOUCH_TARGET, TypeRole, pointer_size, truncate_end};
 
 const TREE_BRANCH_STROKE: f32 = 1.5;
 const HEADER_ROW_H: f32 = 48.0;
@@ -25,6 +25,26 @@ const NODE_ICON_GAP: f32 = 6.0;
 const TITLE_READOUT_GAP: f32 = 8.0;
 /// Clear space between a line of text and the full width button under it in the stacked footer.
 const STACKED_BUTTON_GAP: f32 = 8.0;
+/// A panel narrower than this stacks its header and footer. A stage narrower than this gets a sheet that fills it.
+const STACK_BELOW: f32 = 560.0;
+/// The floating panel keeps 24 clear of each stage edge.
+const FLOAT_INSET: f32 = 24.0;
+const FLOAT_MAX_W: f32 = 720.0;
+
+/// The navigator fills the stage as a sheet when a floating panel would have to stack anyway.
+pub(crate) fn fills_stage(stage: Rect) -> bool {
+    stage.w < STACK_BELOW
+}
+
+/// The panel's left edge and width. It never leaves the stage, so a docked rail stays clear of it.
+fn panel_span(stage: Rect) -> (f32, f32) {
+    if fills_stage(stage) {
+        (stage.x, stage.w)
+    } else {
+        let width = FLOAT_MAX_W.min((stage.w - 2.0 * FLOAT_INSET).max(1.0));
+        (stage.x + (stage.w - width) * 0.5, width)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct TreeSnapshot {
@@ -84,9 +104,9 @@ pub(crate) fn render(
     let saving = panel.saving;
     let running = panel.running;
     let (vw, vh, _) = app.last_viewport;
-    let narrow = vw < NARROW_BREAKPOINT;
-    let width = if narrow { vw } else { 720.0_f32.min((stage.w - 48.0).max(1.0)) };
-    let stacked = narrow || width < 535.0;
+    let sheet = fills_stage(stage);
+    let (x, width) = panel_span(stage);
+    let stacked = width < STACK_BELOW;
     let touch = app.modality.coarse_pointer;
     let row_h = pointer_size(30.0, touch);
     let stacked_switch_h = pointer_size(32.0, touch);
@@ -115,17 +135,16 @@ pub(crate) fn render(
     } else { 40.0 + if other_files { 20.0 } else { 0.0 } };
     let error_h = if panel.error.is_some() { row_h } else { 0.0 };
     let menu_h = if panel.touch_menu { 44.0 } else { 0.0 };
-    let top = if narrow { stage.y } else { PALETTE_TOP.min((vh * 0.14).max(24.0)) };
-    let available = (vh - top - if narrow { 0.0 } else { 24.0 }).max(0.0);
+    let top = if sheet { stage.y } else { PALETTE_TOP.min((vh * 0.14).max(24.0)) };
+    let available = (vh - top - if sheet { 0.0 } else { 24.0 }).max(0.0);
     let desired = header_h + (rows.len().max(1) as f32 * row_h) + footer_h + error_h + menu_h;
-    let x = if narrow { 0.0 } else { stage.x + (stage.w - width) * 0.5 };
-    let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
+    let rect = Rect::new(x, top, width, if sheet { available } else { desired.max(240.0).min(available) });
     let screen = Rect::new(0.0, 0.0, vw, vh);
     scene.push_hit(HitRegion {
         id: "nav:scrim".into(), rect: screen, cursor: CursorKind::Default,
         action: "nav:close".into(), payload: String::new(),
     });
-    if narrow {
+    if sheet {
         scene.fill_rect(rect, pal.bg1, 0.0);
     } else {
         float(scene, pal, rect, FloatKind::Panel, FloatDepth::Base, plates);
@@ -151,7 +170,7 @@ pub(crate) fn render(
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
     let tabs_w = segmented_width_for_pointer(&measurer, &tabs.map(|(label, _)| label), touch);
     let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
-    let surface = if narrow { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
+    let surface = if sheet { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
     segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { HEADER_ROW_H * 0.5 },
         &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
@@ -205,7 +224,7 @@ pub(crate) fn render(
         } else if hittable {
             hit(scene, r, "nav:row", payload);
         }
-        let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
+        let spine = |depth: usize| r.x + if sheet { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
         let nx = spine(if flat { 0 } else { row.depth });
         let color = if row.current { pal.active } else if row.active { pal.fg1 } else { pal.fg3 };
         if !flat {
@@ -259,7 +278,7 @@ pub(crate) fn render(
             let input = Rect::new(right - w, cy - input_h * 0.5, w, input_h);
             crate::ui::input::text_field(scene, pal, input, panel.error.is_some());
             let mut field = input.inset(3.0, (input_h - ui_lh) * 0.5);
-            if narrow {
+            if touch {
                 field.y = r.y;
                 field.h = row_h;
             }
@@ -287,7 +306,7 @@ pub(crate) fn render(
                 crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - chip_h * 0.5, w, chip_h), &value, emphasized, tm);
                 right -= 5.0;
             }
-            if selected && !narrow && row.time > 0 {
+            if selected && !stacked && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
                 right -= 45.0;
                 meta_text(scene, right, cy - ui_lh * 0.5, &time, pal.fg3, 42.0);
@@ -440,6 +459,30 @@ mod tests {
         measurer.insert_width("发布确认", 11.0, false, FontWeight::Regular, 44.0);
         assert_eq!(chip_text(&measurer, "发布确认", 52.0, TypeRole::Meta.metrics()), ("发布确认".to_owned(), 52.0));
     }
+
+    #[test]
+    fn panel_stays_inside_its_stage_and_stacks_only_when_narrower_than_560() {
+        // Stage widths of a phone, an 800 window beside a docked rail, the first float that keeps one row,
+        // an 800 window with the rail closed and a 1440 window beside the rail.
+        for (stage_x, stage_w, sheet, width, stacked) in [
+            (0.0, 390.0, true, 390.0, true),
+            (232.0, 568.0, false, 520.0, true),
+            (232.0, 616.0, false, 568.0, false),
+            (0.0, 800.0, false, 720.0, false),
+            (232.0, 1208.0, false, 720.0, false),
+        ] {
+            let stage = Rect::new(stage_x, 44.0, stage_w, 800.0);
+            let (x, w) = panel_span(stage);
+            assert_eq!(fills_stage(stage), sheet, "stage {stage_w}");
+            assert_eq!(w, width, "stage {stage_w}");
+            assert_eq!(w < STACK_BELOW, stacked, "stage {stage_w}");
+            assert!(x >= stage.x && x + w <= stage.right(), "stage {stage_w}: panel {x}+{w}");
+        }
+        // The sheet and the float meet without a jump in stacking.
+        let edge = Rect::new(0.0, 44.0, STACK_BELOW, 800.0);
+        assert!(!fills_stage(edge) && panel_span(edge).1 < STACK_BELOW);
+        assert!(fills_stage(Rect { w: STACK_BELOW - 1.0, ..edge }));
+    }
 }
 
 #[cfg(all(test, feature = "visual-fixture"))]
@@ -500,6 +543,38 @@ mod geometry_tests {
         let (_, frame) = tree_frame("tree-rewind-other-line", 390.0, 844.0);
         let switch = frame.hit_regions.iter().find(|h| h.action == "nav:restore").map(|h| h.rect).expect("restore switch");
         assert_eq!(text_y(&frame, "Files from the other line are not reapplied.") - switch.bottom(), 5.0);
+    }
+
+    fn hit(frame: &vf_gpui::scene::SceneFrame, id: &str) -> Rect {
+        frame.hit_regions.iter().find(|h| h.action == id).map(|h| h.rect).unwrap_or_else(|| panic!("no hit {id}"))
+    }
+
+    #[test]
+    fn panel_follows_its_stage_beside_a_docked_or_closed_rail() {
+        let (_, phone) = tree_frame("tree-rewind-other-line", 390.0, 844.0);
+        let sheet = hit(&phone, "nav:panel");
+        assert_eq!((sheet.x, sheet.w), (0.0, 390.0));
+
+        let (_, docked) = tree_frame("tree-rewind-other-line", 800.0, 900.0);
+        let rail = hit(&docked, "rail:bg");
+        let panel = hit(&docked, "nav:panel");
+        assert!(rail.w > 0.0 && rail.x == 0.0, "the rail docks at 800");
+        for region in docked.hit_regions.iter().filter(|h| h.id.starts_with("nav:") && h.id != "nav:scrim") {
+            assert!(region.rect.x >= rail.right() && region.rect.right() <= 800.0, "{} at {:?} enters the rail", region.id, region.rect);
+        }
+        let commit = hit(&docked, "nav:commit");
+        assert_eq!(commit.w, panel.w - 24.0, "a {} panel stacks its footer", panel.w);
+
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state("tree-rewind-other-line");
+        app.rail_open_override = Some(false);
+        let _ = app.render_frame(800.0, 900.0, 2.0);
+        let closed = app.render_frame(800.0, 900.0, 2.0).scene;
+        let panel = hit(&closed, "nav:panel");
+        assert_eq!((panel.x, panel.w), (40.0, 720.0));
+        let commit = hit(&closed, "nav:commit");
+        assert!(commit.right() == panel.right() - 12.0 && commit.w < panel.w * 0.5, "a 720 panel keeps one footer row");
     }
 
     #[test]

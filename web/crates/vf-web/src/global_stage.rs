@@ -339,32 +339,6 @@ pub(crate) fn topbar(
     );
     crate::topbar::draw_host_menu_button(scene, pal, menu, &app.state);
 
-    let mut right = menu.x - 4.0;
-    if !phone {
-        let chord = keys.chord("Mod+K");
-        let show_chord = !keys.hide_shortcuts && !touch;
-        let meta = TypeRole::mono_meta();
-        let chord_w = if show_chord { measure.measure_width(&chord, meta.size, true) } else { 0.0 };
-        let content = if show_chord { SEARCH_ICON + SEARCH_GAP + chord_w } else { SEARCH_ICON };
-        let width = if show_chord { content + 2.0 * SEARCH_PAD } else { button_w };
-        let search = Rect::new(right - width, cy - button_w * 0.5, width, button_w);
-        let face = ButtonSpec::new(ButtonKind::Ghost.style(), "").render(scene, pal, measure, search,
-            Some(ButtonHit { target: Some(search), ..ButtonHit::new("topbar:cmdk", "").tip("Search", Some(&chord)) }));
-        let mut row = InlineRow::centered(face, content, SEARCH_GAP);
-        crate::topbar::draw_search_icon(scene, row.take_left(SEARCH_ICON).centered(SEARCH_ICON, SEARCH_ICON), pal.fg2);
-        if show_chord {
-            ui::label_in(scene, row.take_left(chord_w), &chord, pal.fg3, meta, FontWeight::Regular, TextAlign::Left);
-        }
-        right = search.x - 4.0;
-    }
-    if app.state.safe_mode {
-        let text = if phone { "" } else { "Safe mode" };
-        let style = ui::BadgeStyle::new(pal.amber, TypeRole::Ui.metrics()).fill(pal.amber_bg).icon(IconId::Shield)
-            .weight(FontWeight::Medium);
-        let w = if phone { 28.0 } else { ui::badge_width(measure, text, style) };
-        ui::badge(scene, measure, Rect::new(right - w, cy - ui::chip::CHIP_H * 0.5, w, ui::chip::CHIP_H), text, style);
-        right -= w + 8.0;
-    }
     let mut tabs = Vec::new();
     let (title, active) =
         match route {
@@ -412,14 +386,61 @@ pub(crate) fn topbar(
         };
     let tm = TypeRole::Ui.metrics();
     let x = sidebar.right() + 6.0;
-    let title_room = (right
+    let chord = keys.chord("Mod+K");
+    let meta = TypeRole::mono_meta();
+    let chord_w = measure.measure_width(&chord, meta.size, true);
+    let search_content = |keycap: bool| if keycap { SEARCH_ICON + SEARCH_GAP + chord_w } else { SEARCH_ICON };
+    let search_w = |keycap: bool| if keycap { search_content(true) + 2.0 * SEARCH_PAD } else { button_w };
+    let safe_style = ui::BadgeStyle::new(pal.amber, TypeRole::Ui.metrics()).fill(pal.amber_bg).icon(IconId::Shield)
+        .weight(FontWeight::Medium);
+    let safe_text = if phone { "" } else { "Safe mode" };
+    let safe_w = if phone { 28.0 } else { ui::badge_width(measure, safe_text, safe_style) };
+    // The right edge of the title and tabs once the search button, with or without its keycap, and the badge take theirs.
+    let right_of = |keycap: bool| {
+        let mut right = menu.x - 4.0;
+        if !phone {
+            right -= search_w(keycap) + 4.0;
+        }
+        if app.state.safe_mode {
+            right -= safe_w + 8.0;
+        }
+        right
+    };
+    let title_room = |right: f32| (right
         - x
         - if !phone && !tabs.is_empty() {
-            button_w + 12.0
+            button_w + 16.0
         } else {
             0.0
         })
     .clamp(0.0, if phone { 290.0 } else { 250.0 });
+    // The title is drawn medium but cut to its room by regular widths, so its slot never passes that room.
+    let tab_left = |title: &str, room: f32| x + measure.measure_weighted(title, tm.size, false, FontWeight::Medium).min(room) + 16.0;
+    // The bar drops the search keycap before it moves a tab into the overflow menu.
+    let keycap = !phone && !keys.hide_shortcuts && !touch && (tabs.is_empty() || {
+        let right = right_of(true);
+        let room = title_room(right);
+        let clipped = truncate_end(measure, title, tm.size, false, room);
+        ui::tabs::fit_count(right - tab_left(&clipped, room), tabs.len(), tabs.len(), touch) == tabs.len()
+    });
+    let mut right = menu.x - 4.0;
+    if !phone {
+        let content = search_content(keycap);
+        let search = Rect::new(right - search_w(keycap), cy - button_w * 0.5, search_w(keycap), button_w);
+        let face = ButtonSpec::new(ButtonKind::Ghost.style(), "").render(scene, pal, measure, search,
+            Some(ButtonHit { target: Some(search), ..ButtonHit::new("topbar:cmdk", "").tip("Search", Some(&chord)) }));
+        let mut row = InlineRow::centered(face, content, SEARCH_GAP);
+        crate::topbar::draw_search_icon(scene, row.take_left(SEARCH_ICON).centered(SEARCH_ICON, SEARCH_ICON), pal.fg2);
+        if keycap {
+            ui::label_in(scene, row.take_left(chord_w), &chord, pal.fg3, meta, FontWeight::Regular, TextAlign::Left);
+        }
+        right = search.x - 4.0;
+    }
+    if app.state.safe_mode {
+        ui::badge(scene, measure, Rect::new(right - safe_w, cy - ui::chip::CHIP_H * 0.5, safe_w, ui::chip::CHIP_H), safe_text, safe_style);
+        right -= safe_w + 8.0;
+    }
+    let title_room = title_room(right);
     let clipped = truncate_end(measure, title, tm.size, false, title_room);
     ui::label_in(scene, Rect::new(x, bar.y, title_room, bar.h), &clipped, pal.fg1, tm, FontWeight::Medium, TextAlign::Left);
     let tab_head = if phone && !tabs.is_empty() {
@@ -429,11 +450,7 @@ pub(crate) fn topbar(
     } else {
         bar
     };
-    let tab_x = if phone {
-        bar.x + 12.0
-    } else {
-        x + measure.measure_weighted(&clipped, tm.size, false, FontWeight::Medium) + 16.0
-    };
+    let tab_x = if phone { bar.x + 12.0 } else { tab_left(&clipped, title_room) };
     let tab_right = if phone { bar.right() - 12.0 } else { right };
     let overflow = ui::tabs::page_tabs(
         scene,
@@ -1050,4 +1067,57 @@ fn divider(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect) {
         pal.line,
         HAIRLINE,
     );
+}
+
+#[cfg(all(test, feature = "visual-fixture"))]
+mod topbar_tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::ThemeMode;
+
+    #[test]
+    fn page_bar_drops_the_search_keycap_before_any_tab() {
+        // A 352 page beside a docked rail fits both tabs beside a short `⌘K` keycap but not beside `Ctrl+K`.
+        for (control_is_mod, vw, keycap) in [(true, 584.0, false), (false, 584.0, true), (true, 1440.0, true)] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state("global-settings-general");
+            app.key_router.set_control_is_mod(control_is_mod);
+            app.state.control_is_mod = control_is_mod;
+            let chord = Keycaps::new(app.key_router.control_is_mod()).chord("Mod+K");
+            let _ = app.render_frame(vw, 900.0, 2.0);
+            let frame = app.render_frame(vw, 900.0, 2.0).scene;
+            let shows_chord = frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if *text == chord));
+            assert_eq!(shows_chord, keycap, "{vw} {chord}: keycap");
+            let search = frame.hit_regions.iter().find(|h| h.action == "topbar:cmdk").expect("search button");
+            let tip = frame.tooltips.get(&search.id).expect("search tooltip");
+            assert_eq!(tip.keycap.as_deref(), Some(chord.as_str()), "{vw}: the tooltip keeps the shortcut");
+            let tabs: Vec<_> = frame.hit_regions.iter().filter(|h| h.action == "global:tab").map(|h| h.rect).collect();
+            assert_eq!(tabs.len(), 2, "{vw}: both settings tabs show");
+            assert!(frame.hit_regions.iter().all(|h| h.action != "view:overflow"), "{vw}: no tab overflows");
+            assert!(tabs.iter().all(|tab| tab.right() <= search.rect.x), "{vw}: tabs clear the search button");
+        }
+    }
+
+    #[test]
+    fn long_page_title_keeps_tabs_and_overflow_clear_of_search_with_touch() {
+        for title in ["Image Studio", "Image Studio for every long running batch of renders"] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.load_demo_state("plugin-view-studio-rs-create-four");
+            app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+            for plugin in app.state.plugin_registrations.values_mut() {
+                plugin.title = Some(title.to_owned());
+            }
+            let _ = app.render_frame(584.0, 900.0, 2.0);
+            let frame = app.render_frame(584.0, 900.0, 2.0).scene;
+            let search = frame.hit_regions.iter().find(|h| h.action == "topbar:cmdk").expect("search button").rect;
+            let bar: Vec<_> = frame.hit_regions.iter()
+                .filter(|h| h.action == "global:tab" || h.action == "view:overflow").map(|h| (h.action.clone(), h.rect)).collect();
+            assert!(!bar.is_empty(), "{title}: the bar shows tabs");
+            for (action, rect) in bar {
+                assert!(rect.right() <= search.x, "{title}: {action} ends at {} past search at {}", rect.right(), search.x);
+            }
+        }
+    }
 }

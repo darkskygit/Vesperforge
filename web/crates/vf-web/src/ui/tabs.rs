@@ -92,15 +92,26 @@ pub(crate) fn pages(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn T
     page_tabs(scene, pal, measure, head, left, right, pages, active, open, 2, false, "view:page")
 }
 
+/// The width left for `count` tabs out of `total` once the gaps and any overflow button take theirs.
+fn tab_budget(available: f32, total: usize, count: usize, touch: bool) -> f32 {
+    let overflow_w = crate::tokens::pointer_size(OVERFLOW_W, touch);
+    available - if total > count { overflow_w + GAP } else { 0.0 } - count.saturating_sub(1) as f32 * GAP
+}
+
+/// How many of `total` tabs, at most `max_tabs`, show in `available` before the rest move into the overflow menu.
+pub(crate) fn fit_count(available: f32, total: usize, max_tabs: usize, touch: bool) -> usize {
+    (0..=max_tabs.min(total)).rev()
+        .find(|&n| tab_budget(available, total, n, touch) >= n as f32 * MIN_PLUGIN_W).unwrap_or(0)
+}
+
 pub(crate) fn page_tabs(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     head: Rect, left: f32, right: f32, pages: &[PageTab<'_>], active: Option<usize>, open: bool,
     max_tabs: usize, touch: bool, action: &'static str) -> Option<Overflow> {
     if pages.is_empty() { return None; }
     let available = (right - left).max(0.0);
+    let budget = |count: usize| tab_budget(available, pages.len(), count, touch);
+    let count = fit_count(available, pages.len(), max_tabs, touch);
     let overflow_w = crate::tokens::pointer_size(OVERFLOW_W, touch);
-    let budget = |count: usize| available - if pages.len() > count { overflow_w + GAP } else { 0.0 }
-        - count.saturating_sub(1) as f32 * GAP;
-    let count = (0..=max_tabs.min(pages.len())).rev().find(|&n| budget(n) >= n as f32 * MIN_PLUGIN_W).unwrap_or(0);
     let mut visible: Vec<_> = (0..count).collect();
     if let Some((last, index)) = visible.last_mut().zip(active).filter(|(_, index)| *index >= count) {
         *last = index;

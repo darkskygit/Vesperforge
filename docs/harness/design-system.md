@@ -299,9 +299,11 @@ For controls without a button label, the title starts with `Change` and the acti
 The dialog includes the plugin name and the host reason. Cancel has initial focus and Escape
 also dismisses the dialog. The reversed button and `Mod+Enter` submit the original arguments.
 
-Plugins declare pages in the `page` slot. A workbench can show a 420 px sidebar on desktop
-or a 360 px sidebar on tablet, with its own scroll region. Below 900 px the sidebar sits above
-the results in the same scroll region. A 56 px footer stays in view under the sidebar in
+Plugins declare pages in the `page` slot. A workbench splits into a sidebar with its own scroll
+region and the results beside it when the page itself is at least 660 px wide. The sidebar takes
+420 px when at least 420 px remain for the results, or 360 px while at least 300 px remain for the
+results. A narrower page puts the sidebar above the results in the same scroll region, whatever the
+window width. A 56 px footer stays in view under the sidebar in
 the two-column layout and spans the page in the single-column layout. It shows the summary,
 optional detail and actions. Detail segments are 12 px apart. A run in progress adds its status
 to the summary when the page has no active task data. Stop stays available while the run can be canceled.
@@ -345,7 +347,7 @@ The run rail ends in a fixed, divided list of user-installed plugin pages and Se
 If one label cannot fit the Safe mode suffix, each entry shows the reason on hover and the
 top bar keeps the shield. The list scrolls independently of the fixed rows.
 
-A global page takes the central and right stage. Its topbar shows the sidebar key, page owner, top-level tabs, search and the host menu. Phones put search in the rail and tabs in a second 44 px row. Tabs use the page overflow menu when space is short. The return row below the topbar shows the originating session and its current run state. Click it, press Esc with no surface or text field active, or use browser Back to return to the same session, branch, scroll position and inspector. The session stream stays connected. An archived origin no longer appears. The page and session addresses can share a URL.
+A global page takes the central and right stage. Its topbar shows the sidebar key, page owner, top-level tabs, search and the host menu. Phones put search in the rail and tabs in a second 44 px row. When space is short the search button first drops its `⌘K` keycap and keeps the shortcut in its tooltip. Tabs use the page overflow menu only when they still do not fit. The return row below the topbar shows the originating session and its current run state. Click it, press Esc with no surface or text field active, or use browser Back to return to the same session, branch, scroll position and inspector. The session stream stays connected. An archived origin no longer appears. The page and session addresses can share a URL.
 
 General shows Theme and Notify when away. Plugins shows Everywhere and the originating workspace, with status, version, a short hash, capabilities and manage actions. Center settings and form rows in the 680 px reading column. A page action that replaces draft text offers Undo for six seconds. A primary Compose action with a session origin also offers In new session.
 
@@ -608,7 +610,7 @@ Whole-range file rollback shows the number of processes blocking it in this or o
 
 The stream shows the current causal path. The session tree keeps named branches and the paths left behind by a rewind. Open it with `/tree`, `Mod+Shift+T`, `Mod+Shift+B`, the topbar branch chip, or **Session tree** in the command palette. **Show in tree** on a prompt or in turn details selects that prompt.
 
-The tree is centered over the stage at up to 720 px and leaves at least 24 px on each side. It uses the command palette's search input and floating material. Below 900 px it fills the screen beneath the topbar with an extra filter row and a stacked footer, and with a coarse pointer its rows and stacked controls expand to 44 px. Long-press a row for **Label** and **Details**.
+The tree never leaves the stage, so a docked rail stays beside it under the scrim. It floats centered over the stage at up to 720 px, leaves at least 24 px on each side, and uses the command palette's search input and floating material. A stage narrower than 560 px gets a sheet that fills the stage beneath the topbar instead. A panel narrower than 560 px puts the filter on its own row and stacks its footer. With a coarse pointer its rows and stacked controls expand to 44 px. Long-press a row for **Label** and **Details**.
 
 The active path starts in the first column. Side paths appear directly below their fork, indented one column, with the parent line visible beside them. A collapsed side path shows its first prompt and the number of hidden turns. **Prompts** lists questions and terminal replies, **All** adds each turn's replies and tools one level in from its prompt, and **Labeled** lists bookmarks. **All** folds a turn's tool calls into one `⌄ N steps` row between the prompt and its reply. A click, `Enter`, `Space` or the arrow keys open it, and a fold row is never a rewind target. A summary row reads `Summary` and its first line after a short rule instead of an icon, since it replaced everything above it. The tree opens scrolled to its end with the latest prompt on the active path selected. Search matches the visible summaries, branch names and labels across the session. While loading, the tree starts with the path already in the stream.
 

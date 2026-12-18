@@ -177,6 +177,16 @@ pub(crate) struct Page<'a> {
     pub now_ms: u64,
 }
 
+/// The narrowest results column beside a form: two 120 px thumbnails, a 12 px gap and 24 px on each side.
+const RESULTS_MIN_W: f32 = 300.0;
+/// Each form width a split page can take, widest first, with the results width it must leave.
+const SPLIT_RULES: [(f32, f32); 2] = [(420.0, 420.0), (360.0, RESULTS_MIN_W)];
+
+/// The form column width when a page of this width splits into a form and its results, or `None` for one column.
+fn split_form_width(page_w: f32) -> Option<f32> {
+    SPLIT_RULES.into_iter().find(|(form, results)| page_w - form >= *results).map(|(form, _)| form)
+}
+
 impl Page<'_> {
     pub(crate) fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame) -> f32 {
@@ -199,8 +209,8 @@ impl Page<'_> {
         let Some(spec) = &self.view.spec else { return 0.0 };
         let instance_id = instance(self.plugin, &self.view.id, self.param);
         let local = self.state.local_states.get(&instance_id).unwrap_or(&Value::Null);
-        let viewport = scene.viewport_width();
-        let split = !spec.sidebar.is_empty() && viewport >= 900.0 && body.w >= 620.0;
+        let form_w = split_form_width(body.w).filter(|_| !spec.sidebar.is_empty());
+        let split = form_w.is_some();
         let mut doc = document(self.state, self.plugin, self.view, self.param);
         doc["viewport"] = json!({"split":split});
         let doc = Arc::new(doc);
@@ -212,9 +222,7 @@ impl Page<'_> {
             in_scroll_column: false, canvas: false,
             title, item_title: None, plugin_title,
         };
-        let mut sidebar = Rect { w: if split {
-            if viewport >= 1200.0 { 420.0 } else { 360.0 }
-        } else { body.w }, ..body };
+        let mut sidebar = Rect { w: form_w.unwrap_or(body.w), ..body };
         let footer = spec.footer.as_ref().map(|footer| {
             let height = sidebar.h.min(56.0);
             sidebar.h -= height;
@@ -2864,6 +2872,36 @@ mod tests {
                 _ => None,
             }).unwrap();
             assert_eq!(chevron.x + chevron.w * 0.5, options.x + options.w * 0.5, "{width}");
+        }
+    }
+
+    #[test]
+    fn split_and_form_width_follow_the_page_width_not_the_window() {
+        let view: PluginView = serde_json::from_value(json!({
+            "id":"create","title":"Create","spec":{
+                "sections":[{"kind":"section","children":[{"kind":"caption","label":"Result","value":"None"}]}],
+                "sidebar":[{"kind":"section","children":[{"kind":"caption","label":"Prompt","value":"Rain"}]}]
+            }
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut form_at = |window: f32, page: f32| {
+            let _ = draw_page_in(&mut app, &view, false, window, Rect::new(window - page, 44.0, page, 800.0), true,
+                &CachedTextMeasurer::new());
+            app.page_frame.sidebar_scroll.map(|(form, _)| form.w)
+        };
+        // Pages beside a docked rail in 800, 900, 960 and 1100 windows, the 800 window with the rail closed,
+        // the edges of both form widths and a 1440 window.
+        for (page, form) in [
+            (568.0_f32, None), (659.0, None), (660.0, Some(360.0)), (668.0, Some(360.0)), (728.0, Some(360.0)),
+            (800.0, Some(360.0)), (839.0, Some(360.0)), (840.0, Some(420.0)), (868.0, Some(420.0)), (1208.0, Some(420.0)),
+        ] {
+            let narrow_window = form_at(page.max(800.0), page);
+            assert_eq!(narrow_window, form, "page {page}");
+            assert_eq!(form_at(1440.0, page), narrow_window, "page {page} lays out the same in any window");
+            let results_min = if form == Some(420.0) { 420.0 } else { RESULTS_MIN_W };
+            if let Some(form) = form {
+                assert!(page - form >= results_min, "page {page}: results keep {results_min}");
+            }
         }
     }
 
