@@ -819,7 +819,7 @@ pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSe
 }
 
 /// VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=0 disables the host scale cache.
-/// VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=1 also considers smaller hosts.
+/// VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES=1 allows smaller hosts and skips the Metal wired cap under normal pressure.
 pub(crate) fn deepseek41_resident_engram_scales(manifest: &DeepSeek41Manifest, streams: usize) -> bool {
     let format = manifest.engram_format();
     if !matches!(format, EngramFormat::Fp8)
@@ -829,26 +829,65 @@ pub(crate) fn deepseek41_resident_engram_scales(manifest: &DeepSeek41Manifest, s
     }
     let mode = std::env::var_os("VESPERFORGE_DSV41_ENGRAM_RESIDENT_SCALES");
     let host = crate::text::host_memory_bytes().unwrap_or(0);
-    let Some([recommended, reclaimable, pressure, _]) = crate::bench_memory::wired_limits() else {
+    let Some(limits) = crate::bench_memory::wired_limits() else {
         return false;
     };
+    let lane = deepseek41_lane_memory_for_manifest(manifest, deepseek41_cone_enabled(), streams);
+    let wired_floor = manifest.device_projection_bytes(false, false, lane.batch_base_bytes(streams));
     let scales = manifest.config.engram_num_embeddings.into_iter().sum::<u64>() * 8;
-    let reserve = scaled_host_reserve(recommended).max(crate::engram_stream::low_watermark_bytes(recommended));
-    let needed = deepseek41_wired_floor(manifest, streams)
-        .saturating_add(deepseek41_engram_cache_bytes(manifest))
-        .saturating_add(scales)
-        .saturating_add(reserve);
-    deepseek41_engram_scales_fit(format, mode.as_deref(), host, reclaimable, pressure, needed)
+    let needed = deepseek41_resident_engram_scales_needed(
+        wired_floor,
+        lane,
+        streams,
+        deepseek41_engram_cache_bytes(manifest),
+        scales,
+        limits[0],
+        crate::engram_stream::low_watermark_bytes(limits[0]),
+    );
+    deepseek41_engram_scales_fit(format, mode.as_deref(), host, limits, needed)
+}
+
+fn deepseek41_resident_engram_scales_needed(
+    wired_floor: u64,
+    lane: DeepSeek41LaneMemory,
+    streams: usize,
+    engram_cache_bytes: u64,
+    scales_bytes: u64,
+    recommended: u64,
+    low_watermark_bytes: u64,
+) -> u64 {
+    let prefill_lanes = streams.max(1).min(crate::scheduler::MAX_PREFILL_LANES) as u64;
+    let forward_workspace = lane
+        .forward_workspace_peak_bytes(u64::MAX)
+        .saturating_mul(prefill_lanes);
+    let reserve = scaled_host_reserve(recommended).max(low_watermark_bytes);
+    wired_floor
+        .saturating_add(DEEPSEEK41_PREFILL_CACHE_BYTES)
+        .saturating_add(forward_workspace)
+        .saturating_add(engram_cache_bytes)
+        .saturating_add(scales_bytes)
+        .saturating_add(reserve)
 }
 
 fn deepseek41_engram_scales_fit(
-    format: EngramFormat, mode: Option<&OsStr>, host: u64, reclaimable: u64, pressure: u64, needed: u64,
+    format: EngramFormat,
+    mode: Option<&OsStr>,
+    host: u64,
+    limits: [u64; 4],
+    needed: u64,
 ) -> bool {
-    matches!(format, EngramFormat::Fp8)
-        && mode != Some(OsStr::new("0"))
-        && (host >= 128 * GIB || mode == Some(OsStr::new("1")))
-        && pressure == 1
-        && needed <= reclaimable.min(host)
+    if !matches!(format, EngramFormat::Fp8) {
+        return false;
+    }
+    let [_, reclaimable, pressure, _] = limits;
+    match mode.and_then(OsStr::to_str) {
+        Some("0") => false,
+        Some("1") => pressure == 1 && needed <= reclaimable.min(host),
+        _ => {
+            let wired_cap = static_wired_cap(limits);
+            host >= 128 * GIB && pressure == 1 && needed <= wired_cap.min(reclaimable).min(host)
+        }
+    }
 }
 
 fn deepseek41_wired_floor(manifest: &crate::deepseek41_loader::DeepSeek41Manifest, streams: usize) -> u64 {
@@ -2195,22 +2234,97 @@ mod tests {
         let fp8 = EngramFormat::Fp8;
         let affine = EngramFormat::Affine { bits: 4, group_size: 32 };
         let needed = 48 * GIB;
-        for (format, mode, host, reclaimable, pressure, expected) in [
-            (fp8, None, 64, 52 * GIB, 1, false),
-            (fp8, Some("1"), 64, 52 * GIB, 1, true),
-            (fp8, Some("0"), 256, 128 * GIB, 1, false),
-            (fp8, Some("1"), 256, 128 * GIB, 2, false),
-            (fp8, Some("1"), 32, 52 * GIB, 1, false),
-            (fp8, None, 256, needed - 1, 1, false),
-            (fp8, None, 256, needed, 1, true),
-            (fp8, None, 256, needed + GIB, 1, true),
-            (affine, Some("1"), 256, 128 * GIB, 1, false),
+        for (format, mode, host, limits, expected) in [
+            (fp8, None, 64, [56 * GIB, 52 * GIB, 1, 0], false),
+            (fp8, Some("1"), 64, [56 * GIB, 52 * GIB, 1, 0], true),
+            (fp8, Some("0"), 256, [192 * GIB, 128 * GIB, 1, 0], false),
+            (fp8, Some("1"), 256, [192 * GIB, 128 * GIB, 0, 0], false),
+            (fp8, Some("1"), 256, [192 * GIB, 128 * GIB, 2, 0], false),
+            (fp8, Some("1"), 256, [192 * GIB, 128 * GIB, 4, 0], false),
+            (fp8, None, 256, [192 * GIB, 128 * GIB, 0, 0], false),
+            (fp8, None, 256, [192 * GIB, 128 * GIB, 2, 0], false),
+            (fp8, Some("auto"), 256, [192 * GIB, 128 * GIB, 2, 0], false),
+            (fp8, Some("1"), 32, [56 * GIB, 52 * GIB, 1, 0], false),
+            (fp8, None, 256, [192 * GIB, needed - 1, 1, 0], false),
+            (fp8, None, 256, [needed - 1, 128 * GIB, 1, 0], false),
+            (fp8, None, 256, [192 * GIB, 128 * GIB, 1, needed - 1], false),
+            (fp8, Some("1"), 256, [needed - 1, 128 * GIB, 1, 0], true),
+            (fp8, None, 256, [needed, needed, 1, 0], true),
+            (fp8, Some("auto"), 256, [needed + GIB, needed + GIB, 1, 0], true),
+            (affine, Some("1"), 256, [192 * GIB, 128 * GIB, 1, 0], false),
         ] {
             assert_eq!(
-                deepseek41_engram_scales_fit(format, mode.map(OsStr::new), host * GIB, reclaimable, pressure, needed),
+                deepseek41_engram_scales_fit(format, mode.map(OsStr::new), host * GIB, limits, needed),
                 expected,
-                "{format:?} with mode {mode:?}, host {host} GiB, reclaimable {reclaimable} and pressure {pressure}",
+                "{format:?} with mode {mode:?}, host {host} GiB and limits {limits:?}",
             );
+        }
+
+        let prod_cfg = deepseek41_test_config(40);
+        let scales = crate::deepseek41_engram::TABLE_ROWS.into_iter().sum::<u64>() * 8;
+        let resident_weights = 204 * GIB + (62 * GIB / 10);
+        let low_watermark = 20 * GIB;
+
+        // 256 GiB host with large checkpoint + DSpark: auto rejects W=1 and W=4 under wired cap.
+        let limits_256 = [240_000 << 20, 238 * GIB, 1, 0];
+        let limits_256_high_reclaim = [240_000 << 20, 246 * GIB, 1, 0];
+        let limits_512 = [400 * GIB, 460 * GIB, 1, 0];
+        for streams in [1usize, 4] {
+            let chunk_rows = if streams <= 2 { 2048 } else { 1024 };
+            let lane = deepseek41_lane_memory_with_chunk(
+                &prod_cfg,
+                true,
+                true,
+                streams,
+                Some(chunk_rows),
+                fp8,
+            );
+            let wired_floor = resident_weights + lane.batch_base_bytes(streams);
+            let prefill_lanes = streams.min(crate::scheduler::MAX_PREFILL_LANES) as u64;
+            let forward_workspace = lane
+                .forward_workspace_peak_bytes(u64::MAX)
+                .saturating_mul(prefill_lanes);
+            let cache_256 = deepseek41_default_engram_cache_bytes(resident_weights, limits_256[0]);
+            let reserve_256 = scaled_host_reserve(limits_256[0]).max(low_watermark);
+            let needed_256 = deepseek41_resident_engram_scales_needed(
+                wired_floor,
+                lane,
+                streams,
+                cache_256,
+                scales,
+                limits_256[0],
+                low_watermark,
+            );
+            assert_eq!(
+                needed_256,
+                wired_floor
+                    + DEEPSEEK41_PREFILL_CACHE_BYTES
+                    + forward_workspace
+                    + cache_256
+                    + scales
+                    + reserve_256,
+            );
+            assert!(needed_256 > static_wired_cap(limits_256));
+            assert!(!deepseek41_engram_scales_fit(fp8, None, 256 * GIB, limits_256, needed_256));
+            assert!(!deepseek41_engram_scales_fit(fp8, Some(OsStr::new("auto")), 256 * GIB, limits_256, needed_256));
+            assert!(!deepseek41_engram_scales_fit(fp8, None, 256 * GIB, limits_256_high_reclaim, needed_256));
+            assert!(!deepseek41_engram_scales_fit(fp8, Some(OsStr::new("0")), 256 * GIB, limits_256_high_reclaim, needed_256));
+            assert!(deepseek41_engram_scales_fit(fp8, Some(OsStr::new("1")), 256 * GIB, limits_256_high_reclaim, needed_256));
+
+            let cache_512 = deepseek41_default_engram_cache_bytes(resident_weights, limits_512[0]);
+            let needed_512 = deepseek41_resident_engram_scales_needed(
+                wired_floor,
+                lane,
+                streams,
+                cache_512,
+                scales,
+                limits_512[0],
+                low_watermark,
+            );
+            assert!(deepseek41_engram_scales_fit(fp8, None, 512 * GIB, limits_512, needed_512));
+            assert!(deepseek41_engram_scales_fit(fp8, Some(OsStr::new("auto")), 512 * GIB, limits_512, needed_512));
+            assert!(!deepseek41_engram_scales_fit(fp8, Some(OsStr::new("0")), 512 * GIB, limits_512, needed_512));
+            assert!(deepseek41_engram_scales_fit(fp8, Some(OsStr::new("1")), 512 * GIB, limits_512, needed_512));
         }
     }
 
