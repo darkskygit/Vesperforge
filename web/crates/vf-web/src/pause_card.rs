@@ -7,9 +7,15 @@ use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 
 use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
-use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{TREE_GUIDE_STROKE, Palette2026, R_CARD, R_CHIP, RectExt, TOUCH_TARGET, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing, icon_button};
 use crate::ui::{Keycaps, MetaOverflow, hit, meta_row};
+
+const CARD_PAD_X: f32 = 12.0;
+const CARD_PAD_Y: f32 = 12.0;
+const HEADER_ICON_SIZE: f32 = 16.0;
+const HEADER_ICON_GAP: f32 = 8.0;
+const SUMMARY_STEPS_GAP: f32 = 8.0;
 
 /// Pending Plan card data rendered inline in the stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,8 +147,8 @@ pub fn render_plan_card(
     narrow: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let inner_x = x + 13.0;
-    let inner_w = (w - 26.0).max(120.0);
+    let inner_x = x + CARD_PAD_X;
+    let inner_w = (w - 2.0 * CARD_PAD_X).max(120.0);
 
     let summary_text = data
         .summary
@@ -157,12 +163,13 @@ pub fn render_plan_card(
     }
     if steps_h > 0.0 {
         if body_h > 0.0 {
-            body_h += 10.0;
+            body_h += SUMMARY_STEPS_GAP;
         }
         body_h += steps_h;
     }
     // Header 40 + optional body + 12 gap + 28 buttons + 12 bottom pad.
-    let full_h = 40.0 + if body_h > 0.0 { body_h + 12.0 } else { 4.0 } + 28.0 + 12.0;
+    let btn_h = crate::ui::button::ButtonSize::Regular.height();
+    let full_h = 40.0 + if body_h > 0.0 { body_h + 12.0 } else { 4.0 } + btn_h + CARD_PAD_Y;
     let t = data.collapse_t.clamp(0.0, 1.0);
     let card_h = if t >= 0.999 {
         full_h
@@ -192,19 +199,21 @@ pub fn render_plan_card(
         } else {
             pal.amber.faded(t.max(0.35))
         };
-        let hy = card.y + if t < 0.999 { 6.0 + 6.0 * t } else { 12.0 };
+        let collapsed_hy = (28.0 - HEADER_ICON_SIZE) * 0.5;
+        let hy = card.y + if t < 0.999 { collapsed_hy + (CARD_PAD_Y - collapsed_hy) * t } else { CARD_PAD_Y };
         scene.icon(
             IconId::Checklist,
-            Rect::new(card.x + 13.0, hy, 16.0, 16.0),
+            Rect::new(inner_x, hy, HEADER_ICON_SIZE, HEADER_ICON_SIZE),
             icon_col,
             ICON_STROKE,
         );
         let title_tm = TypeRole::Title.metrics();
-        let max_tw = (card.w - 50.0).max(40.0);
+        let title_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
+        let max_tw = (card.right() - CARD_PAD_X - title_x).max(40.0);
         let shown_title = truncate_end(measurer, title, title_tm.size, false, max_tw);
         scene.text(
-            card.x + 37.0,
-            hy + (16.0 - title_tm.line_height) * 0.5,
+            title_x,
+            hy + (HEADER_ICON_SIZE - title_tm.line_height) * 0.5,
             shown_title,
             pal.fg1,
             title_tm.size,
@@ -221,13 +230,13 @@ pub fn render_plan_card(
         }
         if !data.items.is_empty() {
             if summary_text.is_some() {
-                cy += 10.0;
+                cy += SUMMARY_STEPS_GAP;
             }
             for item in &data.items {
                 let row_cy = cy + 12.0;
                 draw_plan_step_status(scene, pal, inner_x, row_cy, PlanStatus::Pending, 0);
-                let step_x = card.x + 37.0;
-                let step_w = (card.right() - 13.0 - step_x).max(40.0);
+                let step_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
+                let step_w = (card.right() - CARD_PAD_X - step_x).max(40.0);
                 let shown = truncate_end(measurer, &item.title, ui_tm.size, false, step_w);
                 scene.text(
                     step_x,
@@ -246,8 +255,8 @@ pub fn render_plan_card(
         }
 
         // Action row (28 px high, 12 px from bottom)
-        let by = card.y + full_h - 40.0;
-        let mut bx = card.x + 13.0;
+        let by = card.y + full_h - btn_h - CARD_PAD_Y;
+        let mut bx = inner_x;
         let impl_key = keys.chord("Mod+Enter");
         let mut implement = ButtonSpec::new(ButtonKind::Primary.style().disabled(!data.armed), "Implement");
         if !keys.hide_shortcuts && !narrow {
@@ -329,22 +338,22 @@ pub fn render_ask_card(
     let show_keycap = can_hover && !narrow;
 
     let title_tm = TypeRole::Title.metrics();
+    let inner_x = x + CARD_PAD_X;
+    let inner_w = (w - 2.0 * CARD_PAD_X).max(120.0);
+    let q_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
     // Header wraps question up to 3 lines.
-    let q_max_w = (w - 37.0 - 40.0).max(80.0);
+    let q_max_w = (x + w - 40.0 - q_x).max(80.0);
     let q_lines = wrap_lines(measurer, &data.question, title_tm.size, FontWeight::Medium, q_max_w, 3);
     let header_h = (22.0 + (q_lines.len().max(1) as f32) * title_tm.line_height).max(40.0);
 
     // Pre-measure option rows so card height is exact.
-    let inner_x = x + 13.0;
-    let inner_w = (w - 26.0).max(120.0);
     let span = OptionTextSpan::new(inner_x, inner_w, data.multiple, show_keycap);
     let mut row_heights: Vec<(f32, bool)> = Vec::with_capacity(data.options.len());
     for opt in &data.options {
         let text_avail = span.avail();
         let label_w = measurer.measure_width(&opt.label, ui_tm.size, false);
-        let wrap_detail = opt.detail.as_deref().is_some_and(|d| {
-            !d.trim().is_empty()
-                && label_w + 8.0 + measurer.measure_width(d, ui_tm.size, false) > text_avail
+        let wrap_detail = opt.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()).is_some_and(|d| {
+            label_w + 8.0 + measurer.measure_width(d, ui_tm.size, false) > text_avail
         });
         row_heights.push((if wrap_detail { two_line_row_h } else { base_row_h }, wrap_detail));
     }
@@ -362,16 +371,16 @@ pub fn render_ask_card(
     }
 
     // Card header: Chat icon (amber) + question + Skip X button.
-    let hy = card.y + 12.0;
+    let hy = card.y + CARD_PAD_Y;
     scene.icon(
         IconId::Chat,
-        Rect::new(card.x + 13.0, hy + 4.0, 16.0, 16.0),
+        Rect::new(inner_x, hy + (title_tm.line_height - HEADER_ICON_SIZE) * 0.5, HEADER_ICON_SIZE, HEADER_ICON_SIZE),
         pal.amber,
         ICON_STROKE,
     );
     for (idx, line) in q_lines.iter().enumerate() {
         scene.text(
-            card.x + 37.0,
+            q_x,
             hy + (idx as f32) * title_tm.line_height,
             line,
             pal.fg1,
@@ -383,8 +392,9 @@ pub fn render_ask_card(
             Some(q_max_w),
         );
     }
-    let skip_r = Rect::new(card.right() - 11.0 - 22.0, hy + title_tm.line_height * 0.5 - 11.0, 22.0, 22.0);
-    let skip_hit = touch.then(|| Rect::new(card.right() - 44.0, card.y, 44.0, 44.0));
+    let skip_size = 22.0;
+    let skip_r = Rect::new(card.right() - 11.0 - skip_size, hy + (title_tm.line_height - skip_size) * 0.5, skip_size, skip_size);
+    let skip_hit = touch.then(|| Rect::new(card.right() - TOUCH_TARGET, card.y, TOUCH_TARGET, TOUCH_TARGET));
     let base_payload = format!("{}:{}", data.call_node_id, data.fingerprint);
     icon_button(scene, pal, skip_r, ButtonKind::Ghost.style().compact(), IconId::X,
         ButtonHit { target: skip_hit, ..ButtonHit::new("ask:skip", &base_payload) }, ("Skip", Some("esc")));
@@ -455,7 +465,7 @@ pub fn render_ask_card(
             } else {
                 let dx = tx + lbl_w + 8.0;
                 let davail = (right_limit - dx).max(0.0);
-                if davail > 16.0 {
+                if davail > 0.0 {
                     let shown_d = truncate_end(measurer, detail, ui_tm.size, false, davail);
                     scene.text(
                         dx,
@@ -485,9 +495,10 @@ pub fn render_ask_card(
         crate::ui::menu::menu_row(scene, pal, other_r, &hit_id, is_cursor, scene.motion(&hit_id).hover);
         let ocy = other_r.y + other_r.h * 0.5;
         if badge_w > 0.0 {
+            let pencil = 14.0;
             scene.icon(
                 IconId::Pencil,
-                Rect::new(badge_x + (badge_w - 14.0) * 0.5, ocy - 7.0, 14.0, 14.0),
+                Rect::new(badge_x + (badge_w - pencil) * 0.5, ocy - pencil * 0.5, pencil, pencil),
                 pal.fg2,
                 ICON_STROKE,
             );
@@ -513,8 +524,9 @@ pub fn render_ask_card(
         let by = oy + 10.0;
         let can_submit = data.armed && (!data.selected.is_empty() || data.has_draft);
         let submit = ButtonSpec::new(ButtonKind::Primary.style().disabled(!can_submit), "Submit");
-        let sub_r = Rect::new(inner_x, by, submit.width(measurer), 28.0);
-        let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - 8.0, sub_r.w.max(44.0), 44.0));
+        let sub_h = crate::ui::button::ButtonSize::Regular.height();
+        let sub_r = Rect::new(inner_x, by, submit.width(measurer), sub_h);
+        let sub_hit = touch.then(|| Rect::new(sub_r.x, sub_r.y - (TOUCH_TARGET - sub_h) * 0.5, sub_r.w.max(TOUCH_TARGET), TOUCH_TARGET));
         submit.render(scene, pal, measurer, sub_r,
             Some(ButtonHit { target: sub_hit, ..ButtonHit::new("ask:submit", base_payload) }));
     }
@@ -536,35 +548,39 @@ pub fn render_ask_row(
     opened: bool,
     reveal: f32,
 ) -> f32 {
-    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let row_h = 28.0;
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, row_h);
     let payload = data.call_node_id.to_string();
     let hit_id = format!("ask:toggle_row:{payload}");
     crate::ui::menu::menu_row_hover(scene, pal, row, &hit_id);
 
     let ui_tm = TypeRole::Ui.metrics();
-    let cy = row.y + 14.0;
+    let cy = row.y + row_h * 0.5;
     let expandable = !data.options.is_empty() || data.custom_text.is_some();
 
     if expandable {
+        let chev = 11.0;
         scene.icon(
             if opened {
                 IconId::ChevDown
             } else {
                 IconId::ChevRight
             },
-            Rect::new(axis_x, cy - 6.5, 11.0, 11.0),
+            Rect::new(axis_x, row.y + (row_h - chev) * 0.5, chev, chev),
             pal.fg3,
             ICON_STROKE,
         );
     }
+    let icon_x = axis_x + 12.0 + 6.0;
+    let chat_size = 16.0;
     scene.icon(
         IconId::Chat,
-        Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0),
+        Rect::new(icon_x, row.y + (row_h - chat_size) * 0.5, chat_size, chat_size),
         pal.fg3,
         ICON_STROKE,
     );
 
-    let lx = axis_x + 40.0;
+    let lx = icon_x + chat_size + 6.0;
     let total_avail = (axis_x + axis_w - lx).max(60.0);
     let q_max = (total_avail * 0.55).max(40.0);
     let shown_q = truncate_end(measurer, &data.question, ui_tm.size, false, q_max);
@@ -618,18 +634,20 @@ pub fn render_ask_row(
         let clip = Rect::new(axis_x - 8.0, body_top, axis_w + 16.0, shown_h);
         scene.push_clip(clip);
         let mut iy = body_top;
+        let check_size = 14.0;
+        let check_x = icon_x + (chat_size - check_size) * 0.5;
         for opt in &data.options {
             let rcy = iy + 12.0;
             let picked = !data.skipped && data.selected.iter().any(|id| id == &opt.id);
             if picked {
                 scene.icon(
                     IconId::Check,
-                    Rect::new(axis_x + 19.0, rcy - 7.0, 14.0, 14.0),
+                    Rect::new(check_x, rcy - check_size * 0.5, check_size, check_size),
                     pal.fg2,
                     ICON_STROKE,
                 );
             }
-            let tx = axis_x + 40.0;
+            let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
             let shown = truncate_end(measurer, &opt.label, ui_tm.size, false, avail);
             scene.text(
@@ -654,11 +672,11 @@ pub fn render_ask_row(
             let rcy = iy + 12.0;
             scene.icon(
                 IconId::Check,
-                Rect::new(axis_x + 19.0, rcy - 7.0, 14.0, 14.0),
+                Rect::new(check_x, rcy - check_size * 0.5, check_size, check_size),
                 pal.fg2,
                 ICON_STROKE,
             );
-            let tx = axis_x + 40.0;
+            let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
             let shown = truncate_end(measurer, custom, ui_tm.size, false, avail);
             scene.text(
@@ -704,7 +722,7 @@ mod tests {
         let size = TypeRole::Ui.metrics().size;
         let (card_x, card_w) = (0.0, 600.0);
         for (multiple, can_hover) in [(false, false), (false, true), (true, false), (true, true)] {
-            let span = OptionTextSpan::new(card_x + 13.0, card_w - 26.0, multiple, can_hover);
+            let span = OptionTextSpan::new(card_x + CARD_PAD_X, card_w - 2.0 * CARD_PAD_X, multiple, can_hover);
             let avail = span.right_limit - span.tx;
             for (extra, wraps) in [(0.0, false), (1.0, true)] {
                 let case = format!("multiple={multiple} keycap={can_hover} extra={extra}");
@@ -747,5 +765,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_detail_with_tight_room_and_outer_whitespace_renders_on_one_line() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let size = TypeRole::Ui.metrics().size;
+        let (card_x, card_w) = (0.0, 400.0);
+        let span = OptionTextSpan::new(card_x + CARD_PAD_X, card_w - 2.0 * CARD_PAD_X, false, true);
+        let avail = span.right_limit - span.tx;
+        let mut measurer = CachedTextMeasurer::new();
+        // Leave exactly 12px (<= 16px) for the trimmed detail "v2", while the untrimmed string is wider.
+        measurer.insert_width("Target", size, false, FontWeight::Regular, avail - 20.0);
+        measurer.insert_width("v2", size, false, FontWeight::Regular, 12.0);
+        measurer.insert_width("  v2  ", size, false, FontWeight::Regular, 40.0);
+        let data = AskCardData {
+            call_node_id: 2,
+            fingerprint: "fp2".to_owned(),
+            question: "Pick target".to_owned(),
+            options: vec![AskUserOption {
+                id: "v2".to_owned(),
+                label: "Target".to_owned(),
+                detail: Some("  v2  ".to_owned()),
+                recommended: false,
+            }],
+            multiple: false,
+            allow_custom: false,
+            armed: true,
+            focused: false,
+            cursor: 0,
+            selected: BTreeSet::new(),
+            has_draft: false,
+        };
+        let mut scene = SceneBuilder::new(600.0, 400.0, 1.0);
+        render_ask_card(&mut scene, &pal, &measurer, &data, card_x, 0.0, card_w, false, false, true);
+        let frame = scene.finish();
+        let (_, label_y, _) = text_at(&frame, "Target").expect("label");
+        let (detail_x, detail_y, detail) = text_at(&frame, "v2").expect("short detail should render");
+        assert_eq!(detail, "v2");
+        assert_eq!(detail_y, label_y);
+        assert_eq!(detail_x, span.tx + (avail - 20.0) + 8.0);
+    }
+
+    #[test]
+    fn settled_ask_row_centers_its_chevron_vertically() {
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measurer = CachedTextMeasurer::new();
+        let data = AskRowData {
+            call_node_id: 3,
+            question: "Which mode?".to_owned(),
+            options: vec![AskUserOption {
+                id: "fast".to_owned(),
+                label: "Fast".to_owned(),
+                detail: None,
+                recommended: false,
+            }],
+            selected: vec!["fast".to_owned()],
+            custom_text: None,
+            skipped: false,
+        };
+        let mut scene = SceneBuilder::new(600.0, 200.0, 2.0);
+        let row_y = 20.0;
+        render_ask_row(&mut scene, &pal, &measurer, &data, 40.0, row_y, 400.0, false, 0.0);
+        let frame = scene.finish();
+        let chev = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Icon { id: IconId::ChevRight, rect, .. } => Some(*rect),
+            _ => None,
+        }).expect("chevron");
+        assert_eq!(chev.y, row_y + (28.0 - chev.h) * 0.5);
     }
 }

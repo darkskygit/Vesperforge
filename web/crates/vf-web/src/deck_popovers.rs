@@ -7,7 +7,8 @@ use crate::deck::DeckMenu;
 use crate::launchpad::{ModelResidency, draw_half_dot};
 use vf_harness_proto::session::SpeedTotals;
 use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole, truncate_end};
-use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, icon_button, preset_chip};
+use crate::ui::menu::{MENU_PAD, MENU_TEXT_X};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, SWITCH_W, icon_button, preset_chip};
 use crate::ui::{block_hits, hit};
 
 /// The model menu: catalog models with their residency, the selected model's efforts and the
@@ -102,6 +103,14 @@ impl ContextPopover {
 }
 
 const MODEL_SLOT_W: f32 = 26.0;
+const POPOVER_ANCHOR_GAP: f32 = 6.0;
+const POPOVER_VIEWPORT_MARGIN: f32 = 8.0;
+const DECK_CHECK_SIZE: f32 = 16.0;
+const DECK_TEXT_COL: f32 = MENU_TEXT_X + DECK_CHECK_SIZE + 8.0;
+const DECK_SWITCH_GAP: f32 = 6.0;
+const DECK_SWITCH_TAIL: f32 = MENU_TEXT_X + SWITCH_W + DECK_SWITCH_GAP;
+/// Extra horizontal slack kept so live font widths do not clip trailing details.
+const DECK_MENU_SLACK: f32 = 6.0;
 
 /// Renders the model menu above `anchor`.
 pub(crate) fn render_model_menu(
@@ -144,23 +153,27 @@ pub(crate) fn render_model_menu(
     let w = (44.0 + widest_name + 12.0 + right_cols + 8.0).max(footer_w + 8.0).clamp(180.0, 360.0);
     let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
     let row_h = crate::menu::menu_row_height(touch);
-    let h = 8.0 + row_h * n.max(1) as f32;
+    let h = 2.0 * MENU_PAD + row_h * n.max(1) as f32;
     // The menu stays inside the window, so on a phone it shifts left of its chip.
-    let w = w.min(scene.viewport_width() - 16.0);
-    let x = anchor.x.min(scene.viewport_width() - 8.0 - w).max(8.0);
-    let visible_h = h.min((anchor.y - 14.0).max(row_h));
-    let r = Rect::new(x, anchor.y - visible_h - 6.0, w, visible_h);
+    let w = w.min(scene.viewport_width() - 2.0 * POPOVER_VIEWPORT_MARGIN);
+    let x = anchor.x.min(scene.viewport_width() - POPOVER_VIEWPORT_MARGIN - w).max(POPOVER_VIEWPORT_MARGIN);
+    let visible_h = h.min((anchor.y - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_MARGIN).max(row_h));
+    let r = Rect::new(x, anchor.y - visible_h - POPOVER_ANCHOR_GAP, w, visible_h);
     let max_scroll = h - visible_h;
     float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, r, "composer:menu_bg");
 
     if max_scroll > 0.0 { scene.push_clip(r); }
-    let mut y = r.y + 4.0 - scroll.clamp(0.0, max_scroll);
+    let mut y = r.y + MENU_PAD - scroll.clamp(0.0, max_scroll);
+    let check_size = 14.0;
+    let slot_size = 22.0;
+    let dot_size = 7.0;
+    let img_size = 12.0;
     for row in &menu.rows {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let rr = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, row_h);
         let cy = rr.y + row_h * 0.5;
         let row_id = format!("composer:select_model:{}", row.id);
-        let slot_r = Rect::new(rr.right() - 4.0 - 22.0, cy - 11.0, 22.0, 22.0);
+        let slot_r = Rect::new(rr.right() - MENU_PAD - slot_size, cy - slot_size * 0.5, slot_size, slot_size);
         let (slot_action, slot_icon, slot_label) = match row.slot {
             Some(ModelSlot::Unload { .. }) => ("composer:evict_model", IconId::Unload, "Unload"),
             _ => ("composer:warm_model", IconId::Chip, "Preload"),
@@ -172,26 +185,27 @@ pub(crate) fn render_model_menu(
         let hover = row_hover.max(slot_hover);
         crate::menu::menu_row(scene, pal, rr, &row_id, false, hover);
         if row.checked {
-            scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - check_size * 0.5, check_size, check_size), pal.fg1, ICON_STROKE);
         }
-        let dot_cx = rr.x + 30.0 + 3.5;
+        let dot_r = dot_size * 0.5;
+        let dot_cx = rr.x + 30.0 + dot_r;
         match &row.residency {
-            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.green, crate::tokens::capsule_radius(7.0)),
-            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, 3.5, pal.activity),
-            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - dot_r, dot_size, dot_size), pal.green, crate::tokens::capsule_radius(dot_size)),
+            Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, dot_r, pal.activity),
+            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - dot_r, dot_size, dot_size), pal.fg3, 1.3, crate::tokens::capsule_radius(dot_size), false),
             None => {}
         }
         let name_x = rr.x + 44.0;
-        let right_edge = rr.right() - 4.0 - right_cols;
-        let img_w = if row.reads_images { 18.0 } else { 0.0 };
+        let right_edge = rr.right() - MENU_PAD - right_cols;
+        let img_w = if row.reads_images { 6.0 + img_size } else { 0.0 };
         let name = truncate_end(measurer, &row.id, ui_tm.size, false, (right_edge - 8.0 - img_w - name_x).max(24.0));
         scene.text(name_x, cy - ui_tm.line_height * 0.5, &name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         if row.reads_images {
             let ix = name_x + measurer.measure_width(&name, ui_tm.size, false) + 6.0;
-            scene.icon(IconId::Image, Rect::new(ix, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+            scene.icon(IconId::Image, Rect::new(ix, cy - img_size * 0.5, img_size, img_size), pal.fg3, ICON_STROKE);
         }
         if let Some(value) = &row.value {
-            let vx = rr.right() - 4.0 - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
+            let vx = rr.right() - MENU_PAD - if has_slots { MODEL_SLOT_W } else { 0.0 } - 4.0;
             let vw = measurer.measure_width(value, mono_tm.size, true);
             let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.activity } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
@@ -214,22 +228,23 @@ pub(crate) fn render_model_menu(
         y += row_h;
     }
     for (effort, chosen) in &menu.efforts {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let rr = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, row_h);
         let cy = rr.y + row_h * 0.5;
         let id = format!("composer:select_effort:{effort}");
         crate::menu::menu_row_hover(scene, pal, rr, &id);
         if *chosen {
-            scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(rr.x + MENU_TEXT_X, cy - check_size * 0.5, check_size, check_size), pal.fg1, ICON_STROKE);
         }
         scene.text(rr.x + 44.0, cy - ui_tm.line_height * 0.5, effort, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         hit(scene, rr, "composer:select_effort", effort.clone());
         y += row_h;
     }
     if let (Some(text), Some((used, limit))) = (footer, menu.wired) {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let rr = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, row_h);
         let cy = rr.y + row_h * 0.5;
-        scene.line(rr.x + 8.0, rr.y, rr.right() - 8.0, rr.y, pal.line, HAIRLINE);
-        let bar = Rect::new(rr.x + 8.0, cy - 2.0, 36.0, 4.0);
+        scene.line(rr.x + MENU_TEXT_X, rr.y, rr.right() - MENU_TEXT_X, rr.y, pal.line, HAIRLINE);
+        let bar_h = 4.0;
+        let bar = Rect::new(rr.x + MENU_TEXT_X, cy - bar_h * 0.5, 36.0, bar_h);
         let frac = (used as f32 / limit.max(1) as f32).clamp(0.0, 1.0);
         crate::ui::input::number_readout(scene, pal, bar, frac, &text);
     }
@@ -250,20 +265,21 @@ pub(crate) fn render_deck_menu(
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let row_h = crate::menu::menu_row_height(touch);
-    let widest = menu
+    let widest_row = menu
         .items
         .iter()
         .map(|item| {
-            let toggle_space = if item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox") {
-                8.0
+            let label_w = measurer.measure_width(&item.label, ui_tm.size, false);
+            let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
+            if external_toggle {
+                2.0 * MENU_PAD + MENU_TEXT_X + label_w + DECK_SWITCH_TAIL
             } else {
-                0.0
-            };
-            measurer.measure_width(&item.label, ui_tm.size, false) + toggle_space
-                + item
+                let detail_w = item
                     .detail
                     .as_deref()
-                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false))
+                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false));
+                2.0 * MENU_PAD + DECK_TEXT_COL + label_w + detail_w + MENU_TEXT_X + DECK_MENU_SLACK
+            }
         })
         .fold(0.0_f32, f32::max);
     let rules = if menu.kind == crate::deck::DeckMenuKind::Permission {
@@ -271,43 +287,43 @@ pub(crate) fn render_deck_menu(
     } else {
         &[]
     };
-    let w = (widest + 54.0)
+    let w = widest_row
         .max(crate::perm_rules::session_rules_min_width(measurer, rules))
         .clamp(180.0, 360.0);
-    let h = 8.0
+    let h = 2.0 * MENU_PAD
         + row_h * menu.items.len().max(1) as f32
         + crate::perm_rules::session_rules_extra_height(rules);
-    let x = anchor.x.min(scene.viewport_width() - w - 8.0).max(8.0);
-    let r = Rect::new(x, anchor.y - h - 6.0, w, h);
+    let x = anchor.x.min(scene.viewport_width() - w - POPOVER_VIEWPORT_MARGIN).max(POPOVER_VIEWPORT_MARGIN);
+    let r = Rect::new(x, anchor.y - h - POPOVER_ANCHOR_GAP, w, h);
     float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, r, "composer:menu_bg");
     for (i, item) in menu.items.iter().enumerate() {
-        let row = Rect::new(r.x + 4.0, r.y + 4.0 + row_h * i as f32, r.w - 8.0, row_h);
+        let row = Rect::new(r.x + MENU_PAD, r.y + MENU_PAD + row_h * i as f32, r.w - 2.0 * MENU_PAD, row_h);
         let cy = row.y + row_h * 0.5;
         if let Some((action, payload)) = &item.action {
             let id = if payload.is_empty() { action.clone() } else { format!("{action}:{payload}") };
             crate::menu::menu_row_hover(scene, pal, row, &id);
         } else if i > 0 && !item.disabled {
             // A read-only fact sits under a rule, apart from the choices above it.
-            scene.line(row.x + 8.0, row.y, row.right() - 8.0, row.y, pal.line, HAIRLINE);
+            scene.line(row.x + MENU_TEXT_X, row.y, row.right() - MENU_TEXT_X, row.y, pal.line, HAIRLINE);
         }
         let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
         if external_toggle {
-            scene.line(row.x + 8.0, row.y, row.right() - 8.0, row.y, pal.line, HAIRLINE);
-            crate::ui::toggle::switch(scene, pal, crate::ui::ControlSurface::Float(FloatDepth::Base), row.right() - 8.0, cy,
+            scene.line(row.x + MENU_TEXT_X, row.y, row.right() - MENU_TEXT_X, row.y, pal.line, HAIRLINE);
+            crate::ui::toggle::switch(scene, pal, crate::ui::ControlSurface::Float(FloatDepth::Base), row.right() - MENU_TEXT_X, cy,
                 if item.checked { 1.0 } else { 0.0 }, 1.0);
         } else if item.checked {
-            scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(row.x + MENU_TEXT_X, cy - DECK_CHECK_SIZE * 0.5, DECK_CHECK_SIZE, DECK_CHECK_SIZE), pal.fg1, ICON_STROKE);
         }
         let fg = if item.action.is_some() { pal.fg1 } else { pal.fg3 };
-        let label_x = row.x + if external_toggle { 10.0 } else { 32.0 };
-        let label_w = external_toggle.then_some((row.right() - 42.0 - label_x).max(0.0));
+        let label_x = row.x + if external_toggle { MENU_TEXT_X } else { DECK_TEXT_COL };
+        let label_w = external_toggle.then_some((row.right() - DECK_SWITCH_TAIL - label_x).max(0.0));
         scene.text(label_x, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, label_w);
         if let Some(detail) = &item.detail {
-            let dx = row.x + 32.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
+            let dx = row.x + DECK_TEXT_COL + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
             // A choice explains itself in a sentence to read. A fact under the rule stays quiet.
             let detail_fg = if item.action.is_some() || item.disabled { pal.fg2 } else { pal.fg3 };
-            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));
+            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - MENU_TEXT_X - dx).max(20.0)));
         }
         if let Some((action, payload)) = &item.action {
             hit(scene, row, action, payload.clone());
@@ -318,7 +334,7 @@ pub(crate) fn render_deck_menu(
         pal,
         measurer,
         r,
-        r.y + 4.0 + row_h * menu.items.len().max(1) as f32,
+        r.y + MENU_PAD + row_h * menu.items.len().max(1) as f32,
         rules,
     );
 }
@@ -351,26 +367,28 @@ fn draw_context_popover(
     plates: &mut crate::ui::surface::Plates,
 ) {
     let h = ctx.height();
-    let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - CONTEXT_POPOVER_W).max(8.0);
-    let pop = Rect::new(x, anchor.y - h - 7.0, CONTEXT_POPOVER_W, h);
+    let x = anchor.x.min(scene.viewport_width() - POPOVER_VIEWPORT_MARGIN - CONTEXT_POPOVER_W).max(POPOVER_VIEWPORT_MARGIN);
+    let pop = Rect::new(x, anchor.y - h - POPOVER_ANCHOR_GAP, CONTEXT_POPOVER_W, h);
     float(scene, pal, pop, FloatKind::DeckMenu, FloatDepth::Base, plates);
     block_hits(scene, pop, "composer:usage_popover");
 
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
+    let label_y = pop.y + 11.0;
+    let val_y = label_y + (label_tm.line_height - val_tm.line_height) * 0.5;
     let mut hx = pop.x + 12.0;
-    scene.text(hx, pop.y + 11.0, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+    scene.text(hx, label_y, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
     hx += measurer.measure_width("Context", label_tm.size, false) + 5.0;
     let Some(win) = ctx.window else {
         // Without a window there is no fraction, no line and nothing to pick.
         let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
-        scene.text(hx, pop.y + 9.0, &used, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(hx, val_y, &used, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
         draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
         return;
     };
     let ctx_s = format!("{}%", (ctx.fraction * 100.0).round() as u32);
-    scene.text(hx, pop.y + 9.0, &ctx_s, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+    scene.text(hx, val_y, &ctx_s, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
     let used = ctx.used.unwrap_or_else(|| (ctx.fraction as f64 * win as f64).round() as u64);
     let of_s = format!(
         "{} of {}",
@@ -537,7 +555,7 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
     kx += 6.0 + 6.0;
     scene.text(kx, ky, "Cached", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
     kx += measurer.measure_width("Cached", label_tm.size, false) + 5.0;
-    scene.text(kx, ky - 2.0, &value, value_fg, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+    scene.text(kx, ky + (label_tm.line_height - val_tm.line_height) * 0.5, &value, value_fg, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(tokens) = tokens {
         let t = crate::composer::format_tokens(tokens);
         let tw = measurer.measure_width(&t, meta_tm.size, true);
@@ -665,5 +683,59 @@ mod tests {
                 assert!((x - (outer.x + outer.w * 0.5)).abs() <= 0.25, "{label} horizontal {x} {outer:?}");
             }
         }
+    }
+
+    #[test]
+    fn context_popover_aligns_left_edge_and_6px_gap_with_anchor() {
+        let pal = Palette2026::light();
+        let measurer = CachedTextMeasurer::new();
+        let ctx = ContextPopover { window: Some(262_144), used: Some(19_000), fraction: 0.07, preset: 60, ..Default::default() };
+        let anchor = Rect::new(40.0, 780.0, 50.0, 28.0);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
+        let mut plates = crate::ui::surface::Plates::default();
+        render_context_popover(&mut scene, &pal, &measurer, anchor, &ctx, &mut plates);
+        let frame = scene.finish();
+        let pop = frame.hit_regions.iter().find(|h| h.id == "composer:usage_popover").map(|h| h.rect)
+            .expect("context popover hit");
+        assert_eq!(pop.x, anchor.x);
+        assert_eq!(anchor.y - pop.bottom(), POPOVER_ANCHOR_GAP);
+    }
+
+    #[test]
+    fn deck_menu_toggle_row_aligns_label_to_menu_text_inset() {
+        let pal = Palette2026::light();
+        let measurer = CachedTextMeasurer::new();
+        let menu = DeckMenu {
+            kind: crate::deck::DeckMenuKind::Permission,
+            items: vec![
+                crate::deck::DeckMenuItem {
+                    label: "Ask".to_owned(),
+                    detail: Some("Confirm risky actions".to_owned()),
+                    checked: true,
+                    disabled: false,
+                    action: Some(("composer:set_perm".to_owned(), "ask".to_owned())),
+                },
+                crate::deck::DeckMenuItem {
+                    label: "External inbox".to_owned(),
+                    detail: None,
+                    checked: true,
+                    disabled: false,
+                    action: Some(("team:toggle_external_inbox".to_owned(), "off".to_owned())),
+                },
+            ],
+            session_rules: Vec::new(),
+        };
+        let anchor = Rect::new(40.0, 780.0, 90.0, 28.0);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
+        let mut plates = crate::ui::surface::Plates::default();
+        render_deck_menu(&mut scene, &pal, &measurer, anchor, &menu, false, &mut plates);
+        let frame = scene.finish();
+        let menu_bg = frame.hit_regions.iter().find(|h| h.id == "composer:menu_bg").map(|h| h.rect)
+            .expect("deck menu bg");
+        let label_x = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { x, text, .. } if text == "External inbox" => Some(*x),
+            _ => None,
+        }).expect("toggle label");
+        assert_eq!(label_x, menu_bg.x + MENU_PAD + MENU_TEXT_X);
     }
 }

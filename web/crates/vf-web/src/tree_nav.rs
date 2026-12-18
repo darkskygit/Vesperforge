@@ -9,11 +9,18 @@ use vf_harness_proto::tree::NodeKind;
 
 use crate::app::VfWebApp;
 use crate::bridge::tree;
-use crate::ui::{ControlSurface, SWITCH_W, segmented_for_pointer, segmented_width_for_pointer, switch};
-use crate::tokens::{DOT_STROKE, HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, pointer_size, truncate_end};
-use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, match_label, match_spans};
+use crate::ui::{
+    ButtonHit, ButtonKind, ButtonSpec, ControlSurface, KEYCAP_H, Keycaps, SWITCH_W, block_hits,
+    format_clock, hit, hit_styled, match_label, match_spans, segmented_for_pointer,
+    segmented_width_for_pointer, switch,
+};
+use crate::tokens::{DOT_STROKE, HAIRLINE, NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TOUCH_TARGET, TypeRole, pointer_size, truncate_end};
 
 const TREE_BRANCH_STROKE: f32 = 1.5;
+const HEADER_ROW_H: f32 = 48.0;
+const NODE_ICON_SIZE: f32 = 12.0;
+/// Clear space between the widest node icon edge and the row title.
+const NODE_ICON_GAP: f32 = 6.0;
 /// Clear space between a row title and the time or hidden count to its right.
 const TITLE_READOUT_GAP: f32 = 8.0;
 /// Clear space between a line of text and the full width button under it in the stacked footer.
@@ -82,7 +89,7 @@ pub(crate) fn render(
     let stacked = narrow || width < 535.0;
     let touch = narrow || app.modality.coarse_pointer;
     let row_h = pointer_size(30.0, touch);
-    let header_h = if stacked { 88.0 } else { 48.0 };
+    let header_h = if stacked { 88.0 } else { HEADER_ROW_H };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
     let stale = panel.previewing || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
@@ -123,13 +130,19 @@ pub(crate) fn render(
     }
     block_hits(scene, rect, "nav:panel");
     scene.push_clip(rect);
-    crate::palette::draw_search_icon(scene, Rect::new(x + 16.0, top + 18.0, 12.0, 12.0), pal.fg3);
-    let close = Rect::new(rect.right() - 52.0, top + 2.0, 44.0, 44.0);
-    let cap = Rect::new(close.x + 8.0, top + 15.0, 28.0, 18.0);
+    let search_x = 16.0;
+    let search_icon = 12.0;
+    crate::palette::draw_search_icon(
+        scene,
+        Rect::new(x + search_x, top + (HEADER_ROW_H - search_icon) * 0.5, search_icon, search_icon),
+        pal.fg3,
+    );
+    let close = Rect::new(rect.right() - 8.0 - TOUCH_TARGET, top + (HEADER_ROW_H - TOUCH_TARGET) * 0.5, TOUCH_TARGET, TOUCH_TARGET);
+    let cap = close.centered(28.0, KEYCAP_H);
     if !keys.hide_shortcuts {
         crate::ui::keycap(scene, pal, cap, "esc", crate::ui::KeycapStyle::Default);
     } else {
-        scene.icon(IconId::X, Rect::new(close.x + 14.0, close.y + 14.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+        scene.icon(IconId::X, close.centered(16.0, 16.0), pal.fg2, ICON_STROKE);
     }
     hit(scene, close, "nav:close", "button");
     let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
@@ -137,13 +150,14 @@ pub(crate) fn render(
     let tabs_w = segmented_width_for_pointer(&measurer, &tabs.map(|(label, _)| label), touch);
     let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
     let surface = if narrow { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
-    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
+    segmented_for_pointer(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { HEADER_ROW_H * 0.5 },
         &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
         let end = if stacked { close.x } else { tabs_right - tabs_w };
-        let input_h = if narrow { 44.0 } else { 32.0 };
+        let input_h = if narrow { TOUCH_TARGET } else { 32.0 };
+        let input_x = search_x + search_icon + 12.0;
         let mut anchor = DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
-            motion.rect(Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h)), "", &panel.query);
+            motion.rect(Rect::new(x + input_x, top + (HEADER_ROW_H - input_h) * 0.5, (end - (x + input_x) - 6.0).max(1.0), input_h)), "", &panel.query);
         anchor.inert = !motion.open;
         scene.push_anchor(anchor);
     }
@@ -206,36 +220,43 @@ pub(crate) fn render(
         let nx = if row.inner && !flat { nx + 16.0 } else { nx };
         if row.steps > 0 {
             let open = app.tree_nav.open.as_ref().is_some_and(|p| p.expanded_steps.contains(&row.turn));
-            scene.icon(if open { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(nx - 5.5, cy - 5.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+            let s = 11.0;
+            scene.icon(if open { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(nx - s * 0.5, cy - s * 0.5, s, s), pal.fg3, ICON_STROKE);
         } else if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) && !row.inner {
             // A summary replaced everything above it, so it reads as a divider, not a reply.
-            scene.line(nx - 6.0, cy, nx + 6.0, cy, color, TREE_BRANCH_STROKE);
+            let half = NODE_ICON_SIZE * 0.5;
+            scene.line(nx - half, cy, nx + half, cy, color, TREE_BRANCH_STROKE);
         } else if row.kind == NodeKind::User {
             if row.fork {
-                scene.path(&PathData::new().move_to(nx, cy - 4.5).line_to(nx + 4.5, cy)
-                    .line_to(nx, cy + 4.5).line_to(nx - 4.5, cy).close(), color, None);
+                let r = 4.5;
+                scene.path(&PathData::new().move_to(nx, cy - r).line_to(nx + r, cy)
+                    .line_to(nx, cy + r).line_to(nx - r, cy).close(), color, None);
             } else {
-                let dot = Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0);
-                if row.active { scene.fill_rect(dot, color, crate::tokens::capsule_radius(7.0)); }
-                else { scene.stroke_rect(dot, color, DOT_STROKE, crate::tokens::capsule_radius(7.0), false); }
+                let d = 7.0;
+                let dot = Rect::new(nx - d * 0.5, cy - d * 0.5, d, d);
+                if row.active { scene.fill_rect(dot, color, crate::tokens::capsule_radius(d)); }
+                else { scene.stroke_rect(dot, color, DOT_STROKE, crate::tokens::capsule_radius(d), false); }
             }
         } else {
+            let s = NODE_ICON_SIZE;
             scene.icon(if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { IconId::Handoff }
                 else if row.kind == NodeKind::ToolCall { IconId::Terminal } else { IconId::Chat },
-                Rect::new(nx - 6.0, cy - 6.0, 12.0, 12.0), color, ICON_STROKE);
+                Rect::new(nx - s * 0.5, cy - s * 0.5, s, s), color, ICON_STROKE);
         }
         if hittable && row.line == Some(row.id) && !flat {
             let size = pointer_size(24.0, touch);
             hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
+        let ui_lh = TypeRole::Ui.metrics().line_height;
         let mut right = r.right() - 8.0;
         let mut title_gap = 0.0;
-        let tx = nx + 13.0;
+        let tx = nx + NODE_ICON_SIZE * 0.5 + NODE_ICON_GAP;
         if let Some(label) = panel.label.as_ref().filter(|_| selected) {
             let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
-            let input = Rect::new(right - w, cy - 12.0, w, 24.0);
+            let input_h = 24.0;
+            let input = Rect::new(right - w, cy - input_h * 0.5, w, input_h);
             crate::ui::input::text_field(scene, pal, input, panel.error.is_some());
-            let mut field = input.inset(3.0, 3.0);
+            let mut field = input.inset(3.0, (input_h - ui_lh) * 0.5);
             if narrow {
                 field.y = r.y;
                 field.h = row_h;
@@ -253,6 +274,7 @@ pub(crate) fn render(
             let branch = row.branch.as_ref()
                 .map(|(name, active)| (name.as_str(), *active || row.current, TypeRole::mono_meta()))
                 .or_else(|| row.current.then_some(("Current", true, TypeRole::Meta.metrics())));
+            let chip_h = 22.0;
             for (value, emphasized, tm) in branch.into_iter()
                 .chain(row.label.as_deref().map(|s| (s, false, TypeRole::Meta.metrics())))
             {
@@ -260,19 +282,19 @@ pub(crate) fn render(
                 if max_w < 20.0 { continue; }
                 let (value, w) = chip_text(&measurer, value, max_w, tm);
                 right -= w;
-                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, emphasized, tm);
+                crate::ui::chip::value_chip(scene, pal, Rect::new(right, cy - chip_h * 0.5, w, chip_h), &value, emphasized, tm);
                 right -= 5.0;
             }
             if selected && !narrow && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
                 right -= 45.0;
-                meta_text(scene, right, cy - 9.0, &time, pal.fg3, 42.0);
+                meta_text(scene, right, cy - ui_lh * 0.5, &time, pal.fg3, 42.0);
                 title_gap = TITLE_READOUT_GAP;
             }
         }
         if row.hidden > 0 {
             right -= 28.0;
-            meta_text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0);
+            meta_text(scene, right, cy - ui_lh * 0.5, &format!("+{}", row.hidden), pal.fg3, 28.0);
             title_gap = TITLE_READOUT_GAP;
         }
         let width = (right - title_gap - tx).max(0.0);
@@ -294,16 +316,17 @@ pub(crate) fn render(
         let ink = if indices.is_empty() && row.active && (row.kind == NodeKind::User || row.steps == 0 && !row.inner
             && matches!(row.kind, NodeKind::Summary | NodeKind::Compaction)) { pal.fg1 } else { pal.fg2 };
         match_label(
-            scene, &measurer, Rect::new(tx, cy - 9.0, width, tm.line_height), &title, tm,
+            scene, &measurer, Rect::new(tx, cy - tm.line_height * 0.5, width, tm.line_height), &title, tm,
             &match_spans(&title, &indices), (ink, pal.fg1),
         );
         scene.pop_clip();
     }
     scene.pop_clip();
     if panel.touch_menu {
+        let ui_lh = TypeRole::Ui.metrics().line_height;
         for (i, (action, label)) in [("nav:label", "Label"), ("nav:details", "Details")].into_iter().enumerate() {
-            let r = Rect::new(x + 12.0 + i as f32 * 86.0, body.bottom(), 84.0, 44.0);
-            text(scene, r.x + 10.0, r.y + 13.0, label, pal.fg1, 72.0);
+            let r = Rect::new(x + 12.0 + i as f32 * 86.0, body.bottom(), 84.0, TOUCH_TARGET);
+            text(scene, r.x + 10.0, r.y + (r.h - ui_lh) * 0.5, label, pal.fg1, 72.0);
             hit(scene, r, action, panel.selected.unwrap_or_default().to_string());
         }
     }
@@ -327,39 +350,48 @@ pub(crate) fn render(
         };
         let label = if p.joins_other_line { "Switch" } else { "Rewind" };
         let action = if stacked { label.to_owned() } else { format!("{label} ↵") };
-        let button = if stacked { Rect::new(x + 12.0, rect.bottom() - 50.0, width - 24.0, 44.0) }
-            else { Rect::new(rect.right() - 94.0, top + 6.0, 82.0, 28.0) };
+        let style = ButtonKind::Primary.style().disabled(running || saving);
+        let commit_btn = ButtonSpec::new(style, &action);
+        let footer_pad = 12.0;
+        let footer_row_h = 40.0;
+        let ui_lh = TypeRole::Ui.metrics().line_height;
+        let button = if stacked {
+            Rect::new(x + footer_pad, rect.bottom() - 6.0 - TOUCH_TARGET, width - 2.0 * footer_pad, TOUCH_TARGET)
+        } else {
+            let btn_h = crate::ui::button::ButtonSize::Regular.height();
+            let btn_w = commit_btn.width(&measurer);
+            Rect::new(rect.right() - footer_pad - btn_w, top + (footer_row_h - btn_h) * 0.5, btn_w, btn_h)
+        };
         let mut control_y = top + if stacked { 28.0 } else { 0.0 };
         let restore_w = if p.conflicted_files > 0 { 184.0 } else { 144.0 };
         let need = if files { restore_w } else { 0.0 } + if summary { 144.0 } else { 0.0 };
-        let left_w = if stacked { width - 24.0 } else { (button.x - x - 20.0 - need).max(24.0) };
+        let left_w = if stacked { width - 2.0 * footer_pad } else { (button.x - x - footer_pad - 8.0 - need).max(24.0) };
         let turns = truncate_end(&measurer, &turns, TypeRole::Ui.metrics().size, false, left_w);
-        text(scene, x + 12.0, top + 11.0, &turns, pal.fg2.faded(alpha), left_w);
-        let mut control_x = if stacked { x + 12.0 } else { button.x - need };
+        text(scene, x + footer_pad, top + (footer_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
+        let mut control_x = if stacked { x + footer_pad } else { button.x - need };
         if files {
             let text = if p.conflicted_files > 0 {
                 format!("{} {} changed since", p.conflicted_files, if p.conflicted_files == 1 { "file" } else { "files" })
             }
                 else { format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }) };
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 24.0 } else { restore_w - 4.0 },
-                if stacked { 44.0 } else { 40.0 }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
-            if stacked { control_y += 44.0; } else { control_x += restore_w; }
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * footer_pad } else { restore_w - 4.0 },
+                if stacked { TOUCH_TARGET } else { footer_row_h }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
+            if stacked { control_y += TOUCH_TARGET; } else { control_x += restore_w; }
         }
         if summary {
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { 44.0 } else { 40.0 }),
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { TOUCH_TARGET } else { footer_row_h }),
                 "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
         }
         if other_files {
-            let note_y = button.y - STACKED_BUTTON_GAP - TypeRole::Ui.metrics().line_height;
-            text(scene, x + 12.0, if stacked { note_y } else { top + 38.0 },
-                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0);
+            let note_y = button.y - STACKED_BUTTON_GAP - ui_lh;
+            text(scene, x + footer_pad, if stacked { note_y } else { top + 38.0 },
+                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 2.0 * footer_pad);
         }
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
         let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
-        let style = crate::ui::ButtonKind::Primary.style().disabled(running || saving);
         if stale { scene.push_layer(alpha, 1.0, (button.x, button.y), (0.0, 0.0)); }
-        crate::ui::button(scene, pal, button, style, &action,
-            crate::ui::ButtonHit { target: Some(button), ..crate::ui::ButtonHit::new("nav:commit", "").tip(tip, None) });
+        commit_btn.render(scene, pal, &measurer, button,
+            Some(ButtonHit { target: Some(button), ..ButtonHit::new("nav:commit", "").tip(tip, None) }));
         if stale { scene.pop_layer(); }
     }
     scene.pop_clip();
@@ -372,10 +404,11 @@ fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, 
     switch(scene, pal, surface, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 }, alpha);
     let mut offset = SWITCH_W + 5.0;
     if conflict {
-        scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - 6.0, 12.0, 12.0), pal.amber.faded(alpha), ICON_STROKE);
-        offset += 16.0;
+        let warn = 12.0;
+        scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - warn * 0.5, warn, warn), pal.amber.faded(alpha), ICON_STROKE);
+        offset += warn + 4.0;
     }
-    text(scene, r.x + offset, cy - 9.0, label, pal.fg2.faded(alpha), r.w - offset);
+    text(scene, r.x + offset, cy - TypeRole::Ui.metrics().line_height * 0.5, label, pal.fg2.faded(alpha), r.w - offset);
     hit(scene, r, action, "");
 }
 
@@ -465,6 +498,29 @@ mod geometry_tests {
         let (_, frame) = tree_frame("tree-rewind-other-line", 390.0, 844.0);
         let switch = frame.hit_regions.iter().find(|h| h.action == "nav:restore").map(|h| h.rect).expect("restore switch");
         assert_eq!(text_y(&frame, "Files from the other line are not reapplied.") - switch.bottom(), 5.0);
+    }
+
+    #[test]
+    fn row_title_keeps_6_clear_of_node_icon_and_desktop_commit_uses_button_spec_width() {
+        let (app, frame) = tree_frame("tree-reply-heading", 1440.0, 900.0);
+        let all = texts(&frame);
+        let icon = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Icon { id: IconId::Chat, rect, .. } => Some(*rect),
+            _ => None,
+        }).expect("reply icon");
+        let title_x = all.iter()
+            .filter(|(x, y, _)| *x > icon.right() && (y + 9.0 - (icon.y + icon.h * 0.5)).abs() <= 2.0)
+            .map(|(x, _, _)| *x)
+            .fold(f32::MAX, f32::min);
+        assert_eq!(title_x - icon.right(), NODE_ICON_GAP);
+
+        let (app_rewind, rewind_frame) = tree_frame("tree-rewind-plain", 1440.0, 900.0);
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app_rewind.measurer);
+        let button = rewind_frame.hit_regions.iter().find(|h| h.action == "nav:commit").map(|h| h.rect)
+            .expect("commit button");
+        let expected_w = ButtonSpec::new(ButtonKind::Primary.style(), "Rewind ↵").width(&measurer);
+        assert!((button.w - expected_w).abs() < 0.01, "commit width {} != {expected_w}", button.w);
+        let _ = app;
     }
 }
 

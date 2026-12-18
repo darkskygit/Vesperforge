@@ -1,5 +1,5 @@
 use crate::tokens::Palette2026;
-use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSpec, ButtonTrailing, button, focus_ring};
+use crate::ui::button::{ButtonHit, ButtonKind, ButtonLeading, ButtonSize, ButtonSpec, ButtonTrailing, focus_ring};
 use crate::ui::{BadgeStyle, badge, badge_width};
 use std::collections::VecDeque;
 
@@ -22,6 +22,7 @@ const ARM_DELAY_PROTECTED_READ_MS: u64 = 1500;
 const KEY_HINT_DURATION_MS: u64 = 2000;
 const COPIED_DURATION_MS: u64 = 1500;
 const FIELD_ROW_H: f32 = 24.0;
+const FIELD_LABEL_W: f32 = 92.0;
 const PERMISSION_ROW_H: f32 = 28.0;
 
 /// Top of an item of `item_h` centered in a row of `row_h` that starts at `row_y`.
@@ -645,7 +646,7 @@ pub(crate) fn render_security_dialog(
         let qw = measurer.measure_width(&q_label, xs.size, false);
         scene.text(
             dlg_rect.x + dlg_rect.w - pad - qw,
-            dlg_rect.y + pad + (title_tm.line_height - xs.line_height) * 0.5,
+            center_in_row(dlg_rect.y + pad, title_tm.line_height, xs.line_height),
             q_label,
             theme.color(mode, "ink-3"),
             xs.size,
@@ -784,18 +785,18 @@ fn measure_dialog_body_height(
                 } else {
                     2.0 + (prev.adds.len() + prev.removes.len()) as f32
                 };
-                h += 4.0 * u + sm.line_height + rows * (24.0 + u) + 3.0 * u;
+                h += 4.0 * u + sm.line_height + rows * (FIELD_ROW_H + u) + 3.0 * u;
             }
-            h += 24.0 + 3.0 * u;
+            h += FIELD_ROW_H + 3.0 * u;
             h += sm.line_height + u;
             let visible_perms = if t.show_all_permissions {
                 t.req.permissions.len()
             } else {
                 t.req.permissions.len().min(8)
             };
-            h += (visible_perms as f32) * 28.0;
+            h += (visible_perms as f32) * PERMISSION_ROW_H;
             if t.req.permissions.len() > 8 {
-                h += 24.0;
+                h += FIELD_ROW_H;
             }
             let sb_lines = measurer
                 .wrap_lines(&t.req.sandbox_summary, inner_w, sm.size, false)
@@ -830,9 +831,9 @@ fn measure_dialog_body_height(
                 rows += 1;
             }
             rows += 2; // Keeps + Fingerprint
-            h += (rows as f32) * (24.0 + u) + 2.0 * u;
+            h += (rows as f32) * (FIELD_ROW_H + u) + 2.0 * u;
             if matches!(el.variant, ElevationVariant::ProtectedRead { .. }) {
-                h += 24.0 + 2.0 * u;
+                h += FIELD_ROW_H + 2.0 * u;
             }
             h += 2.0 * sm.line_height;
             h
@@ -1041,12 +1042,18 @@ fn render_trust_body(
         y += box_h + 3.0 * u;
     }
 
+    let copy_label = if copied { "Copied" } else { "Copy" };
+    let copy_spec = ButtonSpec::new(
+        ButtonKind::Ghost.style().compact().focused(focus == DialogFocusTarget::CopyHash),
+        copy_label,
+    );
+    let copy_w = copy_spec.width(measurer);
     let fp_str = format_fingerprint_16(&t.req.content_hash);
     draw_field_row(
         FieldRow {
             x,
             y,
-            w: (w - 72.0).max(120.0),
+            w: (w - copy_w - 4.0 * u).max(120.0),
             label: "Fingerprint",
             value: &fp_str,
             value_color: theme.color(mode, "ink"),
@@ -1055,14 +1062,15 @@ fn render_trust_body(
         mode,
         scene,
     );
-    let copy_label = if copied { "Copied" } else { "Copy" };
-    let copy_w = 56.0;
-    let copy_rect = Rect::new(x + w - copy_w, y, copy_w, 24.0);
-    button(scene, &Palette2026::for_mode(mode), copy_rect,
-        ButtonKind::Ghost.style().compact().focused(focus == DialogFocusTarget::CopyHash),
-        copy_label,
-        ButtonHit { target: Some(copy_rect), ..ButtonHit::new("dialog:copy_hash", "") });
-    y += 24.0 + 3.0 * u;
+    let copy_rect = Rect::new(x + w - copy_w, y, copy_w, FIELD_ROW_H);
+    copy_spec.render(
+        scene,
+        &Palette2026::for_mode(mode),
+        measurer,
+        copy_rect,
+        Some(ButtonHit { target: Some(copy_rect), ..ButtonHit::new("dialog:copy_hash", "") }),
+    );
+    y += FIELD_ROW_H + 3.0 * u;
 
     scene.text(
         x,
@@ -1139,11 +1147,20 @@ fn render_trust_body(
         } else {
             format!("Show {hidden} more")
         };
-        let toggle_rect = Rect::new(x, y, 120.0, 22.0);
-        button(scene, &Palette2026::for_mode(mode), toggle_rect,
+        let toggle_spec = ButtonSpec::new(
             ButtonKind::Ghost.style().compact().focused(focus == DialogFocusTarget::ShowMorePermissions),
-            &toggle_lbl, ButtonHit::new("dialog:toggle_perms", ""));
-        y += 24.0;
+            &toggle_lbl,
+        );
+        let toggle_w = toggle_spec.width(measurer).min(w);
+        let toggle_rect = Rect::new(x, y, toggle_w, ButtonSize::Compact.height());
+        toggle_spec.render(
+            scene,
+            &Palette2026::for_mode(mode),
+            measurer,
+            toggle_rect,
+            Some(ButtonHit::new("dialog:toggle_perms", "")),
+        );
+        y += FIELD_ROW_H;
     }
 
     y += u;
@@ -1653,6 +1670,7 @@ fn draw_field_row(
     scene: &mut SceneBuilder,
 ) {
     let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
+    let value_offset = FIELD_LABEL_W + theme.geometry().space_unit;
     let text_y = center_in_row(row.y, FIELD_ROW_H, sm.line_height);
     if !row.label.is_empty() {
         scene.text(
@@ -1665,11 +1683,11 @@ fn draw_field_row(
             false,
             FontWeight::Regular,
             false,
-            Some(92.0),
+            Some(FIELD_LABEL_W),
         );
     }
     scene.text(
-        row.x + 96.0,
+        row.x + value_offset,
         text_y,
         row.value,
         row.value_color,
@@ -1678,7 +1696,7 @@ fn draw_field_row(
         true,
         FontWeight::Regular,
         false,
-        Some((row.w - 96.0).max(40.0)),
+        Some((row.w - value_offset).max(40.0)),
     );
 }
 
@@ -1758,8 +1776,10 @@ pub(crate) fn render_plugin_confirmation(
     let body = format!("{} will do this right away.", confirmation.call.plugin_title);
     ui::label(scene, x, rect.y + 48.0, &body, pal.fg1, TypeRole::Ui.metrics(), FontWeight::Regular, w);
     ui::label(scene, x, rect.y + 70.0, &confirmation.reason, pal.fg3, TypeRole::Meta.metrics(), FontWeight::Regular, w);
-    let y = rect.y + 106.0;
-    let cancel = Rect::new(x, y, 76.0, 36.0);
+    let btn_h = 36.0;
+    let y = rect.bottom() - 16.0 - btn_h;
+    let cancel_w = 76.0;
+    let cancel = Rect::new(x, y, cancel_w, btn_h);
     ui::button(scene, pal, cancel, ButtonKind::Secondary.style().focused(!confirmation.confirm_focused),
         "Cancel", ButtonHit::new("view:cancel", ""));
     let chord = (!keys.hide_shortcuts && !narrow).then(|| keys.chord("Mod+Enter"));
@@ -1768,8 +1788,8 @@ pub(crate) fn render_plugin_confirmation(
     if let Some(chord) = &chord {
         confirm = confirm.trailing(ButtonTrailing::Keycap(chord));
     }
-    let confirm_w = confirm.width(measure).min(w - 84.0);
-    confirm.render(scene, pal, measure, Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, 36.0),
+    let confirm_w = confirm.width(measure).min(w - cancel_w - 8.0);
+    confirm.render(scene, pal, measure, Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, btn_h),
         Some(ButtonHit::new("view:confirm", "")));
     scene.set_layer(layer);
 }
@@ -1996,5 +2016,31 @@ mod geometry_tests {
                 assert_eq!(caps[0].h + width, crate::ui::KEYCAP_H, "{scene} @{dpr}x keycap height");
             }
         }
+    }
+
+    #[test]
+    fn trust_dialog_copy_and_show_more_buttons_use_button_spec_width() {
+        use crate::state::{PermissionRisk, PluginPermission};
+        use crate::ui::button::{ButtonKind, ButtonSpec};
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.set_now_ms(10_000);
+        let mut req = crate::demo::trust_request();
+        req.permissions = (0..10).map(|i| PluginPermission {
+            verb: "Read".to_owned(),
+            detail: format!("src/mod_{i}.rs"),
+            risk: PermissionRisk::Plain,
+        }).collect();
+        app.dialogs = super::SecurityDialogQueue::new();
+        app.dialogs.enqueue_trust(req, 0, None);
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let copy = hit_rect(&frame, "dialog:copy_hash");
+        let show_more = hit_rect(&frame, "dialog:toggle_perms");
+        let copy_w = ButtonSpec::new(ButtonKind::Ghost.style().compact(), "Copy").width(&measurer);
+        let show_more_w = ButtonSpec::new(ButtonKind::Ghost.style().compact(), "Show 2 more").width(&measurer);
+        assert!((copy.w - copy_w).abs() < 0.01, "copy width {} != {copy_w}", copy.w);
+        assert!((show_more.w - show_more_w).abs() < 0.01, "show_more width {} != {show_more_w}", show_more.w);
     }
 }
