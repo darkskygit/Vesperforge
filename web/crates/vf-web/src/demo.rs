@@ -3977,7 +3977,7 @@ fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
         state: &app.state, interaction: &app.page_interaction, plugin, view, param,
         offline: false, offline_since_ms: None, local_ms: app.local_clock_ms, service: None,
         stage: app.plugin_views.full_stage, anchor: None, busy_action: None, run_action: None,
-        obscured: false, narrow: false, coarse: false, now_ms: app.now_ms,
+        obscured: false, coarse: false, now_ms: app.now_ms,
     };
     let body = Rect::new(0.0, 0.0, 680.0, 800.0);
     let mut scratch = SceneBuilder::new(body.w, body.h, 2.0);

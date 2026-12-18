@@ -87,8 +87,10 @@ pub(crate) fn render(
     let narrow = vw < NARROW_BREAKPOINT;
     let width = if narrow { vw } else { 720.0_f32.min((stage.w - 48.0).max(1.0)) };
     let stacked = narrow || width < 535.0;
-    let touch = narrow || app.modality.coarse_pointer;
+    let touch = app.modality.coarse_pointer;
     let row_h = pointer_size(30.0, touch);
+    let stacked_switch_h = pointer_size(32.0, touch);
+    let stacked_btn_h = pointer_size(crate::ui::button::ButtonSize::Regular.height(), touch);
     let header_h = if stacked { 88.0 } else { HEADER_ROW_H };
     let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
     let preview = panel.preview.as_ref();
@@ -98,10 +100,10 @@ pub(crate) fn render(
     let summary = preview.is_some_and(|p| p.leaves_has_reply);
     let other_files = preview.is_some_and(|p| p.other_line_modified_files);
     let footer_h = if !footer { 0.0 } else if stacked {
-        // The turns line, the 44 high switch rows from 28 down, the note on other line files 5
-        // below them, then the 44 high button and 6 under it. Text keeps the button gap clear of it.
+        // The turns line, the switch rows from 28 down, the note on other line files 5 below them,
+        // then the commit button and 6 under it; switch and button heights follow pointer modality.
         let ui_lh = TypeRole::Ui.metrics().line_height;
-        let switches_bottom = 28.0 + 44.0 * (usize::from(files) + usize::from(summary)) as f32;
+        let switches_bottom = 28.0 + stacked_switch_h * (usize::from(files) + usize::from(summary)) as f32;
         let over_button = if other_files {
             switches_bottom + 5.0 + ui_lh + STACKED_BUTTON_GAP
         } else if files || summary {
@@ -109,7 +111,7 @@ pub(crate) fn render(
         } else {
             11.0 + ui_lh + STACKED_BUTTON_GAP
         };
-        over_button + 44.0 + 6.0
+        over_button + stacked_btn_h + 6.0
     } else { 40.0 + if other_files { 20.0 } else { 0.0 } };
     let error_h = if panel.error.is_some() { row_h } else { 0.0 };
     let menu_h = if panel.touch_menu { 44.0 } else { 0.0 };
@@ -154,7 +156,7 @@ pub(crate) fn render(
         &tabs, panel.filter, panel.filter as f32, "nav:filter", touch);
     if panel.label.is_none() {
         let end = if stacked { close.x } else { tabs_right - tabs_w };
-        let input_h = if narrow { TOUCH_TARGET } else { 32.0 };
+        let input_h = pointer_size(32.0, touch);
         let input_x = search_x + search_icon + 12.0;
         let mut anchor = DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
             motion.rect(Rect::new(x + input_x, top + (HEADER_ROW_H - input_h) * 0.5, (end - (x + input_x) - 6.0).max(1.0), input_h)), "", &panel.query);
@@ -356,7 +358,7 @@ pub(crate) fn render(
         let footer_row_h = 40.0;
         let ui_lh = TypeRole::Ui.metrics().line_height;
         let button = if stacked {
-            Rect::new(x + footer_pad, rect.bottom() - 6.0 - TOUCH_TARGET, width - 2.0 * footer_pad, TOUCH_TARGET)
+            Rect::new(x + footer_pad, rect.bottom() - 6.0 - stacked_btn_h, width - 2.0 * footer_pad, stacked_btn_h)
         } else {
             let btn_h = crate::ui::button::ButtonSize::Regular.height();
             let btn_w = commit_btn.width(&measurer);
@@ -375,11 +377,11 @@ pub(crate) fn render(
             }
                 else { format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }) };
             toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 2.0 * footer_pad } else { restore_w - 4.0 },
-                if stacked { TOUCH_TARGET } else { footer_row_h }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
-            if stacked { control_y += TOUCH_TARGET; } else { control_x += restore_w; }
+                if stacked { stacked_switch_h } else { footer_row_h }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
+            if stacked { control_y += stacked_switch_h; } else { control_x += restore_w; }
         }
         if summary {
-            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { TOUCH_TARGET } else { footer_row_h }),
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { stacked_switch_h } else { footer_row_h }),
                 "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
         }
         if other_files {

@@ -203,7 +203,7 @@ pub fn render_run_rail(
     };
     for group in groups {
         let heading_rect = Rect::new(list_rect.x, y, list_rect.w, GROUP_H);
-        draw_group_label(scene, pal, heading_rect, &group.heading, as_drawer, phase);
+        draw_group_label(scene, pal, heading_rect, &group.heading, coarse, phase);
         y += GROUP_H;
         let body_h = group.body_height(row_h);
         if body_h > 0.0 {

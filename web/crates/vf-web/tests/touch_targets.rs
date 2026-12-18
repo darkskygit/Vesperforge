@@ -239,10 +239,13 @@ fn pg8_coarse_pointer_targets() {
         "lightbox-compare-4up",
         "lightbox-compare-zoom",
         "launchpad-resident",
+        "approval-split",
         "approval-split-menu-bottom",
         "ask-card-focused",
         "hover-four-classes",
+        "rail-groups",
         "rail-menu-export",
+        "error-recovery",
         "slash-with-skills",
         "host-menu-plugins",
         "global-draft-replaced",
@@ -300,6 +303,7 @@ fn pg8_coarse_pointer_targets() {
                 &["viewer:image", "viewer:focus_cell", "viewer:toggle_compare", "viewer:close"]
             }
             "changes-apply-header" => &["worktree:apply", "worktree:copy_patch", "diff:toggle_file"],
+            "approval-split" => &["approval:allow_once", "approval:split_menu", "approval:deny"],
             "drawer-narrow-details" => &["inspector:close"],
             "drawer-narrow-team" => &["team:peek"],
             "tree-reply-heading" => &["nav:row"],

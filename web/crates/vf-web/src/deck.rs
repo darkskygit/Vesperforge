@@ -571,7 +571,7 @@ pub(crate) fn render_deck_overlays(
     let deck = overlays.menu.filter(|_| !blocked).and_then(|(kind, rect)| {
         vm.menu.as_ref().filter(|menu| kind == menu.kind).map(|menu| Snapshot::Deck(rect, menu.clone()))
     });
-    let touch = app.modality.coarse_pointer || scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
+    let touch = app.modality.coarse_pointer;
     let switching = context.is_some() || model.is_some() || deck.is_some();
     let previous = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);

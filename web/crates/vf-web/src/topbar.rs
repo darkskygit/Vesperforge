@@ -28,7 +28,8 @@ pub struct TopbarChanges {
 }
 
 pub(crate) fn height(viewport_w: f32, coarse: bool) -> f32 {
-    if coarse || viewport_w < NARROW_BREAKPOINT { TOPBAR_H_NARROW } else { TOPBAR_H }
+    let _ = viewport_w;
+    if coarse { TOPBAR_H_NARROW } else { TOPBAR_H }
 }
 
 /// The topbar's `···` host menu button at the right end of the viewport.

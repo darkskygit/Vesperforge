@@ -10,6 +10,7 @@ fn image_error_recovery_wraps_above_the_primary_touch_target() {
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
         let pal = Palette2026::for_mode(mode);
         let mut app = VfWebApp::new(mode, false);
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
         app.set_reduced_motion(true);
         app.load_demo_state("cmdk-error");
         app.command_palette_open = false;
@@ -322,6 +323,7 @@ fn tree_requests_cannot_settle_after_closing_or_changing_address() {
 fn narrow_tree_stacks_header_and_footer_with_44_pixel_targets() {
     use crate::bridge::tree::RequestKind;
     let mut app = rich_app(false);
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
     app.set_reduced_motion(true);
     let mut intents = Vec::new();
     app.open_tree(Some(9), false, &mut intents);
@@ -6949,7 +6951,7 @@ fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
             None,
         );
         let menu = frame.scene.hit_regions.iter().find(|h| h.id == "host_menu:bg").map(|h| h.rect);
-        let topbar_h = if vw < crate::tokens::NARROW_BREAKPOINT { crate::tokens::TOPBAR_H_NARROW } else { crate::tokens::TOPBAR_H };
+        let topbar_h = crate::tokens::TOPBAR_H;
         assert_eq!(menu.map(|m| (m.y, m.x + m.w)), Some((topbar_h + 4.0, button.x + button.w)));
     }
 }
@@ -8692,7 +8694,8 @@ fn deck_menu_rows_are_a_finger_tall_on_a_narrow_screen() {
     let mut app = permission_session(json!({"mode": "sandbox-auto", "sandbox": "workspace-write", "allow_network": false}));
     let mut intents = Vec::new();
     app.handle_hit_action("composer:perm_menu", "", &mut intents);
-    for (width, height, row_h) in [(390.0, 844.0, 44.0), (1440.0, 900.0, 30.0)] {
+    for (width, height, coarse, row_h) in [(390.0, 844.0, true, 44.0), (1440.0, 900.0, false, 30.0)] {
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: coarse, can_hover: !coarse });
         let frame = app.render_frame(width, height, 1.0);
         let rows: Vec<_> = frame.scene.hit_regions.iter()
             .filter(|h| matches!(h.action.as_str(), "composer:set_permission" | "composer:permission_current"))
@@ -9297,6 +9300,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
         Some("/Users/lin/Source/app"),
     );
     app.composer.set_draft_text("s1", "main", "adjust filter".to_owned());
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
     let narrow_frame = app.render_frame(390.0, 844.0, 1.0);
     for act in ["approval:allow_once", "approval:split_menu", "approval:deny", "approval:deny_and_steer"] {
         let hit = narrow_frame.scene.hit_regions.iter().find(|h| h.action == act).unwrap_or_else(|| panic!("missing {act}"));
@@ -10393,6 +10397,7 @@ fn team_member_peek_defaults_to_activity_and_keeps_changes_separate() {
     app.handle_hit_action("team:peek", "s-lead", &mut intents);
     assert!(!app.peek_activity.changes);
     assert!(words(&mut app).iter().any(|text| text == "No activity yet"));
+    app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
     let frame = app.render_frame(390.0, 844.0, 1.0);
     let message = frame.scene.hit_regions.iter()
         .find(|hit| hit.action == "team:message" && hit.payload == "s-lead").unwrap();

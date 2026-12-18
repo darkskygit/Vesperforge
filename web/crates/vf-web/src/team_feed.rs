@@ -444,6 +444,8 @@ pub(crate) fn render(
                     y,
                     width,
                     narrow,
+                    fold.coarse_pointer,
+                    fold.prompt_menu,
                     grouped,
                     now_ms,
                     reduced_motion,
@@ -553,6 +555,8 @@ pub(crate) fn render(
             y + 22.0,
             width,
             narrow,
+            fold.coarse_pointer,
+            fold.prompt_menu,
             false,
             now_ms,
             reduced_motion,
@@ -586,6 +590,7 @@ pub(crate) fn render(
                 stage,
                 &cards,
                 narrow,
+                fold.coarse_pointer,
                 strip_scroll,
                 if reduced_motion { 0 } else { now_ms },
             )
@@ -621,6 +626,8 @@ fn render_post(
     y: f32,
     width: f32,
     narrow: bool,
+    coarse: bool,
+    prompt_menu: bool,
     grouped: bool,
     now_ms: u64,
     reduced_motion: bool,
@@ -664,7 +671,7 @@ fn render_post(
         let collapse = team.collapse_progress(post.message, now_ms, reduced_motion);
         if team.can_answer(post) || collapse.is_some() {
             let bottom = question(
-                scene, pal, measure, team, post, &name, x, y, width, narrow, now_ms, collapse,
+                scene, pal, measure, team, post, &name, x, y, width, narrow, coarse, now_ms, collapse,
             );
             fit_post_hover(scene, first_hit, Rect::new(x, y, width, bottom - y));
             return bottom;
@@ -834,8 +841,8 @@ fn render_post(
             payload: sender.clone(),
         });
     }
-    if (hovered || narrow) && (!narrow || !grouped) {
-        let hit_size = if narrow { 44.0 } else { 22.0 };
+    if (hovered || prompt_menu) && (!prompt_menu || !grouped) {
+        let hit_size = if coarse { 44.0 } else { 22.0 };
         let right = x + width - if post.from.is_none() { 28.0 } else { 0.0 };
         let button = Rect::new(right - 22.0, y, 22.0, 22.0);
         let hit_rect = Rect::new(right - hit_size, y, hit_size, hit_size);
@@ -986,6 +993,7 @@ fn question(
     y: f32,
     width: f32,
     narrow: bool,
+    coarse: bool,
     now_ms: u64,
     collapse: Option<f32>,
 ) -> f32 {
@@ -995,13 +1003,13 @@ fn question(
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     let focused = team.question_focus == Some(post.message);
-    let row_h = if narrow { 44.0 } else { 32.0 };
+    let row_h = if coarse { 44.0 } else { 32.0 };
     let prose_w = (width - 2.0 * CARD_PAD_X).min(PROSE_MAX_W);
     let prose_h = crate::prose::cached_layout(measure, &post.body, prose_w, crate::prose::Surface::Card).height;
     let option_count =
         post.options.len() + usize::from(post.allow_custom && !post.options.is_empty());
     let actions_h = if post.options.is_empty() {
-        if narrow { 44.0 } else { ButtonSize::Regular.height() }
+        if coarse { 44.0 } else { ButtonSize::Regular.height() }
     } else {
         row_h * option_count as f32 + if post.multiple { SUBMIT_GAP + ButtonSize::Regular.height() } else { 0.0 }
     };
@@ -1053,7 +1061,7 @@ fn question(
     let key = post.message.to_string();
     if post.options.is_empty() {
         let rect = Rect::new(x + CARD_PAD_X, row_y, if focused && !narrow { 76.0 } else { 60.0 },
-            if narrow { 44.0 } else { ButtonSize::Regular.height() });
+            if coarse { 44.0 } else { ButtonSize::Regular.height() });
         button(
             scene,
             pal,
@@ -1430,7 +1438,7 @@ mod tests {
         let (x, y, width) = (40.0, 100.0, 560.0);
         render_post(
             &mut scene, &pal, &measure, &team, entry_post, x, y, width,
-            false, false, 0, false, 0,
+            false, false, false, false, 0, false, 0,
         );
         let frame = scene.finish();
         let icon_rect = frame.commands.iter().find_map(|c| match c {

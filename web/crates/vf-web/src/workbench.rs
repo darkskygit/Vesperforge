@@ -280,7 +280,7 @@ pub fn render_workbench_frame(
     let keys = Keycaps::new(app.key_router.control_is_mod()).with_hover(app.modality.can_hover);
     let narrow = vw < NARROW_BREAKPOINT;
     let coarse = app.modality.coarse_pointer;
-    let touch = narrow || coarse;
+    let touch = coarse;
     let prompt_menu = touch || !app.modality.can_hover;
     app.fold.coarse_pointer = coarse;
     app.fold.prompt_menu = prompt_menu;
@@ -753,7 +753,7 @@ pub fn render_workbench_frame(
                 &measurer,
                 field,
                 editor,
-                narrow,
+                coarse,
                 &mut plates,
             );
         }
@@ -1713,7 +1713,7 @@ fn paint_rail(
     }
     let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let active_uid = app.active_rail_uid().map(str::to_owned);
-    let touch = narrow || app.modality.coarse_pointer;
+    let touch = app.modality.coarse_pointer;
     let plugins = crate::global_stage::rail_plugins(&app.state);
     let footer_h = crate::global_stage::rail_height(plugins.len(), touch);
     let global = app.global.route.is_some();
@@ -1742,7 +1742,7 @@ fn paint_rail(
         && let PresenceSnapshot::RowMenu(uid, row, bounds, archived) = entry.snapshot
     {
         SurfaceMotion::new(&entry, (0.0, 0.0), 4.0, false, scene).paint(scene, |scene| {
-            crate::rail::render_row_menu(scene, pal, uid, *row, *bounds, *archived, narrow || app.modality.coarse_pointer, plates);
+            crate::rail::render_row_menu(scene, pal, uid, *row, *bounds, *archived, app.modality.coarse_pointer, plates);
         });
     }
     scene.set_layer(prev);

@@ -438,7 +438,7 @@ pub(crate) fn render_right_stage(
                 global: false, invokes_available: true, compose_new_session: false,
                 state: &app.state, interaction: &app.page_interaction, plugin: plugin_id, view, param, offline,
                 offline_since_ms: app.plugin_views.last_update(plugin_id).or(app.plugin_offline_since_ms),
-                local_ms: app.local_clock_ms, service, stage: maximized, obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
+                local_ms: app.local_clock_ms, service, stage: maximized, obscured: app.has_modal_overlay(),
                 coarse: app.modality.coarse_pointer,
                 now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
                 anchor: app.plugin_views.anchor.as_ref().map(|(key, _)| key.as_str()),
@@ -486,13 +486,13 @@ pub(crate) fn render_right_stage(
             let can_hover = diff_state.plugin_app.is_none_or(|app| app.modality.can_hover);
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
-                    diff_state.narrow, touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
+                    touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
             });
             scene.pop_clip();
             return metrics;
         }
         RightStageMode::MemberPeek { session_uid } => {
-            let touch = diff_state.narrow || touch_drawer;
+            let touch = touch_drawer;
             let top = diff_state.team_state.map_or(body.y, |state| {
                 crate::team_tab::preview_header(scene, pal, measurer, state, session_uid, body, touch,
                     if diff_state.reduced_motion { 0 } else { now_ms })
@@ -896,7 +896,7 @@ pub(crate) fn render_diff_file_card_measured(
     review_tops: &mut Vec<(String, f32)>,
 ) -> (f32, f32) {
     let touch = opts.coarse_pointer;
-    let head_h = if opts.is_stream { 36.0 } else { pointer_size(34.0, opts.narrow || touch) };
+    let head_h = if opts.is_stream { 36.0 } else { pointer_size(34.0, touch) };
     let preview_limit = if !opts.expanded {
         0
     } else if opts.full_expanded {
@@ -1392,20 +1392,16 @@ pub(crate) fn render_diff_file_card_measured(
                     } else {
                         hit(scene, gutter, "diff:mention_line", format!("{}:{no}", file.path));
                     }
-                } else if opts.narrow || touch {
+                } else if touch {
                     scene.push_hit(HitRegion {
                         id: line_hit_id,
                         rect: row_r,
                         cursor: CursorKind::Pointer,
-                        action: if touch { "diff:line" } else { "diff:focus_line" }.to_owned(),
+                        action: "diff:line".to_owned(),
                         payload: format!("{}:{idx}", file.path),
                     });
                     if is_focused {
-                        let gutter_r = if touch {
-                            Rect::new(code_rect.x, touch_action_y(ly + row_h * 0.5), TOUCH_TARGET, TOUCH_TARGET)
-                        } else {
-                            Rect::new(code_rect.x, ly, num_col_w, row_h)
-                        };
+                        let gutter_r = Rect::new(code_rect.x, touch_action_y(ly + row_h * 0.5), TOUCH_TARGET, TOUCH_TARGET);
                         hit(scene, gutter_r, "diff:mention_line", format!("{}:{no}", file.path));
                     }
                 } else {

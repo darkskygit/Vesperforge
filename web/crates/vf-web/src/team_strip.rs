@@ -360,10 +360,11 @@ pub(crate) fn render_sticky(
     stage: Rect,
     cards: &[BentoAgentCard],
     narrow: bool,
+    coarse: bool,
     scroll: f32,
     now_ms: u64,
 ) -> f32 {
-    let height = if narrow { 44.0 } else { 36.0 };
+    let height = if coarse { 44.0 } else { 36.0 };
     let bar = Rect::new(stage.x, stage.y, stage.w, height);
     let (x, width) = axis_bounds(stage, narrow);
     let axis = Rect::new(x, stage.y, width, height);
@@ -508,7 +509,7 @@ mod tests {
         let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
         let mut scene = SceneBuilder::new(390.0, 844.0, 1.0);
         render_sticky(&mut scene, &pal, &FractionalWidths, Rect::new(0.0, 44.0, 390.0, 800.0),
-            &cards, true, 0.0, 0);
+            &cards, true, true, 0.0, 0);
         let frame = scene.finish();
         let names: Vec<_> = frame.all_commands().filter_map(|command| match command {
             DrawCommand::Text { text, .. } => Some(text.as_str()),

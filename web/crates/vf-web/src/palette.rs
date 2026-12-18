@@ -669,7 +669,7 @@ pub(crate) fn render_omni_palette(
     let pal_y = PALETTE_TOP.min((vh * 0.14).max(24.0));
 
     // Compute dynamic height from grouped rows
-    let touch = vw < NARROW_BREAKPOINT || coarse_pointer;
+    let touch = coarse_pointer;
     let row_h = crate::tokens::pointer_size(36.0, touch);
     let rows = &list.rows;
     let mut body_h = 0.0_f32;

@@ -332,7 +332,7 @@ pub fn render_ask_card(
     can_hover: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let touch = narrow || coarse;
+    let touch = coarse;
     let base_row_h = if touch { 44.0 } else { 32.0 };
     let two_line_row_h = if touch { 56.0 } else { 50.0 };
     let show_keycap = can_hover && !narrow;

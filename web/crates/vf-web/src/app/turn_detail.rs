@@ -141,7 +141,7 @@ impl VfWebApp {
                 draw.positions
                     .get(&id)
                     .copied()
-                    .map(|y| (y - if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 28.0 }).max(0.0))
+                    .map(|y| (y - if self.modality.coarse_pointer { 44.0 } else { 28.0 }).max(0.0))
             })
             .or_else(|| ui.anchor.take().and_then(|(id, offset)| draw.positions.get(&id).map(|y| y - offset)))
             .unwrap_or(ui.scroll)

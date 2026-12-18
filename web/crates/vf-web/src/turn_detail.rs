@@ -412,8 +412,9 @@ pub(crate) fn render(
             pal.fg3, TypeRole::Ui.metrics().size, TypeRole::Ui.metrics().line_height, false, FontWeight::Regular, false, Some(body.w - 32.0));
         return Default::default();
     };
-    let row_h = if narrow { 44.0 } else { 28.0 };
-    let head_h = if narrow { 44.0 } else { 34.0 };
+    let coarse = app.modality.coarse_pointer;
+    let row_h = if coarse { 44.0 } else { 28.0 };
+    let head_h = if coarse { 44.0 } else { 34.0 };
     let actions = [
         (if ui.copied_at.is_some_and(|at| app.now_ms < at + 1_200) { IconId::Check } else { IconId::Copy }, "detail:copy", "Copy"),
         (IconId::Undo, "turn:rewind", "Rewind"),

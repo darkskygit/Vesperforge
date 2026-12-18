@@ -586,7 +586,6 @@ pub(crate) fn render_body(
                 service,
                 stage: true,
                 obscured: app.has_modal_overlay(),
-                narrow: touch,
                 coarse: app.modality.coarse_pointer,
                 now_ms: if app.reduced_motion { 0 } else { app.now_ms },
                 anchor: None,

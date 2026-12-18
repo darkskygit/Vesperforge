@@ -524,11 +524,25 @@ pub(crate) fn options_button(scene: &mut SceneBuilder, pal: &Palette2026, face: 
     scene.icon(IconId::ChevDown, icon_rect(face, style.size), pal.fg1.mix(pal.fg3, hover), ICON_STROKE);
 }
 
-pub fn split_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle, main: ButtonHit<'_>, split: ButtonHit<'_>) -> (Rect, Color) {
+pub const SPLIT_BUTTON_TAIL_W: f32 = 24.0;
+
+pub fn split_button_tail_width(coarse: bool) -> f32 {
+    crate::tokens::pointer_size(SPLIT_BUTTON_TAIL_W, coarse)
+}
+
+pub fn split_button(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    rect: Rect,
+    split_w: f32,
+    style: ButtonStyle,
+    main: ButtonHit<'_>,
+    split: ButtonHit<'_>,
+) -> (Rect, Color) {
     let r = button_height(rect, style.size);
     let fg = button_fill(scene, pal, r, style);
-    let main_rect = Rect::new(r.x, r.y, r.w - 24.0, r.h);
-    let end = Rect::new(main_rect.right(), r.y, 24.0, r.h);
+    let main_rect = Rect::new(r.x, r.y, (r.w - split_w).max(0.0), r.h);
+    let end = Rect::new(main_rect.right(), r.y, split_w, r.h);
     activate(scene, pal, main_rect, style, main);
     activate(scene, pal, end, style, split.tip("More approval options", None));
     scene.fill_rect(Rect::new(end.x, end.y, 1.0, end.h), fg.faded(0.32), 0.0);

@@ -500,7 +500,7 @@ pub(crate) fn render_workspace_editor_overlay(
     measurer: &dyn TextMeasurer,
     field: Rect,
     editor: &WorkspaceEditorView<'_>,
-    narrow: bool,
+    coarse: bool,
     plates: &mut crate::ui::surface::Plates,
 ) {
     let prev = scene.layer();
@@ -546,7 +546,7 @@ pub(crate) fn render_workspace_editor_overlay(
         return;
     }
 
-    let row_h = if narrow { 44.0 } else { 30.0 };
+    let row_h = if coarse { 44.0 } else { 30.0 };
     let menu_h = 2.0 * MENU_PAD + visible.len() as f32 * row_h;
     let menu_rect = Rect::new(field.x, field.bottom() + 4.0, field.w, menu_h);
     float(scene, pal, menu_rect, FloatKind::Menu, FloatDepth::Base, plates);

@@ -20,7 +20,6 @@ pub(crate) fn render(
     cards: &[BentoAgentCard],
     body: Rect,
     scroll: f32,
-    narrow: bool,
     touch: bool,
     can_hover: bool,
     now_ms: u64,
@@ -31,7 +30,7 @@ pub(crate) fn render(
     let width = body.w - 16.0;
     let start = body.y + 8.0 - scroll;
     let mut y = start;
-    let large_actions = narrow || touch;
+    let large_actions = touch;
     const MEMBER_PAD_L: f32 = 8.0;
     const SHAPE_SIZE: f32 = 12.0;
     const SHAPE_GAP: f32 = 6.0;
@@ -52,7 +51,7 @@ pub(crate) fn render(
     for card in cards {
         let row = Rect::new(x, y, width, row_h);
         let id = format!("team:peek:{}", card.session_uid);
-        let show_buttons = narrow
+        let show_buttons = touch
             || !can_hover
             || scene.motion(&id).hover > 0.0
             || scene
@@ -63,7 +62,7 @@ pub(crate) fn render(
                 .motion(&format!("team:stop_member:{}", card.session_uid))
                 .hover
                 > 0.0;
-        if show_buttons && !narrow && can_hover {
+        if show_buttons && !touch && can_hover {
             scene.fill_rect(row, pal.hover, crate::tokens::R_CHIP);
         }
         scene.mark_hit_styled(&id);
@@ -145,7 +144,7 @@ pub(crate) fn render(
         .iter()
         .filter(|m| m.status == "exited")
         .collect();
-    let group_h = if narrow || touch { 34.0 } else { 28.0 };
+    let group_h = if touch { 34.0 } else { 28.0 };
     if !retired.is_empty() {
         group(
             scene,
@@ -917,7 +916,7 @@ mod tests {
         let body = Rect::new(1000.0, 40.0, 440.0, 860.0);
 
         let mut desktop = SceneBuilder::new(1440.0, 900.0, 2.0);
-        render(&mut desktop, &pal, &measure, &team, &cards, body, 0.0, false, false, true, 0, 0, 0);
+        render(&mut desktop, &pal, &measure, &team, &cards, body, 0.0, false, true, 0, 0, 0);
         let desktop_frame = desktop.finish();
         let writer_y = desktop_frame.commands.iter().find_map(|c| match c {
             DrawCommand::Text { y, text, .. } if text == "writer" => Some(*y),
@@ -952,7 +951,7 @@ mod tests {
 
         let mut touch_scene = SceneBuilder::new(390.0, 844.0, 2.0);
         let narrow_body = Rect::new(0.0, 44.0, 390.0, 800.0);
-        render(&mut touch_scene, &pal, &measure, &team, &cards, narrow_body, 0.0, true, true, false, 0, 0, 0);
+        render(&mut touch_scene, &pal, &measure, &team, &cards, narrow_body, 0.0, true, false, 0, 0, 0);
         let touch_frame = touch_scene.finish();
         let touch_writer_y = touch_frame.commands.iter().find_map(|c| match c {
             DrawCommand::Text { y, text, .. } if text == "writer" => Some(*y),

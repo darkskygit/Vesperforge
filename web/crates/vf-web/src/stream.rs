@@ -1012,8 +1012,8 @@ pub fn render_work_stream(
             }
             let pb = if let Some(wake) = &turn.wake {
                 render_wake_row(scene, pal, measurer, turn.node_id, wake, axis_x, turn_top,
-                    axis_w, hovered_turn == Some(turn.node_id), narrow, fold.coarse_pointer,
-                    narrow || fold.prompt_menu, read_only)
+                    axis_w, hovered_turn == Some(turn.node_id), fold.coarse_pointer,
+                    fold.prompt_menu, read_only)
             } else { render_prompt_block(
                 scene,
                 pal,
@@ -1026,7 +1026,7 @@ pub fn render_work_stream(
                 turn_menu.filter(|menu| menu.turn == turn.node_id),
                 narrow,
                 fold.coarse_pointer,
-                narrow || fold.prompt_menu,
+                fold.prompt_menu,
                 fold.copy_check(turn.node_id, now_ms),
                 read_only,
                 fold.inspected_turn == Some(turn.node_id),
@@ -1166,7 +1166,7 @@ pub fn render_work_stream(
             && let Some(receipt) = turn.receipt.as_ref()
         {
             let alpha = fold.receipt_alpha(turn.node_id, now_ms);
-            y = render_receipt(scene, pal, measurer, receipt, turn.node_id, axis_x, y + RECEIPT_GAP, axis_w, narrow, alpha);
+            y = render_receipt(scene, pal, measurer, receipt, turn.node_id, axis_x, y + RECEIPT_GAP, axis_w, narrow, fold.coarse_pointer, alpha);
         }
 
         if let Some(checkpoint) = selection_only {
@@ -1420,7 +1420,7 @@ fn render_prompt_block(
 
     // Right aux cluster width
     let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
-    let sib_size = crate::tokens::pointer_size(22.0, narrow || coarse);
+    let sib_size = crate::tokens::pointer_size(22.0, coarse);
     let count_w = badge_width(measurer, &label, BadgeStyle::new(pal.fg3, TypeRole::mono_meta())).max(sib_size);
     let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
     let more_w = if prompt_menu { if narrow && sib_w == 0.0 { 26.0 } else { 44.0 } } else { 0.0 };
@@ -1584,7 +1584,6 @@ fn render_wake_row(
     y: f32,
     w: f32,
     hovered: bool,
-    narrow: bool,
     coarse: bool,
     prompt_menu: bool,
     read_only: bool,
@@ -1602,7 +1601,7 @@ fn render_wake_row(
     hit_styled(scene, row, "proc:wake", wake.call_node_id.to_string(), HitHoverStyle::Solid { radius: 6.0 });
     scene.icon(IconId::Terminal, Rect::new(x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
     let actions = (hovered || prompt_menu) && !read_only;
-    let touch = narrow || coarse;
+    let touch = coarse;
     let action_w = if touch { 92.0 } else { 54.0 };
     let content_w = (w - 36.0 - if actions { action_w } else { 0.0 }).max(0.0);
     let meta_tm = TypeRole::Meta.metrics();
@@ -2092,7 +2091,7 @@ fn render_step(
     let opened = step_open(block, fold);
     let stage = scene_stage(scene);
     let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
-    let key_size = if scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 20.0 };
+    let key_size = if fold.coarse_pointer { 44.0 } else { 20.0 };
     let detail_key = |scene: &mut SceneBuilder, top: f32, step: i64| {
         let r = Rect::new(x + w - key_size, top, key_size, key_size);
         scene.icon(IconId::Maximize, Rect::new(r.x + (key_size - 14.0) / 2.0, r.y + (key_size - 14.0) / 2.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
@@ -2515,6 +2514,7 @@ fn render_receipt(
     y: f32,
     axis_w: f32,
     narrow: bool,
+    coarse: bool,
     alpha: f32,
 ) -> f32 {
     let items = receipt.items(narrow);
@@ -2528,8 +2528,8 @@ fn render_receipt(
         scene, measurer, Rect::new(axis_x, y, axis_w, tm.line_height), tm,
         items.iter().map(|item| (item, color.faded(alpha))), MetaOverflow::Omit, false, FontWeight::Regular,
     );
-    let h = if narrow { 44.0 } else { tm.line_height };
-    let line = Rect::new(axis_x, y - if narrow { RECEIPT_GAP } else { 0.0 }, (right - axis_x).max(44.0), h);
+    let h = if coarse { 44.0 } else { tm.line_height };
+    let line = Rect::new(axis_x, y - if coarse { RECEIPT_GAP } else { 0.0 }, (right - axis_x).max(44.0), h);
     crate::ui::hit_with_tooltip(scene, line, "turn:details", turn_node.to_string(), "Details", Some("i"));
     y + tm.line_height
 }
@@ -2868,7 +2868,7 @@ fn render_job_card(
         hdr.take_chevron(scene, pal, arrow);
     }
     if running && !read_only {
-        let (sw, sh) = if narrow { (44.0, COMMAND_HEAD_H) } else { (24.0, 24.0) };
+        let (sw, sh) = if fold.coarse_pointer { (44.0, COMMAND_HEAD_H) } else { (24.0, 24.0) };
         let slot = hdr.take_right(sw);
         let stop = slot.centered(sw, sh);
         crate::proc_popover::stop_button(scene, pal, stop, "proc:stop", &job.id);
@@ -3039,7 +3039,7 @@ fn render_stream_card(
                 rows.last_mut().unwrap().push((label, icon, kind, hit, width));
                 row_width += width + gap;
             }
-            let touch = narrow || fold.coarse_pointer;
+            let touch = fold.coarse_pointer;
             let extra_rows = (rows.len() - 1) as f32;
             let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
             let btn_gap = 12.0;
@@ -3102,7 +3102,7 @@ fn render_stream_card(
             }
             let expand_key = format!("approval:{approval_id}");
             let expanded = fold.expanded_previews.contains(&expand_key);
-            let insets = CardInsets::approval(narrow);
+            let insets = CardInsets::approval(fold.coarse_pointer);
             let box_w = insets.content_w(w);
             let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
             let cmd_h = layout.height;
@@ -3134,8 +3134,31 @@ fn render_stream_card(
             let header_h = (title_lines.len() as f32 * title_tm.line_height + 10.0).max(30.0);
             let reason_lines = reason.as_deref().map_or_else(Vec::new, |text| measurer.wrap_lines(text, box_w, ui_tm.size, false));
             let reason_h = if reason_lines.is_empty() { 0.0 } else { reason_lines.len() as f32 * ui_tm.line_height + 6.0 };
-            let btn_top_gap = if narrow || fold.coarse_pointer { 16.0 } else { 12.0 };
-            let card_h = insets.top + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + insets.bottom;
+            let coarse = fold.coarse_pointer;
+            let btn_top_gap = if coarse { 16.0 } else { 12.0 };
+            let allow_key = keys.chord("Mod+Enter");
+            let show_keycap = !keys.hide_shortcuts && !narrow;
+            let style = ButtonKind::Primary.style().disabled(!armed);
+            let mut allow = ButtonSpec::new(style, "Allow once");
+            if show_keycap {
+                allow = allow.trailing(ButtonTrailing::Keycap(&allow_key));
+            }
+            let allow_w = allow.width(measurer);
+            let split_w = if session_rule.is_some() { crate::ui::split_button_tail_width(coarse) } else { 0.0 };
+            let full_allow_w = allow_w + split_w;
+            let deny = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny");
+            let deny_w = crate::tokens::pointer_size(deny.width(measurer), coarse);
+            let ds = fold.has_draft.then(|| ButtonSpec::new(ButtonKind::Secondary.style(), "Deny and steer"));
+            let ds_w = ds.as_ref().map_or(0.0, |btn| crate::tokens::pointer_size(btn.width(measurer), coarse));
+            let btn_gap = 8.0;
+            let row_step = if coarse { crate::tokens::TOUCH_TARGET + btn_gap } else { 36.0 };
+            let deny_wrap = full_allow_w + btn_gap + deny_w > box_w;
+            let deny_row = usize::from(deny_wrap);
+            let after_deny_x = if deny_wrap { deny_w } else { full_allow_w + btn_gap + deny_w };
+            let ds_wrap = ds.is_some() && after_deny_x + btn_gap + ds_w > box_w;
+            let ds_row = deny_row + usize::from(ds_wrap);
+            let extra_rows = if ds.is_some() { ds_row } else { deny_row } as f32;
+            let card_h = insets.top + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + extra_rows * row_step + insets.bottom;
             let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
 
@@ -3163,27 +3186,18 @@ fn render_stream_card(
                 scene, pal, measurer, &layout, pal.bg1, card.x + insets.left, hy + header_h + reason_h, box_w, &expand_key, narrow,
             );
 
-            // Action buttons (44 px vertical hit target on narrow screens, visual height stays 28 px)
+            // Action buttons (44 px hit targets under coarse pointer, visual height stays 28 px)
             let by = cmd_bottom + btn_top_gap;
-            let hit_btn = |r: Rect| if narrow { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
-            let mut bx = card.x + insets.left;
-            let allow_key = keys.chord("Mod+Enter");
-            let show_keycap = !keys.hide_shortcuts && !narrow;
-            let style = ButtonKind::Primary.style().disabled(!armed);
-            let mut allow = ButtonSpec::new(style, "Allow once");
-            if show_keycap {
-                allow = allow.trailing(ButtonTrailing::Keycap(&allow_key));
-            }
-            let allow_w = allow.width(measurer);
-            let allow_r = Rect::new(bx, by, allow_w, 28.0);
+            let hit_btn = |r: Rect| if coarse { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
+            let left_x = card.x + insets.left;
+            let allow_r = Rect::new(left_x, by, allow_w, 28.0);
             let main = ButtonHit { target: Some(hit_btn(allow_r)), ..ButtonHit::new("approval:allow_once", approval_id) };
-            let split_w = if session_rule.is_some() { 24.0 } else { 0.0 };
-            let full_allow_r = Rect::new(bx, by, allow_w + split_w, 28.0);
+            let full_allow_r = Rect::new(left_x, by, full_allow_w, 28.0);
             if session_rule.is_some() {
                 let split = Rect::new(allow_r.right(), by, split_w, 28.0);
                 let tail = ButtonHit { target: Some(hit_btn(split)), ..ButtonHit::new("approval:split_menu", approval_id) };
                 // The split face paints the fill, so lay the label and keycap out with the same row the button uses.
-                let (main_r, white) = split_button(scene, pal, full_allow_r, style, main, tail);
+                let (main_r, white) = split_button(scene, pal, full_allow_r, split_w, style, main, tail);
                 let label_w = measurer.measure_weighted("Allow once", ui_tm.size, false, FontWeight::Medium);
                 let key_w = if show_keycap { keycap_width(measurer, &allow_key) } else { 0.0 };
                 let gap = if show_keycap { 6.0 } else { 0.0 };
@@ -3208,7 +3222,7 @@ fn render_stream_card(
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
                     let label_max_w = (menu_w - 46.0 - kbd2_w).max(60.0);
                     let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
-                    let touch = narrow || fold.coarse_pointer;
+                    let touch = coarse;
                     let row_h = crate::menu::menu_row_height(touch);
                     let row1_h = (rule_lines as f32 * mono_tm.line_height + 12.0).max(row_h);
                     let menu_h = 8.0 + row_h + row1_h;
@@ -3234,17 +3248,16 @@ fn render_stream_card(
                     });
                 }
             }
-            bx = full_allow_r.right() + 8.0;
-
-            let deny = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny");
-            let deny_r = Rect::new(bx, by, deny.width(measurer), 28.0);
+            let deny_x = if deny_wrap { left_x } else { full_allow_r.right() + btn_gap };
+            let deny_y = by + deny_row as f32 * row_step;
+            let deny_r = Rect::new(deny_x, deny_y, deny_w, 28.0);
             deny.render(scene, pal, measurer, deny_r,
                 Some(ButtonHit { target: Some(hit_btn(deny_r)), ..ButtonHit::new("approval:deny", approval_id) }));
-            bx = deny_r.right() + 8.0;
 
-            if fold.has_draft {
-                let ds = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny and steer");
-                let ds_r = Rect::new(bx, by, ds.width(measurer), 28.0);
+            if let Some(ds) = ds {
+                let ds_x = if ds_wrap { left_x } else { deny_r.right() + btn_gap };
+                let ds_y = by + ds_row as f32 * row_step;
+                let ds_r = Rect::new(ds_x, ds_y, ds_w, 28.0);
                 ds.render(scene, pal, measurer, ds_r,
                     Some(ButtonHit { target: Some(hit_btn(ds_r)), ..ButtonHit::new("approval:deny_and_steer", approval_id) }));
             }
@@ -3316,7 +3329,7 @@ fn render_stream_card(
                     copied_turn,
                     fold.frame_read_only,
                     now_ms,
-                    narrow || fold.prompt_menu,
+                    fold.prompt_menu,
                 )
             }
         }
@@ -4223,6 +4236,148 @@ mod tests {
         assert!(((card.bottom() - switch_btn.bottom()) - 12.0).abs() < 0.01);
         assert!((switch_btn.x - (axis_x + CARD_PAD_X)).abs() < 0.01);
         assert!((card.w - axis_w).abs() < 0.01);
+    }
+
+    #[test]
+    fn approval_split_targets_follow_pointer_modality() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let amber_bg = pal.amber_bg.to_css();
+        for (vw, vh) in [(390.0_f32, 844.0_f32), (640.0, 844.0), (1024.0, 768.0)] {
+            let narrow = vw < crate::tokens::NARROW_BREAKPOINT;
+            for coarse in [true, false] {
+                let mut approval_turn = turn(&[], false);
+                approval_turn.is_approval = true;
+                approval_turn.blocks = vec![TurnBlock::Card(StreamCard::Approval {
+                    approval_id: "appr-1".to_owned(),
+                    who: "bash".to_owned(),
+                    scope_tags: vec!["shell".to_owned()],
+                    preview: ApprovalPreview::command("git status"),
+                    reason: Some("Inspect working tree".to_owned()),
+                    armed: true,
+                    session_rule: Some(vf_harness_proto::events::SessionRuleView {
+                        id: "rule-1".to_owned(),
+                        kind: vf_harness_proto::events::SessionRuleKind::Command,
+                        label: "git status*".to_owned(),
+                    }),
+                })];
+                let mut fold = StreamFold::default();
+                fold.coarse_pointer = coarse;
+                let stage = Rect::new(0.0, 44.0, vw, vh - 44.0);
+                let mut scene = SceneBuilder::new(vw, vh, 2.0);
+                render_work_stream(
+                    &mut scene, &pal, &Fixed, stage, 0.0, &[approval_turn], None, None,
+                    &mut fold, &mut Vec::new(), 0,
+                    narrow, 100.0, false, false, Keycaps::default(), false, None,
+                );
+                let frame = scene.finish();
+                let card = frame.all_commands().find_map(|c| match c {
+                    vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *color == amber_bg => Some(*rect),
+                    _ => None,
+                }).expect("approval card rect");
+                let allow = frame.hit_regions.iter()
+                    .find(|h| h.action == "approval:allow_once")
+                    .expect("allow_once hit")
+                    .rect;
+                let split = frame.hit_regions.iter()
+                    .find(|h| h.action == "approval:split_menu")
+                    .expect("split_menu hit")
+                    .rect;
+                let deny = frame.hit_regions.iter()
+                    .find(|h| h.action == "approval:deny")
+                    .expect("deny hit")
+                    .rect;
+                let divider = frame.all_commands().any(|c| match c {
+                    vf_gpui::scene::DrawCommand::FillRect { rect, .. } => {
+                        (rect.x - split.x).abs() < 0.6 && (rect.w - 1.0).abs() < 0.6 && (rect.h - 28.0).abs() < 0.6
+                    }
+                    _ => false,
+                });
+                assert!(divider, "visible 1px divider must separate Allow once and split at {vw}x{vh} coarse={coarse}");
+                assert!(allow.right() <= split.x + 0.01, "allow and split must not overlap at {vw}x{vh} coarse={coarse}");
+                assert!(deny.right() <= card.right() + 0.01, "deny must stay inside card at {vw}x{vh} coarse={coarse}");
+                if coarse {
+                    for (name, r) in [("allow", allow), ("split", split), ("deny", deny)] {
+                        assert!(r.w >= 44.0 && r.h >= 44.0, "{name} must be >= 44x44 at {vw}x{vh}, got {}x{}", r.w, r.h);
+                    }
+                    assert!((split.w - 44.0).abs() < 0.01, "coarse split width must be 44.0 at {vw}x{vh}, got {}", split.w);
+                    if (deny.y - split.y).abs() < 1.0 {
+                        assert!(deny.x - split.right() >= 8.0 - 0.01, "coarse gap between split and deny must be >= 8.0 at {vw}x{vh}");
+                    } else {
+                        assert!(deny.y - split.bottom() >= 8.0 - 0.01, "wrapped deny must leave >= 8.0 vertical gap at {vw}x{vh}");
+                    }
+                } else {
+                    assert!((split.w - 24.0).abs() < 0.01, "fine split width must be 24.0 at {vw}x{vh}, got {}", split.w);
+                    assert!((allow.h - 28.0).abs() < 0.01 && (split.h - 28.0).abs() < 0.01 && (deny.h - 28.0).abs() < 0.01,
+                        "fine pointer approval buttons must keep 28.0 height at {vw}x{vh}");
+                }
+            }
+        }
+        // With a draft at 390 coarse, Deny and steer wraps to a second row with >= 8 px vertical
+        // clearance from every button on the first row and >= 8 px horizontal gap on the same row.
+        let mut draft_turn = turn(&[], false);
+        draft_turn.is_approval = true;
+        draft_turn.blocks = vec![TurnBlock::Card(StreamCard::Approval {
+            approval_id: "appr-draft".to_owned(),
+            who: "bash".to_owned(),
+            scope_tags: vec!["shell".to_owned()],
+            preview: ApprovalPreview::command("git status"),
+            reason: Some("Inspect working tree".to_owned()),
+            armed: true,
+            session_rule: Some(vf_harness_proto::events::SessionRuleView {
+                id: "rule-1".to_owned(),
+                kind: vf_harness_proto::events::SessionRuleKind::Command,
+                label: "git status*".to_owned(),
+            }),
+        })];
+        let mut fold = StreamFold::default();
+        fold.coarse_pointer = true;
+        fold.has_draft = true;
+        let stage = Rect::new(0.0, 44.0, 390.0, 800.0);
+        let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
+        render_work_stream(
+            &mut scene, &pal, &Fixed, stage, 0.0, &[draft_turn], None, None,
+            &mut fold, &mut Vec::new(), 0,
+            true, 100.0, false, false, Keycaps::default(), false, None,
+        );
+        let frame = scene.finish();
+        let card = frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *color == amber_bg => Some(*rect),
+            _ => None,
+        }).expect("draft approval card rect");
+        let btns: Vec<(&str, Rect)> = [
+            "approval:allow_once",
+            "approval:split_menu",
+            "approval:deny",
+            "approval:deny_and_steer",
+        ].into_iter().map(|act| {
+            let r = frame.hit_regions.iter().find(|h| h.action == act)
+                .unwrap_or_else(|| panic!("missing {act}")).rect;
+            assert!(r.w >= 44.0 && r.h >= 44.0, "{act} must be >= 44x44, got {}x{}", r.w, r.h);
+            assert!(r.right() <= card.right() + 0.01, "{act} must stay inside card");
+            (act, r)
+        }).collect();
+        let mut saw_wrapped = false;
+        for i in 0..btns.len() {
+            for j in (i + 1)..btns.len() {
+                let (a_name, a) = btns[i];
+                let (b_name, b) = btns[j];
+                if (a.y - b.y).abs() < 1.0 {
+                    if (a_name == "approval:allow_once" && b_name == "approval:split_menu")
+                        || (a_name == "approval:split_menu" && b_name == "approval:allow_once")
+                    {
+                        assert!(a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01);
+                    } else {
+                        let gap = (b.x - a.right()).max(a.x - b.right());
+                        assert!(gap >= 8.0 - 0.01, "same-row gap between {a_name} and {b_name} must be >= 8.0, got {gap}");
+                    }
+                } else {
+                    saw_wrapped = true;
+                    let vgap = (b.y - a.bottom()).max(a.y - b.bottom());
+                    assert!(vgap >= 8.0 - 0.01, "different-row vertical gap between {a_name} and {b_name} must be >= 8.0, got {vgap}");
+                }
+            }
+        }
+        assert!(saw_wrapped, "expected Deny and steer to wrap onto a second row at 390 coarse");
     }
 
 }

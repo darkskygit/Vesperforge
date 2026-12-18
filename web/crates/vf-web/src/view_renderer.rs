@@ -173,7 +173,6 @@ pub(crate) struct Page<'a> {
     pub busy_action: Option<(&'a str, &'a str)>,
     pub run_action: Option<(&'a str, PageRunPhase)>,
     pub obscured: bool,
-    pub narrow: bool,
     pub coarse: bool,
     pub now_ms: u64,
 }
@@ -510,7 +509,7 @@ impl Draw<'_, '_> {
     }
 
     fn touch(&self) -> bool {
-        self.page.narrow || self.page.coarse
+        self.page.coarse
     }
 
     fn is_canvas(&self, nodes: &[ViewNode]) -> bool {
@@ -771,7 +770,7 @@ impl Draw<'_, '_> {
     fn footer(&mut self, footer: &ViewFooter, rect: Rect) {
         self.scene.push_clip(rect);
         ui::row::workbench_footer(self.scene, self.pal, rect);
-        let touch = self.page.narrow || self.page.coarse;
+        let touch = self.touch();
         let h = if touch { 44.0 } else { 32.0 };
         let pad = 16.0;
         let controls: Vec<_> = std::iter::once(("footer/primary".to_owned(), footer.primary.as_ref()))
@@ -830,7 +829,7 @@ impl Draw<'_, '_> {
     fn notice_row(&mut self, notice: &ViewNotice, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
         if !self.test(notice.when.as_deref(), item, true) { return 0.0; }
         let shown: Vec<_> = notice.actions.iter().enumerate().filter(|(_, n)| self.visible(n, item)).collect();
-        let h = if self.page.narrow || self.page.coarse { 44.0 } else { 28.0 };
+        let h = if self.touch() { 44.0 } else { 28.0 };
         let text = self.text(&notice.text, item);
         let detail = notice.detail.as_deref().map_or(String::new(), |s| self.text(s, item));
         let copy_h = if detail.is_empty() { 28.0 } else { 44.0 };
@@ -1308,7 +1307,7 @@ impl Draw<'_, '_> {
         let act = action.as_ref().is_some_and(|a| self.bind(id, a, item, Value::Null, None));
         let hit = if stop { ButtonHit::new("view:stop", &self.instance) }
             else { ButtonHit::new(if act { "view:button" } else { "" }, id) };
-        let touch = self.page.narrow || self.page.coarse;
+        let touch = self.touch();
         let hit = if scroll_hit_visible(touch, self.body, rect) { hit } else { ButtonHit::new("", id) };
         let controls: Vec<_> = actions.iter().enumerate().filter(|(_, node)| self.visible(node, item)).collect();
         let min = if touch { 44.0 } else { 24.0 };
@@ -1428,7 +1427,7 @@ impl Draw<'_, '_> {
     }
 
     fn choice_menu(&mut self, menu: ChoiceMenu) {
-        let touch = self.page.narrow || self.page.coarse;
+        let touch = self.touch();
         self.frame.live_choice = menu.multiple;
         let footer_gap = 4.0;
         let footer_widths: Vec<_> = menu.footer.iter().map(|(_, node)|
@@ -1520,7 +1519,7 @@ impl Draw<'_, '_> {
             ViewNode::Choice { value, options, options_source, multiple, clearable, footer_actions, placeholder, .. } => {
                 let options = self.choices(options, options_source.as_deref(), item);
                 let labels: Vec<_> = options.iter().take(9).map(|option| option.label.as_str()).collect();
-                let touch = self.page.narrow || self.page.coarse;
+                let touch = self.touch();
                 let menu = *clearable || footer_actions.iter().any(|node| self.visible(node, item))
                     || options.iter().any(|option| option.badge.is_some());
                 let value = self.value(value, item);
@@ -1551,7 +1550,7 @@ impl Draw<'_, '_> {
         if !self.visible(node, item) { return; }
         let pal = self.pal;
         let cy = rect.y + rect.h * 0.5;
-        let touch = self.page.narrow || self.page.coarse;
+        let touch = self.touch();
         let target = ui::row::page_control_target(rect, touch);
         let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, target);
         match node {
@@ -1892,7 +1891,7 @@ mod tests {
                 global: true, invokes_available: true, compose_new_session: false,
                 state: &state, interaction: &interaction, plugin: "studio", view: &view,
                 param: None, offline: false, offline_since_ms: None, obscured: false,
-                narrow: true, coarse: true, now_ms: 0, stage: true, service: None,
+                coarse: true, now_ms: 0, stage: true, service: None,
                 local_ms: 0, anchor: None, busy_action: None, run_action: None,
             }.render(&mut scene, &pal, &CachedTextMeasurer::new(), body, scroll,
                 &mut ui::surface::Plates::default(), &mut PageFrame::default());
@@ -1926,7 +1925,7 @@ mod tests {
         Page {
             global: false, invokes_available: true, compose_new_session: false,
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view,
-            param: None, offline, offline_since_ms: None, obscured: false, narrow: width < 600.0, coarse: false, now_ms: 0,
+            param: None, offline, offline_since_ms: None, obscured: false, coarse: width < 600.0, now_ms: 0,
             local_ms: 0, service: None, stage, anchor: None, busy_action: None, run_action: None,
         }.render(&mut scene, &Palette2026::light(), measure, body,
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
@@ -2068,7 +2067,7 @@ mod tests {
             Page { state: &state, interaction: &interaction, plugin: "studio", view: &view, param: None,
                 global: false, invokes_available: true, compose_new_session: false, offline: false,
                 offline_since_ms: None, local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
-                run_action: None, obscured: false, narrow: false, coarse, now_ms: 0,
+                run_action: None, obscured: false, coarse, now_ms: 0,
             }.render(&mut scene, &Palette2026::light(), &measure, Rect::new(0.0, 44.0, 344.0, 500.0),
                 0.0, &mut ui::surface::Plates::default(), &mut PageFrame::default());
             let scene = scene.finish();
@@ -2343,7 +2342,7 @@ mod tests {
                 Page {
                     global: true, invokes_available: true, compose_new_session: false,
                     state: &state, interaction: &PageInteraction::default(), plugin: "studio", view: &view,
-                    param: None, offline: false, offline_since_ms: None, obscured: false, narrow: false,
+                    param: None, offline: false, offline_since_ms: None, obscured: false,
                     coarse: false, now_ms: 0, service: None, local_ms: 0, anchor: None, busy_action: None,
                     run_action: phase.map(|phase| ("footer/primary", phase)), stage: true,
                 }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 0.0, 420.0, 680.0),
@@ -2484,7 +2483,7 @@ mod tests {
             Page { state: &state, interaction: &interaction, plugin: "studio", view: &view, param: None,
                 global: true, invokes_available: true, compose_new_session: false, offline: false,
                 offline_since_ms: None, local_ms: 0, service: None, stage: true, anchor: None, busy_action,
-                run_action: None, obscured: false, narrow: false, coarse: false, now_ms: 0,
+                run_action: None, obscured: false, coarse: false, now_ms: 0,
             }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), body, 0.0,
                 &mut ui::surface::Plates::default(), &mut PageFrame::default());
             scene.finish().hit_regions.into_iter().filter(|hit| hit.action == "view:button")

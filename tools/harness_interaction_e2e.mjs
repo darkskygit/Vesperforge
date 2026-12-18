@@ -1369,7 +1369,8 @@ async function main() {
     const detailIdle = await waitIdleFrames("turn details");
     check(detailIdle.nextTimer === null && detailIdle.renders === 0, "turn details stay idle after the raw response");
 
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
     await open(detailSession);
     await click("turn:details", String(turnId));
     await until("narrow turn details", () => hit("detail:step", callId("bash")));
@@ -1382,8 +1383,8 @@ async function main() {
     await shot("turn-detail-narrow");
     log("PASS reload restores the recorded detail and the 390 px drawer actions are at least 44 px tall");
     await key("Escape", "Escape", 27);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-
     // Consequences show on a folded row: changed lines open Changes, a failed command marks it red.
     const editSession = await api("/v1/sessions", { cwd: workspace });
     await open(editSession);
@@ -2242,7 +2243,7 @@ async function main() {
         && (await hits()).filter(h => h.action === "proc:stop").length === 2;
     });
     await shot("process-compact-output");
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
     for (const theme of ["light", "dark"]) {
       await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme })}`);
