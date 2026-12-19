@@ -559,8 +559,8 @@ Conference-4 `W8A8` `int8_convrot` weights) with `--t5-tokenizer`,
 `--schedule simple|linspace`, `--sampler euler|er_sde`, and dual-domain
 `--lora path[:scale]` adapters targeting both DiT blocks and `llm_adapter`.
 A `Krea 2` root accepts either Diffusers directories or single-file /
-`split_files/` `.safetensors` checkpoints (`BF16` or Conference-4 `W8A8`
-`int8_convrot` for Raw and Turbo variants) with `--variant raw|turbo`,
+`split_files/` `.safetensors` checkpoints (`BF16`, Conference-4 `W8A8`
+`int8_convrot`, or scaled `F8_E4M3` DiT weights for Raw and Turbo variants) with `--variant raw|turbo`,
 `--sampler euler|er_sde`, unified `--cfg >= 1.0` (mapped to Krea guidance
 `cfg - 1.0`), and `--lora path[:scale]` adapters. `--transformer`,
 `--text-encoder`, `--tokenizer`, `--t5-tokenizer` and `--vae` override single

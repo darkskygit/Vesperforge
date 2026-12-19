@@ -20,6 +20,10 @@
 //       Apple11, or refuse cleanly without crashing on older GPUs
 //   M4  NaN-poisoned recycling pool and trailing `0x7F`/`NaN` boundary slices (`K = 32`
 //       with `BK = 64`) produce zero NaNs and exact sums
+//   M5  Apple11 Metal 4.1 W8A8-FP8 (`matmul_fp8_scaled` and `matmul_fp8_block128`)
+//       validates alignment/shapes, enforces 0 KB TG-SRAM `tensor_inline` source
+//       invariants, handles 128B-aligned zero-copy and unaligned `0x7F`-poisoned views
+//       with non-uniform data on Apple11, and refuses cleanly on older GPUs
 //
 // The run prints the device, its NAX support and the reported pipeline limit on refusal.
 //
@@ -263,6 +267,23 @@ int main() {
             std::isnan(vf::metal41::decode_fp8_e4m3fn(0x7F)) &&
             std::isnan(vf::metal41::decode_fp8_e4m3fn(0xFF));
         check(e4m3_ok, "M2 OCP FP8 E4M3FN reference decoder");
+
+        bool e4m3_enc_ok =
+            vf::metal41::encode_fp8_e4m3fn(1000.0f) == 0x7Eu &&
+            vf::metal41::encode_fp8_e4m3fn(-1000.0f) == 0xFEu &&
+            vf::metal41::encode_fp8_e4m3fn(std::numeric_limits<float>::quiet_NaN()) == 0x7Fu;
+        for (int b = 0; b < 256; ++b) {
+            const uint8_t code = static_cast<uint8_t>(b);
+            if ((code & 0x7Fu) == 0x7Fu) {
+                continue;
+            }
+            const float val = vf::metal41::decode_fp8_e4m3fn(code);
+            const uint8_t rt = vf::metal41::encode_fp8_e4m3fn(val);
+            if (rt != code) {
+                e4m3_enc_ok = false;
+            }
+        }
+        check(e4m3_enc_ok, "M2 OCP FP8 E4M3FN RNE encoder round-trip and saturation");
 
         constexpr float fp4_want[16] = {
             0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -622,6 +643,181 @@ int main() {
             const bool finite = mx::all(mx::isfinite(out_bf)).item<bool>();
             const float max_err = mx::max(mx::abs(out_bf - Array(float(k)))).item<float>();
             check(finite && max_err == 0.0f, "M4 NAX K=32 NaN-poisoned TG-SRAM boundary block has 0 NaNs and exact sum");
+        }
+    }
+
+    // M5: Production Apple11 Metal 4.1 W8A8-FP8 (scaled + block-128) validation,
+    // 0 KB TG-SRAM source invariants, and Apple11 / non-Apple11 dispatch behavior.
+    {
+        auto rejects_invalid = [](auto fn) {
+            try {
+                (void)fn();
+                return false;
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+        };
+        Array a_ok = mx::full({64, 128}, uint8_t(0x38), mx::uint8);
+        Array b_ok = mx::full({128, 128}, uint8_t(0x38), mx::uint8);
+        Array a_bad_k = mx::full({64, 96}, uint8_t(0x38), mx::uint8);
+        Array b_bad_k = mx::full({128, 96}, uint8_t(0x38), mx::uint8);
+        Array a_small_m = mx::full({63, 128}, uint8_t(0x38), mx::uint8);
+        Array xs_row = mx::ones({64}, mx::float32);
+        Array ws_row = mx::ones({128}, mx::float32);
+        Array xs_blk = mx::ones({64, 1}, mx::float32);
+        Array ws_blk = mx::ones({1, 1}, mx::float32);
+        mx::eval(a_ok, b_ok, a_bad_k, b_bad_k, a_small_m, xs_row, ws_row, xs_blk, ws_blk);
+
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_fp8_scaled(a_bad_k, xs_row, b_bad_k, ws_row, std::nullopt, mx::bfloat16);
+              }),
+              "M5 matmul_fp8_scaled rejects K not divisible by 128");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_fp8_scaled(a_small_m, mx::ones({63}, mx::float32), b_ok, ws_row,
+                                                        std::nullopt, mx::bfloat16);
+              }),
+              "M5 matmul_fp8_scaled rejects M < 64");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_fp8_scaled(a_ok, xs_row, b_ok, ws_row, std::nullopt, mx::bfloat16, -1,
+                                                        mx::Device::cpu);
+              }),
+              "M5 matmul_fp8_scaled rejects CPU stream");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_fp8_block128(a_bad_k, xs_blk, b_bad_k, ws_blk, std::nullopt, mx::bfloat16);
+              }),
+              "M5 matmul_fp8_block128 rejects K not divisible by 128");
+        check(rejects_invalid([&] {
+                  return vf::metal41::matmul_fp8_block128(a_ok, xs_row, b_ok, ws_blk, std::nullopt, mx::bfloat16);
+              }),
+              "M5 matmul_fp8_block128 rejects 1D x_scale");
+
+        const std::string scaled_src = vf::metal41::fp8_scaled_kernel_source(
+            vf::metal41::Fp8ScaledConfig{64, 128, 128, 1, true, mx::bfloat16});
+        const std::string blk_src = vf::metal41::fp8_block128_kernel_source(
+            vf::metal41::Fp8Block128Config{64, 64, 128, 1, true, mx::bfloat16});
+        check(scaled_src.find("threadgroup ") == std::string::npos &&
+                  scaled_src.find("tensor_inline") != std::string::npos &&
+                  scaled_src.find("metal_fp8_e4m3_format") != std::string::npos &&
+                  scaled_src.find("constexpr int BM = 64;") != std::string::npos &&
+                  scaled_src.find("constexpr int BN = 128;") != std::string::npos &&
+                  scaled_src.find("constexpr int BK = 128;") != std::string::npos,
+              "M5 fp8_scaled kernel enforces 0 KB TG-SRAM tensor_inline 64x128x128");
+        check(blk_src.find("threadgroup ") == std::string::npos &&
+                  blk_src.find("tensor_inline") != std::string::npos &&
+                  blk_src.find("mode::multiply)") != std::string::npos &&
+                  blk_src.find("constexpr int BM = 64;") != std::string::npos &&
+                  blk_src.find("constexpr int BN = 64;") != std::string::npos &&
+                  blk_src.find("constexpr int BK = 128;") != std::string::npos,
+              "M5 fp8_block128 kernel enforces 0 KB TG-SRAM tensor_inline 64x64x128 mode::multiply");
+
+        if (a11_avail) {
+            // Non-uniform FP8 data, non-uniform scales and bias embedded in 0x7F-poisoned
+            // buffers: test both (a) 128B-aligned zero-copy view (trailing 0x7F untouched)
+            // and (b) non-128B-aligned offset (+3 bytes) triggering mx::copy realignment.
+            constexpr int fm = 65, fn = 129, fk = 256;
+            constexpr int fkb = fk / 128;
+            constexpr int fnb = (fn + 127) / 128;
+            std::mt19937 rng(4199);
+            std::vector<uint8_t> ah(size_t(fm) * fk), bh(size_t(fn) * fk);
+            for (auto& v : ah) v = vf::metal41::encode_fp8_e4m3fn(float(int(rng() % 19) - 9) * 0.25f);
+            for (auto& v : bh) v = vf::metal41::encode_fp8_e4m3fn(float(int(rng() % 19) - 9) * 0.25f);
+            std::vector<float> xsh(fm), wsh(fn), biash(fn), xsbh(size_t(fm) * fkb), wsbh(size_t(fnb) * fkb);
+            for (int i = 0; i < fm; ++i) xsh[i] = 0.05f + 0.01f * float(i % 7);
+            for (int i = 0; i < fn; ++i) {
+                wsh[i] = 0.04f + 0.01f * float(i % 5);
+                biash[i] = -0.3f + 0.02f * float(i % 13);
+            }
+            for (size_t i = 0; i < xsbh.size(); ++i) xsbh[i] = 0.06f + 0.01f * float(i % 5);
+            for (size_t i = 0; i < wsbh.size(); ++i) wsbh[i] = 0.05f + 0.015f * float(i % 4);
+
+            std::vector<float> ref_scaled(size_t(fm) * fn, 0.0f);
+            std::vector<float> ref_blk(size_t(fm) * fn, 0.0f);
+            for (int r = 0; r < fm; ++r) {
+                for (int c = 0; c < fn; ++c) {
+                    double acc_s = 0.0;
+                    double acc_b = 0.0;
+                    for (int kb = 0; kb < fkb; ++kb) {
+                        double blk = 0.0;
+                        for (int kk = kb * 128; kk < (kb + 1) * 128; ++kk) {
+                            const double prod = double(vf::metal41::decode_fp8_e4m3fn(ah[size_t(r) * fk + kk])) *
+                                                double(vf::metal41::decode_fp8_e4m3fn(bh[size_t(c) * fk + kk]));
+                            acc_s += prod;
+                            blk += prod;
+                        }
+                        acc_b += blk * double(xsbh[size_t(r) * fkb + kb]) *
+                                 double(wsbh[size_t(c / 128) * fkb + kb]);
+                    }
+                    ref_scaled[size_t(r) * fn + c] = float(acc_s * double(xsh[r]) * double(wsh[c]) + double(biash[c]));
+                    ref_blk[size_t(r) * fn + c] = float(acc_b + double(biash[c]));
+                }
+            }
+
+            const Array xs_arr(xsh.data(), {fm}, mx::float32);
+            const Array ws_arr(wsh.data(), {fn}, mx::float32);
+            const Array bias_arr(biash.data(), {fn}, mx::float32);
+            const Array xsb_arr(xsbh.data(), {fm, fkb}, mx::float32);
+            const Array wsb_arr(wsbh.data(), {fnb, fkb}, mx::float32);
+            mx::eval(xs_arr, ws_arr, bias_arr, xsb_arr, wsb_arr);
+
+            for (const int byte_off : {128, 3}) {
+                // Poison recycling pool with same-size NaN/0x7F buffers.
+                {
+                    Array pf = mx::full({fm, fn}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+                    Array pu = mx::full({fm, fk}, uint8_t(0x7F), mx::uint8);
+                    mx::eval(pf, pu);
+                    mx::synchronize();
+                }
+                std::vector<uint8_t> a_big(size_t(byte_off) + ah.size() + 256, 0x7Fu);
+                std::vector<uint8_t> b_big(size_t(byte_off) + bh.size() + 256, 0x7Fu);
+                std::memcpy(a_big.data() + byte_off, ah.data(), ah.size());
+                std::memcpy(b_big.data() + byte_off, bh.data(), bh.size());
+                Array a_buf(a_big.data(), {int(a_big.size())}, mx::uint8);
+                Array b_buf(b_big.data(), {int(b_big.size())}, mx::uint8);
+                mx::eval(a_buf, b_buf);
+                Array a_view = mx::reshape(mx::slice(a_buf, {byte_off}, {byte_off + int(ah.size())}), {fm, fk});
+                Array b_view = mx::reshape(mx::slice(b_buf, {byte_off}, {byte_off + int(bh.size())}), {fn, fk});
+
+                const Array out_s1 = vf::metal41::matmul_fp8_scaled(
+                    a_view, xs_arr, b_view, ws_arr, bias_arr, mx::float32);
+                const Array out_s2 = vf::metal41::matmul_fp8_scaled(
+                    a_view, xs_arr, b_view, ws_arr, bias_arr, mx::float32);
+                const Array out_b1 = vf::metal41::matmul_fp8_block128(
+                    a_view, xsb_arr, b_view, wsb_arr, bias_arr, mx::float32);
+                const Array out_b2 = vf::metal41::matmul_fp8_block128(
+                    a_view, xsb_arr, b_view, wsb_arr, bias_arr, mx::float32);
+                mx::eval(out_s1, out_s2, out_b1, out_b2);
+
+                auto within_tight = [](const Array& got, const std::vector<float>& ref) {
+                    const float* gp = got.data<float>();
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        if (!std::isfinite(gp[i])) return false;
+                        const double tol = std::max(1e-3 * std::fabs(double(ref[i])), 1e-3);
+                        if (std::fabs(double(gp[i]) - double(ref[i])) > tol) return false;
+                    }
+                    return true;
+                };
+                const std::string tag = byte_off == 128 ? "aligned128" : "unaligned3";
+                check(bit_equal(out_s1, out_s2) && within_tight(out_s1, ref_scaled),
+                      "M5 Apple11 matmul_fp8_scaled 0x7F-poisoned " + tag + " 0-ULP deterministic and tight");
+                check(bit_equal(out_b1, out_b2) && within_tight(out_b1, ref_blk),
+                      "M5 Apple11 matmul_fp8_block128 0x7F-poisoned " + tag + " 0-ULP deterministic and tight");
+            }
+        } else {
+            bool threw_s = false;
+            bool threw_b = false;
+            try {
+                (void)vf::metal41::matmul_fp8_scaled(a_ok, xs_row, b_ok, ws_row, std::nullopt, mx::bfloat16);
+            } catch (const std::runtime_error& e) {
+                threw_s = std::string_view(e.what()).find("Apple11") != std::string_view::npos;
+            }
+            try {
+                (void)vf::metal41::matmul_fp8_block128(a_ok, xs_blk, b_ok, ws_blk, std::nullopt, mx::bfloat16);
+            } catch (const std::runtime_error& e) {
+                threw_b = std::string_view(e.what()).find("Apple11") != std::string_view::npos;
+            }
+            check(threw_s && threw_b, "M5 non-Apple11 rejects metal41 FP8 kernels cleanly");
         }
     }
 

@@ -26,6 +26,13 @@ bool w8a8_ref_enabled() {
     return v && v[0] == '1' && v[1] == '\0';
 }
 
+// Set VESPERFORGE_FP8_REF=1 to select the exact dequantized float32 reference path
+// in linear_fp8 for A/B numerical parity checks.
+bool fp8_ref_enabled() {
+    const char* v = std::getenv("VESPERFORGE_FP8_REF");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
 // Set VESPERFORGE_W8A8_TILE_MODE=stock to select the 128x64 schedule as an A/B
 // control on small Apple11 GPUs, or 64x128 to exercise the 64x128 schedule.
 bool w8a8_use_small_apple11_tile(mx::Device device) noexcept {
@@ -44,6 +51,160 @@ bool w8a8_use_small_apple11_tile(mx::Device device) noexcept {
 inline constexpr auto metal3_header = R"metal(
 #include <metal_stdlib>
 using namespace metal;
+)metal";
+
+inline constexpr auto fp8_e4m3_metal_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+inline uchar vf_f32_to_e4m3fn(float x) {
+    const uint bits = as_type<uint>(x);
+    const uchar sign = uchar((bits >> 24) & 0x80u);
+    const uint abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) return uchar(sign | 0x7Fu);
+    const float ax = as_type<float>(abs_bits);
+    if (ax >= 448.0f) return uchar(sign | 0x7Eu);
+    if (ax == 0.0f) return sign;
+    if (ax < 0.015625f) {
+        const float scaled = ax * 512.0f;
+        const float fl = floor(scaled);
+        const float frac = scaled - fl;
+        int q = int(fl);
+        if (frac > 0.5f || (frac == 0.5f && (q & 1) != 0)) {
+            ++q;
+        }
+        if (q >= 8) return uchar(sign | 0x08u);
+        return uchar(sign | uchar(q & 7));
+    }
+    const int f32_exp = int((abs_bits >> 23) & 0xFFu) - 127;
+    const uint f32_mant = abs_bits & 0x7FFFFFu;
+    int e4_exp = f32_exp + 7;
+    uint top = f32_mant >> 20;
+    const uint rem = f32_mant & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (top & 1u) != 0u)) {
+        ++top;
+        if (top == 8u) { top = 0u; ++e4_exp; }
+    }
+    if (e4_exp > 15 || (e4_exp == 15 && top >= 7u)) return uchar(sign | 0x7Eu);
+    return uchar(sign | (uchar(e4_exp) << 3) | uchar(top));
+}
+
+inline float vf_e4m3fn_to_f32(uchar b) {
+    const uint sign_bit = (uint(b) & 0x80u) << 24;
+    const uint mag = uint(b) & 0x7Fu;
+    if (mag == 0x7Fu) return NAN;
+    const uint exp = mag >> 3;
+    const uint mant = mag & 0x7u;
+    if (exp == 0u) {
+        const float sub = float(mant) * 0.001953125f;
+        return (sign_bit != 0u) ? -sub : sub;
+    }
+    return as_type<float>(sign_bit | ((exp + 120u) << 23) | (mant << 20));
+}
+)metal";
+
+// Single-TG 256-thread per-row dynamic OCP FP8 E4M3FN quantization (absmax / 448.0f, RNE).
+inline constexpr auto quantize_fp8_per_row_source = R"metal(
+    #pragma clang fp contract(off)
+    const int K = params[0];
+    const int row = int(threadgroup_position_in_grid.x);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int64_t row_base = int64_t(row) * int64_t(K);
+
+    threadgroup float tg_max[8];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+
+    for (int col = int(tid); col < K; col += 256) {
+        const float v = float(x[row_base + col]);
+        if (!isfinite(v)) {
+            local_nonfinite = true;
+        } else {
+            local_amax = fmax(local_amax, fabs(v));
+        }
+    }
+
+    const float sg_max = simd_max(local_amax);
+    const bool sg_nf = simd_any(local_nonfinite);
+    if (lane == 0u) {
+        tg_max[sg] = sg_nf ? INFINITY : sg_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float amax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int s = 0; s < 8; ++s) {
+        amax = fmax(amax, tg_max[s]);
+    }
+    const bool row_nonfinite = !isfinite(amax);
+    const float scale = row_nonfinite ? NAN : fmax(amax / 448.0f, 1e-12f);
+    const float inv_scale = row_nonfinite ? 0.0f : (1.0f / scale);
+
+    for (int col = int(tid); col < K; col += 256) {
+        const float v = float(x[row_base + col]);
+        out_q[row_base + col] = row_nonfinite ? uchar(0) : vf_f32_to_e4m3fn(v * inv_scale);
+    }
+    if (tid == 0u) {
+        out_scale[row] = scale;
+    }
+)metal";
+
+// Zero-TG-SRAM single-simdgroup (32 threads x 4 elements = 128) dynamic OCP FP8 E4M3FN
+// quantization per (row, 128-element K block).
+inline constexpr auto quantize_fp8_block128_source = R"metal(
+    #pragma clang fp contract(off)
+    const int K = params[0];
+    const int k_blocks = params[1];
+    const int kb = int(threadgroup_position_in_grid.x);
+    const int row = int(threadgroup_position_in_grid.y);
+    const uint lane = thread_index_in_simdgroup;
+    const int64_t row_base = int64_t(row) * int64_t(K);
+    const int col_base = kb * 128 + int(lane) * 4;
+
+    float vals[4];
+    float local_amax = 0.0f;
+    bool local_nonfinite = false;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        const int col = col_base + j;
+        if (col < K) {
+            const float v = float(x[row_base + col]);
+            vals[j] = v;
+            if (!isfinite(v)) {
+                local_nonfinite = true;
+            } else {
+                local_amax = fmax(local_amax, fabs(v));
+            }
+        } else {
+            vals[j] = 0.0f;
+        }
+    }
+
+    const float amax = simd_max(local_amax);
+    const bool blk_nonfinite = simd_any(local_nonfinite);
+    const float scale = blk_nonfinite ? NAN : fmax(amax / 448.0f, 1e-12f);
+    const float inv_scale = blk_nonfinite ? 0.0f : (1.0f / scale);
+
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+        const int col = col_base + j;
+        if (col < K) {
+            out_q[row_base + col] = blk_nonfinite ? uchar(0) : vf_f32_to_e4m3fn(vals[j] * inv_scale);
+        }
+    }
+    if (lane == 0u) {
+        out_scale[int64_t(row) * k_blocks + kb] = scale;
+    }
+)metal";
+
+inline constexpr auto decode_fp8_e4m3fn_source = R"metal(
+    const uint64_t total = uint64_t(uint32_t(params[0])) | (uint64_t(uint32_t(params[1])) << 32);
+    const uint64_t idx = uint64_t(thread_position_in_grid.x);
+    if (idx < total) {
+        out[idx] = vf_e4m3fn_to_f32(x[idx]);
+    }
 )metal";
 
 inline constexpr auto metal4_nax_header = R"metal(
@@ -1032,6 +1193,235 @@ Array apply_lora_bypasses(const Array& base_out, const Array& x_orig,
     return acc.dtype() == out_dtype ? acc : mx::astype(acc, out_dtype);
 }
 
+std::string find_fp8_scale_key(const Weights& w, const std::string& prefix) {
+    const std::string sk = prefix + ".weight_scale";
+    const std::string sik = prefix + ".weight_scale_inv";
+    const bool has_s = w.has(sk);
+    const bool has_si = w.has(sik);
+    if (has_s && has_si) {
+        throw std::runtime_error("Ambiguous FP8 scale tensors (.weight_scale and .weight_scale_inv) for " + prefix);
+    }
+    if (has_s) return sk;
+    if (has_si) return sik;
+    return {};
+}
+
+void validate_fp8_comfy_quant_if_present(const Weights& w, const std::string& prefix) {
+    const std::string cq_key = prefix + ".comfy_quant";
+    if (!w.has(cq_key)) {
+        return;
+    }
+    const auto& cq = w.get(cq_key);
+    if (cq.dtype() != mx::uint8 || cq.ndim() != 1 || cq.size() == 0) {
+        throw std::runtime_error("Invalid FP8 .comfy_quant tensor dtype/shape for " + prefix);
+    }
+    Array host_owner(0);
+    std::string_view sv;
+    if (cq.flags().row_contiguous && cq.is_available()) {
+        sv = std::string_view(reinterpret_cast<const char*>(cq.data<uint8_t>()), cq.size());
+    } else {
+        host_owner = mx::contiguous(cq);
+        mx::eval(host_owner);
+        sv = std::string_view(reinterpret_cast<const char*>(host_owner.data<uint8_t>()), host_owner.size());
+    }
+
+    size_t pos = 0;
+    skip_ws(sv, pos);
+    if (pos >= sv.size() || sv[pos] != '{') {
+        throw std::runtime_error("Malformed FP8 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
+    }
+    ++pos;
+    skip_ws(sv, pos);
+
+    bool seen_format = false;
+    bool seen_convrot = false;
+    bool seen_per_row = false;
+    bool seen_groupsize = false;
+    std::string format_val;
+    bool convrot_val = false;
+    bool per_row_val = false;
+    int groupsize_val = 0;
+
+    bool first = true;
+    while (pos < sv.size()) {
+        skip_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == '}') {
+            ++pos;
+            break;
+        }
+        if (!first) {
+            if (pos >= sv.size() || sv[pos] != ',') {
+                throw std::runtime_error("Malformed FP8 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
+            }
+            ++pos;
+        }
+        first = false;
+
+        std::string key;
+        if (!parse_json_string(sv, pos, key)) {
+            throw std::runtime_error("Malformed FP8 .comfy_quant key for " + prefix + ": " + std::string(sv));
+        }
+        skip_ws(sv, pos);
+        if (pos >= sv.size() || sv[pos] != ':') {
+            throw std::runtime_error("Malformed FP8 .comfy_quant colon for " + prefix + ": " + std::string(sv));
+        }
+        ++pos;
+
+        if (key == "format") {
+            if (seen_format || !parse_json_string(sv, pos, format_val)) {
+                throw std::runtime_error("Invalid FP8 .comfy_quant format for " + prefix);
+            }
+            seen_format = true;
+        } else if (key == "convrot") {
+            if (seen_convrot || !parse_json_bool(sv, pos, convrot_val)) {
+                throw std::runtime_error("Invalid FP8 .comfy_quant convrot for " + prefix);
+            }
+            seen_convrot = true;
+        } else if (key == "per_row") {
+            if (seen_per_row || !parse_json_bool(sv, pos, per_row_val)) {
+                throw std::runtime_error("Invalid FP8 .comfy_quant per_row for " + prefix);
+            }
+            seen_per_row = true;
+        } else if (key == "group_size") {
+            if (seen_groupsize || !parse_json_int(sv, pos, groupsize_val)) {
+                throw std::runtime_error("Invalid FP8 .comfy_quant group_size for " + prefix);
+            }
+            seen_groupsize = true;
+        } else {
+            throw std::runtime_error("Unsupported FP8 .comfy_quant key '" + key + "' for " + prefix);
+        }
+    }
+
+    skip_ws(sv, pos);
+    if (pos != sv.size()) {
+        throw std::runtime_error("Trailing content in FP8 .comfy_quant JSON for " + prefix);
+    }
+    (void)per_row_val;
+    if (!seen_format || (format_val != "float8_e4m3fn" && format_val != "fp8_e4m3fn") ||
+        (seen_convrot && convrot_val) || (seen_groupsize && groupsize_val != 128)) {
+        throw std::runtime_error("Unsupported FP8 .comfy_quant spec for " + prefix + ": " + std::string(sv));
+    }
+}
+
+Array normalize_fp8_block128_scale(const Array& raw_scale, int out_features, int in_features,
+                                   const std::string& key_ctx) {
+    const int n_blocks = (out_features + 127) / 128;
+    const int k_blocks = (in_features + 127) / 128;
+    const auto dt = raw_scale.dtype();
+    if (dt != mx::float32 && dt != mx::float16 && dt != mx::bfloat16) {
+        throw std::runtime_error("Unsupported FP8 block-128 scale dtype for " + key_ctx);
+    }
+    if (raw_scale.ndim() != 2 || raw_scale.shape(0) != n_blocks || raw_scale.shape(1) != k_blocks) {
+        throw std::runtime_error("Unsupported FP8 block-128 scale shape for " + key_ctx);
+    }
+    return dt == mx::float32 ? raw_scale : mx::astype(raw_scale, mx::float32);
+}
+
+void ensure_fp8_scale_positive_finite(const Array& scale_f32, const std::string& key_ctx) {
+    const Array ok = mx::all(mx::logical_and(mx::isfinite(scale_f32), mx::greater(scale_f32, Array(0.0f, mx::float32))));
+    mx::eval(ok);
+    if (!ok.item<bool>()) {
+        throw std::runtime_error("FP8 weight scale must be finite and strictly positive for " + key_ctx);
+    }
+}
+
+void ensure_fp8_comfy_quant_valid(const Weights& w, const std::string& prefix) {
+    const std::string cq_key = prefix + ".comfy_quant";
+    if (!w.has(cq_key)) {
+        return;
+    }
+    const auto& cq = w.get(cq_key);
+    const auto it = w.validated_fp8_prefixes.find(prefix);
+    if (it != w.validated_fp8_prefixes.end() && it->second == cq.id()) {
+        return;
+    }
+    validate_fp8_comfy_quant_if_present(w, prefix);
+}
+
+Array linear_fp8_dequant_act_high_prec(const Array& x, const Weights& w,
+                                       const std::string& prefix, StorageKind kind,
+                                       std::span<const LoraBypass> loras) {
+    ensure_fp8_comfy_quant_valid(w, prefix);
+    const auto& w_u8 = w.get(prefix + ".weight");
+    const int n = w_u8.shape(0);
+    const int k = w_u8.shape(1);
+    if (x.ndim() < 1 || x.shape(-1) != k) {
+        throw std::runtime_error("linear_fp8 input shape mismatch for " + prefix);
+    }
+    const size_t rows_sz = x.size() / static_cast<size_t>(k);
+    if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<int64_t>(rows_sz) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(n) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(rows_sz) * n > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("linear_fp8 matrix element count exceeds INT32_MAX for " + prefix);
+    }
+    const int rows = static_cast<int>(rows_sz);
+    mx::Shape out_shape = x.shape();
+    out_shape.back() = n;
+    if (rows == 0) {
+        return mx::zeros(out_shape, x.dtype());
+    }
+
+    const std::string skey = find_fp8_scale_key(w, prefix);
+    const auto& raw_w_scale = w.get(skey);
+    const auto sit = w.validated_fp8_scales.find(prefix);
+    const bool scale_already_valid = (sit != w.validated_fp8_scales.end() && sit->second.first == raw_w_scale.id());
+
+    std::optional<Array> bias;
+    if (w.has(prefix + ".bias")) {
+        const auto& b = w.get(prefix + ".bias");
+        if (b.ndim() != 1 || b.shape(0) != n) {
+            throw std::runtime_error("linear_fp8 bias shape mismatch for " + prefix);
+        }
+        bias = b;
+    }
+
+    const Array x_2d = mx::reshape(x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32), {rows, k});
+    Array y(0.0f);
+    if (kind == StorageKind::Fp8Block128) {
+        const int n_blocks = (n + 127) / 128;
+        const int k_blocks = (k + 127) / 128;
+        const Array ws_2d = (raw_w_scale.dtype() == mx::float32 && raw_w_scale.ndim() == 2 &&
+                             raw_w_scale.shape(0) == n_blocks && raw_w_scale.shape(1) == k_blocks)
+                                ? raw_w_scale
+                                : normalize_fp8_block128_scale(raw_w_scale, n, k, prefix);
+        if (!scale_already_valid) {
+            ensure_fp8_scale_positive_finite(ws_2d, prefix);
+        }
+        const Array row_idx = mx::floor_divide(mx::arange(0, n, mx::int32), Array(128, mx::int32));
+        const Array ws_rows = mx::take(ws_2d, row_idx, 0);
+        Array acc = mx::zeros({rows, n}, mx::float32);
+        for (int kb = 0; kb < k_blocks; ++kb) {
+            const int k0 = kb * 128;
+            const int k1 = std::min(k0 + 128, k);
+            const Array x_blk = mx::slice(x_2d, {0, k0}, {rows, k1});
+            const Array w_blk = decode_fp8_e4m3fn_array(mx::slice(w_u8, {0, k0}, {n, k1}));
+            const Array dot_blk = mx::matmul(x_blk, mx::transpose(w_blk));
+            const Array ws_row = mx::transpose(mx::slice(ws_rows, {0, kb}, {n, kb + 1}));
+            acc = acc + dot_blk * ws_row;
+        }
+        y = acc;
+    } else {
+        const Array ws_1d = (raw_w_scale.dtype() == mx::float32 && raw_w_scale.ndim() == 1 &&
+                             raw_w_scale.shape(0) == n)
+                                ? raw_w_scale
+                                : normalize_weight_scale(raw_w_scale, n, prefix);
+        if (!scale_already_valid) {
+            ensure_fp8_scale_positive_finite(ws_1d, prefix);
+        }
+        const Array w_f32 = decode_fp8_e4m3fn_array(w_u8);
+        y = mx::matmul(x_2d, mx::transpose(w_f32)) * ws_1d;
+    }
+
+    if (bias.has_value()) {
+        const Array b32 = bias->dtype() == mx::float32 ? *bias : mx::astype(*bias, mx::float32);
+        y = y + b32;
+    }
+    y = mx::reshape(y, out_shape);
+    y = apply_lora_bypasses(y, x, loras, x.dtype());
+    return y.dtype() == x.dtype() ? y : mx::astype(y, x.dtype());
+}
+
 } // namespace
 
 bool w8a8_nax_available(mx::Device device) {
@@ -1176,6 +1566,66 @@ bool is_int8_convrot_layer(const Weights& w, const std::string& prefix) {
     return w.has(wkey) && w.get(wkey).dtype() == mx::int8 && w.has(prefix + ".comfy_quant");
 }
 
+StorageKind classify_layer(const Weights& w, const std::string& prefix) {
+    if (is_int8_convrot_layer(w, prefix)) {
+        return StorageKind::Int8ConvRot;
+    }
+    const std::string wkey = prefix + ".weight";
+    if (!w.has(wkey)) {
+        return StorageKind::Dense;
+    }
+    const auto& wt = w.get(wkey);
+    if (wt.dtype() != mx::uint8) {
+        return StorageKind::Dense;
+    }
+    if (wt.ndim() != 2 || wt.shape(0) <= 0 || wt.shape(1) <= 0) {
+        throw std::runtime_error("Invalid uint8 FP8 weight shape for " + prefix);
+    }
+    if (w.has(prefix + ".weight_scale_2")) {
+        throw std::runtime_error("Unsupported NVFP4 layer (weight_scale_2) in FP8 path for " + prefix);
+    }
+    const std::string skey = find_fp8_scale_key(w, prefix);
+    if (skey.empty()) {
+        throw std::runtime_error("Missing .weight_scale or .weight_scale_inv for FP8 layer " + prefix);
+    }
+    const auto& sc = w.get(skey);
+    const auto sit = w.validated_fp8_scales.find(prefix);
+    if (sit != w.validated_fp8_scales.end() && sit->second.first == sc.id()) {
+        return static_cast<StorageKind>(sit->second.second);
+    }
+    const auto sdt = sc.dtype();
+    if (sdt != mx::float32 && sdt != mx::bfloat16 && sdt != mx::float16) {
+        throw std::runtime_error("Unsupported FP8 scale dtype (expected float32/bfloat16/float16) for " + prefix);
+    }
+    const int n = wt.shape(0);
+    const int k = wt.shape(1);
+    const int n_blocks = (n + 127) / 128;
+    const int k_blocks = (k + 127) / 128;
+    if (sc.ndim() == 0 || (sc.ndim() == 1 && sc.shape(0) == 1)) {
+        return StorageKind::Fp8Scaled;
+    }
+    if (skey == prefix + ".weight_scale_inv" &&
+        sc.ndim() == 2 && sc.shape(0) == n_blocks && sc.shape(1) == k_blocks) {
+        return StorageKind::Fp8Block128;
+    }
+    if ((sc.ndim() == 1 && sc.shape(0) == n) || (sc.ndim() == 2 && sc.shape(0) == n && sc.shape(1) == 1)) {
+        return StorageKind::Fp8PerRow;
+    }
+    if (sc.ndim() == 2 && sc.shape(0) == n_blocks && sc.shape(1) == k_blocks) {
+        return StorageKind::Fp8Block128;
+    }
+    throw std::runtime_error("Unsupported FP8 scale shape for " + prefix);
+}
+
+bool is_fp8_layer(const Weights& w, const std::string& prefix) {
+    const std::string wkey = prefix + ".weight";
+    if (!w.has(wkey) || w.get(wkey).dtype() != mx::uint8) {
+        return false;
+    }
+    const StorageKind kind = classify_layer(w, prefix);
+    return kind == StorageKind::Fp8Scaled || kind == StorageKind::Fp8PerRow || kind == StorageKind::Fp8Block128;
+}
+
 int prepare_convrot_weights(Weights& w) {
     w.validated_convrot_prefixes.clear();
     std::vector<std::string> prefixes;
@@ -1183,6 +1633,9 @@ int prepare_convrot_weights(Weights& w) {
     for (const auto& [key, tensor] : w.tensors) {
         if (key.size() > 12 && key.compare(key.size() - 12, 12, ".comfy_quant") == 0) {
             const std::string prefix = key.substr(0, key.size() - 12);
+            if (w.has(prefix + ".weight") && w.get(prefix + ".weight").dtype() == mx::uint8) {
+                continue;
+            }
             if (!w.has(prefix + ".weight") || w.get(prefix + ".weight").dtype() != mx::int8) {
                 throw std::runtime_error("Orphan or non-int8 .comfy_quant tensor for " + prefix);
             }
@@ -1230,6 +1683,85 @@ int prepare_convrot_weights(Weights& w) {
         mx::eval(scale_batch);
     }
     return static_cast<int>(prefixes.size());
+}
+
+int prepare_fp8_weights(Weights& w) {
+    w.validated_fp8_prefixes.clear();
+    w.validated_fp8_scales.clear();
+    std::vector<std::pair<std::string, StorageKind>> layers;
+    std::vector<Array> cq_batch;
+    for (const auto& [key, tensor] : w.tensors) {
+        if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
+            tensor.dtype() == mx::uint8) {
+            const std::string prefix = key.substr(0, key.size() - 7);
+            const StorageKind kind = classify_layer(w, prefix);
+            layers.emplace_back(prefix, kind);
+            const std::string cq_key = prefix + ".comfy_quant";
+            if (w.has(cq_key)) {
+                const auto& cq = w.get(cq_key);
+                if (!cq.flags().row_contiguous || !cq.is_available()) {
+                    Array contig = mx::contiguous(cq);
+                    cq_batch.push_back(contig);
+                    w.tensors.insert_or_assign(cq_key, std::move(contig));
+                }
+            }
+        }
+    }
+    if (!cq_batch.empty()) {
+        mx::eval(cq_batch);
+    }
+    std::vector<Array> eval_batch;
+    std::vector<std::pair<std::string, Array>> scale_checks;
+    scale_checks.reserve(layers.size());
+    for (const auto& [prefix, kind] : layers) {
+        const std::string cq_key = prefix + ".comfy_quant";
+        if (w.has(cq_key)) {
+            validate_fp8_comfy_quant_if_present(w, prefix);
+            w.validated_fp8_prefixes.insert_or_assign(prefix, w.get(cq_key).id());
+        }
+        const auto& wt = w.get(prefix + ".weight");
+        const int n = wt.shape(0);
+        const int k = wt.shape(1);
+        const std::string skey = find_fp8_scale_key(w, prefix);
+        const auto& raw_scale = w.get(skey);
+        Array norm(0.0f);
+        if (kind == StorageKind::Fp8Block128) {
+            const int nb = (n + 127) / 128;
+            const int kb = (k + 127) / 128;
+            if (raw_scale.dtype() == mx::float32 && raw_scale.ndim() == 2 &&
+                raw_scale.shape(0) == nb && raw_scale.shape(1) == kb &&
+                raw_scale.flags().row_contiguous && raw_scale.is_available()) {
+                norm = raw_scale;
+            } else {
+                norm = mx::contiguous(normalize_fp8_block128_scale(raw_scale, n, k, prefix));
+                eval_batch.push_back(norm);
+                w.tensors.insert_or_assign(skey, norm);
+            }
+        } else {
+            if (raw_scale.dtype() == mx::float32 && raw_scale.ndim() == 1 && raw_scale.shape(0) == n &&
+                raw_scale.flags().row_contiguous && raw_scale.is_available()) {
+                norm = raw_scale;
+            } else {
+                norm = mx::contiguous(normalize_weight_scale(raw_scale, n, prefix));
+                eval_batch.push_back(norm);
+                w.tensors.insert_or_assign(skey, norm);
+            }
+        }
+        Array valid = mx::all(mx::logical_and(mx::isfinite(norm), mx::greater(norm, Array(0.0f, mx::float32))));
+        eval_batch.push_back(valid);
+        scale_checks.emplace_back(prefix, std::move(valid));
+        w.validated_fp8_scales.insert_or_assign(prefix, std::make_pair(norm.id(), static_cast<int>(kind)));
+    }
+    if (!eval_batch.empty()) {
+        mx::eval(eval_batch);
+    }
+    for (const auto& [prefix, valid] : scale_checks) {
+        if (!valid.item<bool>()) {
+            w.validated_fp8_scales.erase(prefix);
+            throw std::runtime_error("FP8 weight scale must be finite and strictly positive for " + prefix);
+        }
+    }
+    return static_cast<int>(layers.size());
 }
 
 mx::Dtype infer_activation_dtype(const Array& weight) {
@@ -1681,6 +2213,362 @@ Array linear_w8a8(const RotatedQuantActivation& qx, const Weights& w,
     return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
 }
 
+Array decode_fp8_e4m3fn_array(const Array& x_u8) {
+    if (x_u8.dtype() != mx::uint8) {
+        throw std::runtime_error("decode_fp8_e4m3fn_array requires uint8 input");
+    }
+    const size_t total = x_u8.size();
+    if (total == 0) {
+        return mx::zeros(x_u8.shape(), mx::float32);
+    }
+    if (total > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("decode_fp8_e4m3fn_array element count exceeds INT32_MAX");
+    }
+    const Array xc = mx::contiguous(x_u8);
+    if (mx::default_device() != mx::Device::gpu) {
+        mx::eval(xc);
+        const uint8_t* src = xc.data<uint8_t>();
+        std::vector<float> dst(total);
+        for (size_t i = 0; i < total; ++i) {
+            dst[i] = vf::metal41::decode_fp8_e4m3fn(src[i]);
+        }
+        return Array(dst.data(), x_u8.shape(), mx::float32);
+    }
+    static const auto k_dec = vf::metal_kernel(
+        "vf_decode_fp8_e4m3fn",
+        {"x", "params"},
+        {"out"},
+        decode_fp8_e4m3fn_source,
+        fp8_e4m3_metal_header,
+        true);
+    const int32_t lo = static_cast<int32_t>(total & 0xFFFFFFFFu);
+    const int32_t hi = static_cast<int32_t>((total >> 32) & 0xFFFFFFFFu);
+    const Array params({lo, hi}, mx::int32);
+    const int tg = total < 256 ? static_cast<int>(total) : 256;
+    const int grid = static_cast<int>(((total + static_cast<size_t>(tg) - 1) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    const Array flat = mx::reshape(xc, {static_cast<int>(total)});
+    const Array out_flat = k_dec(
+        {flat, params},
+        {{static_cast<int>(total)}},
+        {mx::float32},
+        {grid, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {})[0];
+    return mx::reshape(out_flat, x_u8.shape());
+}
+
+Fp8QuantActivation quantize_fp8_per_row(const Array& x) {
+    if (x.ndim() < 1) {
+        throw std::runtime_error("quantize_fp8_per_row requires rank >= 1");
+    }
+    const int k = x.shape(-1);
+    if (k <= 0) {
+        throw std::runtime_error("quantize_fp8_per_row requires positive last dimension");
+    }
+    const size_t rows_sz = x.size() / static_cast<size_t>(k);
+    if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<int64_t>(rows_sz) * k > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("quantize_fp8_per_row element count exceeds INT32_MAX");
+    }
+    const int rows = static_cast<int>(rows_sz);
+    mx::Shape sshape = x.shape();
+    sshape.back() = 1;
+
+    if (rows == 0) {
+        Fp8QuantActivation out;
+        out.x_q = mx::zeros(x.shape(), mx::uint8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        out.x_orig = x;
+        out.block128 = false;
+        return out;
+    }
+
+    if (mx::default_device() != mx::Device::gpu) {
+        const Array xf = mx::contiguous(x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32));
+        mx::eval(xf);
+        const float* src = xf.data<float>();
+        std::vector<uint8_t> qv(static_cast<size_t>(rows) * static_cast<size_t>(k), 0);
+        std::vector<float> sv(static_cast<size_t>(rows), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const size_t base = static_cast<size_t>(r) * static_cast<size_t>(k);
+            float amax = 0.0f;
+            bool nf = false;
+            for (int c = 0; c < k; ++c) {
+                const float v = src[base + static_cast<size_t>(c)];
+                if (!std::isfinite(v)) {
+                    nf = true;
+                } else {
+                    amax = std::fmax(amax, std::fabs(v));
+                }
+            }
+            const float scale = nf ? std::numeric_limits<float>::quiet_NaN() : std::fmax(amax / 448.0f, 1e-12f);
+            sv[static_cast<size_t>(r)] = scale;
+            if (!nf) {
+                const float inv_scale = 1.0f / scale;
+                for (int c = 0; c < k; ++c) {
+                    qv[base + static_cast<size_t>(c)] =
+                        vf::metal41::encode_fp8_e4m3fn(src[base + static_cast<size_t>(c)] * inv_scale);
+                }
+            }
+        }
+        Fp8QuantActivation out;
+        out.x_q = Array(qv.data(), x.shape(), mx::uint8);
+        out.x_scale = Array(sv.data(), sshape, mx::float32);
+        out.x_orig = x;
+        out.block128 = false;
+        return out;
+    }
+
+    const Array x_2d = mx::contiguous(mx::reshape(x, {rows, k}));
+    const Array params({k}, mx::int32);
+    static const auto k_qrow = vf::metal_kernel(
+        "vf_quant_fp8_per_row",
+        {"x", "params"},
+        {"out_q", "out_scale"},
+        quantize_fp8_per_row_source,
+        fp8_e4m3_metal_header,
+        true);
+    auto outs = k_qrow(
+        {x_2d, params},
+        {{rows, k}, {rows}},
+        {mx::uint8, mx::float32},
+        {rows * 256, 1, 1},
+        {256, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+
+    Fp8QuantActivation out;
+    out.x_q = mx::reshape(outs[0], x.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    out.x_orig = x;
+    out.block128 = false;
+    return out;
+}
+
+Fp8QuantActivation quantize_fp8_block128(const Array& x) {
+    if (x.ndim() < 1) {
+        throw std::runtime_error("quantize_fp8_block128 requires rank >= 1");
+    }
+    const int k = x.shape(-1);
+    if (k <= 0) {
+        throw std::runtime_error("quantize_fp8_block128 requires positive last dimension");
+    }
+    const int k_blocks = (k + 127) / 128;
+    const size_t rows_sz = x.size() / static_cast<size_t>(k);
+    if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<int64_t>(rows_sz) * k > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("quantize_fp8_block128 element count exceeds INT32_MAX");
+    }
+    const int rows = static_cast<int>(rows_sz);
+    mx::Shape sshape = x.shape();
+    sshape.back() = k_blocks;
+
+    if (rows == 0) {
+        Fp8QuantActivation out;
+        out.x_q = mx::zeros(x.shape(), mx::uint8);
+        out.x_scale = mx::zeros(sshape, mx::float32);
+        out.x_orig = x;
+        out.block128 = true;
+        return out;
+    }
+
+    if (mx::default_device() != mx::Device::gpu) {
+        const Array xf = mx::contiguous(x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32));
+        mx::eval(xf);
+        const float* src = xf.data<float>();
+        std::vector<uint8_t> qv(static_cast<size_t>(rows) * static_cast<size_t>(k), 0);
+        std::vector<float> sv(static_cast<size_t>(rows) * static_cast<size_t>(k_blocks), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const size_t rbase = static_cast<size_t>(r) * static_cast<size_t>(k);
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                const int c0 = kb * 128;
+                const int c1 = std::min(c0 + 128, k);
+                float amax = 0.0f;
+                bool nf = false;
+                for (int c = c0; c < c1; ++c) {
+                    const float v = src[rbase + static_cast<size_t>(c)];
+                    if (!std::isfinite(v)) {
+                        nf = true;
+                    } else {
+                        amax = std::fmax(amax, std::fabs(v));
+                    }
+                }
+                const float scale = nf ? std::numeric_limits<float>::quiet_NaN() : std::fmax(amax / 448.0f, 1e-12f);
+                sv[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)] = scale;
+                if (!nf) {
+                    const float inv_scale = 1.0f / scale;
+                    for (int c = c0; c < c1; ++c) {
+                        qv[rbase + static_cast<size_t>(c)] =
+                            vf::metal41::encode_fp8_e4m3fn(src[rbase + static_cast<size_t>(c)] * inv_scale);
+                    }
+                }
+            }
+        }
+        Fp8QuantActivation out;
+        out.x_q = Array(qv.data(), x.shape(), mx::uint8);
+        out.x_scale = Array(sv.data(), sshape, mx::float32);
+        out.x_orig = x;
+        out.block128 = true;
+        return out;
+    }
+
+    const Array x_2d = mx::contiguous(mx::reshape(x, {rows, k}));
+    const Array params({k, k_blocks}, mx::int32);
+    static const auto k_qblk = vf::metal_kernel(
+        "vf_quant_fp8_block128",
+        {"x", "params"},
+        {"out_q", "out_scale"},
+        quantize_fp8_block128_source,
+        fp8_e4m3_metal_header,
+        true);
+    auto outs = k_qblk(
+        {x_2d, params},
+        {{rows, k}, {rows, k_blocks}},
+        {mx::uint8, mx::float32},
+        {k_blocks * 32, rows, 1},
+        {32, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+
+    Fp8QuantActivation out;
+    out.x_q = mx::reshape(outs[0], x.shape());
+    out.x_scale = mx::reshape(outs[1], sshape);
+    out.x_orig = x;
+    out.block128 = true;
+    return out;
+}
+
+Array linear_fp8(const Fp8QuantActivation& qx, const Weights& w,
+                 const std::string& prefix, mx::Dtype out_dtype,
+                 std::span<const LoraBypass> loras) {
+    const StorageKind kind = classify_layer(w, prefix);
+    if (kind != StorageKind::Fp8Scaled && kind != StorageKind::Fp8PerRow && kind != StorageKind::Fp8Block128) {
+        throw std::runtime_error("Expected FP8 layer at " + prefix);
+    }
+    ensure_fp8_comfy_quant_valid(w, prefix);
+    const auto& w_u8 = w.get(prefix + ".weight");
+    const int n = w_u8.shape(0);
+    const int k = w_u8.shape(1);
+    if (qx.x_q.dtype() != mx::uint8 || qx.x_q.ndim() < 1 || qx.x_q.shape(-1) != k) {
+        throw std::runtime_error("linear_fp8 x_q dtype/shape mismatch for " + prefix);
+    }
+    const bool is_block = (kind == StorageKind::Fp8Block128);
+    if (qx.block128 != is_block) {
+        throw std::runtime_error("linear_fp8 activation quantization granularity mismatch for " + prefix);
+    }
+    const size_t rows_sz = qx.x_q.size() / static_cast<size_t>(k);
+    if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<int64_t>(rows_sz) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(n) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(rows_sz) * n > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("linear_fp8 matrix element count exceeds INT32_MAX for " + prefix);
+    }
+    const int rows = static_cast<int>(rows_sz);
+    const int k_blocks = (k + 127) / 128;
+    const size_t expected_scale_elems = static_cast<size_t>(rows) * static_cast<size_t>(is_block ? k_blocks : 1);
+    if (qx.x_scale.dtype() != mx::float32 || qx.x_scale.ndim() < 1 ||
+        qx.x_scale.size() != expected_scale_elems ||
+        (qx.x_scale.ndim() == qx.x_q.ndim() && qx.x_scale.shape(-1) != (is_block ? k_blocks : 1))) {
+        throw std::runtime_error("linear_fp8 x_scale dtype/shape mismatch for " + prefix);
+    }
+    if (!loras.empty() && qx.x_orig.shape() != qx.x_q.shape()) {
+        throw std::runtime_error(
+            "linear_fp8 requires populated x_orig matching x_q shape when LoRA bypasses are present for " + prefix);
+    }
+
+    const std::string skey = find_fp8_scale_key(w, prefix);
+    const auto& raw_w_scale = w.get(skey);
+    const auto sit = w.validated_fp8_scales.find(prefix);
+    const bool scale_already_valid = (sit != w.validated_fp8_scales.end() && sit->second.first == raw_w_scale.id());
+    std::optional<Array> bias;
+    if (w.has(prefix + ".bias")) {
+        const auto& b = w.get(prefix + ".bias");
+        if (b.ndim() != 1 || b.shape(0) != n) {
+            throw std::runtime_error("linear_fp8 bias shape mismatch for " + prefix);
+        }
+        bias = b;
+    }
+
+    mx::Shape out_shape = qx.x_q.shape();
+    out_shape.back() = n;
+    if (rows == 0) {
+        return mx::zeros(out_shape, out_dtype);
+    }
+
+    const Array a_2d = mx::reshape(qx.x_q, {rows, k});
+    const mx::Dtype kernel_dtype = loras.empty() ? out_dtype : mx::float32;
+    const bool use_apple11 = (mx::default_device() == mx::Device::gpu) && !fp8_ref_enabled() &&
+                             vf::apple11_nax_available() && rows >= 64 && n >= 64 && (k % 128) == 0;
+
+    Array y(0.0f);
+    if (is_block) {
+        const Array xs_2d = mx::reshape(qx.x_scale, {rows, k_blocks});
+        const int n_blocks = (n + 127) / 128;
+        const Array ws_2d = (raw_w_scale.dtype() == mx::float32 && raw_w_scale.ndim() == 2 &&
+                             raw_w_scale.shape(0) == n_blocks && raw_w_scale.shape(1) == k_blocks)
+                                ? raw_w_scale
+                                : normalize_fp8_block128_scale(raw_w_scale, n, k, prefix);
+        if (!scale_already_valid) {
+            ensure_fp8_scale_positive_finite(ws_2d, prefix);
+        }
+        if (use_apple11) {
+            y = vf::metal41::matmul_fp8_block128(a_2d, xs_2d, w_u8, ws_2d, bias, kernel_dtype);
+        } else {
+            const Array row_idx = mx::floor_divide(mx::arange(0, n, mx::int32), Array(128, mx::int32));
+            const Array ws_rows = mx::take(ws_2d, row_idx, 0);
+            Array acc = mx::zeros({rows, n}, mx::float32);
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                const int k0 = kb * 128;
+                const int k1 = std::min(k0 + 128, k);
+                const Array a_blk = decode_fp8_e4m3fn_array(mx::slice(a_2d, {0, k0}, {rows, k1}));
+                const Array w_blk = decode_fp8_e4m3fn_array(mx::slice(w_u8, {0, k0}, {n, k1}));
+                const Array dot_blk = mx::matmul(a_blk, mx::transpose(w_blk));
+                const Array xs_col = mx::slice(xs_2d, {0, kb}, {rows, kb + 1});
+                const Array ws_row = mx::transpose(mx::slice(ws_rows, {0, kb}, {n, kb + 1}));
+                acc = acc + dot_blk * (xs_col * ws_row);
+            }
+            if (bias.has_value()) {
+                const Array b32 = bias->dtype() == mx::float32 ? *bias : mx::astype(*bias, mx::float32);
+                acc = acc + b32;
+            }
+            y = acc;
+        }
+    } else {
+        const Array xs_1d = mx::reshape(qx.x_scale, {rows});
+        const Array ws_1d = (raw_w_scale.dtype() == mx::float32 && raw_w_scale.ndim() == 1 &&
+                             raw_w_scale.shape(0) == n)
+                                ? raw_w_scale
+                                : normalize_weight_scale(raw_w_scale, n, prefix);
+        if (!scale_already_valid) {
+            ensure_fp8_scale_positive_finite(ws_1d, prefix);
+        }
+        if (use_apple11) {
+            y = vf::metal41::matmul_fp8_scaled(a_2d, xs_1d, w_u8, ws_1d, bias, kernel_dtype);
+        } else {
+            const Array a_f32 = decode_fp8_e4m3fn_array(a_2d);
+            const Array w_f32 = decode_fp8_e4m3fn_array(w_u8);
+            const Array xs_col = mx::reshape(xs_1d, {rows, 1});
+            y = (mx::matmul(a_f32, mx::transpose(w_f32)) * xs_col) * ws_1d;
+            if (bias.has_value()) {
+                const Array b32 = bias->dtype() == mx::float32 ? *bias : mx::astype(*bias, mx::float32);
+                y = y + b32;
+            }
+        }
+    }
+
+    y = mx::reshape(y, out_shape);
+    y = apply_lora_bypasses(y, qx.x_orig, loras, out_dtype);
+    return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
+}
+
 Array linear_auto(const Array& x, const Weights& w, const std::string& prefix,
                   std::span<const LoraBypass> loras) {
     return linear_auto_shared(x, nullptr, w, prefix, loras);
@@ -1689,12 +2577,28 @@ Array linear_auto(const Array& x, const Weights& w, const std::string& prefix,
 Array linear_auto_shared(const Array& x, const RotatedQuantActivation* shared_qx,
                          const Weights& w, const std::string& prefix,
                          std::span<const LoraBypass> loras) {
-    if (is_int8_convrot_layer(w, prefix)) {
+    const StorageKind kind = classify_layer(w, prefix);
+    if (kind == StorageKind::Int8ConvRot) {
         if (shared_qx != nullptr) {
             return linear_w8a8(*shared_qx, w, prefix, x.dtype(), loras);
         }
         const auto qx = rotate_quantize_h256(x);
         return linear_w8a8(qx, w, prefix, x.dtype(), loras);
+    }
+    if (kind == StorageKind::Fp8Scaled || kind == StorageKind::Fp8PerRow || kind == StorageKind::Fp8Block128) {
+        const auto& wt = w.get(prefix + ".weight");
+        const int n = wt.shape(0);
+        const int k = wt.shape(1);
+        const size_t rows = (k > 0) ? (x.size() / static_cast<size_t>(k)) : 0;
+        const bool use_quantized_act =
+            fp8_ref_enabled() ||
+            (mx::default_device() == mx::Device::gpu && vf::apple11_nax_available() &&
+             rows >= 64 && n >= 64 && (k % 128) == 0);
+        if (!use_quantized_act) {
+            return linear_fp8_dequant_act_high_prec(x, w, prefix, kind, loras);
+        }
+        const auto qx = (kind == StorageKind::Fp8Block128) ? quantize_fp8_block128(x) : quantize_fp8_per_row(x);
+        return linear_fp8(qx, w, prefix, x.dtype(), loras);
     }
     Array dense = w.linear(x, prefix);
     if (w.has(prefix + ".bias")) {

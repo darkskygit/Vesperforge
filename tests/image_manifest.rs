@@ -516,40 +516,107 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
     }
 }
 
+fn write_typed_safetensors(path: &Path, entries: &[(&str, &str, &[u64])]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut json = String::from("{");
+    for (idx, (key, dtype, shape)) in entries.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        let shape_str = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        json.push_str(&format!(
+            "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[0,4]}}"
+        ));
+    }
+    json.push('}');
+    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(json.as_bytes());
+    bytes.extend_from_slice(&[0u8; 4]);
+    fs::write(path, bytes).unwrap();
+}
+
 #[test]
-fn krea2_fails_closed_on_fp8_nvfp4_mxfp8_and_missing_tokenizer() {
-    // Reject FP8 detected by F8_E4M3 tensor dtype even without "fp8" in filename.
-    let fp8_dtype_dir = TempDir::new("krea2-fp8-dtype");
-    let fp8_tf = fp8_dtype_dir.path().join("krea2_raw_model.safetensors");
-    let te_file = fp8_dtype_dir.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
-    let vae_file = fp8_dtype_dir.path().join("vae/qwen_image_vae.safetensors");
-    let tok_file = fp8_dtype_dir.path().join("tokenizer/tokenizer.json");
-    write_fake_safetensors_with_dtype(
-        &fp8_tf,
-        &["txtfusion.layerwise_blocks.0.attn.wq.weight", "blocks.0.attn.wq.weight"],
-        "F8_E4M3",
-    );
-    write_fake_safetensors(&te_file, &["model.language_model.embed_tokens.weight"]);
-    write_fake_safetensors(&vae_file, &["decoder.upsamples.0.weight"]);
-    fs::create_dir_all(tok_file.parent().unwrap()).unwrap();
-    fs::write(&tok_file, "{}").unwrap();
+fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
+    // 1. Valid scaled FP8 DiT (per-tensor, per-row, block-128) is admitted with BF16 TE/VAE.
+    for (tag, scale_key, scale_shape) in [
+        ("scalar", "blocks.0.attn.wq.weight_scale", &[][..]),
+        ("per-row", "blocks.0.attn.wq.weight_scale", &[6144, 1][..]),
+        ("block128", "blocks.0.attn.wq.weight_scale_inv", &[48, 48][..]),
+    ] {
+        let dir = TempDir::new(&format!("krea2-fp8-ok-{tag}"));
+        let tf = dir.path().join(format!("krea2_turbo_fp8_{tag}.safetensors"));
+        let te = dir.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+        let vae = dir.path().join("vae/qwen_image_vae.safetensors");
+        let tok = dir.path().join("tokenizer/tokenizer.json");
+        write_typed_safetensors(
+            &tf,
+            &[
+                ("txtfusion.layerwise_blocks.0.attn.wq.weight", "BF16", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                (scale_key, "F32", scale_shape),
+            ],
+        );
+        write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+        write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
 
-    assert_eq!(
-        detect_image_checkpoint(&fp8_tf).unwrap(),
-        ImageModelKind::Krea2
-    );
-    let err_dtype = resolve_krea2_paths(fp8_dtype_dir.path(), None, None, None, None, None)
-        .unwrap_err();
-    assert!(
-        err_dtype.contains("bf16") && err_dtype.contains("int8_convrot"),
-        "{err_dtype}"
-    );
+        assert_eq!(detect_image_checkpoint(&tf).unwrap(), ImageModelKind::Krea2);
+        let resolved = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap();
+        assert_eq!(resolved.transformer, tf);
+        assert_eq!(resolved.text_encoder, te);
+        assert_eq!(resolved.vae, vae);
+    }
 
-    // Reject fp8, mxfp8, and nvfp4 by filename.
+    // 2. Reject unscaled F8_E4M3 DiT (missing .weight_scale / .weight_scale_inv).
+    {
+        let dir = TempDir::new("krea2-fp8-unscaled");
+        let tf = dir.path().join("krea2_raw_model.safetensors");
+        let te = dir.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+        let vae = dir.path().join("vae/qwen_image_vae.safetensors");
+        let tok = dir.path().join("tokenizer/tokenizer.json");
+        write_typed_safetensors(
+            &tf,
+            &[
+                ("txtfusion.layerwise_blocks.0.attn.wq.weight", "BF16", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+            ],
+        );
+        write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+        write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+
+        let err = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap_err();
+        assert!(err.contains("unscaled fp8"), "{err}");
+    }
+
+    // 3. Reject F8_E5M2 DiT.
+    {
+        let dir = TempDir::new("krea2-e5m2");
+        let tf = dir.path().join("krea2_turbo_e5m2.safetensors");
+        write_typed_safetensors(
+            &tf,
+            &[
+                ("tproj.1.weight", "BF16", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight", "F8_E5M2", &[6144, 6144]),
+            ],
+        );
+        let err = resolve_krea2_paths(&tf, None, None, None, None, None).unwrap_err();
+        assert!(err.contains("fp8_e5m2"), "{err}");
+    }
+
+    // 4. Reject mxfp8, nvfp4, and mxfp4 by filename and by header.
     for (tag, fname) in [
-        ("fp8", "krea2_raw_fp8.safetensors"),
         ("mxfp8", "krea2_turbo_mxfp8.safetensors"),
         ("nvfp4", "krea2_turbo_nvfp4.safetensors"),
+        ("mxfp4", "krea2_turbo_mxfp4.safetensors"),
     ] {
         let dir = TempDir::new(&format!("krea2-{tag}"));
         let tf = dir.path().join(fname);
@@ -561,7 +628,41 @@ fn krea2_fails_closed_on_fp8_nvfp4_mxfp8_and_missing_tokenizer() {
         );
     }
 
-    // Reject missing tokenizer.json when --tokenizer is not passed.
+    // 5. Reject FP8 text encoder and FP8 VAE (FP8 is DiT-only).
+    for (component, te_is_fp8) in [("text_encoder", true), ("vae", false)] {
+        let dir = TempDir::new(&format!("krea2-fp8-{component}"));
+        let tf = dir.path().join("krea2_turbo_bf16.safetensors");
+        let te = dir.path().join("text_encoders/qwen3vl_4b.safetensors");
+        let vae = dir.path().join("vae/qwen_image_vae.safetensors");
+        let tok = dir.path().join("tokenizer/tokenizer.json");
+        write_fake_safetensors(&tf, &["tproj.1.weight"]);
+        if te_is_fp8 {
+            write_typed_safetensors(
+                &te,
+                &[
+                    ("model.language_model.embed_tokens.weight", "BF16", &[16, 256]),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[256, 256]),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F32", &[]),
+                ],
+            );
+            write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+        } else {
+            write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+            write_typed_safetensors(
+                &vae,
+                &[
+                    ("decoder.upsamples.0.weight", "F8_E4M3", &[64, 64]),
+                    ("decoder.upsamples.0.weight_scale", "F32", &[]),
+                ],
+            );
+        }
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+        let err = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap_err();
+        assert!(err.contains(component) && err.contains("fp8"), "{err}");
+    }
+
+    // 6. Reject missing tokenizer.json when --tokenizer is not passed.
     let no_tok = TempDir::new("krea2-no-tok");
     let tf = no_tok.path().join("krea2_turbo_bf16.safetensors");
     let te = no_tok.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");

@@ -15,6 +15,14 @@
 
 namespace vf::image_proj {
 
+enum class StorageKind : int {
+    Dense = 0,
+    Int8ConvRot = 1,
+    Fp8Scaled = 2,
+    Fp8PerRow = 3,
+    Fp8Block128 = 4,
+};
+
 struct ConvRotSpec {
     int group_size = 256;
 };
@@ -25,6 +33,15 @@ struct RotatedQuantActivation {
     Array x_orig;   // original unrotated input for FP16/BF16 LoRA bypass
 
     RotatedQuantActivation() : x_q(0), x_scale(0.0f), x_orig(0.0f) {}
+};
+
+struct Fp8QuantActivation {
+    Array x_q;      // uint8 [..., K] OCP FP8 E4M3FN
+    Array x_scale;  // float32 [..., 1] (per-row) or [..., ceil(K/128)] (block-128)
+    Array x_orig;   // original unquantized input for FP16/BF16 LoRA bypass
+    bool block128 = false;
+
+    Fp8QuantActivation() : x_q(0), x_scale(0.0f), x_orig(0.0f) {}
 };
 
 struct LoraBypass {
@@ -49,14 +66,27 @@ Array normalize_weight_scale(const Array& raw_scale, int out_features, const std
 // (`prefix + ".weight"` is int8 and `prefix + ".comfy_quant"` exists).
 bool is_int8_convrot_layer(const Weights& w, const std::string& prefix);
 
+// Classifies the weight storage kind at `prefix` (Dense, Int8ConvRot, Fp8Scaled,
+// Fp8PerRow, or Fp8Block128). Throws std::runtime_error on malformed FP8 metadata.
+StorageKind classify_layer(const Weights& w, const std::string& prefix);
+
+// Returns true when `w` contains a supported scaled FP8 E4M3FN layer at `prefix`.
+bool is_fp8_layer(const Weights& w, const std::string& prefix);
+
 // Batch-evaluates and validates all int8_convrot metadata in `w` and normalizes
 // `.weight_scale` tensors in place to contiguous 1D float32 [out_features].
 // Throws std::runtime_error on orphan metadata or invalid shapes/specs.
 // Returns the number of int8_convrot layers prepared.
 int prepare_convrot_weights(Weights& w);
 
+// Batch-evaluates and validates all scaled FP8 E4M3FN layers in `w` (per-tensor,
+// per-row, and 128x128 block-scaled) and normalizes scale tensors to contiguous
+// float32. Rejects MXFP8/NVFP4/unknown FP8 specs fail-closed.
+// Returns the number of FP8 layers prepared.
+int prepare_fp8_weights(Weights& w);
+
 // Infers the float activation dtype from a weight tensor, defaulting to
-// bfloat16 when the tensor is stored as int8.
+// bfloat16 when the tensor is stored as int8 or uint8 (FP8).
 mx::Dtype infer_activation_dtype(const Array& weight);
 
 // Applies symmetric orthogonal Conference-4 H_256 = (1/16) H_4^{\otimes 4}
@@ -94,6 +124,26 @@ bool w8a8_nax_available(mx::Device device = mx::Device::gpu);
 Array take_dequant_embed_h256(const Weights& w, const std::string& prefix,
                               const Array& token_ids, mx::Dtype out_dtype);
 
+// Dynamically quantizes activation `x` per row to OCP FP8 E4M3FN using
+// `absmax / 448.0f` with RNE rounding. Propagates NaN/Inf to x_scale = NaN.
+Fp8QuantActivation quantize_fp8_per_row(const Array& x);
+
+// Dynamically quantizes activation `x` per row and per 128-element K block to
+// OCP FP8 E4M3FN using `absmax / 448.0f` with RNE rounding and 0 KB TG-SRAM.
+Fp8QuantActivation quantize_fp8_block128(const Array& x);
+
+// Decodes an OCP FP8 E4M3FN uint8 array to float32.
+Array decode_fp8_e4m3fn_array(const Array& x_u8);
+
+// Projects a quantized FP8 activation against an Fp8Scaled, Fp8PerRow, or
+// Fp8Block128 layer at `prefix` (plus optional bias and high-precision LoRA
+// bypasses), returning `out_dtype`. Uses Apple11 Metal 4.1 NAX tensor_inline
+// kernels when available and aligned, and falls back to exact dequantized FP32
+// reference on Apple10/non-Apple11 GPUs or when `VESPERFORGE_FP8_REF=1`.
+Array linear_fp8(const Fp8QuantActivation& qx, const Weights& w,
+                 const std::string& prefix, mx::Dtype out_dtype,
+                 std::span<const LoraBypass> loras = {});
+
 // Projects a pre-rotated activation against an int8_convrot layer at `prefix`
 // (plus optional bias and unrotated LoRA bypass list), returning `out_dtype`.
 // Set `VESPERFORGE_W8A8_REF=1` to force the exact FP32 reference path.
@@ -102,8 +152,8 @@ Array linear_w8a8(const RotatedQuantActivation& qx, const Weights& w,
                   std::span<const LoraBypass> loras = {});
 
 // Dynamic per-layer linear projection: routes int8_convrot layers through
-// linear_w8a8 and dense BF16/FP32 layers through w.linear, applying any
-// optional unrotated LoRA bypass entries.
+// linear_w8a8, scaled FP8 layers through linear_fp8, and dense BF16/FP32 layers
+// through w.linear, applying any optional high-precision LoRA bypass entries.
 Array linear_auto(const Array& x, const Weights& w, const std::string& prefix,
                   std::span<const LoraBypass> loras = {});
 

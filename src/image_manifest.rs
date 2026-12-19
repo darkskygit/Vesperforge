@@ -1017,7 +1017,31 @@ pub fn resolve_anima_paths(
     })
 }
 
-fn unsupported_krea2_quant_in_file(path: &Path) -> Option<&'static str> {
+fn parse_safetensors_shape(meta: &Value) -> Option<Vec<u64>> {
+    let arr = meta.get("shape")?.as_array()?;
+    let mut dims = Vec::with_capacity(arr.len());
+    for v in arr {
+        dims.push(v.as_u64()?);
+    }
+    Some(dims)
+}
+
+fn fp8_scale_shape_supported(shape: &[u64], out_features: u64, in_features: u64) -> bool {
+    if out_features == 0 || in_features == 0 {
+        return false;
+    }
+    if shape.is_empty() || shape == [1] {
+        return true;
+    }
+    if shape == [out_features] || shape == [out_features, 1] {
+        return true;
+    }
+    let n_blocks = out_features.div_ceil(128);
+    let k_blocks = in_features.div_ceil(128);
+    shape == [n_blocks, k_blocks]
+}
+
+fn unsupported_krea2_quant_in_file(path: &Path, allow_scaled_fp8: bool) -> Option<&'static str> {
     if let Some(name) = file_name_lower(path) {
         if name.contains("mxfp8") {
             return Some("mxfp8");
@@ -1025,34 +1049,108 @@ fn unsupported_krea2_quant_in_file(path: &Path) -> Option<&'static str> {
         if name.contains("nvfp4") {
             return Some("nvfp4");
         }
-        if name.contains("fp8") {
+        if name.contains("mxfp4") {
+            return Some("mxfp4");
+        }
+        if !allow_scaled_fp8 && name.contains("fp8") {
             return Some("fp8");
         }
     }
     let header = read_safetensors_header(path)?;
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&header) {
-        for (key, meta) in map {
+        for (key, meta) in &map {
             if key == "__metadata__" {
                 continue;
+            }
+            if key.ends_with(".weight_scale_2") {
+                return Some("nvfp4");
             }
             let Some(dtype) = meta.get("dtype").and_then(Value::as_str) else {
                 continue;
             };
-            match dtype.to_ascii_uppercase().as_str() {
-                "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => return Some("fp8"),
+            let dt = dtype.to_ascii_uppercase();
+            match dt.as_str() {
                 "F4_E2M1" => return Some("nvfp4"),
-                _ => {}
+                "F8_E8M0" => return Some("mxfp8"),
+                "F8_E5M2" => return Some("fp8_e5m2"),
+                "F8_E4M3" => {
+                    if !allow_scaled_fp8 {
+                        return Some("fp8");
+                    }
+                    if key.ends_with(".weight_scale") || key.ends_with(".weight_scale_inv") {
+                        return Some("nvfp4");
+                    }
+                    let Some(prefix) = key.strip_suffix(".weight") else {
+                        return Some("fp8");
+                    };
+                    let Some(shape) = parse_safetensors_shape(meta) else {
+                        return Some("fp8");
+                    };
+                    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+                        return Some("fp8");
+                    }
+                    let scale_key = format!("{prefix}.weight_scale");
+                    let scale_inv_key = format!("{prefix}.weight_scale_inv");
+                    let scale_meta = match (map.get(&scale_key), map.get(&scale_inv_key)) {
+                        (Some(_), Some(_)) => return Some("fp8"),
+                        (Some(s), None) | (None, Some(s)) => s,
+                        (None, None) => return Some("unscaled fp8"),
+                    };
+                    let Some(scale_dt) = scale_meta.get("dtype").and_then(Value::as_str) else {
+                        return Some("fp8");
+                    };
+                    match scale_dt.to_ascii_uppercase().as_str() {
+                        "F32" | "BF16" | "F16" => {}
+                        "U8" | "F8_E8M0" => return Some("mxfp8"),
+                        "F8_E4M3" => return Some("nvfp4"),
+                        _ => return Some("fp8"),
+                    }
+                    let Some(scale_shape) = parse_safetensors_shape(scale_meta) else {
+                        return Some("fp8");
+                    };
+                    if !fp8_scale_shape_supported(&scale_shape, shape[0], shape[1]) {
+                        return Some("fp8");
+                    }
+                }
+                "U8" => {
+                    let prefix = key
+                        .strip_suffix(".weight")
+                        .or_else(|| key.strip_suffix(".weight_packed"));
+                    if let Some(prefix) = prefix {
+                        if let Some(scale_meta) = map.get(&format!("{prefix}.weight_scale")) {
+                            if let Some(scale_dt) = scale_meta.get("dtype").and_then(Value::as_str) {
+                                match scale_dt.to_ascii_uppercase().as_str() {
+                                    "F8_E4M3" => return Some("nvfp4"),
+                                    "U8" | "F8_E8M0" => return Some("mxfp4"),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                "BF16" | "F16" | "F32" | "F64" | "I8" | "I16" | "U16" | "I32" | "U32"
+                | "I64" | "U64" | "BOOL" => {}
+                _ => return Some("unknown"),
             }
         }
     }
     None
 }
 
-fn check_krea2_weight_supported(path: &Path) -> Result<(), String> {
+fn check_krea2_weight_supported_mode(
+    path: &Path,
+    allow_scaled_fp8: bool,
+    component: &str,
+) -> Result<(), String> {
+    let hint = if allow_scaled_fp8 {
+        "use bf16, int8_convrot, or scaled fp8 (F8_E4M3)"
+    } else {
+        "use bf16 or int8_convrot"
+    };
     if path.is_file() {
-        if let Some(quant) = unsupported_krea2_quant_in_file(path) {
+        if let Some(quant) = unsupported_krea2_quant_in_file(path, allow_scaled_fp8) {
             return Err(format!(
-                "Unsupported Krea 2 {quant} weights in {}: use bf16 or int8_convrot",
+                "Unsupported Krea 2 {component} {quant} weights in {}: {hint}",
                 path.display()
             ));
         }
@@ -1061,9 +1159,9 @@ fn check_krea2_weight_supported(path: &Path) -> Result<(), String> {
     if path.is_dir() {
         for entry in sorted_dir_entries(path) {
             if entry.is_file() && entry.extension() == Some(OsStr::new("safetensors")) {
-                if let Some(quant) = unsupported_krea2_quant_in_file(&entry) {
+                if let Some(quant) = unsupported_krea2_quant_in_file(&entry, allow_scaled_fp8) {
                     return Err(format!(
-                        "Unsupported Krea 2 {quant} weights in {}: use bf16 or int8_convrot",
+                        "Unsupported Krea 2 {component} {quant} weights in {}: {hint}",
                         entry.display()
                     ));
                 }
@@ -1071,6 +1169,14 @@ fn check_krea2_weight_supported(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_krea2_dit_weight_supported(path: &Path) -> Result<(), String> {
+    check_krea2_weight_supported_mode(path, true, "transformer")
+}
+
+fn check_krea2_non_dit_weight_supported(path: &Path, component: &str) -> Result<(), String> {
+    check_krea2_weight_supported_mode(path, false, component)
 }
 
 fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<PathBuf> {
@@ -1417,10 +1523,10 @@ pub fn resolve_krea2_paths(
                 if vae.exists() { vae } else { diffusers_root.join("vae_diffusers") }
             });
 
-        for (label, path) in [
-            ("transformer", &tf_path),
-            ("text_encoder", &te_path),
-            ("vae", &vae_path),
+        for (label, path, allow_fp8) in [
+            ("transformer", &tf_path, true),
+            ("text_encoder", &te_path, false),
+            ("vae", &vae_path, false),
         ] {
             if !path.is_dir() && !path.is_file() {
                 return Err(format!(
@@ -1428,7 +1534,11 @@ pub fn resolve_krea2_paths(
                     path.display()
                 ));
             }
-            check_krea2_weight_supported(path)?;
+            if allow_fp8 {
+                check_krea2_dit_weight_supported(path)?;
+            } else {
+                check_krea2_non_dit_weight_supported(path, label)?;
+            }
         }
 
         let tok_path = resolve_krea2_tokenizer_path(tokenizer, &[diffusers_root.to_path_buf()])?;
@@ -1471,7 +1581,7 @@ pub fn resolve_krea2_paths(
             tf_path.display()
         ));
     }
-    check_krea2_weight_supported(&tf_path)?;
+    check_krea2_dit_weight_supported(&tf_path)?;
 
     let te_path = match text_encoder {
         Some(path) => {
@@ -1485,7 +1595,7 @@ pub fn resolve_krea2_paths(
         }
         None => find_krea2_text_encoder(&search_roots, &tf_path)?,
     };
-    check_krea2_weight_supported(&te_path)?;
+    check_krea2_non_dit_weight_supported(&te_path, "text_encoder")?;
 
     let vae_path = match vae {
         Some(path) => {
@@ -1496,7 +1606,7 @@ pub fn resolve_krea2_paths(
         }
         None => find_krea2_vae(&search_roots)?,
     };
-    check_krea2_weight_supported(&vae_path)?;
+    check_krea2_non_dit_weight_supported(&vae_path, "vae")?;
 
     let tok_path = resolve_krea2_tokenizer_path(tokenizer, &search_roots)?;
     let resolved_variant =
@@ -1755,5 +1865,138 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("--text-encoder"), "{err}");
+    }
+
+    fn write_typed_safetensors(path: &Path, entries: &[(&str, &str, &[u64])]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut json = String::from("{");
+        for (idx, (key, dtype, shape)) in entries.iter().enumerate() {
+            if idx > 0 {
+                json.push(',');
+            }
+            let shape_str = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            json.push_str(&format!(
+                "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_str}],\"data_offsets\":[0,4]}}"
+            ));
+        }
+        json.push('}');
+        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(json.as_bytes());
+        bytes.extend_from_slice(&[0u8; 4]);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn admits_krea2_scaled_fp8_and_rejects_mxfp8_nvfp4_and_unknown_formats() {
+        let dir = TempDir::new("krea2-fp8-manifest");
+
+        // 1. Per-tensor scaled FP8 (scalar F32 weight_scale) -> accepted.
+        let fp8_tensor = dir.path().join("krea2_turbo_fp8_scaled.safetensors");
+        write_typed_safetensors(
+            &fp8_tensor,
+            &[
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight_scale", "F32", &[]),
+                ("txtfusion.projector.weight", "BF16", &[6144, 12]),
+            ],
+        );
+        assert!(check_krea2_dit_weight_supported(&fp8_tensor).is_ok());
+        // Non-DiT components (text_encoder, vae) must continue rejecting scaled FP8.
+        let te_err = check_krea2_non_dit_weight_supported(&fp8_tensor, "text_encoder").unwrap_err();
+        assert!(te_err.contains("text_encoder") && te_err.contains("fp8"), "{te_err}");
+
+        // 2. Per-row FP8 ([N, 1] F32 weight_scale) -> accepted for DiT.
+        let fp8_row = dir.path().join("krea2_raw_fp8_per_row.safetensors");
+        write_typed_safetensors(
+            &fp8_row,
+            &[
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight_scale", "F32", &[6144, 1]),
+            ],
+        );
+        assert!(check_krea2_dit_weight_supported(&fp8_row).is_ok());
+
+        // 3. 128x128 block-scaled FP8 ([ceil(N/128), ceil(K/128)] F32 weight_scale_inv) -> accepted for DiT.
+        let fp8_blk = dir.path().join("krea2_turbo_fp8_block128.safetensors");
+        write_typed_safetensors(
+            &fp8_blk,
+            &[
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight_scale_inv", "F32", &[48, 48]),
+            ],
+        );
+        assert!(check_krea2_dit_weight_supported(&fp8_blk).is_ok());
+
+        // 4. MXFP8 (by filename or by U8/F8_E8M0 scale header) -> rejected.
+        let mxfp8_hdr = dir.path().join("krea2_turbo_quant.safetensors");
+        write_typed_safetensors(
+            &mxfp8_hdr,
+            &[
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight_scale", "U8", &[6144, 192]),
+            ],
+        );
+        let err = check_krea2_dit_weight_supported(&mxfp8_hdr).unwrap_err();
+        assert!(err.contains("mxfp8"), "{err}");
+
+        // 5. NVFP4 (by F4_E2M1, weight_scale_2, E4M3 scale, or .weight_packed) -> rejected.
+        let nvfp4_hdr = dir.path().join("krea2_turbo_q4.safetensors");
+        write_typed_safetensors(
+            &nvfp4_hdr,
+            &[
+                ("blocks.0.attn.wq.weight_packed", "U8", &[6144, 3072]),
+                ("blocks.0.attn.wq.weight_scale", "F8_E4M3", &[6144, 384]),
+            ],
+        );
+        let err = check_krea2_dit_weight_supported(&nvfp4_hdr).unwrap_err();
+        assert!(err.contains("nvfp4"), "{err}");
+
+        // 5b. MXFP4 (.weight_packed U8 + U8 scale) -> rejected.
+        let mxfp4_hdr = dir.path().join("krea2_turbo_q4m.safetensors");
+        write_typed_safetensors(
+            &mxfp4_hdr,
+            &[
+                ("blocks.0.attn.wq.weight_packed", "U8", &[6144, 3072]),
+                ("blocks.0.attn.wq.weight_scale", "U8", &[6144, 192]),
+            ],
+        );
+        let err = check_krea2_dit_weight_supported(&mxfp4_hdr).unwrap_err();
+        assert!(err.contains("mxfp4"), "{err}");
+
+        // 6. Unscaled F8_E4M3 (missing scale) -> rejected fail-closed.
+        let unscaled = dir.path().join("krea2_turbo_fp8_unscaled.safetensors");
+        write_typed_safetensors(
+            &unscaled,
+            &[("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144])],
+        );
+        let err = check_krea2_dit_weight_supported(&unscaled).unwrap_err();
+        assert!(err.contains("unscaled fp8"), "{err}");
+
+        // 7. F8_E5M2 -> rejected fail-closed.
+        let e5m2 = dir.path().join("krea2_turbo_e5m2.safetensors");
+        write_typed_safetensors(
+            &e5m2,
+            &[("blocks.0.attn.wq.weight", "F8_E5M2", &[6144, 6144])],
+        );
+        let err = check_krea2_dit_weight_supported(&e5m2).unwrap_err();
+        assert!(err.contains("fp8_e5m2"), "{err}");
+
+        // 8. Unsupported FP8 scale shape -> rejected fail-closed.
+        let bad_shape = dir.path().join("krea2_turbo_bad_scale.safetensors");
+        write_typed_safetensors(
+            &bad_shape,
+            &[
+                ("blocks.0.attn.wq.weight", "F8_E4M3", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight_scale", "F32", &[6144, 192]),
+            ],
+        );
+        let err = check_krea2_dit_weight_supported(&bad_shape).unwrap_err();
+        assert!(err.contains("fp8"), "{err}");
     }
 }

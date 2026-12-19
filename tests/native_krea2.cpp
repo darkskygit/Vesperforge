@@ -11,6 +11,7 @@
 
 #include "krea2.hpp"
 #include "image_vae_qwen16.hpp"
+#include "metal41_nax.hpp"
 #include "stream_sync.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -1980,6 +1982,217 @@ void test_krea2_fused_qk_norm_rope_0_ulp() {
     }
 }
 
+void write_safetensors_with_f8_e4m3(const std::filesystem::path& path,
+                                    const std::unordered_map<std::string, Array>& tensors,
+                                    const std::set<std::string>& f8_keys) {
+    struct Entry {
+        std::string key;
+        std::string dtype;
+        std::vector<int> shape;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(tensors.size());
+    for (const auto& [k, arr] : tensors) {
+        Array c = mx::contiguous(arr);
+        mx::eval(c);
+        Entry e;
+        e.key = k;
+        e.shape.assign(c.shape().begin(), c.shape().end());
+        if (f8_keys.contains(k)) {
+            e.dtype = "F8_E4M3";
+        } else if (c.dtype() == mx::bfloat16) {
+            e.dtype = "BF16";
+        } else if (c.dtype() == mx::float32) {
+            e.dtype = "F32";
+        } else if (c.dtype() == mx::float16) {
+            e.dtype = "F16";
+        } else if (c.dtype() == mx::uint8) {
+            e.dtype = "U8";
+        } else if (c.dtype() == mx::int8) {
+            e.dtype = "I8";
+        } else {
+            throw std::runtime_error("unexpected dtype in test safetensors writer");
+        }
+        e.bytes.resize(c.nbytes());
+        std::memcpy(e.bytes.data(), c.data<uint8_t>(), c.nbytes());
+        entries.push_back(std::move(e));
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.key < b.key; });
+
+    std::string header = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) header += ",";
+        const auto& e = entries[i];
+        header += "\"" + e.key + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) header += ",";
+            header += std::to_string(e.shape[d]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(offset) + "," +
+                  std::to_string(offset + e.bytes.size()) + "]}";
+        offset += e.bytes.size();
+    }
+    header += "}";
+
+    std::ofstream out(path, std::ios::binary);
+    const uint64_t hlen = static_cast<uint64_t>(header.size());
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto& e : entries) {
+        out.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+}
+
+void test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 2;
+    auto dense_map = build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 9600);
+    auto fp8_map = dense_map;
+    std::set<std::string> f8_keys;
+
+    // Quantize block 0 projections to scaled F8_E4M3 (per-row and scalar) and block 1 to 128x128 block-FP8.
+    const std::vector<std::string> targets = {
+        "blocks.0.attn.wq", "blocks.0.attn.wk", "blocks.0.attn.wv", "blocks.0.attn.wo",
+        "blocks.0.mlp.gate", "blocks.0.mlp.up", "blocks.0.mlp.down",
+        "blocks.1.attn.wq", "blocks.1.mlp.gate", "blocks.1.mlp.down",
+    };
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        const std::string full_prefix = "model.diffusion_model." + targets[idx];
+        const std::string wkey = full_prefix + ".weight";
+        const Array w_bf16 = dense_map.at(wkey);
+        const int n = w_bf16.shape(0);
+        const int k = w_bf16.shape(1);
+        const bool is_block = targets[idx].starts_with("blocks.1.");
+        if (is_block) {
+            const auto q = vf::image_proj::quantize_fp8_block128(w_bf16);
+            // Build per-(128x128) block scale by taking max over each 128-row slice.
+            const int nb = (n + 127) / 128;
+            const int kb = (k + 127) / 128;
+            const Array wf = mx::contiguous(mx::astype(w_bf16, mx::float32));
+            mx::eval(wf);
+            const float* wp = wf.data<float>();
+            std::vector<uint8_t> qv(static_cast<size_t>(n) * k, 0);
+            std::vector<float> sv(static_cast<size_t>(nb) * kb, 1.0f);
+            for (int rblk = 0; rblk < nb; ++rblk) {
+                const int r0 = rblk * 128;
+                const int r1 = std::min(r0 + 128, n);
+                for (int cblk = 0; cblk < kb; ++cblk) {
+                    const int c0 = cblk * 128;
+                    const int c1 = std::min(c0 + 128, k);
+                    float amax = 0.0f;
+                    for (int r = r0; r < r1; ++r) {
+                        for (int c = c0; c < c1; ++c) {
+                            amax = std::fmax(amax, std::fabs(wp[static_cast<size_t>(r) * k + c]));
+                        }
+                    }
+                    const float sc = std::fmax(amax / 448.0f, 1e-6f);
+                    sv[static_cast<size_t>(rblk) * kb + cblk] = sc;
+                    const float inv = 1.0f / sc;
+                    for (int r = r0; r < r1; ++r) {
+                        for (int c = c0; c < c1; ++c) {
+                            qv[static_cast<size_t>(r) * k + c] =
+                                vf::metal41::encode_fp8_e4m3fn(wp[static_cast<size_t>(r) * k + c] * inv);
+                        }
+                    }
+                }
+            }
+            const Array q_arr(qv.data(), {n, k}, mx::uint8);
+            const Array s_arr(sv.data(), {nb, kb}, mx::float32);
+            fp8_map.insert_or_assign(wkey, q_arr);
+            fp8_map.insert_or_assign(full_prefix + ".weight_scale_inv", s_arr);
+            f8_keys.insert(wkey);
+
+            // Replace dense reference weight with exact dequantized FP8 weight so parity is exact.
+            const Array row_idx = mx::floor_divide(mx::arange(0, n, mx::int32), Array(128, mx::int32));
+            const Array ws_rows = mx::take(s_arr, row_idx, 0);
+            const Array col_idx = mx::floor_divide(mx::arange(0, k, mx::int32), Array(128, mx::int32));
+            const Array ws_full = mx::take(ws_rows, col_idx, 1);
+            dense_map.insert_or_assign(wkey, mx::astype(vf::image_proj::decode_fp8_e4m3fn_array(q_arr) * ws_full, mx::bfloat16));
+            (void)q;
+        } else if (idx == 0) {
+            // Per-tensor scalar scale
+            const Array wf = mx::contiguous(mx::astype(w_bf16, mx::float32));
+            mx::eval(wf);
+            const float* wp = wf.data<float>();
+            float amax = 0.0f;
+            for (size_t i = 0; i < wf.size(); ++i) amax = std::fmax(amax, std::fabs(wp[i]));
+            const float sc = std::fmax(amax / 448.0f, 1e-6f);
+            const float inv = 1.0f / sc;
+            std::vector<uint8_t> qv(wf.size());
+            for (size_t i = 0; i < wf.size(); ++i) qv[i] = vf::metal41::encode_fp8_e4m3fn(wp[i] * inv);
+            const Array q_arr(qv.data(), {n, k}, mx::uint8);
+            const Array s_arr(sc, mx::float32);
+            fp8_map.insert_or_assign(wkey, q_arr);
+            fp8_map.insert_or_assign(full_prefix + ".weight_scale", s_arr);
+            f8_keys.insert(wkey);
+            dense_map.insert_or_assign(wkey, mx::astype(vf::image_proj::decode_fp8_e4m3fn_array(q_arr) * s_arr, mx::bfloat16));
+        } else {
+            // Per-row scale
+            const auto q = vf::image_proj::quantize_fp8_per_row(w_bf16);
+            fp8_map.insert_or_assign(wkey, q.x_q);
+            fp8_map.insert_or_assign(full_prefix + ".weight_scale", q.x_scale);
+            f8_keys.insert(wkey);
+            dense_map.insert_or_assign(wkey, mx::astype(vf::image_proj::decode_fp8_e4m3fn_array(q.x_q) * q.x_scale, mx::bfloat16));
+        }
+    }
+
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_fp8_e2e_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto fp8_path = dir / "krea2_fp8_e4m3.safetensors";
+    write_safetensors_with_f8_e4m3(fp8_path, fp8_map, f8_keys);
+
+    DitConfig loaded_cfg{};
+    Weights w_fp8 = load_krea2_dit_weights(fp8_path, loaded_cfg);
+    Weights w_dense;
+    DitConfig dense_cfg{};
+    normalize_krea2_tensors(dense_map, w_dense, &dense_cfg);
+
+    check(vf::image_proj::classify_layer(w_fp8, "blocks.0.attn.wq") == vf::image_proj::StorageKind::Fp8Scaled &&
+              vf::image_proj::classify_layer(w_fp8, "blocks.0.mlp.gate") == vf::image_proj::StorageKind::Fp8PerRow &&
+              vf::image_proj::classify_layer(w_fp8, "blocks.1.attn.wq") == vf::image_proj::StorageKind::Fp8Block128,
+          "krea2_f8_e4m3_safetensors_loads_and_classifies_all_fp8_modes");
+
+    uint32_t seed = 9700;
+    const Array txt = synth_typed({5, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, loaded_cfg);
+
+    const Array out_fp8 = dit_forward_step(w_fp8, lat, txt, rope, 0.5f, loaded_cfg);
+    const Array out_dense = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+    const float diff = max_abs_diff_f32(out_fp8, out_dense);
+    const float ref_mag = mx::max(mx::abs(mx::astype(out_dense, mx::float32))).item<float>();
+    check(diff <= std::max(0.125f, 1.5e-2f * ref_mag), "krea2_f8_e4m3_dit_forward_matches_dequantized_dense");
+
+    // LoRA targeting an FP8 layer must route via LoraBypassMap without mutating uint8 weights.
+    const Array wq_before = mx::copy(w_fp8.get("blocks.0.attn.wq.weight"));
+    mx::eval(wq_before);
+    std::unordered_map<std::string, Array> lora_map;
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight",
+                     synth_typed({4, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.15f));
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight",
+                     synth_typed({loaded_cfg.hidden_size, 4}, seed, mx::bfloat16, 0.15f));
+    LoraBypassMap fp8_bypasses;
+    apply_lora_tensors(w_fp8, lora_map, 1.0f, &fp8_bypasses);
+    apply_lora_tensors(w_dense, lora_map, 1.0f, nullptr);
+
+    const bool wq_unchanged = mx::array_equal(wq_before, w_fp8.get("blocks.0.attn.wq.weight")).item<bool>();
+    const Array out_fp8_lora = dit_forward_step(w_fp8, lat, txt, rope, 0.5f, loaded_cfg, &fp8_bypasses);
+    const Array out_dense_lora = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+    const float lora_diff = max_abs_diff_f32(out_fp8_lora, out_dense_lora);
+    const float lora_ref_mag = mx::max(mx::abs(mx::astype(out_dense_lora, mx::float32))).item<float>();
+    const float lora_effect = max_abs_diff_f32(out_fp8_lora, out_fp8);
+    check(wq_unchanged && fp8_bypasses.contains("blocks.0.attn.wq") &&
+              lora_effect > 0.5f && lora_diff <= std::max(0.125f, 1.5e-2f * lora_ref_mag),
+          "krea2_f8_e4m3_lora_routes_through_bypass_without_mutating_u8_weight");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -1999,6 +2212,7 @@ int main() {
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
     test_vf_krea2_run_stepped_parity_and_cancel();
+    test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

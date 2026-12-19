@@ -228,6 +228,7 @@ std::string canonicalize_dit_key(std::string_view raw_key) {
              std::string_view(".weight"),
              std::string_view(".bias"),
              std::string_view(".weight_scale"),
+             std::string_view(".weight_scale_inv"),
              std::string_view(".comfy_quant"),
          }) {
         if (ends_with(k, suffix)) {
@@ -486,12 +487,13 @@ void validate_dit_shapes_and_quant(Weights& w, DitConfig& cfg) {
     }
 
     vf::image_proj::prepare_convrot_weights(w);
+    vf::image_proj::prepare_fp8_weights(w);
     for (const auto& [name, tensor] : w.tensors) {
         if (!ends_with(name, ".weight")) {
             continue;
         }
         const auto dt = tensor.dtype();
-        if (dt != mx::int8 && dt != mx::bfloat16 && dt != mx::float32) {
+        if (dt != mx::int8 && dt != mx::uint8 && dt != mx::bfloat16 && dt != mx::float32) {
             throw std::runtime_error("Unsupported Krea 2 weight dtype for " + name);
         }
     }
@@ -678,7 +680,7 @@ Array linear_typed_shared(const Array& x,
                           const std::string& prefix,
                           const LoraBypassMap* loras) {
     const auto bypass = find_loras(loras, prefix);
-    if (vf::image_proj::is_int8_convrot_layer(w, prefix)) {
+    if (vf::image_proj::is_int8_convrot_layer(w, prefix) || vf::image_proj::is_fp8_layer(w, prefix)) {
         return vf::image_proj::linear_auto_shared(x, shared_qx, w, prefix, bypass);
     }
     const auto& wt = w.get(prefix + ".weight");
@@ -822,6 +824,16 @@ Weights materialize_streamed_block(const Weights& w, const DitLayerStream& strea
     for (const auto& [key, id] : w.validated_convrot_prefixes) {
         if (starts_with(key, prefix)) {
             lw.validated_convrot_prefixes.emplace(key, id);
+        }
+    }
+    for (const auto& [key, id] : w.validated_fp8_prefixes) {
+        if (starts_with(key, prefix)) {
+            lw.validated_fp8_prefixes.emplace(key, id);
+        }
+    }
+    for (const auto& [key, entry] : w.validated_fp8_scales) {
+        if (starts_with(key, prefix)) {
+            lw.validated_fp8_scales.emplace(key, entry);
         }
     }
     for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
@@ -1294,16 +1306,15 @@ int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activ
 
 int count_quantized_dit_layers(const Weights& w, int num_layers) {
     int count = 0;
+    auto is_quant = [&](const std::string& p) {
+        return vf::image_proj::is_int8_convrot_layer(w, p) || vf::image_proj::is_fp8_layer(w, p);
+    };
     for (int i = 0; i < num_layers; ++i) {
         const std::string b = "blocks." + std::to_string(i);
-        if (vf::image_proj::is_int8_convrot_layer(w, b + ".attn.wq") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".attn.wk") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".attn.wv") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".attn.gate") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".attn.wo") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".mlp.gate") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".mlp.up") ||
-            vf::image_proj::is_int8_convrot_layer(w, b + ".mlp.down")) {
+        if (is_quant(b + ".attn.wq") || is_quant(b + ".attn.wk") ||
+            is_quant(b + ".attn.wv") || is_quant(b + ".attn.gate") ||
+            is_quant(b + ".attn.wo") || is_quant(b + ".mlp.gate") ||
+            is_quant(b + ".mlp.up") || is_quant(b + ".mlp.down")) {
             ++count;
         }
     }
@@ -1375,13 +1386,16 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
                              DitConfig* cfg_out) {
     dit_out.tensors.clear();
     dit_out.validated_convrot_prefixes.clear();
+    dit_out.validated_fp8_prefixes.clear();
+    dit_out.validated_fp8_scales.clear();
     for (const auto& [raw_key, tensor] : raw_tensors) {
         std::string mapped = canonicalize_dit_key(raw_key);
         if (mapped.empty()) {
             throw std::runtime_error("Unknown Krea 2 DiT tensor key: " + raw_key);
         }
         Array val = tensor;
-        if (!ends_with(mapped, ".comfy_quant") && !ends_with(mapped, ".weight_scale")) {
+        if (!ends_with(mapped, ".comfy_quant") && !ends_with(mapped, ".weight_scale") &&
+            !ends_with(mapped, ".weight_scale_inv")) {
             val = ingest_tensor(std::move(val));
         }
         if (!dit_out.tensors.emplace(std::move(mapped), std::move(val)).second) {
@@ -1490,9 +1504,10 @@ void apply_lora_tensors(Weights& weights,
             const float alpha = entry.alpha.value_or(static_cast<float>(rank));
             const float coeff = scale * (alpha / static_cast<float>(rank));
 
-            if (vf::image_proj::is_int8_convrot_layer(weights, prefix)) {
+            if (vf::image_proj::is_int8_convrot_layer(weights, prefix) ||
+                vf::image_proj::is_fp8_layer(weights, prefix)) {
                 if (!bypass_out) {
-                    throw std::runtime_error("Krea 2 int8_convrot LoRA requires LoraBypassMap: " + prefix);
+                    throw std::runtime_error("Krea 2 quantized LoRA requires LoraBypassMap: " + prefix);
                 }
                 (*bypass_out)[prefix].emplace_back(down, up, coeff);
             } else {
