@@ -1,7 +1,32 @@
 //! Dock badge aggregation and app-bundle-guarded macOS system notifications.
 
+use std::sync::{Arc, Mutex};
+
 use vf_harness_proto::session::SessionStatus;
 use vf_web::app::{AwayMark, VfWebApp};
+
+static ACTIVATE_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Registers the callback invoked when a user clicks a macOS system notification.
+pub fn register_activate_callback(cb: Arc<dyn Fn() + Send + Sync>) {
+    if let Ok(mut guard) = ACTIVATE_CALLBACK.lock() {
+        *guard = Some(cb);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn invoke_activate_callback() -> bool {
+    let cb = ACTIVATE_CALLBACK
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(callback) = cb {
+        callback();
+        true
+    } else {
+        false
+    }
+}
 
 /// Computes the macOS Dock tile badge label from pending local items, waiting sessions, and
 /// background completion state.
@@ -202,24 +227,8 @@ mod macos {
                         msg_send![class!(NSApplication), sharedApplication];
                     if !ns_app.is_null() {
                         let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
-                        let windows: *mut AnyObject = msg_send![ns_app, windows];
-                        if !windows.is_null() {
-                            let count: usize = msg_send![windows, count];
-                            let nil_sender: *const AnyObject = ptr::null();
-                            for idx in 0..count {
-                                let win: *mut AnyObject =
-                                    msg_send![windows, objectAtIndex: idx];
-                                if win.is_null() {
-                                    continue;
-                                }
-                                let minimized: bool = msg_send![win, isMiniaturized];
-                                if minimized {
-                                    let _: () = msg_send![win, deminiaturize: nil_sender];
-                                }
-                                let _: () = msg_send![win, makeKeyAndOrderFront: nil_sender];
-                            }
-                        }
                     }
+                    let _ = super::invoke_activate_callback();
                     if !completion_handler.is_null() {
                         let header = &*(completion_handler.cast::<VoidCompletionBlockHeader>());
                         (header.invoke)(completion_handler);
@@ -416,13 +425,17 @@ pub fn post_away_notification(_title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use vf_gpui::theme::ThemeMode;
     use vf_harness_proto::session::{SessionStatus, SessionSummary};
     use vf_web::app::{AwayMark, VfWebApp};
 
     use super::{
         compute_dock_badge, count_pending_attention, has_valid_app_bundle,
-        is_valid_app_bundle_meta, post_away_notification, request_authorization,
+        invoke_activate_callback, is_valid_app_bundle_meta, post_away_notification,
+        register_activate_callback, request_authorization,
     };
 
     fn session_row(uid: &str, status: SessionStatus, archived: bool) -> SessionSummary {
@@ -544,5 +557,18 @@ mod tests {
         assert!(!has_valid_app_bundle());
         assert!(!request_authorization());
         assert!(!post_away_notification("Done"));
+    }
+
+    #[test]
+    fn activate_callback_registration_invokes_registered_handler() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        register_activate_callback(Arc::new(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(invoke_activate_callback());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(invoke_activate_callback());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

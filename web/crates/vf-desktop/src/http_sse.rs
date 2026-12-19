@@ -7,6 +7,9 @@ use std::time::Duration;
 
 const SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
@@ -544,14 +547,32 @@ fn write_http_request(
     stream.flush()
 }
 
-fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>), String> {
-    let mut status_line = String::new();
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let remaining = max_bytes.saturating_sub(*total_bytes);
+    let mut line = String::new();
     let n = reader
-        .read_line(&mut status_line)
-        .map_err(|err| format!("read status line: {err}"))?;
+        .take((remaining as u64).saturating_add(1))
+        .read_line(&mut line)
+        .map_err(|err| format!("read header line: {err}"))?;
     if n == 0 {
-        return Err("connection closed before HTTP status line".to_owned());
+        return Ok(None);
     }
+    *total_bytes = total_bytes.saturating_add(n);
+    if *total_bytes > max_bytes {
+        return Err(format!("response headers exceeded {max_bytes} byte limit"));
+    }
+    Ok(Some(line))
+}
+
+fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>), String> {
+    let mut total_bytes = 0usize;
+    let Some(status_line) = read_bounded_line(reader, &mut total_bytes, MAX_HEADER_BYTES)? else {
+        return Err("connection closed before HTTP status line".to_owned());
+    };
     let mut parts = status_line
         .trim_end_matches(['\r', '\n'])
         .split_whitespace();
@@ -565,24 +586,44 @@ fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, S
         .map_err(|_| format!("invalid HTTP status code: {status_line}"))?;
 
     let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        if reader
-            .read_line(&mut line)
-            .map_err(|err| format!("read header line: {err}"))?
-            == 0
-        {
-            break;
-        }
+    while let Some(line) = read_bounded_line(reader, &mut total_bytes, MAX_HEADER_BYTES)? {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
+            if headers.len() >= MAX_HEADER_COUNT {
+                return Err(format!(
+                    "response headers exceeded {MAX_HEADER_COUNT} header limit"
+                ));
+            }
             headers.push((name.trim().to_owned(), value.trim().to_owned()));
         }
     }
     Ok((status, headers))
+}
+
+fn parse_content_length(headers: &[(String, String)]) -> Result<Option<usize>, String> {
+    let mut parsed: Option<usize> = None;
+    for (name, raw) in headers {
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid Content-Length: {raw}"));
+        }
+        let len: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid Content-Length: {raw}"))?;
+        if let Some(prev) = parsed
+            && prev != len
+        {
+            return Err("conflicting Content-Length headers".to_owned());
+        }
+        parsed = Some(len);
+    }
+    Ok(parsed)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -601,13 +642,35 @@ fn read_bounded<R: Read>(reader: &mut R, limit: Option<usize>) -> io::Result<Vec
     let mut out = Vec::new();
     match limit {
         Some(max) => {
-            reader.take(max as u64).read_to_end(&mut out)?;
+            let cap = (max as u64).saturating_add(1);
+            reader.take(cap).read_to_end(&mut out)?;
+            if out.len() > max {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("response body exceeded {max} byte limit"),
+                ));
+            }
         }
         None => {
             reader.read_to_end(&mut out)?;
         }
     }
     Ok(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn append_bounded_chunk(
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: Option<usize>,
+) -> Result<(), String> {
+    if let Some(max) = max_bytes
+        && body.len().saturating_add(chunk.len()) > max
+    {
+        return Err(format!("response body exceeded {max} byte limit"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 fn http_request_plain(
@@ -631,24 +694,31 @@ fn http_request_plain(
 
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;
+    let limit = req.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
     let body = if req.method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
         Vec::new()
     } else if is_chunked(&headers) {
         let mut chunked = ChunkedReader::new(&mut reader);
-        read_bounded(&mut chunked, req.max_bytes)
+        read_bounded(&mut chunked, Some(limit))
             .map_err(|err| format!("read chunked body: {err}"))?
-    } else if let Some(len_str) = header_value(&headers, "content-length") {
-        let len: usize = len_str
-            .parse()
-            .map_err(|_| format!("invalid Content-Length: {len_str}"))?;
-        let want = req.max_bytes.map_or(len, |max| len.min(max));
-        let mut buf = vec![0u8; want];
-        reader
-            .read_exact(&mut buf)
+    } else if let Some(len) = parse_content_length(&headers)? {
+        if len > limit {
+            return Err(format!("response body exceeded {limit} byte limit"));
+        }
+        let mut buf = Vec::with_capacity(len.min(64 * 1024));
+        (&mut reader)
+            .take(len as u64)
+            .read_to_end(&mut buf)
             .map_err(|err| format!("read response body: {err}"))?;
+        if buf.len() != len {
+            return Err(format!(
+                "unexpected EOF reading response body: got {} of {len} bytes",
+                buf.len()
+            ));
+        }
         buf
     } else {
-        read_bounded(&mut reader, req.max_bytes)
+        read_bounded(&mut reader, Some(limit))
             .map_err(|err| format!("read response body: {err}"))?
     };
     Ok(HttpResponse {
@@ -874,8 +944,9 @@ mod macos_https {
     };
 
     use super::{
-        CancelHandle, HttpRequest, HttpResponse, SSE_READ_TIMEOUT, SseParser, SseStreamExit,
-        feed_utf8_bytes, header_value,
+        CancelHandle, DEFAULT_MAX_RESPONSE_BYTES, HttpRequest, HttpResponse, SSE_READ_TIMEOUT,
+        SseParser, SseStreamExit, append_bounded_chunk, feed_utf8_bytes, header_value,
+        parse_content_length,
     };
 
     #[repr(C)]
@@ -1013,7 +1084,14 @@ mod macos_https {
         body: Option<&[u8]>,
         timeout: Duration,
         cancel: Option<&CancelHandle>,
-    ) -> Result<(Retained<NSURLSession>, mpsc::Receiver<NativeChunk>), String> {
+    ) -> Result<
+        (
+            Retained<NSURLSession>,
+            Retained<NSURLSessionDataTask>,
+            mpsc::Receiver<NativeChunk>,
+        ),
+        String,
+    > {
         let url_str = NSString::from_str(url);
         let ns_url =
             NSURL::URLWithString(&url_str).ok_or_else(|| format!("invalid HTTPS URL: {url}"))?;
@@ -1059,12 +1137,12 @@ mod macos_https {
             }
         }
         task.resume();
-        Ok((session, rx))
+        Ok((session, task, rx))
     }
 
     pub fn https_request_native(req: &HttpRequest) -> Result<HttpResponse, String> {
         let timeout = req.timeout.unwrap_or(super::DEFAULT_HTTP_TIMEOUT);
-        let (session, rx) = start_task(
+        let (session, data_task, rx) = start_task(
             &req.url,
             &req.method,
             &req.headers,
@@ -1075,6 +1153,8 @@ mod macos_https {
         let mut status = 0u16;
         let mut headers = Vec::new();
         let mut body = Vec::new();
+        let mut overflowed = false;
+        let limit = req.max_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
         let res = loop {
             match rx.recv_timeout(timeout) {
                 Ok(NativeChunk::Head {
@@ -1083,18 +1163,31 @@ mod macos_https {
                 }) => {
                     status = s;
                     headers = h;
+                    match parse_content_length(&headers) {
+                        Ok(Some(len)) if len > limit => {
+                            overflowed = true;
+                            unsafe {
+                                let _: () = msg_send![&*data_task, cancel];
+                            }
+                            break Err(format!("response body exceeded {limit} byte limit"));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            overflowed = true;
+                            unsafe {
+                                let _: () = msg_send![&*data_task, cancel];
+                            }
+                            break Err(err);
+                        }
+                    }
                 }
                 Ok(NativeChunk::Data(chunk)) => {
-                    if let Some(max) = req.max_bytes {
-                        let rem = max.saturating_sub(body.len());
-                        if let Some(slice) = chunk.get(..chunk.len().min(rem)) {
-                            body.extend_from_slice(slice);
+                    if let Err(err) = append_bounded_chunk(&mut body, &chunk, Some(limit)) {
+                        overflowed = true;
+                        unsafe {
+                            let _: () = msg_send![&*data_task, cancel];
                         }
-                        if body.len() >= max {
-                            break Ok(());
-                        }
-                    } else {
-                        body.extend_from_slice(&chunk);
+                        break Err(err);
                     }
                 }
                 Ok(NativeChunk::Done(None)) => break Ok(()),
@@ -1102,6 +1195,11 @@ mod macos_https {
                 Err(_) => break Err("HTTPS request timed out".to_owned()),
             }
         };
+        if overflowed {
+            unsafe {
+                let _: () = msg_send![&*data_task, cancel];
+            }
+        }
         session.invalidateAndCancel();
         res?;
         Ok(HttpResponse {
@@ -1123,9 +1221,9 @@ mod macos_https {
         on_activity: &mut dyn FnMut(),
         on_event: &mut dyn FnMut(&str, &str),
     ) -> Result<SseStreamExit, String> {
-        let (session, rx) =
+        let (session, _task, rx) =
             match start_task(url, method, headers, body, SSE_READ_TIMEOUT, Some(cancel)) {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(_) if cancel.is_cancelled() => return Ok(SseStreamExit::Cancelled),
                 Err(err) => return Err(err),
             };
@@ -1232,7 +1330,7 @@ mod tests {
 
     use super::{
         CancelHandle, ChunkedReader, HttpRequest, ParsedUrl, Scheme, SseParser, SseStreamExit,
-        http_request, stream_sse,
+        append_bounded_chunk, http_request, read_bounded, stream_sse,
     };
 
     #[test]
@@ -1417,5 +1515,135 @@ mod tests {
         assert!(started_rx.recv().is_ok());
         cancel.cancel();
         assert_eq!(waiter.join().ok(), Some(true));
+    }
+
+    #[test]
+    fn read_bounded_and_append_chunk_reject_overflow_without_truncation() {
+        let exact = b"12345";
+        let mut cursor_exact = &exact[..];
+        let Ok(ok_bytes) = read_bounded(&mut cursor_exact, Some(5)) else {
+            panic!("exact limit should succeed");
+        };
+        assert_eq!(ok_bytes, b"12345");
+
+        let over = b"123456";
+        let mut cursor_over = &over[..];
+        let err = read_bounded(&mut cursor_over, Some(5));
+        assert!(err.is_err());
+
+        let mut buf = Vec::new();
+        assert!(append_bounded_chunk(&mut buf, b"123", Some(5)).is_ok());
+        assert!(append_bounded_chunk(&mut buf, b"45", Some(5)).is_ok());
+        assert_eq!(buf, b"12345");
+        assert!(append_bounded_chunk(&mut buf, b"6", Some(5)).is_err());
+    }
+
+    #[test]
+    fn http_request_rejects_content_length_and_chunked_bodies_exceeding_max_bytes() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind loopback");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("local addr");
+        };
+        let server = thread::spawn(move || {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello!",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n",
+            ];
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let make_req = || HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://{addr}/blob"),
+            headers: Vec::new(),
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: Some(5),
+        };
+
+        let Ok(r1) = http_request(&make_req()) else {
+            panic!("exact content-length should succeed");
+        };
+        assert_eq!(r1.body, b"hello");
+
+        let r2 = http_request(&make_req());
+        assert!(r2.is_err());
+
+        let Ok(r3) = http_request(&make_req()) else {
+            panic!("exact chunked body should succeed");
+        };
+        assert_eq!(r3.body, b"hello");
+
+        let r4 = http_request(&make_req());
+        assert!(r4.is_err());
+
+        assert!(server.join().is_ok());
+    }
+
+    #[test]
+    fn http_request_rejects_oversized_invalid_and_conflicting_content_length_without_oom() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind loopback");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("local addr");
+        };
+        let server = thread::spawn(move || {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+            ];
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let make_req = || HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://{addr}/blob"),
+            headers: Vec::new(),
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            max_bytes: None,
+        };
+
+        let r_huge = http_request(&make_req());
+        let Err(huge_err) = r_huge else {
+            panic!("huge Content-Length must fail without allocating");
+        };
+        assert!(
+            huge_err.contains("exceeded"),
+            "expected exceeded error, got {huge_err}"
+        );
+
+        let r_plus = http_request(&make_req());
+        assert!(r_plus.is_err(), "signed Content-Length must be rejected");
+
+        let r_conflict = http_request(&make_req());
+        assert!(
+            r_conflict.is_err(),
+            "conflicting Content-Length headers must be rejected"
+        );
+
+        assert!(server.join().is_ok());
     }
 }

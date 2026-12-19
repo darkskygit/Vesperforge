@@ -174,6 +174,71 @@ pub fn discover_active_serve(data_dir: &Path) -> Result<Option<ServeInfo>, Strin
     }
 }
 
+const DEFAULT_SYSTEM_PATH_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const PREFERRED_TOOL_PATH_DIRS: [&str; 3] =
+    ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"];
+
+/// Builds a deduplicated `PATH` for a spawned background daemon so Finder launches still find
+/// user and Homebrew developer tools alongside standard system directories.
+pub fn build_daemon_path(existing_path: Option<&str>, home: Option<&Path>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |dir: &str| {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && !entries.iter().any(|existing| existing == trimmed) {
+            entries.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(raw) = existing_path {
+        for dir in raw.split(':') {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && !DEFAULT_SYSTEM_PATH_DIRS.contains(&trimmed) {
+                push_unique(trimmed);
+            }
+        }
+    }
+
+    for dir in PREFERRED_TOOL_PATH_DIRS {
+        push_unique(dir);
+    }
+
+    if let Some(home_dir) = home.filter(|dir| !dir.as_os_str().is_empty()) {
+        for rel in [".vesperforge/bin", ".cargo/bin"] {
+            let joined = home_dir.join(rel);
+            if let Some(s) = joined.to_str() {
+                push_unique(s);
+            }
+        }
+    }
+
+    if let Some(raw) = existing_path {
+        for dir in raw.split(':') {
+            push_unique(dir);
+        }
+    }
+
+    for dir in DEFAULT_SYSTEM_PATH_DIRS {
+        push_unique(dir);
+    }
+
+    entries.join(":")
+}
+
+fn spawn_daemon_reaper(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("vf-daemon-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn reap_failed_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 pub fn locate_harness_binary() -> Result<PathBuf, String> {
     if let Some(explicit) = std::env::var_os("VESPERFORGE_HARNESS_BIN").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(explicit);
@@ -288,6 +353,7 @@ pub fn resolve_or_spawn_endpoint(cfg: &EndpointConfig) -> Result<ResolvedEndpoin
         env_token.as_deref(),
         Duration::from_secs(5),
     )?;
+    spawn_daemon_reaper(child);
     let bearer_token = crate::keychain::resolve_bearer_token(env_token, || {
         crate::keychain::load_bearer_token(&info.listen_url)
     });
@@ -340,16 +406,21 @@ fn wait_for_spawned_serve(
         }
         if let Ok(DaemonLockState::Active) = probe_daemon_lock(data_dir) {
             match read_serve_info(data_dir) {
-                Ok(info) => {
-                    if probe_http_ready(&info.listen_url, token)? {
-                        return Ok(info);
+                Ok(info) => match probe_http_ready(&info.listen_url, token) {
+                    Ok(true) => return Ok(info),
+                    Ok(false) => {
+                        last_err = format!("waiting for {} to answer /v1/models", info.listen_url);
                     }
-                    last_err = format!("waiting for {} to answer /v1/models", info.listen_url);
-                }
+                    Err(err) => {
+                        reap_failed_child(child);
+                        return Err(err);
+                    }
+                },
                 Err(err) => last_err = err,
             }
         }
         if Instant::now() >= deadline {
+            reap_failed_child(child);
             let tail = read_serve_log_tail(data_dir);
             return Err(format!(
                 "timed out waiting for harness daemon: {last_err}{}",
@@ -384,7 +455,9 @@ pub fn spawn_and_wait_service_daemon(
     probe_token: Option<&str>,
 ) -> Result<ServeInfo, String> {
     let mut child = spawn_detached_serve_with_options(bin, data_dir, listen_addr, extra_env)?;
-    wait_for_spawned_serve(&mut child, data_dir, probe_token, Duration::from_secs(5))
+    let info = wait_for_spawned_serve(&mut child, data_dir, probe_token, Duration::from_secs(5))?;
+    spawn_daemon_reaper(child);
+    Ok(info)
 }
 
 fn spawn_detached_serve(
@@ -421,6 +494,14 @@ fn spawn_detached_serve_with_options(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
+    if !extra_env.iter().any(|(k, _)| *k == "PATH") {
+        let existing = std::env::var("PATH").ok();
+        let home = user_home();
+        cmd.env(
+            "PATH",
+            build_daemon_path(existing.as_deref(), home.as_deref()),
+        );
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -453,12 +534,12 @@ fn open_private_append(path: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        DaemonLockState, ServeInfo, WRITE_LOCK_PROTOCOL, discover_active_serve, probe_daemon_lock,
-        read_serve_info, validate_connect_url,
+        DaemonLockState, ServeInfo, WRITE_LOCK_PROTOCOL, build_daemon_path, discover_active_serve,
+        probe_daemon_lock, read_serve_info, validate_connect_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -559,5 +640,54 @@ mod tests {
         drop(lock_file);
         assert_eq!(probe_daemon_lock(&dir).ok(), Some(DaemonLockState::Free));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_daemon_path_augments_minimal_finder_path_and_deduplicates() {
+        let home = Path::new("/Users/example");
+        let from_finder = build_daemon_path(Some("/usr/bin:/bin:/usr/sbin:/sbin"), Some(home));
+        let parts: Vec<&str> = from_finder.split(':').collect();
+        assert_eq!(
+            parts,
+            vec![
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/Users/example/.vesperforge/bin",
+                "/Users/example/.cargo/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]
+        );
+
+        let with_custom = build_daemon_path(
+            Some("/custom/bin:/opt/homebrew/bin:/usr/bin:/custom/bin"),
+            Some(home),
+        );
+        let custom_parts: Vec<&str> = with_custom.split(':').collect();
+        assert_eq!(custom_parts.first().copied(), Some("/custom/bin"));
+        assert_eq!(
+            custom_parts
+                .iter()
+                .filter(|dir| **dir == "/opt/homebrew/bin")
+                .count(),
+            1
+        );
+        assert_eq!(
+            custom_parts
+                .iter()
+                .filter(|dir| **dir == "/custom/bin")
+                .count(),
+            1
+        );
+        assert!(custom_parts.contains(&"/Users/example/.vesperforge/bin"));
+        assert!(custom_parts.contains(&"/Users/example/.cargo/bin"));
+        assert!(custom_parts.contains(&"/sbin"));
+
+        let without_env = build_daemon_path(None, None);
+        assert!(without_env.contains("/opt/homebrew/bin"));
+        assert!(without_env.contains("/usr/bin"));
     }
 }

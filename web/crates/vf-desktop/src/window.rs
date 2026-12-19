@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,9 +89,14 @@ impl ActiveTransport {
         }
     }
 
-    fn boot_if_live(&mut self, app: &mut VfWebApp, target: Option<BootTarget>) {
+    fn boot_if_live(
+        &mut self,
+        app: &mut VfWebApp,
+        default_cwd: Option<&str>,
+        target: Option<BootTarget>,
+    ) {
         if let Self::Live(live) = self {
-            live.boot_with_target(app, None, target);
+            live.boot_with_target(app, default_cwd, target);
         }
     }
 
@@ -202,6 +207,19 @@ impl ActiveTransport {
             Self::Live(live) => live.has_loaded_image(hash, full),
         }
     }
+}
+
+/// Resolves the initial workspace directory from the process working directory, returning `None`
+/// for the root path `/` used by Finder launches so the harness falls back to its default workspace.
+pub fn resolve_initial_cwd(current_dir: Option<&Path>) -> Option<String> {
+    let dir = current_dir?;
+    if dir == Path::new("/") || dir.as_os_str().is_empty() {
+        return None;
+    }
+    dir.to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "/")
+        .map(ToOwned::to_owned)
 }
 
 /// Action taken when a window receives a close request or clean `Cmd+W`.
@@ -1424,6 +1442,7 @@ impl WindowSession {
 
 struct DesktopApp {
     cfg: WindowConfig,
+    initial_cwd: Option<String>,
     resolved_endpoint: Option<ResolvedEndpoint>,
     current_bearer_token: Option<String>,
     ui_state: SharedUiState,
@@ -1437,6 +1456,7 @@ struct DesktopApp {
     shortcut_dedup: ShortcutDedup,
     windows: HashMap<WindowId, WindowSession>,
     window_order: WindowOrder<WindowId>,
+    has_shut_down: bool,
     fatal_error: Option<String>,
 }
 
@@ -1487,8 +1507,10 @@ impl DesktopApp {
             saved_notify_away = saved.notify_when_away;
         }
 
+        let initial_cwd = resolve_initial_cwd(std::env::current_dir().ok().as_deref());
         Ok(Self {
             cfg,
+            initial_cwd,
             resolved_endpoint,
             current_bearer_token,
             ui_state,
@@ -1502,8 +1524,21 @@ impl DesktopApp {
             shortcut_dedup: ShortcutDedup::default(),
             windows: HashMap::new(),
             window_order: WindowOrder::default(),
+            has_shut_down: false,
             fatal_error: None,
         })
+    }
+
+    fn shutdown_all_windows(&mut self) {
+        if self.has_shut_down {
+            return;
+        }
+        self.has_shut_down = true;
+        for win in self.windows.values_mut() {
+            win.transport.flush_and_shutdown(&mut win.app);
+        }
+        notifications::set_dock_badge(None);
+        self.last_dock_badge = None;
     }
 
     fn active_window_id(&self) -> Option<WindowId> {
@@ -1817,6 +1852,11 @@ impl DesktopApp {
             self._menu_handle = Some(macos_menu::install_main_menu(Arc::new(move |action| {
                 let _ = menu_proxy.send_event(DesktopEvent::MenuAction(action));
             })));
+            let notify_proxy = self.proxy.clone();
+            notifications::register_activate_callback(Arc::new(move || {
+                let _ =
+                    notify_proxy.send_event(DesktopEvent::MenuAction(DesktopAction::ShowWindow));
+            }));
             if self.notify_when_away {
                 let _ = notifications::request_authorization();
             }
@@ -1837,7 +1877,9 @@ impl DesktopApp {
             }
         }
 
-        session.transport.boot_if_live(&mut session.app, target);
+        session
+            .transport
+            .boot_if_live(&mut session.app, self.initial_cwd.as_deref(), target);
         session.window.focus_window();
         self.windows.insert(window_id, session);
         self.window_order.touch(window_id);
@@ -1894,11 +1936,7 @@ impl DesktopApp {
         self.shortcut_dedup.record(action, now_inst);
 
         if action == DesktopAction::Quit {
-            for win in self.windows.values_mut() {
-                win.transport.flush_and_shutdown(&mut win.app);
-            }
-            notifications::set_dock_badge(None);
-            self.last_dock_badge = None;
+            self.shutdown_all_windows();
             event_loop.exit();
             return;
         }
@@ -2585,6 +2623,10 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shutdown_all_windows();
+    }
 }
 
 fn process_cpu_time_ms() -> f64 {
@@ -2692,6 +2734,7 @@ fn apply_clock_offset(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use vf_gpui::input::CursorKind;
@@ -2703,8 +2746,20 @@ mod tests {
         AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, FrameSchedule, ScheduleAction, WindowBadgeEntry,
         WindowOrder, aggregate_multi_window_dock_badge, cascade_window_position,
         classify_window_close, cursor_icon, format_window_title, next_app_visibility_event,
-        next_multi_window_deadline, parse_window_config, should_post_away_notification,
+        next_multi_window_deadline, parse_window_config, resolve_initial_cwd,
+        should_post_away_notification,
     };
+
+    #[test]
+    fn resolve_initial_cwd_ignores_root_and_preserves_project_directory() {
+        assert_eq!(resolve_initial_cwd(None), None);
+        assert_eq!(resolve_initial_cwd(Some(Path::new("/"))), None);
+        assert_eq!(resolve_initial_cwd(Some(Path::new(""))), None);
+        assert_eq!(
+            resolve_initial_cwd(Some(Path::new("/Users/example/proj"))),
+            Some("/Users/example/proj".to_owned())
+        );
+    }
 
     #[test]
     fn should_post_away_notification_suppresses_focused_session_and_deduplicates_within_2s() {

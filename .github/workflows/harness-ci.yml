@@ -9,6 +9,7 @@ on:
       - 'web/**'
       - 'tools/capture_visual_fixtures.mjs'
       - 'tools/harness_*'
+      - 'tools/package-macos-app.sh'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -21,6 +22,7 @@ on:
       - 'web/**'
       - 'tools/capture_visual_fixtures.mjs'
       - 'tools/harness_*'
+      - 'tools/package-macos-app.sh'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -105,7 +107,7 @@ jobs:
           else
             echo "macos=false" >> "$GITHUB_OUTPUT"
           fi
-          if matches '^(web/crates/vf-desktop/|web/crates/vf-gpui/|web/crates/vf-web/|crates/vf-harness-proto/|web/Cargo\.(toml|lock)$|web/assets/theme-tokens\.json$|\.github/workflows/harness-ci\.yml$)'; then
+          if matches '^(web/crates/vf-desktop/|web/crates/vf-gpui/|web/crates/vf-web/|crates/vf-harness-proto/|web/Cargo\.(toml|lock)$|web/assets/theme-tokens\.json$|\.github/workflows/harness-ci\.yml$|tools/package-macos-app\.sh$)'; then
             echo "desktop=true" >> "$GITHUB_OUTPUT"
           else
             echo "desktop=false" >> "$GITHUB_OUTPUT"
@@ -134,7 +136,11 @@ jobs:
 
       - name: Install Rust and the Wasm target
         run: |
-          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          if [[ "${{ needs.changes.outputs.web_browser == 'true' || github.event_name == 'workflow_dispatch' }}" == "true" ]]; then
+            rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
+          else
+            rustup toolchain install stable --profile minimal --component rustfmt
+          fi
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
@@ -143,6 +149,9 @@ jobs:
             . -> target
             web -> web/target
           shared-key: harness
+
+      - name: Check desktop crate formatting
+        run: cargo fmt --manifest-path web/Cargo.toml -p vf-desktop -- --check
 
       - name: Test the harness architecture
         if: needs.changes.outputs.harness != 'true' || (inputs.suite != '' && inputs.suite != 'all' && inputs.suite != 'rust')
@@ -153,6 +162,8 @@ jobs:
         env:
           VF_REQUIRE_OS_SANDBOX: '1'
           TEST_HARNESS: ${{ needs.changes.outputs.harness }}
+          TEST_DESKTOP: ${{ needs.changes.outputs.desktop }}
+          TEST_WEB_BROWSER: ${{ needs.changes.outputs.web_browser == 'true' || github.event_name == 'workflow_dispatch' }}
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfr.XXXXXX)"
@@ -161,8 +172,16 @@ jobs:
             if [[ "$TEST_HARNESS" == "true" ]]; then
               cargo test -p vf-harness-proto -p vf-harness --locked
             fi
-            cargo test --manifest-path web/Cargo.toml --workspace --locked
-            cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+            if [[ "$TEST_WEB_BROWSER" == "true" || "$TEST_HARNESS" == "true" || "$TEST_DESKTOP" != "true" ]]; then
+              cargo test --manifest-path web/Cargo.toml --workspace --locked
+              cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+              if [[ "$TEST_DESKTOP" == "true" ]]; then
+                cargo test --manifest-path web/Cargo.toml -p vf-desktop --features visual-fixture --locked
+              fi
+            else
+              cargo test --manifest-path web/Cargo.toml -p vf-desktop --locked
+              cargo test --manifest-path web/Cargo.toml -p vf-desktop --features visual-fixture --locked
+            fi
           ); done
 
       - name: Test the browser event transport
