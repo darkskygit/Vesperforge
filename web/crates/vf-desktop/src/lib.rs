@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod color;
+pub mod deep_link;
 #[cfg(feature = "visual-fixture")]
 pub mod demo_assets;
 pub mod editor;

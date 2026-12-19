@@ -8,6 +8,8 @@ use vf_web::app::{AwayMark, VfWebApp};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::CursorIcon;
 
+use crate::deep_link::DeepLink;
+
 pub(super) const CASCADE_STEP_LOGICAL: f64 = 24.0;
 pub(super) const CASCADE_WRAP_MARGIN_LOGICAL: f64 = 48.0;
 pub const AWAY_NOTIFY_DEDUP_WINDOW: Duration = Duration::from_secs(2);
@@ -86,6 +88,105 @@ impl<Id: Copy + PartialEq> WindowOrder<Id> {
     /// Returns whether no windows are tracked.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+}
+
+/// Summary of one window's active target for MRU deep link window matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowDeepLinkSummary<'a> {
+    pub active_session_uid: Option<&'a str>,
+    pub active_team_id: Option<i64>,
+    pub workspace_root: Option<&'a str>,
+}
+
+/// Dispatch decision for a raw deep link URL before app activation or window routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeepLinkDispatchDecision {
+    SilentDrop(String),
+    ActivateAndToast(String),
+    Route(DeepLink),
+}
+
+/// Verifies that `path` exists as a directory, canonicalizes symlinks, and rejects root `/`.
+pub fn resolve_existing_dir(path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|_| format!("Directory does not exist: {path}"))?;
+    if !meta.is_dir() {
+        return Err(format!("Directory does not exist: {path}"));
+    }
+    let canon =
+        std::fs::canonicalize(path).map_err(|_| format!("Cannot resolve directory: {path}"))?;
+    if canon.parent().is_none() {
+        return Err("Workspace directory cannot be root '/'".to_owned());
+    }
+    canon
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Workspace path is not valid UTF-8".to_owned())
+}
+
+/// Validates a raw deep link URL and canonicalizes any target directory path.
+/// Malformed or disallowed URLs return `SilentDrop` so untrusted callers cannot steal focus.
+pub fn classify_raw_deep_link(raw: &str) -> DeepLinkDispatchDecision {
+    let mut link = match crate::deep_link::parse_deep_link(raw) {
+        Ok(link) => link,
+        Err(err) => return DeepLinkDispatchDecision::SilentDrop(err),
+    };
+    match &mut link {
+        DeepLink::OpenWorkspace { path, .. }
+        | DeepLink::NewSession {
+            path: Some(path), ..
+        } => match resolve_existing_dir(path) {
+            Ok(canon) => *path = canon,
+            Err(err) => return DeepLinkDispatchDecision::ActivateAndToast(err),
+        },
+        DeepLink::Session { .. }
+        | DeepLink::Team { .. }
+        | DeepLink::NewSession { path: None, .. } => {}
+    }
+    DeepLinkDispatchDecision::Route(link)
+}
+
+/// Picks the most-recently-used existing window that already shows `link`.
+/// Returns `None` when `link` requests a new window or creates a new session.
+pub fn match_existing_window_for_deep_link<'a, Id: Copy>(
+    order_mru: impl IntoIterator<Item = Id>,
+    candidates: impl Fn(Id) -> Option<WindowDeepLinkSummary<'a>>,
+    link: &DeepLink,
+) -> Option<Id> {
+    match link {
+        DeepLink::Session {
+            uid,
+            new_window: false,
+            ..
+        } => order_mru.into_iter().find(|&id| {
+            candidates(id).is_some_and(|s| {
+                s.active_team_id.is_none() && s.active_session_uid == Some(uid.as_str())
+            })
+        }),
+        DeepLink::Team {
+            team_id,
+            new_window: false,
+        } => order_mru
+            .into_iter()
+            .find(|&id| candidates(id).is_some_and(|s| s.active_team_id == Some(*team_id))),
+        DeepLink::OpenWorkspace {
+            path,
+            new_window: false,
+        } => order_mru.into_iter().find(|&id| {
+            candidates(id).is_some_and(|s| {
+                s.active_team_id.is_none() && s.workspace_root == Some(path.as_str())
+            })
+        }),
+        DeepLink::Session {
+            new_window: true, ..
+        }
+        | DeepLink::Team {
+            new_window: true, ..
+        }
+        | DeepLink::OpenWorkspace {
+            new_window: true, ..
+        }
+        | DeepLink::NewSession { .. } => None,
     }
 }
 

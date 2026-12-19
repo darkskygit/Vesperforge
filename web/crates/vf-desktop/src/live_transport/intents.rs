@@ -199,7 +199,7 @@ impl LiveTransport {
         );
     }
 
-    fn open_new_session(
+    pub(super) fn open_new_session(
         &mut self,
         g: u64,
         cwd: String,

@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use vf_web::app::UiEvent;
+use vf_web::state::ToastTone;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -35,12 +36,24 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             DesktopEvent::MenuAction(action) => {
                 self.execute_desktop_action(event_loop, None, action, false);
             }
+            DesktopEvent::OpenUrlsPending => {
+                self.drain_pending_urls(event_loop);
+            }
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.windows.is_empty() {
-            let _ = self.spawn_window(event_loop, None);
+            let (initial_target, boot_err) = self.consume_initial_boot_target();
+            if let Some(win_id) = self.spawn_window(event_loop, initial_target)
+                && let Some(err) = boot_err
+                && let Some(win) = self.windows.get_mut(&win_id)
+            {
+                win.push_toast(&err, ToastTone::Danger);
+            }
+            if self.has_pending_urls() {
+                self.drain_pending_urls(event_loop);
+            }
             return;
         }
         if !self.any_visible_window()

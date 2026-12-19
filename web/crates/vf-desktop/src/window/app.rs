@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use objc2::runtime::AnyObject;
@@ -12,7 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use vf_gpui::input::CursorKind;
 use vf_gpui::theme::ThemeMode;
 use vf_web::app::{UiEvent, VfWebApp};
-use vf_web::state::{ClientIntent, InputModality};
+use vf_web::state::{ClientIntent, InputModality, ToastTone};
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -20,11 +20,14 @@ use winit::window::{Theme, Window, WindowId};
 
 use crate::clipboard;
 use crate::core_text::CoreTextMeasurer;
+use crate::deep_link::{DeepLink, MAX_PENDING_DEEP_LINKS};
 use crate::endpoint::{EndpointConfig, ResolvedEndpoint, resolve_or_spawn_endpoint};
 use crate::ime::TextInputHost;
 use crate::keychain;
 use crate::live_transport::{BootTarget, LiveTransport, TransportEvent};
-use crate::macos_menu::{self, DesktopAction, EditAction, MenuHandle, ShortcutDedup};
+use crate::macos_menu::{
+    self, DesktopAction, EditAction, MenuHandle, ShortcutDedup, UrlEventHandle,
+};
 use crate::metal_ctx::MetalContext;
 use crate::notifications;
 use crate::renderer::MetalRenderer;
@@ -32,8 +35,9 @@ use crate::storage::{SharedUiState, ui_state_path_for_data_dir};
 use crate::transport::NoopIntentSink;
 
 use super::policy::{
-    ClickTracker, ClosePolicy, WindowBadgeEntry, WindowOrder, aggregate_multi_window_dock_badge,
-    cascade_window_position, classify_window_close, resolve_initial_cwd,
+    ClickTracker, ClosePolicy, DeepLinkDispatchDecision, WindowBadgeEntry, WindowOrder,
+    aggregate_multi_window_dock_badge, cascade_window_position, classify_raw_deep_link,
+    classify_window_close, match_existing_window_for_deep_link, resolve_initial_cwd,
     should_post_away_notification,
 };
 use super::session::WindowSession;
@@ -47,6 +51,8 @@ pub(super) struct DesktopApp {
     pub(super) ui_state: SharedUiState,
     pub(super) proxy: EventLoopProxy<DesktopEvent>,
     pub(super) _menu_handle: Option<MenuHandle>,
+    pub(super) pending_urls: Arc<Mutex<VecDeque<String>>>,
+    pub(super) _url_handle: Option<UrlEventHandle>,
     pub(super) metal_ctx: Rc<MetalContext>,
     pub(super) saved_font_scale: f32,
     pub(super) notify_when_away: bool,
@@ -109,6 +115,29 @@ impl DesktopApp {
             saved_notify_away = saved.notify_when_away;
         }
 
+        let pending_urls = Arc::new(Mutex::new(VecDeque::new()));
+        let mut url_handle = None;
+        if cfg.demo.is_none() {
+            if let Ok(mut q) = pending_urls.lock() {
+                for url in cfg.open_urls.iter().take(MAX_PENDING_DEEP_LINKS) {
+                    q.push_back(url.clone());
+                }
+            }
+            let url_queue = Arc::clone(&pending_urls);
+            let url_proxy = proxy.clone();
+            url_handle = Some(macos_menu::install_apple_url_handler(Arc::new(
+                move |url| {
+                    if let Ok(mut q) = url_queue.lock() {
+                        if q.len() >= MAX_PENDING_DEEP_LINKS {
+                            q.pop_front();
+                        }
+                        q.push_back(url);
+                    }
+                    let _ = url_proxy.send_event(DesktopEvent::OpenUrlsPending);
+                },
+            )));
+        }
+
         let initial_cwd = resolve_initial_cwd(std::env::current_dir().ok().as_deref());
         Ok(Self {
             cfg,
@@ -118,6 +147,8 @@ impl DesktopApp {
             ui_state,
             proxy,
             _menu_handle: None,
+            pending_urls,
+            _url_handle: url_handle,
             metal_ctx,
             saved_font_scale,
             notify_when_away: saved_notify_away,
@@ -720,5 +751,190 @@ impl DesktopApp {
         }
         self.drain_window_cross_effects(window_id);
         self.sync_dock_badge();
+    }
+
+    pub(super) fn has_pending_urls(&self) -> bool {
+        self.pending_urls.lock().is_ok_and(|q| !q.is_empty())
+    }
+
+    fn active_window_workspace_root(&self) -> Option<String> {
+        self.active_window_id()
+            .and_then(|id| self.windows.get(&id))
+            .and_then(WindowSession::workspace_root_owned)
+    }
+
+    fn deep_link_to_boot_target(&self, link: DeepLink) -> BootTarget {
+        match link {
+            DeepLink::Session { uid, branch, .. } => BootTarget::Branch {
+                session: uid,
+                branch,
+            },
+            DeepLink::Team { team_id, .. } => BootTarget::Team { team_id },
+            DeepLink::OpenWorkspace { path, .. } => BootTarget::NewSession {
+                cwd: path,
+                worktree: false,
+            },
+            DeepLink::NewSession { path, worktree, .. } => {
+                let cwd = path
+                    .or_else(|| self.active_window_workspace_root())
+                    .or_else(|| self.initial_cwd.clone())
+                    .unwrap_or_else(|| ".".to_owned());
+                BootTarget::NewSession { cwd, worktree }
+            }
+        }
+    }
+
+    /// Consumes queued URLs on cold start until the first valid boot target is found.
+    pub(super) fn consume_initial_boot_target(&mut self) -> (Option<BootTarget>, Option<String>) {
+        if self.resolved_endpoint.is_none() {
+            if let Ok(mut q) = self.pending_urls.lock() {
+                q.clear();
+            }
+            return (None, None);
+        }
+        let mut last_err = None;
+        loop {
+            let next_raw = self
+                .pending_urls
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front());
+            let Some(raw) = next_raw else {
+                return (None, last_err);
+            };
+            match classify_raw_deep_link(&raw) {
+                DeepLinkDispatchDecision::SilentDrop(err) => {
+                    eprintln!("vf-desktop: ignored deep link: {err}");
+                }
+                DeepLinkDispatchDecision::ActivateAndToast(err) => {
+                    eprintln!("vf-desktop: {err}");
+                    last_err = Some(err);
+                }
+                DeepLinkDispatchDecision::Route(link) => {
+                    return (Some(self.deep_link_to_boot_target(link)), last_err);
+                }
+            }
+        }
+    }
+
+    /// Drains queued `vesperforge://` URLs on hot launch and routes them across windows.
+    pub(super) fn drain_pending_urls(&mut self, event_loop: &ActiveEventLoop) {
+        let urls: Vec<String> = self
+            .pending_urls
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if urls.is_empty() {
+            return;
+        }
+        if self.resolved_endpoint.is_none() {
+            eprintln!(
+                "vf-desktop: ignored {} deep link(s) in demo mode",
+                urls.len()
+            );
+            return;
+        }
+
+        let mut activated = false;
+
+        for raw in urls {
+            let link = match classify_raw_deep_link(&raw) {
+                DeepLinkDispatchDecision::SilentDrop(err) => {
+                    eprintln!("vf-desktop: ignored deep link: {err}");
+                    continue;
+                }
+                DeepLinkDispatchDecision::ActivateAndToast(err) => {
+                    if !activated {
+                        macos_menu::activate_app_ignoring_other_apps();
+                        activated = true;
+                    }
+                    eprintln!("vf-desktop: {err}");
+                    self.push_deep_link_error_toast(event_loop, &err);
+                    continue;
+                }
+                DeepLinkDispatchDecision::Route(link) => {
+                    if !activated {
+                        macos_menu::activate_app_ignoring_other_apps();
+                        activated = true;
+                    }
+                    link
+                }
+            };
+
+            let matched = match_existing_window_for_deep_link(
+                self.window_order.iter_mru(),
+                |id| self.windows.get(&id).map(WindowSession::deep_link_summary),
+                &link,
+            );
+            if let Some(id) = matched {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.show_window(true);
+                    if let DeepLink::Session {
+                        ref uid,
+                        ref branch,
+                        ..
+                    } = link
+                        && win.active_branch_id_str() != Some(branch.as_str())
+                    {
+                        win.open_deep_link_branch(uid, branch);
+                    }
+                }
+                self.window_order.touch(id);
+                self.drain_window_cross_effects(id);
+                self.sync_dock_badge();
+                continue;
+            }
+
+            if link.requests_new_window() || self.windows.is_empty() {
+                let target = self.deep_link_to_boot_target(link);
+                let _ = self.spawn_window(event_loop, Some(target));
+                continue;
+            }
+
+            let Some(active_id) = self.active_window_id() else {
+                continue;
+            };
+            let fallback_cwd = self.initial_cwd.clone();
+            if let Some(win) = self.windows.get_mut(&active_id) {
+                win.show_window(true);
+                match link {
+                    DeepLink::Session { uid, branch, .. } => {
+                        win.open_deep_link_branch(&uid, &branch);
+                    }
+                    DeepLink::Team { team_id, .. } => {
+                        win.open_deep_link_team(team_id);
+                    }
+                    DeepLink::OpenWorkspace { path, .. } => {
+                        win.open_deep_link_new_session(path, false);
+                    }
+                    DeepLink::NewSession { path, worktree, .. } => {
+                        let cwd = path
+                            .or_else(|| win.workspace_root_owned())
+                            .or(fallback_cwd)
+                            .unwrap_or_else(|| ".".to_owned());
+                        win.open_deep_link_new_session(cwd, worktree);
+                    }
+                }
+            }
+            self.window_order.touch(active_id);
+            self.drain_window_cross_effects(active_id);
+            self.sync_dock_badge();
+        }
+    }
+
+    fn push_deep_link_error_toast(&mut self, event_loop: &ActiveEventLoop, msg: &str) {
+        let target_id = self
+            .active_window_id()
+            .or_else(|| self.spawn_window(event_loop, None));
+        if let Some(id) = target_id {
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.show_window(true);
+                win.push_toast(msg, ToastTone::Danger);
+            }
+            self.window_order.touch(id);
+            self.drain_window_cross_effects(id);
+            self.sync_dock_badge();
+        }
     }
 }

@@ -25,8 +25,9 @@ use crate::live_transport::{BootTarget, HostEffect, MAX_BLOB_BYTES, PendingUploa
 use crate::renderer::MetalRenderer;
 
 use super::policy::{
-    ClickTracker, FrameSchedule, ScheduleAction, WindowBadgeEntry, apply_clock_offset, cursor_icon,
-    format_window_title, next_app_visibility_event, percent_encode,
+    ClickTracker, FrameSchedule, ScheduleAction, WindowBadgeEntry, WindowDeepLinkSummary,
+    apply_clock_offset, cursor_icon, format_window_title, next_app_visibility_event,
+    percent_encode,
 };
 use super::{ActiveTransport, CrossWindowEffect};
 
@@ -503,6 +504,66 @@ impl WindowSession {
 
     pub(super) fn badge_entry(&self) -> WindowBadgeEntry {
         WindowBadgeEntry::from_app(&self.app, self.window_focused)
+    }
+
+    pub(super) fn deep_link_summary(&self) -> WindowDeepLinkSummary<'_> {
+        let active_team_id = self.app.active_team_id();
+        let active_session_uid = self
+            .app
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.uid.as_str())
+            .filter(|u| !u.is_empty());
+        let workspace_root = self
+            .app
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.workspace_root.as_str())
+            .filter(|p| !p.is_empty());
+        WindowDeepLinkSummary {
+            active_session_uid,
+            active_team_id,
+            workspace_root,
+        }
+    }
+
+    pub(super) fn active_branch_id_str(&self) -> Option<&str> {
+        self.app.state.active_branch_id()
+    }
+
+    pub(super) fn workspace_root_owned(&self) -> Option<String> {
+        self.app
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.workspace_root.as_str())
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub(super) fn open_deep_link_branch(&mut self, uid: &str, branch: &str) {
+        self.transport.flush_drafts(&mut self.app, true);
+        self.transport.open_branch(&mut self.app, uid, branch);
+        self.dirty = true;
+    }
+
+    pub(super) fn open_deep_link_team(&mut self, team_id: i64) {
+        self.transport.flush_drafts(&mut self.app, true);
+        self.transport.open_team(&mut self.app, team_id);
+        self.dirty = true;
+    }
+
+    pub(super) fn open_deep_link_new_session(&mut self, cwd: String, worktree: bool) {
+        self.transport.flush_drafts(&mut self.app, true);
+        let intent = if worktree {
+            ClientIntent::NewWorktreeSession { cwd }
+        } else {
+            ClientIntent::NewSession { cwd }
+        };
+        self.execute_intents(vec![intent]);
+        self.dirty = true;
     }
 
     pub(super) fn init_demo_if_requested(

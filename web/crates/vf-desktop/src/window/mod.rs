@@ -29,6 +29,7 @@ pub use policy::*;
 enum DesktopEvent {
     Transport(WindowId, TransportEvent),
     MenuAction(DesktopAction),
+    OpenUrlsPending,
 }
 
 /// Process-wide effects bubbled up from a single `WindowSession` to `DesktopApp`.
@@ -110,6 +111,18 @@ impl ActiveTransport {
     fn flush_drafts(&mut self, app: &mut VfWebApp, force: bool) {
         if let Self::Live(live) = self {
             live.flush_drafts(app, force);
+        }
+    }
+
+    fn open_branch(&mut self, app: &mut VfWebApp, sid: &str, bid: &str) {
+        if let Self::Live(live) = self {
+            live.open_branch(app, sid, bid);
+        }
+    }
+
+    fn open_team(&mut self, app: &mut VfWebApp, team_id: i64) {
+        if let Self::Live(live) = self {
+            live.open_team(app, team_id);
         }
     }
 
@@ -201,6 +214,7 @@ struct WindowConfig {
     width: u32,
     height: u32,
     size_explicit: bool,
+    open_urls: Vec<String>,
 }
 
 fn parse_size(raw: &str) -> Result<(u32, u32), String> {
@@ -226,6 +240,7 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
         width: 1440,
         height: 900,
         size_explicit: false,
+        open_urls: Vec::new(),
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -286,6 +301,20 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
                 cfg.height = h;
                 cfg.size_explicit = true;
             }
+            Some("--open-url") => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing URL after --open-url".to_owned())?;
+                crate::deep_link::parse_deep_link(raw)?;
+                if cfg.open_urls.len() >= crate::deep_link::MAX_PENDING_DEEP_LINKS {
+                    return Err(format!(
+                        "too many --open-url arguments (max {})",
+                        crate::deep_link::MAX_PENDING_DEEP_LINKS
+                    ));
+                }
+                cfg.open_urls.push(raw.clone());
+            }
             Some(other) => return Err(format!("unknown argument: {other}")),
             None => {}
         }
@@ -294,6 +323,9 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
     #[cfg(not(feature = "visual-fixture"))]
     if cfg.demo.is_some() {
         return Err("--demo requires the visual-fixture feature".to_owned());
+    }
+    if cfg.demo.is_some() && !cfg.open_urls.is_empty() {
+        return Err("--open-url cannot be combined with --demo".to_owned());
     }
     Ok(cfg)
 }

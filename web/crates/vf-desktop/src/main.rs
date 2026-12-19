@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!(
-                "Usage: vf-desktop [--connect URL] [--data-dir PATH] [--token-env VAR] [--theme light|dark|system] [--size WxH] [--demo <scene>]\n\
+                "Usage: vf-desktop [--connect URL] [--data-dir PATH] [--token-env VAR] [--theme light|dark|system] [--size WxH] [--demo <scene>] [--open-url <vesperforge://...>]\n\
                  \x20      vf-desktop --version\n\
                  \x20      vf-desktop --check-idle-cpu [secs]\n\
                  \x20      vf-desktop --bench-scenes <a,b> [--size WxH] [--dpr N] [--theme light|dark] [--warmup N] [--frames N] [--out FILE]\n\

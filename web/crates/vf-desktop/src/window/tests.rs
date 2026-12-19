@@ -7,11 +7,14 @@ use vf_web::app::{AwayMark, VfWebApp};
 use winit::window::CursorIcon;
 
 use super::{
-    AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, FrameSchedule, ScheduleAction, WindowBadgeEntry,
-    WindowOrder, aggregate_multi_window_dock_badge, cascade_window_position, classify_window_close,
-    cursor_icon, format_window_title, next_app_visibility_event, next_multi_window_deadline,
-    parse_window_config, resolve_initial_cwd, should_post_away_notification,
+    AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, DeepLinkDispatchDecision, FrameSchedule, ScheduleAction,
+    WindowBadgeEntry, WindowDeepLinkSummary, WindowOrder, aggregate_multi_window_dock_badge,
+    cascade_window_position, classify_raw_deep_link, classify_window_close, cursor_icon,
+    format_window_title, match_existing_window_for_deep_link, next_app_visibility_event,
+    next_multi_window_deadline, parse_window_config, resolve_existing_dir, resolve_initial_cwd,
+    should_post_away_notification,
 };
+use crate::deep_link::{DeepLink, MAX_PENDING_DEEP_LINKS};
 
 #[test]
 fn resolve_initial_cwd_ignores_root_and_preserves_project_directory() {
@@ -296,6 +299,207 @@ fn parse_window_config_supports_connect_data_dir_and_rejects_plaintext_token() {
         .map(ToOwned::to_owned)
         .collect();
     assert!(parse_window_config(&bad).is_err());
+}
+
+#[test]
+fn parse_window_config_validates_open_url_and_rejects_demo_combination() {
+    let args: Vec<String> = [
+        "--open-url",
+        "vesperforge://session/s1?branch=feat",
+        "--open-url",
+        "vesperforge://team/7?window=new",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    let Ok(cfg) = parse_window_config(&args) else {
+        panic!("valid --open-url arguments should parse");
+    };
+    assert_eq!(cfg.open_urls.len(), 2);
+
+    let bad_url: Vec<String> = ["--open-url", "vesperforge://session/s1?token=evil"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(parse_window_config(&bad_url).is_err());
+
+    let missing_url: Vec<String> = ["--open-url"].into_iter().map(ToOwned::to_owned).collect();
+    assert!(parse_window_config(&missing_url).is_err());
+
+    let with_demo: Vec<String> = ["--demo", "active", "--open-url", "vesperforge://session/s1"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(parse_window_config(&with_demo).is_err());
+
+    let mut too_many = Vec::new();
+    for _ in 0..=MAX_PENDING_DEEP_LINKS {
+        too_many.push("--open-url".to_owned());
+        too_many.push("vesperforge://new".to_owned());
+    }
+    assert!(parse_window_config(&too_many).is_err());
+}
+
+#[test]
+fn deep_link_window_matching_respects_mru_and_new_window_overrides() {
+    let mut order = WindowOrder::default();
+    order.touch(1u64);
+    order.touch(2u64);
+    order.touch(3u64);
+
+    let summary = |id: u64| -> Option<WindowDeepLinkSummary<'static>> {
+        match id {
+            1 => Some(WindowDeepLinkSummary {
+                active_session_uid: Some("s1"),
+                active_team_id: None,
+                workspace_root: Some("/Users/dev/repo-a"),
+            }),
+            2 => Some(WindowDeepLinkSummary {
+                active_session_uid: Some("s1"),
+                active_team_id: Some(9),
+                workspace_root: Some("/Users/dev/repo-a"),
+            }),
+            3 => Some(WindowDeepLinkSummary {
+                active_session_uid: Some("s1"),
+                active_team_id: None,
+                workspace_root: Some("/Users/dev/repo-b"),
+            }),
+            _ => None,
+        }
+    };
+
+    // Session matches most-recently-used non-team window viewing s1 (window 3 over window 1).
+    let link_s1 = DeepLink::Session {
+        uid: "s1".to_owned(),
+        branch: "main".to_owned(),
+        new_window: false,
+    };
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_s1),
+        Some(3)
+    );
+
+    // Touching window 1 makes it win MRU selection.
+    order.touch(1);
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_s1),
+        Some(1)
+    );
+
+    // Team matches window 2 by active_team_id.
+    let link_team = DeepLink::Team {
+        team_id: 9,
+        new_window: false,
+    };
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_team),
+        Some(2)
+    );
+
+    // OpenWorkspace ignores team window 2 and matches non-team window 1.
+    let link_ws = DeepLink::OpenWorkspace {
+        path: "/Users/dev/repo-a".to_owned(),
+        new_window: false,
+    };
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_ws),
+        Some(1)
+    );
+
+    // window=new and NewSession always return None to force a new window or fresh session.
+    let link_new_win = DeepLink::Session {
+        uid: "s1".to_owned(),
+        branch: "main".to_owned(),
+        new_window: true,
+    };
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_new_win),
+        None
+    );
+
+    let link_new_session = DeepLink::NewSession {
+        path: Some("/Users/dev/repo-a".to_owned()),
+        worktree: false,
+        new_window: false,
+    };
+    assert_eq!(
+        match_existing_window_for_deep_link(order.iter_mru(), summary, &link_new_session),
+        None
+    );
+}
+
+#[test]
+fn classify_raw_deep_link_silently_drops_untrusted_and_toasts_missing_dir() {
+    assert!(matches!(
+        classify_raw_deep_link("vesperforge://session/abc?token=evil"),
+        DeepLinkDispatchDecision::SilentDrop(_)
+    ));
+    assert!(matches!(
+        classify_raw_deep_link("https://example.com/session/abc"),
+        DeepLinkDispatchDecision::SilentDrop(_)
+    ));
+    assert!(matches!(
+        classify_raw_deep_link("vesperforge://open?path=/nonexistent-vf-m2-3a-dir-xyz"),
+        DeepLinkDispatchDecision::ActivateAndToast(_)
+    ));
+}
+
+#[test]
+fn resolve_existing_dir_canonicalizes_symlinks_for_mru_match_and_rejects_root_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("vf-deeplink-canon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dir = base.join("real-repo");
+    let link_dir = base.join("link-repo");
+    let root_link = base.join("link-root");
+    assert!(std::fs::create_dir_all(&real_dir).is_ok());
+    assert!(symlink(&real_dir, &link_dir).is_ok());
+    assert!(symlink("/", &root_link).is_ok());
+
+    let Ok(canon_real) = std::fs::canonicalize(&real_dir) else {
+        let _ = std::fs::remove_dir_all(&base);
+        panic!("canonicalize real_dir failed");
+    };
+    let canon_real_str = canon_real.to_string_lossy().into_owned();
+    let link_str = link_dir.to_string_lossy().into_owned();
+    let root_link_str = root_link.to_string_lossy().into_owned();
+
+    let decision = classify_raw_deep_link(&format!("vesperforge://open?path={link_str}"));
+    let DeepLinkDispatchDecision::Route(link) = decision else {
+        let _ = std::fs::remove_dir_all(&base);
+        panic!("expected canonicalized Route, got {decision:?}");
+    };
+    assert_eq!(
+        link,
+        DeepLink::OpenWorkspace {
+            path: canon_real_str.clone(),
+            new_window: false,
+        }
+    );
+
+    let mut order = WindowOrder::default();
+    order.touch(10u64);
+    let matched = match_existing_window_for_deep_link(
+        order.iter_mru(),
+        |id| {
+            (id == 10).then_some(WindowDeepLinkSummary {
+                active_session_uid: Some("s1"),
+                active_team_id: None,
+                workspace_root: Some(canon_real_str.as_str()),
+            })
+        },
+        &link,
+    );
+    assert_eq!(matched, Some(10));
+
+    assert!(resolve_existing_dir(&root_link_str).is_err());
+    assert!(matches!(
+        classify_raw_deep_link(&format!("vesperforge://open?path={root_link_str}")),
+        DeepLinkDispatchDecision::ActivateAndToast(_)
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

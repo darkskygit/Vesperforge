@@ -122,6 +122,7 @@ pub fn classify_navigate_url(url: &str, auth_required: bool) -> NavigateAction {
 pub enum BootTarget {
     Branch { session: String, branch: String },
     Team { team_id: i64 },
+    NewSession { cwd: String, worktree: bool },
 }
 
 /// Native desktop side effect produced by `LiveTransport` for the window shell to execute.
@@ -860,6 +861,18 @@ impl LiveTransport {
             Some(BootTarget::Team { team_id }) => {
                 self.open_team(app, team_id);
                 let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+                return;
+            }
+            Some(BootTarget::NewSession { cwd, worktree }) => {
+                if cwd != "." {
+                    self.default_cwd = Some(cwd.clone());
+                }
+                self.address_generation = self.address_generation.saturating_add(1);
+                let g = self.address_generation;
+                self.open_new_session(g, cwd, worktree, None, false, None);
                 self.fetch_model_catalog(g, None);
                 self.fetch_global_settings(g);
                 self.fetch_session_list(g, false);

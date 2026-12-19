@@ -348,6 +348,9 @@ mod macos {
     const MOD_COMMAND: usize = 1 << 20;
     const K_CORE_EVENT_CLASS: u32 = 0x6165_7674;
     const K_AE_REOPEN_APPLICATION: u32 = 0x7261_7070;
+    const K_INTERNET_EVENT_CLASS: u32 = 0x4755_524c;
+    const K_AE_GET_URL: u32 = 0x4755_524c;
+    const KEY_DIRECT_OBJECT: u32 = 0x2d2d_2d2d;
 
     struct MenuTargetIvars {
         callback: Arc<dyn Fn(DesktopAction) + Send + Sync>,
@@ -757,10 +760,118 @@ mod macos {
             }
         })
     }
+
+    struct AppleUrlTargetIvars {
+        on_url: Arc<dyn Fn(String) + Send + Sync>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "VfAppleUrlTarget"]
+        #[ivars = AppleUrlTargetIvars]
+        struct VfAppleUrlTarget;
+
+        unsafe impl NSObjectProtocol for VfAppleUrlTarget {}
+
+        impl VfAppleUrlTarget {
+            #[unsafe(method(handleGetUrlAppleEvent:withReplyEvent:))]
+            fn handle_get_url_apple_event(&self, event: *mut AnyObject, _reply: *mut AnyObject) {
+                if event.is_null() {
+                    return;
+                }
+                autoreleasepool(|_| unsafe {
+                    let desc: Option<Retained<AnyObject>> =
+                        msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT];
+                    let Some(desc) = desc else {
+                        return;
+                    };
+                    let ns_str: Option<Retained<NSString>> = msg_send![&*desc, stringValue];
+                    if let Some(ns_str) = ns_str {
+                        let utf16_len: usize = msg_send![&*ns_str, length];
+                        if utf16_len == 0 {
+                            return;
+                        }
+                        if utf16_len > crate::deep_link::MAX_DEEP_LINK_LEN + 64 {
+                            eprintln!(
+                                "vf-desktop: ignored oversized AppleEvent URL ({utf16_len} UTF-16 units)"
+                            );
+                            return;
+                        }
+                        let url = ns_str.to_string();
+                        if !url.is_empty() {
+                            (self.ivars().on_url)(url);
+                        }
+                    }
+                });
+            }
+        }
+    );
+
+    impl VfAppleUrlTarget {
+        fn new(on_url: Arc<dyn Fn(String) + Send + Sync>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(AppleUrlTargetIvars { on_url });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Retains the native Objective-C AppleEvent URL target for the lifetime of the desktop app.
+    pub struct UrlEventHandle {
+        _target: Retained<VfAppleUrlTarget>,
+    }
+
+    impl Drop for UrlEventHandle {
+        fn drop(&mut self) {
+            autoreleasepool(|_| unsafe {
+                let ae_mgr: *mut AnyObject =
+                    msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                if !ae_mgr.is_null() {
+                    let _: () = msg_send![
+                        ae_mgr,
+                        removeEventHandlerForEventClass: K_INTERNET_EVENT_CLASS,
+                        andEventID: K_AE_GET_URL
+                    ];
+                }
+            });
+        }
+    }
+
+    /// Registers the macOS `'GURL'` AppleEvent handler for `vesperforge://` deep links.
+    pub fn install_apple_url_handler(on_url: Arc<dyn Fn(String) + Send + Sync>) -> UrlEventHandle {
+        autoreleasepool(|_| {
+            let target = VfAppleUrlTarget::new(on_url);
+            unsafe {
+                let ae_mgr: *mut AnyObject =
+                    msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                if !ae_mgr.is_null() {
+                    let _: () = msg_send![
+                        ae_mgr,
+                        setEventHandler: &*target,
+                        andSelector: sel!(handleGetUrlAppleEvent:withReplyEvent:),
+                        forEventClass: K_INTERNET_EVENT_CLASS,
+                        andEventID: K_AE_GET_URL
+                    ];
+                }
+            }
+            UrlEventHandle { _target: target }
+        })
+    }
+
+    /// Activates the desktop application in the foreground across other apps.
+    pub fn activate_app_ignoring_other_apps() {
+        autoreleasepool(|_| unsafe {
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{MenuHandle, install_main_menu};
+pub use macos::{
+    MenuHandle, UrlEventHandle, activate_app_ignoring_other_apps, install_apple_url_handler,
+    install_main_menu,
+};
 
 #[cfg(test)]
 mod tests {

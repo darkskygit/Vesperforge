@@ -8,12 +8,15 @@ BINARY=""
 HARNESS_BIN=""
 OUT_DIR="$REPO_ROOT/target/Vesperforge.app"
 VERSION=""
+MAKE_DMG=0
+DMG_OUT=""
+DMG_OUT_SET=0
 
 usage() {
     cat <<'EOF'
-Usage: tools/package-macos-app.sh [--binary PATH] [--harness-bin PATH] [--out DIR] [--version VER]
+Usage: tools/package-macos-app.sh [--binary PATH] [--harness-bin PATH] [--out DIR] [--version VER] [--dmg] [--dmg-out PATH]
 
-Assembles an unsigned macOS Vesperforge.app bundle with a valid Info.plist.
+Assembles an unsigned macOS Vesperforge.app bundle with a valid Info.plist and optionally packs an unsigned UDZO DMG.
 EOF
 }
 
@@ -37,6 +40,17 @@ while [ "$#" -gt 0 ]; do
         --version)
             [ "$#" -ge 2 ] || { echo "missing value after --version" >&2; exit 2; }
             VERSION="$2"
+            shift 2
+            ;;
+        --dmg)
+            MAKE_DMG=1
+            shift
+            ;;
+        --dmg-out)
+            [ "$#" -ge 2 ] || { echo "missing value after --dmg-out" >&2; exit 2; }
+            MAKE_DMG=1
+            DMG_OUT="$2"
+            DMG_OUT_SET=1
             shift 2
             ;;
         -h|--help)
@@ -69,6 +83,25 @@ if [[ "$OUT_TRIMMED" != *.app ]] || [ "$OUT_BASE" = ".app" ] || [ -z "$OUT_TRIMM
     exit 2
 fi
 OUT_DIR="$OUT_TRIMMED"
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    if [ "$DMG_OUT_SET" -eq 0 ]; then
+        DMG_OUT="${OUT_DIR%.app}.dmg"
+    fi
+    if [ -z "$DMG_OUT" ] || [[ "$DMG_OUT" == */ ]] || [ -d "$DMG_OUT" ]; then
+        echo "refusing invalid --dmg-out path: $DMG_OUT" >&2
+        exit 2
+    fi
+    DMG_BASE="$(basename "$DMG_OUT")"
+    if [[ "$DMG_OUT" != *.dmg ]] || [ "$DMG_BASE" = ".dmg" ]; then
+        echo "refusing --dmg-out path that is not a named .dmg file: $DMG_OUT" >&2
+        exit 2
+    fi
+    if ! command -v hdiutil >/dev/null 2>&1; then
+        echo "hdiutil is required to build a DMG" >&2
+        exit 1
+    fi
+fi
 
 if [ -z "$BINARY" ]; then
     cargo build --manifest-path "$REPO_ROOT/web/Cargo.toml" --profile desktop-release -p vf-desktop --locked
@@ -120,6 +153,19 @@ cat > "$PLIST_PATH" <<EOF
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>dev.vesperforge.desktop.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>vesperforge</string>
+            </array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>26.2</string>
     <key>NSHighResolutionCapable</key>
@@ -133,3 +179,16 @@ if command -v plutil >/dev/null 2>&1; then
 fi
 
 echo "packaged $OUT_DIR (version $VERSION)"
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    mkdir -p "$(dirname "$DMG_OUT")"
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vf-dmg.XXXXXX")"
+    TMP_DMG="${DMG_OUT}.tmp.$$.dmg"
+    trap 'rm -rf "$STAGE_DIR" "$TMP_DMG"' EXIT
+    cp -R "$OUT_DIR" "$STAGE_DIR/$(basename "$OUT_DIR")"
+    ln -s /Applications "$STAGE_DIR/Applications"
+    hdiutil create -volname "Vesperforge" -srcfolder "$STAGE_DIR" -ov -format UDZO "$TMP_DMG" >/dev/null
+    hdiutil verify "$TMP_DMG" >/dev/null
+    mv -f "$TMP_DMG" "$DMG_OUT"
+    echo "packaged $DMG_OUT (version $VERSION)"
+fi
