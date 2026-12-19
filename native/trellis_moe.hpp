@@ -130,44 +130,23 @@ inline Array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<Array
     return finish(tr, partial, rotated[1], routes, spec.centre, dn, true);
 }
 
-inline constexpr auto tg_tile_header = R"metal(
-template <int W, int STEP, int FINE>
-struct TgTile {
-    const threadgroup uint* words;
-
-    inline uint packet_word(int g, int w) const {
-        constexpr int GW = W / 4;
-        const int ordered = w < 4 ? 4 * g + w : 16 + g * (GW - 4) + w - 4;
-        return words[ordered];
-    }
-
-    inline uint coarse(int w) const {
-        constexpr int CW = STEP / 2;
-        return packet_word(w / CW, FINE * 2 + w % CW);
-    }
-
-    inline uint fine(int w) const {
-        constexpr int FW = FINE == 0 ? 1 : FINE * 2;
-        return packet_word(w / FW, w % FW);
-    }
-
-    inline uchar4 quad(int q) const {
-        return decode_quad<STEP, FINE>(*this, q);
-    }
-};
-)metal";
-
 inline constexpr auto decode_union_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
-    constexpr int S = K / XG;
-    constexpr int W4 = W / 4;
-    constexpr int H_TILE = 8;
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int GROUPS = ROT / XG;
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
 
     const uint u = threadgroup_position_in_grid.y;
     uint count = 0u;
     uint expert = 0u;
     size_t hits_base = 0u;
-    if constexpr (COMPACT) {
+    if constexpr (SINGLE_ROW) {
+        count = 1u;
+        expert = route_hits[u];
+        hits_base = size_t(u);
+    } else if constexpr (COMPACT) {
         const size_t base = size_t(u) * 3u;
         count = table[base];
         if (count == 0u) return;
@@ -181,147 +160,376 @@ inline constexpr auto decode_union_source = R"metal(
         hits_base = base + 2u;
     }
     auto get_hit = [&](uint h) -> uint {
+        if constexpr (SINGLE_ROW) return uint(hits_base);
         if constexpr (COMPACT) return route_hits[hits_base + h];
         return table[hits_base + h];
     };
 
     const int tid = int(thread_position_in_threadgroup.x);
-    const int nt = tid / 16;
-    const int lane16 = tid % 16;
-    const int tg_n = int(threadgroup_position_in_grid.x) * 128;
-    const int n = tg_n + tid;
-    const int split = int(threadgroup_position_in_grid.z);
-    const int first = split * XG;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int col = int(threadgroup_position_in_grid.x) * BN;
+    const int sg_nt_base = (col / 16) + int(sg) * 2;
     const device uint* bank = w + size_t(expert) * (size_t(N / 16) * (K / 16) * W);
+    const auto expert_rs = rs + size_t(expert) * N;
+    const auto expert_isign = isign + size_t(expert) * SIGN_STRIDE;
+    const auto expert_osign = osign + size_t(expert) * (N / 32);
 
-    threadgroup uint tile_words[8][W];
+    const int kc_load = int(lane) & 3;
+    const int grp_load = (int(lane) >> 2) & 3;
+    const int nt_load = int(lane) >> 4;
+    const device uint4* wrow_load =
+        (const device uint4*)bank + size_t(sg_nt_base + nt_load) * (K / 16) * (W / 4);
+    const int n_write_base = nt_load * 16 + grp_load * 4;
+    const int n_local = int(lane);
+    const int rb = 4 * int(lane);
 
-    auto run_fixed = [&](uint h0, uint n_hits) {
-        auto run_exact = [&](auto h_tag) {
-            constexpr uint H = decltype(h_tag)::value;
-            uint hits[H];
-            uint xrows[H];
+    union alignas(16) DecodeUnionStage {
+        uchar4 b[4][4][4][32];
+        float rot_tmp[ROT];
+        float epilogue[H_TILE][128];
+    };
+    threadgroup DecodeUnionStage stage;
+    threadgroup half xh_blk[H_TILE][ROT];
+    threadgroup float xsum_blk[H_TILE][GROUPS];
+
+    auto rotate_block = [&](uint h_idx, uint src_row, int first_rot) {
+        constexpr int VPL = ROT / 128;
+        constexpr int Q = ROT / 4;
+        const auto in = x + size_t(src_row) * (DN ? 2 * K : K) + first_rot;
+        auto read_in = [&](int i) -> float {
+            if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
+            return float(in[i]);
+        };
+        if (tid < GROUPS) {
+            float v[GROUPS];
             #pragma unroll
-            for (uint h = 0u; h < H; ++h) {
-                hits[h] = get_hit(h0 + h);
-                xrows[h] = SHARED_X ? (hits[h] / uint(TOPK)) : hits[h];
+            for (int i = 0; i < GROUPS; ++i) {
+                v[i] = with_sign(read_in(i * XG), expert_isign, first_rot + i * XG);
             }
-            float acc[H] = {};
-            for (int c = first; c < first + XG; c += 16) {
-                const auto tile = open_tile<K, W, STEP, FINE>(bank, (tg_n + nt * 16) / 16, c / 16);
-                if (lane16 < W4) {
-                    const uint4 v = *(const device uint4*)(tile.base + size_t(lane16 * tile.stride) * 4);
-                    threadgroup uint* dst = tile_words[nt] + lane16 * 4;
-                    dst[0] = v.x;
-                    dst[1] = v.y;
-                    dst[2] = v.z;
-                    dst[3] = v.w;
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                const TgTile<W, STEP, FINE> tg_tile{tile_words[nt]};
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const uchar4 bytes = tg_tile.quad(lane16 * 4 + q);
-                    const float4 b = float4(as_type<half4>(ushort4(bytes)));
-                    #pragma unroll
-                    for (uint h = 0u; h < H; ++h) {
-                        const auto p = xh + size_t(xrows[h]) * K + c + 4 * q;
-                        acc[h] = fma(float(p[0]), b[0], acc[h]);
-                        acc[h] = fma(float(p[1]), b[1], acc[h]);
-                        acc[h] = fma(float(p[2]), b[2], acc[h]);
-                        acc[h] = fma(float(p[3]), b[3], acc[h]);
+            for (int bh = 1; bh < GROUPS; bh *= 2) {
+                for (int j = 0; j < GROUPS; j += 2 * bh) {
+                    for (int i = j; i < j + bh; ++i) {
+                        const float a = v[i], b = v[i + bh];
+                        v[i] = a + b;
+                        v[i + bh] = a - b;
                     }
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
+            xsum_blk[h_idx][tid] = float(XG) * v[tid];
+        }
+        if constexpr (SINGLE_ROW || VPL <= 4) {
+            float u[VPL];
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const int idx = tid * VPL + r;
+                u[r] = with_sign(read_in(idx), expert_isign, first_rot + idx);
+            }
+            #pragma unroll
+            for (int bh = 1; bh < VPL; bh <<= 1) {
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    if ((r & bh) == 0) {
+                        const float a = u[r], b = u[r + bh];
+                        u[r] = a + b;
+                        u[r + bh] = a - b;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint dl = 1u; dl < 32u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    const float peer = simd_shuffle_xor(u[r], dl);
+                    u[r] = up ? (peer - u[r]) : (u[r] + peer);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                stage.rot_tmp[tid * VPL + r] = u[r];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int m = tid; m < Q; m += 128) {
+                const float o0 = stage.rot_tmp[m];
+                const float o1 = stage.rot_tmp[m + Q];
+                const float o2 = stage.rot_tmp[m + 2 * Q];
+                const float o3 = stage.rot_tmp[m + 3 * Q];
+                const float t0 = o0 + o1, t1 = o0 - o1;
+                const float t2 = o2 + o3, t3 = o2 - o3;
+                xh_blk[h_idx][m] = half((t0 + t2) / 64.0f);
+                xh_blk[h_idx][m + Q] = half((t1 + t3) / 64.0f);
+                xh_blk[h_idx][m + 2 * Q] = half((t0 - t2) / 64.0f);
+                xh_blk[h_idx][m + 3 * Q] = half((t1 - t3) / 64.0f);
+            }
+        } else {
+            for (int i = tid; i < ROT; i += 128) {
+                stage.rot_tmp[i] = with_sign(read_in(i), expert_isign, first_rot + i);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int bh = 1; bh < ROT; bh *= 2) {
+                for (int p = tid; p < ROT / 2; p += 128) {
+                    const int i = (p / bh) * (2 * bh) + p % bh;
+                    const float a = stage.rot_tmp[i], b = stage.rot_tmp[i + bh];
+                    stage.rot_tmp[i] = a + b;
+                    stage.rot_tmp[i + bh] = a - b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int i = tid; i < ROT; i += 128) {
+                xh_blk[h_idx][i] = half(stage.rot_tmp[i] / 64.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+
+    auto run_exact = [&](uint h0, auto h_tag) {
+        constexpr uint H = decltype(h_tag)::value;
+        uint hits[H];
+        uint src_rows[H];
+        float total[H];
+        #pragma unroll
+        for (uint h = 0u; h < H; ++h) {
+            hits[h] = get_hit(h0 + h);
+            src_rows[h] = DN ? hits[h] : (hits[h] / uint(TOPK));
+            total[h] = 0.0f;
+        }
+        auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow_load, kc_load, grp_load);
+        for (int first_rot = 0; first_rot < K; first_rot += ROT) {
+            if (first_rot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint h = 0u; h < H; ++h) {
-                const float offset = centre * xsum[size_t(xrows[h]) * S + split];
-                partial[(size_t(hits[h]) * S + split) * N + n] = acc[h] * (64.0f * 16777216.0f) - offset;
+                rotate_block(h, src_rows[h], first_rot);
             }
-        };
-        if (n_hits == 1u) {
-            run_exact(metal::integral_constant<uint, 1u>{});
-        } else if (n_hits == 2u) {
-            run_exact(metal::integral_constant<uint, 2u>{});
-        } else if (n_hits == 3u) {
-            run_exact(metal::integral_constant<uint, 3u>{});
-        } else if (n_hits == 4u) {
-            run_exact(metal::integral_constant<uint, 4u>{});
-        } else {
-            uint hits[H_TILE];
-            uint xrows[H_TILE];
             #pragma unroll
-            for (uint h = 0u; h < uint(H_TILE); ++h) {
-                const uint idx = h < n_hits ? h : 0u;
-                hits[h] = get_hit(h0 + idx);
-                xrows[h] = SHARED_X ? (hits[h] / uint(TOPK)) : hits[h];
-            }
-            float acc[H_TILE] = {};
-            for (int c = first; c < first + XG; c += 16) {
-                const auto tile = open_tile<K, W, STEP, FINE>(bank, (tg_n + nt * 16) / 16, c / 16);
-                if (lane16 < W4) {
-                    const uint4 v = *(const device uint4*)(tile.base + size_t(lane16 * tile.stride) * 4);
-                    threadgroup uint* dst = tile_words[nt] + lane16 * 4;
-                    dst[0] = v.x;
-                    dst[1] = v.y;
-                    dst[2] = v.z;
-                    dst[3] = v.w;
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                const TgTile<W, STEP, FINE> tg_tile{tile_words[nt]};
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const uchar4 bytes = tg_tile.quad(lane16 * 4 + q);
-                    const float4 b = float4(as_type<half4>(ushort4(bytes)));
+            for (int g = 0; g < GROUPS; ++g) {
+                float acc[H] = {};
+                const int first = first_rot + g * XG;
+                for (int c = first; c < first + XG; c += BK) {
                     #pragma unroll
-                    for (uint h = 0u; h < uint(H_TILE); ++h) {
-                        if (h < n_hits) {
-                            const auto p = xh + size_t(xrows[h]) * K + c + 4 * q;
-                            acc[h] = fma(float(p[0]), b[0], acc[h]);
-                            acc[h] = fma(float(p[1]), b[1], acc[h]);
-                            acc[h] = fma(float(p[2]), b[2], acc[h]);
-                            acc[h] = fma(float(p[3]), b[3], acc[h]);
+                    for (int rl = 0; rl < 4; ++rl) {
+                        const int n_col = (n_write_base + rl) ^ kc_load;
+                        #pragma unroll
+                        for (int kq = 0; kq < 4; ++kq) {
+                            stage.b[sg][kc_load][kq][n_col] = decode_quad<STEP, FINE>(words, rl * 4 + kq);
                         }
                     }
+                    const int next_c = c + BK;
+                    if (next_c < K) {
+                        words = trellis_load_row_group<K, W, STEP, FINE>(wrow_load, next_c / 16 + kc_load, grp_load);
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    const int k_blk = c - first_rot;
+                    #pragma unroll
+                    for (int kc = 0; kc < 4; ++kc) {
+                        const int col_sw = n_local ^ kc;
+                        #pragma unroll
+                        for (int kq = 0; kq < 4; ++kq) {
+                            const float4 bv = float4(as_type<half4>(ushort4(stage.b[sg][kc][kq][col_sw])));
+                            const int k_off = k_blk + kc * 16 + kq * 4;
+                            #pragma unroll
+                            for (uint h = 0u; h < H; ++h) {
+                                const half4 xv = *(const threadgroup half4*)(xh_blk[h] + k_off);
+                                acc[h] = fma(float(xv[0]), bv[0], acc[h]);
+                                acc[h] = fma(float(xv[1]), bv[1], acc[h]);
+                                acc[h] = fma(float(xv[2]), bv[2], acc[h]);
+                                acc[h] = fma(float(xv[3]), bv[3], acc[h]);
+                            }
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint h = 0u; h < H; ++h) {
+                    const float offset = centre * xsum_blk[h][g];
+                    total[h] += acc[h] * (64.0f * 16777216.0f) - offset;
+                }
             }
-            #pragma unroll
-            for (uint h = 0u; h < uint(H_TILE); ++h) {
-                if (h < n_hits) {
-                    const float offset = centre * xsum[size_t(xrows[h]) * S + split];
-                    partial[(size_t(hits[h]) * S + split) * N + n] = acc[h] * (64.0f * 16777216.0f) - offset;
-                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint h = 0u; h < H; ++h) {
+            stage.epilogue[h][tid] = total[h];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = sg; h < H; h += 4u) {
+            float zz[4];
+            trellis_exact_fwht128_row(stage.epilogue[h], expert_rs, rs_scale, expert_osign, col, lane, zz);
+            const uint hit = hits[h];
+            if constexpr (DN) {
+                const float rw = route_w[hit];
+                device bfloat* dst = (device bfloat*)y + size_t(hit) * N + col + rb;
+                dst[0] = bfloat(zz[0] * rw);
+                dst[1] = bfloat(zz[1] * rw);
+                dst[2] = bfloat(zz[2] * rw);
+                dst[3] = bfloat(zz[3] * rw);
+            } else {
+                device float* dst = (device float*)y + size_t(hit) * N + col + rb;
+                dst[0] = zz[0];
+                dst[1] = zz[1];
+                dst[2] = zz[2];
+                dst[3] = zz[3];
             }
         }
     };
 
-    for (uint h0 = 0u; h0 < count; h0 += uint(H_TILE)) {
-        run_fixed(h0, min(count - h0, uint(H_TILE)));
+    if constexpr (SINGLE_ROW) {
+        run_exact(0u, metal::integral_constant<uint, 1u>{});
+    } else if constexpr (H_TILE <= 4) {
+        for (uint h0 = 0u; h0 < count; h0 += uint(H_TILE)) {
+            if (h0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint n_hits = min(count - h0, uint(H_TILE));
+            if (n_hits == 1u) {
+                run_exact(h0, metal::integral_constant<uint, 1u>{});
+            } else if (n_hits == 2u) {
+                run_exact(h0, metal::integral_constant<uint, 2u>{});
+            } else if (n_hits == 3u) {
+                run_exact(h0, metal::integral_constant<uint, 3u>{});
+            } else {
+                run_exact(h0, metal::integral_constant<uint, 4u>{});
+            }
+        }
+    } else {
+        auto run_general = [&](uint h0, uint n_hits) {
+            uint hits[H_TILE];
+            uint src_rows[H_TILE];
+            float total[H_TILE];
+            #pragma unroll
+            for (uint h = 0u; h < uint(H_TILE); ++h) {
+                const uint idx = h < n_hits ? h : 0u;
+                hits[h] = get_hit(h0 + idx);
+                src_rows[h] = DN ? hits[h] : (hits[h] / uint(TOPK));
+                total[h] = 0.0f;
+            }
+            auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow_load, kc_load, grp_load);
+            for (int first_rot = 0; first_rot < K; first_rot += ROT) {
+                if (first_rot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint h = 0u; h < n_hits; ++h) {
+                    rotate_block(h, src_rows[h], first_rot);
+                }
+                #pragma unroll
+                for (int g = 0; g < GROUPS; ++g) {
+                    float acc[H_TILE] = {};
+                    const int first = first_rot + g * XG;
+                    for (int c = first; c < first + XG; c += BK) {
+                        #pragma unroll
+                        for (int rl = 0; rl < 4; ++rl) {
+                            const int n_col = (n_write_base + rl) ^ kc_load;
+                            #pragma unroll
+                            for (int kq = 0; kq < 4; ++kq) {
+                                stage.b[sg][kc_load][kq][n_col] = decode_quad<STEP, FINE>(words, rl * 4 + kq);
+                            }
+                        }
+                        const int next_c = c + BK;
+                        if (next_c < K) {
+                            words = trellis_load_row_group<K, W, STEP, FINE>(wrow_load, next_c / 16 + kc_load, grp_load);
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        const int k_blk = c - first_rot;
+                        #pragma unroll
+                        for (int kc = 0; kc < 4; ++kc) {
+                            const int col_sw = n_local ^ kc;
+                            #pragma unroll
+                            for (int kq = 0; kq < 4; ++kq) {
+                                const float4 bv = float4(as_type<half4>(ushort4(stage.b[sg][kc][kq][col_sw])));
+                                const int k_off = k_blk + kc * 16 + kq * 4;
+                                #pragma unroll
+                                for (uint h = 0u; h < uint(H_TILE); ++h) {
+                                    if (h < n_hits) {
+                                        const half4 xv = *(const threadgroup half4*)(xh_blk[h] + k_off);
+                                        acc[h] = fma(float(xv[0]), bv[0], acc[h]);
+                                        acc[h] = fma(float(xv[1]), bv[1], acc[h]);
+                                        acc[h] = fma(float(xv[2]), bv[2], acc[h]);
+                                        acc[h] = fma(float(xv[3]), bv[3], acc[h]);
+                                    }
+                                }
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    #pragma unroll
+                    for (uint h = 0u; h < uint(H_TILE); ++h) {
+                        if (h < n_hits) {
+                            const float offset = centre * xsum_blk[h][g];
+                            total[h] += acc[h] * (64.0f * 16777216.0f) - offset;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint h = 0u; h < uint(H_TILE); ++h) {
+                if (h < n_hits) {
+                    stage.epilogue[h][tid] = total[h];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = sg; h < n_hits; h += 4u) {
+                float zz[4];
+                trellis_exact_fwht128_row(stage.epilogue[h], expert_rs, rs_scale, expert_osign, col, lane, zz);
+                const uint hit = hits[h];
+                if constexpr (DN) {
+                    const float rw = route_w[hit];
+                    device bfloat* dst = (device bfloat*)y + size_t(hit) * N + col + rb;
+                    dst[0] = bfloat(zz[0] * rw);
+                    dst[1] = bfloat(zz[1] * rw);
+                    dst[2] = bfloat(zz[2] * rw);
+                    dst[3] = bfloat(zz[3] * rw);
+                } else {
+                    device float* dst = (device float*)y + size_t(hit) * N + col + rb;
+                    dst[0] = zz[0];
+                    dst[1] = zz[1];
+                    dst[2] = zz[2];
+                    dst[3] = zz[3];
+                }
+            }
+        };
+        for (uint h0 = 0u; h0 < count; h0 += uint(H_TILE)) {
+            if (h0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint n_hits = min(count - h0, uint(H_TILE));
+            if (n_hits == 1u) {
+                run_exact(h0, metal::integral_constant<uint, 1u>{});
+            } else if (n_hits == 2u) {
+                run_exact(h0, metal::integral_constant<uint, 2u>{});
+            } else if (n_hits == 3u) {
+                run_exact(h0, metal::integral_constant<uint, 3u>{});
+            } else if (n_hits == 4u) {
+                run_exact(h0, metal::integral_constant<uint, 4u>{});
+            } else {
+                run_general(h0, n_hits);
+            }
+        }
     }
 )metal";
 
-inline Array decode_union(const TrellisLinearEntry& tr, const std::vector<Array>& rotated,
-                          const Routes& routes, bool shared_x, bool dn, int u_cap,
-                          const Array& table, const Array& route_hits, bool compact) {
+inline Array decode_union(const TrellisLinearEntry& tr, const Array& x,
+                          const Routes& routes, bool dn, int sign_stride, float limit,
+                          int u_cap, const Array& table, const Array& route_hits,
+                          bool compact, bool single_row, int h_tile) {
+    static const std::string header =
+        std::string(trellis::signs_header) + activation_header + trellis::codes_header +
+        trellis::nax_rows_header + trellis::exact_prefill_header;
     static const auto kernel = vf::metal_kernel(
-        "trellis_moe_decode_union", {"w", "xh", "xsum", "centre", "table", "route_hits"}, {"partial"},
-        decode_union_source, std::string(moe_header) + trellis::codes_header + tg_tile_header);
+        "trellis_moe_decode_union",
+        {"w", "x", "isign", "rs", "osign", "route_w", "limit", "table", "route_hits"}, {"y"},
+        decode_union_source, header);
     const int total_routes = routes.experts.shape(0);
     const int xg = trellis::rotation_group(tr.rot_in);
-    const int splits = tr.k / xg;
     const auto spec = trellis::parameters(tr.code);
-    const auto partial = kernel(
-        {tr.words, rotated[0], rotated[1], Array(spec.centre), table, route_hits},
-        {{total_routes, splits, tr.n}}, {mx::float32},
-        {tr.n, u_cap, splits}, {trellis::threads, 1, 1},
-        {{"K", tr.k}, {"N", tr.n}, {"XG", xg}, {"W", static_cast<int>(tr.code)},
-         {"STEP", spec.step}, {"FINE", spec.fine}, {"TOPK", routes.topk},
-         {"SHARED_X", shared_x}, {"COMPACT", compact},
-         {"TABLE_STRIDE", dsv41::moe_fused::kMaxTableStride}},
+    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, false);
+    const auto output_type = dn ? mx::bfloat16 : mx::float32;
+    return kernel(
+        {tr.words, x, tr.isign, tr.rscale, tr.osign, routes.weights, Array(limit), table, route_hits},
+        {{total_routes, tr.n}}, {output_type},
+        {tr.n, u_cap, 1}, {trellis::threads, 1, 1},
+        {{"X", x.dtype()}, {"Y", output_type}, {"K", tr.k}, {"N", tr.n}, {"ROT", tr.rot_in},
+         {"XG", xg}, {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
+         {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}, {"DN", dn},
+         {"COMPACT", compact}, {"SINGLE_ROW", single_row}, {"H_TILE", h_tile},
+         {"TABLE_STRIDE", dsv41::moe_fused::kMaxTableStride},
+         {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
         std::nullopt, false, mx::Device::gpu)[0];
-    return finish(tr, partial, rotated[1], routes, spec.centre, dn, false);
 }
 
 inline Array trellis_moe_decode(const TrellisExpertBank& bank, const Array& x,
@@ -338,18 +546,27 @@ inline Array trellis_moe_decode_union(const TrellisExpertBank& bank, const Array
     const int rows = x.shape(0);
     const int topk = ids.shape(1);
     const int total_routes = rows * topk;
+    if (bank.gu.rot_in > 1024 || bank.dn.rot_in > 1024) {
+        return trellis_moe_decode(bank, x, ids, weights, limit);
+    }
+    auto x_in = mx::contiguous(x);
     auto flat_ids = mx::contiguous(mx::reshape(ids, {-1}));
     auto flat_weights = mx::contiguous(mx::reshape(weights, {-1}));
+    const bool single_row = (rows == 1);
     const bool use_compact =
+        !single_row &&
         (rows > 8 || total_routes > dsv41::moe_fused::kSmallMaxRoutes) &&
         bank.num_experts <= dsv41::moe_fused::kCompactMaxExperts;
-    if (!use_compact && total_routes > dsv41::moe_fused::kSmallMaxRoutes) {
-        return trellis_moe_decode(bank, x, ids, weights, limit);
+    if (!single_row && !use_compact && total_routes > dsv41::moe_fused::kSmallMaxRoutes) {
+        return trellis_moe_decode(bank, x_in, ids, weights, limit);
     }
 
     Array table(0.0f);
     Array route_hits(0.0f);
-    if (use_compact) {
+    if (single_row) {
+        table = flat_ids;
+        route_hits = flat_ids;
+    } else if (use_compact) {
         auto compact_table = dsv41::moe_fused::expert_union_compact(flat_ids, bank.num_experts);
         table = std::move(compact_table.meta);
         route_hits = std::move(compact_table.hits);
@@ -358,21 +575,14 @@ inline Array trellis_moe_decode_union(const TrellisExpertBank& bank, const Array
         route_hits = table;
     }
 
-    const int u_cap = std::min(total_routes, bank.num_experts);
+    const int u_cap = single_row ? total_routes : std::min(total_routes, bank.num_experts);
+    const int h_tile = single_row ? 1 : (rows <= 4 ? 4 : 8);
     const Routes routes{flat_ids, flat_ids, flat_weights, topk};
-    const std::vector<Array> gu_rot = [&]() {
-        if (bank.shared_gu_isign) {
-            auto row_ids = mx::slice(flat_ids, {0}, {rows});
-            const Routes shared_routes{row_ids, row_ids, flat_weights, 1};
-            return rotate(bank.gu, x, shared_routes, false, false, 0, limit);
-        }
-        return rotate(bank.gu, x, routes, false, false, bank.hidden / 32, limit);
-    }();
-    auto gu = decode_union(bank.gu, gu_rot, routes, bank.shared_gu_isign, false,
-                           u_cap, table, route_hits, use_compact);
-    auto dn_rot = rotate(bank.dn, gu, routes, true, false, bank.inter / 32, limit);
-    return decode_union(bank.dn, dn_rot, routes, false, true,
-                        u_cap, table, route_hits, use_compact);
+    auto gu = decode_union(bank.gu, x_in, routes, false,
+                           bank.shared_gu_isign ? 0 : bank.hidden / 32, limit,
+                           u_cap, table, route_hits, use_compact, single_row, h_tile);
+    return decode_union(bank.dn, gu, routes, true, bank.inter / 32, limit,
+                        u_cap, table, route_hits, use_compact, single_row, h_tile);
 }
 
 inline std::pair<Array, Array> sort_routes(const Array& flat_ids, int num_experts) {
@@ -862,8 +1072,7 @@ inline Array forward_routed(const TrellisExpertBank& bank, const Array& x, const
         return mx::reshape(out, {rows, topk, bank.hidden});
     }
     if (rows <= decode_rows) {
-        auto out = rows >= 2 ? trellis_moe_decode_union(bank, x, ids, weights, limit)
-                             : trellis_moe_decode(bank, x, ids, weights, limit);
+        auto out = trellis_moe_decode_union(bank, x, ids, weights, limit);
         return mx::reshape(out, {rows, topk, bank.hidden});
     }
     if (mx::default_device() == mx::Device::gpu &&
@@ -876,13 +1085,10 @@ inline Array forward_routed(const TrellisExpertBank& bank, const Array& x, const
     chunks.reserve((rows + decode_rows - 1) / decode_rows);
     for (int start = 0; start < rows; start += decode_rows) {
         const int end = std::min(start + decode_rows, rows);
-        const int chunk_rows = end - start;
         auto x_chunk = mx::slice(x, {start, 0}, {end, bank.hidden});
         auto id_chunk = mx::slice(ids, {start, 0}, {end, topk});
         auto w_chunk = mx::slice(weights, {start, 0}, {end, topk});
-        chunks.push_back(chunk_rows >= 2
-                             ? trellis_moe_decode_union(bank, x_chunk, id_chunk, w_chunk, limit)
-                             : trellis_moe_decode(bank, x_chunk, id_chunk, w_chunk, limit));
+        chunks.push_back(trellis_moe_decode_union(bank, x_chunk, id_chunk, w_chunk, limit));
     }
     return mx::reshape(mx::concatenate(chunks, 0), {rows, topk, bank.hidden});
 }

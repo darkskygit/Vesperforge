@@ -470,7 +470,7 @@ void check_prefill_model() {
 
 void check_decode_union() {
     constexpr int hidden = 256, inter = 256, k_topk = 6, k_experts = 128;
-    constexpr int widths[] = {2, 4, 5, 6, 8, 12, 16, 20};
+    constexpr int widths[] = {1, 2, 4, 5, 6, 8, 12, 16, 20};
     constexpr TrellisCode all_codes[] = {
         TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3,
         TrellisCode::T3p5, TrellisCode::T4, TrellisCode::T5, TrellisCode::T6,
@@ -531,14 +531,147 @@ void check_decode_union() {
                 test_pattern(m, "high-overlap", high_ov);
 
                 // Full overlap: every route (including duplicate slots in one row) hits one expert.
-                if (m == 4 || m == 6 || m == 16) {
+                if (m == 1 || m == 4 || m == 6 || m == 16) {
                     std::vector<uint32_t> full_ov(size_t(m) * k_topk, 7u);
                     test_pattern(m, "full-overlap", full_ov);
                 }
             }
         }
     }
-    std::cout << "PASS decode_union 0-ULP across all 7 codes, M={2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
+    std::cout << "PASS decode_union 0-ULP across all 7 codes, M={1,2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
+}
+
+void check_decode_union_fp32_rot_and_hits() {
+    constexpr int hidden = 1024, inter = 512, k_topk = 2, k_experts = 16;
+    std::mt19937 rng(9102);
+    for (const int rot_gu : {512, 1024}) {
+        const int rot_dn = 512;
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "rbank.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                           rot_gu, k_experts, shared, rng);
+            add_projection(weights, "rbank.down_proj", TrellisCode::T2p5, hidden, inter,
+                           rot_dn, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("rbank");
+
+            constexpr int max_m = 8;
+            std::vector<Bf> xs(size_t(max_m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+            std::vector<float> ws(size_t(max_m) * k_topk);
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+            const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
+            const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
+
+            // Cover M=1 (single row) and exact 4/5/8 same-expert hits on expert 0.
+            for (const int m : {1, 4, 5, 8}) {
+                std::vector<uint32_t> ids(size_t(m) * k_topk);
+                for (int r = 0; r < m; ++r) {
+                    ids[size_t(r) * k_topk] = 0u; // exact m hits on expert 0 (1, 4, 5, 8)
+                    ids[size_t(r) * k_topk + 1] = uint32_t(1 + (r % (k_experts - 1)));
+                }
+                const Array x = mx::contiguous(mx::slice(x_all, {0, 0}, {m, hidden}));
+                const Array rw = mx::contiguous(mx::slice(w_all, {0, 0}, {m, k_topk}));
+                const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+                const auto flat_ids = mx::contiguous(mx::reshape(ix, {-1}));
+                const auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
+                const gpu::Routes routes{flat_ids, flat_ids, flat_w, k_topk};
+
+                // Direct FP32 0-ULP check on fused gate_up output.
+                const bool single_row = (m == 1);
+                const Array table = single_row ? flat_ids : vf::dsv41::moe_fused::expert_union(flat_ids);
+                const int u_cap = single_row ? (m * k_topk) : std::min(m * k_topk, bank.num_experts);
+                const int sign_stride = shared ? 0 : hidden / 32;
+                const int h_tile = single_row ? 1 : (m <= 4 ? 4 : 8);
+                const auto ref_gu = gpu::decode(bank.gu, x, routes, false, sign_stride, limit);
+                const auto got_gu = gpu::decode_union(bank.gu, x, routes, false, sign_stride, limit,
+                                                      u_cap, table, table, false, single_row, h_tile);
+
+                // Full gate_up + down BF16 0-ULP check.
+                const auto ref_out = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
+                                                 {m, k_topk, hidden});
+                const auto got_out = gpu::forward_routed(bank, x, ix, rw, limit, true);
+                mx::eval({ref_gu, got_gu, ref_out, got_out});
+
+                const auto* rg = ref_gu.data<float>();
+                const auto* gg = got_gu.data<float>();
+                for (size_t i = 0; i < ref_gu.size(); ++i) {
+                    require(std::bit_cast<uint32_t>(gg[i]) == std::bit_cast<uint32_t>(rg[i]),
+                            "decode_union gu FP32 0-ULP mismatch rot_gu=" + std::to_string(rot_gu) +
+                            " shared=" + std::to_string(shared) + " m=" + std::to_string(m) +
+                            " idx=" + std::to_string(i));
+                }
+                equal_bits(got_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(),
+                           "decode_union rot_gu=" + std::to_string(rot_gu) +
+                           " shared=" + std::to_string(shared) + " hits=" + std::to_string(m));
+            }
+        }
+    }
+    std::cout << "PASS decode_union FP32 gu 0-ULP, ROT={512,1024} M={1,4,5,8} exact 4/5/8 same-expert hits\n";
+}
+
+void check_decode_union_poisoned_pool() {
+    constexpr int hidden = 512, inter = 512, k_topk = 4, k_experts = 32;
+    std::mt19937 rng(9103);
+    for (const bool shared : {true, false}) {
+        vf::Weights weights;
+        add_projection(weights, "dpbank.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                       512, k_experts, shared, rng);
+        add_projection(weights, "dpbank.down_proj", TrellisCode::T2p5, hidden, inter,
+                       256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("dpbank");
+
+        for (const int m : {1, 5}) {
+            const int total_routes = m * k_topk;
+            std::vector<Bf> xs(size_t(m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+            std::vector<float> ws(total_routes);
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+            std::vector<uint32_t> ids(total_routes);
+            if (m == 1) {
+                for (int s = 0; s < k_topk; ++s) ids[s] = uint32_t(s);
+            } else {
+                // Sparse M=5: mix 1, 2, 3, and 5 hits across experts.
+                const uint32_t pat[20] = {
+                    0, 1, 2, 3,
+                    0, 1, 2, 4,
+                    0, 1, 5, 6,
+                    0, 7, 8, 9,
+                    0, 10, 11, 12,
+                };
+                for (int i = 0; i < 20; ++i) ids[i] = pat[i];
+            }
+
+            const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+            const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+            const Array rw(ws.data(), {m, k_topk}, mx::float32);
+            const Array expected = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
+                                               {m, k_topk, hidden});
+            mx::eval(expected);
+            mx::synchronize();
+            mx::clear_cache();
+
+            {
+                const Array nan_val(std::numeric_limits<float>::quiet_NaN());
+                const auto p1 = mx::contiguous(mx::full({total_routes, 2 * inter}, nan_val, mx::float32));
+                const auto p2 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::bfloat16));
+                mx::eval({p1, p2});
+                mx::synchronize();
+            }
+
+            const Array actual = gpu::forward_routed(bank, x, ix, rw, limit, true);
+            mx::eval(actual);
+            for (size_t i = 0; i < actual.size(); ++i) {
+                require(std::isfinite(float(actual.data<Bf>()[i])),
+                        "poisoned decode_union output must be finite");
+            }
+            equal_bits(actual.data<Bf>(), expected.data<Bf>(), actual.size(),
+                       "poisoned decode_union m=" + std::to_string(m) +
+                       " shared=" + std::to_string(shared));
+        }
+    }
+    std::cout << "PASS decode_union NaN-poisoned pool reuse 0-ULP (M={1,5}, shared_gu_isign={0,1})\n";
 }
 
 void check_prefill_nax() {
@@ -858,25 +991,122 @@ void bench_prefill_exact_m2048() {
               << legacy_ms << " ms, speedup=" << (legacy_ms / exact_ms) << "x\n";
 }
 
+void bench_decode_union() {
+    constexpr int hidden = 5120, inter = 2304, k_topk = 6, k_experts = 64;
+    std::mt19937 rng(2601);
+    vf::Weights weights;
+    add_projection(weights, "dbench.gate_up_proj", TrellisCode::T3, 2 * inter, hidden, 1024, k_experts, true, rng);
+    add_projection(weights, "dbench.down_proj", TrellisCode::T3, hidden, inter, 256, k_experts, false, rng);
+    weights.finalize_trellis();
+    const auto& bank = *weights.trellis_experts("dbench");
+
+    constexpr int max_m = 16;
+    std::vector<Bf> xs(size_t(max_m) * hidden);
+    for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+    std::vector<float> ws(size_t(max_m) * k_topk);
+    for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+    const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
+    const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
+
+    const double expert_bytes =
+        double(size_t(2 * inter) * hidden * 3 / 8 + size_t(hidden) * inter * 3 / 8);
+
+    auto run_case = [&](int m, int unique_mod, const char* label) {
+        std::vector<uint32_t> ids(size_t(m) * k_topk);
+        for (int i = 0; i < m * k_topk; ++i) ids[i] = uint32_t(i % unique_mod);
+        const int unique_experts = std::min(m * k_topk, unique_mod);
+        const Array x = mx::slice(x_all, {0, 0}, {m, hidden});
+        const Array rw = mx::slice(w_all, {0, 0}, {m, k_topk});
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+
+        auto ref_out = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit), {m, k_topk, hidden});
+        auto got_out = gpu::forward_routed(bank, x, ix, rw, limit, true);
+        mx::eval({ref_out, got_out});
+        mx::synchronize();
+        equal_bits(got_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(),
+                   std::string("bench_decode ") + label);
+
+        for (int i = 0; i < 6; ++i) {
+            auto w = gpu::forward_routed(bank, x, ix, rw, limit, true);
+            mx::eval(w);
+            mx::synchronize();
+        }
+        constexpr int iters = 10;
+        // Pipelined 10-layer timing (matches 40L decode without per-layer sync).
+        {
+            std::vector<Array> warm;
+            warm.reserve(iters);
+            for (int i = 0; i < iters; ++i) {
+                warm.push_back(gpu::forward_routed(bank, x, ix, rw, limit, true));
+            }
+            mx::eval(warm);
+            mx::synchronize();
+        }
+        const auto p0 = std::chrono::steady_clock::now();
+        std::vector<Array> pipe;
+        pipe.reserve(iters);
+        for (int i = 0; i < iters; ++i) {
+            pipe.push_back(gpu::forward_routed(bank, x, ix, rw, limit, true));
+        }
+        mx::eval(pipe);
+        mx::synchronize();
+        const auto p1 = std::chrono::steady_clock::now();
+        const double pipe_ms = std::chrono::duration<double, std::milli>(p1 - p0).count() / double(iters);
+        const double pipe_gbps = (double(unique_experts) * expert_bytes) / (pipe_ms * 1e6);
+
+        double total_ms = 0.0;
+        for (int i = 0; i < iters; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto out = gpu::forward_routed(bank, x, ix, rw, limit, true);
+            mx::eval(out);
+            mx::synchronize();
+            const auto t1 = std::chrono::steady_clock::now();
+            total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        const double avg_ms = total_ms / double(iters);
+        const double eff_gbps = (double(unique_experts) * expert_bytes) / (avg_ms * 1e6);
+
+        std::cout << "BENCH_DECODE " << label << " M=" << m << " unique=" << unique_experts
+                  << " T3/T3: sync=" << avg_ms << " ms (" << eff_gbps << " GB/s)"
+                  << ", pipe=" << pipe_ms << " ms (" << pipe_gbps << " GB/s)\n";
+    };
+
+    run_case(1, 6, "W1");
+    run_case(4, 20, "W4");
+    run_case(16, 48, "W16");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
+        bool bench_decode_only = false;
         for (int i = 1; i < argc; ++i) {
             if (std::string_view(argv[i]) == "--bench") run_bench = true;
+            if (std::string_view(argv[i]) == "--bench-decode") bench_decode_only = true;
         }
         mx::set_default_device(mx::Device::gpu);
+        if (bench_decode_only) {
+            bench_decode_union();
+            mx::synchronize();
+            return 0;
+        }
         check_bank(TrellisCode::T2, TrellisCode::T2p5, 256, 256, 256, 256, true, true);
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
         check_decode_union();
+        check_decode_union_fp32_rot_and_hits();
+        check_decode_union_poisoned_pool();
         check_prefill_exact_routing_patterns();
         check_prefill_exact_poisoned_pool();
         check_prefill_nax();
         check_poisoned_padding();
         check_prefill_model();
-        if (run_bench) bench_prefill_exact_m2048();
+        if (run_bench) {
+            bench_decode_union();
+            bench_prefill_exact_m2048();
+        }
         mx::synchronize();
         return 0;
     } catch (const std::exception& error) {

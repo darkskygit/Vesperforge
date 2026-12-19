@@ -677,6 +677,7 @@ inline uint f2bf(float f) {
 }
 
 inline void fwht128_simd(thread float* z, uint lane) {
+    #pragma clang fp reassociate(off) contract(off)
     float a, b;
     a = z[0]; b = z[1]; z[0] = a + b; z[1] = a - b;
     a = z[2]; b = z[3]; z[2] = a + b; z[3] = a - b;
