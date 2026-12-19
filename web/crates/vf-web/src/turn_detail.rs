@@ -119,7 +119,7 @@ struct Draw<'a> {
 impl Draw<'_> {
     fn text(&mut self, x: f32, y: f32, text: &str, color: Color, role: TypeRole, w: f32) {
         let tm = role.metrics();
-        let shown = truncate_end(self.measure, text, tm.size, tm.mono, w.max(0.0));
+        let shown = truncate_end(self.measure, text, tm.size, tm.mono, FontWeight::Regular, w.max(0.0));
         let start = self.scene.selectable_len();
         self.scene.selectable_text(Rect::new(x, y, 0.0, tm.line_height), &shown, color, self.measure, tm, FontWeight::Regular, false, None);
         self.scene.selectable_break(start, SpanBreak::Line);
@@ -150,7 +150,7 @@ impl Draw<'_> {
     fn wrapped(&mut self, mut y: f32, text: &str, x: f32, w: f32, lines: usize, ink: Color) -> (f32, usize) {
         let tm = TypeRole::Ui.metrics();
         let mut hidden = 0;
-        for (i, (line, after)) in wrap_text_lines_with_breaks(self.measure, text, w, tm.size, false).enumerate() {
+        for (i, (line, after)) in wrap_text_lines_with_breaks(self.measure, text, w, tm.size, false, FontWeight::Regular).enumerate() {
             if i >= lines {
                 hidden += 1;
                 continue;
@@ -194,7 +194,7 @@ impl Draw<'_> {
         let tm = TypeRole::Mono.metrics();
         let scroll = self.ui.scroll_x.get(&name).copied().unwrap_or(0.0);
         let longest = text.get(index.longest.clone()).unwrap_or("");
-        let limit = (self.measure.measure_width(longest, tm.size, true) + 24.0 - w).max(0.0);
+        let limit = (self.measure.measure_width(longest, tm.size, true, FontWeight::Regular) + 24.0 - w).max(0.0);
         self.horizontal.insert(name.to_owned(), limit);
         self.scene.fill_rect(rect, self.pal.well, R_CHIP);
         self.scene.stroke_rect(rect, self.pal.line, HAIRLINE, R_CHIP, false);
@@ -239,7 +239,7 @@ impl Draw<'_> {
                         false,
                         None,
                     );
-                    lx += self.measure.measure_width(segment, tm.size, true);
+                    lx += self.measure.measure_width(segment, tm.size, true, FontWeight::Regular);
                 }
             }
             self.scene.selectable_break(start, SpanBreak::Line);
@@ -262,7 +262,7 @@ impl Draw<'_> {
         self.scene.fill_rect(rect, self.pal.bg1, 0.0);
         self.scene.line(rect.x, rect.bottom() - 0.5, rect.right(), rect.bottom() - 0.5, self.pal.line, HAIRLINE);
         let y = rect.y + (rect.h - 16.0) / 2.0;
-        let count_x = rect.x + self.measure.measure_weighted(name, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
+        let count_x = rect.x + self.measure.measure_width(name, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
         for (x, text, mono) in [(rect.x, name.to_owned(), false), (count_x, count.to_string(), true)] {
             self.scene.text(x, y, text, self.pal.fg3, TypeRole::Meta.metrics().size, TypeRole::Meta.metrics().line_height, mono, FontWeight::Medium, false, None);
         }
@@ -281,7 +281,7 @@ impl Draw<'_> {
         self.scene.icon(icon, Rect::new(rect.x + 6.0, center - 7.0, 14.0, 14.0), self.pal.fg2, ICON_STROKE);
         let mut right = rect.right() - 8.0;
         if let Some(elapsed) = ms(duration, "") {
-            right -= self.measure.measure_width(&elapsed, TypeRole::Mono.metrics().size, true) + 4.0;
+            right -= self.measure.measure_width(&elapsed, TypeRole::Mono.metrics().size, true, FontWeight::Regular) + 4.0;
             self.text(right, center - 10.0, &elapsed, self.pal.fg3, TypeRole::Mono, rect.right() - right);
         }
         if failed {
@@ -294,7 +294,7 @@ impl Draw<'_> {
         self.text(x, center - 9.0, title, ink, TypeRole::Ui, right - x - 5.0);
         if let Content::Tool(tool) = content {
             if let Some(arg) = step_arg(&tool.args) {
-                let x = x + self.measure.measure_width(title, TypeRole::Ui.metrics().size, false) + 8.0;
+                let x = x + self.measure.measure_width(title, TypeRole::Ui.metrics().size, false, FontWeight::Regular) + 8.0;
                 self.text(x, center - 10.0, &arg, self.pal.fg2, TypeRole::Mono, right - x - 5.0);
             }
             hit(self.scene, rect, "detail:step", id.to_string());
@@ -445,7 +445,7 @@ pub(crate) fn render(
     let title_w = head.w - head_h - right - 8.0;
     let fits_title = title == view.prompt
         && nodes.first().is_none_or(|n| n.blobs.is_empty())
-        && measure.measure_weighted(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) <= title_w;
+        && measure.measure_width(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) <= title_w;
     d.scene.begin_selectable_text();
     d.scene.label(
         Rect::new(head.x + head_h, head.y + (head.h - 18.0) / 2.0, title_w, 18.0),

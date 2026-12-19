@@ -159,8 +159,8 @@ pub(crate) fn render_rail(
     );
     let mut row = Rect::new(bounds.x + 6.0, top + 1.0, bounds.w - 12.0, row_h);
     let safe_note_fits = state.safe_mode && plugins.iter().all(|entry| {
-        measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false)
-            + measure.measure_width("Off in Safe mode", TypeRole::Meta.metrics().size, false)
+        measure.measure_width(entry.title(), TypeRole::Ui.metrics().size, false, FontWeight::Regular)
+            + measure.measure_width("Off in Safe mode", TypeRole::Meta.metrics().size, false, FontWeight::Regular)
             + 48.0 <= row.w
     });
     let plugin_row = |scene: &mut SceneBuilder, row: Rect, entry: &PluginRegistration| {
@@ -388,7 +388,7 @@ pub(crate) fn topbar(
     let x = sidebar.right() + 6.0;
     let chord = keys.chord("Mod+K");
     let meta = TypeRole::mono_meta();
-    let chord_w = measure.measure_width(&chord, meta.size, true);
+    let chord_w = measure.measure_width(&chord, meta.size, true, FontWeight::Regular);
     let search_content = |keycap: bool| if keycap { SEARCH_ICON + SEARCH_GAP + chord_w } else { SEARCH_ICON };
     let search_w = |keycap: bool| if keycap { search_content(true) + 2.0 * SEARCH_PAD } else { button_w };
     let safe_style = ui::BadgeStyle::new(pal.amber, TypeRole::Ui.metrics()).fill(pal.amber_bg).icon(IconId::Shield)
@@ -414,13 +414,13 @@ pub(crate) fn topbar(
             0.0
         })
     .clamp(0.0, if phone { 290.0 } else { 250.0 });
-    // The title is drawn medium but cut to its room by regular widths, so its slot never passes that room.
-    let tab_left = |title: &str, room: f32| x + measure.measure_weighted(title, tm.size, false, FontWeight::Medium).min(room) + 16.0;
+    // The title is drawn medium and cut to its room by medium widths, so its slot never passes that room.
+    let tab_left = |title: &str, room: f32| x + measure.measure_width(title, tm.size, false, FontWeight::Medium).min(room) + 16.0;
     // The bar drops the search keycap before it moves a tab into the overflow menu.
     let keycap = !phone && !keys.hide_shortcuts && !touch && (tabs.is_empty() || {
         let right = right_of(true);
         let room = title_room(right);
-        let clipped = truncate_end(measure, title, tm.size, false, room);
+        let clipped = truncate_end(measure, title, tm.size, false, FontWeight::Medium, room);
         ui::tabs::fit_count(right - tab_left(&clipped, room), tabs.len(), tabs.len(), touch) == tabs.len()
     });
     let mut right = menu.x - 4.0;
@@ -441,7 +441,7 @@ pub(crate) fn topbar(
         right -= safe_w + 8.0;
     }
     let title_room = title_room(right);
-    let clipped = truncate_end(measure, title, tm.size, false, title_room);
+    let clipped = truncate_end(measure, title, tm.size, false, FontWeight::Medium, title_room);
     ui::label_in(scene, Rect::new(x, bar.y, title_room, bar.h), &clipped, pal.fg1, tm, FontWeight::Medium, TextAlign::Left);
     let tab_head = if phone && !tabs.is_empty() {
         let rect = Rect::new(bar.x, bar.bottom(), bar.w, 44.0);
@@ -664,7 +664,7 @@ fn return_button(
     let base = return_spec(pal, icon, "");
     let tm = TypeRole::Ui.metrics();
     let available = (face.w - base.width(measure) - LABEL_GAP - RETURN_DOT).max(0.0);
-    let title = truncate_end(measure, &title, tm.size, false, available);
+    let title = truncate_end(measure, &title, tm.size, false, FontWeight::Regular, available);
     let spec = ButtonSpec { text: &title, ..base };
     let face = spec.render(scene, pal, measure, face,
         Some(ButtonHit { target: Some(face), ..ButtonHit::new("global:return", "").tip(tip, None) }));
@@ -854,7 +854,7 @@ fn plugin_group(
             metadata.push_str("  ");
         }
         let measure_meta =
-            |label: &str| measure.measure_width(label, TypeRole::Ui.metrics().size, false);
+            |label: &str| measure.measure_width(label, TypeRole::Ui.metrics().size, false, FontWeight::Regular);
         let status_x = row.x + measure_meta(&metadata);
         if let Some(dot) = status {
             line(
@@ -923,7 +923,7 @@ fn plugin_group(
         if !plugin.capabilities.is_empty() {
             let tm = TypeRole::Ui.metrics();
             for label in
-                measure.wrap_lines(&plugin.capabilities.join(", "), column.w, tm.size, false)
+                measure.wrap_lines(&plugin.capabilities.join(", "), column.w, tm.size, false, FontWeight::Regular)
             {
                 line(
                     scene,
@@ -1015,7 +1015,7 @@ fn plugin_group(
                     })
                     .unwrap_or(health);
                 for label in
-                    measure.wrap_lines(message, column.w, TypeRole::Ui.metrics().size, false)
+                    measure.wrap_lines(message, column.w, TypeRole::Ui.metrics().size, false, FontWeight::Regular)
                 {
                     line(
                         scene,

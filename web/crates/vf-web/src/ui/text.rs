@@ -154,7 +154,7 @@ pub(crate) fn meta_row(
 ) -> f32 {
     let mut end = None;
     let start = scene.selectable_len();
-    let measure_width = |text: &str| measure.measure_weighted(text, tm.size, tm.mono, weight);
+    let measure_width = |text: &str| measure.measure_width(text, tm.size, tm.mono, weight);
     for (item, color) in items {
         let text = item.as_ref();
         if text.is_empty() {
@@ -169,7 +169,7 @@ pub(crate) fn meta_row(
         } else if matches!(overflow, MetaOverflow::Ellipsis)
             && room >= measure_width("…")
         {
-            shown = truncate_end(measure, text, tm.size, tm.mono, room);
+            shown = truncate_end(measure, text, tm.size, tm.mono, weight, room);
             (shown.as_str(), true)
         } else {
             break;
@@ -222,11 +222,11 @@ pub(crate) fn match_label(
     spans: &[(usize, usize)],
     (ink, matched_ink): (Color, Color),
 ) -> f32 {
-    let shown = truncate_end(measure, text, tm.size, tm.mono, rect.w);
+    let shown = truncate_end(measure, text, tm.size, tm.mono, FontWeight::Regular, rect.w);
     if shown.is_empty() {
         return rect.x;
     }
-    let width = |text: &str| measure.measure_width(text, tm.size, tm.mono);
+    let width = |text: &str| measure.measure_width(text, tm.size, tm.mono, FontWeight::Regular);
     let visible = if shown == text { shown.len() } else { shown.len() - '…'.len_utf8() };
     let paint = |scene: &mut SceneBuilder, color| {
         scene.text(rect.x, rect.y, &shown, color, tm.size, tm.line_height, tm.mono, FontWeight::Regular, false, None);
@@ -287,7 +287,7 @@ mod tests {
     struct FixedWidth;
 
     impl TextMeasurer for FixedWidth {
-        fn measure_weighted(&self, text: &str, _: f32, _: bool, weight: FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, _: f32, _: bool, weight: FontWeight) -> f32 {
             assert_eq!(weight, FontWeight::Regular);
             text.chars().count() as f32 * 8.0
         }

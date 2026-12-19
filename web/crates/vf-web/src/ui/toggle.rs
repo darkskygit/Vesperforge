@@ -42,7 +42,7 @@ pub(crate) fn segmented_width_for_pointer(measurer: &dyn TextMeasurer, labels: &
 
 fn segment_width(measurer: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
     let tm = TypeRole::Meta.metrics();
-    let width = measurer.measure_weighted(label, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X;
+    let width = measurer.measure_width(label, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X;
     pointer_size(width, touch)
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn segmented_for_pointer(
         } else {
             pal.fg1.mix(pal.fg2, hover)
         };
-        let lw = measurer.measure_weighted(label, tm.size, false, FontWeight::Medium);
+        let lw = measurer.measure_width(label, tm.size, false, FontWeight::Medium);
         scene.text(
             cell.x + (cell.w - lw) * 0.5,
             cy - tm.line_height * 0.5,

@@ -333,7 +333,7 @@ pub fn render_pulse_bar(
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             let cmd_max = (row.remaining_w() - PULSE_GAP * 2.0).max(40.0);
-            let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
+            let cmd = truncate_end(measurer, command, mono_tm.size, true, FontWeight::Regular, cmd_max);
             let cx = row.alloc_left(cmd_max, None);
             label_in(scene, line(cx, cmd_max), cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
         }
@@ -347,7 +347,7 @@ pub fn render_pulse_bar(
             row.right_text(scene, measurer, &elapsed, pal.fg2, mono_tm.size, mono_tm.line_height,
                 true, FontWeight::Regular, None);
             let target_w = row.remaining_w().max(0.0);
-            let target = truncate_end(measurer, target, mono_tm.size, true, target_w);
+            let target = truncate_end(measurer, target, mono_tm.size, true, FontWeight::Regular, target_w);
             label_in(scene, line(row.alloc_left(target_w, None), target_w), target, pal.fg2, mono_tm,
                 FontWeight::Regular, TextAlign::Left);
         }
@@ -372,7 +372,7 @@ pub fn render_pulse_bar(
             let show_allow = *allow_inline
                 && !command.trim().is_empty()
                 && !command.contains(['\n', '\r'])
-                && measurer.measure_width(command, mono_tm.size, true) <= both_cmd_max;
+                && measurer.measure_width(command, mono_tm.size, true, FontWeight::Regular) <= both_cmd_max;
             if show_allow {
                 let ax0 = row.alloc_right(allow_w, None);
                 allow.render(scene, pal, measurer, Rect::new(ax0, cy - 11.0, allow_w, 22.0),
@@ -387,7 +387,7 @@ pub fn render_pulse_bar(
             // while an untruncated command that enabled `Allow once` is always drawn in full.
             let cmd_max = (row.remaining_w() - PULSE_GAP - 10.0).max(0.0);
             if !command.trim().is_empty() && (show_allow || cmd_max >= MIN_COMMAND_W) {
-                let cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_max);
+                let cmd = truncate_end(measurer, command, mono_tm.size, true, FontWeight::Regular, cmd_max);
                 let cx = row.alloc_left(cmd_max, None);
                 label_in(scene, line(cx, cmd_max), cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
             }
@@ -405,7 +405,7 @@ pub fn render_pulse_bar(
                 vf_gpui::scene::ICON_STROKE,
             );
             let q_max = (row.remaining_w() - PULSE_GAP).max(40.0);
-            let shown = truncate_end(measurer, question, ui_tm.size, false, q_max);
+            let shown = truncate_end(measurer, question, ui_tm.size, false, FontWeight::Medium, q_max);
             let qx = row.alloc_left(q_max, Some(6.0));
             label_in(scene, line(qx, q_max), shown, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
             hit_styled(
@@ -535,13 +535,13 @@ fn draw_telemetry_tail(
     let gap = if compact { Some(9.0) } else { None };
     let band = row.rect;
     let line = |x: f32, w: f32| Rect::new(x, band.y, w, band.h);
-    let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true);
+    let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true, FontWeight::Regular);
 
     if let Some(rate) = rate {
-        let unit_w = measurer.measure_width("tok/s", mono_tm.size, false);
+        let unit_w = measurer.measure_width("tok/s", mono_tm.size, false, FontWeight::Regular);
         let rate_max = (row.remaining_w() - gap.unwrap_or(PULSE_GAP) - 3.5 - unit_w
             - PULSE_GAP - elapsed_w).max(0.0);
-        let rate_w = measurer.measure_weighted(rate, ui_tm.size, true, FontWeight::Medium);
+        let rate_w = measurer.measure_width(rate, ui_tm.size, true, FontWeight::Medium);
         let x = row.alloc_left(rate_w.min(rate_max), gap);
         let rate_tm = TypeMetrics { size: ui_tm.size, ..mono_tm };
         label_in(scene, line(x, rate_w.min(rate_max)), rate, pal.fg1, rate_tm, FontWeight::Medium, TextAlign::Left);
@@ -553,8 +553,8 @@ fn draw_telemetry_tail(
     // before optional right-side metrics, shedding the leading metric first, then cache.
     let mut metrics = [cached.map(|text| (Some("cached"), text)), detail].map(|pair| {
         pair.map(|(label, value)| {
-            let label = label.map(|text| (text, measurer.measure_width(text, label_tm.size, false)));
-            let value_w = measurer.measure_width(value, mono_tm.size, true);
+            let label = label.map(|text| (text, measurer.measure_width(text, label_tm.size, false, FontWeight::Regular)));
+            let value_w = measurer.measure_width(value, mono_tm.size, true, FontWeight::Regular);
             let width = PULSE_GAP + value_w + label.map_or(0.0, |(_, w)| 4.0 + w);
             (label, value, value_w, width)
         })
@@ -593,12 +593,8 @@ mod tests {
     struct Fixed;
 
     impl TextMeasurer for Fixed {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 

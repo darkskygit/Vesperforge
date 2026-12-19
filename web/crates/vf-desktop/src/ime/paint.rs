@@ -27,7 +27,7 @@ impl TextInputHost {
         let (off, cw) = match &ed.preedit {
             Some(p) => p.clause.map_or((sa + p.text.len(), 2.0), |(cs, ce)| {
                 let w = m
-                    .measure_weighted(
+                    .measure_width(
                         p.text.get(cs..ce).unwrap_or(""),
                         g.fs,
                         g.mono,
@@ -198,7 +198,7 @@ fn emit_editor(
         ((rect.h - g.lh) * 0.5).max(0.0)
     };
     let (bx, by) = (rect.x - ed.scroll_x, rect.y + pad - ed.scroll_y);
-    let meas = |s: &str| m.measure_weighted(s, g.fs, g.mono, FontWeight::Regular);
+    let meas = |s: &str| m.measure_width(s, g.fs, g.mono, FontWeight::Regular);
     if display.is_empty() {
         if let Some(p) = ph
             && !p.is_empty()

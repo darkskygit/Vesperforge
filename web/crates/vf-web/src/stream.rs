@@ -248,7 +248,7 @@ impl StepRow {
     /// clipped to `max_w`.
     #[allow(clippy::too_many_arguments)]
     fn text(&mut self, scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, text: &str, color: vf_gpui::theme::Color, tm: vf_gpui::text::TypeMetrics, weight: FontWeight, max_w: f32, gap: f32) {
-        let w = measurer.measure_weighted(text, tm.size, tm.mono, weight).min(max_w);
+        let w = measurer.measure_width(text, tm.size, tm.mono, weight).min(max_w);
         label_in(scene, Rect::new(self.left, self.row.y, max_w, self.row.h), text, color, tm, weight, TextAlign::Left);
         self.left += w + gap;
     }
@@ -263,7 +263,7 @@ impl StepRow {
 
     /// Draws right aligned text as the next status item.
     fn right_text(&mut self, scene: &mut SceneBuilder, measurer: &dyn TextMeasurer, text: &str, color: vf_gpui::theme::Color, tm: vf_gpui::text::TypeMetrics) {
-        let w = measurer.measure_width(text, tm.size, tm.mono);
+        let w = measurer.measure_width(text, tm.size, tm.mono, FontWeight::Regular);
         let slot = self.take_right(w);
         // The label box reaches back to the row start so a measured width never clips the text.
         let label = Rect::new(self.row.x, slot.y, slot.right() - self.row.x, slot.h);
@@ -343,7 +343,7 @@ impl CommandCardHead {
 
     fn take_elapsed(&mut self, scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, elapsed: &str) {
         let elapsed_tm = TypeRole::mono_meta();
-        let ew = measurer.measure_width(elapsed, elapsed_tm.size, elapsed_tm.mono);
+        let ew = measurer.measure_width(elapsed, elapsed_tm.size, elapsed_tm.mono, FontWeight::Regular);
         let slot = self.row.take_right(ew);
         label_in(scene, slot, elapsed, pal.fg3, elapsed_tm, FontWeight::Regular, TextAlign::Right);
     }
@@ -357,7 +357,7 @@ impl CommandCardHead {
             ICON_STROKE,
         );
         let cmd_slot = self.row.rest();
-        let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, cmd_slot.w);
+        let cmd = crate::perm_rules::truncate_middle(measurer, cmd, mono_tm.size, true, FontWeight::Regular, cmd_slot.w);
         label_in(scene, cmd_slot, cmd, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
     }
 }
@@ -1477,9 +1477,9 @@ fn render_prompt_line_with_mentions(
                 {
                     scene.selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), plain,
                         pal.fg1, measurer, prompt_tm, FontWeight::Medium, false, None);
-                    x += measurer.measure_weighted(plain, prompt_tm.size, false, FontWeight::Medium);
+                    x += measurer.measure_width(plain, prompt_tm.size, false, FontWeight::Medium);
                 }
-                let pw = measurer.measure_width(tok, mono_tm.size, true) + 8.0;
+                let pw = measurer.measure_width(tok, mono_tm.size, true, FontWeight::Regular) + 8.0;
                 let pill_r = Rect::new(x, y + 1.0, pw, 20.0);
                 scene.fill_rect(pill_r, pal.sel, R_CHIP - 2.0);
                 label_in(scene, pill_r, tok, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Center);
@@ -1551,8 +1551,14 @@ fn render_prompt_block(
 
     let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
     let lines: Vec<_> = wrap_text_lines_with_breaks(
-        measurer, &turn.prompt, text_max_w, prompt_tm.size, false,
-    ).collect();
+        measurer,
+        &turn.prompt,
+        text_max_w,
+        prompt_tm.size,
+        false,
+        FontWeight::Medium,
+    )
+    .collect();
     let text_h = (lines.len().max(1) as f32) * prompt_tm.line_height;
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
@@ -1610,7 +1616,7 @@ fn render_prompt_block(
                 .or_else(|| att.mime.split_once('/').map(|(_, sub)| sub.to_owned()))
                 .unwrap_or_default();
             let tm = TypeRole::mono_meta();
-            let ew = measurer.measure_width(&ext, tm.size, true);
+            let ew = measurer.measure_width(&ext, tm.size, true, FontWeight::Regular);
             if ew < r.w - 4.0 {
                 scene.text(r.x + (r.w - ew) * 0.5, r.y + r.h * 0.5 + 4.0, &ext, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
             }
@@ -1735,10 +1741,10 @@ fn render_wake_row(
     let content_w = line.room();
     let meta_tm = TypeRole::Meta.metrics();
     let mono_tm = TypeRole::Mono.metrics();
-    let reason = truncate_end(measurer, &wake.reason, meta_tm.size, false, content_w * 0.52);
-    let reason_w = measurer.measure_width(&reason, meta_tm.size, false);
+    let reason = truncate_end(measurer, &wake.reason, meta_tm.size, false, FontWeight::Regular, content_w * 0.52);
+    let reason_w = measurer.measure_width(&reason, meta_tm.size, false, FontWeight::Regular);
     let cmd_w = (content_w - reason_w - STEP_GAP).max(0.0);
-    let cmd = truncate_middle(measurer, &wake.command, mono_tm.size, mono_tm.mono, cmd_w);
+    let cmd = truncate_middle(measurer, &wake.command, mono_tm.size, mono_tm.mono, FontWeight::Regular, cmd_w);
     line.text(scene, measurer, &cmd, pal.fg2, mono_tm, FontWeight::Regular, cmd_w, STEP_GAP);
     line.text(scene, measurer, &reason, pal.fg3, meta_tm, FontWeight::Regular, reason_w, 0.0);
     if actions {
@@ -1802,7 +1808,7 @@ fn render_sticky_prompt_bar(
         turn.prompt.as_str()
     };
     let right_reserve = if show_plan_right { 92.0 } else { 80.0 };
-    let clipped = truncate_end(measurer, title_src, ui_tm.size, false, (axis_w - right_reserve).max(80.0));
+    let clipped = truncate_end(measurer, title_src, ui_tm.size, false, FontWeight::Medium, (axis_w - right_reserve).max(80.0));
     scene.text(
         axis_x,
         cy - ui_tm.line_height * 0.5,
@@ -2244,7 +2250,7 @@ fn render_step(
                         detail_key(scene, y, *node_id);
                         let width = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W);
                         let tm = TypeRole::Ui.metrics();
-                        let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false).count().saturating_sub(40);
+                        let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false, FontWeight::Regular).count().saturating_sub(40);
                         y = render_step_detail(scene, pal, measurer, detail, x + STEP_CHEVRON_SLOT, y, width);
                         if hidden > 0 {
                             let meta_tm = TypeRole::Meta.metrics();
@@ -2379,7 +2385,7 @@ fn render_summary_row(
     let detail = |line: &mut StepRow, scene: &mut SceneBuilder, text: &str| {
         let avail = line.room();
         if avail > STEP_MIN_TEXT {
-            let shown = truncate_end(measurer, text, ui_tm.size, false, avail);
+            let shown = truncate_end(measurer, text, ui_tm.size, false, FontWeight::Regular, avail);
             line.text(scene, measurer, &shown, pal.fg2, ui_tm, FontWeight::Regular, avail, 0.0);
         }
     };
@@ -2394,7 +2400,7 @@ fn render_summary_row(
             line.chevron(scene, pal, None);
             line.icon(scene, IconId::Warning, STEP_ICON, pal.amber);
             title(&mut line, scene, "Hand off failed");
-            let retry_w = measurer.measure_width("Retry", ui_tm.size, false) + 16.0;
+            let retry_w = measurer.measure_width("Retry", ui_tm.size, false, FontWeight::Regular) + 16.0;
             let retry = line.take_right(retry_w).centered(retry_w, 22.0);
             crate::ui::button(scene, pal, retry, ButtonKind::Ghost.style().compact().link_ink(), "Retry", ButtonHit::new("composer:handoff_now", ""));
             detail(&mut line, scene, reason);
@@ -2408,7 +2414,7 @@ fn render_summary_row(
     if let Some((before, after)) = summary.tokens {
         let drop = format!("{} → {}", crate::composer::format_tokens(before), crate::composer::format_tokens(after));
         let mono = TypeRole::mono_meta();
-        if line.room() - measurer.measure_width(&drop, mono.size, mono.mono) > STEP_MIN_TEXT {
+        if line.room() - measurer.measure_width(&drop, mono.size, mono.mono, FontWeight::Regular) > STEP_MIN_TEXT {
             line.right_text(scene, measurer, &drop, pal.fg3, mono);
         }
     }
@@ -2495,7 +2501,7 @@ fn change_counts_width(pal: &Palette2026, measurer: &dyn TextMeasurer, added: us
     let tm = TypeRole::Mono.metrics();
     let labels = change_count_labels(pal, added, removed);
     let gaps = labels.len().saturating_sub(1) as f32 * CHANGE_COUNT_GAP;
-    labels.iter().map(|(text, _)| measurer.measure_width(text, tm.size, tm.mono)).sum::<f32>() + gaps
+    labels.iter().map(|(text, _)| measurer.measure_width(text, tm.size, tm.mono, FontWeight::Regular)).sum::<f32>() + gaps
 }
 
 /// Draws `+A −D` from the left edge of `slot`, centered on its height.
@@ -2503,7 +2509,7 @@ fn draw_change_counts(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let tm = TypeRole::Mono.metrics();
     let mut x = slot.x;
     for (text, color) in change_count_labels(pal, added, removed) {
-        let w = measurer.measure_width(&text, tm.size, tm.mono);
+        let w = measurer.measure_width(&text, tm.size, tm.mono, FontWeight::Regular);
         label_in(scene, Rect::new(x, slot.y, slot.right() - x, slot.h), text, color, tm, FontWeight::Regular, TextAlign::Left);
         x += w + CHANGE_COUNT_GAP;
     }
@@ -2548,7 +2554,7 @@ fn render_work_row(
     if seg.failed > 0 {
         // A count above one sits right of the mark as a tight pair.
         let count = (seg.failed > 1).then(|| seg.failed.to_string());
-        let count_w = count.as_deref().map_or(0.0, |n| measurer.measure_width(n, meta_tm.size, meta_tm.mono) + STEP_PAIR_GAP);
+        let count_w = count.as_deref().map_or(0.0, |n| measurer.measure_width(n, meta_tm.size, meta_tm.mono, FontWeight::Regular) + STEP_PAIR_GAP);
         let pair = line.take_right(FAIL_MARK + count_w);
         scene.icon(IconId::X, Rect::new(pair.x, line.cy - FAIL_MARK * 0.5, FAIL_MARK, FAIL_MARK), pal.red, ICON_STROKE);
         if let Some(n) = count {
@@ -2573,11 +2579,11 @@ fn render_work_row(
     if let Some((tool, arg)) = current {
         let avail = line.room();
         if avail > STEP_MIN_TEXT {
-            let shown_tool = truncate_end(measurer, tool, ui_tm.size, false, avail);
+            let shown_tool = truncate_end(measurer, tool, ui_tm.size, false, FontWeight::Regular, avail);
             line.text(scene, measurer, &shown_tool, pal.fg3, ui_tm, FontWeight::Regular, avail, STEP_GAP);
             let avail = line.room();
             if !arg.is_empty() && avail > STEP_MIN_TEXT {
-                let shown = truncate_end(measurer, arg, mono_tm.size, mono_tm.mono, avail);
+                let shown = truncate_end(measurer, arg, mono_tm.size, mono_tm.mono, FontWeight::Regular, avail);
                 line.text(scene, measurer, &shown, pal.fg3, mono_tm, FontWeight::Regular, avail, 0.0);
             }
         }
@@ -2739,7 +2745,7 @@ fn render_tool_row(
     if !step.summary.is_empty() {
         let avail = line.room();
         if avail > STEP_MIN_TEXT {
-            let shown = truncate_end(measurer, &step.summary, mono_tm.size, mono_tm.mono, avail);
+            let shown = truncate_end(measurer, &step.summary, mono_tm.size, mono_tm.mono, FontWeight::Regular, avail);
             line.text(scene, measurer, &shown, pal.fg2, mono_tm, FontWeight::Regular, avail, 0.0);
         }
     }
@@ -2805,7 +2811,7 @@ fn render_tool_output(
     let start = scene.selectable_len();
     for line in shown {
         let line_start = scene.selectable_len();
-        let clipped = truncate_end(measurer, line, mono_tm.size, true, w - WELL_PAD_X * 2.0);
+        let clipped = truncate_end(measurer, line, mono_tm.size, true, FontWeight::Regular, w - WELL_PAD_X * 2.0);
         scene.selectable_text(Rect::new(card.x + WELL_PAD_X, ly, 0.0, mono_tm.line_height), &clipped,
             pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
         scene.selectable_break(line_start, SpanBreak::Line);
@@ -2846,7 +2852,7 @@ fn render_selectable_lines(
 ) -> f32 {
     let tm = TypeRole::Ui.metrics();
     let start = scene.selectable_len();
-    for (line, after) in wrap_text_lines_with_breaks(measurer, text, w, tm.size, false).take(max_lines) {
+    for (line, after) in wrap_text_lines_with_breaks(measurer, text, w, tm.size, false, FontWeight::Regular).take(max_lines) {
         let line_start = scene.selectable_len();
         scene.selectable_text(Rect::new(x, y, 0.0, tm.line_height), line, pal.fg2,
             measurer, tm, FontWeight::Regular, false, None);
@@ -2932,7 +2938,7 @@ fn render_job_card(
             for (idx, line) in tail.iter().enumerate().skip(first) {
                 let ly = text_top + idx as f32 * tm.line_height;
                 if ly + tm.line_height > inset.y && ly < inset.bottom() {
-                    let clipped = truncate_end(measurer, line, tm.size, true, w - WELL_PAD_X * 2.0);
+                    let clipped = truncate_end(measurer, line, tm.size, true, FontWeight::Regular, w - WELL_PAD_X * 2.0);
                     let line_start = scene.selectable_len();
                     scene.selectable_text(Rect::new(x + WELL_PAD_X, ly, 0.0, tm.line_height), &clipped,
                         pal.fg2, measurer, tm, FontWeight::Regular, false, Some(w - WELL_PAD_X * 2.0));
@@ -2992,7 +2998,7 @@ fn render_job_card(
         JobStatus::Stopped => (None, "stopped".to_owned(), pal.fg3),
         JobStatus::Lost => (None, "ended".to_owned(), pal.fg3),
     };
-    let status_w = if status_text.is_empty() { 0.0 } else { measurer.measure_width(&status_text, meta_tm.size, false) };
+    let status_w = if status_text.is_empty() { 0.0 } else { measurer.measure_width(&status_text, meta_tm.size, false, FontWeight::Regular) };
     let icon_w = if status_icon.is_some() { if status_text.is_empty() { 12.0 } else { 16.0 } } else { 0.0 };
     if status_w + icon_w > 0.0 {
         let slot = hdr.take_right(icon_w + status_w);
@@ -3073,7 +3079,7 @@ fn render_stream_card(
             hdr.take_elapsed(scene, pal, measurer, elapsed);
             if let Some(passed) = passed_label {
                 let passed_tm = TypeRole::Meta.metrics();
-                let pw = measurer.measure_width(passed, passed_tm.size, false);
+                let pw = measurer.measure_width(passed, passed_tm.size, false, FontWeight::Regular);
                 let slot = hdr.take_right(16.0 + pw);
                 scene.icon(IconId::Check, Rect::new(slot.x, hdr.cy - 6.0, 12.0, 12.0), pal.green, ICON_STROKE);
                 label_in(scene, Rect::new(slot.x + 16.0, slot.y, pw, slot.h), passed, pal.green, passed_tm, FontWeight::Regular, TextAlign::Left);
@@ -3092,7 +3098,7 @@ fn render_stream_card(
                 for (idx, line) in tail.iter().take(5).enumerate() {
                     let line_start = scene.selectable_len();
                     let ly = card.y + head_h + 6.0 + (idx as f32) * 20.0;
-                    let clipped = truncate_end(measurer, line, mono_tm.size, true, w - WELL_PAD_X * 2.0);
+                    let clipped = truncate_end(measurer, line, mono_tm.size, true, FontWeight::Regular, w - WELL_PAD_X * 2.0);
                     scene.selectable_text(Rect::new(card.x + WELL_PAD_X, ly, 0.0, mono_tm.line_height), &clipped,
                         pal.fg2, measurer, mono_tm, FontWeight::Regular, false, Some(w - WELL_PAD_X * 2.0));
                     scene.selectable_break(line_start, SpanBreak::Line);
@@ -3109,7 +3115,7 @@ fn render_stream_card(
         } => {
             let insets = CardInsets::error_recovery();
             let reason_x = insets.title_x(x);
-            let code_w = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true) };
+            let code_w = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true, FontWeight::Regular) };
             let code_reserve = if code.is_empty() { 0.0 } else { code_w + CARD_PAD_X };
             let reason_w = (x + w - insets.right - code_reserve - reason_x).max(80.0);
             let title_tm = TypeRole::Title.metrics();
@@ -3131,8 +3137,8 @@ fn render_stream_card(
                 let width = natural_width.min(avail_w);
                 let label = if natural_width > avail_w {
                     let weight = if kind == ButtonKind::Reversed { FontWeight::Medium } else { FontWeight::Regular };
-                    let chrome = natural_width - measurer.measure_weighted(label, ui_tm.size, false, weight);
-                    truncate_end(measurer, label, ui_tm.size, false, avail_w - chrome)
+                    let chrome = natural_width - measurer.measure_width(label, ui_tm.size, false, weight);
+                    truncate_end(measurer, label, ui_tm.size, false, weight, avail_w - chrome)
                 } else {
                     label.to_owned()
                 };
@@ -3219,7 +3225,7 @@ fn render_stream_card(
                 tags.iter().map(|t| badge_width(measurer, t, tag_style)).sum::<f32>()
                     + (tags.len().saturating_sub(1) as f32) * 8.0
             };
-            let title_single_w = measurer.measure_weighted(&title, title_tm.size, false, FontWeight::Medium);
+            let title_single_w = measurer.measure_width(&title, title_tm.size, false, FontWeight::Medium);
             let all_tags_w = tags_width(scope_tags);
             let fits_one_line = if all_tags_w == 0.0 {
                 title_single_w <= header_avail
@@ -3236,7 +3242,7 @@ fn render_stream_card(
                 if wrapped.is_empty() { vec![title] } else { wrapped }
             };
             let header_h = (title_lines.len() as f32 * title_tm.line_height + 10.0).max(30.0);
-            let reason_lines = reason.as_deref().map_or_else(Vec::new, |text| measurer.wrap_lines(text, box_w, ui_tm.size, false));
+            let reason_lines = reason.as_deref().map_or_else(Vec::new, |text| measurer.wrap_lines(text, box_w, ui_tm.size, false, FontWeight::Regular));
             let reason_h = if reason_lines.is_empty() { 0.0 } else { reason_lines.len() as f32 * ui_tm.line_height + 6.0 };
             let coarse = fold.coarse_pointer;
             let btn_top_gap = if coarse { 16.0 } else { 12.0 };
@@ -3301,7 +3307,7 @@ fn render_stream_card(
                 let tail = ButtonHit { target: Some(hit_btn(split)), ..ButtonHit::new("approval:split_menu", approval_id) };
                 // The split face paints the fill, so lay the label and keycap out with the same row the button uses.
                 let (main_r, white) = split_button(scene, pal, full_allow_r, split_w, style, main, tail);
-                let label_w = measurer.measure_weighted("Allow once", ui_tm.size, false, FontWeight::Medium);
+                let label_w = measurer.measure_width("Allow once", ui_tm.size, false, FontWeight::Medium);
                 let key_w = if show_keycap { keycap_width(measurer, &allow_key) } else { 0.0 };
                 let gap = if show_keycap { 6.0 } else { 0.0 };
                 let mut row = InlineRow::centered(main_r, label_w + gap + key_w, gap);
@@ -3320,11 +3326,11 @@ fn render_stream_card(
                     let vp_w = scene.viewport_width().max(240.0);
                     let max_menu_w = (vp_w - 16.0).min(440.0).max(200.0);
                     let kbd2_w = if !show_keycap { 0.0 } else { keycap_width(measurer, &keys.chord("Mod+Shift+Enter")) + 8.0 };
-                    let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
-                    let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
+                    let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false, FontWeight::Regular) + 24.0;
+                    let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true, FontWeight::Regular) + 52.0 + kbd2_w;
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
                     let label_max_w = (menu_w - 46.0 - kbd2_w).max(60.0);
-                    let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
+                    let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true, FontWeight::Regular).len().max(1);
                     let touch = coarse;
                     let row_h = crate::menu::menu_row_height(touch);
                     let row1_h = (rule_lines as f32 * mono_tm.line_height + 12.0).max(row_h);
@@ -3501,7 +3507,7 @@ struct PreviewLayout {
 
 fn wrap_segments(measurer: &dyn TextMeasurer, line: &str, first_w: f32, cont_w: f32, size: f32) -> Vec<(String, SpanBreak)> {
     if line.is_empty() { return vec![(String::new(), SpanBreak::Line)]; }
-    let mut first_it = wrap_text_lines_with_breaks(measurer, line, first_w, size, true);
+    let mut first_it = wrap_text_lines_with_breaks(measurer, line, first_w, size, true, FontWeight::Regular);
     let Some((head, after)) = first_it.next() else { return vec![(String::new(), SpanBreak::Line)]; };
     if first_it.next().is_none() {
         return vec![(head.to_owned(), SpanBreak::Line)];
@@ -3509,7 +3515,7 @@ fn wrap_segments(measurer: &dyn TextMeasurer, line: &str, first_w: f32, cont_w: 
     let mut out = vec![(head.to_owned(), SpanBreak::from_whitespace(after))];
     let rest = &line[(head.len() + after.len()).min(line.len())..];
     if !rest.is_empty() {
-        out.extend(wrap_text_lines_with_breaks(measurer, rest, cont_w, size, true)
+        out.extend(wrap_text_lines_with_breaks(measurer, rest, cont_w, size, true, FontWeight::Regular)
             .map(|(seg, ws)| (seg.to_owned(), SpanBreak::from_whitespace(ws))));
     }
     if let Some(last) = out.last_mut() { last.1 = SpanBreak::Line; }
@@ -3519,14 +3525,14 @@ fn wrap_segments(measurer: &dyn TextMeasurer, line: &str, first_w: f32, cont_w: 
 fn layout_preview_box(pal: &Palette2026, measurer: &dyn TextMeasurer, preview: &ApprovalPreview, box_w: f32, narrow: bool, expanded: bool) -> PreviewLayout {
     let mono_tm = TypeRole::Mono.metrics();
     let inner_w = (box_w - WELL_PAD_X * 2.0).max(40.0);
-    let two_sp = measurer.measure_width("  ", mono_tm.size, true);
-    let gutter_w = measurer.measure_width("+ ", mono_tm.size, true);
-    let char_w = measurer.measure_width("M", mono_tm.size, true).max(1.0);
+    let two_sp = measurer.measure_width("  ", mono_tm.size, true, FontWeight::Regular);
+    let gutter_w = measurer.measure_width("+ ", mono_tm.size, true, FontWeight::Regular);
+    let char_w = measurer.measure_width("M", mono_tm.size, true, FontWeight::Regular).max(1.0);
     let (head_lines, head_verb) = if let Some((obj, verb)) = &preview.head {
         let lines = wrap_segments(measurer, obj, inner_w, inner_w, mono_tm.size);
         let v = (!verb.is_empty()).then(|| {
-            let last_w = measurer.measure_width(lines.last().map(|(s, _)| s.as_str()).unwrap_or(""), mono_tm.size, true);
-            (verb.clone(), last_w + two_sp + measurer.measure_width(verb, mono_tm.size, true) <= inner_w)
+            let last_w = measurer.measure_width(lines.last().map(|(s, _)| s.as_str()).unwrap_or(""), mono_tm.size, true, FontWeight::Regular);
+            (verb.clone(), last_w + two_sp + measurer.measure_width(verb, mono_tm.size, true, FontWeight::Regular) <= inner_w)
         });
         (lines, v)
     } else {
@@ -3551,7 +3557,7 @@ fn layout_preview_box(pal: &Palette2026, measurer: &dyn TextMeasurer, preview: &
                 }
             }
             PreviewRow::Field { key, value } => {
-                let k_lines = measurer.wrap_lines(key, key_col_w.max(char_w), mono_tm.size, true);
+                let k_lines = measurer.wrap_lines(key, key_col_w.max(char_w), mono_tm.size, true, FontWeight::Regular);
                 let k_lines = if k_lines.is_empty() { vec![String::new()] } else { k_lines };
                 let mut v_lines = Vec::new();
                 for raw in value.split('\n') {
@@ -3577,7 +3583,7 @@ fn layout_preview_box(pal: &Palette2026, measurer: &dyn TextMeasurer, preview: &
 #[allow(clippy::too_many_arguments)]
 fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, layout: &PreviewLayout, bg: vf_gpui::theme::Color, x: f32, y: f32, w: f32, expand_key: &str, narrow: bool) -> f32 {
     let mono_tm = TypeRole::Mono.metrics();
-    let two_sp = measurer.measure_width("  ", mono_tm.size, true);
+    let two_sp = measurer.measure_width("  ", mono_tm.size, true, FontWeight::Regular);
     let box_r = Rect::new(x, y, w, layout.height);
     scene.fill_rect(box_r, bg, R_CHIP);
     scene.stroke_rect(box_r, pal.line, HAIRLINE, R_CHIP, false);
@@ -3588,7 +3594,7 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
         scene.selectable_text(Rect::new(box_r.x + WELL_PAD_X, ry, 0.0, mono_tm.line_height), line, pal.fg1, measurer, mono_tm, FontWeight::Regular, false, None);
         if i + 1 == layout.head_lines.len() && let Some((verb, true)) = &layout.head_verb {
             scene.selectable_break(ls, SpanBreak::Whitespace("  ".to_owned()));
-            let vx = box_r.x + WELL_PAD_X + measurer.measure_width(line, mono_tm.size, true) + two_sp;
+            let vx = box_r.x + WELL_PAD_X + measurer.measure_width(line, mono_tm.size, true, FontWeight::Regular) + two_sp;
             scene.selectable_text(Rect::new(vx, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
         }
         scene.selectable_break(ls, brk.clone());
@@ -3683,7 +3689,7 @@ pub(crate) fn render_deferred_split_menu(
         crate::ui::keycap(scene, pal, kbd2_r, &session_key, crate::ui::KeycapStyle::Default);
         (kbd2_r.x - 8.0 - label_x).max(40.0)
     };
-    let wrapped = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true);
+    let wrapped = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true, FontWeight::Regular);
     let lines = if wrapped.is_empty() { vec![rule.label.clone()] } else { wrapped };
     let text_y0 = r1_cy - lines.len() as f32 * mono_tm.line_height * 0.5;
     for (i, line) in lines.iter().enumerate() {
@@ -3896,12 +3902,8 @@ mod tests {
     struct Fixed;
 
     impl TextMeasurer for Fixed {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 
@@ -4329,7 +4331,7 @@ mod tests {
 
         let title_h = TypeRole::Title.metrics().line_height;
         let code_tm = TypeRole::mono_meta();
-        let code_w = Fixed.measure_width("HTTP 501", code_tm.size, true);
+        let code_w = Fixed.measure_width("HTTP 501", code_tm.size, true, FontWeight::Regular);
         assert!((reason_x - (axis_x + 36.0)).abs() < 0.01);
         assert!((reason_y - (card.y + 10.0)).abs() < 0.01);
         assert!(((card.right() - (code_x + code_w)) - CARD_PAD_X).abs() < 0.01);
@@ -4491,7 +4493,7 @@ mod tests {
     struct Grid;
 
     impl TextMeasurer for Grid {
-        fn measure_weighted(&self, text: &str, _size: f32, _mono: bool, _weight: FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, _size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * 7.0
         }
     }
@@ -4511,7 +4513,7 @@ mod tests {
         use vf_gpui::scene::DrawCommand;
         let mut pieces: Vec<Piece> = frame.all_commands().filter_map(|c| match c {
             DrawCommand::Text { x, y, text, line_height, max_width, align, .. } => {
-                let w = Grid.measure_width(text, 13.0, false);
+                let w = Grid.measure_width(text, 13.0, false, FontWeight::Regular);
                 let left = if *align == TextAlign::Right { x - w } else { *x };
                 Some(Piece { name: text.clone(), left, right: left + w, cy: y + line_height * 0.5, room_end: x + max_width.unwrap_or(w) })
             }
@@ -4630,7 +4632,7 @@ mod tests {
                         "key" => region("view:page").map(|r| (r.x, r.right())).expect("plugin key"),
                         "wake room" => {
                             let cmd = pieces.iter().find(|p| p.name.starts_with("cargo")).expect("command");
-                            let end = cmd.room_end + STEP_GAP + Grid.measure_width("exited 0", 13.0, false);
+                            let end = cmd.room_end + STEP_GAP + Grid.measure_width("exited 0", 13.0, false, FontWeight::Regular);
                             (end, end)
                         }
                         "rewind" => region("turn:rewind").map(|r| (r.x, r.right())).expect("rewind key"),

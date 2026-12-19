@@ -10,6 +10,24 @@ use winit::window::CursorIcon;
 
 use crate::deep_link::DeepLink;
 
+pub const MIN_WINDOW_WIDTH: u32 = 390;
+pub const MIN_WINDOW_HEIGHT: u32 = 480;
+
+/// Clamps a logical window size to the minimum interactive desktop bounds.
+pub const fn clamp_window_size(width: u32, height: u32) -> (u32, u32) {
+    let w = if width < MIN_WINDOW_WIDTH {
+        MIN_WINDOW_WIDTH
+    } else {
+        width
+    };
+    let h = if height < MIN_WINDOW_HEIGHT {
+        MIN_WINDOW_HEIGHT
+    } else {
+        height
+    };
+    (w, h)
+}
+
 pub(super) const CASCADE_STEP_LOGICAL: f64 = 24.0;
 pub(super) const CASCADE_WRAP_MARGIN_LOGICAL: f64 = 48.0;
 pub const AWAY_NOTIFY_DEDUP_WINDOW: Duration = Duration::from_secs(2);

@@ -10,7 +10,7 @@ use super::{CARET_BLINK_MS, FocusTarget, ImeHostOp, KeyMods, TextInputHost};
 struct FixedMeasurer(f32);
 
 impl TextMeasurer for FixedMeasurer {
-    fn measure_weighted(&self, text: &str, _size_px: f32, _mono: bool, _weight: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, _size_px: f32, _mono: bool, _weight: FontWeight) -> f32 {
         text.chars().count() as f32 * self.0
     }
 }

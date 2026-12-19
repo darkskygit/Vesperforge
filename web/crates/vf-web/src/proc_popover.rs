@@ -239,14 +239,14 @@ pub(crate) fn render(
         }
         if touch || !hovered {
             let elapsed = elapsed_text(elapsed_ms(job, wall_ms));
-            let ew = measurer.measure_width(&elapsed, meta.size, true);
+            let ew = measurer.measure_width(&elapsed, meta.size, true, FontWeight::Regular);
             crate::ui::label_in(scene, Rect::new(row.x, row.y, right - row.x, row.h), &elapsed, pal.fg3, meta, FontWeight::Regular, TextAlign::Right);
             right -= ew + 8.0;
         }
         let command_x = row.x + 26.0;
         let command_w = (right - command_x).max(0.0);
         let command =
-            crate::perm_rules::truncate_middle(measurer, &job.command, mono.size, true, command_w);
+            crate::perm_rules::truncate_middle(measurer, &job.command, mono.size, true, FontWeight::Regular, command_w);
         crate::ui::label_in(scene, Rect::new(command_x, row.y, command_w, row.h), command, pal.fg1, mono, FontWeight::Regular, TextAlign::Left);
         y = row.bottom();
     }
@@ -254,7 +254,7 @@ pub(crate) fn render(
         y = menu_separator(scene, pal, panel, y);
         let tm = TypeRole::Ui.metrics();
         let label = "Stop all";
-        let label_w = measurer.measure_width(label, tm.size, false);
+        let label_w = measurer.measure_width(label, tm.size, false, FontWeight::Regular);
         let button = Rect::new(
             panel.right() - MENU_PAD - label_w - 16.0,
             y,

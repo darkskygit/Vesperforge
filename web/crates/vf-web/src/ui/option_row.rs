@@ -57,12 +57,12 @@ impl<'a> OptionText<'a> {
         let detail_lines = match self.detail {
             Some(detail)
                 if detail.contains('\n')
-                    || measurer.measure_width(self.label, ui.size, ui.mono)
+                    || measurer.measure_width(self.label, ui.size, ui.mono, FontWeight::Regular)
                         + DETAIL_GAP
-                        + measurer.measure_width(detail, meta.size, meta.mono)
+                        + measurer.measure_width(detail, meta.size, meta.mono, FontWeight::Regular)
                         > avail =>
             {
-                let lines = measurer.wrap_lines(detail, avail, meta.size, meta.mono);
+                let lines = measurer.wrap_lines(detail, avail, meta.size, meta.mono, FontWeight::Regular);
                 if lines.is_empty() { vec![detail.to_owned()] } else { lines }
             }
             _ => Vec::new(),
@@ -87,8 +87,8 @@ impl<'a> OptionText<'a> {
         } else {
             row.y + (row.h - ui.line_height) * 0.5
         };
-        let label = truncate_end(measurer, self.label, ui.size, ui.mono, avail);
-        let label_w = measurer.measure_width(&label, ui.size, ui.mono);
+        let label = truncate_end(measurer, self.label, ui.size, ui.mono, FontWeight::Regular, avail);
+        let label_w = measurer.measure_width(&label, ui.size, ui.mono, FontWeight::Regular);
         super::label_in(scene, Rect::new(tx, label_top, avail, ui.line_height), label, pal.fg1, ui,
             FontWeight::Regular, TextAlign::Left);
         let label_cy = label_top + ui.line_height * 0.5;
@@ -104,7 +104,7 @@ impl<'a> OptionText<'a> {
             let dx = tx + label_w + DETAIL_GAP;
             let line = Rect::new(dx, label_cy - meta.line_height * 0.5, (tx + avail - dx).max(0.0), meta.line_height);
             if line.w > 0.0 {
-                let detail = truncate_end(measurer, detail, meta.size, meta.mono, line.w);
+                let detail = truncate_end(measurer, detail, meta.size, meta.mono, FontWeight::Regular, line.w);
                 super::label_in(scene, line, detail, pal.fg2, meta, FontWeight::Regular, TextAlign::Left);
             }
         }

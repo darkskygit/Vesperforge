@@ -429,7 +429,7 @@ fn run_ct_font(run: &CTRun) -> Option<CFRetained<CTFont>> {
 }
 
 impl TextMeasurer for CoreTextMeasurer {
-    fn measure_weighted(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
         self.measure_styled(text, size_px, mono, weight, false)
     }
 }
@@ -461,7 +461,7 @@ mod tests {
             FontWeight::Semibold,
         ] {
             for (text, size, mono) in samples {
-                let measured = measurer.measure_weighted(text, size, mono, weight);
+                let measured = measurer.measure_width(text, size, mono, weight);
                 let shaped = measurer.shape_line(text, size, mono, weight, false);
                 assert!(measured > 0.0, "empty width for {text}");
                 assert_eq!(
@@ -482,8 +482,8 @@ mod tests {
             FontWeight::Medium,
             FontWeight::Semibold,
         ] {
-            let narrow = measurer.measure_weighted("iiiiiiii", 13.0, true, weight);
-            let wide = measurer.measure_weighted("WWWWWWWW", 13.0, true, weight);
+            let narrow = measurer.measure_width("iiiiiiii", 13.0, true, weight);
+            let wide = measurer.measure_width("WWWWWWWW", 13.0, true, weight);
             assert!(
                 (narrow - wide).abs() < 1e-3,
                 "mono mismatch w={weight:?}: i={narrow} W={wide}"
@@ -500,15 +500,15 @@ mod tests {
             "expected 3 distinct mono weights, got {ps_names:?}"
         );
 
-        let sans_i = measurer.measure_weighted("iiiiiiii", 14.0, false, FontWeight::Regular);
-        let sans_w = measurer.measure_weighted("WWWWWWWW", 14.0, false, FontWeight::Regular);
+        let sans_i = measurer.measure_width("iiiiiiii", 14.0, false, FontWeight::Regular);
+        let sans_w = measurer.measure_width("WWWWWWWW", 14.0, false, FontWeight::Regular);
         assert!(
             sans_w > 2.0 * sans_i,
             "sans not proportional: i={sans_i} W={sans_w}"
         );
-        let reg = measurer.measure_weighted("Vesperforge", 14.0, false, FontWeight::Regular);
-        let med = measurer.measure_weighted("Vesperforge", 14.0, false, FontWeight::Medium);
-        let semi = measurer.measure_weighted("Vesperforge", 14.0, false, FontWeight::Semibold);
+        let reg = measurer.measure_width("Vesperforge", 14.0, false, FontWeight::Regular);
+        let med = measurer.measure_width("Vesperforge", 14.0, false, FontWeight::Medium);
+        let semi = measurer.measure_width("Vesperforge", 14.0, false, FontWeight::Semibold);
         assert!(
             reg < med && med < semi,
             "weights not strictly increasing: {reg} {med} {semi}"
@@ -519,7 +519,7 @@ mod tests {
     fn large_semibold_sans_applies_negative_tracking() {
         let measurer = CoreTextMeasurer::new();
         let text = "Vesperforge Desktop";
-        let with_kern = measurer.measure_weighted(text, 20.0, false, FontWeight::Semibold);
+        let with_kern = measurer.measure_width(text, 20.0, false, FontWeight::Semibold);
         let entry = measurer.font_entry(20.0, false, FontWeight::Semibold, false);
         let without_kern = build_line(text, &entry.font, 0.0)
             .map(|line| unsafe {
@@ -561,7 +561,7 @@ mod tests {
     fn fit_text_honors_half_pixel_tolerance_and_ellipsis_trim() {
         let measurer = CoreTextMeasurer::new();
         let text = "Hello world   example";
-        let full = measurer.measure_weighted(text, 13.0, false, FontWeight::Regular);
+        let full = measurer.measure_width(text, 13.0, false, FontWeight::Regular);
         assert_eq!(
             measurer.fit_text(text, full - 0.4, 13.0, false, FontWeight::Regular, false),
             text
@@ -572,7 +572,7 @@ mod tests {
             !tight.ends_with(" \u{2026}"),
             "trailing space before ellipsis: {tight:?}"
         );
-        assert!(measurer.measure_weighted(&tight, 13.0, false, FontWeight::Regular) <= full * 0.5);
+        assert!(measurer.measure_width(&tight, 13.0, false, FontWeight::Regular) <= full * 0.5);
         assert_eq!(
             measurer.fit_text(text, 1.0, 13.0, false, FontWeight::Regular, false),
             ""

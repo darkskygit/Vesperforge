@@ -104,13 +104,13 @@ impl TextMeasurer for LiveMeasurer<'_> {
             .wrapping_add(self.fallback.measurement_revision())
     }
 
-    fn measure_weighted(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(w) = wasm_bridge::measure(text, size_px, mono, weight as u16) {
                 return w;
             }
         }
-        self.fallback.measure_weighted(text, size_px, mono, weight)
+        self.fallback.measure_width(text, size_px, mono, weight)
     }
 }

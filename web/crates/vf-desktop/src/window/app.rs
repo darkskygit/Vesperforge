@@ -101,14 +101,7 @@ impl DesktopApp {
                     _ => ThemeSelection::System,
                 };
             }
-            if !cfg.size_explicit
-                && let Some((w, h)) = saved.window_size
-                && w > 0
-                && h > 0
-            {
-                cfg.width = w;
-                cfg.height = h;
-            }
+            super::apply_saved_window_size(&mut cfg, saved.window_size);
             if let Some(scale) = saved.font_scale {
                 saved_font_scale = scale;
             }
@@ -322,11 +315,13 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         target: Option<BootTarget>,
     ) -> Option<WindowId> {
+        let (win_w, win_h) = super::clamp_window_size(self.cfg.width, self.cfg.height);
         let mut attrs = Window::default_attributes()
             .with_title("Vesperforge")
-            .with_inner_size(LogicalSize::new(
-                f64::from(self.cfg.width),
-                f64::from(self.cfg.height),
+            .with_inner_size(LogicalSize::new(f64::from(win_w), f64::from(win_h)))
+            .with_min_inner_size(LogicalSize::new(
+                f64::from(super::MIN_WINDOW_WIDTH),
+                f64::from(super::MIN_WINDOW_HEIGHT),
             ));
         attrs = match self.cfg.theme {
             ThemeSelection::Light => attrs.with_theme(Some(Theme::Light)),
@@ -338,8 +333,8 @@ impl DesktopApp {
         {
             let active_dpr = active.window.scale_factor().max(1.0);
             let new_phys = (
-                (f64::from(self.cfg.width) * active_dpr).round().max(1.0) as u32,
-                (f64::from(self.cfg.height) * active_dpr).round().max(1.0) as u32,
+                (f64::from(win_w) * active_dpr).round().max(1.0) as u32,
+                (f64::from(win_h) * active_dpr).round().max(1.0) as u32,
             );
             let monitor_bounds = active.window.current_monitor().map(|m| {
                 let mp = m.position();

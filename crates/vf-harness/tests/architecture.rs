@@ -940,8 +940,9 @@ fn mono_arguments<'a>(name: &str, args: impl Iterator<Item = &'a syn::Expr> + Cl
 fn type_slots(method: &str) -> &[usize] {
     match method {
         "text" | "text_weighted" | "left_text" | "right_text" => &[4, 5],
-        "measure_width" | "measure_weighted" => &[1],
-        "wrap_lines" => &[2],
+        "measure_width" => &[1],
+        "wrap_lines" | "wrap_text_lines" | "wrap_text_lines_with_breaks" => &[2],
+        "truncate_end" => &[2],
         _ => &[],
     }
 }
@@ -1541,7 +1542,7 @@ fn craft_ratchet_monospace_uses() {
             ("deck_popovers.rs", 18),
             ("dialogs.rs", 6),
             ("global_stage.rs", 2),
-            ("inspector.rs", 35),
+            ("inspector.rs", 29),
             ("launchpad.rs", 11),
             ("lightbox.rs", 3),
             ("member.rs", 2),
@@ -1627,7 +1628,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             ctx.scene.text(x, y, "", color, tm.size, tm.line_height, false, weight, false, None);
             label.text();
             ui::button_face(scene, pal, rect, style, None);
-            measurer.wrap_lines("", 400.0, 12.0, false);
+            measurer.wrap_lines("", 400.0, 12.0, false, weight);
             row.left_text(scene, measurer, "", color, 12.0, ui.line_height, false, weight, None);
             row.right_text(scene, measurer, "", color, mono.size, 20.0, true, weight, None);
             scene.fill_rect(rect, color, 0.0);
@@ -1643,8 +1644,8 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
             let _ = TypeMetrics { mono: false, ..xs };
             ui::mono_label(scene, x, y, "", color, tm, weight, w);
             scene.label(rect, "", color, tm.size, true, weight, align);
-            measurer.measure_width("", tm.size, (true));
-            measurer.measure_width("", tm.size, false);
+            measurer.measure_width("", tm.size, (true), weight);
+            measurer.measure_width("", tm.size, false, weight);
             let _ = (Color::rgb(0x24, 0x63, 0xEB), Color::rgba(0x6B, 0x9D, 0xFF, 41), Color::rgb(255, 255, 255));
             let _ = ("#2463EB", "#1B1B1A", "#6B9DFF29");
             if action.starts_with("demo:") {

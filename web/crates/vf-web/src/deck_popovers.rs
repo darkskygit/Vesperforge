@@ -138,7 +138,7 @@ pub(crate) fn render_model_menu(
         .rows
         .iter()
         .filter_map(|r| r.value.as_deref())
-        .map(|v| measurer.measure_width(v, mono_tm.size, true))
+        .map(|v| measurer.measure_width(v, mono_tm.size, true, FontWeight::Regular))
         .fold(0.0_f32, f32::max);
     let has_slots = menu.rows.iter().any(|r| r.slot.is_some());
     // From the row's right edge: the slot key on the row inset, then the readout 4 before it, or
@@ -149,8 +149,8 @@ pub(crate) fn render_model_menu(
     let widest_name = menu
         .rows
         .iter()
-        .map(|r| measurer.measure_width(&r.id, ui_tm.size, false) + if r.reads_images { 18.0 } else { 0.0 })
-        .chain(menu.efforts.iter().map(|(e, _)| measurer.measure_width(e, ui_tm.size, false)))
+        .map(|r| measurer.measure_width(&r.id, ui_tm.size, false, FontWeight::Regular) + if r.reads_images { 18.0 } else { 0.0 })
+        .chain(menu.efforts.iter().map(|(e, _)| measurer.measure_width(e, ui_tm.size, false, FontWeight::Regular)))
         .fold(0.0_f32, f32::max);
     let footer = menu.wired.map(|(used, limit)| {
         format!(
@@ -159,7 +159,7 @@ pub(crate) fn render_model_menu(
             crate::bridge::format_gb(limit)
         )
     });
-    let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true) + 8.0);
+    let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true, FontWeight::Regular) + 8.0);
     let w = (MODEL_NAME_X + widest_name + MODEL_NAME_GAP + right_cols + 2.0 * MENU_PAD).max(footer_w + 8.0).clamp(180.0, 360.0);
     let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
     let row_h = crate::menu::menu_row_height(touch);
@@ -205,15 +205,15 @@ pub(crate) fn render_model_menu(
         let name_x = rr.x + MODEL_NAME_X;
         let img_w = if row.reads_images { 6.0 + img_size } else { 0.0 };
         let name_w = (rr.right() - right_cols - MODEL_NAME_GAP - img_w - name_x).max(24.0);
-        let name = truncate_end(measurer, &row.id, ui_tm.size, false, name_w);
+        let name = truncate_end(measurer, &row.id, ui_tm.size, false, FontWeight::Regular, name_w);
         crate::ui::label(scene, name_x, cy - ui_tm.line_height * 0.5, &name, pal.fg1, ui_tm, FontWeight::Regular, name_w);
         if row.reads_images {
-            let ix = name_x + measurer.measure_width(&name, ui_tm.size, false) + 6.0;
+            let ix = name_x + measurer.measure_width(&name, ui_tm.size, false, FontWeight::Regular) + 6.0;
             scene.icon(IconId::Image, Rect::new(ix, cy - img_size * 0.5, img_size, img_size), pal.fg3, ICON_STROKE);
         }
         if let Some(value) = &row.value {
             let vx = rr.right() - readout_end;
-            let vw = measurer.measure_width(value, mono_tm.size, true);
+            let vw = measurer.measure_width(value, mono_tm.size, true, FontWeight::Regular);
             let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.activity } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         }
@@ -277,7 +277,7 @@ pub(crate) fn render_deck_menu(
         .items
         .iter()
         .map(|item| {
-            let label_w = measurer.measure_width(&item.label, ui_tm.size, false);
+            let label_w = measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular);
             let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
             if external_toggle {
                 2.0 * MENU_PAD + MENU_TEXT_X + label_w + DECK_SWITCH_TAIL
@@ -285,7 +285,7 @@ pub(crate) fn render_deck_menu(
                 let detail_w = item
                     .detail
                     .as_deref()
-                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false));
+                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false, FontWeight::Regular));
                 2.0 * MENU_PAD + DECK_TEXT_COL + label_w + detail_w + MENU_TEXT_X + DECK_MENU_SLACK
             }
         })
@@ -328,7 +328,7 @@ pub(crate) fn render_deck_menu(
         let label_w = external_toggle.then_some((row.right() - DECK_SWITCH_TAIL - label_x).max(0.0));
         scene.text(label_x, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, label_w);
         if let Some(detail) = &item.detail {
-            let dx = row.x + DECK_TEXT_COL + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
+            let dx = row.x + DECK_TEXT_COL + measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular) + 12.0;
             // A choice explains itself in a sentence to read. A fact under the rule stays quiet.
             let detail_fg = if item.action.is_some() || item.disabled { pal.fg2 } else { pal.fg3 };
             scene.text(dx, cy - meta_tm.line_height * 0.5, detail, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - MENU_TEXT_X - dx).max(20.0)));
@@ -397,7 +397,7 @@ fn draw_context_popover(
     let label_y = val_y + (val_tm.line_height - label_tm.line_height) * 0.5;
     let mut hx = pop.x + CONTEXT_PAD_X;
     scene.text(hx, label_y, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-    hx += measurer.measure_width("Context", label_tm.size, false) + CONTEXT_LABEL_GAP;
+    hx += measurer.measure_width("Context", label_tm.size, false, FontWeight::Regular) + CONTEXT_LABEL_GAP;
     let Some(win) = ctx.window else {
         // Without a window there is no fraction, no line and nothing to pick.
         let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
@@ -413,7 +413,7 @@ fn draw_context_popover(
         crate::composer::format_tokens(used),
         crate::composer::format_tokens(win)
     );
-    let of_w = measurer.measure_width(&of_s, meta_tm.size, true);
+    let of_w = measurer.measure_width(&of_s, meta_tm.size, true, FontWeight::Regular);
     let of_y = val_y + (val_tm.line_height - meta_tm.line_height) * 0.5;
     scene.text(pop.right() - CONTEXT_PAD_X - of_w, of_y, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(hard) = ctx.hard {
@@ -448,7 +448,7 @@ fn draw_context_popover(
         CONTEXT_GAP_Y,
     );
     let now_rect = row.take_right(now.width(measurer));
-    let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false));
+    let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false, FontWeight::Regular));
     crate::ui::label_in(scene, lead, "Hand off at", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
     let mut presets = InlineRow::new(row.rest(), 0.0, 0.0, 4.0);
     for val in [40u8, 60, 80] {
@@ -521,12 +521,12 @@ fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
     let col_w = |head: &str, cells: &[String; 3]| {
         cells
             .iter()
-            .map(|c| measurer.measure_width(c, meta_tm.size, true))
-            .fold(measurer.measure_width(head, label_tm.size, false), f32::max)
+            .map(|c| measurer.measure_width(c, meta_tm.size, true, FontWeight::Regular))
+            .fold(measurer.measure_width(head, label_tm.size, false, FontWeight::Regular), f32::max)
     };
     let label_w = labels
         .iter()
-        .map(|l| measurer.measure_width(l, label_tm.size, false))
+        .map(|l| measurer.measure_width(l, label_tm.size, false, FontWeight::Regular))
         .fold(0.0, f32::max);
     let session_w = col_w("Session", &session);
     let last_w = col_w("Last turn", &last);
@@ -538,7 +538,7 @@ fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
         scene.text(left, y, *label, pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
         let mut cell = |text: &str, col_right: f32, head: bool| {
             let (size, mono) = if head { (label_tm.size, false) } else { (meta_tm.size, true) };
-            let w = measurer.measure_width(text, size, mono);
+            let w = measurer.measure_width(text, size, mono, FontWeight::Regular);
             let fg = if head || text == NO_SPEED { pal.fg3 } else { pal.fg1 };
             scene.text(col_right - w, y, text, fg, size, label_tm.line_height, mono, FontWeight::Regular, false, None);
         };
@@ -578,11 +578,11 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
     scene.fill_rect(Rect::new(kx, ky + (label_tm.line_height - 6.0) * 0.5, 6.0, 6.0), swatch, crate::tokens::R_CHIP * 0.25);
     kx += 6.0 + 6.0;
     scene.text(kx, ky, "Cached", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-    kx += measurer.measure_width("Cached", label_tm.size, false) + CONTEXT_LABEL_GAP;
+    kx += measurer.measure_width("Cached", label_tm.size, false, FontWeight::Regular) + CONTEXT_LABEL_GAP;
     scene.text(kx, ky + (label_tm.line_height - val_tm.line_height) * 0.5, &value, value_fg, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(tokens) = tokens {
         let t = crate::composer::format_tokens(tokens);
-        let tw = measurer.measure_width(&t, meta_tm.size, true);
+        let tw = measurer.measure_width(&t, meta_tm.size, true, FontWeight::Regular);
         scene.text(pop.right() - CONTEXT_PAD_X - tw, ky, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }
     let row = Rect::new(pop.x + 8.0, ky - 4.0, pop.w - 16.0, 24.0);
@@ -866,7 +866,7 @@ mod tests {
             assert_eq!(val_y - pop.y, 8.0, "{name}: top gap to value row");
             assert_eq!(ctx_y - pop.y, 10.0, "{name}: Context label centered in 20px row");
             assert!(
-                (val_x - (ctx_x + measurer.measure_width("Context", ctx_sz, ctx_mono)) - 6.0).abs() <= 0.01,
+                (val_x - (ctx_x + measurer.measure_width("Context", ctx_sz, ctx_mono, FontWeight::Regular)) - 6.0).abs() <= 0.01,
                 "{name}: Context label to value gap"
             );
 
@@ -888,7 +888,7 @@ mod tests {
 
             if window.is_some() {
                 let (of_x, of_y, of_sz, of_mono, _) = text_cmd("19k of 262k");
-                let of_right = of_x + measurer.measure_width("19k of 262k", of_sz, of_mono);
+                let of_right = of_x + measurer.measure_width("19k of 262k", of_sz, of_mono, FontWeight::Regular);
                 assert_eq!(of_y - pop.y, 10.0, "{name}: token ratio aligned with Context");
                 assert!((pop.right() - of_right - 12.0).abs() <= 0.01, "{name}: token ratio right inset");
 
@@ -916,7 +916,7 @@ mod tests {
                     "{name}: Hand off now button right inset is 4px"
                 );
                 let (now_x, _, now_sz, now_mono, now_align) = text_cmd("Hand off now");
-                let now_w = measurer.measure_width("Hand off now", now_sz, now_mono);
+                let now_w = measurer.measure_width("Hand off now", now_sz, now_mono, FontWeight::Regular);
                 let now_right = match now_align {
                     TextAlign::Left => now_x + now_w,
                     TextAlign::Center => now_x + now_w * 0.5,
@@ -936,10 +936,10 @@ mod tests {
                 assert_eq!(c_y - pop.y, 80.0, "{name}: Cached y");
                 assert_eq!(t_y - pop.y, 80.0, "{name}: Cached tokens y without 0.5 offset");
                 assert!(
-                    (p_x - (c_x + measurer.measure_width("Cached", c_sz, c_mono)) - 6.0).abs() <= 0.01,
+                    (p_x - (c_x + measurer.measure_width("Cached", c_sz, c_mono, FontWeight::Regular)) - 6.0).abs() <= 0.01,
                     "{name}: Cached label to value gap"
                 );
-                let t_right = t_x + measurer.measure_width("131k", t_sz, t_mono);
+                let t_right = t_x + measurer.measure_width("131k", t_sz, t_mono, FontWeight::Regular);
                 assert!((pop.right() - t_right - 12.0).abs() <= 0.01, "{name}: Cached tokens right inset");
             }
         }

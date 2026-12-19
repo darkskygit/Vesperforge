@@ -13,12 +13,13 @@ pub(crate) fn truncate_middle(
     text: &str,
     size: f32,
     mono: bool,
+    weight: vf_gpui::scene::FontWeight,
     max_w: f32,
 ) -> String {
     if max_w <= 0.0 {
         return String::new();
     }
-    if measurer.measure_width(text, size, mono) <= max_w {
+    if measurer.measure_width(text, size, mono, weight) <= max_w {
         return text.to_owned();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -31,7 +32,7 @@ pub(crate) fn truncate_middle(
         let prefix: String = chars.iter().take(left).collect();
         let suffix: String = chars.iter().skip(chars.len() - right).collect();
         let candidate = format!("{prefix}…{suffix}");
-        if measurer.measure_width(&candidate, size, mono) <= max_w {
+        if measurer.measure_width(&candidate, size, mono, weight) <= max_w {
             return candidate;
         }
         if left >= right && left > 1 {
@@ -60,7 +61,7 @@ pub(crate) fn session_rules_min_width(
     let mono_tm = TypeRole::Mono.metrics();
     rules
         .iter()
-        .map(|r| measurer.measure_width(&r.label, mono_tm.size, true) + 74.0)
+        .map(|r| measurer.measure_width(&r.label, mono_tm.size, true, FontWeight::Regular) + 74.0)
         .fold(0.0_f32, f32::max)
 }
 
@@ -104,7 +105,7 @@ pub(crate) fn render_session_rules_section(
         let text_x = row.x + 30.0;
         let slot_r = Rect::new(row.right() - 26.0, cy - 11.0, 22.0, 22.0);
         let text_max_w = (slot_r.x - 6.0 - text_x).max(40.0);
-        let shown = truncate_middle(measurer, &rule.label, mono_tm.size, true, text_max_w);
+        let shown = truncate_middle(measurer, &rule.label, mono_tm.size, true, FontWeight::Regular, text_max_w);
         crate::ui::label_in(scene, Rect::new(text_x, row.y, text_max_w, row.h), &shown, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Left);
         if shown != rule.label {
             let text_r = Rect::new(text_x, row.y + 2.0, text_max_w, row_h - 4.0);

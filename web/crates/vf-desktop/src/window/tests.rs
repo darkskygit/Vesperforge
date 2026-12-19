@@ -671,3 +671,62 @@ fn demo_clock_advances_active_spinner_after_convergence() {
     );
     assert_ne!(p0, p1, "spinner phase must advance with demo elapsed_ms");
 }
+
+#[test]
+fn min_window_size_clamps_policy_cli_restore_and_persistence() {
+    use std::sync::Arc;
+
+    // 1. Policy helper table-driven cases.
+    let cases = [
+        ((0, 0), (super::MIN_WINDOW_WIDTH, super::MIN_WINDOW_HEIGHT)),
+        ((200, 300), (390, 480)),
+        ((300, 600), (390, 600)),
+        ((800, 300), (800, 480)),
+        ((390, 480), (390, 480)),
+        ((1440, 900), (1440, 900)),
+    ];
+    for ((w, h), expected) in cases {
+        assert_eq!(super::clamp_window_size(w, h), expected, "input ({w}, {h})");
+    }
+
+    // 2. CLI `--size` clamping and zero rejection.
+    let small = parse_window_config(&["--size".to_owned(), "300x400".to_owned()])
+        .expect("small --size should clamp");
+    assert_eq!((small.width, small.height), (390, 480));
+    assert!(small.size_explicit);
+
+    let zero_w = parse_window_config(&["--size".to_owned(), "0x480".to_owned()]);
+    assert!(zero_w.is_err(), "0x480 must still be rejected");
+
+    let normal = parse_window_config(&["--size".to_owned(), "1280x800".to_owned()])
+        .expect("normal --size should parse");
+    assert_eq!((normal.width, normal.height), (1280, 800));
+
+    // 3. Restoring legacy undersized `ui-state.json` window_size clamps to 390x480.
+    let mut restored = parse_window_config(&[]).expect("default config");
+    super::apply_saved_window_size(&mut restored, Some((280, 360)));
+    assert_eq!((restored.width, restored.height), (390, 480));
+
+    let mut explicit = parse_window_config(&["--size".to_owned(), "1200x760".to_owned()])
+        .expect("explicit config");
+    super::apply_saved_window_size(&mut explicit, Some((280, 360)));
+    assert_eq!((explicit.width, explicit.height), (1200, 760));
+
+    // 4. `LiveTransport::save_window_size` clamps before writing to `ui-state.json`.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("vf-desktop-min-size-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let state_path = tmp_dir.join("ui-state.json");
+    let _ = std::fs::remove_file(&state_path);
+    let mut transport = crate::live_transport::LiveTransport::new(
+        "http://127.0.0.1:1".to_owned(),
+        None,
+        Some(state_path.clone()),
+        Arc::new(|_| {}),
+    );
+    transport.save_window_size(200, 300);
+    let loaded = crate::storage::load_ui_state(&state_path);
+    assert_eq!(loaded.window_size, Some((390, 480)));
+    let _ = std::fs::remove_file(&state_path);
+    let _ = std::fs::remove_dir(&tmp_dir);
+}

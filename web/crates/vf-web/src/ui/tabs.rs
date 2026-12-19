@@ -13,7 +13,7 @@ fn weight(selected: bool) -> FontWeight {
 }
 
 fn label_width(measure: &dyn TextMeasurer, label: &str, selected: bool) -> f32 {
-    measure.measure_weighted(label, TypeRole::Ui.metrics().size, false, weight(selected))
+    measure.measure_width(label, TypeRole::Ui.metrics().size, false, weight(selected))
 }
 
 fn tab(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, pad: f32, title: &str,
@@ -44,7 +44,7 @@ fn tab(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, pad: f32, title:
 
 pub(crate) fn builtins(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     head: Rect, left: f32, right: f32, tabs: &[(&str, &str, usize)], active: Option<&str>) -> f32 {
-    let count_w = |count: &str| 5.0 + measure.measure_width(count, TypeRole::Meta.metrics().size, false);
+    let count_w = |count: &str| 5.0 + measure.measure_width(count, TypeRole::Meta.metrics().size, false, FontWeight::Regular);
     let widths: Vec<_> = tabs.iter().map(|(id, title, count)| {
         let count = (*count > 0).then(|| count.to_string());
         (label_width(measure, title, active == Some(*id)), count)
@@ -125,7 +125,7 @@ pub(crate) fn page_tabs(scene: &mut SceneBuilder, pal: &Palette2026, measure: &d
         unused -= add;
         let w = MIN_PLUGIN_W + add;
         let selected = Some(i) == active;
-        let title = truncate_end(measure, page.title, TypeRole::Ui.metrics().size, false, w - 16.0);
+        let title = truncate_end(measure, page.title, TypeRole::Ui.metrics().size, false, weight(selected), w - 16.0);
         let rect = Rect::new(x, head.y + (head.h - TAB_H) * 0.5, w, TAB_H);
         let target = format!("{}/{}", page.plugin, page.view);
         let first = scene.hit_count();

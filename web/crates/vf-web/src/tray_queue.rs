@@ -432,14 +432,14 @@ fn draw_row(
     let slot_left = rect.right() - SLOT_W;
     let img_w = if row.images > 0 {
         let n = row.images.to_string();
-        6.0 + 12.0 + 3.0 + measurer.measure_width(&n, meta.size, false)
+        6.0 + 12.0 + 3.0 + measurer.measure_width(&n, meta.size, false, FontWeight::Regular)
     } else {
         0.0
     };
     let text_max = (slot_left - 6.0 - text_x - img_w).max(0.0);
     let text_col = if row.kind == QueueRowKind::Sent { pal.fg2 } else { pal.fg1 };
-    let shown = truncate_end(measurer, &row.text, ui.size, false, text_max);
-    let shown_w = measurer.measure_width(&shown, ui.size, false);
+    let shown = truncate_end(measurer, &row.text, ui.size, false, FontWeight::Regular, text_max);
+    let shown_w = measurer.measure_width(&shown, ui.size, false, FontWeight::Regular);
     scene.text(text_x, cy - ui.line_height * 0.5, &shown, text_col, ui.size, ui.line_height, false, FontWeight::Regular, false, None);
     if row.images > 0 {
         let ix = text_x + shown_w + 6.0;

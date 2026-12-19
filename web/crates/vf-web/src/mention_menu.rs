@@ -129,16 +129,17 @@ fn truncate_head(
     text: &str,
     size: f32,
     mono: bool,
+    weight: FontWeight,
     max_w: f32,
 ) -> String {
-    if max_w <= 0.0 || measurer.measure_width(text, size, mono) <= max_w {
+    if max_w <= 0.0 || measurer.measure_width(text, size, mono, weight) <= max_w {
         return text.to_owned();
     }
     let chars: Vec<char> = text.chars().collect();
     for skip in 1..chars.len() {
         let tail: String = chars.iter().skip(skip).collect();
         let candidate = format!("…{tail}");
-        if measurer.measure_width(&candidate, size, mono) <= max_w {
+        if measurer.measure_width(&candidate, size, mono, weight) <= max_w {
             return candidate;
         }
     }
@@ -467,11 +468,11 @@ pub(crate) fn render_mention_popup(
         let mut right_edge = rr.right() - 8.0;
         if item.diff_added > 0 || item.diff_removed > 0 {
             let del_s = format!("−{}", item.diff_removed);
-            let del_w = measurer.measure_width(&del_s, meta_tm.size, true);
+            let del_w = measurer.measure_width(&del_s, meta_tm.size, true, FontWeight::Regular);
             crate::ui::label_in(scene, Rect::new(rr.x, rr.y, right_edge - rr.x, rr.h), &del_s, pal.red, meta_tm, FontWeight::Regular, TextAlign::Right);
             right_edge -= del_w + 5.0;
             let add_s = format!("+{}", item.diff_added);
-            let add_w = measurer.measure_width(&add_s, meta_tm.size, true);
+            let add_w = measurer.measure_width(&add_s, meta_tm.size, true, FontWeight::Regular);
             crate::ui::label_in(scene, Rect::new(rr.x, rr.y, right_edge - rr.x, rr.h), &add_s, pal.green, meta_tm, FontWeight::Regular, TextAlign::Right);
             right_edge -= add_w + 8.0;
         } else if let Some(status) = &item.member_status {
@@ -496,10 +497,10 @@ pub(crate) fn render_mention_popup(
         let avail = (right_edge - lx - 16.0).max(0.0);
         if avail > 20.0 {
             if let Some(dir) = &item.dir {
-                let clipped_dir = truncate_head(measurer, dir, meta_tm.size, true, avail);
+                let clipped_dir = truncate_head(measurer, dir, meta_tm.size, true, FontWeight::Regular, avail);
                 crate::ui::label_in(scene, Rect::new(lx + 8.0, rr.y, avail, rr.h), &clipped_dir, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             } else if !item.description.is_empty() {
-                let clipped_desc = truncate_end(measurer, &item.description, ui_tm.size, false, avail);
+                let clipped_desc = truncate_end(measurer, &item.description, ui_tm.size, false, FontWeight::Regular, avail);
                 crate::ui::label_in(scene, Rect::new(lx + 8.0, rr.y, avail, rr.h), &clipped_desc, pal.fg3, ui_tm,
                     FontWeight::Regular, TextAlign::Left);
             }

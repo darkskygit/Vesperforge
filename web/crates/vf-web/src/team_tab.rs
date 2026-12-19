@@ -70,7 +70,7 @@ pub(crate) fn render(
         shape(scene, pal, card.shape, x + MEMBER_PAD_L, y + title_top + (ui_lh - SHAPE_SIZE) * 0.5, now_ms);
         let title_x = x + title_offset;
         let title_width = (width - title_offset - 108.0).max(35.0);
-        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, title_width);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, FontWeight::Medium, title_width);
         label(
             scene,
             Rect::new(title_x, y + title_top, title_width, ui_lh),
@@ -82,7 +82,7 @@ pub(crate) fn render(
         );
         if card.is_lead {
             let tag_x =
-                title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
+                title_x + measure.measure_width(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
             let style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::Meta.metrics()).fill(pal.sel);
             let tag_w = crate::ui::badge_width(measure, "lead", style);
             crate::ui::badge(scene, measure, Rect::new(tag_x, y + title_top, tag_w, ui_lh), "lead", style);
@@ -210,8 +210,8 @@ pub(crate) fn render(
                     .map(|uid| team.recipient_label(uid.trim()))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let from = truncate_end(measure, &from, TypeRole::Ui.metrics().size, false, width * 0.23);
-                let to = truncate_end(measure, &to, TypeRole::Ui.metrics().size, false, width * 0.23);
+                let from = truncate_end(measure, &from, TypeRole::Ui.metrics().size, false, FontWeight::Medium, width * 0.23);
+                let to = truncate_end(measure, &to, TypeRole::Ui.metrics().size, false, FontWeight::Regular, width * 0.23);
                 const ACTIVITY_PAD_X: f32 = 8.0;
                 const ACTIVITY_ICON_W: f32 = 12.0;
                 const ACTIVITY_ICON_GAP: f32 = 4.0;
@@ -229,7 +229,7 @@ pub(crate) fn render(
                     true,
                 );
                 let icon_x = prefix_x
-                    + measure.measure_weighted(&from, TypeRole::Ui.metrics().size, false, FontWeight::Medium)
+                    + measure.measure_width(&from, TypeRole::Ui.metrics().size, false, FontWeight::Medium)
                     + 4.0;
                 let icon = if post.kind.as_deref() == Some("handoff") {
                     IconId::Handoff
@@ -252,7 +252,7 @@ pub(crate) fn render(
                     false,
                     false,
                 );
-                let text_x = to_x + measure.measure_width(&to, TypeRole::Ui.metrics().size, false) + 8.0;
+                let text_x = to_x + measure.measure_width(&to, TypeRole::Ui.metrics().size, false, FontWeight::Regular) + 8.0;
                 let time_str = format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64);
                 let time_x = row.right() - ACTIVITY_PAD_X - ACTIVITY_TIME_W;
                 let text_w = (time_x - text_x - ACTIVITY_TIME_GAP).max(0.0);
@@ -261,7 +261,7 @@ pub(crate) fn render(
                     post.body.lines().next().unwrap_or(""),
                     TypeRole::Ui.metrics().size,
                     false,
-                    text_w,
+                    FontWeight::Regular, text_w,
                 );
                 label(
                     scene,
@@ -285,7 +285,7 @@ pub(crate) fn render(
                 y += row.h;
                 if team.activity_expanded.contains(&post.message) {
                     let body_w = width - ACTIVITY_PAD_X * 2.0;
-                    let lines = measure.wrap_lines(&post.body, body_w, TypeRole::Ui.metrics().size, false);
+                    let lines = measure.wrap_lines(&post.body, body_w, TypeRole::Ui.metrics().size, false, FontWeight::Regular);
                     for line in lines.iter().take(8) {
                         label(
                             scene,
@@ -361,7 +361,7 @@ fn group(
         false,
         true,
     );
-    let count_x = x + measure.measure_weighted(title, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
+    let count_x = x + measure.measure_width(title, TypeRole::Meta.metrics().size, false, FontWeight::Medium) + 8.0;
     let count = count.to_string();
     label(
         scene,
@@ -373,7 +373,7 @@ fn group(
         false,
     );
     if unread {
-        let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 6.0;
+        let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true, FontWeight::Regular) + 6.0;
         scene.fill_rect(Rect::new(dot_x, cy - 3.0, 6.0, 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
     }
     hit(scene, row, "team:group", id);
@@ -496,7 +496,7 @@ pub(crate) fn preview_header(
     const PREVIEW_SHAPE_MIN_PAD: f32 = 2.0;
     let name_x = title.x + pad_x + back_size + PREVIEW_BACK_GAP;
     let name_w = (rx - name_x - (PREVIEW_SHAPE_GAP + PREVIEW_SHAPE_SIZE + PREVIEW_SHAPE_MIN_PAD)).max(20.0);
-    let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
+    let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, FontWeight::Medium, name_w);
     label(
         scene,
         Rect::new(name_x, center - 9.0, name_w, 18.0),
@@ -510,7 +510,7 @@ pub(crate) fn preview_header(
         scene,
         pal,
         card.shape,
-        name_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + PREVIEW_SHAPE_GAP,
+        name_x + measure.measure_width(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + PREVIEW_SHAPE_GAP,
         center - PREVIEW_SHAPE_SIZE * 0.5,
         now_ms,
     );
@@ -616,7 +616,7 @@ pub(crate) fn changes(
                 ICON_STROKE,
             );
             let path_max_w = row.w - path_offset - FILE_PAD_R;
-            let path = truncate_end(measure, &file.path, TypeRole::Mono.metrics().size, true, path_max_w);
+            let path = truncate_end(measure, &file.path, TypeRole::Mono.metrics().size, true, FontWeight::Regular, path_max_w);
             label(
                 scene,
                 Rect::new(row.x + path_offset, y + 6.0, path_max_w, 18.0),
@@ -759,7 +759,7 @@ mod tests {
             DrawCommand::Text { x, text, .. } if text == "+2" => Some(*x),
             _ => None,
         }).expect("+2 stat");
-        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true);
+        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true, FontWeight::Regular);
         assert!(
             ((stat_x + stat_w) - (body.right() - 16.0)).abs() <= 0.5,
             "stat_x={stat_x} stat_w={stat_w} expected_right={}",
@@ -805,7 +805,7 @@ mod tests {
             let retire_x = frame.hit_regions.iter().find(|h| h.action == "team:retire").unwrap().rect.x;
             let name_right = frame.commands.iter().find_map(|c| match c {
                 DrawCommand::Text { x, text, .. } if text == "writer" => {
-                    Some(*x + measure.measure_weighted(text, TypeRole::Ui.metrics().size, false, FontWeight::Medium))
+                    Some(*x + measure.measure_width(text, TypeRole::Ui.metrics().size, false, FontWeight::Medium))
                 }
                 _ => None,
             }).expect("member name");
@@ -860,7 +860,7 @@ mod tests {
             DrawCommand::Text { x, text, .. } if text == "+2" => Some(*x),
             _ => None,
         }).expect("+2 desktop stat");
-        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true);
+        let stat_w = measure.measure_width("+2", TypeRole::Meta.metrics().size, true, FontWeight::Regular);
         assert!(
             ((stat_x + stat_w) - (body.right() - 16.0)).abs() <= 0.5,
             "stat_x={stat_x} stat_w={stat_w} expected_right={}",

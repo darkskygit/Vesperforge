@@ -290,7 +290,7 @@ pub(crate) fn draw_card(
     }
     let q_x = rect.x + 37.0;
     let q_w = (key_x - 8.0 - q_x).max(0.0);
-    let question = truncate_end(measurer, &card.question, ui_tm.size, false, q_w);
+    let question = truncate_end(measurer, &card.question, ui_tm.size, false, FontWeight::Regular, q_w);
     scene.text(q_x, head_cy - ui_tm.line_height * 0.5, &question, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
 
     // Body: the answer in stream Markdown, scrolled inside the card.
@@ -304,7 +304,7 @@ pub(crate) fn draw_card(
             scene.icon(IconId::Warning, Rect::new(rect.x + PAD, cy - 7.0, 14.0, 14.0), pal.amber, ICON_STROKE);
             let retry = Rect::new(rect.right() - 5.0 - KEY, cy - KEY * 0.5, KEY, KEY);
             let tx = rect.x + PAD + 22.0;
-            let reason = truncate_end(measurer, reason, ui_tm.size, false, (retry.x - 8.0 - tx).max(0.0));
+            let reason = truncate_end(measurer, reason, ui_tm.size, false, FontWeight::Regular, (retry.x - 8.0 - tx).max(0.0));
             scene.text(tx, cy - ui_tm.line_height * 0.5, &reason, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             draw_key(scene, pal, retry, IconId::Retry, "btw:retry", "Retry", None, true);
         }
@@ -353,12 +353,8 @@ mod tests {
     struct FixedMeasurer;
 
     impl TextMeasurer for FixedMeasurer {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 

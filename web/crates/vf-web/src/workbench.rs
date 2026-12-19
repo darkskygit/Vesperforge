@@ -910,7 +910,7 @@ pub fn render_workbench_frame(
                 1
             } else {
                 crate::browser_measure::LiveMeasurer::new(&app.measurer)
-                    .wrap_lines(&draft_text, text_w, prompt_tm.size, false)
+                    .wrap_lines(&draft_text, text_w, prompt_tm.size, false, FontWeight::Regular)
                     .len()
                     .max(1)
             };
@@ -1865,10 +1865,10 @@ fn render_toast(
     let btn_w = action.map_or(0.0, |a| crate::ui::button_width(measurer, &a.label, ui_tm, 4.0).ceil());
     let action_w = action.map_or(0.0, |_| crate::tokens::pointer_size(btn_w, touch_action) + 8.0);
     let max_text_w = (area.w - 28.0 - close_w - action_w).clamp(1.0, 440.0);
-    let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false);
+    let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false, FontWeight::Regular);
     let text_w = lines
         .iter()
-        .map(|l| measurer.measure_width(l, ui_tm.size, false))
+        .map(|l| measurer.measure_width(l, ui_tm.size, false, FontWeight::Regular))
         .fold(0.0_f32, f32::max);
     let tw = text_w + 28.0 + action_w + close_w;
     let text_h = ui_tm.line_height * lines.len().max(1) as f32;
@@ -1971,7 +1971,7 @@ mod selection_tests {
                     _ => None,
                 }).unwrap();
                 let medium = vf_gpui::scene::FontWeight::Medium;
-                assert!(face.1 >= measurer.measure_weighted(label, face.0, false, medium) + 4.0);
+                assert!(face.1 >= measurer.measure_width(label, face.0, false, medium) + 4.0);
                 assert_eq!(face.2, vf_gpui::scene::FontWeight::Regular as u16);
 
                 let hit = |action| frame.hit_regions.iter().find(|h| h.action == action).unwrap().rect;

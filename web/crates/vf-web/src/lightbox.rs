@@ -3,7 +3,7 @@
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
@@ -503,9 +503,9 @@ impl ViewerState {
                 let mut parts = caption_parts(item);
                 if let Some(zoom) = zoom { parts.push(format!("{zoom:.0}%")); }
                 if !item.name.is_empty() {
-                    let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true) + META_GAP).sum::<f32>();
+                    let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true, FontWeight::Regular) + META_GAP).sum::<f32>();
                     let room = (caption.w - 16.0 - suffix_w).max(24.0);
-                    parts[0] = truncate_middle(measurer, &item.name, tm.size, room);
+                    parts[0] = truncate_middle(measurer, &item.name, tm.size, FontWeight::Regular, room);
                 }
                 viewer_caption(scene, measurer, caption, &parts, t);
             }
@@ -536,21 +536,34 @@ pub fn tooltip_caption(measurer: &dyn TextMeasurer, item: &ViewerItem) -> String
     let full = caption(item);
     let tm = TypeRole::Meta.metrics();
     let max_w = crate::tooltip::TOOLTIP_MAX_W - 2.0 * crate::tooltip::TOOLTIP_PAD_X - 2.0;
-    if item.name.is_empty() || measurer.measure_width(&full, tm.size, false) <= max_w {
+    if item.name.is_empty() || measurer.measure_width(&full, tm.size, false, FontWeight::Regular) <= max_w {
         return full;
     }
     let suffix = &full[item.name.len()..];
-    let room = (max_w - measurer.measure_width(suffix, tm.size, false)).max(24.0);
-    format!("{}{suffix}", truncate_middle_with(measurer, &item.name, tm.size, false, room))
+    let room = (max_w - measurer.measure_width(suffix, tm.size, false, FontWeight::Regular)).max(24.0);
+    format!("{}{suffix}", truncate_middle_with(measurer, &item.name, tm.size, false, FontWeight::Regular, room))
 }
 
 /// Shortens `text` in the middle so the file name keeps its start and its extension.
-pub fn truncate_middle(measurer: &dyn TextMeasurer, text: &str, size: f32, max_w: f32) -> String {
-    truncate_middle_with(measurer, text, size, true, max_w)
+pub fn truncate_middle(
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    size: f32,
+    weight: FontWeight,
+    max_w: f32,
+) -> String {
+    truncate_middle_with(measurer, text, size, true, weight, max_w)
 }
 
-pub(crate) fn truncate_middle_with(measurer: &dyn TextMeasurer, text: &str, size: f32, mono: bool, max_w: f32) -> String {
-    if measurer.measure_width(text, size, mono) <= max_w {
+pub(crate) fn truncate_middle_with(
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    size: f32,
+    mono: bool,
+    weight: FontWeight,
+    max_w: f32,
+) -> String {
+    if measurer.measure_width(text, size, mono, weight) <= max_w {
         return text.to_owned();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -565,11 +578,11 @@ pub(crate) fn truncate_middle_with(measurer: &dyn TextMeasurer, text: &str, size
             .chain(std::iter::once(&'…'))
             .chain(chars.iter().skip(chars.len() - tail))
             .collect();
-        if measurer.measure_width(&probe, size, mono) <= max_w {
+        if measurer.measure_width(&probe, size, mono, weight) <= max_w {
             return probe;
         }
     }
-    truncate_end(measurer, text, size, mono, max_w)
+    truncate_end(measurer, text, size, mono, weight, max_w)
 }
 
 #[cfg(test)]
@@ -580,12 +593,8 @@ mod tests {
     struct FixedMeasurer;
 
     impl TextMeasurer for FixedMeasurer {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.6
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 
@@ -656,7 +665,7 @@ mod tests {
         let frame = scene.finish();
         let label_w = frame.overlay.iter().find_map(|cmd| match cmd {
             DrawCommand::Text { text, max_width: Some(w), size, .. } if text == "10 / 12" => {
-                Some((*w, FixedMeasurer.measure_width(text, *size, true)))
+                Some((*w, FixedMeasurer.measure_width(text, *size, true, FontWeight::Regular)))
             }
             _ => None,
         }).expect("the viewer shows the full counter");
@@ -954,8 +963,8 @@ mod tests {
     fn caption_keeps_the_extension_when_shortened() {
         assert_eq!(caption(&item("a.png")), "a.png  2880×1800  184.0 KB");
         let long = "截图-一个非常非常非常长的文件名称-2026-12-14-final.png";
-        let shown = truncate_middle(&FixedMeasurer, long, 11.0, 160.0);
+        let shown = truncate_middle(&FixedMeasurer, long, 11.0, FontWeight::Regular, 160.0);
         assert!(shown.contains('…') && shown.ends_with(".png"), "{shown}");
-        assert!(FixedMeasurer.measure_width(&shown, 11.0, true) <= 160.0);
+        assert!(FixedMeasurer.measure_width(&shown, 11.0, true, FontWeight::Regular) <= 160.0);
     }
 }

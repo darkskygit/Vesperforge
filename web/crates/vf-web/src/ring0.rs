@@ -149,7 +149,7 @@ pub(crate) fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) ->
     let text_w = if text.is_empty() {
         0.0
     } else {
-        measurer.measure_weighted(text, tm.size, false, FontWeight::Medium)
+        measurer.measure_width(text, tm.size, false, FontWeight::Medium)
     };
     let icon_w = if icon { 16.0 } else { 0.0 };
     let gap = if icon && !text.is_empty() { 6.0 } else { 0.0 };
@@ -301,7 +301,7 @@ pub fn layout_host_islands(
         let w = match &item {
             IslandItem::Sidebar { .. } => ICON_BUTTON_W,
             IslandItem::Title { text, .. } => {
-                let text_w = measurer.measure_weighted(text, tm.size, false, FontWeight::Medium);
+                let text_w = measurer.measure_width(text, tm.size, false, FontWeight::Medium);
                 (text_w + 14.0).ceil().min(title_room.floor())
             }
             IslandItem::Branch { name, .. } => {
@@ -512,7 +512,7 @@ fn draw_host_menu(
     let header_y = crate::menu::menu_separator(scene, &pal, rect, rect.y + rows_h - crate::menu::MENU_PAD);
     let mut hx = rect.x + 12.0;
     scene.text(hx, header_y + 6.0, "Plugins", pal.fg3, meta.size, meta.line_height, false, FontWeight::Medium, false, Some(64.0));
-    hx += measurer.measure_width("Plugins", meta.size, false) + 2.0 * u;
+    hx += measurer.measure_width("Plugins", meta.size, false, FontWeight::Medium) + 2.0 * u;
 
     for (cnt, lbl, tok) in [
         (isolated.len(), "isolated", "err"),
@@ -524,7 +524,7 @@ fn draw_host_menu(
             continue;
         }
         let chip = format!("{cnt} {lbl}");
-        let cw = measurer.measure_width(&chip, meta.size, false);
+        let cw = measurer.measure_width(&chip, meta.size, false, FontWeight::Medium);
         if hx + cw > rect.x + rect.w - 12.0 {
             break;
         }
@@ -672,7 +672,7 @@ fn render_menu_rows(
         status_dot(scene, pal, row.x + MENU_TEXT_X, cy, dot);
         let mut right = row_right(row);
         if let Some((label, action)) = action {
-            let w = measurer.measure_width(label, meta.size, false) + 16.0;
+            let w = measurer.measure_width(label, meta.size, false, FontWeight::Regular) + 16.0;
             let key = Rect::new(right - w, cy - 11.0, w, 22.0);
             menu_row_hover(scene, pal, key, "host_menu:reconnect");
             crate::ui::keycap(scene, pal, key, label, crate::ui::KeycapStyle::Action);
@@ -688,10 +688,10 @@ fn render_menu_rows(
         let x = row.x + MENU_TEXT_X + 12.0;
         let available = (right - x).max(0.0);
         let text = if matches!(state.connection, ConnectionStatus::Error { .. })
-            && measurer.measure_width(text, ui.size, false) > available
+            && measurer.measure_width(text, ui.size, false, FontWeight::Regular) > available
         {
             let mut prefix: String = text.chars().take(80).collect();
-            while measurer.measure_width(&format!("{prefix}…"), ui.size, false) > available {
+            while measurer.measure_width(&format!("{prefix}…"), ui.size, false, FontWeight::Regular) > available {
                 if prefix.pop().is_none() { break; }
             }
             std::borrow::Cow::Owned(format!("{prefix}…"))
@@ -1247,7 +1247,7 @@ pub fn render_reload_strip(
         .filter(|_| active_failures.len() == 1)
     {
         let lead = format!("{} reload failed", rec.plugin_id);
-        let lead_w = measurer.measure_width(&lead, sm.size, false);
+        let lead_w = measurer.measure_width(&lead, sm.size, false, FontWeight::Medium);
         label_in(
             scene,
             Rect::new(tx, strip.y, avail_text_w, strip.h),
@@ -1266,11 +1266,11 @@ pub fn render_reload_strip(
                 report.failed_stage_name,
                 short7(&rec.content_hash)
             );
-            let suffix_w = measurer.measure_width(&suffix, sm.size, false);
+            let suffix_w = measurer.measure_width(&suffix, sm.size, false, FontWeight::Regular);
             // Who started the reload matters more than the rest of the sentence, so the note
             // keeps its room and the suffix ends in an ellipsis when the strip is narrow.
             let note = "started by the agent";
-            let note_w = measurer.measure_width(note, xs.size, false);
+            let note_w = measurer.measure_width(note, xs.size, false, FontWeight::Regular);
             let note_room = if report.agent_initiated && rest_w >= note_w + 8.0 + 24.0 {
                 note_w + 8.0
             } else {
@@ -1289,7 +1289,7 @@ pub fn render_reload_strip(
             if note_room > 0.0 {
                 label_in(
                     scene,
-                    Rect::new(tx + suffix_w.min(suffix_room) + 8.0, strip.y, measurer.measure_width(&note, xs.size, false) + 1.0, strip.h),
+                    Rect::new(tx + suffix_w.min(suffix_room) + 8.0, strip.y, measurer.measure_width(&note, xs.size, false, FontWeight::Regular) + 1.0, strip.h),
                     note,
                     theme.color(mode, "ink-3"),
                     xs,
@@ -1300,7 +1300,7 @@ pub fn render_reload_strip(
         }
     } else {
         let lead = format!("{} plugin reloads failed.", active_failures.len());
-        let lead_w = measurer.measure_width(&lead, sm.size, false);
+        let lead_w = measurer.measure_width(&lead, sm.size, false, FontWeight::Medium);
         label_in(
             scene,
             Rect::new(tx, strip.y, avail_text_w, strip.h),
@@ -1412,7 +1412,7 @@ fn render_reload_stages_block(
             failed_diag = Some((msg, s.pointer.clone()));
         }
         let lbl = format!("{glyph} {name}");
-        let lw = measurer.measure_width(&lbl, xs.size, false) + 12.0;
+        let lw = measurer.measure_width(&lbl, xs.size, false, FontWeight::Medium) + 12.0;
         scene.text(
             sx,
             y + 2.0,

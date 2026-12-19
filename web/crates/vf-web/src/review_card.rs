@@ -328,7 +328,7 @@ pub fn draw_file_count(
     }
     let tm = TypeRole::Meta.metrics();
     let n = live.len().to_string();
-    let nw = measurer.measure_width(&n, tm.size, false);
+    let nw = measurer.measure_width(&n, tm.size, false, FontWeight::Regular);
     let issue = live.iter().any(|f| f.severity == ReviewSeverity::Issue);
     let color = if issue { pal.amber_dot } else { pal.fg3 };
     let tx = rx - nw;

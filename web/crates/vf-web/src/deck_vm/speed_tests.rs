@@ -14,7 +14,7 @@ use crate::deck_popovers::{ContextPopover, SpeedSection, render_context_popover,
 struct Widths;
 
 impl vf_gpui::text::TextMeasurer for Widths {
-    fn measure_weighted(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
         text.chars().count() as f32 * size * 0.55
     }
 }
@@ -164,7 +164,7 @@ fn texts(scene: &vf_gpui::scene::SceneFrame, measure: &Widths) -> Vec<(String, f
     use vf_gpui::text::TextMeasurer;
     scene.commands.iter().chain(&scene.overlay).filter_map(|command| match command {
         DrawCommand::Text { text, x, size, mono, .. } => {
-            Some((text.clone(), *x, *x + measure.measure_width(text, *size, *mono)))
+            Some((text.clone(), *x, *x + measure.measure_width(text, *size, *mono, FontWeight::Regular)))
         }
         _ => None,
     }).collect()

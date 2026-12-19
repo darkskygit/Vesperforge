@@ -158,6 +158,8 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Th
 
 `panel-bottom-height` is clamped to 60 percent of the viewport height below the topbar (`0.6 * (viewport_height - 56)`).
 
+On macOS, Chrome skips `ui-monospace` and `SF Mono` and falls back to `Menlo` (0.602x advance), while the native desktop shell resolves `SF Mono` (0.618x advance), so code right-edge fades and inline code wraps differ slightly in width between them.
+
 The radius ranges do not overlap, so an override keeps the ladder in order: 6 for buttons, chips, step rows and list rows, 8 for buttons inside the run dock and palette rows (14 minus 6, `GeometryTokens::concentric`), 10 for prompt blocks and cards, 14 for the run dock and the command palette. Status badges and switches are capsules (radius is half the height).
 
 Canvas structural lines and outlines use `HAIRLINE` (0.5 logical px). The renderer rounds the width to whole device pixels with a minimum of one and centers axis-aligned odd widths on half-device-pixel coordinates. Focus rings, status rings and tree guides keep their own widths.

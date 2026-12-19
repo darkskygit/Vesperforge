@@ -495,7 +495,7 @@ pub(crate) fn render(
                         true,
                     );
                     let state_x =
-                        name_x + measure.measure_weighted(name, ui_tm.size, false, FontWeight::Medium) + RUN_NAME_GAP;
+                        name_x + measure.measure_width(name, ui_tm.size, false, FontWeight::Medium) + RUN_NAME_GAP;
                     label(
                         scene,
                         Rect::new(state_x, text_y, width - (state_x - x) - 44.0, ui_tm.line_height),
@@ -508,7 +508,7 @@ pub(crate) fn render(
                     if *applied == Some(true)
                         && let Some(TeamDiffStats { added, removed, .. }) = diff_stats
                     {
-                        let stats_x = state_x + measure.measure_width(word, ui_tm.size, false) + 8.0;
+                        let stats_x = state_x + measure.measure_width(word, ui_tm.size, false, FontWeight::Regular) + 8.0;
                         let add = format!("+{added}");
                         label(
                             scene,
@@ -519,7 +519,7 @@ pub(crate) fn render(
                             true,
                             false,
                         );
-                        let minus_x = stats_x + measure.measure_width(&add, TypeRole::Mono.metrics().size, true) + 6.0;
+                        let minus_x = stats_x + measure.measure_width(&add, TypeRole::Mono.metrics().size, true, FontWeight::Regular) + 6.0;
                         label(
                             scene,
                             Rect::new(minus_x, text_y, width - (minus_x - x), ui_tm.line_height),
@@ -713,7 +713,7 @@ fn render_post(
                 true,
             );
             let time_x =
-                name_x + measure.measure_weighted(&name, ui_tm.size, false, FontWeight::Medium) + HEAD_TIME_GAP;
+                name_x + measure.measure_width(&name, ui_tm.size, false, FontWeight::Medium) + HEAD_TIME_GAP;
             if hovered {
                 label(
                     scene,
@@ -794,12 +794,20 @@ fn render_post(
             narrow,
         );
         if let Some(reply) = reply {
+            let reply_shown = truncate_end(
+                measure,
+                &reply_name,
+                TypeRole::Ui.metrics().size,
+                false,
+                FontWeight::Medium,
+                (width / 2.0 - 58.0).max(55.0),
+            );
             hit(
                 scene,
                 Rect::new(
                     x + CARD_PAD_X,
                     y + CARD_PAD_Y + PILL_TOP_DELTA,
-                    (measure.measure_width(&reply_name, TypeRole::Ui.metrics().size, false) + 28.0)
+                    (measure.measure_width(&reply_shown, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 28.0)
                         .min(width - CARD_PAD_X * 2.0 - 6.0),
                     PILL_H,
                 ),
@@ -905,7 +913,7 @@ fn human_post(
     let tags: Vec<_> = tags
         .into_iter()
         .map(|(name, icon)| {
-            let name = truncate_end(measure, &name, TypeRole::Ui.metrics().size, false, (width / 2.0 - 58.0).max(55.0));
+            let name = truncate_end(measure, &name, TypeRole::Ui.metrics().size, false, FontWeight::Medium, (width / 2.0 - 58.0).max(55.0));
             let width = crate::ui::badge_width(measure, &name, pill_style(icon));
             (name, icon, width)
         })
@@ -918,7 +926,7 @@ fn human_post(
     let first_width = if single_line { top_width - tags_width } else { max_width };
     let mut lines = Vec::new();
     if let Some(first) =
-        wrap_text_lines_with_breaks(measure, body, first_width, metrics.size, false).next()
+        wrap_text_lines_with_breaks(measure, body, first_width, metrics.size, false, FontWeight::Regular).next()
     {
         let consumed = first.0.len() + first.1.len();
         lines.push(first);
@@ -929,7 +937,7 @@ fn human_post(
                 max_width,
                 metrics.size,
                 false,
-            ));
+             FontWeight::Regular,));
         }
     }
     const PILL_TEXT_GAP: f32 = 4.0;
@@ -1075,18 +1083,27 @@ fn question(
     }
     let key = post.message.to_string();
     if post.options.is_empty() {
-        let rect = Rect::new(x + CARD_PAD_X, row_y, if focused && !narrow { 76.0 } else { 60.0 },
-            if coarse { 44.0 } else { ButtonSize::Regular.height() });
+        let reply_label = if focused && !narrow {
+            "Reply ↵"
+        } else {
+            "Reply"
+        };
+        let min_w = if focused && !narrow { 76.0 } else { 60.0 };
+        let btn_w = crate::ui::ButtonSpec::new(ButtonKind::Primary.style(), reply_label)
+            .width(measure)
+            .max(min_w);
+        let rect = Rect::new(
+            x + CARD_PAD_X,
+            row_y,
+            btn_w,
+            if coarse { 44.0 } else { ButtonSize::Regular.height() },
+        );
         button(
             scene,
             pal,
             rect,
             ButtonKind::Primary.style(),
-            if focused && !narrow {
-                "Reply ↵"
-            } else {
-                "Reply"
-            },
+            reply_label,
             ButtonHit { target: Some(rect), ..ButtonHit::new("team:reply_to", &key) },
         );
     } else {
@@ -1132,11 +1149,13 @@ fn question(
         if post.multiple {
             let enabled = chosen.is_some_and(|ids| !ids.is_empty())
                 && team.question_armed(post.message, now_ms);
+            let style = ButtonKind::Primary.style().disabled(!enabled);
+            let submit_w = crate::ui::ButtonSpec::new(style, "Submit").width(measure).max(68.0);
             button(
                 scene,
                 pal,
-                Rect::new(x + CARD_PAD_X, row_y + SUBMIT_GAP, 68.0, ButtonSize::Regular.height()),
-                ButtonKind::Primary.style().disabled(!enabled),
+                Rect::new(x + CARD_PAD_X, row_y + SUBMIT_GAP, submit_w, ButtonSize::Regular.height()),
+                style,
                 "Submit",
                 ButtonHit::new("team:ask_submit", &key),
             );
@@ -1237,12 +1256,8 @@ mod tests {
     struct Fixed;
 
     impl TextMeasurer for Fixed {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 

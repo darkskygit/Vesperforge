@@ -122,7 +122,7 @@ pub(crate) fn focus_ring_with_radius(scene: &mut SceneBuilder, theme: &ThemeToke
 
 /// Width of a button with `text` at `tm` and horizontal padding of 2.5u. Labels are medium weight.
 pub fn button_width(measurer: &dyn TextMeasurer, text: &str, tm: TypeMetrics, u: f32) -> f32 {
-    measurer.measure_weighted(text, tm.size, false, FontWeight::Medium) + 5.0 * u
+    measurer.measure_width(text, tm.size, false, FontWeight::Medium) + 5.0 * u
 }
 
 fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: ButtonStyle) -> Color {
@@ -367,17 +367,17 @@ impl<'a> ButtonSpec<'a> {
         let text = if self.text.is_empty() {
             0.0
         } else {
-            measurer.measure_weighted(self.text, tm.size, tm.mono, self.text_weight())
+            measurer.measure_width(self.text, tm.size, tm.mono, self.text_weight())
         };
         let detail = self.detail.map_or(0.0, |(detail, _)| {
-            measurer.measure_weighted(detail, tm.size, tm.mono, FontWeight::Regular)
+            measurer.measure_width(detail, tm.size, tm.mono, FontWeight::Regular)
         });
         let trailing = self.trailing.map_or(0.0, |trailing| match trailing {
             ButtonTrailing::Chevron => CHEVRON,
             ButtonTrailing::Icon { .. } => size.icon(),
             ButtonTrailing::Keycap(key) => keycap_width(measurer, key),
             ButtonTrailing::Spinner { radius, .. } => radius * 2.0,
-            ButtonTrailing::Hint(hint) => measurer.measure_weighted(hint, tm.size, tm.mono, FontWeight::Regular),
+            ButtonTrailing::Hint(hint) => measurer.measure_width(hint, tm.size, tm.mono, FontWeight::Regular),
         });
         SpecWidths { leading, text, detail, trailing }
     }
@@ -467,7 +467,7 @@ impl<'a> ButtonSpec<'a> {
 /// Width of a keycap for `key`: the monospaced label with 5px on each side, at least square.
 pub fn keycap_width(measurer: &dyn TextMeasurer, key: &str) -> f32 {
     let tm = TypeRole::mono_meta();
-    (measurer.measure_width(key, tm.size, true) + 10.0).max(KEYCAP_H)
+    (measurer.measure_width(key, tm.size, true, FontWeight::Regular) + 10.0).max(KEYCAP_H)
 }
 
 pub enum ButtonIcon {
@@ -616,7 +616,7 @@ mod tests {
         frame.commands.iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, .. } => {
                 let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
-                let w = measure.measure_weighted(text, *size, *mono, weight);
+                let w = measure.measure_width(text, *size, *mono, weight);
                 let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
                 Some((left, left + w, y + line_height * 0.5))
             }

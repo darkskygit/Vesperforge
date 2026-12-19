@@ -730,12 +730,12 @@ impl Ctx<'_> {
                         dx,
                         width: m.width,
                         text_width: if style.code {
-                            self.measurer.measure_width(m.run.text, m.run.metrics.size, true)
+                            self.measurer.measure_width(m.run.text, m.run.metrics.size, true, FontWeight::Regular)
                         } else { m.width },
                         trimmed_width: if style.code || (!style.strike && link.is_none()) {
                             m.width
                         } else {
-                            self.measurer.measure_weighted(m.run.text.trim_end(), m.run.metrics.size, m.run.metrics.mono, m.run.weight)
+                            self.measurer.measure_width(m.run.text.trim_end(), m.run.metrics.size, m.run.metrics.mono, m.run.weight)
                         },
                         size: m.run.metrics.size,
                         mono: m.run.metrics.mono,
@@ -796,7 +796,7 @@ impl Ctx<'_> {
                     let ix = x + (*level as f32 * LIST_INDENT).min(width * 0.4);
                     let gutter = match marker {
                         Marker::Number(n) => {
-                            self.measurer.measure_width(n, body.size, false).max(14.0) + 8.0
+                            self.measurer.measure_width(n, body.size, false, FontWeight::Regular).max(14.0) + 8.0
                         }
                         _ => 20.0,
                     };
@@ -814,7 +814,7 @@ impl Ctx<'_> {
                             }
                         }
                         Marker::Number(n) => {
-                            let w = self.measurer.measure_width(n, body.size, false);
+                            let w = self.measurer.measure_width(n, body.size, false, FontWeight::Regular);
                             self.out.items.push(Item::Text {
                                 x: text_x - 6.0 - w,
                                 y,
@@ -863,7 +863,7 @@ impl Ctx<'_> {
                     let segments = lines.iter().map(|line| {
                         highlight_line(language, line).into_iter().filter_map(|span| {
                             let text = line.get(span.start..span.end).filter(|text| !text.is_empty())?;
-                            let width = self.measurer.measure_width(text, TypeRole::Mono.metrics().size, true);
+                            let width = self.measurer.measure_width(text, TypeRole::Mono.metrics().size, true, FontWeight::Regular);
                             Some(CodeSegment { text: text.to_owned(), width, kind: span.kind })
                         }).collect()
                     }).collect();
@@ -908,14 +908,14 @@ impl Ctx<'_> {
             let metrics = if p.style.code { TypeRole::Mono.metrics() } else { body };
             let (size, mono) = (metrics.size, metrics.mono);
             let weight = if p.style.bold && !p.style.code { FontWeight::Semibold } else { FontWeight::Regular };
-            let w = self.measurer.measure_weighted(&p.text, size, mono, weight);
+            let w = self.measurer.measure_width(&p.text, size, mono, weight);
             natural += w + if p.style.code { 2.0 * CODE_INSET } else { 0.0 };
             for word in p.text.split_whitespace() {
                 let ww = if word.is_ascii() {
-                    self.measurer.measure_weighted(word, size, mono, weight)
+                    self.measurer.measure_width(word, size, mono, weight)
                 } else {
                     word.chars()
-                        .map(|c| self.measurer.measure_weighted(c.encode_utf8(&mut [0; 4]), size, mono, weight))
+                        .map(|c| self.measurer.measure_width(c.encode_utf8(&mut [0; 4]), size, mono, weight))
                         .fold(0.0, f32::max)
                 };
                 minimum = minimum.max(ww.min(140.0));
@@ -1181,7 +1181,7 @@ pub(crate) fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32,
 struct LayoutWidth(f32);
 
 impl TextMeasurer for LayoutWidth {
-    fn measure_weighted(&self, _: &str, _: f32, _: bool, _: FontWeight) -> f32 { self.0 }
+    fn measure_width(&self, _: &str, _: f32, _: bool, _: FontWeight) -> f32 { self.0 }
 }
 
 /// Paints a reply at `(x, y)` and returns its bottom. `caret` is the streaming caret alpha.

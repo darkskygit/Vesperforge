@@ -284,7 +284,7 @@ fn draw_thumb(
                 .unwrap_or_default();
             if !ext.is_empty() {
                 let tm = TypeRole::mono_meta();
-                let w = measurer.measure_width(&ext, tm.size, true);
+                let w = measurer.measure_width(&ext, tm.size, true, FontWeight::Regular);
                 scene.text(r.x + (r.w - w) * 0.5, r.y + 28.0, &ext, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
             }
         }

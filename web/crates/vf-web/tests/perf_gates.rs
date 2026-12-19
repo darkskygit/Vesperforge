@@ -502,14 +502,14 @@ struct CountingMeasurer {
 }
 
 impl TextMeasurer for CountingMeasurer {
-    fn measure_weighted(&self, text: &str, size: f32, mono: bool, weight: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, size: f32, mono: bool, weight: FontWeight) -> f32 {
         if text.starts_with("Review marker ") && !text.starts_with("Review marker 200.") {
             self.history_reflows.set(self.history_reflows.get() + 1);
         }
         *self.widths.borrow_mut().entry((text.to_owned(), size.to_bits(), mono, weight as u16))
             .or_insert_with(|| {
                 self.new_widths.set(self.new_widths.get() + 1);
-                self.inner.measure_weighted(text, size, mono, weight)
+                self.inner.measure_width(text, size, mono, weight)
             })
     }
 }

@@ -137,7 +137,7 @@ impl HRow {
         weight: FontWeight,
         gap_override: Option<f32>,
     ) -> f32 {
-        let w = measurer.measure_weighted(text, size, mono, weight);
+        let w = measurer.measure_width(text, size, mono, weight);
         let x = self.alloc_left(w, gap_override);
         scene.text(
             x,
@@ -168,7 +168,7 @@ impl HRow {
         weight: FontWeight,
         gap_override: Option<f32>,
     ) -> f32 {
-        let w = measurer.measure_weighted(text, size, mono, weight);
+        let w = measurer.measure_width(text, size, mono, weight);
         let x = self.alloc_right(w, gap_override);
         scene.text(
             x,

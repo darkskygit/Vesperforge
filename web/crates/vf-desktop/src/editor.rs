@@ -400,7 +400,7 @@ impl TextEditState {
     ) -> Vec<WrappedLine> {
         let display = self.display_text();
         let text = display.as_ref();
-        let meas = |s: &str| m.measure_weighted(s, fs, mono, FontWeight::Regular);
+        let meas = |s: &str| m.measure_width(s, fs, mono, FontWeight::Regular);
         if !self.multiline {
             return vec![WrappedLine {
                 range: 0..text.len(),
@@ -459,10 +459,7 @@ impl TextEditState {
         };
         let c = clamp_char(display, off.clamp(l.range.start, l.range.end));
         let prefix = display.get(l.range.start..c).unwrap_or("");
-        (
-            idx,
-            m.measure_weighted(prefix, fs, mono, FontWeight::Regular),
-        )
+        (idx, m.measure_width(prefix, fs, mono, FontWeight::Regular))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -678,7 +675,7 @@ fn hit_test_line(
     let (mut best, mut prev_w) = (l.range.start, 0.0f32);
     for (rel, g) in slice.grapheme_indices(true) {
         let er = rel + g.len();
-        let w = m.measure_weighted(slice.get(..er).unwrap_or(""), fs, mono, FontWeight::Regular);
+        let w = m.measure_width(slice.get(..er).unwrap_or(""), fs, mono, FontWeight::Regular);
         if tx < (prev_w + w) * 0.5 {
             return l.range.start + rel;
         }
@@ -698,7 +695,7 @@ mod tests {
     struct FixedMeasurer(f32);
 
     impl TextMeasurer for FixedMeasurer {
-        fn measure_weighted(
+        fn measure_width(
             &self,
             text: &str,
             _size_px: f32,

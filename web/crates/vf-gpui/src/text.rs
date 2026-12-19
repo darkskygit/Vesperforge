@@ -70,14 +70,9 @@ pub trait TextMeasurer {
         0
     }
 
-    fn measure_weighted(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32;
+    fn measure_width(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32;
 
-    /// Width at the regular weight.
-    fn measure_width(&self, text: &str, size_px: f32, mono: bool) -> f32 {
-        self.measure_weighted(text, size_px, mono, FontWeight::Regular)
-    }
-
-    fn wrap_lines_weighted(
+    fn wrap_lines(
         &self,
         text: &str,
         max_width: f32,
@@ -85,11 +80,7 @@ pub trait TextMeasurer {
         mono: bool,
         weight: FontWeight,
     ) -> Vec<String> {
-        wrap_text_lines_weighted(self, text, max_width, size_px, mono, weight)
-    }
-
-    fn wrap_lines(&self, text: &str, max_width: f32, size_px: f32, mono: bool) -> Vec<String> {
-        self.wrap_lines_weighted(text, max_width, size_px, mono, FontWeight::Regular)
+        wrap_text_lines(self, text, max_width, size_px, mono, weight)
     }
 }
 
@@ -368,7 +359,7 @@ impl TextMeasurer for CachedTextMeasurer {
         self.measurement_revision.wrapping_add(backend_rev)
     }
 
-    fn measure_weighted(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
+    fn measure_width(&self, text: &str, size_px: f32, mono: bool, weight: FontWeight) -> f32 {
         if !self.exact_widths.is_empty()
             && let Some(width) = self
                 .exact_widths
@@ -378,7 +369,7 @@ impl TextMeasurer for CachedTextMeasurer {
             return width;
         }
         if let Some(backend) = &self.backend {
-            let width = backend.measure_weighted(text, size_px, mono, weight);
+            let width = backend.measure_width(text, size_px, mono, weight);
             if width.is_finite() && width >= 0.0 {
                 return width;
             }
@@ -440,7 +431,7 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
                 let end = range.end.min(span.end) - span.start;
                 let text = slice_text(run.text, start..end);
                 let width =
-                    measurer.measure_weighted(text, run.metrics.size, run.metrics.mono, run.weight);
+                    measurer.measure_width(text, run.metrics.size, run.metrics.mono, run.weight);
                 let inset = if run.background.is_some() {
                     INLINE_CODE_PADDING
                 } else {
@@ -480,19 +471,8 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
         .collect()
 }
 
-/// Wraps `text` into lines fitting `max_width` using `measurer` at the regular font weight.
-pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
-    measurer: &M,
-    text: &str,
-    max_width: f32,
-    size_px: f32,
-    mono: bool,
-) -> Vec<String> {
-    wrap_text_lines_weighted(measurer, text, max_width, size_px, mono, FontWeight::Regular)
-}
-
 /// Wraps `text` into lines fitting `max_width` using `measurer` at `weight`.
-pub fn wrap_text_lines_weighted<M: TextMeasurer + ?Sized>(
+pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
     measurer: &M,
     text: &str,
     max_width: f32,
@@ -500,7 +480,7 @@ pub fn wrap_text_lines_weighted<M: TextMeasurer + ?Sized>(
     mono: bool,
     weight: FontWeight,
 ) -> Vec<String> {
-    wrap_text_lines_with_breaks_weighted(measurer, text, max_width, size_px, mono, weight)
+    wrap_text_lines_with_breaks(measurer, text, max_width, size_px, mono, weight)
         .map(|(line, _)| line.to_owned())
         .collect()
 }
@@ -512,27 +492,10 @@ pub fn wrap_text_lines_with_breaks<'a, M: TextMeasurer + ?Sized>(
     max_width: f32,
     size_px: f32,
     mono: bool,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
-    wrap_text_lines_with_breaks_weighted(
-        measurer,
-        text,
-        max_width,
-        size_px,
-        mono,
-        FontWeight::Regular,
-    )
-}
-
-fn wrap_text_lines_with_breaks_weighted<'a, M: TextMeasurer + ?Sized>(
-    measurer: &M,
-    text: &'a str,
-    max_width: f32,
-    size_px: f32,
-    mono: bool,
     weight: FontWeight,
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
     let mut ranges = wrap_ranges(text, max_width.max(size_px.max(12.0)), |range| {
-        measurer.measure_weighted(slice_text(text, range), size_px, mono, weight)
+        measurer.measure_width(slice_text(text, range), size_px, mono, weight)
     })
     .into_iter()
     .peekable();
@@ -741,6 +704,7 @@ mod tests {
             70.0,
             13.0,
             false,
+            FontWeight::Regular,
         );
         assert!(wrapped.len() >= 2);
         let truncated = truncate_middle("crates/vf-harness-proto/src/events.rs", 18);
@@ -856,7 +820,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 rich,
-                wrap_text_lines(&measurer, text, 19.0, metrics.size, false)
+                wrap_text_lines(&measurer, text, 19.0, metrics.size, false, FontWeight::Regular)
             );
         }
         // `VF_TEXT_RUN_SAMPLE_DIR` writes the light and dark frames for the browser `rich-text` scene.
@@ -1030,7 +994,7 @@ mod tests {
     #[test]
     fn first_frame_width_table() {
         let mut measurer = CachedTextMeasurer::new();
-        let estimate = measurer.measure_width("/tree", 13.0, false);
+        let estimate = measurer.measure_width("/tree", 13.0, false, FontWeight::Regular);
         // Before any browser data the deterministic estimate stays as it was.
         assert!((estimate - 13.0 * 0.54 * 5.0).abs() < 1e-4);
 
@@ -1043,9 +1007,9 @@ mod tests {
         );
         // Advances scale with the size. A weight without its own table reads the regular one.
         let tree = 0.13 * (40.0 + 30.0 + 50.0 + 60.0 + 60.0);
-        assert!((measurer.measure_width("/tree", 13.0, false) - tree).abs() < 1e-4);
+        assert!((measurer.measure_width("/tree", 13.0, false, FontWeight::Regular) - tree).abs() < 1e-4);
         assert!(
-            (measurer.measure_weighted("/tree", 13.0, false, FontWeight::Medium) - tree).abs()
+            (measurer.measure_width("/tree", 13.0, false, FontWeight::Medium) - tree).abs()
                 < 1e-4
         );
         let medium = [44.0, 64.0, 54.0, 34.0, 100.0, 120.0];
@@ -1056,24 +1020,24 @@ mod tests {
         );
         let medium_tree = 0.13 * (44.0 + 34.0 + 54.0 + 64.0 + 64.0);
         assert!(
-            (measurer.measure_weighted("/tree", 13.0, false, FontWeight::Medium) - medium_tree)
+            (measurer.measure_width("/tree", 13.0, false, FontWeight::Medium) - medium_tree)
                 .abs()
                 < 1e-4
         );
         // CJK and emoji outside the table take their sample width. Joiners and modifiers add
         // nothing. A character with no sample keeps the estimate. Mono has no table yet.
-        assert!((measurer.measure_width("\u{56FD}\u{AC00}", 10.0, false) - 20.0).abs() < 1e-4);
+        assert!((measurer.measure_width("\u{56FD}\u{AC00}", 10.0, false, FontWeight::Regular) - 20.0).abs() < 1e-4);
         let family = "\u{1F468}\u{200D}\u{1F469}\u{FE0F}\u{1F3FD}";
-        assert!((measurer.measure_width(family, 10.0, false) - 24.0).abs() < 1e-4);
-        assert!((measurer.measure_width("\u{3A9}", 10.0, false) - 9.5).abs() < 1e-4);
-        assert!((measurer.measure_width("/tree", 10.0, true) - 30.0).abs() < 1e-4);
+        assert!((measurer.measure_width(family, 10.0, false, FontWeight::Regular) - 24.0).abs() < 1e-4);
+        assert!((measurer.measure_width("\u{3A9}", 10.0, false, FontWeight::Regular) - 9.5).abs() < 1e-4);
+        assert!((measurer.measure_width("/tree", 10.0, true, FontWeight::Regular) - 30.0).abs() < 1e-4);
 
         // An exact width wins, keyed by size to a hundredth of a pixel and by weight.
         measurer.insert_width("/tree", 12.5, false, FontWeight::Regular, 31.0);
-        assert_eq!(measurer.measure_width("/tree", 12.5, false), 31.0);
-        assert!((measurer.measure_width("/tree", 13.0, false) - tree).abs() < 1e-4);
+        assert_eq!(measurer.measure_width("/tree", 12.5, false, FontWeight::Regular), 31.0);
+        assert!((measurer.measure_width("/tree", 13.0, false, FontWeight::Regular) - tree).abs() < 1e-4);
         assert!(
-            (measurer.measure_weighted("/tree", 12.5, false, FontWeight::Medium)
+            (measurer.measure_width("/tree", 12.5, false, FontWeight::Medium)
                 - 0.125 * (44.0 + 34.0 + 54.0 + 64.0 + 64.0))
                 .abs()
                 < 1e-4
@@ -1107,7 +1071,7 @@ mod tests {
     fn measurement_revision_changes_only_when_widths_change() {
         let mut measurer = CachedTextMeasurer::new();
         let weight = FontWeight::Regular;
-        let estimated = measurer.measure_width("abc", 10.0, false);
+        let estimated = measurer.measure_width("abc", 10.0, false, weight);
         let first = measurer.measurement_revision();
         measurer.insert_width("abc", 10.0, false, weight, estimated);
         assert_eq!(measurer.measurement_revision(), first);
@@ -1119,7 +1083,7 @@ mod tests {
         assert!(
             measurer.insert_face(false, weight, 10.0, "abc", &[5.0; 3]).is_ok()
         );
-        assert_eq!(measurer.measure_width("abc", 10.0, false), 15.0);
+        assert_eq!(measurer.measure_width("abc", 10.0, false, weight), 15.0);
         assert_ne!(measurer.measurement_revision(), corrected);
         let with_face = measurer.measurement_revision();
         measurer.insert_width("abc", 10.0, false, weight, 15.0);

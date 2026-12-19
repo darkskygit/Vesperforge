@@ -4182,8 +4182,8 @@ fn changes_pulse_text_fits_beside_the_inspector_and_on_phone() {
             .take_while(|cmd| !matches!(cmd, DrawCommand::PopClip))
             .filter_map(|cmd| {
                 if let DrawCommand::Text { x, text, size, mono, weight, .. } = cmd {
-                    let weight = if *weight == 500 { FontWeight::Medium } else { FontWeight::Regular };
-                    let w = measurer.measure_weighted(text, *size, *mono, weight);
+                    let weight = if *weight == 500 { FontWeight::Medium } else { vf_gpui::scene::FontWeight::Regular };
+                    let w = measurer.measure_width(text, *size, *mono, weight);
                     Some((text.as_str(), *x, *x + w))
                 } else {
                     None
@@ -8736,7 +8736,7 @@ fn assert_sentences_fit(app: &VfWebApp, frame: &crate::app::RenderedAppFrame, se
         let fits: Vec<bool> = frame.scene.commands.iter().chain(&frame.scene.overlay)
             .filter_map(|c| match c {
                 vf_gpui::scene::DrawCommand::Text { text, size, max_width, mono, .. } if text == sentence => {
-                    Some(max_width.is_none_or(|room| room >= measurer.measure_width(text, *size, *mono)))
+                    Some(max_width.is_none_or(|room| room >= measurer.measure_width(text, *size, *mono, vf_gpui::scene::FontWeight::Regular)))
                 }
                 _ => None,
             })
@@ -9633,7 +9633,7 @@ fn the_team_timer_counts_from_the_earliest_running_member_run() {
 
     struct Widths;
     impl vf_gpui::text::TextMeasurer for Widths {
-        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
         }
     }
@@ -9765,7 +9765,7 @@ fn the_team_timer_follows_the_wave_through_wait_reload_and_idle() {
 
     struct Widths;
     impl vf_gpui::text::TextMeasurer for Widths {
-        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
         }
     }
@@ -10216,7 +10216,7 @@ fn a_blocked_run_reads_its_whole_reason_in_the_fixed_footer() {
         }).unwrap_or_else(|| panic!("{w}: a 56 pixel footer"));
         let lines: Vec<_> = frame.commands[at..].iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { x, y, text, size, max_width: Some(max), .. } if footer.contains(*x, *y)
-                && !["Generate", "Show notes"].contains(&text.as_str()) => Some((text.as_str(), measurer.measure_width(text, *size, false), *max)),
+                && !["Generate", "Show notes"].contains(&text.as_str()) => Some((text.as_str(), measurer.measure_width(text, *size, false, vf_gpui::scene::FontWeight::Regular), *max)),
             _ => None,
         }).collect();
         assert_eq!(lines.iter().map(|(text, ..)| *text).collect::<Vec<_>>().join(" "), reason, "{w}");
@@ -10249,7 +10249,7 @@ fn wrapped_section_actions_start_on_the_left_edge_and_trailing_ghost_text_ends_o
     }).expect("sidebar footer");
     let text_end = |payload: &str, label: &str| {
         let rect = hit(&frame, payload);
-        rect.x + rect.w * 0.5 + vf_gpui::text::CachedTextMeasurer::new().measure_width(label, TypeRole::Ui.metrics().size, false) * 0.5
+        rect.x + rect.w * 0.5 + vf_gpui::text::CachedTextMeasurer::new().measure_width(label, TypeRole::Ui.metrics().size, false, vf_gpui::scene::FontWeight::Regular) * 0.5
     };
     assert!((text_end("side6/a0", "+ Add adapter") - (sidebar.right() - 16.0)).abs() < 0.01, "+ Add adapter ends on the sidebar content edge");
     assert!((text_end("s0/a0", "Compare") - 1416.0).abs() < 0.01, "Compare ends on the canvas content edge");
@@ -10428,7 +10428,7 @@ fn team_member_message_fits_the_header_at_both_panel_widths() {
     })).unwrap());
     let mut measure = CachedTextMeasurer::new();
     let size = crate::tokens::TypeRole::Ui.metrics().size;
-    measure.insert_width("Message", size, false, FontWeight::Regular, 50.5);
+    measure.insert_width("Message", size, false, vf_gpui::scene::FontWeight::Regular, 50.5);
     measure.insert_width("Message", size, false, FontWeight::Medium, 52.5);
     for mode in [ThemeMode::Light, ThemeMode::Dark] {
         let pal = crate::tokens::Palette2026::for_mode(mode);
@@ -10441,7 +10441,7 @@ fn team_member_message_fits_the_header_at_both_panel_widths() {
             assert!(button.rect.x + button.rect.w <= panel.x + panel.w - 8.0);
             assert!(frame.all_commands().any(|cmd| matches!(cmd,
                 DrawCommand::Text { text, max_width: Some(width), .. }
-                    if text == "Message" && *width >= measure.measure_width(text, size, false)
+                    if text == "Message" && *width >= measure.measure_width(text, size, false, vf_gpui::scene::FontWeight::Regular)
             )));
         }
     }

@@ -217,6 +217,18 @@ struct WindowConfig {
     open_urls: Vec<String>,
 }
 
+fn apply_saved_window_size(cfg: &mut WindowConfig, saved_window_size: Option<(u32, u32)>) {
+    if !cfg.size_explicit
+        && let Some((w, h)) = saved_window_size
+        && w > 0
+        && h > 0
+    {
+        let (cw, ch) = clamp_window_size(w, h);
+        cfg.width = cw;
+        cfg.height = ch;
+    }
+}
+
 fn parse_size(raw: &str) -> Result<(u32, u32), String> {
     let (w, h) = raw
         .split_once('x')
@@ -297,8 +309,9 @@ fn parse_window_config(args: &[String]) -> Result<WindowConfig, String> {
                     .get(i)
                     .ok_or_else(|| "missing WxH after --size".to_owned())?;
                 let (w, h) = parse_size(raw)?;
-                cfg.width = w;
-                cfg.height = h;
+                let (cw, ch) = clamp_window_size(w, h);
+                cfg.width = cw;
+                cfg.height = ch;
                 cfg.size_explicit = true;
             }
             Some("--open-url") => {

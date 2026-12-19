@@ -543,7 +543,7 @@ pub(crate) fn render_right_stage(
                     false,
                     None,
                 );
-                sx += measurer.measure_width(&add_s, mono_tm.size, true) + 6.0;
+                sx += measurer.measure_width(&add_s, mono_tm.size, true, FontWeight::Regular) + 6.0;
                 scene.text(
                     sx,
                     sy - mono_tm.line_height * 0.5,
@@ -831,29 +831,36 @@ fn render_member_peek_body(
 fn truncate_diff_path(
     measurer: &dyn TextMeasurer,
     path: &str,
-    size: f32,
+    tm: vf_gpui::text::TypeMetrics,
+    weight: FontWeight,
     max_w: f32,
 ) -> (String, String) {
     let Some(slash) = path.rfind('/') else {
-        return (String::new(), truncate_end(measurer, path, size, true, max_w));
+        return (
+            String::new(),
+            truncate_end(measurer, path, tm.size, tm.mono, weight, max_w),
+        );
     };
     let dir = &path[..=slash];
     let name = &path[slash + 1..];
-    let name_w = measurer.measure_width(name, size, true);
+    let name_w = measurer.measure_width(name, tm.size, tm.mono, weight);
     if name_w >= max_w {
-        return (String::new(), truncate_end(measurer, name, size, true, max_w));
+        return (
+            String::new(),
+            truncate_end(measurer, name, tm.size, tm.mono, weight, max_w),
+        );
     }
     let dir_max = max_w - name_w;
-    if measurer.measure_width(dir, size, true) <= dir_max {
+    if measurer.measure_width(dir, tm.size, tm.mono, weight) <= dir_max {
         return (dir.to_owned(), name.to_owned());
     }
     let suffix = path[..slash].rfind('/').map_or(dir, |prev| &dir[prev..]);
     let candidate = format!("…{suffix}");
-    if measurer.measure_width(&candidate, size, true) <= dir_max {
+    if measurer.measure_width(&candidate, tm.size, tm.mono, weight) <= dir_max {
         return (candidate, name.to_owned());
     }
     let ellipsis = "…/";
-    if measurer.measure_width(ellipsis, size, true) <= dir_max {
+    if measurer.measure_width(ellipsis, tm.size, tm.mono, weight) <= dir_max {
         return (ellipsis.to_owned(), name.to_owned());
     }
     (String::new(), name.to_owned())
@@ -1037,7 +1044,7 @@ pub(crate) fn render_diff_file_card_measured(
     };
     let mut rx = card.right() - 8.0 - slot_w - 6.0;
     if file.binary {
-        let bw = measurer.measure_width("binary", mono_tm.size, true);
+        let bw = measurer.measure_width("binary", mono_tm.size, true, FontWeight::Regular);
         scene.text(
             rx - bw,
             cy - mono_tm.line_height * 0.5,
@@ -1052,7 +1059,7 @@ pub(crate) fn render_diff_file_card_measured(
         );
         rx -= bw + 8.0;
     } else if file.truncated && file.preview_lines.is_empty() {
-        let lw = measurer.measure_width("large", mono_tm.size, true);
+        let lw = measurer.measure_width("large", mono_tm.size, true, FontWeight::Regular);
         scene.text(
             rx - lw,
             cy - mono_tm.line_height * 0.5,
@@ -1070,7 +1077,7 @@ pub(crate) fn render_diff_file_card_measured(
         let add_s = format!("+{}", file.added);
         let del_s = format!("−{}", file.removed);
         if file.removed > 0 {
-            let dw = measurer.measure_width(&del_s, mono_tm.size, true);
+            let dw = measurer.measure_width(&del_s, mono_tm.size, true, FontWeight::Regular);
             scene.text(
                 rx - dw,
                 cy - mono_tm.line_height * 0.5,
@@ -1086,7 +1093,7 @@ pub(crate) fn render_diff_file_card_measured(
             rx -= dw + 6.0;
         }
         if file.added > 0 {
-            let aw = measurer.measure_width(&add_s, mono_tm.size, true);
+            let aw = measurer.measure_width(&add_s, mono_tm.size, true, FontWeight::Regular);
             scene.text(
                 rx - aw,
                 cy - mono_tm.line_height * 0.5,
@@ -1109,7 +1116,8 @@ pub(crate) fn render_diff_file_card_measured(
 
     let path_x = status_x + STATUS_SLOT_W;
     let path_max_w = (rx - path_x).max(36.0);
-    let (dir_part, name_part) = truncate_diff_path(measurer, &file.path, mono_tm.size, path_max_w);
+    let (dir_part, name_part) =
+        truncate_diff_path(measurer, &file.path, mono_tm, FontWeight::Regular, path_max_w);
     let mut tx = path_x;
     if !dir_part.is_empty() {
         scene.text(
@@ -1124,7 +1132,7 @@ pub(crate) fn render_diff_file_card_measured(
             false,
             None,
         );
-        tx += measurer.measure_width(&dir_part, mono_tm.size, true);
+        tx += measurer.measure_width(&dir_part, mono_tm.size, true, FontWeight::Regular);
     }
     scene.text(
         tx,
@@ -1291,7 +1299,7 @@ pub(crate) fn render_diff_file_card_measured(
         let mut hunk_spans: Vec<(usize, f32, f32, bool)> = Vec::new();
         for (idx, line) in visible_lines.iter().enumerate() {
             if line.is_hunk_sep {
-                let sep_w = measurer.measure_width("⋯", meta_tm.size, true);
+                let sep_w = measurer.measure_width("⋯", meta_tm.size, true, FontWeight::Regular);
                 scene.text(
                     code_rect.x + (code_rect.w - sep_w) * 0.5,
                     ly - 2.0,
@@ -1357,7 +1365,7 @@ pub(crate) fn render_diff_file_card_measured(
                 );
             } else if let Some(no) = line.line_no {
                 let ns = format!("{no}");
-                let nw = measurer.measure_width(&ns, meta_tm.size, true);
+                let nw = measurer.measure_width(&ns, meta_tm.size, true, FontWeight::Regular);
                 scene.text(
                     card.x + num_col_w - 4.0 - nw,
                     ly + 2.0,
@@ -1402,7 +1410,7 @@ pub(crate) fn render_diff_file_card_measured(
                         scene.record_selectable_text(Rect::new(tx, ly, 0.0, mono_tm.line_height),
                             seg, measurer, mono_tm, FontWeight::Regular);
                     }
-                    tx += measurer.measure_width(seg, mono_tm.size, true);
+                    tx += measurer.measure_width(seg, mono_tm.size, true, FontWeight::Regular);
                 }
             }
             let line_w = tx - (code_x - opts.scroll_x);
@@ -1631,18 +1639,18 @@ fn render_details_body(
     let mut y = body.y + SCROLL_PAD_Y - scroll_y;
     for section in sections {
         // A section's key column fits its widest key up to half the drawer. A longer key wraps.
-        let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false)).fold(0.0, f32::max);
+        let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false, FontWeight::Regular)).fold(0.0, f32::max);
         let label_w = (widest + 12.0).clamp(96.0, (content.w * 0.5).max(96.0));
         let value_x = x + label_w;
         let value_w = (content.right() - value_x).max(80.0);
         scene.text(x, y, &section.title, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Medium, false, None);
         y += meta_tm.line_height + 4.0;
         for (label, value) in &section.rows {
-            let keys = measurer.wrap_lines(label, label_w - 8.0, ui_tm.size, false);
+            let keys = measurer.wrap_lines(label, label_w - 8.0, ui_tm.size, false, FontWeight::Regular);
             for (i, line) in keys.iter().take(3).enumerate() {
                 scene.text(x, y + i as f32 * ui_tm.line_height, line, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(label_w - 8.0));
             }
-            let lines = measurer.wrap_lines(value, value_w, ui_tm.size, false);
+            let lines = measurer.wrap_lines(value, value_w, ui_tm.size, false, FontWeight::Regular);
             for (i, line) in lines.iter().take(6).enumerate() {
                 scene.text(value_x, y + i as f32 * ui_tm.line_height, line, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(value_w));
             }
@@ -1706,7 +1714,7 @@ pub(crate) fn render_apply_preflight_dialog(
     let has_err = !dlg.result.conflicts.is_empty() || !dlg.result.message.is_empty();
     let mut rows: Vec<(String, vf_gpui::theme::Color, vf_gpui::text::TypeMetrics)> = dlg.result.files.iter().take(8).map(|f| {
         let col = if dlg.result.conflicts.contains(f) { pal.red } else { pal.fg1 };
-        (truncate_end(measurer, f, mono_tm.size, true, column), col, mono_tm)
+        (truncate_end(measurer, f, mono_tm.size, true, FontWeight::Regular, column), col, mono_tm)
     }).collect();
     if extra_files > 0 {
         rows.push((format!("+{extra_files} more"), pal.fg3, meta_tm));
@@ -1717,7 +1725,7 @@ pub(crate) fn render_apply_preflight_dialog(
         } else {
             format!("Conflicts in {}", crate::tokens::counted(dlg.result.conflicts.len(), "file"))
         };
-        rows.push((truncate_end(measurer, &msg, ui_tm.size, false, column), pal.red, ui_tm));
+        rows.push((truncate_end(measurer, &msg, ui_tm.size, false, FontWeight::Regular, column), pal.red, ui_tm));
     }
     let body_h = rows.iter().map(|row| row.2.line_height).sum::<f32>()
         + rows.len().saturating_sub(1) as f32 * CONFIRM_LINE_GAP;
@@ -1793,7 +1801,7 @@ pub(crate) fn render_archive_worktree_dialog(
     layout.title(scene, title, pal.fg1);
     let mut y = layout.body_y;
     for f in dlg.files.iter().take(6) {
-        let clipped = truncate_end(measurer, f, mono_tm.size, true, column);
+        let clipped = truncate_end(measurer, f, mono_tm.size, true, FontWeight::Regular, column);
         crate::ui::label(scene, layout.x, y, clipped, pal.fg3, mono_tm, FontWeight::Regular, layout.w);
         y += mono_tm.line_height + CONFIRM_LINE_GAP;
     }
@@ -1860,9 +1868,10 @@ pub(crate) fn render_irreversible_revert_dialog(
         | vf_harness_proto::workspace::RevertDiffRequest::Hunk { path, .. } => path.as_str(),
     };
     let title_tm = TypeRole::Title.metrics();
-    let prefix_w = measurer.measure_weighted("Revert ?", title_tm.size, false, FontWeight::Medium);
+    let prefix_w = measurer.measure_width("Revert ?", title_tm.size, false, FontWeight::Medium);
     let path_max_w = (column - prefix_w).max(60.0);
-    let (dir, name) = truncate_diff_path(measurer, raw_path, title_tm.size, path_max_w);
+    let (dir, name) =
+        truncate_diff_path(measurer, raw_path, title_tm, FontWeight::Medium, path_max_w);
     layout.title(scene, &format!("Revert {dir}{name}?"), pal.fg1);
     crate::ui::label(scene, layout.x, layout.body_y, "This cannot be undone.", pal.fg2, ui_tm,
         FontWeight::Regular, layout.w);
@@ -1874,7 +1883,7 @@ pub(crate) fn render_irreversible_revert_dialog(
 
     if show_hint {
         let hint = format!("Press {confirm_key} to confirm");
-        let hw = measurer.measure_width(&hint, meta_tm.size, false);
+        let hw = measurer.measure_width(&hint, meta_tm.size, false, FontWeight::Regular);
         crate::ui::label(scene, layout.right() - hw, faces[1].bottom() + CONFIRM_LINE_GAP, hint, pal.fg2, meta_tm,
             FontWeight::Regular, hw);
     }

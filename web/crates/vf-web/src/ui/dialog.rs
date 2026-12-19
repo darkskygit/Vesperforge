@@ -262,7 +262,7 @@ impl ConfirmLayout {
 /// Lines of `text` wrapped to `w` at the type role `role`.
 pub(crate) fn wrapped(measure: &dyn TextMeasurer, text: &str, role: TypeRole, w: f32) -> Vec<String> {
     let tm = role.metrics();
-    let lines = measure.wrap_lines(text, w, tm.size, tm.mono);
+    let lines = measure.wrap_lines(text, w, tm.size, tm.mono, FontWeight::Regular);
     if lines.is_empty() { vec![String::new()] } else { lines }
 }
 

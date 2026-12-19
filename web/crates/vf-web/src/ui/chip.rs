@@ -23,7 +23,7 @@ pub(crate) fn choice_path_label(measure: &dyn TextMeasurer, text: &str, width: f
     let chrome = if lead { 18.0 } else { CHOICE_CHROME_WIDTH };
     let available = (width - chrome).max(0.0);
     let weight = if lead { FontWeight::Medium } else { FontWeight::Regular };
-    let fits = |text: &str| measure.measure_weighted(text, size, false, weight) <= available;
+    let fits = |text: &str| measure.measure_width(text, size, false, weight) <= available;
     if !text.contains(" / ") || fits(text) { return text.to_owned(); }
     for (index, _) in text.match_indices(" / ") {
         let tail = format!("…{}", &text[index..]);
@@ -136,7 +136,7 @@ impl BadgeStyle {
 
     fn content_width(&self, measurer: &dyn TextMeasurer, text: &str) -> f32 {
         let icon = self.icon.map_or(0.0, |_| badge_icon_size(text) + if text.is_empty() { 0.0 } else { BADGE_GAP });
-        icon + measurer.measure_weighted(text, self.tm.size, self.tm.mono, self.weight)
+        icon + measurer.measure_width(text, self.tm.size, self.tm.mono, self.weight)
     }
 }
 
@@ -236,7 +236,7 @@ fn pill_part_width(measurer: &dyn TextMeasurer, part: &PillPart<'_>) -> f32 {
     match part {
         PillPart::Icon { id, .. } => pill_icon_slot_w(*id),
         PillPart::Spinner { .. } => PILL_ICON,
-        PillPart::Text { text, .. } => measurer.measure_width(text, tm.size, true),
+        PillPart::Text { text, .. } => measurer.measure_width(text, tm.size, true, FontWeight::Regular),
     }
 }
 
@@ -282,7 +282,7 @@ mod tests {
     fn parts(frame: &vf_gpui::scene::SceneFrame, measure: &dyn TextMeasurer) -> Vec<(f32, f32, f32)> {
         frame.commands.iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { x, y, text, size, mono, line_height, align, .. } => {
-                let w = measure.measure_width(text, *size, *mono);
+                let w = measure.measure_width(text, *size, *mono, FontWeight::Regular);
                 let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
                 Some((left, left + w, y + line_height * 0.5))
             }
@@ -377,12 +377,8 @@ mod tests {
     fn leading_and_trailing_icon_badges_share_width_and_insets() {
         struct WholeWidth;
         impl TextMeasurer for WholeWidth {
-            fn measure_width(&self, text: &str, _size: f32, _mono: bool) -> f32 {
+            fn measure_width(&self, text: &str, _size: f32, _mono: bool, _weight: FontWeight) -> f32 {
                 text.chars().count() as f32 * 8.0
-            }
-
-            fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-                self.measure_width(text, size, mono)
             }
         }
 
@@ -397,7 +393,7 @@ mod tests {
             let lead_w = badge_width(&measure, text, leading);
             let trail_w = badge_width(&measure, text, trailing);
             assert_eq!(lead_w, trail_w, "{text:?}");
-            let text_w = measure.measure_weighted(text, base.tm.size, base.tm.mono, base.weight);
+            let text_w = measure.measure_width(text, base.tm.size, base.tm.mono, base.weight);
             for (style, is_trailing) in [(leading, false), (trailing, true)] {
                 let rect = Rect::new(10.0, 10.0, lead_w, 20.0);
                 let mut scene = SceneBuilder::new(300.0, 60.0, 1.0);

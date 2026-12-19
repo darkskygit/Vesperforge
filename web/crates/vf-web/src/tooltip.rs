@@ -262,11 +262,11 @@ pub(crate) fn render_tooltip(
     let meta_tm = TypeRole::Meta.metrics();
     let kbd_tm = TypeRole::mono_meta();
     let keycap_w = target.keycap.as_deref().map_or(0.0, |kbd| {
-        measurer.measure_width(kbd, kbd_tm.size, true) + KEYCAP_PAD_X * 2.0 + KEYCAP_GAP
+        measurer.measure_width(kbd, kbd_tm.size, true, FontWeight::Regular) + KEYCAP_PAD_X * 2.0 + KEYCAP_GAP
     });
     let max_label_w = (TOOLTIP_MAX_W - TOOLTIP_PAD_X * 2.0 - keycap_w).max(24.0);
-    let label_text = truncate_end(measurer, &target.label, meta_tm.size, false, max_label_w);
-    let label_w = measurer.measure_width(&label_text, meta_tm.size, false);
+    let label_text = truncate_end(measurer, &target.label, meta_tm.size, false, FontWeight::Regular, max_label_w);
+    let label_w = measurer.measure_width(&label_text, meta_tm.size, false, FontWeight::Regular);
     let box_w = (TOOLTIP_PAD_X * 2.0 + label_w + keycap_w).min(TOOLTIP_MAX_W);
     let box_h = meta_tm.line_height + TOOLTIP_PAD_Y * 2.0;
 
@@ -309,7 +309,7 @@ pub(crate) fn render_tooltip(
     );
 
     if let Some(kbd) = target.keycap.as_deref() {
-        let kbd_text_w = measurer.measure_width(kbd, kbd_tm.size, true);
+        let kbd_text_w = measurer.measure_width(kbd, kbd_tm.size, true, FontWeight::Regular);
         let badge_w = kbd_text_w + KEYCAP_PAD_X * 2.0;
         let badge_x = box_rect.right() - TOOLTIP_PAD_X - badge_w;
         let badge_rect = Rect::new(badge_x, box_rect.y + 3.0, badge_w, box_rect.h - 6.0);
@@ -330,12 +330,8 @@ mod tests {
     struct FixedMeasurer;
 
     impl TextMeasurer for FixedMeasurer {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 

@@ -78,7 +78,7 @@ impl TextSpanBox {
         break_after: SpanBreak,
     ) -> Self {
         let text = text.into();
-        rect.w = measurer.measure_weighted(&text, size_px, mono, weight);
+        rect.w = measurer.measure_width(&text, size_px, mono, weight);
         Self {
             rect,
             text,
@@ -103,7 +103,7 @@ impl TextSpanBox {
             boundaries.push(self.rect.x);
             let mut buf = [0u8; 4];
             for ch in self.text.chars() {
-                advance += measurer.measure_weighted(
+                advance += measurer.measure_width(
                     ch.encode_utf8(&mut buf), self.size_px, self.mono, self.weight,
                 );
                 boundaries.push(self.rect.x + advance);
@@ -672,7 +672,7 @@ mod tests {
     struct Fixed;
 
     impl TextMeasurer for Fixed {
-        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
             text.chars().count() as f32 * size
         }
     }
@@ -873,7 +873,7 @@ mod tests {
 
         struct Counting(Cell<usize>);
         impl TextMeasurer for Counting {
-            fn measure_weighted(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
+            fn measure_width(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
                 self.0.set(self.0.get() + 1);
                 text.chars().count() as f32 * size
             }

@@ -596,7 +596,7 @@ pub(crate) fn render_security_dialog(
             TrustApplyState::Error { stage, message } => {
                 let text = format!("Reload failed at {stage}: {message}");
                 let lines =
-                    measurer.wrap_lines_weighted(&text, inner_w, sm.size, false, FontWeight::Medium);
+                    measurer.wrap_lines(&text, inner_w, sm.size, false, FontWeight::Medium);
                 if lines.is_empty() { vec![text] } else { lines }
             }
             _ => Vec::new(),
@@ -655,7 +655,7 @@ pub(crate) fn render_security_dialog(
     );
     if total_count > 1 {
         let q_label = format!("1 of {total_count}");
-        let qw = measurer.measure_width(&q_label, xs.size, false);
+        let qw = measurer.measure_width(&q_label, xs.size, false, FontWeight::Medium);
         scene.text(
             dlg_rect.x + dlg_rect.w - pad - qw,
             center_in_row(dlg_rect.y + m.pad_top, title_tm.line_height, xs.line_height),
@@ -788,7 +788,7 @@ fn measure_dialog_body_height(
     match payload {
         QueuedSecurityDialog::Trust(t) => {
             let id_lines = measurer
-                .wrap_lines(&t.req.plugin_id, inner_w, base.size, true)
+                .wrap_lines(&t.req.plugin_id, inner_w, base.size, true, FontWeight::Medium)
                 .len()
                 .max(1) as f32;
             let mut h = id_lines * base.line_height + sm.line_height + u + 20.0 + 3.0 * u;
@@ -812,7 +812,7 @@ fn measure_dialog_body_height(
                 h += FIELD_ROW_H;
             }
             let sb_lines = measurer
-                .wrap_lines(&t.req.sandbox_summary, inner_w, sm.size, false)
+                .wrap_lines(&t.req.sandbox_summary, inner_w, sm.size, false, FontWeight::Regular)
                 .len()
                 .max(1) as f32;
             h += u + sb_lines * sm.line_height + 2.0 * u;
@@ -827,7 +827,7 @@ fn measure_dialog_body_height(
                     el.tool_name
                 );
                 let lines = measurer
-                    .wrap_lines(&body, (inner_w - 6.0 * u).max(80.0), sm.size, false)
+                    .wrap_lines(&body, (inner_w - 6.0 * u).max(80.0), sm.size, false, FontWeight::Regular)
                     .len()
                     .max(1) as f32;
                 h += 4.0 * u + sm.line_height + lines * sm.line_height + 3.0 * u;
@@ -873,7 +873,7 @@ fn render_trust_body(
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
-    for line in measurer.wrap_lines(&t.req.plugin_id, w, base.size, true) {
+    for line in measurer.wrap_lines(&t.req.plugin_id, w, base.size, true, FontWeight::Medium) {
         scene.text(
             x,
             y,
@@ -1106,6 +1106,11 @@ fn render_trust_body(
     } else {
         sorted_perms.len().min(8)
     };
+    let icon_mono = TypeRole::mono_meta().mono;
+    let icon_w = measurer
+        .measure_width("[!]", xs.size, icon_mono, FontWeight::Medium)
+        .ceil()
+        .max(20.0);
     for perm in sorted_perms.iter().take(show_count) {
         let (icon, icon_col) = match perm.risk {
             PermissionRisk::High => ("[!]", theme.color(mode, "err")),
@@ -1120,13 +1125,13 @@ fn render_trust_body(
             icon_col,
             xs.size,
             xs.line_height,
-            true,
+            icon_mono,
             FontWeight::Medium,
             false,
-            Some(20.0),
+            Some(icon_w),
         );
         scene.text(
-            x + 20.0,
+            x + icon_w,
             text_y,
             perm.verb.clone(),
             theme.color(mode, "ink-3"),
@@ -1177,7 +1182,7 @@ fn render_trust_body(
     }
 
     y += u;
-    for line in measurer.wrap_lines(&t.req.sandbox_summary, w, sm.size, false) {
+    for line in measurer.wrap_lines(&t.req.sandbox_summary, w, sm.size, false, FontWeight::Regular) {
         scene.text(
             x,
             y,
@@ -1242,7 +1247,7 @@ fn render_elevation_body(
                 "{} would be able to read {target_path} and send it anywhere its output goes, including the model.",
                 el.tool_name
             );
-            let lines = measurer.wrap_lines(&body, (w - 6.0 * u).max(80.0), sm.size, false);
+            let lines = measurer.wrap_lines(&body, (w - 6.0 * u).max(80.0), sm.size, false, FontWeight::Regular);
             let box_h = 4.0 * u + sm.line_height + (lines.len().max(1) as f32) * sm.line_height;
             let box_rect = Rect::new(x, y, w, box_h);
             scene.fill_rect(box_rect, Palette2026::for_mode(mode).well, geom.radius_block);
@@ -1668,7 +1673,7 @@ fn render_dialog_footer(
     if shows_key_hint(active, now_ms, reduced_motion, keys, measurer, rect.w, u) {
         let msg = format!("Press {hint_text} to confirm");
         let msg = msg.as_str();
-        let mw = measurer.measure_width(msg, xs.size, false);
+        let mw = measurer.measure_width(msg, xs.size, false, FontWeight::Regular);
         scene.text(
             (approve_rect.x + approve_rect.w - mw).max(rect.x),
             approve_rect.y + approve_rect.h + u,
@@ -1742,7 +1747,7 @@ fn draw_risk_tag(
         PermissionRisk::Plain => return,
     };
     let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);
-    let ww = measurer.measure_width(word, xs.size, false);
+    let ww = measurer.measure_width(word, xs.size, false, FontWeight::Medium);
     scene.text(
         right_x - ww,
         center_in_row(row_y, row_h, xs.line_height),
@@ -1811,7 +1816,7 @@ pub(crate) fn render_plugin_confirmation(
     let mut reason = wrapped(measure, &confirmation.reason, TypeRole::Meta, column);
     if reason.len() > max_lines {
         let rest = reason.split_off(max_lines - 1).join(" ");
-        reason.push(crate::tokens::truncate_end(measure, &rest, meta_tm.size, false, column));
+        reason.push(crate::tokens::truncate_end(measure, &rest, meta_tm.size, false, FontWeight::Regular, column));
     }
     let body_h = lead_h + reason.len() as f32 * meta_tm.line_height;
     let layout = ConfirmLayout::new(viewport, width, body_h, &footer);
@@ -2182,7 +2187,7 @@ mod geometry_tests {
                 .filter(|t| t.3 == crate::tokens::TypeRole::Meta.metrics().size && !confirm.contains(t.0 + 1.0, t.1 + 1.0))
                 .map(|(x, y, text, size, mono)| {
                     use vf_gpui::text::TextMeasurer;
-                    assert!(x + measure.measure_width(&text, size, mono) <= column_right(card) + 0.5,
+                    assert!(x + measure.measure_width(&text, size, mono, vf_gpui::scene::FontWeight::Regular) <= column_right(card) + 0.5,
                         "@{vw}: {text:?} runs past the column");
                     (y, text)
                 }).collect();
@@ -2434,7 +2439,7 @@ mod wrap_weight_tests {
     fn trust_reload_error_wraps_using_medium_font_weight_metrics() {
         struct WiderMediumMeasurer;
         impl TextMeasurer for WiderMediumMeasurer {
-            fn measure_weighted(
+            fn measure_width(
                 &self,
                 text: &str,
                 size_px: f32,
@@ -2515,7 +2520,7 @@ mod wrap_weight_tests {
             "medium-weight metrics should wrap long error line: {err_lines:?}"
         );
         for (line, max_w) in err_lines {
-            let measured = measurer.measure_weighted(line, 12.0, false, FontWeight::Medium);
+            let measured = measurer.measure_width(line, 12.0, false, FontWeight::Medium);
             assert!(
                 measured <= max_w + 0.01,
                 "wrapped line {line:?} width {measured} exceeds max_width {max_w}"

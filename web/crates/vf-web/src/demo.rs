@@ -1210,6 +1210,43 @@ pub const DEMO_SCENES: &[&str] = &[
     "tree-rewind-other-line", "tree-rewind-plain", "tree-steps", "viewer-100", "viewer-fit", "work-row-open",
 ];
 
+/// Interactive click substate captured after the base demo scene renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClickSubstate {
+    pub scene: &'static str,
+    pub action: &'static str,
+    pub payload: &'static str,
+    pub suffix: &'static str,
+}
+
+/// Four click substates captured alongside the 301 static demo scenes.
+pub const CLICK_SUBSTATES: &[ClickSubstate] = &[
+    ClickSubstate {
+        scene: "plugin-view-split",
+        action: "view:edit",
+        payload: "s0/1",
+        suffix: "number-focus",
+    },
+    ClickSubstate {
+        scene: "plugin-view-split",
+        action: "view:edit",
+        payload: "s0/3",
+        suffix: "input-focus",
+    },
+    ClickSubstate {
+        scene: "plugin-view-offline",
+        action: "view:menu",
+        payload: "s0/0",
+        suffix: "choice-open",
+    },
+    ClickSubstate {
+        scene: "plugin-view-studio-recipes-offline",
+        action: "global:tab",
+        payload: "image-studio/gallery",
+        suffix: "gallery-open",
+    },
+];
+
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
 /// each before it draws.
 pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [

@@ -26,7 +26,7 @@ pub(crate) fn framed_thumb_contain(
     if let Some(extra) = overflow {
         scene.fill_rect(rect, crate::tokens::VIEWER_SCRIM, R_CHIP);
         let (text, tm, weight) = (format!("+{extra}"), TypeRole::Title.metrics(), FontWeight::Medium);
-        let width = measurer.measure_weighted(&text, tm.size, tm.mono, weight);
+        let width = measurer.measure_width(&text, tm.size, tm.mono, weight);
         scene.text(rect.x + (rect.w - width) * 0.5, rect.y + (rect.h - tm.line_height) * 0.5,
             text, vf_gpui::theme::Color::rgb(255, 255, 255), tm.size, tm.line_height, tm.mono, weight, false, None);
     }
@@ -81,7 +81,7 @@ pub(crate) fn viewer_navigation(
     let x = viewport.x + viewport.w * 0.5;
     let mut label = format!("{position} / {total}");
     if let Some(zoom) = zoom { label.push_str(&format!("  {zoom:.0}%")); }
-    let center_w = (measurer.measure_width(&label, tm.size, true) + 20.0).max(size);
+    let center_w = (measurer.measure_width(&label, tm.size, true, FontWeight::Regular) + 20.0).max(size);
     const MODES: [(&str, &str); 2] = [("Single", "single"), ("Compare", "compare")];
     let mode_width = segmented_width_for_pointer(measurer, &["Single", "Compare"], true);
     let arrows_w = if show_arrows { center_w + size * 2.0 + 8.0 } else { 0.0 };
@@ -122,7 +122,7 @@ pub(crate) fn viewer_caption(scene: &mut SceneBuilder, measurer: &dyn TextMeasur
     if parts.is_empty() { return; }
     let tm = TypeRole::mono_meta();
     let (pad_x, pad_y) = (8.0, 3.0);
-    let width = parts.iter().map(|part| measurer.measure_weighted(part, tm.size, tm.mono, FontWeight::Regular)).sum::<f32>()
+    let width = parts.iter().map(|part| measurer.measure_width(part, tm.size, tm.mono, FontWeight::Regular)).sum::<f32>()
         + META_GAP * (parts.len() - 1) as f32;
     let room = (rect.w - 2.0 * pad_x).max(0.0);
     let chip = Rect::new(rect.x, rect.y - pad_y, width.min(room) + 2.0 * pad_x, tm.line_height + 2.0 * pad_y);
@@ -166,12 +166,12 @@ pub(crate) fn viewer_cell(
     let mut name_width = title.w;
     if let Some([w, h]) = item.size {
         let dims = format!("{w}×{h}");
-        let width = measurer.measure_width(&dims, tm.size, true).min(title.w);
+        let width = measurer.measure_width(&dims, tm.size, true, FontWeight::Regular).min(title.w);
         scene.label(Rect::new(title.right() - width, title.y, width, title.h),
             dims, white.faded(0.6), tm.size, true, FontWeight::Regular, TextAlign::Right);
         name_width = (name_width - width - pad).max(0.0);
     }
-    let text = truncate_middle_with(measurer, label, tm.size, false, name_width);
+    let text = truncate_middle_with(measurer, label, tm.size, false, FontWeight::Regular, name_width);
     scene.label(Rect { w: name_width, ..title }, text, white.faded(0.9),
         tm.size, false, FontWeight::Regular, TextAlign::Left);
     if active {

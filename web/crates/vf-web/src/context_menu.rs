@@ -62,8 +62,8 @@ impl ContextMenu {
         let ui = TypeRole::Ui.metrics();
         let mono = TypeRole::mono_meta();
         let content = self.items.iter().map(|item| {
-            let key = item.shortcut.as_deref().map_or(0.0, |key| measurer.measure_width(key, mono.size, true) + 24.0);
-            measurer.measure_width(&item.label, ui.size, false) + key
+            let key = item.shortcut.as_deref().map_or(0.0, |key| measurer.measure_width(key, mono.size, true, FontWeight::Regular) + 24.0);
+            measurer.measure_width(&item.label, ui.size, false, FontWeight::Regular) + key
         }).fold(0.0, f32::max);
         let w = (content + 2.0 * (MENU_PAD + MENU_TEXT_X)).clamp(MIN_W, MAX_W).min(vw - 2.0 * EDGE);
         let h = self.height();
@@ -114,13 +114,13 @@ pub(crate) fn render(
         menu_row(scene, pal, row, &id, menu.active == Some(i), scene.motion(&id).hover);
         let mut right = row.right() - MENU_TEXT_X;
         if let Some(key) = &item.shortcut {
-            let w = measurer.measure_width(key, mono.size, true);
+            let w = measurer.measure_width(key, mono.size, true, FontWeight::Regular);
             right -= w;
             label_in(scene, Rect::new(right, row.y, w, row.h), key, pal.fg3, mono, FontWeight::Regular, TextAlign::Left);
             right -= 16.0;
         }
         let x = row.x + MENU_TEXT_X;
-        let label = truncate_end(measurer, &item.label, ui.size, false, (right - x).max(0.0));
+        let label = truncate_end(measurer, &item.label, ui.size, false, FontWeight::Regular, (right - x).max(0.0));
         label_in(scene, Rect::new(x, row.y, (right - x).max(0.0), row.h), label, pal.fg1, ui, FontWeight::Regular,
             TextAlign::Left);
         scene.push_hit(HitRegion { id, rect: row, cursor: CursorKind::Pointer, action: "ctx:item".to_owned(), payload: i.to_string() });

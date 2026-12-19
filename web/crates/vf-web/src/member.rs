@@ -107,7 +107,7 @@ impl MemberView {
                 Some(w) => format!("{} / {}", format_tokens(used), format_tokens(w)),
                 None => format!("{} tok", format_tokens(used)),
             };
-            let tw = measurer.measure_width(&txt, xs.size, true);
+            let tw = measurer.measure_width(&txt, xs.size, true, FontWeight::Regular);
             let has_bar = window.is_some_and(|w| w > 0);
             let bar_w = if has_bar { 44.0 } else { 0.0 };
             let bar_gap = if has_bar { 6.0 } else { 0.0 };
@@ -149,7 +149,7 @@ impl MemberView {
 
         // Member name + optional Lead pill + status badge
         let name_w = measurer
-            .measure_width(&meta.name, sm.size, false)
+            .measure_width(&meta.name, sm.size, false, FontWeight::Medium)
             .min((rx - lx - 90.0).max(48.0));
         label_in(scene, Rect::new(lx, cy - 13.0, name_w + 4.0, 26.0), meta.name.clone(), theme.color(mode, "ink"), sm,
             FontWeight::Medium, TextAlign::Left);

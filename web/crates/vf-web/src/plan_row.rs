@@ -135,7 +135,7 @@ pub fn render_plan_row(
             false,
             None,
         );
-        lx += measurer.measure_width(&ratio, mono_tm.size, true) + 8.0;
+        lx += measurer.measure_width(&ratio, mono_tm.size, true, FontWeight::Regular) + 8.0;
     }
 
     let in_progress_title = data.is_live.then(|| {
@@ -152,7 +152,7 @@ pub fn render_plan_row(
         ),
     };
     let avail = (rx - lx).max(24.0);
-    let shown = truncate_end(measurer, label_text, ui_tm.size, false, avail);
+    let shown = truncate_end(measurer, label_text, ui_tm.size, false, FontWeight::Regular, avail);
     scene.text(
         lx,
         cy - ui_tm.line_height * 0.5,
@@ -274,7 +274,7 @@ pub fn render_plan_row(
                 };
                 let tx = axis_x + 40.0;
                 let max_tw = (axis_x + axis_w - tx).max(24.0);
-                let shown = truncate_end(measurer, &item.title, ui_tm.size, false, max_tw);
+                let shown = truncate_end(measurer, &item.title, ui_tm.size, false, weight, max_tw);
                 scene.text(
                     tx,
                     row_cy - ui_tm.line_height * 0.5,

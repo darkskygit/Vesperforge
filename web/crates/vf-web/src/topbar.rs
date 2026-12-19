@@ -138,7 +138,7 @@ pub(crate) fn render_topbar(
     let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
 
     let cmdk_key = keys.chord("Mod+K");
-    let key_w = measurer.measure_width(&cmdk_key, meta_tm.size, true);
+    let key_w = measurer.measure_width(&cmdk_key, meta_tm.size, true, FontWeight::Regular);
     let cmdk_content = |keycap: bool| if keycap { SEARCH_ICON + CHIP_GAP + key_w } else { SEARCH_ICON };
     // An empty pill measures its two pads.
     let cmdk_width = |keycap: bool| pointer_size(cmdk_content(keycap) + topbar_pill_width(measurer, &[]), tablet_touch);
@@ -175,8 +175,8 @@ pub(crate) fn render_topbar(
         .filter(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree)
         .and_then(|w| w.source_label.as_deref())
         .filter(|s| !s.is_empty() && team_archived.is_none());
-    let workspace_w = if workspace_name.is_empty() { 0.0 } else { measurer.measure_width(workspace_name, ui_tm.size, false) + 16.0 };
-    let worktree_w = worktree_label.map_or(0.0, |lbl| 14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0);
+    let workspace_w = if workspace_name.is_empty() { 0.0 } else { measurer.measure_width(workspace_name, ui_tm.size, false, FontWeight::Regular) + 16.0 };
+    let worktree_w = worktree_label.map_or(0.0, |lbl| 14.0 + measurer.measure_width(lbl, meta_tm.size, true, FontWeight::Regular) + 16.0);
     let chev_w = if is_empty { 0.0 } else { 16.0 };
     let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
     let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
@@ -203,7 +203,7 @@ pub(crate) fn render_topbar(
         right - lx - branch_w - if d.workspace { workspace_w } else { 0.0 } - if d.worktree { worktree_w } else { 0.0 }
             - archive_w - chev_w - team_icon_w - 12.0
     };
-    let title_need = measurer.measure_weighted(session_title, ui_tm.size, false, FontWeight::Medium).min(TITLE_MIN_W);
+    let title_need = measurer.measure_width(session_title, ui_tm.size, false, FontWeight::Medium).min(TITLE_MIN_W);
     let details = if phone {
         TopbarDetails::COMPACT
     } else {
@@ -315,8 +315,8 @@ pub(crate) fn render_topbar(
     let wt_w = if wt_label.is_some() { worktree_w } else { 0.0 };
     let title_floor = if phone || compact_processes || tablet_touch || compact { 0.0 } else { 40.0 };
     let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
-    let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
-    let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
+    let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, FontWeight::Medium, title_max_w);
+    let title_w = measurer.measure_width(&clipped_title, ui_tm.size, false, FontWeight::Medium);
     let crumb_w = pointer_size(6.0 + ws_w + wt_w + archive_w + team_icon_w + title_w + chev_w + 6.0,
         tablet_touch).min(max_crumb_w);
     let crumb_rect = if phone { Rect::new(lx, bar.y, max_crumb_w, bar.h) }
@@ -335,7 +335,7 @@ pub(crate) fn render_topbar(
         };
         let mut cx = crumb_rect.x + 6.0;
         if !ws_text.is_empty() {
-            let ws_text_w = measurer.measure_width(ws_text, ui_tm.size, false);
+            let ws_text_w = measurer.measure_width(ws_text, ui_tm.size, false, FontWeight::Regular);
             label_in(scene, line(cx, ws_text_w), ws_text, pal.fg2, ui_tm, FontWeight::Regular, TextAlign::Left);
             cx += ws_text_w + 6.0;
             separator(scene, cx);
@@ -345,7 +345,7 @@ pub(crate) fn render_topbar(
             let wt_start = cx;
             scene.icon(IconId::Fork, line(cx, 12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
             cx += 14.0;
-            let wt_text_w = measurer.measure_width(wt, meta_tm.size, true);
+            let wt_text_w = measurer.measure_width(wt, meta_tm.size, true, FontWeight::Regular);
             label_in(scene, line(cx, wt_text_w), wt, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             hit_with_tooltip(
                 scene,
@@ -389,7 +389,7 @@ pub(crate) fn render_topbar(
         // A touch pill clamped below its natural width shortens the branch name to fit.
         let spare = b_rect.w - topbar_pill_width(measurer, &branch_parts(branch_icon, Some(""), pal.fg2, branch_count_part));
         let name = if tablet_touch && details.branch_name {
-            truncate_end(measurer, branch_name, meta_tm.size, true, spare.max(0.0))
+            truncate_end(measurer, branch_name, meta_tm.size, true, FontWeight::Regular, spare.max(0.0))
         } else {
             branch_name.to_owned()
         };
@@ -460,7 +460,7 @@ fn compact_count(
 ) {
     let tm = TypeRole::mono_meta();
     let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
-    let label_w = measurer.measure_width(&label, tm.size, true);
+    let label_w = measurer.measure_width(&label, tm.size, true, FontWeight::Regular);
     let face = Rect::new(target.x + 2.0, target.center_y() - TOPBAR_PILL_H * 0.5, target.w - 4.0, TOPBAR_PILL_H);
     chip::chip_frame(scene, pal, face, action, selected);
     let mut row = InlineRow::centered(face, COMPACT_ICON + COMPACT_GAP + label_w, COMPACT_GAP);
@@ -513,7 +513,7 @@ mod tests {
         frame.commands.iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { x, y, text, size, mono, weight, line_height, align, .. } => {
                 let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
-                let w = measure.measure_weighted(text, *size, *mono, weight);
+                let w = measure.measure_width(text, *size, *mono, weight);
                 let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
                 Some((left, left + w, y + line_height * 0.5))
             }

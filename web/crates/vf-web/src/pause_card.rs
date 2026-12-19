@@ -92,10 +92,10 @@ pub(crate) fn wrap_lines(
             break;
         };
         if lines.len() + 1 >= max_lines {
-            lines.push(truncate_end(measurer, rest, size, false, max_w));
+            lines.push(truncate_end(measurer, rest, size, false, weight, max_w));
             return lines;
         }
-        if measurer.measure_weighted(rest, size, false, weight) <= max_w {
+        if measurer.measure_width(rest, size, false, weight) <= max_w {
             lines.push(rest.to_owned());
             return lines;
         }
@@ -105,7 +105,7 @@ pub(crate) fn wrap_lines(
         for (byte_idx, ch) in rest.char_indices() {
             let next_end = byte_idx + ch.len_utf8();
             let prefix = rest.get(..next_end).unwrap_or("");
-            if measurer.measure_weighted(prefix, size, false, weight) <= max_w {
+            if measurer.measure_width(prefix, size, false, weight) <= max_w {
                 last_fit = next_end;
                 if ch.is_whitespace() {
                     last_space = Some(byte_idx);
@@ -210,7 +210,7 @@ pub fn render_plan_card(
         let title_tm = TypeRole::Title.metrics();
         let title_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
         let max_tw = (card.right() - CARD_PAD_X - title_x).max(40.0);
-        let shown_title = truncate_end(measurer, title, title_tm.size, false, max_tw);
+        let shown_title = truncate_end(measurer, title, title_tm.size, false, FontWeight::Medium, max_tw);
         crate::ui::label(scene, title_x, hy + (HEADER_ICON_SIZE - title_tm.line_height) * 0.5, shown_title, pal.fg1, title_tm, FontWeight::Medium, max_tw);
 
         let mut cy = card.y + 40.0;
@@ -226,7 +226,7 @@ pub fn render_plan_card(
                 draw_plan_step_status(scene, pal, inner_x, row_cy, PlanStatus::Pending, 0);
                 let step_x = inner_x + HEADER_ICON_SIZE + HEADER_ICON_GAP;
                 let step_w = (card.right() - CARD_PAD_X - step_x).max(40.0);
-                let shown = truncate_end(measurer, &item.title, ui_tm.size, false, step_w);
+                let shown = truncate_end(measurer, &item.title, ui_tm.size, false, FontWeight::Regular, step_w);
                 crate::ui::label(scene, step_x, row_cy - ui_tm.line_height * 0.5, shown, pal.fg1, ui_tm, FontWeight::Regular, step_w);
                 cy += 24.0;
             }
@@ -486,7 +486,7 @@ pub fn render_ask_row(
     let lx = icon_x + chat_size + 6.0;
     let total_avail = (axis_x + axis_w - lx).max(60.0);
     let q_max = (total_avail * 0.55).max(40.0);
-    let shown_q = truncate_end(measurer, &data.question, ui_tm.size, false, q_max);
+    let shown_q = truncate_end(measurer, &data.question, ui_tm.size, false, FontWeight::Regular, q_max);
     let (ans_text, ans_col) = if data.skipped {
         ("Skipped".to_owned(), pal.fg3)
     } else {
@@ -552,12 +552,9 @@ pub fn render_ask_row(
             }
             let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
-            let shown = truncate_end(measurer, &opt.label, ui_tm.size, false, avail);
-            crate::ui::label(scene, tx, rcy - ui_tm.line_height * 0.5, shown, if picked { pal.fg1 } else { pal.fg3 }, ui_tm, if picked {
-                    FontWeight::Medium
-                } else {
-                    FontWeight::Regular
-                }, avail);
+            let weight = if picked { FontWeight::Medium } else { FontWeight::Regular };
+            let shown = truncate_end(measurer, &opt.label, ui_tm.size, false, weight, avail);
+            crate::ui::label(scene, tx, rcy - ui_tm.line_height * 0.5, shown, if picked { pal.fg1 } else { pal.fg3 }, ui_tm, weight, avail);
             iy += 24.0;
         }
         if let Some(custom) = extra_custom {
@@ -570,7 +567,7 @@ pub fn render_ask_row(
             );
             let tx = lx;
             let avail = (axis_x + axis_w - tx).max(24.0);
-            let shown = truncate_end(measurer, custom, ui_tm.size, false, avail);
+            let shown = truncate_end(measurer, custom, ui_tm.size, false, FontWeight::Medium, avail);
             crate::ui::label(scene, tx, rcy - ui_tm.line_height * 0.5, shown, pal.fg1, ui_tm, FontWeight::Medium, avail);
             iy += 24.0;
         }

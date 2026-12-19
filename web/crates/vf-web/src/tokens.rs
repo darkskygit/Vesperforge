@@ -383,19 +383,20 @@ pub fn truncate_end(
     text: &str,
     size: f32,
     mono: bool,
+    weight: vf_gpui::scene::FontWeight,
     max_w: f32,
 ) -> String {
     if max_w <= 0.0 {
         return String::new();
     }
-    if measurer.measure_width(text, size, mono) <= max_w {
+    if measurer.measure_width(text, size, mono, weight) <= max_w {
         return text.to_owned();
     }
     let mut out = String::new();
     for ch in text.chars() {
         out.push(ch);
         let probe = format!("{out}…");
-        if measurer.measure_width(&probe, size, mono) > max_w {
+        if measurer.measure_width(&probe, size, mono, weight) > max_w {
             out.pop();
             break;
         }

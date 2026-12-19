@@ -61,7 +61,7 @@ pub(crate) fn list_row(
             tail -= 12.0;
             scene.icon(icon, Rect::new(tail, cy - 6.0, 12.0, 12.0),
                 if active { pal.active } else { pal.fg2 }, ICON_STROKE);
-            let width = measure.measure_width(detail, tm.size, true);
+            let width = measure.measure_width(detail, tm.size, true, FontWeight::Regular);
             tail -= width + 7.0;
             scene.text(tail, cy - tm.line_height * 0.5, detail, pal.fg3, tm.size, tm.line_height,
                 true, FontWeight::Regular, false, None);
@@ -69,7 +69,7 @@ pub(crate) fn list_row(
         }
         if !row.value.is_empty() {
             let value_tm = row.value_tm;
-            tail -= measure.measure_width(row.value, value_tm.size, value_tm.mono);
+            tail -= measure.measure_width(row.value, value_tm.size, value_tm.mono, FontWeight::Regular);
             scene.text(tail, cy - value_tm.line_height * 0.5, row.value, pal.fg3, value_tm.size, value_tm.line_height,
                 value_tm.mono, FontWeight::Regular, false, None);
             if row.status.is_some() {
@@ -80,7 +80,7 @@ pub(crate) fn list_row(
             if !row.value.is_empty() {
                 tail -= 8.0;
             }
-            tail -= measure.measure_width(count, meta.size, false);
+            tail -= measure.measure_width(count, meta.size, false, FontWeight::Regular);
             scene.text(tail, cy - meta.line_height * 0.5, count, pal.fg3, meta.size, meta.line_height,
                 false, FontWeight::Regular, false, None);
             tail -= 17.0;
@@ -120,17 +120,17 @@ pub(crate) fn list_row(
     }
     let width = (tail - 8.0 - x).max(0.0);
     let title_width = if external_at_title { (width - 16.0).max(0.0) } else { width };
-    let title = truncate_end(measure, row.title, tm.size, false, title_width);
+    let title = truncate_end(measure, row.title, tm.size, false, FontWeight::Regular, title_width);
     let ink = if row.inactive { pal.fg3 } else if row.emphasis { pal.fg1 } else { pal.fg2 };
     if external_at_title && width >= 16.0 {
-        let title_w = measure.measure_width(&title, tm.size, false).min(title_width);
+        let title_w = measure.measure_width(&title, tm.size, false, FontWeight::Regular).min(title_width);
         scene.icon(IconId::External, Rect::new(x + title_w + 4.0, title_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
     label(scene, x, title_y, title, ink, tm, FontWeight::Regular, title_width);
     if !row.subtitle.is_empty() {
         let meta = TypeRole::Meta.metrics();
         let steps_w = if row.progress_text.is_empty() { 0.0 }
-            else { measure.measure_width(row.progress_text, meta.size, true) + 8.0 };
+            else { measure.measure_width(row.progress_text, meta.size, true, FontWeight::Regular) + 8.0 };
         label(scene, x, title_y + tm.line_height, row.subtitle, pal.fg3, meta, FontWeight::Regular, (width - steps_w).max(0.0));
     }
     if !row.progress_text.is_empty() {
@@ -177,7 +177,7 @@ pub(crate) fn field_row(
         (rect.x + name_w, rect.y, rect.w - name_w)
     };
     label(scene, rect.x, rect.y + 3.0, name, pal.fg3, tm, FontWeight::Regular, name_w);
-    let shown = crate::perm_rules::truncate_middle(measurer, value, tm.size, true, value_w);
+    let shown = crate::perm_rules::truncate_middle(measurer, value, tm.size, true, FontWeight::Regular, value_w);
     crate::ui::mono_label(scene, value_x, value_y + 3.0, shown, pal.fg1, tm, FontWeight::Regular, value_w);
     rect.h + if stack { tm.line_height } else { 0.0 }
 }
@@ -229,17 +229,17 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
         let tm = TypeRole::Ui.metrics();
         let y = cy - tm.line_height * 0.5;
         let title_x = rect.x + 18.0;
-        let title_w = measure.measure_weighted(title, tm.size, false, FontWeight::Medium)
+        let title_w = measure.measure_width(title, tm.size, false, FontWeight::Medium)
             .min((right - title_x).max(0.0));
         let summary_x = (rect.x + label_width).max(title_x + title_w + 12.0);
         label(scene, title_x, y, title, pal.fg1, tm, FontWeight::Medium, title_w);
         let width = (right - summary_x).max(0.0);
-        let summary = truncate_end(measure, summary, tm.size, false, width);
+        let summary = truncate_end(measure, summary, tm.size, false, FontWeight::Regular, width);
         label(scene, summary_x, y, summary, pal.fg3, tm, FontWeight::Regular, width);
     } else {
         let available = (right - rect.x).max(0.0);
         let meta = TypeRole::Ui.metrics();
-        let summary_w = measure.measure_width(summary, meta.size, meta.mono)
+        let summary_w = measure.measure_width(summary, meta.size, meta.mono, FontWeight::Regular)
             .min(if title.is_empty() { available } else { available * 0.45 });
         let title_w = (available - if summary_w > 0.0 { summary_w + 12.0 } else { 0.0 }).max(0.0);
         if title_emphasis {
@@ -248,7 +248,7 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
                 (format!("{prefix} / "), name)
             });
             let y = cy - tm.line_height * 0.5;
-            let prefix_w = measure.measure_width(&prefix, tm.size, false).min(title_w * 0.65);
+            let prefix_w = measure.measure_width(&prefix, tm.size, false, FontWeight::Regular).min(title_w * 0.65);
             label(scene, rect.x, y, &prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
             label(scene, rect.x + prefix_w, y, name, pal.fg1, tm, FontWeight::Medium, title_w - prefix_w);
         } else {
@@ -271,14 +271,14 @@ pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, meas
     rect: Rect, mut control: Rect, name: &str, depth: u64, mark_target: f32, force_stack: bool) -> (Rect, Rect) {
     let tm = TypeRole::Ui.metrics();
     let x = rect.x + depth as f32 * 14.0;
-    let label_w = measure.measure_width(name, tm.size, false);
+    let label_w = measure.measure_width(name, tm.size, false, FontWeight::Regular);
     let reserved = if mark_target > 0.0 { 6.0 + mark_target * 0.5 } else { 0.0 };
     let available = (control.x - x - reserved.max(8.0)).max(0.0);
     let stack = !name.is_empty() && (force_stack || label_w > available);
     let row_h = if stack { tm.line_height } else { rect.h };
     let max_width = if stack { (rect.right() - x - reserved).max(0.0) } else { available };
-    let shown = truncate_end(measure, name, tm.size, false, max_width);
-    let shown_w = measure.measure_width(&shown, tm.size, false).min(max_width);
+    let shown = truncate_end(measure, name, tm.size, false, FontWeight::Regular, max_width);
+    let shown_w = measure.measure_width(&shown, tm.size, false, FontWeight::Regular).min(max_width);
     let y = rect.y + (row_h - tm.line_height) * 0.5;
     label(scene, x, y, shown, pal.fg2, tm, FontWeight::Regular, max_width);
     if stack {
@@ -308,10 +308,10 @@ pub(crate) fn tile_group(scene: &mut SceneBuilder, pal: &Palette2026, measure: &
 ) {
     let tm = TypeRole::Ui.metrics();
     let mono = TypeRole::Mono.metrics();
-    let meta_w = measure.measure_width(meta, mono.size, mono.mono).min(rect.w * 0.5);
+    let meta_w = measure.measure_width(meta, mono.size, mono.mono, FontWeight::Regular).min(rect.w * 0.5);
     let left_w = (rect.w - if meta_w > 0.0 { meta_w + 12.0 } else { 0.0 }).max(0.0);
-    let count_w = measure.measure_width(count, tm.size, false).min(left_w);
-    let title_w = measure.measure_weighted(title, tm.size, false, FontWeight::Medium)
+    let count_w = measure.measure_width(count, tm.size, false, FontWeight::Regular).min(left_w);
+    let title_w = measure.measure_width(title, tm.size, false, FontWeight::Medium)
         .min((left_w - if count_w > 0.0 { count_w + 12.0 } else { 0.0 }).max(0.0));
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
     label(scene, rect.x, y, title, pal.fg1, tm, FontWeight::Medium, title_w);
@@ -353,7 +353,7 @@ pub(crate) fn tile_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure:
     rect: Rect, title: &str, subtitle: &str) {
     let tm = TypeRole::Mono.metrics();
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
-    let title_w = measure.measure_width(title, tm.size, true).min(rect.w);
+    let title_w = measure.measure_width(title, tm.size, true, FontWeight::Regular).min(rect.w);
     label(scene, rect.x, y, title, pal.fg3, tm, FontWeight::Regular, title_w);
     let ui = TypeRole::Ui.metrics();
     let dx = if title_w == 0.0 { 0.0 } else { title_w + 8.0 };
@@ -373,7 +373,7 @@ pub(crate) fn plugin_notice(scene: &mut SceneBuilder, pal: &Palette2026, measure
         end = button.x - 8.0;
     }
     if !right.is_empty() {
-        let width = (measure.measure_width(right, TypeRole::Meta.metrics().size, false) + 12.0)
+        let width = (measure.measure_width(right, TypeRole::Meta.metrics().size, false, FontWeight::Regular) + 12.0)
             .min((end - rect.x - 16.0).max(12.0));
         if let Some(dot) = dot { status_dot(scene, pal, end - width, cy, dot); }
         section_header(scene, pal, Rect::new(end - width + 12.0, rect.y, width - 12.0, rect.h), right);
@@ -462,7 +462,7 @@ pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measu
         scene.icon(IconId::Check, Rect::new(end + 2.0, rect.y + (rect.h - 14.0) * 0.5, 14.0, 14.0), pal.fg2, ICON_STROKE);
     }
     if let Some(badge) = badge {
-        let w = measure.measure_width(badge, meta.size, false).min(rect.w * 0.4);
+        let w = measure.measure_width(badge, meta.size, false, FontWeight::Regular).min(rect.w * 0.4);
         end -= w;
         label(scene, end, rect.y + (rect.h - meta.line_height) * 0.5, badge, pal.fg3, meta, FontWeight::Regular, w);
         end -= 6.0;
@@ -473,7 +473,7 @@ pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measu
 }
 
 fn choice_pill_width(measure: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
-    pointer_size(measure.measure_width(label, TypeRole::Meta.metrics().size, false) + 18.0, touch)
+    pointer_size(measure.measure_width(label, TypeRole::Meta.metrics().size, false, FontWeight::Regular) + 18.0, touch)
 }
 
 pub(crate) fn choice_pills_width(measure: &dyn TextMeasurer, labels: &[&str], touch: bool) -> f32 {
@@ -522,10 +522,10 @@ pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026,
     if detail.is_empty() && rect.w > 0.0 {
         // A summary without detail wraps onto a second line, so a long reason reads whole in the fixed footer.
         let tm = TypeRole::Ui.metrics();
-        let lines = vf_gpui::text::wrap_text_lines(measure, summary, rect.w, tm.size, false);
+        let lines = vf_gpui::text::wrap_text_lines(measure, summary, rect.w, tm.size, false, FontWeight::Regular);
         if lines.len() >= 2 {
             let y = rect.y + (rect.h - 2.0 * tm.line_height) * 0.5;
-            let last = truncate_end(measure, &lines[1..].join(" "), tm.size, false, rect.w);
+            let last = truncate_end(measure, &lines[1..].join(" "), tm.size, false, FontWeight::Regular, rect.w);
             label(scene, rect.x, y, &lines[0], pal.fg1, tm, FontWeight::Regular, rect.w);
             label(scene, rect.x, y + tm.line_height, last, pal.fg1, tm, FontWeight::Regular, rect.w);
             return;
@@ -535,12 +535,12 @@ pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026,
     if detail.len() < 2 { return; }
     let tm = TypeRole::Meta.metrics();
     let y = rect.y + (rect.h + TypeRole::Ui.metrics().line_height - tm.line_height) * 0.5;
-    let mut x = rect.x + measure.measure_width(&detail[0], tm.size, tm.mono) + 12.0;
+    let mut x = rect.x + measure.measure_width(&detail[0], tm.size, tm.mono, FontWeight::Regular) + 12.0;
     for part in &detail[1..] {
         let room = rect.right() - x;
         if room <= 0.0 { break; }
         label(scene, x, y, part, pal.fg3, tm, FontWeight::Regular, room);
-        x += measure.measure_width(part, tm.size, tm.mono) + 12.0;
+        x += measure.measure_width(part, tm.size, tm.mono, FontWeight::Regular) + 12.0;
     }
 }
 
@@ -576,19 +576,19 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
     rect: Rect, label_x: f32, value_x: f32, title: &str, value: &str, badge: &str, opens: bool) {
     let tm = TypeRole::Ui.metrics();
     let meta = TypeRole::Meta.metrics();
-    let badge_w = measure.measure_width(badge, meta.size, false).min(rect.w * 0.25);
+    let badge_w = measure.measure_width(badge, meta.size, false, FontWeight::Regular).min(rect.w * 0.25);
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
     let right = rect.right() - if opens { 18.0 } else { 0.0 };
     let gap = if badge_w > 0.0 { 8.0 } else { 0.0 };
     let text_end = right - badge_w - gap;
     let label_end = if value.is_empty() { text_end } else { value_x - 12.0 };
     let label_w = (label_end - label_x).max(0.0);
-    let title = truncate_end(measure, title, tm.size, false, label_w);
+    let title = truncate_end(measure, title, tm.size, false, FontWeight::Regular, label_w);
     label(scene, label_x, y, title, pal.fg2, tm, FontWeight::Regular, label_w);
     let value_w = (text_end - value_x).max(0.0);
     let shortened;
     let value = if opens {
-        shortened = crate::lightbox::truncate_middle_with(measure, value, tm.size, false, value_w);
+        shortened = crate::lightbox::truncate_middle_with(measure, value, tm.size, false, FontWeight::Regular, value_w);
         shortened.as_str()
     } else { value };
     label(scene, value_x, y, value, pal.fg1, tm, FontWeight::Regular, value_w);
@@ -607,7 +607,7 @@ pub(crate) fn breadcrumb(scene: &mut SceneBuilder, pal: &Palette2026, measure: &
         .map_or(String::new(), |title| format!("{title} / "));
     let tm = TypeRole::Ui.metrics();
     let y = rect.y + (rect.h - tm.line_height) * 0.5;
-    let prefix_w = measure.measure_width(&prefix, tm.size, false).min(rect.w * 0.65);
+    let prefix_w = measure.measure_width(&prefix, tm.size, false, FontWeight::Regular).min(rect.w * 0.65);
     label(scene, rect.x, y, &prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
     label(scene, rect.x + prefix_w, y, leaf, pal.fg1, tm, FontWeight::Medium, rect.w - prefix_w);
 }

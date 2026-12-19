@@ -70,7 +70,7 @@ pub(crate) fn stats(
     let mut left = right;
     if files > 0 && !card.has_copy && card.patch_state != TeamPatchState::Applied {
         let count = files.to_string();
-        let w = measure.measure_width(&count, TypeRole::Meta.metrics().size, true);
+        let w = measure.measure_width(&count, TypeRole::Meta.metrics().size, true, FontWeight::Regular);
         left -= w;
         label(
             scene,
@@ -106,7 +106,7 @@ pub(crate) fn stats(
             if n == 0 {
                 continue;
             }
-            let w = measure.measure_width(&text, TypeRole::Meta.metrics().size, true);
+            let w = measure.measure_width(&text, TypeRole::Meta.metrics().size, true, FontWeight::Regular);
             left -= w;
             label(
                 scene,
@@ -159,7 +159,7 @@ pub(crate) fn activity(
         && wall_ms.saturating_sub(started) >= 10_000
     {
         let elapsed = crate::stream::format_duration_ms(wall_ms.saturating_sub(started) as u64);
-        let w = measure.measure_width(&elapsed, TypeRole::Meta.metrics().size, true);
+        let w = measure.measure_width(&elapsed, TypeRole::Meta.metrics().size, true, FontWeight::Regular);
         label(
             scene,
             Rect::new(right - w, rect.y, w + 1.0, 16.0),
@@ -178,7 +178,7 @@ pub(crate) fn activity(
         MemberShape::Running | MemberShape::Waiting => pal.fg2,
         _ => pal.fg3,
     };
-    let activity = truncate_end(measure, &card.action_text, metrics.size, false, width);
+    let activity = truncate_end(measure, &card.action_text, metrics.size, false, FontWeight::Regular, width);
     label(
         scene,
         Rect::new(x, rect.y + (rect.h - metrics.line_height) * 0.5, width, metrics.line_height),
@@ -272,7 +272,7 @@ pub(crate) fn render_bento_strip(
             17.0
         };
         let name_w = right - left - status_room;
-        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, FontWeight::Medium, name_w);
         label(
             scene,
             Rect::new(left, top, name_w, 18.0),
@@ -381,7 +381,7 @@ pub(crate) fn render_sticky(
     let widths: Vec<_> = cards
         .iter()
         .map(|card| {
-            let name_w = measure.measure_width(&card.name, TypeRole::Ui.metrics().size, false).min(120.0);
+            let name_w = measure.measure_width(&card.name, TypeRole::Ui.metrics().size, false, FontWeight::Regular).min(120.0);
             let pill_w = name_w
                 + 16.0
                 + if card.shape == MemberShape::Idle {
@@ -437,7 +437,7 @@ pub(crate) fn render_sticky(
             tx += 18.0;
         }
         let name_w = name_w + 1.0;
-        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, name_w);
+        let name = truncate_end(measure, &card.name, TypeRole::Ui.metrics().size, false, FontWeight::Regular, name_w);
         label(
             scene,
             Rect::new(tx, pill_y + (pill_h - 18.0) * 0.5, name_w, 18.0),
@@ -470,7 +470,7 @@ mod tests {
     struct FractionalWidths;
 
     impl TextMeasurer for FractionalWidths {
-        fn measure_weighted(&self, text: &str, _: f32, _: bool, _: FontWeight) -> f32 {
+        fn measure_width(&self, text: &str, _: f32, _: bool, _: FontWeight) -> f32 {
             if text.starts_with("worker-") && text.len() == 8 {
                 61.2147
             } else {

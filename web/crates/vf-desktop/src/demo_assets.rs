@@ -1,4 +1,5 @@
 use vf_web::demo::all_demo_images;
+pub use vf_web::demo::{CLICK_SUBSTATES, ClickSubstate};
 
 /// Synthetic demo image pixel buffer in `BGRA8Unorm` layout.
 pub struct DemoImageData {
@@ -6,43 +7,6 @@ pub struct DemoImageData {
     pub height: u32,
     pub bgra: Vec<u8>,
 }
-
-/// Interactive click substate captured after the base demo scene renders.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClickSubstate {
-    pub scene: &'static str,
-    pub action: &'static str,
-    pub payload: &'static str,
-    pub suffix: &'static str,
-}
-
-/// Four click substates captured alongside the 301 static demo scenes.
-pub const CLICK_SUBSTATES: &[ClickSubstate] = &[
-    ClickSubstate {
-        scene: "plugin-view-split",
-        action: "view:edit",
-        payload: "s0/1",
-        suffix: "number-focus",
-    },
-    ClickSubstate {
-        scene: "plugin-view-split",
-        action: "view:edit",
-        payload: "s0/3",
-        suffix: "input-focus",
-    },
-    ClickSubstate {
-        scene: "plugin-view-offline",
-        action: "view:menu",
-        payload: "s0/0",
-        suffix: "choice-open",
-    },
-    ClickSubstate {
-        scene: "plugin-view-studio-recipes-offline",
-        action: "global:tab",
-        payload: "image-studio/gallery",
-        suffix: "gallery-open",
-    },
-];
 
 const STARTS: [[f32; 3]; 5] = [
     [36.0, 99.0, 235.0],

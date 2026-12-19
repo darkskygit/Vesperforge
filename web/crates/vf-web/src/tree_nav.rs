@@ -342,17 +342,17 @@ pub(crate) fn render(
             }
             if selected && !sheet && row.time > 0 {
                 let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
-                let w = measurer.measure_width(&time, meta_tm.size, meta_tm.mono);
+                let w = measurer.measure_width(&time, meta_tm.size, meta_tm.mono, FontWeight::Regular);
                 meta_text(scene, cluster.take(w, false), cy - ui_lh * 0.5, &time, pal.fg3, w);
             }
         }
         if row.hidden > 0 {
             let hidden = format!("+{}", row.hidden);
-            let w = measurer.measure_width(&hidden, meta_tm.size, meta_tm.mono);
+            let w = measurer.measure_width(&hidden, meta_tm.size, meta_tm.mono, FontWeight::Regular);
             meta_text(scene, cluster.take(w, false), cy - ui_lh * 0.5, &hidden, pal.fg3, w);
         }
         let width = (cluster.title_right() - tx).max(0.0);
-        let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, width);
+        let title = truncate_end(&measurer, &row.text, TypeRole::Ui.metrics().size, false, FontWeight::Regular, width);
         let query = panel.query.trim().to_lowercase();
         let mut indices = Vec::new();
         if !query.is_empty() && let Some(start) = title.to_lowercase().find(&query) {
@@ -408,7 +408,7 @@ pub(crate) fn render(
         let mut control_y = top + if stacked { 28.0 } else { 0.0 };
         let need = parts.switches_w();
         let left_w = if stacked { width - 2.0 * PANEL_INSET } else { (button.x - x - PANEL_INSET - FOOTER_TEXT_GAP - need).max(24.0) };
-        let turns = truncate_end(&measurer, &parts.turns, TypeRole::Ui.metrics().size, false, left_w);
+        let turns = truncate_end(&measurer, &parts.turns, TypeRole::Ui.metrics().size, false, FontWeight::Regular, left_w);
         let turns_row_h = if stacked { 40.0 } else { footer_row_h };
         text(scene, x + PANEL_INSET, top + (turns_row_h - ui_lh) * 0.5, &turns, pal.fg2.faded(alpha), left_w);
         let mut control_x = if stacked { x + PANEL_INSET } else { button.x - need };
@@ -542,7 +542,7 @@ fn footer_parts(app: &VfWebApp, p: &vf_harness_proto::tree::TreeNavigatePreview,
 /// A floating footer keeps one row when the turns line and every switch label show in full beside the commit button.
 fn footer_row_fits(measurer: &dyn TextMeasurer, width: f32, parts: &FooterParts, button_w: f32) -> bool {
     let tm = TypeRole::Ui.metrics();
-    let measure = |value: &str| measurer.measure_width(value, tm.size, tm.mono);
+    let measure = |value: &str| measurer.measure_width(value, tm.size, tm.mono, FontWeight::Regular);
     let label_fits = |label: &str, slot: f32, conflict: bool| toggle_label_x(conflict) + measure(label) <= slot - SLOT_GAP;
     let turns_w = width - 2.0 * PANEL_INSET - button_w - FOOTER_TEXT_GAP - parts.switches_w();
     measure(&parts.turns) <= turns_w
@@ -563,8 +563,8 @@ fn text_edge_face(measurer: &dyn TextMeasurer, spec: &ButtonSpec<'_>, edge: f32,
 }
 
 fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32, tm: TypeMetrics) -> (String, f32) {
-    let value = truncate_end(measurer, value, tm.size, tm.mono, max_w - 8.0);
-    let width = measurer.measure_width(&value, tm.size, tm.mono) + 8.0;
+    let value = truncate_end(measurer, value, tm.size, tm.mono, FontWeight::Regular, max_w - 8.0);
+    let width = measurer.measure_width(&value, tm.size, tm.mono, FontWeight::Regular) + 8.0;
     (value, width)
 }
 
@@ -663,7 +663,7 @@ mod geometry_tests {
         let all = texts(&frame);
         let (tx, ty, title) = all.iter().find(|(_, _, t)| t.starts_with("Trace every")).cloned().expect("title");
         assert!(title.ends_with('…'), "the fixture title is truncated: {title}");
-        let title_right = tx + measurer.measure_width(&title, TypeRole::Ui.metrics().size, false);
+        let title_right = tx + measurer.measure_width(&title, TypeRole::Ui.metrics().size, false, FontWeight::Regular);
         let readout_x = all.iter()
             .filter(|(x, y, t)| *x > tx && (y - ty).abs() <= 2.0 && t.len() == 5 && t.as_bytes()[2] == b':')
             .map(|(x, _, _)| *x).fold(f32::MAX, f32::min);
@@ -861,7 +861,7 @@ mod geometry_tests {
             let (error_x, _, error_w) = text_at(&frame, "Could not load the tree");
             let (retry_x, _, _) = text_at(&frame, "Retry");
             let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-            let retry_w = measurer.measure_width("Retry", ui.size, false);
+            let retry_w = measurer.measure_width("Retry", ui.size, false, FontWeight::Regular);
             assert_eq!(error_x, left, "{case}: error text");
             assert!((retry_x + retry_w - right).abs() <= 0.5, "{case}: Retry ends at {} not {right}", retry_x + retry_w);
             assert!((retry_x - (error_x + error_w.expect("error width")) - TITLE_READOUT_GAP).abs() <= 0.5, "{case}: error to Retry");
@@ -887,7 +887,7 @@ mod geometry_tests {
         let meta = TypeRole::Meta.metrics();
         let (time_x, time_y, time) = texts(&frame).into_iter()
             .find(|(_, _, t)| t.len() == 5 && t.as_bytes()[2] == b':').expect("time");
-        let time_right = time_x + measurer.measure_width(&time, meta.size, meta.mono);
+        let time_right = time_x + measurer.measure_width(&time, meta.size, meta.mono, FontWeight::Regular);
         let chip = frame.all_commands().filter_map(|cmd| match cmd {
             DrawCommand::FillRect { rect, .. } if rect.h == 22.0 && rect.x > time_x && (rect.center_y() - time_y).abs() < 22.0 => Some(rect.x),
             _ => None,

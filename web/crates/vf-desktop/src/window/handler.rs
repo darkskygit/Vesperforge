@@ -138,8 +138,9 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     win.configure_layer_size(new_size, f64::from(dpr));
                     let logical_w = (new_size.width as f32 / dpr).round().max(1.0) as u32;
                     let logical_h = (new_size.height as f32 / dpr).round().max(1.0) as u32;
-                    win.transport.save_window_size(logical_w, logical_h);
-                    new_saved_size = Some((logical_w, logical_h));
+                    let (clamped_w, clamped_h) = super::clamp_window_size(logical_w, logical_h);
+                    win.transport.save_window_size(clamped_w, clamped_h);
+                    new_saved_size = Some((clamped_w, clamped_h));
                     win.renderer.invalidate_content_cache();
                     win.has_presented = false;
                     if let Err(err) = win.render_now(true) {

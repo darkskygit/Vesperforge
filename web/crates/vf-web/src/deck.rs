@@ -358,8 +358,8 @@ pub(crate) fn render_command_deck_with_pointer(
         let min_right = 6.0 + primary_spec(stopping, false).width(measurer) + team_stop + 8.0;
         let max_w = (ctl.right() - min_right - lx - 4.0 - keep_perm_w)
             .min(if compact { 146.0 } else { 248.0 }).max(overhead);
-        let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - overhead);
-        let rw = overhead + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
+        let label = truncate_end(measurer, rcpt, ui_tm.size, false, FontWeight::Medium, max_w - overhead);
+        let rw = overhead + measurer.measure_width(&label, ui_tm.size, false, FontWeight::Medium);
         let rr = Rect::new(lx, button_y, rw, button_h);
         let hit = if vm.reply_bound {
             control_hit("team:cancel_reply", rr).tip("Cancel reply", None)
@@ -381,7 +381,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let primary_width = |show_keycap| primary_spec(vm.running, show_keycap).width(measurer);
         let ws_w_est = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
         let eff_text = vm.model_effort.as_deref().unwrap_or("");
-        let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
+        let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false, FontWeight::Regular);
         let model_leading = match vm.model_residency {
             Some(ModelResidency::Hot { .. }) => Some(ButtonLeading::Dot(pal.green)),
             Some(ModelResidency::Loading { .. }) => Some(ButtonLeading::HalfDot(pal.activity)),
@@ -439,15 +439,15 @@ pub(crate) fn render_command_deck_with_pointer(
                 (vm.model_name.clone(), full_nm_w)
             } else if show_context_ruler && (avail_model_and_ruler - model_overhead - RULER_W) >= 48.0 {
                 let max_nm = avail_model_and_ruler - model_overhead - RULER_W;
-                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
-                let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, FontWeight::Regular, max_nm);
+                let w = measurer.measure_width(&clipped, ui_tm.size, false, FontWeight::Regular).min(max_nm);
                 (clipped, w)
             } else {
                 show_context_ruler = false;
                 let min_nm = if compact { 48.0 } else { 0.0 };
                 let max_nm = (avail_model_and_ruler - model_overhead).max(min_nm);
-                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
-                let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+                let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, FontWeight::Regular, max_nm);
+                let w = measurer.measure_width(&clipped, ui_tm.size, false, FontWeight::Regular).min(max_nm);
                 (clipped, w)
             };
             (model_base, model_overhead, perm_spec, show_context_ruler, show_keycap, shown_model_name, nm_w, tight)
@@ -555,7 +555,7 @@ pub(crate) fn render_command_deck_with_pointer(
             vec![(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
         let hints_w = |hints: &[(String, &str)]| hints.iter()
-            .map(|(keys, word)| keycap_width(measurer, keys) + 6.0 + measurer.measure_width(word, ui_tm.size, false))
+            .map(|(keys, word)| keycap_width(measurer, keys) + 6.0 + measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular))
             .sum::<f32>() + 12.0 * hints.len().saturating_sub(1) as f32;
         let clears = |hints: &[(String, &str)]| sr.x - 10.0 - hints_w(hints) >= left_end + 8.0;
         // A short row keeps `↵ steer` alone before it drops the hints.
@@ -566,7 +566,7 @@ pub(crate) fn render_command_deck_with_pointer(
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
                 let kbd_w = keycap_width(measurer, keys);
-                let word_w = measurer.measure_width(word, ui_tm.size, false);
+                let word_w = measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular);
                 hx -= word_w;
                 label_in(scene, Rect::new(hx, button_y, word_w, button_h), *word, pal.fg3, ui_tm,
                     FontWeight::Regular, TextAlign::Left);
@@ -685,12 +685,8 @@ mod tests {
     struct FixedMeasurer;
 
     impl TextMeasurer for FixedMeasurer {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
             text.chars().count() as f32 * size * 0.55
-        }
-
-        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
-            self.measure_width(text, size, mono)
         }
     }
 
@@ -855,7 +851,7 @@ mod tests {
                 let face = hit.rect.snap(2.0);
                 let parts: Vec<_> = frame.commands.iter().filter_map(|cmd| match cmd {
                     vf_gpui::scene::DrawCommand::Text { x, y, text, size, line_height, align, .. } => {
-                        let w = measure.measure_width(text, *size, false);
+                        let w = measure.measure_width(text, *size, false, FontWeight::Regular);
                         let left = match align { TextAlign::Left => *x, TextAlign::Center => x - w * 0.5, TextAlign::Right => x - w };
                         Some((left, left + w, y + line_height * 0.5))
                     }

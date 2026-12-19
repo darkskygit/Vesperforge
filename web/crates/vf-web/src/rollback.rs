@@ -930,6 +930,38 @@ impl Ctx<'_> {
     }
 }
 
+/// Fixture helper to render a rollback dialog with an explicit `queue_total`.
+#[cfg(feature = "visual-fixture")]
+#[allow(clippy::too_many_arguments)]
+pub fn render_rollback_with_queue(
+    dialog: &mut RollbackDialog,
+    queue_total: usize,
+    viewport_w: f32,
+    viewport_h: f32,
+    now_ms: u64,
+    reduced_motion: bool,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    scene: &mut SceneBuilder,
+) {
+    let mut plates = crate::ui::surface::Plates::default();
+    render_rollback(
+        dialog,
+        queue_total,
+        viewport_w,
+        viewport_h,
+        now_ms,
+        reduced_motion,
+        theme,
+        mode,
+        measurer,
+        Keycaps::default(),
+        scene,
+        &mut plates,
+    );
+}
+
 /// Renders the open dialog or drawer. `queue_total` counts every Ring 0 dialog waiting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_rollback(
@@ -1037,7 +1069,7 @@ fn render_process_blocked(
             let noun = plural(count as usize, "process", "processes");
             let verb = if count == 1 { "is" } else { "are" };
             let message = format!("{count} background {noun} {verb} running {where_running}.");
-            warnings.extend(ctx.measurer.wrap_lines(&message, inner, ctx.base.size, false));
+            warnings.extend(ctx.measurer.wrap_lines(&message, inner, ctx.base.size, false, FontWeight::Regular));
         }
     }
     let warning_h = warnings.len() as f32 * ctx.base.line_height;
@@ -1075,7 +1107,7 @@ fn render_blocked(
     let inner = width - 2.0 * pad;
     let title_h = ctx.title.line_height + 2.0 * u;
     let lead = "Wait for these runs to stop, then check the files again.";
-    let lead = ctx.measurer.wrap_lines(lead, inner, ctx.sm.size, false);
+    let lead = ctx.measurer.wrap_lines(lead, inner, ctx.sm.size, false, FontWeight::Regular);
     let rows: Vec<_> = dialog
         .plan
         .blockers
@@ -1084,7 +1116,7 @@ fn render_blocked(
             let address = format!("{} / {}", run.addr.session, run.addr.branch);
             let lines = ctx
                 .measurer
-                .wrap_lines(&address, inner, ctx.code.size, true);
+                .wrap_lines(&address, inner, ctx.code.size, true, FontWeight::Regular);
             ([format!("Run {}", run.run_id), format!("epoch {}", run.epoch)], lines)
         })
         .collect();
@@ -1193,7 +1225,7 @@ fn title_row(
     );
     let conflicts = dialog.conflict_count();
     if conflicts > 0 {
-        let tw = ctx.measurer.measure_width(title, ctx.title.size, false);
+        let tw = ctx.measurer.measure_width(title, ctx.title.size, false, FontWeight::Medium);
         label(
             scene,
             x + tw + 2.0 * ctx.u,
@@ -1207,7 +1239,7 @@ fn title_row(
     }
     if queue_total > 1 {
         let q = format!("1 of {queue_total}");
-        let qw = ctx.measurer.measure_width(&q, ctx.xs.size, false);
+        let qw = ctx.measurer.measure_width(&q, ctx.xs.size, false, FontWeight::Medium);
         label(
             scene,
             x + w - qw,
@@ -1353,13 +1385,13 @@ fn render_small(
     let inner = (w - 2.0 * pad).max(120.0);
     let sentences = what_happens(&dialog.plan, &dialog.choices, false);
     let confirmation_lines: Vec<_> = sentences.iter()
-        .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false))
+        .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false, FontWeight::Regular))
         .collect();
     let restore = restore_counts_text(dialog);
     let fields = [("Range", dialog.range_summary.clone()), ("Restore", restore), ("Conflicts", "none".to_owned())];
     let field_height = 24.0 + u;
     let stacked = fields.iter().any(|(_, value)| crate::ui::row::field_row_stacks(
-        inner, crate::ui::row::FIELD_LABEL_W, ctx.measurer.measure_width(value, TypeRole::Ui.metrics().size, true)));
+        inner, crate::ui::row::FIELD_LABEL_W, ctx.measurer.measure_width(value, TypeRole::Ui.metrics().size, true, FontWeight::Regular)));
     let fields_height = fields.len() as f32 * (field_height + if stacked { TypeRole::Ui.metrics().line_height } else { 0.0 });
     let row_h = dialog.file_row_h;
     let rows = dialog.row_order();
@@ -1601,7 +1633,7 @@ fn file_row(
                 ctx.c("warn"),
                 ctx.sm,
                 FontWeight::Medium,
-                18.0,
+                check_w,
             );
         }
         FileRollbackStatus::AlreadyRestored => {}
@@ -1643,7 +1675,7 @@ fn file_row(
         (_, Some(FileRollbackChoice::RestoreBefore)) => restore_word(file.change).to_owned(),
         _ => "Keep current".to_owned(),
     };
-    let word_w = ctx.measurer.measure_width(&word, ctx.sm.size, false);
+    let word_w = ctx.measurer.measure_width(&word, ctx.sm.size, false, FontWeight::Regular);
     let word_x = row.x + row.w - u - word_w;
     label(
         scene,
@@ -1667,8 +1699,8 @@ fn file_row(
         } else {
             String::new()
         };
-        let dw = ctx.measurer.measure_width(&del_s, ctx.xs.size, true);
-        let aw = ctx.measurer.measure_width(&add_s, ctx.xs.size, true);
+        let dw = ctx.measurer.measure_width(&del_s, ctx.xs.size, true, FontWeight::Regular);
+        let aw = ctx.measurer.measure_width(&add_s, ctx.xs.size, true, FontWeight::Regular);
         let sy = row.y + (row.h - ctx.xs.line_height) * 0.5;
         if !del_s.is_empty() {
             mono_label(
@@ -1759,7 +1791,7 @@ fn render_drawer(
     );
     let lead_y = rect.y + pad + ctx.title.line_height + u;
     let lead = dialog.lead();
-    let lead_w = ctx.measurer.measure_width(&lead, ctx.base.size, false);
+    let lead_w = ctx.measurer.measure_width(&lead, ctx.base.size, false, FontWeight::Regular);
     label(
         scene,
         rect.x + pad,
@@ -1789,7 +1821,7 @@ fn render_drawer(
     let header_h = pad + ctx.title.line_height + u + ctx.base.line_height + 2.0 * u;
     let details = if dialog.details_open {
         what_happens(&dialog.plan, &dialog.choices, true).iter()
-            .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false))
+            .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false, FontWeight::Regular))
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -1868,7 +1900,7 @@ fn render_drawer(
     }
     let summary = summary_sentence(dialog);
     let wh = "What happens";
-    let wh_w = ctx.measurer.measure_width(wh, ctx.sm.size, false);
+    let wh_w = ctx.measurer.measure_width(wh, ctx.sm.size, false, FontWeight::Medium);
     let summary_text_y = fy + (summary_row_h - ctx.sm.line_height) * 0.5;
     label(
         scene,
@@ -1880,7 +1912,7 @@ fn render_drawer(
         FontWeight::Medium,
         wh_w + 2.0,
     );
-    let sum_w = ctx.measurer.measure_width(&summary, ctx.sm.size, false);
+    let sum_w = ctx.measurer.measure_width(&summary, ctx.sm.size, false, FontWeight::Regular);
     label(
         scene,
         rect.x + pad + wh_w + 2.0 * u,
@@ -2106,7 +2138,7 @@ fn render_compare_pane(
         x += 64.0;
     }
     let kind = dialog.conflict_text(&file);
-    let kind_w = ctx.measurer.measure_width(&kind, ctx.sm.size, false);
+    let kind_w = ctx.measurer.measure_width(&kind, ctx.sm.size, false, FontWeight::Regular);
     mono_label(
         scene,
         x,
@@ -2155,7 +2187,7 @@ fn render_compare_pane(
     let chip_row_h = if coarse { crate::tokens::TOUCH_TARGET } else { 24.0 };
     let mut cx = inner.x;
     for (text, hash) in chips {
-        let cw = ctx.measurer.measure_width(&text, ctx.xs.size, true) + 4.0 * u;
+        let cw = ctx.measurer.measure_width(&text, ctx.xs.size, true, FontWeight::Regular) + 4.0 * u;
         if cx + cw > inner.x + inner.w && cx > inner.x {
             cx = inner.x;
             y += chip_row_h + u;
@@ -2189,7 +2221,7 @@ fn render_compare_pane(
     let mut tx = inner.x;
     for tab in DiffTab::ALL {
         let title = tab.title();
-        let tw = ctx.measurer.measure_width(title, ctx.sm.size, false) + 6.0 * u;
+        let tw = ctx.measurer.measure_width(title, ctx.sm.size, false, FontWeight::Medium) + 6.0 * u;
         let tr = Rect::new(tx, y, tw, tab_h);
         let active = dialog.tab == tab;
         label(
@@ -2279,7 +2311,7 @@ fn render_compare_pane(
                     Rect::new(row.x, row.y + 6.0, 16.0, 16.0),
                 );
             }
-            let nw = ctx.measurer.measure_width(name, ctx.base.size, false);
+            let nw = ctx.measurer.measure_width(name, ctx.base.size, false, FontWeight::Medium);
             label(
                 scene,
                 row.x + 24.0,
@@ -2622,7 +2654,7 @@ fn fitted_label(
     if bounds.w <= 0.0 || text.is_empty() {
         return;
     }
-    let width = |text: &str| measurer.measure_weighted(text, tm.size, tm.mono, weight);
+    let width = |text: &str| measurer.measure_width(text, tm.size, tm.mono, weight);
     let mut fitted = text.to_owned();
     if width(&fitted) > bounds.w {
         let mut low = 5;
@@ -2668,7 +2700,7 @@ impl RecordLayout {
             .iter()
             .map(|row| {
                 if row.partial {
-                    measurer.wrap_lines(&row.word, (body_width - 16.0).max(1.0), sm.size, false)
+                    measurer.wrap_lines(&row.word, (body_width - 16.0).max(1.0), sm.size, false, FontWeight::Regular)
                 } else {
                     Vec::new()
                 }
@@ -2772,7 +2804,7 @@ pub fn render_record_card(
     let cap_style = BadgeStyle::new(cap_color, xs).outline(cap_color).weight(FontWeight::Medium);
     let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, badge_width(measurer, cap_text, cap_style), 20.0);
     badge(scene, measurer, cap, cap_text, cap_style);
-    let tw = measurer.measure_width(time_label, xs.size, false);
+    let tw = measurer.measure_width(time_label, xs.size, false, FontWeight::Regular);
     let time_x = bounds.x + bounds.w - 3.0 * u - tw;
     let step = format!("to before step {}", meta.range.first_step);
     let step_x = cap.x + cap.w + 2.0 * u;
@@ -2822,7 +2854,7 @@ pub fn render_record_card(
     for (r, details) in rows.iter().zip(&layout.file_details) {
         let path_x = body_x + 16.0;
         let status_w = if details.is_empty() {
-            measurer.measure_width(&r.word, sm.size, false)
+            measurer.measure_width(&r.word, sm.size, false, FontWeight::Regular)
         } else {
             0.0
         };

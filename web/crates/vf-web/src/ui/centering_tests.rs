@@ -21,7 +21,7 @@ fn text_part<'a>(cmd: &'a DrawCommand, measurer: &dyn TextMeasurer) -> Option<(&
     let weight = if *weight == FontWeight::Medium as u16 { FontWeight::Medium } else { FontWeight::Regular };
     // Canvas squeezes text that overshoots its slot by a snapped fraction of a pixel, so only a
     // real overflow clips the measured extent.
-    let natural = measurer.measure_weighted(text, *size, *mono, weight);
+    let natural = measurer.measure_width(text, *size, *mono, weight);
     let w = match max_width {
         Some(max) if natural > max + 1.0 => *max,
         _ => natural,

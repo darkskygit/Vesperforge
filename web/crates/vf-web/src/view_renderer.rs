@@ -794,7 +794,7 @@ impl Draw<'_, '_> {
                     let actions_sum = widths.iter().sum::<f32>();
                     let actions_span = actions_sum + gaps;
                     let title_w = if title.is_empty() { if modified { 12.0 } else { 0.0 } }
-                        else { self.measure.measure_weighted(&title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 32.0 };
+                        else { self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 32.0 };
                     let title_w = if *collapsible && !summary.is_empty() { title_w.max(metrics.label) + 44.0 } else { title_w };
                     let lead_w = lead.map_or(0.0, |control| self.control_width_in(control, None, ControlPlacement::Lead).min(w));
                     let lead_gap = if lead.is_none() { 0.0 } else if modified { 20.0 } else { 8.0 };
@@ -816,7 +816,7 @@ impl Draw<'_, '_> {
                             ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, .. }
                                 if !card && !split && right == x + w && !action.opens_url() =>
                             {
-                                let text_w = self.measure.measure_width(&self.text(label, None), TypeRole::Ui.metrics().size, false);
+                                let text_w = self.measure.measure_width(&self.text(label, None), TypeRole::Ui.metrics().size, false, FontWeight::Regular);
                                 ((width - text_w).max(0.0) * 0.5).min(rect.right() - (x + w))
                             }
                             _ => 0.0,
@@ -924,7 +924,7 @@ impl Draw<'_, '_> {
         let tm = TypeRole::Ui.metrics();
         let unit = second.3.as_deref().map_or(String::new(), |unit| self.text(unit, None));
         let unit_x = x + 2.0 * BOX + SIGN + 8.0;
-        let unit_w = self.measure.measure_width(&unit, tm.size, false);
+        let unit_w = self.measure.measure_width(&unit, tm.size, false, FontWeight::Regular);
         let mark_size = crate::tokens::pointer_size(20.0, self.touch());
         let mut mark_x = unit_x + unit_w;
         let changed = [first, second].map(|number| self.test(number.4.as_deref(), None, false));
@@ -1012,7 +1012,7 @@ impl Draw<'_, '_> {
                 && !(matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(_, phase)| phase.can_stop())),
             _ => false,
         };
-        if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false) > copy_w {
+        if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false, FontWeight::Regular) > copy_w {
             detail.clear();
         }
         ui::row::workbench_footer_copy(self.scene, self.pal, self.measure,
@@ -1108,7 +1108,7 @@ impl Draw<'_, '_> {
                     if phone && list {
                         let (indented, _) = self.indent(rect, indent.as_deref(), item);
                         let mark_space = if modified.is_some() { 28.0 } else { 12.0 };
-                        let width = indented.x - rect.x + self.measure.measure_width(&label, tm.size, false) + mark_space;
+                        let width = indented.x - rect.x + self.measure.measure_width(&label, tm.size, false, FontWeight::Regular) + mark_space;
                         metrics.label = metrics.label.max(width.min(128.0));
                     }
                 }
@@ -1135,7 +1135,7 @@ impl Draw<'_, '_> {
         let label = self.text(label, item);
         let size = TypeRole::Ui.metrics().size;
         let (indented, _) = self.indent(rect, indent.as_deref(), item);
-        (indented.x - rect.x + self.measure.measure_width(&label, size, false).ceil() + 12.0).min(rect.w * 0.45)
+        (indented.x - rect.x + self.measure.measure_width(&label, size, false, FontWeight::Regular).ceil() + 12.0).min(rect.w * 0.45)
     }
 
     fn section_metrics(&self, rect: Rect, rows: &[(usize, &ViewNode)]) -> RowMetrics {
@@ -1401,7 +1401,7 @@ impl Draw<'_, '_> {
                 {
                     // A ghost text button in an unlabelled field starts its text on the label edge. The face keeps
                     // its width, so the touch target does not shrink.
-                    let text_w = self.measure.measure_width(&self.text(label, item), TypeRole::Ui.metrics().size, false);
+                    let text_w = self.measure.measure_width(&self.text(label, item), TypeRole::Ui.metrics().size, false, FontWeight::Regular);
                     face.x = label_rect.x - (face.w - text_w).max(0.0) * 0.5;
                 }
                 self.control_in(control, face, id, item, ControlPlacement::Field { options });
@@ -1429,7 +1429,7 @@ impl Draw<'_, '_> {
                     y += tm.line_height + 4.0;
                 }
                 let tm = TypeRole::Ui.metrics();
-                for line in self.measure.wrap_lines(value, rect.w, tm.size, tm.mono) {
+                for line in self.measure.wrap_lines(value, rect.w, tm.size, tm.mono, FontWeight::Regular) {
                     ui::label(self.scene, rect.x, y, &line, self.pal.fg1, tm, FontWeight::Regular, rect.w);
                     y += tm.line_height;
                 }
@@ -1713,7 +1713,7 @@ impl Draw<'_, '_> {
             }
             ViewNode::Number { unit: Some(unit), .. } if matches!(placement, ControlPlacement::Inline) => {
                 let unit = self.text(unit, item);
-                INLINE_NUMBER_WIDTH + 8.0 + self.measure.measure_width(&unit, TypeRole::Ui.metrics().size, false)
+                INLINE_NUMBER_WIDTH + 8.0 + self.measure.measure_width(&unit, TypeRole::Ui.metrics().size, false, FontWeight::Regular)
             }
             ViewNode::Number { .. } | ViewNode::Input { .. } => 160.0,
             ViewNode::Choice { value, options, options_source, multiple, clearable, footer_actions, placeholder, .. } => {
@@ -1727,9 +1727,9 @@ impl Draw<'_, '_> {
                 let lead = matches!(placement, ControlPlacement::Lead);
                 let tm = TypeRole::Ui.metrics();
                 let dropdown = if lead {
-                    crate::tokens::pointer_size(self.measure.measure_weighted(&selected, tm.size, false, FontWeight::Medium) + 18.0, touch)
+                    crate::tokens::pointer_size(self.measure.measure_width(&selected, tm.size, false, FontWeight::Medium) + 18.0, touch)
                 } else {
-                    (self.measure.measure_width(&selected, tm.size, false) + 26.0).max(114.0)
+                    (self.measure.measure_width(&selected, tm.size, false, FontWeight::Regular) + 26.0).max(114.0)
                 };
                 self.choice_inline_width(&labels, *multiple, touch, options_source.is_none() && !*clearable)
                     .filter(|_| (!lead || options_source.is_none()) && (has_pick || placeholder.is_none()))
@@ -1924,7 +1924,7 @@ impl Draw<'_, '_> {
                 let named_inline = matches!(placement, ControlPlacement::Inline) && !unit.is_empty();
                 let number = if named_inline {
                     let tm = TypeRole::Ui.metrics();
-                    let label_w = self.measure.measure_width(&unit, tm.size, false);
+                    let label_w = self.measure.measure_width(&unit, tm.size, false, FontWeight::Regular);
                     let min_box = (if touch { 44.0_f32 } else { 40.0 }).min(rect.w);
                     let w = (rect.w - label_w - 8.0).clamp(min_box, INLINE_NUMBER_WIDTH.min(rect.w));
                     let x = rect.right() - w;
@@ -1970,7 +1970,7 @@ impl Draw<'_, '_> {
         let ViewNode::Choice { options, options_source, value, placeholder, multiple: false, .. } = node else { return None };
         let options = self.choices(options, options_source.as_deref(), item);
         let (label, _) = self.choice_label(&options, &self.value(value, item), false, placeholder.as_deref(), item);
-        label.contains(" / ").then(|| self.measure.measure_width(&label, TypeRole::Ui.metrics().size, false)
+        label.contains(" / ").then(|| self.measure.measure_width(&label, TypeRole::Ui.metrics().size, false, FontWeight::Regular)
             + ui::chip::CHOICE_CHROME_WIDTH)
     }
 
@@ -2272,11 +2272,11 @@ mod tests {
                 0.0, &mut ui::surface::Plates::default(), &mut PageFrame::default());
             let scene = scene.finish();
             assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, max_width: Some(width), .. }
-                if text == "Scale" && *width + 0.001 >= measure.measure_width("Scale", size, false))));
+                if text == "Scale" && *width + 0.001 >= measure.measure_width("Scale", size, false, FontWeight::Regular))));
             let number = scene.hit_regions.iter().find(
                 |hit| hit.action == "view:edit" && hit.payload == "s0/0/control/1").unwrap();
             if coarse { assert!(number.rect.w >= 44.0); }
-            let caption_x = 16.0 + (measure.measure_width("Source", size, false).ceil() + 12.0);
+            let caption_x = 16.0 + (measure.measure_width("Source", size, false, FontWeight::Regular).ceil() + 12.0);
             assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
                 if text == "Reference" && *x == caption_x)));
         }
@@ -2336,7 +2336,7 @@ mod tests {
         assert_eq!(summary(&scene), summary(&open));
         let phone = draw_at_width(&mut app, view, false, 390.0);
         let title = "Review settings";
-        let width = CachedTextMeasurer::new().measure_weighted(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
+        let width = CachedTextMeasurer::new().measure_width(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium);
         assert!(phone.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, max_width: Some(room), .. }
             if text == title && *room >= width)));
         assert!(phone.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
@@ -2572,7 +2572,7 @@ mod tests {
         }})).unwrap();
         let scene = draw(&mut app, view, false);
         let tm = TypeRole::Ui.metrics();
-        let width = CachedTextMeasurer::new().measure_weighted("Use settings", tm.size, false, FontWeight::Medium);
+        let width = CachedTextMeasurer::new().measure_width("Use settings", tm.size, false, FontWeight::Medium);
         assert!(scene.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, max_width: Some(max), .. } if text == "Use settings" && *max >= width)));
         assert!(scene.hit_regions.iter().filter(|hit| hit.action == "view:button").all(|hit| hit.rect.w >= 44.0));
@@ -2656,7 +2656,7 @@ mod tests {
         let find = |frame: &vf_gpui::scene::SceneFrame, action, payload| frame.hit_regions.iter()
             .find(|hit| hit.action == action && hit.payload == payload).unwrap().rect;
         let desktop = draw_at_width(&mut app, view.clone(), false, 1440.0);
-        let width = CachedTextMeasurer::new().measure_width(selected, TypeRole::Ui.metrics().size, false);
+        let width = CachedTextMeasurer::new().measure_width(selected, TypeRole::Ui.metrics().size, false, FontWeight::Regular);
         assert!(find(&desktop, "view:menu", "s0/0").w >= width + 24.0);
         let phone = draw_at_width(&mut app, view, false, 390.0);
         let dropdown = find(&phone, "view:menu", "s0/0");
@@ -2805,7 +2805,7 @@ mod tests {
         assert!(open.overlay.iter().any(|c| matches!(c, DrawCommand::Text { text, .. } if text == "default")));
         assert!(open.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "s0/0/footer/0"));
         let edit = "Edit selected item…";
-        let edit_width = CachedTextMeasurer::new().measure_width(edit, TypeRole::Ui.metrics().size, false);
+        let edit_width = CachedTextMeasurer::new().measure_width(edit, TypeRole::Ui.metrics().size, false, FontWeight::Regular);
         assert!(open.overlay.iter().any(|c| matches!(c, DrawCommand::Text { text, max_width: Some(width), .. }
             if text == edit && *width >= edit_width)));
     }
@@ -3054,7 +3054,7 @@ mod tests {
                 _ => None,
             }).unwrap();
             assert_eq!(text_x("Pick"), 16.0);
-            let slot_left = text_x("+ New slot") - measure.measure_width("+ New slot", size, false) * 0.5;
+            let slot_left = text_x("+ New slot") - measure.measure_width("+ New slot", size, false, FontWeight::Regular) * 0.5;
             // Labels snap to device pixels, so the text edge lands within half a device pixel.
             assert!((slot_left - 16.0).abs() <= 0.25, "{width}: {slot_left}");
             assert!(hit("s0/2", "view:button").w >= target_w);
@@ -3219,7 +3219,7 @@ mod tests {
         })).unwrap();
         let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
         let measure = CachedTextMeasurer::new();
-        let text_w = measure.measure_width("Compare", TypeRole::Ui.metrics().size, false);
+        let text_w = measure.measure_width("Compare", TypeRole::Ui.metrics().size, false, FontWeight::Regular);
         for width in [390.0, 1024.0, 1440.0] {
             let scene = draw_page(&mut app, view.clone(), false, width, 1600.0, true);
             let hit = |payload: &str| scene.hit_regions.iter()
@@ -3414,8 +3414,8 @@ mod tests {
         }).unwrap();
         let measure = CachedTextMeasurer::new();
         let size = TypeRole::Ui.metrics().size;
-        let widest = ["Character", "Model", "Seed"].map(|label| measure.measure_width(label, size, false).ceil())
-            .into_iter().chain([14.0 + measure.measure_width("Hat", size, false).ceil()]).fold(0.0, f32::max);
+        let widest = ["Character", "Model", "Seed"].map(|label| measure.measure_width(label, size, false, FontWeight::Regular).ceil())
+            .into_iter().chain([14.0 + measure.measure_width("Hat", size, false, FontWeight::Regular).ceil()]).fold(0.0, f32::max);
         let axis = 16.0 + widest + 12.0;
         for value in ["Mira", "Beret"] {
             assert_eq!(text_x(value), axis, "{value}");

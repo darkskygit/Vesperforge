@@ -151,16 +151,16 @@ pub fn render_launchpad(
         } else {
             axis_w * 0.5
         };
-        let clipped_name = truncate_end(measurer, workspace_name, title_tm.size, false, name_max);
+        let clipped_name = truncate_end(measurer, workspace_name, title_tm.size, false, title_weight, name_max);
         let name_w = measurer
-            .measure_weighted(&clipped_name, title_tm.size, false, title_weight)
+            .measure_width(&clipped_name, title_tm.size, false, title_weight)
             .min(name_max);
         let mut end_x = axis_x + 2.0 + name_w;
         let clipped_path = if !narrow && !workspace_path.is_empty() {
             let path_x = axis_x + 2.0 + name_w + 10.0;
             let path_max = (axis_x + axis_w - path_x - 20.0).max(40.0);
-            let clipped = truncate_end(measurer, workspace_path, mono_tm.size, true, path_max);
-            let path_w = measurer.measure_width(&clipped, mono_tm.size, true).min(path_max);
+            let clipped = truncate_end(measurer, workspace_path, mono_tm.size, true, FontWeight::Regular, path_max);
+            let path_w = measurer.measure_width(&clipped, mono_tm.size, true, FontWeight::Regular).min(path_max);
             end_x = path_x + path_w;
             Some((path_x, path_max, clipped))
         } else {
@@ -271,7 +271,7 @@ pub fn render_launchpad(
                 ),
             };
             let label_tm = if is_cmd { mono_tm } else { ui_tm };
-            let tw = measurer.measure_width(&label_text, label_tm.size, is_cmd);
+            let tw = measurer.measure_width(&label_text, label_tm.size, is_cmd, FontWeight::Regular);
             let icon_space = if is_cmd { 0.0 } else { 16.0 + STARTER_GAP };
             let team_selected = team_mode && matches!(starter, StarterAction::StartTeam);
             let close_space = if team_selected { STARTER_GAP + 12.0 } else { 0.0 };
@@ -361,10 +361,10 @@ pub fn render_launchpad(
                 || scene.motion(&blocked_id).hover > 0.0;
             let draw_name = |scene: &mut SceneBuilder, lx: f32, right: f32| {
                 let nm_max = (right - 8.0 - lx).max(30.0);
-                let nm = truncate_end(measurer, &model.name, ui_tm.size, false, nm_max);
+                let nm = truncate_end(measurer, &model.name, ui_tm.size, false, FontWeight::Regular, nm_max);
                 label_in(scene, Rect::new(lx, cell.y, nm_max, cell.h), nm, pal.fg1, ui_tm, FontWeight::Regular, TextAlign::Left);
             };
-            let mono_w = |text: &str| measurer.measure_width(text, meta_tm.size, true);
+            let mono_w = |text: &str| measurer.measure_width(text, meta_tm.size, true, FontWeight::Regular);
             match &model.residency {
                 Some(ModelResidency::Hot { context_label }) => {
                     scene.fill_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.green, crate::tokens::capsule_radius(7.0));
@@ -478,7 +478,7 @@ fn render_workspace_editor_field(
     );
     if !editor.live_input {
         let mono_tm = TypeRole::Mono.metrics();
-        let tw = measurer.measure_width(editor.text, mono_tm.size, true).min(input_rect.w);
+        let tw = measurer.measure_width(editor.text, mono_tm.size, true, FontWeight::Regular).min(input_rect.w);
         if !editor.edited && !editor.text.is_empty() {
             scene.fill_rect(
                 Rect::new(input_rect.x, input_rect.y + 2.0, tw, input_rect.h - 4.0),
@@ -514,7 +514,7 @@ pub(crate) fn render_workspace_editor_overlay(
         let lines = wrap_meta_lines(measurer, err, meta.size, max_text_w, 2);
         let widest = lines
             .iter()
-            .map(|line| measurer.measure_width(line, meta.size, false))
+            .map(|line| measurer.measure_width(line, meta.size, false, FontWeight::Regular))
             .fold(0.0_f32, f32::max)
             .min(max_text_w);
         let err_w = (widest + 2.0 * pad_x).min(field.w);
@@ -612,7 +612,7 @@ pub(crate) fn render_workspace_editor_overlay(
             let parent_x = text_x + name_w + 8.0;
             let parent_max = row_rect.right() - 8.0 - parent_x;
             if parent_max > 28.0 {
-                let clipped_parent = truncate_end(measurer, parent, meta_tm.size, true, parent_max);
+                let clipped_parent = truncate_end(measurer, parent, meta_tm.size, true, FontWeight::Regular, parent_max);
                 label_in(scene, Rect::new(parent_x, row_rect.y, parent_max, row_rect.h), &clipped_parent,
                     pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             }
@@ -648,19 +648,19 @@ fn wrap_meta_lines(
         } else {
             format!("{current} {word}")
         };
-        if measurer.measure_width(&candidate, size, false) <= max_w || current.is_empty() {
+        if measurer.measure_width(&candidate, size, false, FontWeight::Regular) <= max_w || current.is_empty() {
             current = candidate;
         } else if lines.len() + 1 < max_lines {
             lines.push(std::mem::take(&mut current));
             current = word.to_owned();
         } else {
-            current = truncate_end(measurer, &candidate, size, false, max_w);
+            current = truncate_end(measurer, &candidate, size, false, FontWeight::Regular, max_w);
             break;
         }
     }
     if !current.is_empty() {
-        if measurer.measure_width(&current, size, false) > max_w {
-            current = truncate_end(measurer, &current, size, false, max_w);
+        if measurer.measure_width(&current, size, false, FontWeight::Regular) > max_w {
+            current = truncate_end(measurer, &current, size, false, FontWeight::Regular, max_w);
         }
         lines.push(current);
     }
@@ -758,7 +758,7 @@ fn render_empty_catalog_notice(
     let mono_tm = TypeRole::Mono.metrics();
     for (tok, is_mono, col) in &tokens {
         let size = if *is_mono { mono_tm.size } else { ui_tm.size };
-        let w = measurer.measure_width(tok, size, *is_mono);
+        let w = measurer.measure_width(tok, size, *is_mono, FontWeight::Regular);
         if cx > axis_x && cx + w > right_limit {
             cx = axis_x;
             cy += line_h;
@@ -770,11 +770,11 @@ fn render_empty_catalog_notice(
         };
         let avail = (right_limit - cx).max(40.0);
         let clipped = if w > avail {
-            truncate_end(measurer, draw_tok, size, *is_mono, avail)
+            truncate_end(measurer, draw_tok, size, *is_mono, FontWeight::Regular, avail)
         } else {
             draw_tok.to_owned()
         };
-        let drawn_w = measurer.measure_width(&clipped, size, *is_mono).min(avail);
+        let drawn_w = measurer.measure_width(&clipped, size, *is_mono, FontWeight::Regular).min(avail);
         scene.text(
             cx,
             cy,

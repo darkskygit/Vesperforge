@@ -743,9 +743,13 @@ impl LiveTransport {
             .mutate_and_save(|state| state.apply_draft_writes(&writes));
     }
     pub fn save_window_size(&mut self, w: u32, h: u32) {
+        #[cfg(target_os = "macos")]
+        let clamped = crate::window::clamp_window_size(w, h);
+        #[cfg(not(target_os = "macos"))]
+        let clamped = (w.max(390), h.max(480));
         self.ui_state.mutate_and_save(|state| {
-            if state.window_size != Some((w, h)) {
-                state.window_size = Some((w, h));
+            if state.window_size != Some(clamped) {
+                state.window_size = Some(clamped);
                 true
             } else {
                 false

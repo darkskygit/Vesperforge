@@ -63,7 +63,7 @@ pub(crate) fn search_field(
     let (text, color) = if query.is_empty() { ("Search, or / @ :", pal.fg3) } else { (query, pal.fg1) };
     super::label(scene, rect.x, cy - tm.line_height * 0.5, text, color, tm, FontWeight::Regular, rect.w);
     if !query.is_empty() {
-        let width = measurer.measure_width(query, tm.size, false).min(rect.w - 2.5);
+        let width = measurer.measure_width(query, tm.size, false, FontWeight::Regular).min(rect.w - 2.5);
         scene.fill_rect(Rect::new(rect.x + width + 1.0, cy - 8.5, 1.5, 17.0), pal.progress, crate::tokens::MARKER_RADIUS);
     }
 }
@@ -130,7 +130,7 @@ fn input_lines<'a>(measure: &'a dyn TextMeasurer, text: &'a str, width: f32, mon
     let tm = input_metrics(mono);
     text.split('\n').flat_map(move |line| {
         if line.is_empty() { vec![String::new()] }
-        else { measure.wrap_lines(line, (width - 14.0).max(1.0), tm.size, mono) }
+        else { measure.wrap_lines(line, (width - 14.0).max(1.0), tm.size, mono, FontWeight::Regular) }
     })
 }
 

@@ -165,7 +165,7 @@ fn turn_detail_context_copy_keeps_the_dragged_selection() {
     let (last_x, last_y, size, mono) = line("check line 002");
     let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let (x, y) = (x + 0.1, y + 10.0);
-    let end = (last_x + measure.measure_width("check line 002", size, mono) - 0.1, last_y + 10.0);
+    let end = (last_x + measure.measure_width("check line 002", size, mono, vf_gpui::scene::FontWeight::Regular) - 0.1, last_y + 10.0);
     app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
     app.dispatch_ui_event(UiEvent::PointerMove { x: end.0, y: end.1 });
     app.dispatch_ui_event(UiEvent::PointerUp { x: end.0, y: end.1 });
