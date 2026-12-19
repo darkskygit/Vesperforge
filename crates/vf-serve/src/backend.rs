@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use vesperforge::{
+    chat::GenerationDefaults,
     grammar::TokenMask,
     image_job::ProcessorSpec,
     text_engine::{LaneSpec, Opened},
@@ -369,6 +370,9 @@ pub trait TextEngineBackend: Send + Sync + 'static {
     }
     fn supports_numeric_reasoning_effort(&self, _model_id: &str) -> bool {
         false
+    }
+    fn generation_defaults(&self, _model_id: &str) -> GenerationDefaults {
+        GenerationDefaults::default()
     }
     fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
     /// Prepare a request whose input may need to be rendered again after admission.

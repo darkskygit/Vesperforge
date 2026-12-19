@@ -103,9 +103,11 @@ used records as needed. A newly stored response keeps its ancestors for
 its lifetime within this budget. Deleting a response removes its SQLite
 record and leaves the content-addressed cache under its own retention policy.
 
-To serve native greedy text, configure a model table such as `[models.qwen4]`
+To serve native text, configure a model table such as `[models.qwen4]`
 with `path` and optional `lane_base_bytes` (default `64 MiB`) and
-`lane_bytes_per_token` (default `256 KiB`). Size explicit lane estimates for the
+`lane_bytes_per_token` (default `256 KiB`). Requests inherit sampling defaults
+from the checkpoint's `generation_config.json` and can pass `temperature: 0`
+for greedy decoding. Size explicit lane estimates for the
 selected model and plan, including transient buffers (`DeepSeek-V4.1-Flash`,
 `Ling-3.2`, `ERNIE-5.5` and `Inkling-2-Mini` replace these with family-specific
 estimates). The server applies the dense Qwen defaults to checkpoints with valid

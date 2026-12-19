@@ -1722,6 +1722,10 @@ impl TextEngineBackend for SwappingTokenizer {
         self.native.checkpoint_revision(model)
     }
 
+    fn generation_defaults(&self, model: &str) -> vesperforge::chat::GenerationDefaults {
+        self.native.generation_defaults(model)
+    }
+
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         let prepared = self.native.prepare(request)?;
         if self.swap.swap(false, Ordering::Relaxed) {
@@ -3430,6 +3434,409 @@ async fn queue_time_counts_the_wait_for_a_lane_grant() {
     let queue_ms = response["usage"]["vf_timings"]["queue_ms"].as_f64().unwrap_or_else(|| panic!("{response}"));
     // The admission wait starts a few steps after the preparation, well inside the hold.
     assert!(queue_ms >= held_ms * 0.9, "queue_ms {queue_ms} misses the {held_ms} ms wait for the lane grant");
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_reload_refreshes_generation_defaults_from_disk() {
+    let _arbiter = WIRED_ARBITER.lock().await;
+    use vf_serve::config::TextModelConfig;
+    use vf_serve::native::{NativeMultiText, NativeText};
+
+    struct SwappingGenerationConfig {
+        native: Arc<NativeMultiText>,
+        path: PathBuf,
+        samplings: Mutex<Vec<vesperforge::protocol::SamplingSpec>>,
+        swap: std::sync::atomic::AtomicBool,
+    }
+
+    impl TextEngineBackend for SwappingGenerationConfig {
+        fn models(&self) -> Vec<Model> {
+            self.native.models()
+        }
+
+        fn checkpoint_revision(&self, model: &str) -> Option<u64> {
+            self.native.checkpoint_revision(model)
+        }
+
+        fn generation_defaults(&self, model: &str) -> vesperforge::chat::GenerationDefaults {
+            self.native.generation_defaults(model)
+        }
+
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            self.samplings.lock().unwrap().push(request.sampling.clone());
+            let prepared = self.native.prepare(request)?;
+            if self.swap.swap(false, Ordering::Relaxed) {
+                let update = self.path.with_extension("replacement");
+                fs::write(
+                    &update,
+                    r#"{"do_sample": true, "temperature": 0.75, "top_p": 0.85, "top_k": 16}"#,
+                )
+                .unwrap();
+                fs::rename(update, &self.path).unwrap();
+            }
+            Ok(prepared)
+        }
+
+        fn finalize_loaded(
+            &self,
+            model: &str,
+            scope: &vf_serve::backend::ContextScope,
+            store: &dyn vf_serve::backend::ContextStoreBackend,
+            prepared: &mut PreparedText,
+        ) -> Result<()> {
+            self.native.finalize_loaded(model, scope, store, prepared)
+        }
+    }
+
+    let fixture = bailing_fixture::session_fixture("multi-cold-gen-defaults", false, true);
+    let root = fixture.root().to_path_buf();
+    let gen_config_path = root.join("generation_config.json");
+    let _ = fs::remove_file(&gen_config_path);
+
+    let native = Arc::new(
+        NativeText::load(TextModelConfig {
+            id: "bailing-gen".into(),
+            checkpoint: root.clone(),
+            lane_base_bytes: Some(1 << 20),
+            lane_bytes_per_token: Some(4096),
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        })
+        .unwrap(),
+    );
+    let fp = DiskFingerprint::capture(&root).unwrap();
+    let mut s = spec("bailing-gen", 1);
+    s.path = root.clone();
+    s.weights_digest = fp.weights_digest.clone();
+    s.disk_fingerprint = Some(fp);
+    let full = native.resident_memory();
+    let min = native.minimum_resident_memory();
+    let peak = native.startup_preflight_memory();
+    s.full_wired_bytes = full.wired;
+    s.full_peak_bytes = full.peak;
+    s.min_wired_bytes = min.wired;
+    s.min_peak_bytes = min.peak;
+    s.load_peak_wired_bytes = peak.wired.max(full.wired);
+    s.load_peak_bytes = peak.peak.max(full.peak);
+    s.max_position_embeddings = native.max_position_embeddings();
+
+    let mut map = BTreeMap::new();
+    map.insert("bailing-gen".to_owned(), native);
+    let multi = Arc::new(NativeMultiText::new(map, None, None, 2));
+    let reg = ModelRegistry::new(vec![s]).unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        multi.clone(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("native-gen-defaults.sqlite"),
+        ..Config::default()
+    };
+    let backend = Arc::new(SwappingGenerationConfig {
+        native: multi,
+        path: gen_config_path,
+        samplings: Mutex::new(Vec::new()),
+        swap: std::sync::atomic::AtomicBool::new(false),
+    });
+    let app = App::new(config, None, backend.clone(), Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Cold start without generation_config.json uses greedy fallback 0.0 / 1.0 / None.
+    let initial: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-gen",
+            "input": "hello",
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["temperature"].as_f64().unwrap(), 0.0);
+    assert_eq!(initial["top_p"].as_f64().unwrap(), 1.0);
+
+    // Unload back to Cold, then write generation_config.json after Phase A prepare.
+    let unload = client
+        .post(format!("{base}/vf/v1/models/bailing-gen/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload.status(), StatusCode::OK);
+
+    backend.swap.store(true, Ordering::Relaxed);
+    let refreshed: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-gen",
+            "input": "hello",
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["temperature"].as_f64().unwrap() as f32, 0.75);
+    assert!((refreshed["top_p"].as_f64().unwrap() as f32 - 0.85).abs() < 1e-6);
+    assert_eq!(backend.checkpoint_revision("bailing-gen"), Some(1));
+
+    let samplings = backend.samplings.lock().unwrap();
+    assert_eq!(samplings.len(), 3, "expected initial, stale Phase A, and reprepared Phase B");
+    assert_eq!(samplings[0].temperature, 0.0);
+    assert_eq!(samplings[1].temperature, 0.0);
+    assert_eq!(samplings[2].temperature, 0.75);
+    assert_eq!(samplings[2].top_p, 0.85);
+    assert_eq!(samplings[2].top_k, Some(16));
+    assert!((1..=(1u64 << 53) - 1).contains(&samplings[2].seed));
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn sampling_revision_race_between_resolve_and_prepare_reprepares() {
+    let _arbiter = WIRED_ARBITER.lock().await;
+    use vf_serve::config::TextModelConfig;
+    use vf_serve::native::{NativeMultiText, NativeText};
+
+    struct RacingGenerationConfig {
+        native: Arc<NativeMultiText>,
+        app: std::sync::OnceLock<std::sync::Weak<App>>,
+        root: PathBuf,
+        pending_config: Mutex<Option<&'static str>>,
+        load_before_prepare: std::sync::atomic::AtomicBool,
+        prepared_revisions: Mutex<Vec<Option<u64>>>,
+        finalized_specs: Mutex<Vec<vesperforge::protocol::SamplingSpec>>,
+    }
+
+    impl TextEngineBackend for RacingGenerationConfig {
+        fn models(&self) -> Vec<Model> {
+            self.native.models()
+        }
+
+        fn checkpoint_revision(&self, model: &str) -> Option<u64> {
+            self.native.checkpoint_revision(model)
+        }
+
+        fn generation_defaults(&self, model: &str) -> vesperforge::chat::GenerationDefaults {
+            let defaults = self.native.generation_defaults(model);
+            if let Some(body) = self.pending_config.lock().unwrap().take() {
+                let path = self.root.join("generation_config.json");
+                let update = path.with_extension("replacement");
+                fs::write(&update, body).unwrap();
+                fs::rename(update, &path).unwrap();
+                self.load_before_prepare.store(true, Ordering::Release);
+            }
+            defaults
+        }
+
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            self.prepare_retained(&request)
+        }
+
+        fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
+            if self.load_before_prepare.swap(false, Ordering::AcqRel) {
+                let app = self.app.get().unwrap().upgrade().unwrap();
+                tokio::runtime::Handle::current()
+                    .block_on(app.device.control_load(request.model.id.clone()))
+                    .unwrap();
+            }
+            let prepared = self.native.prepare_retained(request)?;
+            self.prepared_revisions
+                .lock()
+                .unwrap()
+                .push(prepared.run.checkpoint_revision());
+            Ok(prepared)
+        }
+
+        fn finalize_loaded(
+            &self,
+            model: &str,
+            scope: &vf_serve::backend::ContextScope,
+            store: &dyn vf_serve::backend::ContextStoreBackend,
+            prepared: &mut PreparedText,
+        ) -> Result<()> {
+            self.native.finalize_loaded(model, scope, store, prepared)?;
+            self.finalized_specs
+                .lock()
+                .unwrap()
+                .push(prepared.lane.readout.spec.clone());
+            Ok(())
+        }
+    }
+
+    let fixture = bailing_fixture::session_fixture("multi-race-gen-defaults", false, true);
+    let root = fixture.root().to_path_buf();
+    let _ = fs::remove_file(root.join("generation_config.json"));
+
+    let native = Arc::new(
+        NativeText::load(TextModelConfig {
+            id: "bailing-race".into(),
+            checkpoint: root.clone(),
+            lane_base_bytes: Some(1 << 20),
+            lane_bytes_per_token: Some(4096),
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        })
+        .unwrap(),
+    );
+    let fp = DiskFingerprint::capture(&root).unwrap();
+    let mut s = spec("bailing-race", 1);
+    s.path = root.clone();
+    s.weights_digest = fp.weights_digest.clone();
+    s.disk_fingerprint = Some(fp);
+    let full = native.resident_memory();
+    let min = native.minimum_resident_memory();
+    let peak = native.startup_preflight_memory();
+    s.full_wired_bytes = full.wired;
+    s.full_peak_bytes = full.peak;
+    s.min_wired_bytes = min.wired;
+    s.min_peak_bytes = min.peak;
+    s.load_peak_wired_bytes = peak.wired.max(full.wired);
+    s.load_peak_bytes = peak.peak.max(full.peak);
+    s.max_position_embeddings = native.max_position_embeddings();
+
+    let mut map = BTreeMap::new();
+    map.insert("bailing-race".to_owned(), native);
+    let multi = Arc::new(NativeMultiText::new(map, None, None, 2));
+    let reg = ModelRegistry::new(vec![s]).unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        multi.clone(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("native-race-gen-defaults.sqlite"),
+        ..Config::default()
+    };
+    let backend = Arc::new(RacingGenerationConfig {
+        native: multi,
+        app: std::sync::OnceLock::new(),
+        root,
+        pending_config: Mutex::new(Some(
+            r#"{"do_sample": true, "temperature": 0.75, "top_p": 0.85, "top_k": 16}"#,
+        )),
+        load_before_prepare: std::sync::atomic::AtomicBool::new(false),
+        prepared_revisions: Mutex::new(Vec::new()),
+        finalized_specs: Mutex::new(Vec::new()),
+    });
+    let app = App::new(config, None, backend.clone(), Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let _ = backend.app.set(Arc::downgrade(&app));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Case 1: generation_defaults is read at rev 0 while Cold, then a concurrent load
+    // refreshes generation_config.json and bumps rev to 1 before prepare_retained runs.
+    // Even though prepared.run.checkpoint_revision() is already Some(1) == active_revision,
+    // sampled_revision (Some(0)) != active_revision (Some(1)) triggers reprepare.
+    let first: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-race",
+            "input": "hello",
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["temperature"].as_f64().unwrap() as f32, 0.75);
+    assert!((first["top_p"].as_f64().unwrap() as f32 - 0.85).abs() < 1e-6);
+    assert_eq!(backend.checkpoint_revision("bailing-race"), Some(1));
+    assert_eq!(
+        *backend.prepared_revisions.lock().unwrap(),
+        vec![Some(1), Some(1)],
+        "Phase A prepared at rev 1 after the race and Phase B reprepared at rev 1"
+    );
+    let first_spec = backend.finalized_specs.lock().unwrap()[0].clone();
+    assert_eq!(first_spec.temperature, 0.75);
+    assert_eq!(first_spec.top_p, 0.85);
+    assert_eq!(first_spec.top_k, Some(16));
+    assert!((1..=(1u64 << 53) - 1).contains(&first_spec.seed));
+
+    // Case 2: unload back to Cold and verify explicit seed: 0 is preserved across a
+    // revision race reload (rev 1 -> rev 2).
+    let unload = client
+        .post(format!("{base}/vf/v1/models/bailing-race/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload.status(), StatusCode::OK);
+    *backend.pending_config.lock().unwrap() =
+        Some(r#"{"do_sample": true, "temperature": 0.6, "top_p": 0.9, "top_k": 12}"#);
+    let second: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-race",
+            "input": "hello",
+            "seed": 0,
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!((second["temperature"].as_f64().unwrap() as f32 - 0.6).abs() < 1e-6);
+    assert!((second["top_p"].as_f64().unwrap() as f32 - 0.9).abs() < 1e-6);
+    assert_eq!(backend.checkpoint_revision("bailing-race"), Some(2));
+    assert_eq!(
+        *backend.prepared_revisions.lock().unwrap(),
+        vec![Some(1), Some(1), Some(2), Some(2)]
+    );
+    let second_spec = backend.finalized_specs.lock().unwrap()[1].clone();
+    assert_eq!(second_spec.temperature, 0.6);
+    assert_eq!(second_spec.top_p, 0.9);
+    assert_eq!(second_spec.top_k, Some(12));
+    assert_eq!(second_spec.seed, 0);
+
     app.begin_shutdown();
     server.abort();
 }

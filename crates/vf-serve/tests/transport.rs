@@ -53,6 +53,7 @@ struct Mock {
     image_sizes: Mutex<Vec<vesperforge::protocol::ImageSizeSpec>>,
     terminal_fault: Mutex<Option<Fault>>,
     numeric_effort: AtomicBool,
+    generation_defaults: Mutex<vesperforge::chat::GenerationDefaults>,
 }
 
 struct Backend(Arc<Mock>);
@@ -94,6 +95,10 @@ impl TextEngineBackend for Backend {
 
     fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
         self.0.numeric_effort.load(Ordering::Relaxed)
+    }
+
+    fn generation_defaults(&self, _: &str) -> vesperforge::chat::GenerationDefaults {
+        *self.0.generation_defaults.lock().unwrap()
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
@@ -1858,4 +1863,91 @@ async fn chat_normalizes_input_video_and_models_exposes_video_modality() {
     assert_eq!(input[0]["content"][1]["fps"], 12.0);
     assert_eq!(input[1]["output"][0]["type"], "input_video");
     assert_eq!(input[1]["output"][0]["fps"], 4.0);
+}
+
+#[tokio::test]
+async fn sampling_inherits_model_defaults_and_honors_explicit_overrides() {
+    let h = Harness::start(true, 1000).await;
+    *h.mock.generation_defaults.lock().unwrap() = vesperforge::chat::GenerationDefaults {
+        temperature: Some(1.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
+    };
+
+    // Omitted sampling inherits model defaults and enters the nonzero random seed path.
+    let inherited = h.value("/v1/responses", json!({"model": "fixture", "input": "one"})).await;
+    let inherited_sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(inherited_sampling.temperature, 1.0);
+    assert_eq!(inherited_sampling.top_p, 0.95);
+    assert_eq!(inherited_sampling.top_k, Some(20));
+    assert_ne!(inherited_sampling.seed, 0);
+    assert!(inherited_sampling.seed <= (1u64 << 53) - 1);
+    assert_eq!(inherited["temperature"].as_f64().unwrap() as f32, 1.0);
+    assert!((inherited["top_p"].as_f64().unwrap() as f32 - 0.95).abs() < 1e-6);
+
+    // Explicit seed: 0 is preserved while inheriting nonzero default temperature.
+    h.value("/v1/responses", json!({"model": "fixture", "input": "seeded", "seed": 0})).await;
+    let seeded_sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(seeded_sampling.temperature, 1.0);
+    assert_eq!(seeded_sampling.top_p, 0.95);
+    assert_eq!(seeded_sampling.top_k, Some(20));
+    assert_eq!(seeded_sampling.seed, 0);
+
+    // Explicit temperature: 0 forces greedy and suppresses model top_p/top_k.
+    let greedy_temp = h
+        .value("/v1/responses", json!({"model": "fixture", "input": "greedy", "temperature": 0}))
+        .await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(sampling.temperature, 0.0);
+    assert_eq!(sampling.top_p, 1.0);
+    assert_eq!(sampling.top_k, None);
+    assert_eq!(sampling.seed, vesperforge::protocol::SamplingSpec::default().seed);
+    assert_eq!(greedy_temp["temperature"].as_f64().unwrap(), 0.0);
+    assert_eq!(greedy_temp["top_p"].as_f64().unwrap(), 1.0);
+
+    // Explicit top_p: 0 normalizes and echoes 0.0 / 1.0 with no top_k.
+    let greedy_top_p = h
+        .value("/v1/responses", json!({"model": "fixture", "input": "greedy-p", "top_p": 0}))
+        .await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(sampling.temperature, 0.0);
+    assert_eq!(sampling.top_p, 1.0);
+    assert_eq!(sampling.top_k, None);
+    assert_eq!(sampling.seed, vesperforge::protocol::SamplingSpec::default().seed);
+    assert_eq!(greedy_top_p["temperature"].as_f64().unwrap(), 0.0);
+    assert_eq!(greedy_top_p["top_p"].as_f64().unwrap(), 1.0);
+
+    // Explicit top_k: 0 disables model default top_k while keeping temperature/top_p.
+    let no_top_k = h
+        .value("/v1/responses", json!({"model": "fixture", "input": "no-k", "top_k": 0}))
+        .await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(sampling.temperature, 1.0);
+    assert_eq!(sampling.top_p, 0.95);
+    assert_eq!(sampling.top_k, None);
+    assert_ne!(sampling.seed, 0);
+    assert_eq!(no_top_k["temperature"].as_f64().unwrap() as f32, 1.0);
+    assert!((no_top_k["top_p"].as_f64().unwrap() as f32 - 0.95).abs() < 1e-6);
+
+    // Chat Completions inherits model defaults and honors explicit greedy override too.
+    h.value(
+        "/v1/chat/completions",
+        json!({"model": "fixture", "messages": [{"role": "user", "content": "chat-default"}]}),
+    )
+    .await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(sampling.temperature, 1.0);
+    assert_eq!(sampling.top_p, 0.95);
+    assert_eq!(sampling.top_k, Some(20));
+    assert_ne!(sampling.seed, 0);
+
+    h.value(
+        "/v1/chat/completions",
+        json!({"model": "fixture", "temperature": 0, "messages": [{"role": "user", "content": "chat-greedy"}]}),
+    )
+    .await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(sampling.temperature, 0.0);
+    assert_eq!(sampling.top_p, 1.0);
+    assert_eq!(sampling.top_k, None);
 }

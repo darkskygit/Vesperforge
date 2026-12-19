@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
-    chat::{Chat, CliResult},
+    chat::{Chat, CliResult, GenerationDefaults},
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore, MemoryStore},
     session_cache::{CacheScope, SessionCache},
     dialect::{
@@ -468,6 +468,13 @@ impl TextEngineBackend for NativeMultiText {
 
     fn supports_numeric_reasoning_effort(&self, model_id: &str) -> bool {
         self.get(model_id).is_some_and(|model| model.supports_numeric_reasoning_effort(model_id))
+    }
+
+    fn generation_defaults(&self, model_id: &str) -> GenerationDefaults {
+        self.get(model_id)
+            .map_or_else(GenerationDefaults::default, |model| {
+                model.generation_defaults(model_id)
+            })
     }
 
     fn checkpoint_revision(&self, model_id: &str) -> Option<u64> {
@@ -2267,6 +2274,12 @@ impl TextEngineBackend for NativeText {
 
     fn supports_numeric_reasoning_effort(&self, _: &str) -> bool {
         self.dialect.as_ref().is_some_and(|dialect| dialect.kind == DialectKind::DeepSeek41)
+    }
+
+    fn generation_defaults(&self, model_id: &str) -> GenerationDefaults {
+        (model_id == self.model.id)
+            .then_some(self.chat.generation_defaults)
+            .unwrap_or_default()
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {

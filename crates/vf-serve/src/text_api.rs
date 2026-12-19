@@ -26,7 +26,10 @@ use crate::{
     protocol::{OutputContract, SamplingSpec, SemanticEvent, StopReason},
     store::{HistoryAccess, StoredTurn, history_limit, now},
 };
-use vesperforge::text_engine::{self, Device, LaneId, Opened, TextEngine};
+use vesperforge::{
+    chat::GenerationDefaults,
+    text_engine::{self, Device, LaneId, Opened, TextEngine},
+};
 
 #[derive(Deserialize)]
 pub(crate) struct Create {
@@ -868,6 +871,7 @@ pub(crate) struct Ephemeral {
 pub(crate) struct Execution {
     app: Arc<App>,
     request: Create,
+    sampling: SamplingSpec,
     pub id: String,
     weights_digest: Option<String>,
     input: Value,
@@ -910,6 +914,62 @@ struct Resolved {
     previous_ephemeral: Option<Arc<Ephemeral>>,
     history_bytes: usize,
     input_bytes: usize,
+}
+
+fn resolve_sampling(
+    raw_temp: Option<f32>,
+    raw_top_p: Option<f32>,
+    raw_top_k: Option<u32>,
+    raw_seed: Option<u64>,
+    defaults: GenerationDefaults,
+) -> Result<SamplingSpec> {
+    if raw_temp.is_some_and(|t| !(0.0..=2.0).contains(&t))
+        || raw_top_p.is_some_and(|p| !(0.0..=1.0).contains(&p))
+    {
+        return Err(invalid("temperature or top_p is outside its valid range"));
+    }
+    let (mut temperature, mut top_p, mut top_k) =
+        if raw_temp == Some(0.0) || raw_top_p == Some(0.0) {
+            (0.0, 1.0, None)
+        } else {
+            let temperature = raw_temp.or(defaults.temperature).unwrap_or(0.0);
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err(invalid("temperature or top_p is outside its valid range"));
+            }
+            if temperature > 0.0 {
+                let top_p = raw_top_p.or(defaults.top_p).unwrap_or(1.0);
+                if !(0.0..=1.0).contains(&top_p) {
+                    return Err(invalid("temperature or top_p is outside its valid range"));
+                }
+                let top_k = match raw_top_k {
+                    Some(0) => None,
+                    Some(k) => Some(k),
+                    None => defaults.top_k,
+                };
+                (temperature, top_p, top_k)
+            } else {
+                (0.0, 1.0, None)
+            }
+        };
+    if top_p == 0.0 {
+        temperature = 0.0;
+        top_p = 1.0;
+        top_k = None;
+    }
+    let seed = raw_seed.unwrap_or_else(|| {
+        if temperature > 0.0 {
+            crate::random_seed()
+        } else {
+            SamplingSpec::default().seed
+        }
+    });
+    Ok(SamplingSpec {
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        ..SamplingSpec::default()
+    })
 }
 
 /// Check a request against its model and read the history its parent makes visible. A
@@ -963,31 +1023,15 @@ async fn resolve(
     if request.max_output_tokens.is_some_and(|n| n > model.max_position_embeddings) {
         return Err(crate::backend::context_length_exceeded());
     }
-    let mut sampling = SamplingSpec {
-        temperature: request.temperature.unwrap_or(0.0),
-        top_p: request.top_p.unwrap_or(1.0),
-        top_k: request.top_k,
-        max_output_tokens: request.max_output_tokens,
-        seed: request.seed.unwrap_or_else(|| {
-            if request.temperature.unwrap_or_default() > 0.0 {
-                crate::random_seed()
-            } else {
-                SamplingSpec::default().seed
-            }
-        }),
-        stop_token_ids: std::mem::take(&mut request.stop_token_ids),
-
-        ..SamplingSpec::default()
-    };
-    if !(0.0..=2.0).contains(&sampling.temperature)
-        || !(0.0..=1.0).contains(&sampling.top_p)
-    {
-        return Err(invalid("temperature or top_p is outside its valid range"));
-    }
-    if sampling.top_p == 0.0 {
-        sampling.temperature = 0.0;
-        sampling.top_p = 1.0;
-    }
+    let mut sampling = resolve_sampling(
+        request.temperature,
+        request.top_p,
+        request.top_k,
+        request.seed,
+        app.text.generation_defaults(&model.id),
+    )?;
+    sampling.max_output_tokens = request.max_output_tokens;
+    sampling.stop_token_ids = std::mem::take(&mut request.stop_token_ids);
     let previous_ephemeral =
         last.filter(|e| request.previous_response_id.as_deref() == Some(&e.id));
     let durable_parent = match &previous_ephemeral {
@@ -1070,8 +1114,10 @@ pub(crate) async fn start(
             .validate_model_request(model_id.clone(), Memory::default())
             .await?;
     }
+    let sampled_revision = app.text.checkpoint_revision(&model_id);
     let Resolved { text: mut core_request, weights_digest, previous_ephemeral, history_bytes, input_bytes } =
         resolve(&app, &mut request, &model_id, last, HistoryAccess::Use).await?;
+    let mut effective_sampling = core_request.sampling.clone();
     let id = core_request.id.clone();
     let input = core_request.input.clone();
     let scope = (!request.store)
@@ -1140,9 +1186,23 @@ pub(crate) async fn start(
             "The parent response belongs to a different checkpoint digest",
         ));
     }
-    if let Some(core_request) = reprepare
-        && prepared.run.checkpoint_revision() != app.text.checkpoint_revision(&model_id)
+    let active_revision = app.text.checkpoint_revision(&model_id);
+    if let Some(mut core_request) = reprepare
+        && (sampled_revision != active_revision
+            || prepared.run.checkpoint_revision() != active_revision)
     {
+        let refreshed = resolve_sampling(
+            request.temperature,
+            request.top_p,
+            request.top_k,
+            request.seed,
+            app.text.generation_defaults(&model_id),
+        )?;
+        core_request.sampling.temperature = refreshed.temperature;
+        core_request.sampling.top_p = refreshed.top_p;
+        core_request.sampling.top_k = refreshed.top_k;
+        core_request.sampling.seed = refreshed.seed;
+        effective_sampling = core_request.sampling.clone();
         let backend = app.text.clone();
         let tracked = app.tasks.token();
         prepared = tokio::task::spawn_blocking(move || {
@@ -1242,6 +1302,7 @@ pub(crate) async fn start(
         id,
         weights_digest: active_digest,
         request,
+        sampling: effective_sampling,
         input,
         events,
         terminal,
@@ -1261,8 +1322,8 @@ pub(crate) struct Frame {
 impl Execution {
     pub(crate) fn frames(self, keep_ephemeral: bool) -> impl Stream<Item = Frame> + Send {
         async_stream::stream! {
-            let Self {app, request, input, mut events, terminal, id, weights_digest, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
-            let mut output = Projection::new(id.clone(), &request);
+            let Self {app, request, sampling, input, mut events, terminal, id, weights_digest, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
+            let mut output = Projection::new(id.clone(), &request, &sampling);
             for kind in ["response.created", "response.in_progress"] {
                 let response = output.response.clone();
                 yield Frame { wire: output.event(kind, json!({"response":response})), ephemeral: None, stop_reason: None };
@@ -1383,6 +1444,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
     let response = responses_sse(Execution {
         app: app.clone(),
         request,
+        sampling: SamplingSpec::default(),
         id: "test".into(),
         weights_digest: None,
         input: json!("prompt"),
@@ -1408,15 +1470,15 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
 }
 
 impl Projection {
-    fn new(id: String, request: &Create) -> Self {
+    fn new(id: String, request: &Create, sampling: &SamplingSpec) -> Self {
         let response = json!({
             "id":id,"object":"response","created_at":now(),"status":"in_progress",
             "model":request.model,"output":[],"error":null,"incomplete_details":null,
             "usage":null,"parallel_tool_calls":request.parallel_tool_calls,
             "tools":request.tools,"previous_response_id":request.previous_response_id,
             "store":request.store,"instructions":request.instructions,"tool_choice":request.tool_choice,
-            "max_output_tokens":request.max_output_tokens,"temperature":request.temperature.unwrap_or(0.0),
-            "top_p":request.top_p.unwrap_or(1.0),"reasoning":request.reasoning,
+            "max_output_tokens":request.max_output_tokens,"temperature":sampling.temperature,
+            "top_p":sampling.top_p,"reasoning":request.reasoning,
             "text":if request.text.is_null() { json!({"format":{"type":"text"}}) } else { request.text.clone() }
         });
         Self {
@@ -2257,7 +2319,7 @@ mod tests {
         assert_eq!(timings.usage(0, 1)["decode_tok_s"], 0.0);
 
         let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
-        let mut projection = Projection::new("resp".into(), &request);
+        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default());
         projection.apply(SemanticEvent::ResponseStarted { response_id: "resp".into(), input_tokens: 500, cached_tokens: 100 });
         let completed = SemanticEvent::Completed {
             output_tokens: 41,
@@ -2309,7 +2371,7 @@ mod tests {
     #[test]
     fn projection_turns_prefill_progress_into_an_unsequenced_frame() {
         let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
-        let mut projection = Projection::new("resp".into(), &request);
+        let mut projection = Projection::new("resp".into(), &request, &SamplingSpec::default());
         let frames = projection.apply(SemanticEvent::PrefillProgress { completed: 100, total: 350 });
         assert_eq!(frames, [json!({"type":"response.vf.progress","stage":"prefilling","completed":100,"total":350})]);
         assert_eq!(projection.sequence, 0);

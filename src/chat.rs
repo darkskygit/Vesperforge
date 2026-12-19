@@ -510,9 +510,48 @@ enum ChatTemplate {
     Raw,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GenerationDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+}
+
+fn parse_generation_defaults(generation_config: &Value) -> GenerationDefaults {
+    if generation_config["do_sample"] == Value::Bool(false) {
+        return GenerationDefaults {
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: None,
+        };
+    }
+    let temperature = generation_config["temperature"]
+        .as_f64()
+        .filter(|value| value.is_finite() && (0.0..=2.0).contains(value))
+        .map(|value| {
+            let value = value as f32;
+            if value == 0.0 { 0.0 } else { value }
+        });
+    let top_p = generation_config["top_p"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0)
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0);
+    let top_k = generation_config["top_k"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 0);
+    GenerationDefaults {
+        temperature,
+        top_p,
+        top_k,
+    }
+}
+
 pub struct Chat {
     pub tokenizer: ChatTokenizer,
     pub eos_token_ids: Vec<u32>,
+    pub generation_defaults: GenerationDefaults,
     template: ChatTemplate,
     image_token: &'static str,
     gguf_tokens: Option<(Option<String>, String)>,
@@ -746,10 +785,12 @@ impl Chat {
             _ if is_inkling2 => return Err("Inkling 2 requires its Hugging Face tokenizer".into()),
             _ => None,
         };
+        let generation_defaults = parse_generation_defaults(&generation_config);
         let deepseek41_literal = if is_deepseek41 && !raw { literal_tokenizer(&tokenizer)? } else { None };
         Ok(Self {
             tokenizer,
             eos_token_ids,
+            generation_defaults,
             template,
             gguf_tokens: None,
             image_token: if is_deepseek41 {
@@ -798,6 +839,7 @@ impl Chat {
         Ok(Self {
             tokenizer,
             eos_token_ids,
+            generation_defaults: GenerationDefaults::default(),
             template,
             gguf_tokens: Some((bos, eos)),
             image_token: if is_deepseek41 {
@@ -1893,6 +1935,7 @@ mod tests {
         Chat {
             tokenizer: ChatTokenizer::Tiktoken(fixture_tokenizer()),
             eos_token_ids: vec![261],
+            generation_defaults: GenerationDefaults::default(),
             template: ChatTemplate::Jinja(template.to_owned(), "fixture.gguf".into()),
             image_token: "<|image_pad|>",
             gguf_tokens: Some((None, "<|im_end|>".into())),
@@ -2316,5 +2359,115 @@ mod tests {
         assert!(raw_chat.prompt("a", Some("sys"), 0, false).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_generation_defaults_from_generation_config() {
+        let cases = [
+            (
+                "qwen4",
+                json!({"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}),
+                GenerationDefaults {
+                    temperature: Some(1.0),
+                    top_p: Some(0.95),
+                    top_k: Some(20),
+                },
+            ),
+            (
+                "do_sample_false",
+                json!({"do_sample": false, "temperature": 0.9, "top_p": 0.8, "top_k": 40}),
+                GenerationDefaults {
+                    temperature: Some(0.0),
+                    top_p: Some(1.0),
+                    top_k: None,
+                },
+            ),
+            (
+                "missing",
+                Value::Null,
+                GenerationDefaults::default(),
+            ),
+            (
+                "out_of_range_filtered",
+                json!({
+                    "temperature": 2.5,
+                    "top_p": 0.0,
+                    "top_k": 0
+                }),
+                GenerationDefaults::default(),
+            ),
+            (
+                "negative_and_overflow_filtered",
+                json!({
+                    "temperature": -0.1,
+                    "top_p": 1.2,
+                    "top_k": 4_294_967_296u64
+                }),
+                GenerationDefaults::default(),
+            ),
+            (
+                "boundary_values_accepted",
+                json!({
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": u32::MAX
+                }),
+                GenerationDefaults {
+                    temperature: Some(0.0),
+                    top_p: Some(1.0),
+                    top_k: Some(u32::MAX),
+                },
+            ),
+        ];
+        for (name, config, expected) in cases {
+            assert_eq!(parse_generation_defaults(&config), expected, "{name}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("vf-chat-gen-defaults-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let result = (|| -> CliResult<()> {
+            let tok = Tokenizer::new(
+                BPE::builder()
+                    .vocab_and_merges([("a".to_owned(), 0), ("<eos>".to_owned(), 1)], vec![])
+                    .build()?,
+            );
+            tok.save(dir.join("tokenizer.json"), false)?;
+            fs::write(dir.join("config.json"), r#"{"eos_token_id": 1}"#)?;
+
+            let without_file = Chat::load_with_raw(&dir, true)?;
+            assert_eq!(without_file.generation_defaults, GenerationDefaults::default());
+
+            fs::write(
+                dir.join("generation_config.json"),
+                r#"{"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}"#,
+            )?;
+            let qwen4 = Chat::load_with_raw(&dir, true)?;
+            assert_eq!(
+                qwen4.generation_defaults,
+                GenerationDefaults {
+                    temperature: Some(1.0),
+                    top_p: Some(0.95),
+                    top_k: Some(20),
+                }
+            );
+
+            fs::write(
+                dir.join("generation_config.json"),
+                r#"{"do_sample": false, "temperature": 1.0, "top_p": 0.95, "top_k": 20}"#,
+            )?;
+            let greedy = Chat::load_with_raw(&dir, true)?;
+            assert_eq!(
+                greedy.generation_defaults,
+                GenerationDefaults {
+                    temperature: Some(0.0),
+                    top_p: Some(1.0),
+                    top_k: None,
+                }
+            );
+            Ok(())
+        })();
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
     }
 }
