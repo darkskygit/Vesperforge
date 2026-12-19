@@ -185,20 +185,22 @@ pub(crate) fn build_deck_vm(
     }
 }
 
-/// Lines the draft takes in a text area `width` wide: the more of the measured wrap and the wrap
-/// the host's own text field reports, so the text area never holds fewer lines than it shows.
+/// Lines the draft takes in a text area `width` wide. The wrap the host's own text field reports
+/// for this draft and width wins, so the text area holds exactly the lines it shows. Without one
+/// the measured wrap stands in.
 pub(crate) fn composer_lines(app: &VfWebApp, text: &str, width: f32) -> usize {
     use vf_gpui::text::TextMeasurer;
     if text.is_empty() {
         return 1;
     }
+    if let Some(lines) = app.composer.dom_wrap.as_ref().and_then(|wrap| wrap.lines_for(text, width)) {
+        return lines.max(1);
+    }
     let prompt = crate::tokens::TypeRole::Prompt.metrics();
-    let wrapped = crate::browser_measure::LiveMeasurer::new(&app.measurer)
+    crate::browser_measure::LiveMeasurer::new(&app.measurer)
         .wrap_lines(text, width.max(1.0), prompt.size, false, vf_gpui::scene::FontWeight::Regular)
         .len()
-        .max(1);
-    let host = app.composer.dom_wrap.as_ref().and_then(|wrap| wrap.lines_for(text, width));
-    host.map_or(wrapped, |lines| wrapped.max(lines))
+        .max(1)
 }
 
 /// Lines the deck in the stream shows before its text area scrolls: half the stage, in whole

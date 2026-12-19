@@ -360,6 +360,21 @@ fn the_host_wrap_count_grows_the_deck_when_it_wraps_more_lines() {
 }
 
 #[test]
+fn the_host_wrap_count_shrinks_the_deck_when_it_wraps_fewer_lines() {
+    let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
+    let rect = |app: &mut VfWebApp| app.render_frame(1440.0, 900.0, 1.0).scene.dom_anchors.iter()
+        .find(|a| a.id == "vf-composer").map(|a| a.rect).unwrap_or_else(|| panic!("composer"));
+    app.composer.set_draft_text("team:4", "main", "short".to_owned());
+    let one = rect(&mut app);
+    let long = "word ".repeat(400);
+    app.composer.set_draft_text("team:4", "main", long.clone());
+    let measured = rect(&mut app);
+    assert!(measured.h >= one.h + crate::tokens::TypeRole::Prompt.metrics().line_height, "the measured wrap takes two lines or more");
+    app.dispatch_ui_event(UiEvent::ComposerWrap { text: long, width: one.w, lines: 1 });
+    assert_eq!(rect(&mut app), one, "the host wrap count sets the lines even when it is fewer");
+}
+
+#[test]
 fn the_team_launchpad_slash_menu_hides_single_agent_commands_and_enter_runs_the_row_shown() {
     let mut app = launchpad_app();
     app.dispatch_ui_event(UiEvent::ComposerInput { text: "/".to_owned() });

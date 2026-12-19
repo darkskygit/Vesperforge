@@ -321,8 +321,8 @@ pub struct ComposerState {
     next_queue_id: u64,
 }
 
-/// A wrap count the host measured in its text field. It counts only while the draft and the
-/// field width still match, so the deck never shows fewer lines than the field holds.
+/// A wrap count the host measured in its text field. While the draft and the field width still
+/// match it sets the lines the deck shows, so the field holds exactly what the host wraps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomWrap {
     pub text: String,
